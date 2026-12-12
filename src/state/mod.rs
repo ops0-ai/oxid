@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod error;
 pub mod lock;
 pub mod migration;
 pub mod models;

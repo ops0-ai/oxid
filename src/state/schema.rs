@@ -4,6 +4,8 @@
 ///
 /// Compatible with both SQLite and PostgreSQL (using TEXT for timestamps
 /// and TEXT for JSON instead of JSONB to keep dialect-agnostic).
+/// Frozen v0.4.x baseline (migration 1). Never edit; add a migration in
+/// `migration.rs` instead.
 pub const SCHEMA_VERSION: i32 = 1;
 
 pub const CREATE_TABLES_SQL: &str = "
