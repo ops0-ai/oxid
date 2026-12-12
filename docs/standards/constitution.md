@@ -124,14 +124,13 @@ happens at the right time, not prematurely.
 
 These principles shape how features move from idea to merged code:
 
-- **Spec phase**: Scope to MVP (Principle I). Prioritize user stories.
-  Mark anything beyond P1 as future work.
-- **Plan phase**: Identify the shortest path through the dependency
-  graph. Break into independently-landable phases (Principle II).
-- **Design phase**: Justify any complexity (Principle III). Verify
-  compatibility promises (Principle V). Define clear module
-  boundaries (Principle VII).
-- **Implementation phase**: Validate continuously (Principle VI).
+- **PRD**: Scope to MVP (Principle I). Prioritize requirements.
+  Mark anything beyond the first phase as future work.
+- **Design doc**: Identify the shortest path through the dependency
+  graph and break it into independently-landable tracks (Principle II).
+  Justify any complexity (Principle III). Verify compatibility promises
+  (Principle V). Define clear module boundaries (Principle VII).
+- **Build & test**: Validate continuously (Principle VI).
   Prefer correctness over cleverness (Principle IV).
 
 ## Quality & Compliance
@@ -148,7 +147,7 @@ These principles shape how features move from idea to merged code:
 ## Governance
 
 This constitution guides architectural and design decisions for the
-Oxid project. It is consulted during spec, plan, and review phases.
+Oxid project. It is consulted when writing PRDs and design docs and during review.
 
 - **Amendments** require: (1) documented rationale, (2) maintainer
   approval, (3) version bump per semantic versioning rules below.
