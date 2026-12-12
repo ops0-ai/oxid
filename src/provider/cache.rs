@@ -1,7 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use tracing::debug;
+
+use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
+
+/// Written next to the binary after its zip passed checksum + signature + lock verification.
+/// Holds the verified `zh:` hash, so cached runs never re-hash the (large) binary.
+pub const VERIFIED_MARKER: &str = ".oxid-verified";
 
 /// Manages a local cache of downloaded provider binaries.
 ///
@@ -16,11 +22,21 @@ use tracing::debug;
 ///           terraform-provider-google_v6.10.0_x5
 pub struct ProviderCache {
     root: PathBuf,
+    lock_file: PathBuf,
 }
 
 impl ProviderCache {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            lock_file: PathBuf::from(LOCK_FILE_NAME),
+        }
+    }
+
+    /// Use a lock file other than `./.terraform.lock.hcl`.
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.lock_file = path;
+        self
     }
 
     /// Get the cache directory for a specific provider version.
@@ -60,32 +76,39 @@ impl ProviderCache {
             return self.find_exact(namespace, provider_type, version_constraint);
         }
 
-        // For constraint-based lookups, find any cached version.
+        // A version pinned in the lock file wins over "latest cached", as in Terraform.
+        let lock = LockFile::load(&self.lock_file)?;
+        let address = provider_address("registry.terraform.io", namespace, provider_type);
+        if let Some(locked) = lock.providers.get(&address) {
+            return self.find_exact(namespace, provider_type, &locked.version);
+        }
+
+        // For constraint-based lookups, find any verified cached version.
         // The actual version resolution happens in the registry client;
         // here we just check if we already have any matching version.
         let entries = std::fs::read_dir(&provider_dir)?;
-        let mut versions: Vec<(String, PathBuf)> = Vec::new();
+        let mut versions: Vec<String> = Vec::new();
 
         for entry in entries {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let version = entry.file_name().to_string_lossy().to_string();
-                if let Some(binary) = find_binary_in_dir(&entry.path()) {
-                    versions.push((version, binary));
-                }
+            if entry.file_type()?.is_dir() && entry.path().join(VERIFIED_MARKER).is_file() {
+                versions.push(entry.file_name().to_string_lossy().to_string());
             }
         }
 
-        if versions.is_empty() {
-            return Ok(None);
+        // Latest version first
+        versions.sort_by(|a, b| compare_versions(b, a));
+        match versions.first() {
+            Some(v) => self.find_exact(namespace, provider_type, v),
+            None => Ok(None),
         }
-
-        // Sort by version descending and return the latest
-        versions.sort_by(|a, b| compare_versions(&b.0, &a.0));
-        Ok(Some(versions[0].1.clone()))
     }
 
     /// Find a cached provider binary for an exact version.
+    ///
+    /// Only binaries whose zip was verified at install time count (see [`VERIFIED_MARKER`]);
+    /// unverified ones return `None` so they get re-downloaded and verified. If the lock file
+    /// pins hashes for this version, the recorded hash must be among them.
     pub fn find_exact(
         &self,
         namespace: &str,
@@ -93,12 +116,39 @@ impl ProviderCache {
         version: &str,
     ) -> Result<Option<PathBuf>> {
         let version_dir = self.version_dir(namespace, provider_type, version);
-
-        if !version_dir.exists() {
+        let Some(binary) = find_binary_in_dir(&version_dir) else {
             return Ok(None);
+        };
+
+        let marker = version_dir.join(VERIFIED_MARKER);
+        let hash = match std::fs::read_to_string(&marker) {
+            Ok(s) => s.trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!(
+                    "Cached provider {} has no verification record; re-downloading",
+                    binary.display()
+                );
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read {}", marker.display()))
+            }
+        };
+        if !hash.starts_with("zh:") {
+            bail!("Corrupt verification record {}", marker.display());
         }
 
-        Ok(find_binary_in_dir(&version_dir))
+        let address = provider_address("registry.terraform.io", namespace, provider_type);
+        LockFile::load(&self.lock_file)?
+            .verify(&address, version, &[hash])
+            .with_context(|| {
+                format!(
+                    "Cached provider in {} does not match the lock file; delete that directory to re-download",
+                    version_dir.display()
+                )
+            })?;
+
+        Ok(Some(binary))
     }
 
     /// List all cached providers.

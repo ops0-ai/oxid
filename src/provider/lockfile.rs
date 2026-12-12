@@ -1,0 +1,166 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+
+/// Terraform-compatible dependency lock file, read from and written to the working directory.
+pub const LOCK_FILE_NAME: &str = ".terraform.lock.hcl";
+
+/// One `provider "<address>" { ... }` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockedProvider {
+    pub version: String,
+    pub constraints: Option<String>,
+    /// `zh:` (zip sha256) and/or `h1:` (Terraform dirhash) hashes, sorted and deduplicated.
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockFile {
+    /// Keyed by fully qualified provider address, e.g. `registry.terraform.io/hashicorp/aws`.
+    pub providers: BTreeMap<String, LockedProvider>,
+}
+
+/// Fully qualified, lowercase provider address as Terraform writes it.
+pub fn provider_address(host: &str, namespace: &str, provider_type: &str) -> String {
+    format!("{}/{}/{}", host, namespace, provider_type).to_lowercase()
+}
+
+impl LockFile {
+    /// Load the lock file, or an empty one if it does not exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                Self::parse(&text).with_context(|| format!("Invalid lock file {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("Failed to read {}", path.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let body = hcl::parse(text).context("Failed to parse lock file HCL")?;
+        let mut providers = BTreeMap::new();
+
+        for block in body.blocks() {
+            if block.identifier() != "provider" {
+                continue;
+            }
+            let address = match block.labels() {
+                [label] => label.as_str().to_lowercase(),
+                _ => bail!("provider block in lock file must have exactly one label"),
+            };
+
+            let mut entry = LockedProvider::default();
+            for attr in block.body().attributes() {
+                match (attr.key(), attr.expr()) {
+                    ("version", hcl::Expression::String(s)) => entry.version = s.clone(),
+                    ("constraints", hcl::Expression::String(s)) => {
+                        entry.constraints = Some(s.clone())
+                    }
+                    ("hashes", hcl::Expression::Array(items)) => {
+                        for item in items {
+                            match item {
+                                hcl::Expression::String(s) => entry.hashes.push(s.clone()),
+                                _ => bail!("hashes for '{}' must be strings", address),
+                            }
+                        }
+                    }
+                    ("version" | "constraints" | "hashes", _) => {
+                        bail!(
+                            "attribute '{}' for '{}' has wrong type",
+                            attr.key(),
+                            address
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            if entry.version.is_empty() {
+                bail!("provider '{}' in lock file has no version", address);
+            }
+            entry.hashes.sort();
+            entry.hashes.dedup();
+            providers.insert(address, entry);
+        }
+
+        Ok(Self { providers })
+    }
+
+    pub fn to_hcl_string(&self) -> String {
+        let mut out = String::from(
+            "# This file is maintained automatically by \"oxid init\".\n# Manual edits may be lost in future updates.\n",
+        );
+        for (address, p) in &self.providers {
+            out.push_str(&format!("\nprovider {} {{\n", quote(address)));
+            out.push_str(&format!("  version     = {}\n", quote(&p.version)));
+            if let Some(c) = &p.constraints {
+                out.push_str(&format!("  constraints = {}\n", quote(c)));
+            }
+            out.push_str("  hashes = [\n");
+            for h in &p.hashes {
+                out.push_str(&format!("    {},\n", quote(h)));
+            }
+            out.push_str("  ]\n}\n");
+        }
+        out
+    }
+
+    /// Atomically write the lock file (temp file + rename).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let tmp = path.with_extension("hcl.tmp");
+        std::fs::write(&tmp, self.to_hcl_string())
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("Failed to write {}", path.display()))
+    }
+
+    /// Refuse if the lock file pins hashes for this provider version and none of `hashes` match.
+    /// A different locked version is not an error here: the caller is upgrading and re-records it.
+    pub fn verify(&self, address: &str, version: &str, hashes: &[String]) -> Result<()> {
+        let Some(locked) = self.providers.get(address) else {
+            return Ok(());
+        };
+        if locked.version != version || locked.hashes.is_empty() {
+            return Ok(());
+        }
+        if hashes.iter().any(|h| locked.hashes.contains(h)) {
+            return Ok(());
+        }
+        bail!(
+            "Provider {} v{} does not match any checksum in {} (got {}). \
+             The package may have been tampered with; if you changed it intentionally, \
+             remove its entry from the lock file and run init again.",
+            address,
+            version,
+            LOCK_FILE_NAME,
+            hashes.join(", ")
+        )
+    }
+
+    /// Record hashes for a provider version, keeping existing hashes if the version is unchanged
+    /// (e.g. `h1:` entries written by Terraform) and keeping any recorded constraints.
+    pub fn record(
+        &mut self,
+        address: &str,
+        version: &str,
+        hashes: impl IntoIterator<Item = String>,
+    ) {
+        let entry = self.providers.entry(address.to_lowercase()).or_default();
+        if entry.version != version {
+            entry.version = version.to_string();
+            entry.hashes.clear();
+        }
+        entry.hashes.extend(hashes);
+        entry.hashes.sort();
+        entry.hashes.dedup();
+    }
+}
+
+fn quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "$${")
+        .replace("%{", "%%{");
+    format!("\"{}\"", escaped)
+}

@@ -1,7 +1,16 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use colored::Colorize;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::cache::VERIFIED_MARKER;
+use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
+
+/// Only this exact env var (set to "1") skips GPG verification of provider checksums.
+pub const SKIP_SIGNATURE_ENV: &str = "OXID_INSECURE_SKIP_PROVIDER_SIGNATURE";
 
 /// Information about a provider resolved from the registry.
 #[derive(Debug, Clone)]
@@ -15,6 +24,10 @@ pub struct ProviderSource {
     pub shasum: String,
     pub filename: String,
     pub protocols: Vec<String>,
+    pub shasums_url: String,
+    pub shasums_signature_url: String,
+    /// ASCII-armored OpenPGP public keys trusted to sign the SHA256SUMS file.
+    pub signing_keys: Vec<String>,
 }
 
 /// Response from the registry versions API.
@@ -47,6 +60,20 @@ struct DownloadResponse {
     download_url: String,
     shasum: String,
     protocols: Vec<String>,
+    shasums_url: String,
+    shasums_signature_url: String,
+    signing_keys: SigningKeys,
+}
+
+#[derive(Debug, Deserialize)]
+struct SigningKeys {
+    #[serde(default)]
+    gpg_public_keys: Vec<GpgPublicKey>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GpgPublicKey {
+    ascii_armor: String,
 }
 
 /// The OpenTofu/Terraform provider registry client.
@@ -55,14 +82,12 @@ struct DownloadResponse {
 pub struct RegistryClient {
     http: reqwest::Client,
     base_url: String,
+    lock_file: PathBuf,
 }
 
 impl Default for RegistryClient {
     fn default() -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            base_url: "https://registry.terraform.io".to_string(),
-        }
+        Self::with_base_url("https://registry.terraform.io")
     }
 }
 
@@ -75,7 +100,21 @@ impl RegistryClient {
         Self {
             http: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
+            lock_file: PathBuf::from(LOCK_FILE_NAME),
         }
+    }
+
+    /// Use a lock file other than `./.terraform.lock.hcl`.
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.lock_file = path;
+        self
+    }
+
+    /// Registry hostname used in lock file addresses (e.g. `registry.terraform.io`).
+    fn host(&self) -> &str {
+        self.base_url
+            .split_once("://")
+            .map_or(self.base_url.as_str(), |(_, rest)| rest)
     }
 
     /// Parse a provider source string like "hashicorp/aws" or "registry.terraform.io/hashicorp/aws".
@@ -127,9 +166,11 @@ impl RegistryClient {
             .await
             .context("Failed to parse registry response")?;
 
+        // Versions become cache directory names: drop anything that could escape the cache dir.
         Ok(resp
             .versions
             .into_iter()
+            .filter(|v| is_safe_version(&v.version))
             .map(|v| (v.version, v.protocols))
             .collect())
     }
@@ -298,7 +339,31 @@ impl RegistryClient {
             shasum: resp.shasum,
             filename: resp.filename,
             protocols: resp.protocols,
+            shasums_url: resp.shasums_url,
+            shasums_signature_url: resp.shasums_signature_url,
+            signing_keys: resp
+                .signing_keys
+                .gpg_public_keys
+                .into_iter()
+                .map(|k| k.ascii_armor)
+                .collect(),
         })
+    }
+
+    async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to download {} from {}", what, url))?
+            .error_for_status()
+            .with_context(|| format!("Failed to download {} from {}", what, url))?;
+        Ok(resp
+            .bytes()
+            .await
+            .with_context(|| format!("Failed to read {} from {}", what, url))?
+            .to_vec())
     }
 
     /// Download a provider binary to the specified directory.
@@ -308,35 +373,195 @@ impl RegistryClient {
         source: &ProviderSource,
         dest_dir: &Path,
     ) -> Result<PathBuf> {
-        std::fs::create_dir_all(dest_dir)?;
+        let label = format!(
+            "{}/{} v{}",
+            source.namespace, source.provider_type, source.version
+        );
+        if !is_safe_version(&source.version) {
+            bail!("Refusing provider {}: invalid version string", label);
+        }
 
-        let archive_path = dest_dir.join(&source.filename);
+        // Everything is verified in memory before a single byte touches the cache.
+        let zip_bytes = self.fetch(&source.download_url, "provider archive").await?;
+        let sums_bytes = self.fetch(&source.shasums_url, "SHA256SUMS").await?;
 
-        // Download the archive
-        let resp = self
-            .http
-            .get(&source.download_url)
-            .send()
-            .await
-            .context("Failed to download provider archive")?;
+        if std::env::var(SKIP_SIGNATURE_ENV).as_deref() == Ok("1") {
+            eprintln!(
+                "{}",
+                format!(
+                    "WARNING: {}=1 is set. The GPG signature of {} is NOT being verified; \
+                     a compromised registry or mirror could serve you a malicious provider.",
+                    SKIP_SIGNATURE_ENV, label
+                )
+                .red()
+                .bold()
+            );
+        } else {
+            let sig_bytes = self
+                .fetch(&source.shasums_signature_url, "SHA256SUMS signature")
+                .await?;
+            verify_detached_signature(&sums_bytes, &sig_bytes, &source.signing_keys).with_context(
+                || format!("Refusing provider {}: bad SHA256SUMS signature", label),
+            )?;
+        }
 
-        let bytes = resp.bytes().await?;
-        std::fs::write(&archive_path, &bytes)?;
+        let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS is not UTF-8")?;
+        let sums = parse_sha256sums(sums_text)?;
+        let digest = verify_archive_checksum(&zip_bytes, &source.shasum, &sums, &source.filename)
+            .with_context(|| format!("Refusing provider {}", label))?;
+        let zh = format!("zh:{}", digest);
 
-        // Extract the archive (zip format for terraform providers)
-        let binary_path = extract_provider_archive(&archive_path, dest_dir)?;
+        let address = provider_address(self.host(), &source.namespace, &source.provider_type);
+        LockFile::load(&self.lock_file)?.verify(
+            &address,
+            &source.version,
+            std::slice::from_ref(&zh),
+        )?;
 
-        // Clean up the archive
-        let _ = std::fs::remove_file(&archive_path);
+        // Stale marker from an earlier install must not vouch for this extraction.
+        std::fs::create_dir_all(dest_dir)
+            .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
+        let marker = dest_dir.join(VERIFIED_MARKER);
+        if marker.exists() {
+            std::fs::remove_file(&marker)
+                .with_context(|| format!("Failed to remove {}", marker.display()))?;
+        }
+        let binary_path = extract_provider_archive(&zip_bytes, dest_dir)?;
+        std::fs::write(&marker, format!("{}\n", zh))
+            .with_context(|| format!("Failed to write {}", marker.display()))?;
+
+        // Lock every platform's zip hash (from the signed SHA256SUMS), like `terraform init`.
+        let prefix = format!(
+            "terraform-provider-{}_{}_",
+            source.provider_type, source.version
+        );
+        let all_platforms = sums
+            .iter()
+            .filter(|(name, _)| name.starts_with(&prefix) && name.ends_with(".zip"))
+            .map(|(_, hash)| format!("zh:{}", hash));
+
+        // Providers download concurrently: serialize the read-modify-write so no entry is lost.
+        // No `.await` happens while this is held.
+        static LOCK_FILE_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK_FILE_UPDATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut lock = LockFile::load(&self.lock_file)?;
+        lock.verify(&address, &source.version, std::slice::from_ref(&zh))?;
+        lock.record(
+            &address,
+            &source.version,
+            all_platforms.chain(std::iter::once(zh)),
+        );
+        lock.save(&self.lock_file)?;
 
         Ok(binary_path)
     }
 }
 
-/// Extract a provider binary from a zip archive.
-fn extract_provider_archive(archive_path: &Path, dest_dir: &Path) -> Result<PathBuf> {
-    let file = std::fs::File::open(archive_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+/// Version strings from the registry are used as directory names: allow only semver characters.
+fn is_safe_version(v: &str) -> bool {
+    !v.is_empty()
+        && !v.starts_with('.')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Parse a `SHA256SUMS` file (`<hex>  <filename>` per line) into filename -> lowercase hex.
+pub fn parse_sha256sums(text: &str) -> Result<HashMap<String, String>> {
+    let mut sums = HashMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (hash, name) = line
+            .split_once(char::is_whitespace)
+            .with_context(|| format!("SHA256SUMS line {} is malformed", i + 1))?;
+        // `sha256sum` marks binary mode with a leading '*'.
+        let name = name.trim_start().trim_start_matches('*');
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) || name.is_empty() {
+            bail!("SHA256SUMS line {} is malformed", i + 1);
+        }
+        sums.insert(name.to_string(), hash.to_ascii_lowercase());
+    }
+    Ok(sums)
+}
+
+/// Check the archive against both the registry's `shasum` and its `SHA256SUMS` entry.
+/// Returns the verified lowercase hex digest.
+pub fn verify_archive_checksum(
+    archive: &[u8],
+    registry_shasum: &str,
+    sums: &HashMap<String, String>,
+    filename: &str,
+) -> Result<String> {
+    let actual = sha256_hex(archive);
+    if !actual.eq_ignore_ascii_case(registry_shasum.trim()) {
+        bail!(
+            "checksum mismatch: registry says {}, downloaded archive is {}",
+            registry_shasum,
+            actual
+        );
+    }
+    let listed = sums
+        .get(filename)
+        .with_context(|| format!("{} is not listed in SHA256SUMS", filename))?;
+    if *listed != actual {
+        bail!(
+            "checksum mismatch: SHA256SUMS says {}, downloaded archive is {}",
+            listed,
+            actual
+        );
+    }
+    Ok(actual)
+}
+
+/// Verify a detached OpenPGP signature (binary or armored) over `data` against any of the
+/// ASCII-armored public keys (primary key or a properly bound subkey).
+pub fn verify_detached_signature(
+    data: &[u8],
+    signature: &[u8],
+    armored_keys: &[String],
+) -> Result<()> {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+
+    if armored_keys.is_empty() {
+        bail!("registry returned no signing keys");
+    }
+    let sig = if signature.starts_with(b"-----BEGIN") {
+        DetachedSignature::from_armor_single(signature)
+            .map(|(s, _)| s)
+            .context("Failed to parse armored signature")?
+    } else {
+        DetachedSignature::from_bytes(signature).context("Failed to parse signature")?
+    };
+
+    for armor in armored_keys {
+        let (key, _) =
+            SignedPublicKey::from_string(armor).context("Failed to parse registry signing key")?;
+        if sig.verify(&key.primary_key, data).is_ok() {
+            return Ok(());
+        }
+        for sub in &key.public_subkeys {
+            if sub.verify_bindings(&key.primary_key).is_ok() && sig.verify(&sub.key, data).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    bail!("signature does not verify against any registry signing key")
+}
+
+/// Extract provider binaries from an in-memory zip into `dest_dir`.
+/// Only plain file names are accepted, so entries like `../x` or `a/b` cannot escape (zip-slip).
+pub fn extract_provider_archive(archive: &[u8], dest_dir: &Path) -> Result<PathBuf> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .context("Provider archive is not a valid zip")?;
 
     let mut binary_path = None;
 
@@ -346,9 +571,14 @@ fn extract_provider_archive(archive_path: &Path, dest_dir: &Path) -> Result<Path
 
         // Provider binaries are named terraform-provider-<type>_v<version>
         if name.starts_with("terraform-provider-") {
+            if !entry.is_file() || name.contains(['/', '\\']) {
+                bail!("Refusing provider archive: unsafe entry name '{}'", name);
+            }
             let out_path = dest_dir.join(&name);
-            let mut outfile = std::fs::File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut outfile)?;
+            let mut outfile = std::fs::File::create(&out_path)
+                .with_context(|| format!("Failed to create {}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut outfile)
+                .with_context(|| format!("Failed to extract {}", name))?;
 
             // Make executable on Unix
             #[cfg(unix)]
