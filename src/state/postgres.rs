@@ -552,10 +552,14 @@ impl StateBackend for PostgresBackend {
         let now = Self::now_dt();
 
         // Clean expired locks
-        sqlx::query("DELETE FROM resource_locks WHERE expires_at IS NOT NULL AND expires_at < $1")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM resource_locks
+             WHERE workspace_id = $1 AND expires_at IS NOT NULL AND expires_at < $2",
+        )
+        .bind(workspace_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
 
         let row = sqlx::query(
             "SELECT resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info
@@ -733,6 +737,7 @@ impl StateBackend for PostgresBackend {
     ) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let key = derive_encryption_key();
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
              VALUES ($1, $2, $3, $4,
@@ -749,9 +754,11 @@ impl StateBackend for PostgresBackend {
         .bind(value)
         .bind(sensitive)
         .bind(&key)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        bump_serial(&self.pool, workspace_id).await
+        bump_serial(&mut *tx, workspace_id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_output(
@@ -832,11 +839,14 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2")
             .bind(workspace_id)
             .bind(module_path)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        bump_serial(&mut *tx, workspace_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 

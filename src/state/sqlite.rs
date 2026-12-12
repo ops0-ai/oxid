@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -383,8 +384,9 @@ impl StateBackend for SqliteBackend {
 
         // Clean expired locks
         conn.execute(
-            "DELETE FROM resource_locks WHERE expires_at IS NOT NULL AND expires_at < ?1",
-            params![now],
+            "DELETE FROM resource_locks
+             WHERE workspace_id = ?1 AND expires_at IS NOT NULL AND expires_at < ?2",
+            params![workspace_id, now],
         )?;
 
         let mut stmt = conn.prepare(
@@ -566,7 +568,8 @@ impl StateBackend for SqliteBackend {
         sensitive: bool,
     ) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         conn.execute(
             "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -575,6 +578,7 @@ impl StateBackend for SqliteBackend {
             params![id, workspace_id, module_path, name, value, sensitive as i32],
         )?;
         bump_serial(&conn, workspace_id)?;
+        conn.commit()?;
         Ok(())
     }
 
@@ -646,11 +650,14 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         conn.execute(
             "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2",
             params![workspace_id, module_path],
         )?;
+        bump_serial(&conn, workspace_id)?;
+        conn.commit()?;
         Ok(())
     }
 
@@ -819,50 +826,18 @@ impl StateBackend for SqliteBackend {
 
     async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
-        let mut batch = rusqlite::Batch::new(&conn, sql);
-        let Some(mut stmt) = batch.next()? else {
-            anyhow::bail!("Empty query");
-        };
-        if batch.next()?.is_some() {
-            anyhow::bail!("Only a single statement is allowed");
-        }
-        if !stmt.readonly() {
-            anyhow::bail!("Only read-only queries are allowed");
-        }
-        let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-
-        let rows = stmt.query_map([], |row| {
-            let mut map = serde_json::Map::new();
-            for (i, col_name) in column_names.iter().enumerate() {
-                let value: rusqlite::Result<String> = row.get(i);
-                match value {
-                    Ok(v) => {
-                        // Try to parse as JSON first (for attributes_json etc.)
-                        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&v) {
-                            map.insert(col_name.clone(), json_val);
-                        } else {
-                            map.insert(col_name.clone(), serde_json::Value::String(v));
-                        }
-                    }
-                    Err(_) => {
-                        // Try as integer
-                        let int_val: rusqlite::Result<i64> = row.get(i);
-                        match int_val {
-                            Ok(i) => {
-                                map.insert(col_name.clone(), serde_json::json!(i));
-                            }
-                            Err(_) => {
-                                map.insert(col_name.clone(), serde_json::Value::Null);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(serde_json::Value::Object(map))
-        })?;
-
-        let result: Vec<serde_json::Value> = rows.filter_map(|r| r.ok()).collect();
-        Ok(result)
+        // Deny everything but reads at prepare time (blocks ATTACH, BEGIN, PRAGMA,
+        // DML, DDL); always removed before returning.
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select
+            | AuthAction::Read { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Recursive => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let result = query_read_only(&conn, sql);
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        result
     }
 
     // ─── Import ─────────────────────────────────────────────────────────────
@@ -880,7 +855,8 @@ impl StateBackend for SqliteBackend {
         let mut history_entries: Vec<(String, String)> = Vec::new();
 
         {
-            let conn = self.conn.lock().unwrap();
+            let mut guard = self.conn.lock().unwrap();
+            let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             for tf_resource in &state.resources {
                 for (idx, instance) in tf_resource.instances.iter().enumerate() {
@@ -961,6 +937,7 @@ impl StateBackend for SqliteBackend {
                 );
             }
             bump_serial(&conn, workspace_id)?;
+            conn.commit()?;
         } // drop conn lock
 
         // Record history entries (after conn is dropped)
@@ -989,7 +966,8 @@ impl StateBackend for SqliteBackend {
         let mut history_entries: Vec<(String, String, String)> = Vec::new();
 
         {
-            let conn = self.conn.lock().unwrap();
+            let mut guard = self.conn.lock().unwrap();
+            let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             for tf_resource in &state.resources {
                 for (idx, instance) in tf_resource.instances.iter().enumerate() {
@@ -1093,6 +1071,7 @@ impl StateBackend for SqliteBackend {
             );
             }
             bump_serial(&conn, workspace_id)?;
+            conn.commit()?;
         } // drop conn before await
 
         // Record history entries (after conn is dropped)
@@ -1161,6 +1140,53 @@ impl StateBackend for SqliteBackend {
 }
 
 // ─── Helper functions ───────────────────────────────────────────────────────
+
+fn query_read_only(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value>> {
+    let mut batch = rusqlite::Batch::new(conn, sql);
+    let Some(mut stmt) = batch.next()? else {
+        anyhow::bail!("Empty query");
+    };
+    if batch.next()?.is_some() {
+        anyhow::bail!("Only a single statement is allowed");
+    }
+    if !stmt.readonly() {
+        anyhow::bail!("Only read-only queries are allowed");
+    }
+    let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+
+    let rows = stmt.query_map([], |row| {
+        let mut map = serde_json::Map::new();
+        for (i, col_name) in column_names.iter().enumerate() {
+            let value: rusqlite::Result<String> = row.get(i);
+            match value {
+                Ok(v) => {
+                    // Try to parse as JSON first (for attributes_json etc.)
+                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&v) {
+                        map.insert(col_name.clone(), json_val);
+                    } else {
+                        map.insert(col_name.clone(), serde_json::Value::String(v));
+                    }
+                }
+                Err(_) => {
+                    // Try as integer
+                    let int_val: rusqlite::Result<i64> = row.get(i);
+                    match int_val {
+                        Ok(i) => {
+                            map.insert(col_name.clone(), serde_json::json!(i));
+                        }
+                        Err(_) => {
+                            map.insert(col_name.clone(), serde_json::Value::Null);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(serde_json::Value::Object(map))
+    })?;
+
+    let result: Vec<serde_json::Value> = rows.filter_map(|r| r.ok()).collect();
+    Ok(result)
+}
 
 fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
     let sensitive_json: String = row.get(11).unwrap_or_default();

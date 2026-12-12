@@ -162,7 +162,8 @@ pub const PG_V2_SQL: &str = "
 ALTER TABLE resources ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS lineage TEXT;
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS serial BIGINT NOT NULL DEFAULT 0;
-UPDATE workspaces SET lineage = gen_random_uuid()::text WHERE lineage IS NULL;
+UPDATE workspaces SET lineage = md5(random()::text || clock_timestamp()::text || id)::uuid::text
+    WHERE lineage IS NULL;
 CREATE INDEX IF NOT EXISTS idx_resource_locks_workspace ON resource_locks(workspace_id)
 ";
 

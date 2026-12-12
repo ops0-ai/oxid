@@ -206,7 +206,24 @@ async fn sqlite_locks() {
 
 #[tokio::test]
 async fn sqlite_query_read_only() {
-    check_query_read_only(&sqlite().await, "ws").await;
+    let b = sqlite().await;
+    check_query_read_only(&b, "ws").await;
+    // stmt_readonly() alone would let these through.
+    let dir = TempDir::new().unwrap();
+    let attach = format!(
+        "ATTACH DATABASE '{}' AS x",
+        dir.path().join("x.db").display()
+    );
+    for sql in [attach.as_str(), "BEGIN", "PRAGMA journal_mode=DELETE"] {
+        assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
+    }
+    assert!(!dir.path().join("x.db").exists());
+    // The authorizer is removed afterwards: normal writes still work.
+    let ws = b.get_workspace("ws").await.unwrap().unwrap();
+    b.set_output(&ws.id, "", "o", "1", false).await.unwrap();
+    b.clear_outputs(&ws.id, "").await.unwrap();
+    let after = b.get_workspace("ws").await.unwrap().unwrap();
+    assert_eq!(after.serial, ws.serial + 2);
 }
 
 /// v0.4.4's `initialize()` ran exactly these statements (schema.rs is unchanged
