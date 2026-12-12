@@ -14,6 +14,9 @@
 #   GCP_PROJECT       default ops0-470113
 #   E2E_PROVIDER_CACHE  shared .oxid/providers dir (default ~/.cache/oxid-e2e/providers)
 #   E2E_REPORT        also write the markdown report to this file
+#   E2E_SKIP_DESTROY=1  skip the destroy step (e.g. where policy forbids running it); the
+#                     CLI fallback below still removes everything, and the verdict covers
+#                     the other steps
 #
 # Every case cleans up even on failure: `oxid destroy`, then a CLI fallback
 # (aws / gcloud / docker), then a final sweep that lists anything left behind.
@@ -408,7 +411,9 @@ run_case() {
     plan=$(step "$c" "$dir" plan plan)
     apply=$(step "$c" "$dir" apply apply --auto-approve)
     [ "$apply" = PASS ] && noop=$(step "$c" "$dir" noop plan)
-    if [ "$apply" = PASS ]; then
+    if [ "${E2E_SKIP_DESTROY:-}" = 1 ]; then
+      destroy=skipped
+    elif [ "$apply" = PASS ]; then
       destroy=$(step "$c" "$dir" destroy destroy --auto-approve)
     else  # still destroy whatever a partial apply created, without the "touched" check
       destroy=$(step "$c" "$dir" cleanup destroy --auto-approve)
@@ -425,7 +430,7 @@ run_case() {
     local) [ -e "$dir/hello.txt" ] && leftover=yes ;;
     archive) [ -e "$dir/sum.txt" ] && leftover=yes ;;
   esac
-  if [ -n "$leftover" ]; then
+  if [ -n "$leftover" ] && [ "$destroy" != skipped ]; then
     destroy="$destroy (LEFTOVER)"
     echo "### $c: resource still present after oxid destroy" >> "$ERRORS"
   fi
@@ -433,7 +438,7 @@ run_case() {
 
   local verdict=PASS
   for s in "$init" "$plan" "$apply" "$noop" "$destroy"; do
-    [ "$s" = PASS ] || verdict=FAIL
+    [ "$s" = PASS ] || [ "$s" = skipped ] || verdict=FAIL
   done
   record "$c|$init|$plan|$apply|$noop|$destroy|$verdict"
 }

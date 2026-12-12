@@ -131,13 +131,16 @@ impl LockFile {
         Ok(())
     }
 
-    /// Refuse if the lock file pins hashes for this provider version and none of `hashes` match.
-    /// A different locked version is not an error here: the caller is upgrading and re-records it.
+    /// Refuse if the lock file pins another version of this provider (changing it needs
+    /// `oxid init -upgrade`), or pins hashes for this version and none of `hashes` match.
     pub fn verify(&self, address: &str, version: &str, hashes: &[String]) -> Result<()> {
         let Some(locked) = self.providers.get(address) else {
             return Ok(());
         };
-        if locked.version != version || locked.hashes.is_empty() {
+        if locked.version != version {
+            return Err(upgrade_required(address, &locked.version, version));
+        }
+        if locked.hashes.is_empty() {
             return Ok(());
         }
         if hashes.iter().any(|h| locked.hashes.contains(h)) {
@@ -171,6 +174,19 @@ impl LockFile {
         entry.hashes.sort();
         entry.hashes.dedup();
     }
+}
+
+/// The error for a configuration that needs a version other than the locked one (`wanted` is a
+/// version or a description of the constraint), as `terraform init` reports it.
+pub fn upgrade_required(address: &str, locked: &str, wanted: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} locks {} to version {}, but {} is required. Run `oxid init -upgrade` to allow \
+         selecting a new version and update the lock file.",
+        LOCK_FILE_NAME,
+        address,
+        locked,
+        wanted
+    )
 }
 
 fn quote(s: &str) -> String {

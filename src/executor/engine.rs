@@ -66,6 +66,10 @@ pub struct PlannedChange {
     /// Count index (0, 1, ...) or for_each key for indexed resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
+    /// Top-level attributes shown as "(sensitive value)": marked sensitive by the provider
+    /// schema, or showing the value of a `sensitive` variable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensitive_attrs: Vec<String>,
 }
 
 /// A planned output change.
@@ -74,6 +78,12 @@ pub struct PlannedOutput {
     pub name: String,
     pub action: ResourceAction,
     pub value_known: bool,
+    /// The value, when known at plan time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    /// `sensitive = true`, or the value shows a `sensitive` variable: never displayed.
+    #[serde(default)]
+    pub sensitive: bool,
 }
 
 /// Summary of a plan operation.
@@ -99,12 +109,13 @@ impl std::fmt::Display for PlanSummary {
         if self.creates == 0 && self.updates == 0 && self.deletes == 0 && self.replaces == 0 {
             write!(f, "No changes.")
         } else {
+            // A replacement both adds and destroys, as Terraform counts it.
             write!(
                 f,
                 "Plan: {} to add, {} to change, {} to destroy.",
-                self.creates,
-                self.updates + self.replaces,
-                self.deletes
+                self.creates + self.replaces,
+                self.updates,
+                self.deletes + self.replaces
             )
         }
     }
@@ -207,8 +218,13 @@ impl ResourceEngine {
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
-        // Ensure all providers are started and configured
-        self.initialize_providers(workspace).await?;
+        // Start and configure all providers (verifying their packages) while state loads.
+        let filter = crate::state::models::ResourceFilter::default();
+        let (initialized, rows) = tokio::join!(
+            self.initialize_providers(workspace),
+            backend.list_resources(workspace_id, &filter)
+        );
+        initialized?;
 
         // Build target filter: targeted resources + all transitive dependencies
         let target_indices: Option<std::collections::HashSet<petgraph::graph::NodeIndex>> =
@@ -221,7 +237,12 @@ impl ResourceEngine {
                     let addr = graph[idx].address();
                     let base = graph[idx].base_address();
                     if targets.iter().any(|t| addr == t || base == t) {
-                        collect_dependencies(&graph, idx, &mut included);
+                        collect_reachable(
+                            &graph,
+                            idx,
+                            petgraph::Direction::Incoming,
+                            &mut included,
+                        );
                     }
                 }
                 if included.is_empty() {
@@ -239,13 +260,7 @@ impl ResourceEngine {
         // map so cross-resource references resolve.
         let resource_states = Arc::new(DashMap::new());
         let mut prior_states = HashMap::new();
-        for res in backend
-            .list_resources(
-                workspace_id,
-                &crate::state::models::ResourceFilter::default(),
-            )
-            .await?
-        {
+        for res in rows? {
             let stored = StoredInstance::from_row(&res)?;
             resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address, stored);
@@ -311,6 +326,7 @@ impl ResourceEngine {
         let mut planned = std::mem::take(&mut *lock(&planner.changes));
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
+        let secrets = sensitive_values(workspace, &var_defaults);
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
                 changes.push(change);
@@ -326,24 +342,54 @@ impl ResourceEngine {
                     }
                 }
                 // Evaluate now so a broken output fails the plan, not the apply.
-                let mut value_known = false;
-                if !destroy {
-                    if let Some(out) = workspace.outputs.iter().find(|o| &o.name == name) {
+                let (mut value, mut sensitive) = (None, false);
+                if let Some(out) = workspace.outputs.iter().find(|o| &o.name == name) {
+                    sensitive = out.sensitive;
+                    if !destroy {
                         let ctx = EvalContext::with_states(
                             var_defaults.clone(),
                             Arc::clone(&planner.resource_states),
                         )
                         .with_scope(Arc::clone(&planner.scope));
-                        let value = eval_expression(&out.value, &ctx)
+                        let v = eval_expression(&out.value, &ctx)
                             .with_context(|| format!("in output \"{name}\""))?;
-                        value_known = !crate::executor::unknown::contains_unknown(&value);
+                        sensitive |= reveals(&v, &secrets);
+                        value = Some(v).filter(|v| !contains_unknown(v));
                     }
                 }
                 outputs.push(PlannedOutput {
                     name: name.clone(),
                     action: ResourceAction::Create,
-                    value_known,
+                    value_known: value.is_some(),
+                    value,
+                    sensitive,
                 });
+            }
+        }
+
+        for change in &mut changes {
+            let schema = if change.address.starts_with("data.") {
+                self.provider_manager
+                    .get_data_source_schema(&change.provider_source, &change.resource_type)
+                    .await
+            } else {
+                self.provider_manager
+                    .get_resource_schema(&change.provider_source, &change.resource_type)
+                    .await
+            };
+            change.sensitive_attrs =
+                sensitive_attrs(change, schema.ok().flatten().as_deref(), &secrets);
+        }
+        // An output showing a masked attribute's value is masked too.
+        let mut hidden = secrets.clone();
+        for c in &changes {
+            for state in [&c.planned_state, &c.prior_state].into_iter().flatten() {
+                masked_strings(&c.sensitive_attrs, state, &mut hidden);
+            }
+        }
+        for o in &mut outputs {
+            if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
+                o.sensitive = true;
             }
         }
 
@@ -692,6 +738,11 @@ impl ResourceEngine {
                             resource_state.private = apply_result.private_data.clone();
                             resource_state.schema_version =
                                 schema.as_deref().and_then(schema_version_of);
+                            // `oxid state show` masks these.
+                            resource_state.sensitive_attrs = schema
+                                .as_deref()
+                                .map(schema_sensitive_keys)
+                                .unwrap_or_default();
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -856,7 +907,11 @@ impl ResourceEngine {
                 .find(|c| c.address == r.address)
                 .map(|c| &c.action)
             {
-                Some(ResourceAction::Create) | Some(ResourceAction::Replace) => added += 1,
+                Some(ResourceAction::Create) => added += 1,
+                Some(ResourceAction::Replace) => {
+                    added += 1;
+                    destroyed += 1;
+                }
                 Some(ResourceAction::Update) => changed += 1,
                 Some(ResourceAction::Delete) => destroyed += 1,
                 _ => {}
@@ -886,12 +941,14 @@ impl ResourceEngine {
         })
     }
 
-    /// Destroy resources in reverse dependency order.
+    /// Destroy resources in reverse dependency order: all of them, or with `targets` the
+    /// targets and their dependents (see [`destroy_addresses`]).
     pub async fn destroy(
         &self,
         workspace: &WorkspaceConfig,
         backend: Arc<dyn StateBackend>,
         workspace_id: &str,
+        targets: &[String],
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
@@ -914,13 +971,18 @@ impl ResourceEngine {
             resource_states.insert(res.address.clone(), stored.state.clone());
             stored_states.insert(res.address, stored);
         }
+        let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
+            destroy_addresses(workspace, targets, &stored_states.keys().cloned().collect())?
+                .into_iter()
+                .collect(),
+        );
         let stored_states = Arc::new(stored_states);
         for idx in graph.node_indices() {
             if let DagNode::Resource {
                 address, config, ..
             } = &graph[idx]
             {
-                if resource_states.contains_key(address) {
+                if to_destroy.contains(address) {
                     check_prevent_destroy(address, &ResourceAction::Delete, &config.lifecycle)?;
                 }
             }
@@ -952,6 +1014,7 @@ impl ResourceEngine {
 
         self.initialize_providers(workspace).await?;
 
+        let selected = Arc::clone(&to_destroy);
         let executor: NodeExecutor = Box::new(move |_idx: NodeIndex, node: DagNode| {
             let pm = Arc::clone(&pm);
             let ws_id = ws_id.clone();
@@ -960,6 +1023,7 @@ impl ResourceEngine {
             let scope = Arc::clone(&scope);
             let resource_states = Arc::clone(&resource_states);
             let stored_states = Arc::clone(&stored_states);
+            let to_destroy = Arc::clone(&selected);
 
             Box::pin(async move {
                 match node {
@@ -971,9 +1035,12 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
-                        // Current state, as loaded under the workspace lock
-                        let Some(stored) = stored_states.get(address) else {
-                            debug!(address = %address, "Resource not in state, skipping destroy");
+                        // Current state, as loaded under this run's locks
+                        let Some(stored) = stored_states
+                            .get(address)
+                            .filter(|_| to_destroy.contains(address))
+                        else {
+                            debug!(address = %address, "Not selected for destroy, skipping");
                             return Ok(None);
                         };
                         let eval_ctx =
@@ -1075,25 +1142,28 @@ impl ResourceEngine {
             })
         });
 
+        // Progress is shown only for what is destroyed.
+        let shown: Arc<HashMap<String, String>> = Arc::new(
+            to_destroy
+                .iter()
+                .map(|a| (a.clone(), ResourceAction::Delete.to_string()))
+                .collect(),
+        );
         let walker = DagWalker::new(self.parallelism);
         let start = std::time::Instant::now();
         let results = walker
-            .walk(
+            .walk_with_filter(
                 &reverse_graph,
                 Arc::new(executor),
                 crate::dag::walker::WalkMode::Destroy,
+                Some(shown),
             )
             .await?;
         let elapsed_secs = start.elapsed().as_secs();
 
-        // Count only actual resources (not outputs or data sources)
         let destroyed = results
             .iter()
-            .filter(|r| {
-                r.status == NodeStatus::Succeeded
-                    && r.address.contains('.')
-                    && !r.address.starts_with("data.")
-            })
+            .filter(|r| r.status == NodeStatus::Succeeded && to_destroy.contains(&r.address))
             .count();
         let failed = results
             .iter()
@@ -1118,10 +1188,10 @@ impl ResourceEngine {
 
     /// Start and configure every provider instance the workspace uses: one per `provider`
     /// block (aliases included) plus an unconfigured one for providers used without a block.
-    /// Binaries are installed one at a time (shared cache and lock file); instances then
-    /// start, load schemas and configure concurrently.
+    /// Instances install or re-verify their package (one at a time per provider), start, load
+    /// schemas and configure concurrently.
     pub async fn initialize_providers(&self, workspace: &WorkspaceConfig) -> Result<()> {
-        use crate::provider::manager::{instance_source, split_instance};
+        use crate::provider::manager::instance_source;
         use futures::{StreamExt, TryStreamExt};
 
         // Build variable defaults map for resolving var.xxx / local.xxx references
@@ -1208,14 +1278,9 @@ impl ResourceEngine {
             instances.push((source.clone(), version, source, serde_json::json!({})));
         }
 
-        for (instance, version, label, _) in &instances {
-            info!(provider = %label, version = %version, "Initializing provider");
-            pm.ensure_provider(split_instance(instance).0, version)
-                .await
-                .with_context(|| format!("Failed to initialize provider {}", label))?;
-        }
         futures::stream::iter(&instances)
             .map(|(instance, version, label, user_config)| async move {
+                info!(provider = %label, version = %version, "Initializing provider");
                 pm.start_provider(instance, version, |schema| {
                     build_full_provider_config(user_config, schema)
                         .with_context(|| format!("provider \"{}\": invalid configuration", label))
@@ -1309,6 +1374,9 @@ impl NodePlanner {
                     .await
                     .ok()
                     .flatten();
+                if let Some(ref s) = schema {
+                    check_config_against_schema(address, &user_config, s)?;
+                }
                 let pad = |v: &serde_json::Value| match schema {
                     Some(ref s) => build_full_resource_config(v, s),
                     None => v.clone(),
@@ -1452,6 +1520,7 @@ impl NodePlanner {
                     prior_private,
                     upgraded_schema_version,
                     index: resource_index_to_json(index.as_ref()),
+                    sensitive_attrs: Vec::new(),
                 }))
             }
             DagNode::DataSource {
@@ -1475,6 +1544,7 @@ impl NodePlanner {
                     prior_private: vec![],
                     upgraded_schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
+                    sensitive_attrs: Vec::new(),
                 };
 
                 // --refresh=false: skip data source cloud reads, use cached state
@@ -1499,6 +1569,14 @@ impl NodePlanner {
                 let user_config =
                     attributes_to_json(&config.attributes, &self.eval_ctx(index.as_ref()))
                         .with_context(|| format!("{}: invalid configuration", address))?;
+                let schema = pm
+                    .get_data_source_schema(provider_source, resource_type)
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(ref s) = schema {
+                    check_config_against_schema(address, &user_config, s)?;
+                }
 
                 // Config depends on values known only after apply: read during apply
                 if contains_unknown(&user_config) {
@@ -1514,12 +1592,9 @@ impl NodePlanner {
                 println!("{}: {}", address, "Reading...".cyan());
 
                 // Build full config with all schema attributes
-                let config_json = match pm
-                    .get_data_source_schema(provider_source, resource_type)
-                    .await
-                {
-                    Ok(Some(schema)) => build_full_resource_config(&user_config, &schema),
-                    _ => user_config.clone(),
+                let config_json = match schema {
+                    Some(ref schema) => build_full_resource_config(&user_config, schema),
+                    None => user_config.clone(),
                 };
 
                 let read_start = std::time::Instant::now();
@@ -1914,6 +1989,200 @@ fn build_full_provider_config(
     Ok(build_full_resource_config(user_config, provider_schema))
 }
 
+/// String values of `sensitive = true` variables: anything showing one is masked in output.
+pub fn sensitive_values(
+    workspace: &WorkspaceConfig,
+    var_values: &HashMap<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for var in workspace.variables.iter().filter(|v| v.sensitive) {
+        if let Some(v) = var_values.get(&var.name) {
+            strings(v, &mut out);
+        }
+    }
+    out
+}
+
+/// The string leaves of `v` (empty ones skipped).
+fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+        serde_json::Value::Object(m) => m.values().for_each(|i| strings(i, out)),
+        _ => {}
+    }
+}
+
+/// Add to `out` the values `state` holds under the masked top-level `keys`.
+pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<String>) {
+    for k in keys {
+        if let Some(v) = state.get(k) {
+            strings(v, out);
+        }
+    }
+}
+
+/// Whether `value` shows one of `secrets`: equal to it or, for secrets of 4+ characters,
+/// containing it.
+// shortcut: sensitivity is matched by string value, so a secret changed by a function on the
+// way (e.g. base64encode(var.secret)) or a sensitive number or bool is not masked; track
+// sensitive marks through evaluation (as Terraform does) if that is needed.
+pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
+    match value {
+        serde_json::Value::String(s) => secrets
+            .iter()
+            .any(|x| s == x || (x.len() >= 4 && s.contains(x.as_str()))),
+        serde_json::Value::Array(items) => items.iter().any(|v| reveals(v, secrets)),
+        serde_json::Value::Object(m) => m.values().any(|v| reveals(v, secrets)),
+        _ => false,
+    }
+}
+
+/// Top-level attributes of a change to mask: those the schema marks sensitive (a block or
+/// nested attribute with any sensitive part counts whole) and those showing a secret.
+fn sensitive_attrs(
+    change: &PlannedChange,
+    schema: Option<&serde_json::Value>,
+    secrets: &[String],
+) -> Vec<String> {
+    let mut keys = schema.map(schema_sensitive_keys).unwrap_or_default();
+    for state in [
+        &change.user_config,
+        &change.planned_state,
+        &change.prior_state,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (k, v) in state.as_object().into_iter().flatten() {
+            if reveals(v, secrets) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Top-level attributes a resource schema marks sensitive; a block or nested attribute with
+/// any sensitive part counts whole.
+pub fn schema_sensitive_keys(schema: &serde_json::Value) -> Vec<String> {
+    fn items<'a>(
+        block: &'a serde_json::Value,
+        key: &str,
+    ) -> impl Iterator<Item = &'a serde_json::Value> {
+        block
+            .get(key)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+    }
+    fn attr_sensitive(a: &serde_json::Value) -> bool {
+        a.get("sensitive").and_then(|v| v.as_bool()) == Some(true)
+            || a.get("nested_type").is_some_and(block_sensitive)
+    }
+    fn block_sensitive(block: &serde_json::Value) -> bool {
+        items(block, "attributes").any(attr_sensitive)
+            || items(block, "block_types").any(|bt| bt.get("block").is_some_and(block_sensitive))
+    }
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(block) = schema.get("block") {
+        for a in items(block, "attributes").filter(|a| attr_sensitive(a)) {
+            keys.extend(a.get("name").and_then(|n| n.as_str()).map(String::from));
+        }
+        for bt in items(block, "block_types") {
+            if bt.get("block").is_some_and(block_sensitive) {
+                keys.extend(
+                    bt.get("type_name")
+                        .and_then(|n| n.as_str())
+                        .map(String::from),
+                );
+            }
+        }
+    }
+    keys
+}
+
+/// Refuse arguments and nested blocks that the resource or data source schema does not define,
+/// as Terraform does ("Unsupported argument" / "Unsupported block type"). Meta-arguments
+/// (count, for_each, provider, depends_on, lifecycle) never reach the config map.
+pub fn check_config_against_schema(
+    address: &str,
+    config: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Result<()> {
+    fn names<'a>(
+        block: &'a serde_json::Value,
+        key: &str,
+        field: &str,
+    ) -> Vec<(&'a str, &'a serde_json::Value)> {
+        block
+            .get(key)
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|i| Some((i.get(field)?.as_str()?, i)))
+            .collect()
+    }
+    fn check(
+        address: &str,
+        within: &str,
+        config: &serde_json::Value,
+        block: &serde_json::Value,
+    ) -> Result<()> {
+        let Some(obj) = config.as_object() else {
+            return Ok(());
+        };
+        let attrs = names(block, "attributes", "name");
+        let blocks = names(block, "block_types", "type_name");
+        for (key, value) in obj {
+            if attrs.iter().any(|(n, _)| n == key) {
+                continue;
+            }
+            if let Some((_, bt)) = blocks.iter().find(|(n, _)| n == key) {
+                let Some(nested) = bt.get("block") else {
+                    continue;
+                };
+                let within = format!("{within}{key}.");
+                // nesting MAP (4) is `{ label = { ... } }`
+                let is_map = bt.get("nesting").and_then(|n| n.as_i64()) == Some(4);
+                match value {
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            check(address, &within, item, nested)?;
+                        }
+                    }
+                    serde_json::Value::Object(m) if is_map => {
+                        for item in m.values() {
+                            check(address, &within, item, nested)?;
+                        }
+                    }
+                    other => check(address, &within, other, nested)?,
+                }
+                continue;
+            }
+            let is_block = value.is_object()
+                || value
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.is_object()));
+            if is_block {
+                anyhow::bail!(
+                    "{address}: Unsupported block type: blocks of type \"{within}{key}\" are not expected here"
+                );
+            }
+            anyhow::bail!(
+                "{address}: Unsupported argument: an argument named \"{within}{key}\" is not expected here"
+            );
+        }
+        Ok(())
+    }
+    match schema.get("block") {
+        Some(block) => check(address, "", config, block),
+        None => Ok(()),
+    }
+}
+
 /// Build a full resource config with all schema attributes.
 /// Similar to `build_full_provider_config`, but for resource types.
 /// cty msgpack requires ALL attributes to be present (null for unset/computed).
@@ -2178,20 +2447,58 @@ pub fn populate_object_from_cty(
     value
 }
 
-/// Collect a node and all its transitive dependencies (upstream ancestors) into a set.
-/// In the DAG, edges go from dependency → dependent, so we walk incoming edges.
-fn collect_dependencies(
+/// Collect a node and everything reachable from it in `direction` into a set. Edges go from
+/// dependency → dependent: `Incoming` collects dependencies, `Outgoing` dependents.
+fn collect_reachable(
     graph: &petgraph::graph::DiGraph<DagNode, crate::dag::resource_graph::DependencyEdge>,
     start: petgraph::graph::NodeIndex,
+    direction: petgraph::Direction,
     included: &mut std::collections::HashSet<petgraph::graph::NodeIndex>,
 ) {
     if !included.insert(start) {
         return; // Already visited
     }
-    // Walk incoming edges to find dependencies
-    for neighbor in graph.neighbors_directed(start, petgraph::Direction::Incoming) {
-        collect_dependencies(graph, neighbor, included);
+    for neighbor in graph.neighbors_directed(start, direction) {
+        collect_reachable(graph, neighbor, direction, included);
     }
+}
+
+/// The resource instances `destroy` removes, sorted: everything in state, or with `targets`
+/// the targeted instances plus everything that depends on them, transitively (Terraform's
+/// `destroy -target`). Only instances present in `in_state` are returned.
+pub fn destroy_addresses(
+    workspace: &WorkspaceConfig,
+    targets: &[String],
+    in_state: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
+    let var_defaults = build_variable_defaults(workspace)?;
+    let (graph, _) = resource_graph::build_resource_dag(
+        workspace,
+        &build_provider_map(workspace),
+        &var_defaults,
+    )?;
+    let mut reached = std::collections::HashSet::new();
+    for idx in graph.node_indices() {
+        let node = &graph[idx];
+        if targets.is_empty()
+            || targets
+                .iter()
+                .any(|t| node.address() == t || node.base_address() == t)
+        {
+            collect_reachable(&graph, idx, petgraph::Direction::Outgoing, &mut reached);
+        }
+    }
+    let mut addresses: Vec<String> = reached
+        .into_iter()
+        .filter_map(|idx| match &graph[idx] {
+            DagNode::Resource { address, .. } if in_state.contains(address) => {
+                Some(address.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    addresses.sort();
+    Ok(addresses)
 }
 
 /// Convert a ResourceIndex to a JSON value for the plan output.

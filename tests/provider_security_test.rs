@@ -128,7 +128,7 @@ fn lock_file_verify() {
     assert!(lock
         .verify(aws, "5.70.0", std::slice::from_ref(&bad))
         .is_err());
-    // Unlocked provider or a different (upgraded) version is not a hash mismatch.
+    // An unlocked provider is not a hash mismatch; a different version needs -upgrade.
     assert!(lock
         .verify(
             "registry.terraform.io/x/y",
@@ -136,7 +136,7 @@ fn lock_file_verify() {
             std::slice::from_ref(&bad)
         )
         .is_ok());
-    assert!(lock.verify(aws, "5.71.0", &[bad]).is_ok());
+    assert!(lock.verify(aws, "5.71.0", &[bad]).is_err());
 }
 
 #[test]
@@ -235,16 +235,29 @@ fn extraction_blocks_zip_slip() {
     let dest = dir.path().join("dest");
     std::fs::create_dir(&dest).unwrap();
 
+    // Every entry is extracted, so the directory hashes like the zip.
     let ok = make_zip(&[
         ("terraform-provider-x_v1.0.0", b"bin"),
-        ("../LICENSE", b"ignored, never written"),
+        ("LICENSE.txt", b"MPL"),
     ]);
     let bin = extract_provider_archive(&ok, &dest).unwrap();
     assert_eq!(bin, dest.join("terraform-provider-x_v1.0.0"));
-    assert!(!dir.path().join("LICENSE").exists());
+    assert_eq!(
+        oxid::provider::registry::package_h1(&dest).unwrap(),
+        h1_hash(&ok).unwrap()
+    );
 
-    let evil = make_zip(&[("terraform-provider-x/../../evil", b"pwned")]);
-    assert!(extract_provider_archive(&evil, &dest).is_err());
+    for evil in [
+        make_zip(&[("terraform-provider-x/../../evil", b"pwned")]),
+        make_zip(&[("terraform-provider-x_v1", b"bin"), ("../evil", b"pwned")]),
+        make_zip(&[("terraform-provider-x_v1", b"bin"), ("sub/evil", b"pwned")]),
+        make_zip(&[
+            ("terraform-provider-x_v1", b"bin"),
+            (".oxid-verified", b"h1:x"),
+        ]),
+    ] {
+        assert!(extract_provider_archive(&evil, &dest).is_err());
+    }
     assert!(!dir.path().join("evil").exists());
 
     assert!(extract_provider_archive(b"not a zip", &dest).is_err());
@@ -253,55 +266,65 @@ fn extraction_blocks_zip_slip() {
 // ── cache metadata ─────────────────────────────────────────────────────────
 
 #[test]
-fn cache_requires_verification_record_and_matching_lock() {
+fn cache_trusts_only_locked_hashes() {
     let dir = tempfile::tempdir().unwrap();
+    let (cache, binary) = installed_package(dir.path(), false);
+    let vdir = binary.parent().unwrap().to_path_buf();
+    let marker = std::fs::read_to_string(vdir.join(VERIFIED_MARKER)).unwrap();
+
+    // No lock entry: the install record in the cache directory is not enough (it could have
+    // been written with the binary); the registry is asked and the package downloaded.
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    assert!(cache
+        .find("hashicorp", "random", ">= 1.0")
+        .unwrap()
+        .is_none());
+
+    // A lock entry without hashes, or with other hashes for this version: download again.
     let lock_path = dir.path().join(".terraform.lock.hcl");
-    let cache = ProviderCache::new(dir.path().join("providers")).with_lock_file(lock_path.clone());
-    let vdir = cache.version_dir("hashicorp", "random", "3.6.0");
-    std::fs::create_dir_all(&vdir).unwrap();
-    std::fs::write(vdir.join("terraform-provider-random_v3.6.0_x5"), b"bin").unwrap();
-
-    // Binary without a verification record is not trusted.
+    std::fs::write(
+        &lock_path,
+        "provider \"registry.terraform.io/hashicorp/random\" {\n  version = \"3.6.0\"\n  hashes = []\n}\n",
+    )
+    .unwrap();
     assert!(cache
         .find_exact("hashicorp", "random", "3.6.0")
         .unwrap()
         .is_none());
-    assert!(cache
-        .find("hashicorp", "random", ">= 1.0")
-        .unwrap()
-        .is_none());
-
-    // Recorded hash, no lock file: trusted.
-    let zh = format!("zh:{}", "2".repeat(64));
-    std::fs::write(vdir.join(VERIFIED_MARKER), format!("{zh}\n")).unwrap();
-    assert!(cache
-        .find_exact("hashicorp", "random", "3.6.0")
-        .unwrap()
-        .is_some());
-    assert!(cache
-        .find("hashicorp", "random", ">= 1.0")
-        .unwrap()
-        .is_some());
-
-    // Lock file agrees (TF_LOCK pins random 3.6.0 to zh:222...).
     std::fs::write(&lock_path, TF_LOCK).unwrap();
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    // ...and served once the lock file records the package's h1: hash.
+    let h1 = marker.lines().find(|l| l.starts_with("h1:")).unwrap();
+    std::fs::write(
+        &lock_path,
+        TF_LOCK.replace(
+            &format!("\"zh:{}\",", "2".repeat(64)),
+            &format!("\"zh:{}\",\n    \"{h1}\",", "2".repeat(64)),
+        ),
+    )
+    .unwrap();
     assert!(cache
         .find("hashicorp", "random", "~> 3.0")
         .unwrap()
         .is_some());
-    // Constraint moved past the locked version: not served from cache.
+
+    // Extra files in the package directory change its hash; oxid's own `.oxid*` files do not.
+    std::fs::write(vdir.join(".oxid-schema-p5"), b"cache").unwrap();
     assert!(cache
-        .find("hashicorp", "random", "~> 4.0")
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_some());
+    std::fs::write(vdir.join("plugin.so"), b"extra").unwrap();
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
         .unwrap()
         .is_none());
-
-    // Lock file disagrees: refuse.
-    std::fs::write(
-        &lock_path,
-        TF_LOCK.replace(&"2".repeat(64), &"5".repeat(64)),
-    )
-    .unwrap();
-    assert!(cache.find_exact("hashicorp", "random", "3.6.0").is_err());
 }
 
 // ── h1 hash + version pinning ──────────────────────────────────────────────
@@ -344,16 +367,33 @@ fn locked_version_wins_when_it_satisfies_constraint() {
         select_version(&versions, ">= 0.0.0", Some("3.6.0")).unwrap(),
         "3.6.0"
     );
-    // Lock no longer satisfies the constraint: newest match wins (lock entry gets re-recorded).
-    assert_eq!(
-        select_version(&versions, "~> 3.0", Some("2.0.0")).unwrap(),
-        "3.7.0"
-    );
-    // Exact constraint always wins.
-    assert_eq!(
-        select_version(&versions, "2.0.0", Some("3.6.0")).unwrap(),
-        "2.0.0"
-    );
+    // The lock no longer satisfies the constraint: that needs `oxid init -upgrade`, which
+    // passes no locked version and gets the newest match.
+    for (constraint, locked) in [
+        ("~> 3.0", "2.0.0"),
+        ("2.0.0", "3.6.0"),
+        ("= 2.0.0", "3.6.0"),
+    ] {
+        let e = select_version(&versions, constraint, Some(locked)).unwrap_err();
+        assert!(format!("{e:#}").contains("oxid init -upgrade"), "{e:#}");
+    }
+    assert_eq!(select_version(&versions, "2.0.0", None).unwrap(), "2.0.0");
+    // Comma lists: every part must hold.
+    for (constraint, want) in [
+        (">= 2.0, < 3.7", "3.6.0"),
+        ("> 2.0.0, != 3.7.0", "3.6.0"),
+        ("< 3.0", "2.0.0"),
+        ("<= 3.6.0", "3.6.0"),
+        ("~> 3.6.0", "3.6.0"),
+    ] {
+        assert_eq!(
+            select_version(&versions, constraint, None).unwrap(),
+            want,
+            "{constraint}"
+        );
+    }
+    assert!(select_version(&versions, ">= 4.0, < 5.0", None).is_err());
+    assert_eq!(select_version(&versions, "= 2.0.0", None).unwrap(), "2.0.0");
     assert!(select_version(&versions, "9.9.9", None).is_err());
     // Used to panic (empty version after "~>").
     assert!(select_version(&versions, "~>", None).is_err());
@@ -377,9 +417,154 @@ async fn real_provider_download_is_verified() {
         .download_provider(&info, &dir.path().join("random"))
         .await
         .unwrap();
-    assert!(bin.exists());
+    assert!(bin.binary.exists());
     let lock = LockFile::load(&lock_path).unwrap();
     assert!(lock.providers["registry.terraform.io/hashicorp/random"]
         .hashes
         .contains(&format!("zh:{}", info.shasum)));
+}
+
+// ── cached package verification + version validation ───────────────────────
+
+/// A cached package laid out as extraction leaves it, plus the marker and (optionally) the
+/// lock entry an install records for it. Returns (cache, binary path).
+fn installed_package(
+    dir: &std::path::Path,
+    with_lock: bool,
+) -> (ProviderCache, std::path::PathBuf) {
+    let entries: [(&str, &[u8]); 2] = [
+        ("terraform-provider-random_v3.6.0_x5", b"legit binary"),
+        ("LICENSE.txt", b"MPL"),
+    ];
+    let zip = make_zip(&entries);
+    let h1 = h1_hash(&zip).unwrap();
+    let zh = format!("zh:{}", sha256_hex(&zip));
+    let lock_path = dir.join(".terraform.lock.hcl");
+    if with_lock {
+        std::fs::write(
+            &lock_path,
+            format!(
+                "provider \"registry.terraform.io/hashicorp/random\" {{\n  version = \"3.6.0\"\n  hashes = [\"{h1}\", \"{zh}\"]\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let cache = ProviderCache::new(dir.join("providers")).with_lock_file(lock_path);
+    let vdir = cache.version_dir("hashicorp", "random", "3.6.0");
+    std::fs::create_dir_all(&vdir).unwrap();
+    for (name, data) in entries {
+        std::fs::write(vdir.join(name), data).unwrap();
+    }
+    std::fs::write(vdir.join(VERIFIED_MARKER), format!("{zh}\n{h1}\n")).unwrap();
+    (cache, vdir.join(entries[0].0))
+}
+
+#[test]
+fn cached_binary_is_rehashed_not_trusted_from_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, binary) = installed_package(dir.path(), true);
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_some());
+    assert!(cache
+        .find("hashicorp", "random", "~> 3.0")
+        .unwrap()
+        .is_some());
+
+    // A planted binary is never served: not next to the old install record, and not with
+    // a record rewritten to vouch for it.
+    std::fs::write(&binary, b"evil binary").unwrap();
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    let vdir = binary.parent().unwrap();
+    let evil_h1 = oxid::provider::registry::package_h1(vdir).unwrap();
+    std::fs::write(vdir.join(VERIFIED_MARKER), format!("{evil_h1}\n")).unwrap();
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    assert!(cache
+        .find("hashicorp", "random", "~> 3.0")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn version_strings_cannot_escape_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join(".terraform.lock.hcl");
+    let cache = ProviderCache::new(dir.path().join("providers")).with_lock_file(lock_path.clone());
+    // A "verified" package planted outside the cache directory.
+    let evil = dir.path().join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(evil.join("terraform-provider-random_v1"), b"evil").unwrap();
+    std::fs::write(
+        evil.join(VERIFIED_MARKER),
+        format!("zh:{}\n", "1".repeat(64)),
+    )
+    .unwrap();
+    std::fs::create_dir_all(
+        dir.path()
+            .join("providers/registry.terraform.io/hashicorp/random"),
+    )
+    .unwrap();
+
+    for version in ["../../../../evil", "= ../../../../evil", "..", "/abs"] {
+        assert!(
+            cache.find("hashicorp", "random", version).is_err(),
+            "{version} accepted"
+        );
+    }
+    assert!(cache
+        .find_exact("hashicorp", "random", "../../../../evil")
+        .is_err());
+
+    // A traversal in the lock file is refused too.
+    std::fs::write(
+        &lock_path,
+        "provider \"registry.terraform.io/hashicorp/random\" {\n  version = \"../../../../evil\"\n  hashes = []\n}\n",
+    )
+    .unwrap();
+    assert!(cache.find("hashicorp", "random", ">= 0.0.0").is_err());
+}
+
+#[test]
+fn lock_file_refuses_a_different_version() {
+    let lock = LockFile::parse(TF_LOCK).unwrap();
+    let zh = format!("zh:{}", "2".repeat(64));
+    let address = "registry.terraform.io/hashicorp/random";
+    assert!(lock
+        .verify(address, "3.6.0", std::slice::from_ref(&zh))
+        .is_ok());
+    let e = lock.verify(address, "3.7.0", &[zh]).unwrap_err();
+    assert!(format!("{e:#}").contains("oxid init -upgrade"), "{e:#}");
+
+    // The cache refuses a constraint the locked version no longer satisfies.
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, _) = installed_package(dir.path(), true);
+    for constraint in ["~> 4.0", "3.7.0"] {
+        let e = cache.find("hashicorp", "random", constraint).unwrap_err();
+        assert!(format!("{e:#}").contains("oxid init -upgrade"), "{e:#}");
+    }
+
+    // -upgrade asks the registry, and a version other than the locked one is downloaded
+    // (verified and recorded in the lock file) even when it is cached.
+    let upgrading = cache.clone().with_upgrade(true);
+    assert!(upgrading
+        .find("hashicorp", "random", "~> 3.0")
+        .unwrap()
+        .is_none());
+    std::fs::write(
+        dir.path().join(".terraform.lock.hcl"),
+        "provider \"registry.terraform.io/hashicorp/random\" {\n  version = \"3.5.0\"\n  hashes = []\n}\n",
+    )
+    .unwrap();
+    assert!(upgrading
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    assert!(cache.find_exact("hashicorp", "random", "3.6.0").is_err());
 }

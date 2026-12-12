@@ -238,6 +238,28 @@ async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
         .is_none());
 }
 
+/// A run holding locks past their TTL keeps them (heartbeat); a lost lock cannot be renewed.
+async fn check_lock_renewal(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let ttl = 2;
+    let ids: Vec<String> = b
+        .acquire_locks(&ws, &s(&["a"]), "first", ttl)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.lock_id)
+        .collect();
+    let second = oxid::state::lock::hold_locks(b, &ids, ttl, async {
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        Ok(b.acquire_locks(&ws, &s(&["a"]), "second", ttl).await)
+    })
+    .await
+    .unwrap();
+    assert_held(second);
+    b.release_locks(&ids).await.unwrap();
+    assert!(b.renew_locks(&ids, ttl).await.is_err());
+}
+
 fn assert_held(r: anyhow::Result<Vec<oxid::state::models::Lock>>) {
     let e = r.expect_err("lock should be held");
     assert!(
@@ -296,6 +318,11 @@ async fn sqlite_locks() {
 }
 
 #[tokio::test]
+async fn sqlite_lock_renewal() {
+    check_lock_renewal(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
 async fn sqlite_query_read_only() {
     let b = sqlite().await;
     check_query_read_only(&b, "ws").await;
@@ -315,6 +342,17 @@ async fn sqlite_query_read_only() {
     b.clear_outputs(&ws.id, "").await.unwrap();
     let after = b.get_workspace("ws").await.unwrap().unwrap();
     assert_eq!(after.serial, ws.serial + 2);
+}
+
+#[tokio::test]
+async fn sqlite_query_errors_are_returned() {
+    let b = sqlite().await;
+    // Fails while stepping rows, not while preparing.
+    let e = b
+        .query_raw("SELECT json_extract('not json', '$') AS v")
+        .await
+        .expect_err("a failing row must fail the query");
+    assert!(format!("{e:#}").contains("JSON"), "{e:#}");
 }
 
 /// v0.4.4's `initialize()` ran exactly these statements (schema.rs is unchanged
@@ -606,6 +644,13 @@ mod pg {
     }
 
     #[tokio::test]
+    async fn pg_lock_renewal() {
+        let t = pg_or_skip!();
+        check_lock_renewal(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
     async fn pg_query_read_only() {
         let t = pg_or_skip!();
         check_query_read_only(&t.backend().await, "ws").await;
@@ -615,6 +660,142 @@ mod pg {
             .query_raw("WITH d AS (DELETE FROM resources RETURNING 1) SELECT * FROM d")
             .await
             .is_err());
+        t.drop().await;
+    }
+
+    /// pgcrypto must work whichever schema initialized first.
+    #[tokio::test]
+    async fn pg_sensitive_outputs_work_in_every_schema() {
+        let a = pg_or_skip!();
+        let b = TestSchema::new().unwrap();
+        for t in [&a, &b] {
+            let be = t.backend().await;
+            let ws = be.create_workspace("w").await.unwrap();
+            be.set_output(&ws, "", "pw", "\"hunter2\"", true)
+                .await
+                .unwrap();
+            let got = be.get_output(&ws, "", "pw").await.unwrap().unwrap();
+            assert_eq!(got.output_value, "\"hunter2\"");
+            assert!(got.sensitive);
+            assert_eq!(be.list_outputs(&ws, None).await.unwrap().len(), 1);
+            // Stored encrypted, not in clear text.
+            let raw: String =
+                sqlx::query_scalar("SELECT output_value FROM resource_outputs LIMIT 1")
+                    .fetch_one(&t.raw().await)
+                    .await
+                    .unwrap();
+            assert!(!raw.contains("hunter2"));
+        }
+        a.drop().await;
+        b.drop().await;
+    }
+
+    /// Without the reader role, server-side admin functions are refused by name.
+    #[tokio::test]
+    async fn pg_query_refuses_admin_functions() {
+        let t = pg_or_skip!();
+        let b = t.backend().await;
+        for sql in [
+            "SELECT pg_reload_conf()",
+            "SELECT pg_terminate_backend(0)",
+            "SELECT pg_cancel_backend(0)",
+            "SELECT pg_ls_dir('.')",
+            "SELECT pg_read_file('postgresql.conf')",
+            "SELECT \"set_config\"('role', 'x', true)",
+            "SELECT PG_CATALOG.PG_SLEEP(0)",
+            "SELECT lo_import('/etc/hosts')",
+            "SELECT query_to_xml('select 1', true, false, '')",
+        ] {
+            assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
+        }
+        assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
+        t.drop().await;
+    }
+
+    /// With the reader role set up, queries run as it: oxid's tables only.
+    #[tokio::test]
+    async fn pg_query_runs_as_reader_role() {
+        let t = pg_or_skip!();
+        let role = format!("oxid_qr_{}", uuid::Uuid::new_v4().simple());
+        let b = t.backend().await.with_query_role(&role).unwrap();
+        let ws = b.create_workspace("w").await.unwrap();
+        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+            .await
+            .unwrap();
+        let who = |rows: Vec<serde_json::Value>| rows[0]["u"].as_str().unwrap().to_string();
+        assert_ne!(
+            who(b.query_raw("SELECT current_user AS u").await.unwrap()),
+            role
+        );
+
+        b.setup_query_role(None).await.unwrap();
+        b.setup_query_role(None).await.unwrap(); // idempotent
+        assert_eq!(
+            who(b.query_raw("SELECT current_user AS u").await.unwrap()),
+            role
+        );
+        assert_eq!(
+            b.query_raw("SELECT address FROM resources")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Superuser-only catalogs and functions are out of reach.
+        for sql in [
+            "SELECT rolpassword FROM pg_authid",
+            "SELECT pg_current_logfile()",
+        ] {
+            assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
+        }
+
+        // The SQL-running functions used to switch back to oxid's user are refused.
+        let escape = "SELECT count(*) AS u FROM ts_stat(concat('select to_tsvector(set', '_config(''role'', session_user, true))'))";
+        assert!(b.query_raw(escape).await.is_err());
+
+        let pool = t.raw().await;
+        for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+            sqlx::query(&sql).execute(&pool).await.unwrap();
+        }
+        t.drop().await;
+    }
+
+    /// With its own login the query role is the session user: there is no oxid user to
+    /// switch back to.
+    #[tokio::test]
+    async fn pg_query_runs_under_its_own_login() {
+        let t = pg_or_skip!();
+        let b = t.backend().await;
+        // Per database and schema, folded to lowercase as PostgreSQL folds unquoted names.
+        assert_eq!(b.query_role(), format!("oxid_query_oxid_{}", t.name));
+        assert_eq!(
+            oxid::state::postgres::query_role_name("My-DB", "MySchema"),
+            "oxid_query_my_db_myschema"
+        );
+        let role = format!("oxid_ql_{}", uuid::Uuid::new_v4().simple());
+        let b = b.with_query_role(&role).unwrap();
+        b.setup_query_role(Some("p'w")).await.unwrap();
+        let (_, host) = t.url.split_once('@').unwrap();
+        let b = b.with_query_url(&format!("postgres://{role}:p%27w@{host}"));
+        let ws = b.create_workspace("w").await.unwrap();
+        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+            .await
+            .unwrap();
+        let rows = b
+            .query_raw("SELECT current_user::text AS c, session_user::text AS s, count(*) AS n FROM resources")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["c"], role.as_str());
+        assert_eq!(rows[0]["s"], role.as_str());
+        assert!(b
+            .query_raw("SELECT rolpassword FROM pg_authid")
+            .await
+            .is_err());
+
+        let pool = t.raw().await;
+        for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+            sqlx::query(&sql).execute(&pool).await.unwrap();
+        }
         t.drop().await;
     }
 
@@ -820,6 +1001,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         prior_private: b"pp".to_vec(),
         upgraded_schema_version: Some(2),
         index: None,
+        sensitive_attrs: vec![],
     };
     let plan = PlanSummary {
         changes: vec![change("t.a"), change("t.b"), change("t.c")],

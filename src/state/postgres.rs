@@ -19,36 +19,74 @@ use super::postgres_schema;
 /// Uses native Postgres types: JSONB, TIMESTAMPTZ, BOOLEAN.
 pub struct PostgresBackend {
     pool: PgPool,
+    /// The schema oxid's tables live in.
+    schema: String,
+    /// Role `oxid query` runs as when it exists (see [`Self::setup_query_role`]).
+    query_role: String,
+    /// `OXID_QUERY_DATABASE_URL`: `oxid query` logs in as the query role itself.
+    query_url: Option<String>,
+}
+
+/// The `oxid query` role for a database and schema: `oxid_query_<database>_<schema>`, lowercase
+/// as PostgreSQL folds unquoted names (roles are server-wide: one per database and schema, so
+/// granting it for one never opens another).
+pub fn query_role_name(database: &str, schema: &str) -> String {
+    let mut name: String = format!("oxid_query_{}_{}", database, schema)
+        .chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9' | '_') => c,
+            _ => '_',
+        })
+        .collect();
+    name.truncate(63); // PostgreSQL identifier limit
+    name
+}
+
+/// oxid's own tables, from the migrations, so the query role gets SELECT on them and nothing
+/// else in the schema.
+fn oxid_tables() -> Vec<String> {
+    let create =
+        regex::Regex::new(r"(?i)CREATE TABLE (?:IF NOT EXISTS )?(\w+)").expect("valid regex");
+    let mut tables: Vec<String> = postgres_schema::PG_MIGRATIONS
+        .iter()
+        .flat_map(|(_, stmts)| stmts.iter())
+        .flat_map(|sql| create.captures_iter(sql).map(|c| c[1].to_lowercase()))
+        .chain(["schema_migrations".to_string()])
+        .collect();
+    tables.sort();
+    tables.dedup();
+    tables
+}
+
+/// `url` with oxid's schema as the search path, so every pooled connection uses it.
+fn with_search_path(url: &str, schema: &str) -> String {
+    if schema == "public" || schema.is_empty() {
+        return url.to_string();
+    }
+    let separator = if url.contains('?') { "&" } else { "?" };
+    format!("{url}{separator}options=-c search_path%3D{schema}")
+}
+
+/// Identifiers interpolated into SQL: letters, digits and `_`, not starting with a digit.
+fn is_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .enumerate()
+            .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
 }
 
 impl PostgresBackend {
     /// Connect to a PostgreSQL database and return a backend instance.
     pub async fn connect(connection_string: &str, schema: &str) -> Result<Self> {
         // The schema name is interpolated into SQL and the URL, so allow identifiers only.
-        let valid_ident = schema
-            .chars()
-            .enumerate()
-            .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()));
-        if !schema.is_empty() && !valid_ident {
+        if !schema.is_empty() && !is_identifier(schema) {
             anyhow::bail!(
                 "Invalid PostgreSQL schema name '{}': use letters, digits and '_' only",
                 schema
             );
         }
-        // Append search_path to connection string so ALL pool connections use it
-        let conn_str = if schema != "public" && !schema.is_empty() {
-            let separator = if connection_string.contains('?') {
-                "&"
-            } else {
-                "?"
-            };
-            format!(
-                "{}{}options=-c search_path%3D{}",
-                connection_string, separator, schema
-            )
-        } else {
-            connection_string.to_string()
-        };
+        let conn_str = with_search_path(connection_string, schema);
 
         let pool = PgPoolOptions::new()
             .max_connections(10)
@@ -69,7 +107,161 @@ impl PostgresBackend {
                 .ok(); // ignore if it already exists or no permission
         }
 
-        Ok(Self { pool })
+        let schema = if schema.is_empty() { "public" } else { schema };
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&pool)
+            .await?;
+        Ok(Self {
+            pool,
+            schema: schema.to_lowercase(),
+            query_role: query_role_name(&database, schema),
+            query_url: None,
+        })
+    }
+
+    /// Run `oxid query` over its own login (`OXID_QUERY_DATABASE_URL`, normally the query
+    /// role with a password): then nothing in a query can act as oxid's own user.
+    pub fn with_query_url(mut self, url: &str) -> Self {
+        self.query_url = Some(url.to_string());
+        self
+    }
+
+    /// The role `oxid query` runs as.
+    pub fn query_role(&self) -> &str {
+        &self.query_role
+    }
+
+    /// Run `oxid query` as `role` instead of [`query_role_name`] (when it exists).
+    pub fn with_query_role(mut self, role: &str) -> Result<Self> {
+        anyhow::ensure!(is_identifier(role), "Invalid role name '{}'", role);
+        // Unquoted in SQL, so PostgreSQL folds it: compare it folded too.
+        self.query_role = role.to_ascii_lowercase();
+        Ok(self)
+    }
+
+    /// Create the `oxid query` role if needed, let the current user switch to it, and grant
+    /// it USAGE on this schema and SELECT on its tables, nothing else. With `password` the role
+    /// can log in (for `OXID_QUERY_DATABASE_URL`); without, it is NOLOGIN. Idempotent; re-run
+    /// after upgrading oxid so new tables are readable.
+    pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
+        let (role, schema) = (&self.query_role, &self.schema);
+        // DDL takes no bind parameters: let the server quote the password (correct whatever
+        // standard_conforming_strings is).
+        let login: String = match password {
+            Some(p) => {
+                sqlx::query_scalar("SELECT format('LOGIN PASSWORD %L', $1::text)")
+                    .bind(p)
+                    .fetch_one(&self.pool)
+                    .await?
+            }
+            None => "NOLOGIN".to_string(),
+        };
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1",
+        )
+        .bind(schema)
+        .fetch_all(&self.pool)
+        .await?;
+        let tables: Vec<String> = oxid_tables()
+            .into_iter()
+            .filter(|t| existing.contains(t))
+            .map(|t| format!("{schema}.{t}"))
+            .collect();
+        anyhow::ensure!(
+            !tables.is_empty(),
+            "No oxid tables in schema {schema}; run `oxid init` first"
+        );
+        for sql in [
+            format!(
+                "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
+                 EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
+            ),
+            format!("ALTER ROLE {role} {login}"),
+            format!("GRANT {role} TO CURRENT_USER"),
+            format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
+            format!("GRANT SELECT ON {} TO {role}", tables.join(", ")),
+        ] {
+            sqlx::query(&sql)
+                .execute(&self.pool)
+                .await
+                .with_context(|| {
+                    // Never echo the statement: it may hold the password.
+                    format!("Failed to set up query role {role}")
+                })?;
+        }
+        Ok(())
+    }
+
+    /// pgcrypto's schema as a qualifier (`"public".`), so `pgp_*` calls resolve whatever the
+    /// search_path of this oxid schema.
+    async fn pgcrypto(&self) -> Result<String> {
+        let schema: Option<String> = sqlx::query_scalar(
+            "SELECT n.nspname::text FROM pg_extension e
+             JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let schema = schema.context(
+            "The pgcrypto extension is not installed, and sensitive outputs are stored encrypted with it. \
+             Ask a database administrator to run `CREATE EXTENSION pgcrypto WITH SCHEMA public`.",
+        )?;
+        Ok(format!("\"{}\".", schema.replace('"', "\"\"")))
+    }
+
+    /// Insert or replace an output, encrypting it when sensitive.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_output<'e, E: sqlx::PgExecutor<'e>>(
+        &self,
+        executor: E,
+        workspace_id: &str,
+        module_path: &str,
+        name: &str,
+        value: &str,
+        sensitive: bool,
+    ) -> Result<()> {
+        // Non-sensitive outputs must not need pgcrypto.
+        let crypto = match sensitive {
+            true => Some(self.pgcrypto().await?),
+            false => None,
+        };
+        let value_sql = match &crypto {
+            Some(p) => format!("encode({p}pgp_sym_encrypt($5::text, $7::text), 'base64')"),
+            None => "$5".to_string(),
+        };
+        let sql = format!(
+            "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
+             VALUES ($1, $2, $3, $4, {value_sql}, $6)
+             ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
+                output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive"
+        );
+        let mut query = sqlx::query(&sql)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(workspace_id)
+            .bind(module_path)
+            .bind(name)
+            .bind(value)
+            .bind(sensitive);
+        if crypto.is_some() {
+            query = query.bind(derive_encryption_key());
+        }
+        query.execute(executor).await?;
+        Ok(())
+    }
+
+    /// SQL for a stored output's value, decrypting sensitive ones with key parameter `$n`.
+    /// The bool says whether the key must be bound. Without pgcrypto nothing sensitive can
+    /// have been written, so the raw column is read.
+    async fn output_value_sql(&self, n: usize) -> (String, bool) {
+        match self.pgcrypto().await {
+            Ok(p) => (
+                format!(
+                    "CASE WHEN sensitive THEN {p}pgp_sym_decrypt(decode(output_value, 'base64'), ${n}::text)
+                     ELSE output_value END"
+                ),
+                true,
+            ),
+            Err(_) => ("output_value".to_string(), false),
+        }
     }
 
     fn now() -> String {
@@ -189,6 +381,33 @@ fn read_optional_ts(row: &sqlx::postgres::PgRow, col: &str) -> Option<String> {
         .map(|dt| dt.to_rfc3339())
 }
 
+// ─── Query guard ────────────────────────────────────────────────────────────
+
+/// Server functions `oxid query` refuses by name. A backstop only, since names can be hidden:
+/// the reader role (`oxid state setup-query-role`) is what actually limits a query. It is
+/// applied with the role too, because `set_config('role', ...)` could switch back.
+fn check_query_functions(sql: &str) -> Result<()> {
+    static DENIED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let denied = DENIED.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile\w*|pg_promote|pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_file_\w+|pg_logdir_ls|lo_\w+|dblink\w*|set_config|pg_sleep\w*|query_to_xml\w*|cursor_to_xml\w*|pg_switch_wal|pg_create_restore_point|ts_stat|ts_rewrite)\b",
+        )
+        .expect("valid regex")
+    });
+    // Quoted identifiers ("set_config") name the same function.
+    let unquoted = sql.replace('"', "");
+    if unquoted.to_ascii_lowercase().contains("u&") {
+        anyhow::bail!("Unicode-escaped identifiers (U&\"...\") are not allowed in oxid query");
+    }
+    if let Some(m) = denied.find(&unquoted) {
+        anyhow::bail!(
+            "`{}` is not allowed in oxid query (server administration function)",
+            m.as_str()
+        );
+    }
+    Ok(())
+}
+
 // ─── Encryption helpers ─────────────────────────────────────────────────────
 
 /// Derive a deterministic encryption key from the database URL.
@@ -238,8 +457,10 @@ impl StateBackend for PostgresBackend {
             }
         }
 
-        // Enable pgcrypto for sensitive output encryption (may lack permission).
-        let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        // pgcrypto encrypts sensitive outputs. One install per database, in `public` rather than
+        // whichever oxid schema initializes first; calls are qualified with its schema (see
+        // `pgcrypto()`). May lack permission: only sensitive outputs need it.
+        let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
             .execute(&self.pool)
             .await;
 
@@ -603,6 +824,24 @@ impl StateBackend for PostgresBackend {
         Ok(())
     }
 
+    async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
+        let renewed =
+            sqlx::query("UPDATE resource_locks SET expires_at = $1 WHERE lock_id = ANY($2)")
+                .bind(lock_expiry(Self::now_dt(), Some(ttl_secs)))
+                .bind(lock_ids)
+                .execute(&self.pool)
+                .await?
+                .rows_affected() as usize;
+        if renewed < lock_ids.len() {
+            return Err(StateError::LocksLost {
+                lost: lock_ids.len() - renewed,
+                held: lock_ids.len(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     async fn get_resource_versions(
@@ -738,27 +977,9 @@ impl StateBackend for PostgresBackend {
         value: &str,
         sensitive: bool,
     ) -> Result<()> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let key = derive_encryption_key();
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-             VALUES ($1, $2, $3, $4,
-               CASE WHEN $6 THEN encode(pgp_sym_encrypt($5::text, $7::text), 'base64')
-                    ELSE $5 END,
-               $6)
-             ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive",
-        )
-        .bind(&id)
-        .bind(workspace_id)
-        .bind(module_path)
-        .bind(name)
-        .bind(value)
-        .bind(sensitive)
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
+        self.write_output(&mut *tx, workspace_id, module_path, name, value, sensitive)
+            .await?;
         bump_serial(&mut *tx, workspace_id).await?;
         tx.commit().await?;
         Ok(())
@@ -770,29 +991,20 @@ impl StateBackend for PostgresBackend {
         module_path: &str,
         name: &str,
     ) -> Result<Option<OutputValue>> {
-        let key = derive_encryption_key();
-        let row = sqlx::query(
-            "SELECT id, workspace_id, module_path, output_name,
-               CASE WHEN sensitive THEN pgp_sym_decrypt(decode(output_value, 'base64'), $4::text)
-                    ELSE output_value END AS output_value,
-               sensitive
-             FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2 AND output_name = $3",
-        )
-        .bind(workspace_id)
-        .bind(module_path)
-        .bind(name)
-        .bind(&key)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(|r| OutputValue {
-            id: r.get("id"),
-            workspace_id: r.get("workspace_id"),
-            module_path: r.get("module_path"),
-            output_name: r.get("output_name"),
-            output_value: r.get("output_value"),
-            sensitive: r.get::<bool, _>("sensitive"),
-        }))
+        let (value_sql, needs_key) = self.output_value_sql(4).await;
+        let sql = format!(
+            "SELECT id, workspace_id, module_path, output_name, {value_sql} AS output_value, sensitive
+             FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2 AND output_name = $3"
+        );
+        let mut query = sqlx::query(&sql)
+            .bind(workspace_id)
+            .bind(module_path)
+            .bind(name);
+        if needs_key {
+            query = query.bind(derive_encryption_key());
+        }
+        let row = query.fetch_optional(&self.pool).await?;
+        Ok(row.as_ref().map(output_from_row))
     }
 
     async fn list_outputs(
@@ -800,45 +1012,18 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         module_path: Option<&str>,
     ) -> Result<Vec<OutputValue>> {
-        let key = derive_encryption_key();
-        let rows = if let Some(mp) = module_path {
-            sqlx::query(
-                "SELECT id, workspace_id, module_path, output_name,
-                   CASE WHEN sensitive THEN pgp_sym_decrypt(decode(output_value, 'base64'), $3::text)
-                        ELSE output_value END AS output_value,
-                   sensitive
-                 FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2 ORDER BY output_name",
-            )
-            .bind(workspace_id)
-            .bind(mp)
-            .bind(&key)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id, workspace_id, module_path, output_name,
-                   CASE WHEN sensitive THEN pgp_sym_decrypt(decode(output_value, 'base64'), $2::text)
-                        ELSE output_value END AS output_value,
-                   sensitive
-                 FROM resource_outputs WHERE workspace_id = $1 ORDER BY module_path, output_name",
-            )
-            .bind(workspace_id)
-            .bind(&key)
-            .fetch_all(&self.pool)
-            .await?
-        };
-
-        Ok(rows
-            .iter()
-            .map(|r| OutputValue {
-                id: r.get("id"),
-                workspace_id: r.get("workspace_id"),
-                module_path: r.get("module_path"),
-                output_name: r.get("output_name"),
-                output_value: r.get("output_value"),
-                sensitive: r.get::<bool, _>("sensitive"),
-            })
-            .collect())
+        let (value_sql, needs_key) = self.output_value_sql(3).await;
+        let sql = format!(
+            "SELECT id, workspace_id, module_path, output_name, {value_sql} AS output_value, sensitive
+             FROM resource_outputs WHERE workspace_id = $1 AND ($2::text IS NULL OR module_path = $2)
+             ORDER BY module_path, output_name"
+        );
+        let mut query = sqlx::query(&sql).bind(workspace_id).bind(module_path);
+        if needs_key {
+            query = query.bind(derive_encryption_key());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(output_from_row).collect())
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
@@ -1022,11 +1207,30 @@ impl StateBackend for PostgresBackend {
     // ─── Query ──────────────────────────────────────────────────────────────
 
     async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        check_query_functions(sql)?;
         // Read-only transaction; sqlx prepares the statement, so multiple
         // statements are rejected by the server. The connection is detached
         // (closed afterwards) so session state such as pg_advisory_lock() taken
         // by the query never leaks back into the pool.
-        let mut conn = self.pool.acquire().await?.detach();
+        //
+        // Who the query runs as, strongest first: its own login (OXID_QUERY_DATABASE_URL);
+        // else the query role via SET ROLE, which a query can undo through functions that
+        // run SQL text (the session user stays oxid's), so results are discarded when it
+        // did; else oxid's own user, guarded only by the function denylist.
+        let mut conn = match &self.query_url {
+            Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect(&with_search_path(
+                url,
+                &self.schema,
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to connect with OXID_QUERY_DATABASE_URL ({})",
+                    redact_url(url)
+                )
+            })?,
+            None => self.pool.acquire().await?.detach(),
+        };
         let rows = {
             let mut tx = sqlx::Connection::begin(&mut conn).await?;
             sqlx::query("SET TRANSACTION READ ONLY")
@@ -1035,7 +1239,43 @@ impl StateBackend for PostgresBackend {
             sqlx::query("SET LOCAL statement_timeout = '60s'")
                 .execute(&mut *tx)
                 .await?;
-            let rows = sqlx::query(sql).fetch_all(&mut *tx).await?;
+            let role_exists: bool = self.query_url.is_none()
+                && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+                    .bind(&self.query_role)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if role_exists {
+                sqlx::query(&format!("SET LOCAL ROLE {}", self.query_role))
+                    .execute(&mut *tx)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Cannot switch to role {}; run `oxid state setup-query-role` as the oxid database user",
+                            self.query_role
+                        )
+                    })?;
+            }
+            let rows = sqlx::query(sql).fetch_all(&mut *tx).await.with_context(|| {
+                match role_exists {
+                    true => format!(
+                        "query failed (run as role {}; if permission was denied on an oxid table, re-run `oxid state setup-query-role`)",
+                        self.query_role
+                    ),
+                    false => "query failed".to_string(),
+                }
+            })?;
+            if role_exists {
+                let still: String = sqlx::query_scalar("SELECT current_user::text")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if still != self.query_role {
+                    anyhow::bail!(
+                        "Refusing query results: the query switched away from role {}. \
+                         Use OXID_QUERY_DATABASE_URL to run queries under their own login.",
+                        self.query_role
+                    );
+                }
+            }
             tx.rollback().await?;
             rows
         };
@@ -1171,28 +1411,15 @@ impl StateBackend for PostgresBackend {
         }
 
         // Import outputs (encrypt sensitive values)
-        let enc_key = derive_encryption_key();
         for (name, output) in &state.outputs {
-            let id = uuid::Uuid::new_v4().to_string();
             let value_str = serde_json::to_string(&output.value).unwrap_or_default();
             let sensitive = output.sensitive.unwrap_or(false);
-            let _ = sqlx::query(
-                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-                 VALUES ($1, $2, '', $3,
-                   CASE WHEN $5 THEN encode(pgp_sym_encrypt($4::text, $6::text), 'base64')
-                        ELSE $4 END,
-                   $5)
-                 ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                    output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive",
-            )
-            .bind(&id)
-            .bind(workspace_id)
-            .bind(name)
-            .bind(&value_str)
-            .bind(sensitive)
-            .bind(&enc_key)
-            .execute(&self.pool)
-            .await;
+            if let Err(e) = self
+                .write_output(&self.pool, workspace_id, "", name, &value_str, sensitive)
+                .await
+            {
+                tracing::warn!("Failed to store output '{}': {:#}", name, e);
+            }
         }
 
         bump_serial(&self.pool, workspace_id).await?;
@@ -1332,29 +1559,15 @@ impl StateBackend for PostgresBackend {
         }
 
         // Sync outputs (upsert, encrypt sensitive values)
-        let enc_key = derive_encryption_key();
         for (name, output) in &state.outputs {
-            let id = uuid::Uuid::new_v4().to_string();
             let value_str = serde_json::to_string(&output.value).unwrap_or_default();
             let sensitive = output.sensitive.unwrap_or(false);
-            let _ = sqlx::query(
-                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-                 VALUES ($1, $2, '', $3,
-                   CASE WHEN $5 THEN encode(pgp_sym_encrypt($4::text, $6::text), 'base64')
-                        ELSE $4 END,
-                   $5)
-                 ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                    output_value = EXCLUDED.output_value,
-                    sensitive = EXCLUDED.sensitive",
-            )
-            .bind(&id)
-            .bind(workspace_id)
-            .bind(name)
-            .bind(&value_str)
-            .bind(sensitive)
-            .bind(&enc_key)
-            .execute(&self.pool)
-            .await;
+            if let Err(e) = self
+                .write_output(&self.pool, workspace_id, "", name, &value_str, sensitive)
+                .await
+            {
+                tracing::warn!("Failed to store output '{}': {:#}", name, e);
+            }
         }
 
         // Remove resources no longer in the state file
@@ -1423,6 +1636,17 @@ impl StateBackend for PostgresBackend {
 }
 
 // ─── Helper functions ───────────────────────────────────────────────────────
+
+fn output_from_row(r: &sqlx::postgres::PgRow) -> OutputValue {
+    OutputValue {
+        id: r.get("id"),
+        workspace_id: r.get("workspace_id"),
+        module_path: r.get("module_path"),
+        output_name: r.get("output_name"),
+        output_value: r.get("output_value"),
+        sensitive: r.get::<bool, _>("sensitive"),
+    }
+}
 
 fn resource_from_row(row: &sqlx::postgres::PgRow) -> ResourceState {
     // JSONB → serde_json::Value → String for model compatibility

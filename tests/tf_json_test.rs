@@ -602,3 +602,12 @@ fn test_json_only_directory_mode_detection() {
     let ws = load_workspace(dir.path()).unwrap();
     assert_eq!(ws.resources.len(), 1);
 }
+
+#[test]
+fn module_blocks_fail_at_load() {
+    let e = load_workspace(Path::new("tests/fixtures/tf-json/modules")).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("modules are not supported yet"),
+        "{e:#}"
+    );
+}

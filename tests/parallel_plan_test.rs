@@ -156,7 +156,7 @@ async fn plan_is_identical_at_any_parallelism() {
     }
 
     let destroyed = engine
-        .destroy(&workspace(), Arc::clone(&backend), &ws_id)
+        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[])
         .await
         .unwrap();
     assert_eq!((destroyed.destroyed, destroyed.failed), (20, 0));
@@ -251,5 +251,106 @@ resource "random_pet" "after_bad" { prefix = random_pet.bad.id }
             "parallelism {parallelism}: {err:#}"
         );
     }
+    pm.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(dir.path());
+    let backend: Arc<dyn StateBackend> = Arc::new(SqliteBackend::open_memory().unwrap());
+    backend.initialize().await.unwrap();
+    let ws_id = backend.create_workspace("default").await.unwrap();
+    let engine = ResourceEngine::new(Arc::clone(&pm), 10);
+    let to_apply = engine
+        .plan(&workspace(), &*backend, &ws_id, true, &[], false)
+        .await
+        .unwrap();
+    engine
+        .apply(&workspace(), Arc::clone(&backend), &ws_id, &to_apply)
+        .await
+        .unwrap();
+
+    // An instance target takes its dependents (null_resource.each reads random_id.cnt, so the
+    // graph makes every instance of it a dependent), not its siblings.
+    let destroyed = engine
+        .destroy(
+            &workspace(),
+            Arc::clone(&backend),
+            &ws_id,
+            &["random_id.cnt[1]".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!((destroyed.destroyed, destroyed.failed), (4, 0));
+
+    // A chain link takes everything after it, nothing before.
+    let destroyed = engine
+        .destroy(
+            &workspace(),
+            Arc::clone(&backend),
+            &ws_id,
+            &["null_resource.c1".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!((destroyed.destroyed, destroyed.failed), (2, 0));
+    let mut left: Vec<String> = backend
+        .list_resources(&ws_id, &Default::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.address)
+        .collect();
+    left.sort();
+    assert_eq!(left.len(), 14, "{left:?}");
+    for gone in [
+        "random_id.cnt[1]",
+        r#"null_resource.each["a"]"#,
+        "null_resource.c1",
+        "null_resource.c2",
+    ] {
+        assert!(!left.iter().any(|a| a == gone), "{gone} still in {left:?}");
+    }
+    for kept in ["null_resource.c0", "random_id.cnt[0]", "random_id.cnt[2]"] {
+        assert!(
+            left.iter().any(|a| a == kept),
+            "{kept} missing from {left:?}"
+        );
+    }
+
+    // prevent_destroy elsewhere does not block a targeted destroy, but does block its target.
+    let mut guarded = workspace();
+    for r in &mut guarded.resources {
+        if r.name == "independent" || r.name == "c0" {
+            r.lifecycle.prevent_destroy = true;
+        }
+    }
+    let destroyed = engine
+        .destroy(
+            &guarded,
+            Arc::clone(&backend),
+            &ws_id,
+            &["random_pet.aliased".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(destroyed.destroyed, 1);
+    let err = engine
+        .destroy(
+            &guarded,
+            Arc::clone(&backend),
+            &ws_id,
+            &["random_pet.root".to_string()],
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("prevent_destroy"), "{err:#}");
+
+    engine
+        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[])
+        .await
+        .unwrap();
+    assert_eq!(backend.count_resources(&ws_id).await.unwrap(), 0);
     pm.stop_all().await.unwrap();
 }

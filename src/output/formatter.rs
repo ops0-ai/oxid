@@ -23,11 +23,13 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         return;
     }
 
-    // Check if there are any actionable changes (engine already filtered by target)
+    // Check if there are any actionable changes (engine already filtered by target).
+    // Data sources already read during the plan are not actions.
     let actionable: Vec<&PlannedChange> = plan
         .changes
         .iter()
         .filter(|c| c.action != ResourceAction::NoOp)
+        .filter(|c| !(c.action == ResourceAction::Read && c.planned_state.is_some()))
         .collect();
 
     if !actionable.is_empty() {
@@ -99,7 +101,11 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
                 ResourceAction::Delete => ("-", |s: &str| s.red()),
                 _ => ("+", |s: &str| s.green()),
             };
-            let value_display = "(known after apply)".to_string();
+            let value_display = match &output.value {
+                _ if output.sensitive => "(sensitive value)".to_string(),
+                Some(v) if output.value_known => format_output_value(v, 1),
+                _ => "(known after apply)".to_string(),
+            };
             let line = format!(
                 "  {} {:<width$} = {}",
                 icon,
@@ -226,23 +232,28 @@ fn print_resource_change(change: &PlannedChange) {
                     }
                 }
 
-                let is_user_set = user_keys.contains(key.as_str());
-                let prior_value = prior_obj.and_then(|p| p.get(key.as_str()));
-
-                let display_val = format_value_short(value);
-
-                // Show change marker for updates
+                let masked = change.sensitive_attrs.iter().any(|k| k == key.as_str());
+                // Updates and replacements show `old -> new` for what changes.
+                let changed_from = match change.action {
+                    ResourceAction::Update | ResourceAction::Replace => prior_obj
+                        .and_then(|p| p.get(key.as_str()))
+                        .filter(|p| *p != value),
+                    _ => None,
+                };
+                let mut display_val = match changed_from {
+                    _ if masked => "(sensitive value)".to_string(),
+                    Some(old) if !old.is_null() => format_change(old, value),
+                    _ => format_value_short(value),
+                };
+                if change.action == ResourceAction::Replace
+                    && change.requires_replace.iter().any(|k| k == key.as_str())
+                {
+                    display_val.push_str(" # forces replacement");
+                }
                 let attr_icon = match change.action {
-                    ResourceAction::Update => {
-                        if prior_value.map(|p| p != value).unwrap_or(true) && is_user_set {
+                    ResourceAction::Update | ResourceAction::Replace => {
+                        if changed_from.is_some() {
                             "~"
-                        } else {
-                            " "
-                        }
-                    }
-                    ResourceAction::Replace => {
-                        if change.requires_replace.contains(&key.to_string()) {
-                            "#" // forces replacement
                         } else {
                             " "
                         }
@@ -269,7 +280,11 @@ fn print_resource_change(change: &PlannedChange) {
                     if value.is_null() {
                         continue;
                     }
-                    let display_val = format_value_short(value);
+                    let display_val = if change.sensitive_attrs.iter().any(|k| k == key) {
+                        "(sensitive value)".to_string()
+                    } else {
+                        format_value_short(value)
+                    };
                     let line = format!(
                         "      + {:<width$} = {}",
                         key,
@@ -292,6 +307,33 @@ fn print_resource_change(change: &PlannedChange) {
     );
     println!("{}", color_fn(&closing));
     println!();
+}
+
+/// `old -> new`; for two maps, only the keys that change, one per line, as Terraform shows them.
+fn format_change(old: &serde_json::Value, new: &serde_json::Value) -> String {
+    let (Some(o), Some(n)) = (old.as_object(), new.as_object()) else {
+        return format!("{} -> {}", format_value_short(old), format_value_short(new));
+    };
+    let mut keys: Vec<&String> = o.keys().chain(n.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut lines = vec!["{".to_string()];
+    for k in keys {
+        let line = match (o.get(k), n.get(k)) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), Some(b)) => format!(
+                "~ \"{k}\" = {} -> {}",
+                format_value_short(a),
+                format_value_short(b)
+            ),
+            (None, Some(b)) => format!("+ \"{k}\" = {}", format_value_short(b)),
+            (Some(a), None) => format!("- \"{k}\" = {}", format_value_short(a)),
+            (None, None) => continue,
+        };
+        lines.push(format!("          {line}"));
+    }
+    lines.push("        }".to_string());
+    lines.join("\n")
 }
 
 /// Format a JSON value for short inline display.
@@ -478,16 +520,18 @@ pub fn print_plan_json(plan: &PlanSummary) {
             let actions = action_to_tf_actions(&c.action);
             let provider_name = normalize_provider_name(&c.provider_source);
 
-            let before_sensitive = if c.prior_state.is_none() {
-                serde_json::json!(false)
-            } else {
-                build_sensitive_values(c.prior_state.as_ref())
+            let mark = |state: Option<&serde_json::Value>| match state {
+                None => serde_json::json!(false),
+                Some(_) => {
+                    let mut marks = build_sensitive_values(state);
+                    for k in &c.sensitive_attrs {
+                        marks[k.as_str()] = serde_json::json!(true);
+                    }
+                    marks
+                }
             };
-            let after_sensitive = if c.planned_state.is_none() {
-                serde_json::json!(false)
-            } else {
-                build_sensitive_values(c.planned_state.as_ref())
-            };
+            let before_sensitive = mark(c.prior_state.as_ref());
+            let after_sensitive = mark(c.planned_state.as_ref());
 
             let mut entry = serde_json::json!({
                 "address": c.address,
@@ -548,12 +592,11 @@ pub fn print_plan_json(plan: &PlanSummary) {
     // Build planned_values.outputs (Terraform: just {"sensitive": false} per output)
     let mut planned_outputs = serde_json::Map::new();
     for output in &plan.outputs {
-        planned_outputs.insert(
-            output.name.clone(),
-            serde_json::json!({
-                "sensitive": false,
-            }),
-        );
+        let mut planned = serde_json::json!({ "sensitive": output.sensitive });
+        if let Some(v) = output.value.as_ref().filter(|_| output.value_known) {
+            planned["value"] = v.clone();
+        }
+        planned_outputs.insert(output.name.clone(), planned);
     }
 
     // Build output_changes (Terraform format: map of name → change object)
@@ -565,9 +608,9 @@ pub fn print_plan_json(plan: &PlanSummary) {
             serde_json::json!({
                 "actions": actions,
                 "before": null,
-                "after": null,
+                "after": output.value.as_ref().filter(|_| output.value_known),
                 "after_unknown": !output.value_known,
-                "after_sensitive": false,
+                "after_sensitive": output.sensitive,
                 "before_sensitive": false,
             }),
         );

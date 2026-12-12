@@ -432,6 +432,28 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
+    async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
+        let expires_at = lock_expiry(chrono::Utc::now(), Some(ttl_secs)).map(|t| t.to_rfc3339());
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut renewed = 0;
+        for id in lock_ids {
+            renewed += tx.execute(
+                "UPDATE resource_locks SET expires_at = ?1 WHERE lock_id = ?2",
+                params![expires_at, id],
+            )?;
+        }
+        tx.commit()?;
+        if renewed < lock_ids.len() {
+            return Err(StateError::LocksLost {
+                lost: lock_ids.len() - renewed,
+                held: lock_ids.len(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     async fn get_resource_versions(
@@ -1191,8 +1213,8 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value
         Ok(serde_json::Value::Object(map))
     })?;
 
-    let result: Vec<serde_json::Value> = rows.filter_map(|r| r.ok()).collect();
-    Ok(result)
+    // A row that fails to step (e.g. a function error) fails the query, not drops the row.
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {

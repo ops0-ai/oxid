@@ -68,7 +68,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Initialize project — download providers, create state database
-    Init,
+    Init {
+        /// Select the newest provider versions allowed by the configuration, ignoring the
+        /// versions recorded in .terraform.lock.hcl (`-upgrade` also works)
+        #[arg(long)]
+        upgrade: bool,
+    },
 
     /// Show execution plan (resource-level create/update/delete)
     Plan {
@@ -261,6 +266,9 @@ enum StateCommands {
         /// Locked resource address
         address: String,
     },
+
+    /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<database>_<schema>)
+    SetupQueryRole,
 }
 
 #[derive(Subcommand)]
@@ -308,7 +316,14 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     reset_sigpipe();
 
-    let cli = Cli::parse();
+    // Terraform spells it `-upgrade`; clap only knows `--upgrade`.
+    let cli = Cli::parse_from(std::env::args_os().map(|a| {
+        if a == "-upgrade" {
+            "--upgrade".into()
+        } else {
+            a
+        }
+    }));
 
     let console_filter = if cli.verbose {
         EnvFilter::new("debug")
@@ -355,8 +370,8 @@ async fn main() -> Result<()> {
             .init();
     };
 
-    match cli.command {
-        Commands::Init => cmd_init(&cli).await,
+    let result = match cli.command {
+        Commands::Init { upgrade } => cmd_init(&cli, upgrade).await,
         Commands::Plan {
             ref target,
             json,
@@ -401,7 +416,15 @@ async fn main() -> Result<()> {
             json,
         } => cmd_history(&cli, address, limit, json).await,
         Commands::Watch => cmd_watch().await,
+    };
+    if let Some(e) = result.as_ref().err() {
+        if e.downcast_ref::<state::lock::Interrupted>().is_some() {
+            provider::protocol::kill_live_providers();
+            eprintln!("\n{}", "Interrupted. State locks were released.".yellow());
+            std::process::exit(130);
+        }
     }
+    result
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -449,7 +472,10 @@ async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
                 display_host.split('?').next().unwrap_or(display_host),
                 schema
             );
-            let backend = PostgresBackend::connect(&connection_string, &schema).await?;
+            let mut backend = PostgresBackend::connect(&connection_string, &schema).await?;
+            if let Ok(url) = std::env::var("OXID_QUERY_DATABASE_URL") {
+                backend = backend.with_query_url(&url);
+            }
             Ok(Box::new(backend))
         }
         #[cfg(not(feature = "postgres"))]
@@ -466,7 +492,7 @@ fn provider_manager(working_dir: &str) -> ProviderManager {
 
 // ─── Commands ────────────────────────────────────────────────────────────────
 
-async fn cmd_init(cli: &Cli) -> Result<()> {
+async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
     tracing::info!(event = "command.init", config = %cli.config, "Initializing project");
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
@@ -492,8 +518,8 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
     if mode != loader::ConfigMode::Yaml || config_path.exists() {
         match loader::load_workspace(config_path) {
             Ok(workspace) => {
-                let pm = provider_manager(working_dir);
-                let mut downloaded = 0;
+                let pm = provider_manager(working_dir).with_upgrade(upgrade);
+                let (mut downloaded, mut cached) = (0, 0);
 
                 // Build the final provider download list, merging:
                 //   1. terraform.required_providers (authoritative source for non-hashicorp providers)
@@ -525,16 +551,34 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
                 }
 
                 let mut failed: Vec<String> = Vec::new();
-                for (source, version_constraint) in providers_to_download.values() {
-                    let version = version_constraint.as_deref().unwrap_or(">= 0.0.0");
-                    tracing::info!(
-                        provider = %source,
-                        version = %version,
-                        "Downloading provider"
-                    );
-                    match pm.ensure_provider(source, version).await {
-                        Ok(path) => {
-                            println!("  {} {} ({})", "+".green(), source.bold(), path.display());
+                // Installed or re-verified concurrently; reported in a stable order.
+                let installs = futures::future::join_all(providers_to_download.values().map(
+                    |(source, version_constraint)| {
+                        let version = version_constraint.as_deref().unwrap_or(">= 0.0.0");
+                        tracing::info!(provider = %source, version = %version, "Installing provider");
+                        let pm = &pm;
+                        async move { (source, pm.ensure_provider(source, version).await) }
+                    },
+                ))
+                .await;
+                for (source, installed) in installs {
+                    match installed {
+                        Ok(p) if p.cached => {
+                            println!(
+                                "  {} Using cached provider {} ({})",
+                                "-".dimmed(),
+                                source.bold(),
+                                p.binary.display()
+                            );
+                            cached += 1;
+                        }
+                        Ok(p) => {
+                            println!(
+                                "  {} {} ({})",
+                                "+".green(),
+                                source.bold(),
+                                p.binary.display()
+                            );
                             downloaded += 1;
                         }
                         Err(e) => {
@@ -543,12 +587,21 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
                         }
                     }
                 }
-                if downloaded > 0 {
+                if downloaded > 0 || cached > 0 {
                     println!();
+                }
+                if downloaded > 0 {
                     println!(
                         "{} Downloaded {} provider(s).",
                         "✓".green().bold(),
                         downloaded
+                    );
+                }
+                if cached > 0 {
+                    println!(
+                        "{} Using {} cached provider(s).",
+                        "✓".green().bold(),
+                        cached
                     );
                 }
                 // A provider that failed verification must fail init, so CI notices.
@@ -560,9 +613,9 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
                     );
                 }
             }
-            Err(_) => {
-                // No config found yet — that's fine for init
-            }
+            // A broken configuration fails init; no configuration yet is fine.
+            Err(e) if loader::has_config(config_path) => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -818,7 +871,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 .filter(|c| c.address.starts_with("data."))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
+            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan.changes).await?;
         }
 
         return Ok(());
@@ -857,7 +910,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         .collect();
     let locks = acquire_run_locks(&*backend, &ws.id, &changed).await?;
 
-    let applied = async {
+    let applied = hold_run_locks(&*backend, &locks, async {
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
         for address in &changed {
             if planned_versions.get(address) != current.get(address) {
@@ -872,7 +925,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .start_run(
                 &ws.id,
                 "apply",
-                (plan.creates + plan.updates + plan.deletes) as i32,
+                (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
             )
             .await?;
 
@@ -881,17 +934,32 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
-        let status = if summary.failed == 0 {
+        // Skipped nodes (after a failure or an interrupt) mean the run did not finish.
+        let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
         } else {
             "failed"
         };
-        let total_succeeded = (summary.added + summary.changed + summary.destroyed) as i32;
+        let total_succeeded = summary
+            .results
+            .iter()
+            .filter(|r| r.status == dag::walker::NodeStatus::Succeeded)
+            .filter(|r| {
+                plan.changes.iter().any(|c| {
+                    c.address == r.address
+                        && !matches!(
+                            c.action,
+                            executor::engine::ResourceAction::NoOp
+                                | executor::engine::ResourceAction::Read
+                        )
+                })
+            })
+            .count() as i32;
         backend
             .complete_run(&run_id, status, total_succeeded, summary.failed as i32)
             .await?;
         Ok(summary)
-    }
+    })
     .await;
     release_run_locks(&*backend, &locks).await;
     let summary = applied?;
@@ -910,7 +978,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .filter(|r| r.address.starts_with("data."))
             .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
             .collect();
-        store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
+        store_outputs(&workspace, &backend, &ws.id, &data_states, &plan.changes).await?;
     }
 
     if summary.failed > 0 {
@@ -933,8 +1001,7 @@ async fn save_upgraded_states(
     }
 }
 
-/// How long a run lock survives a crashed oxid before another run may reclaim it.
-const RUN_LOCK_TTL_SECS: u64 = 2 * 60 * 60;
+use state::lock::RUN_LOCK_TTL_SECS;
 
 fn lock_holder() -> String {
     let user = std::env::var("USER")
@@ -966,6 +1033,17 @@ async fn acquire_run_locks(
         })
 }
 
+/// Run `work` holding `locks`: renewed while it runs, Ctrl-C interrupts it (exit 130).
+/// The caller releases the locks afterwards on every path.
+async fn hold_run_locks<T>(
+    backend: &dyn StateBackend,
+    locks: &[state::models::Lock],
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let ids: Vec<String> = locks.iter().map(|l| l.lock_id.clone()).collect();
+    state::lock::hold_locks(backend, &ids, RUN_LOCK_TTL_SECS, work).await
+}
+
 async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::Lock]) {
     if locks.is_empty() {
         return;
@@ -986,6 +1064,8 @@ async fn store_outputs(
     workspace_id: &str,
     // Data sources are not persisted; their states from this run
     data_states: &[(String, serde_json::Value)],
+    // The plan, for which attributes are shown masked
+    changes: &[executor::engine::PlannedChange],
 ) -> Result<()> {
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());
@@ -1005,6 +1085,13 @@ async fn store_outputs(
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
+    // Values no output may show: sensitive variables, and masked attributes as now in state.
+    let mut secrets = executor::engine::sensitive_values(workspace, &var_defaults);
+    for c in changes {
+        if let Some(state) = resource_states.get(&c.address) {
+            executor::engine::masked_strings(&c.sensitive_attrs, &state, &mut secrets);
+        }
+    }
     let (graph, _) = dag::resource_graph::build_resource_dag(
         workspace,
         &executor::engine::build_provider_map(workspace),
@@ -1035,20 +1122,20 @@ async fn store_outputs(
                 output.name
             );
         }
-        let display = if output.sensitive {
+        // An output showing a sensitive variable is treated as sensitive (shown masked, stored encrypted).
+        let sensitive = output.sensitive || executor::engine::reveals(&value, &secrets);
+        let display = if sensitive {
             "<sensitive>".to_string()
         } else {
             output::formatter::format_output_value(&value, 0)
         };
         println!("{:<width$} = {}", output.name, display, width = name_width);
 
-        let value_str = serde_json::to_string(&value).unwrap_or_default();
-        if let Err(e) = backend
-            .set_output(workspace_id, "", &output.name, &value_str, output.sensitive)
+        let value_str = serde_json::to_string(&value)?;
+        backend
+            .set_output(workspace_id, "", &output.name, &value_str, sensitive)
             .await
-        {
-            tracing::warn!("Failed to store output '{}': {}", output.name, e);
-        }
+            .with_context(|| format!("Failed to store output \"{}\"", output.name))?;
     }
     Ok(())
 }
@@ -1150,14 +1237,15 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_destroy(cli: &Cli, _targets: &[String], auto_approve: bool) -> Result<()> {
+async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<()> {
     tracing::info!(
         event = "command.destroy",
         auto_approve = auto_approve,
+        targets = ?targets,
         "Starting destroy"
     );
     let workspace = loader::load_workspace(Path::new(&cli.config))?;
-    let backend = open_backend(&cli.working_dir).await?;
+    let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
     let ws = backend
@@ -1165,33 +1253,48 @@ async fn cmd_destroy(cli: &Cli, _targets: &[String], auto_approve: bool) -> Resu
         .await?
         .context("No default workspace. Run 'oxid init' first.")?;
 
-    // Show what will be destroyed
-    let resource_count = backend.count_resources(&ws.id).await?;
-    if resource_count == 0 {
-        println!("{}", "No resources in state. Nothing to destroy.".dimmed());
+    // What this destroy removes, and the versions it is based on (re-checked under the locks)
+    let planned_versions: std::collections::HashMap<String, i64> = backend
+        .list_resources(&ws.id, &ResourceFilter::default())
+        .await?
+        .into_iter()
+        .map(|r| (r.address, r.version))
+        .collect();
+    let in_state = planned_versions.keys().cloned().collect();
+    let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
+    if to_destroy.is_empty() {
+        if targets.is_empty() {
+            println!("{}", "No resources in state. Nothing to destroy.".dimmed());
+        } else {
+            println!(
+                "{}",
+                "No resources in state match the given -target addresses. Nothing to destroy."
+                    .dimmed()
+            );
+        }
         return Ok(());
     }
 
-    // List resources that will be destroyed
-    let resources = backend
-        .list_resources(&ws.id, &crate::state::models::ResourceFilter::default())
-        .await?;
-
     println!("\nDestruction Plan");
     println!("{}", "─".repeat(60));
-    for r in &resources {
-        println!("  {} {}", "-".red().bold(), r.address.red());
+    for address in &to_destroy {
+        println!("  {} {}", "-".red().bold(), address.red());
     }
     println!("{}", "─".repeat(60));
     println!(
         "\n{} This will destroy {} resource(s).",
         "⚠".yellow().bold(),
-        resource_count.to_string().red().bold()
+        to_destroy.len().to_string().red().bold()
     );
 
     if !auto_approve {
         println!(
-            "\nDo you really want to destroy all resources? Only '{}' will be accepted.",
+            "\nDo you really want to destroy {}? Only '{}' will be accepted.",
+            if targets.is_empty() {
+                "all resources"
+            } else {
+                "these resources"
+            },
             "yes".bold()
         );
         print!("  Enter a value: ");
@@ -1208,27 +1311,45 @@ async fn cmd_destroy(cli: &Cli, _targets: &[String], auto_approve: bool) -> Resu
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism);
 
-    // Destroy touches everything, so it takes the whole-workspace lock.
-    let backend_arc: Arc<dyn StateBackend> = Arc::from(backend);
-    let locks = acquire_run_locks(
-        &*backend_arc,
-        &ws.id,
-        &[state::models::WORKSPACE_LOCK_ADDRESS.to_string()],
-    )
-    .await?;
-    let destroyed = async {
-        let run_id = backend_arc
-            .start_run(&ws.id, "destroy", resource_count as i32)
+    // A full destroy touches everything: the whole-workspace lock. A targeted one locks only
+    // the addresses it destroys, like apply.
+    let lock_addresses = if targets.is_empty() {
+        vec![state::models::WORKSPACE_LOCK_ADDRESS.to_string()]
+    } else {
+        to_destroy.clone()
+    };
+    let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses).await?;
+    let destroyed = hold_run_locks(&*backend, &locks, async {
+        let current: std::collections::HashMap<String, i64> = backend
+            .list_resources(&ws.id, &ResourceFilter::default())
+            .await?
+            .into_iter()
+            .map(|r| (r.address, r.version))
+            .collect();
+        let now = executor::engine::destroy_addresses(
+            &workspace,
+            targets,
+            &current.keys().cloned().collect(),
+        )?;
+        if now != to_destroy
+            || to_destroy
+                .iter()
+                .any(|a| planned_versions.get(a) != current.get(a))
+        {
+            bail!("State changed after this destroy plan was made (another run?). Re-run destroy.");
+        }
+        let run_id = backend
+            .start_run(&ws.id, "destroy", to_destroy.len() as i32)
             .await?;
         let summary = engine
-            .destroy(&workspace, Arc::clone(&backend_arc), &ws.id)
+            .destroy(&workspace, Arc::clone(&backend), &ws.id, targets)
             .await?;
-        let status = if summary.failed == 0 {
+        let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
         } else {
             "failed"
         };
-        backend_arc
+        backend
             .complete_run(
                 &run_id,
                 status,
@@ -1237,9 +1358,9 @@ async fn cmd_destroy(cli: &Cli, _targets: &[String], auto_approve: bool) -> Resu
             )
             .await?;
         anyhow::Ok(summary)
-    }
+    })
     .await;
-    release_run_locks(&*backend_arc, &locks).await;
+    release_run_locks(&*backend, &locks).await;
     let summary = destroyed?;
 
     engine.shutdown().await?;
@@ -1351,6 +1472,34 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             backend.force_unlock(address, &ws.id).await?;
             output::formatter::print_success(&format!("Released lock on {}", address));
         }
+
+        StateCommands::SetupQueryRole => match resolve_backend_config() {
+            #[cfg(feature = "postgres")]
+            StateBackendConfig::Postgres {
+                connection_string,
+                schema,
+            } => {
+                let backend = PostgresBackend::connect(&connection_string, &schema).await?;
+                let password = std::env::var("OXID_QUERY_ROLE_PASSWORD").ok();
+                backend.setup_query_role(password.as_deref()).await?;
+                output::formatter::print_success(&format!(
+                    "Role {} can now read the oxid tables in schema {}.",
+                    backend.query_role(),
+                    schema
+                ));
+                if password.is_some() {
+                    println!(
+                        "  Set OXID_QUERY_DATABASE_URL to a URL that logs in as {} so `oxid query` runs under that login.",
+                        backend.query_role()
+                    );
+                } else {
+                    println!(
+                        "  `oxid query` switches to it with SET ROLE. For full isolation, re-run with OXID_QUERY_ROLE_PASSWORD set and use OXID_QUERY_DATABASE_URL."
+                    );
+                }
+            }
+            _ => bail!("setup-query-role is for the PostgreSQL backend (set OXID_DATABASE_URL)"),
+        },
     }
 
     Ok(())

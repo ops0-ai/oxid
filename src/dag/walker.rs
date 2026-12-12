@@ -328,7 +328,10 @@ impl DagWalker {
                             }
                             let skip_address = graph[skip_idx].address().to_string();
                             let skip_is_output = matches!(graph[skip_idx], DagNode::Output { .. });
-                            let reason = format!("Dependency '{}' failed", result.address);
+                            let reason = match &result.status {
+                                NodeStatus::Skipped(why) => why.clone(),
+                                _ => format!("Dependency '{}' failed", result.address),
+                            };
 
                             if !skip_is_output && mode != WalkMode::Plan {
                                 resource_completed += 1;
@@ -395,13 +398,17 @@ fn spawn_node(
 
     // Only show progress for resources that have actual changes
     let show_progress = if let Some(ref changed) = changed_addresses {
-        changed.contains_key(&address) || is_data
+        changed.contains_key(&address) || (is_data && mode != WalkMode::Destroy)
     } else {
         true // No filter = show everything (plan mode, destroy mode)
     };
 
     // Show progress for resources only (not outputs, not unchanged)
-    if !is_output && show_progress && mode != WalkMode::Plan {
+    if !is_output
+        && show_progress
+        && mode != WalkMode::Plan
+        && !crate::state::lock::stop_requested()
+    {
         // Use the planned action to determine the verb
         let action = changed_addresses
             .as_ref()
@@ -437,12 +444,23 @@ fn spawn_node(
 
         // A panicking node fails like an error; otherwise its result never arrives and the
         // walk waits forever.
-        let result =
+        // After an interrupt (or lost locks) nothing new starts; running nodes finish.
+        let stopped = crate::state::lock::stop_requested();
+        let result = if stopped {
+            Ok(None)
+        } else {
             futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(executor(idx, node)))
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: panicked")));
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: panicked")))
+        };
 
         let node_result = match result {
+            _ if stopped => NodeResult {
+                node_index: idx,
+                address,
+                status: NodeStatus::Skipped("run interrupted".into()),
+                outputs: None,
+            },
             Ok(outputs) => NodeResult {
                 node_index: idx,
                 address,

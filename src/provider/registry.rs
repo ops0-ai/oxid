@@ -6,7 +6,7 @@ use colored::Colorize;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::cache::VERIFIED_MARKER;
+use super::cache::{VerifiedProvider, OXID_FILE_PREFIX, VERIFIED_MARKER};
 use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
 
 /// Only this exact env var (set to "1") skips GPG verification of provider checksums.
@@ -85,6 +85,8 @@ pub struct RegistryClient {
     http: reqwest::Client,
     base_url: String,
     lock_file: PathBuf,
+    /// `oxid init -upgrade`: ignore the lock file's version pins (hashes still checked).
+    upgrade: bool,
 }
 
 impl Default for RegistryClient {
@@ -103,7 +105,23 @@ impl RegistryClient {
             http: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
             lock_file: PathBuf::from(LOCK_FILE_NAME),
+            upgrade: false,
         }
+    }
+
+    /// A client for another registry that shares this one's lock file and upgrade mode.
+    pub fn for_base_url(&self, base_url: &str) -> Self {
+        Self {
+            lock_file: self.lock_file.clone(),
+            upgrade: self.upgrade,
+            ..Self::with_base_url(base_url)
+        }
+    }
+
+    /// Allow versions other than the locked ones (`oxid init -upgrade`).
+    pub fn with_upgrade(mut self, upgrade: bool) -> Self {
+        self.upgrade = upgrade;
+        self
     }
 
     /// Use a lock file other than `./.terraform.lock.hcl`.
@@ -215,108 +233,105 @@ impl RegistryClient {
 
         let lock = LockFile::load(&self.lock_file)?;
         let address = provider_address(self.host(), namespace, provider_type);
-        let locked = lock.providers.get(&address).map(|p| p.version.as_str());
+        let locked = lock
+            .providers
+            .get(&address)
+            .map(|p| p.version.as_str())
+            .filter(|_| !self.upgrade);
         select_version(&versions, constraint, locked)
             .with_context(|| format!("Provider {}/{}", namespace, provider_type))
     }
 }
 
+/// The version an exact constraint (`1.2.3` or `= 1.2.3`) names; `None` for other operators.
+pub fn exact_version(constraint: &str) -> Option<&str> {
+    let c = constraint.trim();
+    if c.starts_with(['~', '>', '<', '!']) || c.contains(',') {
+        return None;
+    }
+    Some(c.strip_prefix('=').map_or(c, str::trim))
+}
+
 /// Pick the version to install from the registry's `versions` for `constraint`.
-/// If `locked` (the lock file's version) satisfies the constraint it wins, as in Terraform;
-/// otherwise the newest match is chosen.
+/// If `locked` (the lock file's version) is given it must satisfy the constraint, as in
+/// Terraform: changing the selected version needs `oxid init -upgrade` (which passes `None`).
+/// Otherwise the newest match is chosen.
 pub fn select_version(
     versions: &[String],
     constraint: &str,
     locked: Option<&str>,
 ) -> Result<String> {
     let constraint = constraint.trim();
-    let pick = |mut matching: Vec<&str>| -> Result<String> {
-        if let Some(l) = locked.filter(|l| matching.contains(l)) {
-            return Ok(l.to_string());
+    let parse = |v: &str| -> Vec<u64> { v.split('.').filter_map(|p| p.parse().ok()).collect() };
+
+    let matching: Vec<&str> = if let Some(exact) = exact_version(constraint) {
+        versions
+            .iter()
+            .map(String::as_str)
+            .filter(|v| *v == exact)
+            .collect()
+    } else {
+        // Comma-separated parts must all hold: ">= 5.0, < 6.0".
+        let mut parts = Vec::new();
+        for part in constraint.split(',').map(str::trim) {
+            let op = ["~>", ">=", "<=", "!=", ">", "<", "="]
+                .into_iter()
+                .find(|op| part.starts_with(op))
+                .unwrap_or("=");
+            let want = parse(part.trim_start_matches(op).trim());
+            if want.is_empty() {
+                bail!("Invalid version constraint '{}'", constraint);
+            }
+            parts.push((op, want));
         }
-        matching.sort_by(|a, b| compare_versions(b, a));
-        matching
-            .first()
-            .map(|v| v.to_string())
-            .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint))
+        versions
+            .iter()
+            .map(String::as_str)
+            .filter(|v| {
+                let have = parse(v);
+                parts.iter().all(|(op, want)| {
+                    let cmp = compare_version_tuples(&have, want);
+                    match *op {
+                        // ~> 1.2 means >= 1.2, < 2.0: all but the last part fixed
+                        "~>" => {
+                            cmp != std::cmp::Ordering::Less
+                                && have.len() >= want.len()
+                                && have[..want.len() - 1] == want[..want.len() - 1]
+                        }
+                        ">=" => cmp != std::cmp::Ordering::Less,
+                        "<=" => cmp != std::cmp::Ordering::Greater,
+                        ">" => cmp == std::cmp::Ordering::Greater,
+                        "<" => cmp == std::cmp::Ordering::Less,
+                        "!=" => cmp != std::cmp::Ordering::Equal,
+                        _ => cmp == std::cmp::Ordering::Equal,
+                    }
+                })
+            })
+            .collect()
     };
 
-    // Exact version
-    if !constraint.starts_with('~')
-        && !constraint.starts_with('>')
-        && !constraint.starts_with('<')
-        && !constraint.starts_with('=')
-    {
-        if versions.iter().any(|v| v == constraint) {
-            return Ok(constraint.to_string());
+    if let Some(l) = locked {
+        if matching.contains(&l) {
+            return Ok(l.to_string());
         }
-        bail!("Version {} not found", constraint);
+        bail!(
+            "the locked version {} is not available or does not match the version constraint \"{}\"; \
+             run `oxid init -upgrade` to select a new version",
+            l,
+            constraint
+        );
     }
-
-    // ~> pessimistic constraint: ~> 1.2 means >= 1.2.0, < 2.0.0
-    if constraint.starts_with("~>") {
-        let version_part = constraint.trim_start_matches("~>").trim();
-        let parts: Vec<u64> = version_part
-            .split('.')
-            .filter_map(|p| p.parse().ok())
-            .collect();
-        if parts.is_empty() {
-            bail!("Invalid version constraint '{}'", constraint);
-        }
-
-        let matching: Vec<&str> = versions
-            .iter()
-            .filter(|v| {
-                let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-                if v_parts.len() < parts.len() {
-                    return false;
-                }
-                // Must match all but last constraint part, and last must be >=
-                for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
-                    if v_parts.get(i) != Some(part) {
-                        return false;
-                    }
-                }
-                let last_idx = parts.len() - 1;
-                v_parts
-                    .get(last_idx)
-                    .map(|v| *v >= parts[last_idx])
-                    .unwrap_or(false)
-            })
-            .map(|v| v.as_str())
-            .collect();
-
-        return pick(matching);
+    if let Some(exact) = exact_version(constraint) {
+        return match matching.first() {
+            Some(v) => Ok(v.to_string()),
+            None => bail!("Version {} not found", exact),
+        };
     }
-
-    // >= constraint
-    if constraint.starts_with(">=") {
-        let version_part = constraint.trim_start_matches(">=").trim();
-        let min_parts: Vec<u64> = version_part
-            .split('.')
-            .filter_map(|p| p.parse().ok())
-            .collect();
-
-        let matching: Vec<&str> = versions
-            .iter()
-            .filter(|v| {
-                let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-                compare_version_tuples(&v_parts, &min_parts) != std::cmp::Ordering::Less
-            })
-            .map(|v| v.as_str())
-            .collect();
-
-        return pick(matching);
-    }
-
-    // Fallback (other operators): locked version if listed, else the registry's first entry
-    if let Some(l) = locked.filter(|l| versions.iter().any(|v| v == l)) {
-        return Ok(l.to_string());
-    }
-    versions
-        .first()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("No versions available"))
+    matching
+        .into_iter()
+        .max_by(|a, b| compare_versions(a, b))
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint))
 }
 
 impl RegistryClient {
@@ -410,7 +425,7 @@ impl RegistryClient {
         &self,
         source: &ProviderSource,
         dest_dir: &Path,
-    ) -> Result<PathBuf> {
+    ) -> Result<VerifiedProvider> {
         let label = format!(
             "{}/{} v{}",
             source.namespace, source.provider_type, source.version
@@ -452,32 +467,41 @@ impl RegistryClient {
         let own_hashes = vec![format!("zh:{}", digest), h1_hash(&zip_bytes)?];
 
         let address = provider_address(self.host(), &source.namespace, &source.provider_type);
-        LockFile::load(&self.lock_file)?.verify(&address, &source.version, &own_hashes)?;
+        self.check_lock(
+            &LockFile::load(&self.lock_file)?,
+            &address,
+            &source.version,
+            &own_hashes,
+        )?;
 
-        // Stale marker from an earlier install must not vouch for this extraction.
-        std::fs::create_dir_all(dest_dir)
-            .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
-        let marker = dest_dir.join(VERIFIED_MARKER);
-        if marker.exists() {
-            std::fs::remove_file(&marker)
-                .with_context(|| format!("Failed to remove {}", marker.display()))?;
-        }
-        // Leftover binaries (e.g. from pre-verification versions) must not run under a new marker.
-        for entry in std::fs::read_dir(dest_dir)
-            .with_context(|| format!("Failed to read {}", dest_dir.display()))?
-        {
-            let path = entry?.path();
-            let stale = path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("terraform-provider-"));
-            if stale {
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("Failed to remove {}", path.display()))?;
-            }
-        }
-        let binary_path = extract_provider_archive(&zip_bytes, dest_dir)?;
+        // Extract into a fresh sibling directory, then swap it in: another oxid process never
+        // sees a half-written package, and no stale marker or binary survives (the package is
+        // re-verified by hashing everything in its directory).
+        let parent = dest_dir
+            .parent()
+            .context("provider cache directory has no parent")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        let staging = tempfile::Builder::new()
+            .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
+            .tempdir_in(parent)
+            .with_context(|| {
+                format!(
+                    "Failed to create a staging directory in {}",
+                    parent.display()
+                )
+            })?;
+        let staged_binary = extract_provider_archive(&zip_bytes, staging.path())?;
+        let marker = staging.path().join(VERIFIED_MARKER);
         std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
             .with_context(|| format!("Failed to write {}", marker.display()))?;
+        if dest_dir.exists() {
+            std::fs::remove_dir_all(dest_dir)
+                .with_context(|| format!("Failed to clear {}", dest_dir.display()))?;
+        }
+        std::fs::rename(staging.path(), dest_dir)
+            .with_context(|| format!("Failed to install into {}", dest_dir.display()))?;
+        let binary_path = dest_dir.join(staged_binary.file_name().context("binary has no name")?);
 
         // Lock every hash in the signed SHA256SUMS (all platforms), exactly as `terraform init`.
         // Unsigned SHA256SUMS must not vouch for other platforms: then lock only our own hashes.
@@ -493,7 +517,7 @@ impl RegistryClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut lock = LockFile::load(&self.lock_file)?;
-        lock.verify(&address, &source.version, &own_hashes)?;
+        self.check_lock(&lock, &address, &source.version, &own_hashes)?;
         lock.record(
             &address,
             &source.version,
@@ -501,12 +525,36 @@ impl RegistryClient {
         );
         lock.save(&self.lock_file)?;
 
-        Ok(binary_path)
+        Ok(VerifiedProvider {
+            binary: binary_path,
+            h1: own_hashes[1].clone(),
+            cached: false,
+        })
+    }
+
+    /// The lock file must agree with this package, except that `-upgrade` may move the version.
+    fn check_lock(
+        &self,
+        lock: &LockFile,
+        address: &str,
+        version: &str,
+        hashes: &[String],
+    ) -> Result<()> {
+        let upgrading = self.upgrade
+            && lock
+                .providers
+                .get(address)
+                .is_some_and(|l| l.version != version);
+        if upgrading {
+            return Ok(());
+        }
+        lock.verify(address, version, hashes)
     }
 }
 
-/// Version strings from the registry are used as directory names: allow only semver characters.
-pub(crate) fn is_safe_version(v: &str) -> bool {
+/// Version strings (config, lock file, registry) are used as directory names: allow only
+/// semver characters.
+pub fn is_safe_version(v: &str) -> bool {
     !v.is_empty()
         && !v.starts_with('.')
         && v.chars()
@@ -521,31 +569,80 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Terraform's `h1:` hash of a provider zip (Go `dirhash.HashZip`): SHA-256 over the sorted
 /// lines `"<hex sha256 of entry>  <entry name>\n"`, base64-encoded.
 pub fn h1_hash(archive: &[u8]) -> Result<String> {
-    use base64::Engine;
-
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .context("Provider archive is not a valid zip")?;
     let mut files = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let name = entry.name().to_string();
-        if name.contains('\n') {
-            bail!("zip entry name contains a newline");
-        }
         let mut hasher = Sha256::new();
         std::io::copy(&mut entry, &mut hasher)
             .with_context(|| format!("Failed to read {}", name))?;
         files.push((name, hex::encode(hasher.finalize())));
     }
+    h1_of_files(files)
+}
+
+/// Terraform's `h1:` hash of an extracted package directory (Go `dirhash.HashDir`), ignoring
+/// oxid's own `.oxid*` files. Equals [`h1_hash`] of the zip it was extracted from, so a cached
+/// package can be checked against the lock file. Anything but regular files fails.
+pub fn package_h1(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|n| anyhow::anyhow!("non-UTF-8 file name {:?} in {}", n, dir.display()))?;
+        if name.starts_with(OXID_FILE_PREFIX) {
+            continue;
+        }
+        // file_type() does not follow symlinks: a link could point anywhere.
+        if !entry.file_type()?.is_file() {
+            bail!("{} is not a regular file", entry.path().display());
+        }
+        files.push((name, sha256_file(&entry.path())?));
+    }
+    h1_of_files(files)
+}
+
+fn h1_of_files(mut files: Vec<(String, String)>) -> Result<String> {
+    use base64::Engine;
+
     files.sort();
     let mut summary = Sha256::new();
     for (name, hash) in &files {
+        if name.contains('\n') {
+            bail!("package file name contains a newline");
+        }
         summary.update(format!("{}  {}\n", hash, name));
     }
     Ok(format!(
         "h1:{}",
         base64::engine::general_purpose::STANDARD.encode(summary.finalize())
     ))
+}
+
+/// Streaming SHA-256 of a file (provider binaries are hundreds of MB).
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Parse a `SHA256SUMS` file (`<hex>  <filename>` per line) into filename -> lowercase hex.
@@ -635,36 +732,43 @@ pub fn verify_detached_signature(
     bail!("signature does not verify against any registry signing key")
 }
 
-/// Extract provider binaries from an in-memory zip into `dest_dir`.
-/// Only plain file names are accepted, so entries like `../x` or `a/b` cannot escape (zip-slip).
+/// Extract a provider package (an in-memory zip) into `dest_dir` and return the binary's path.
+/// Every entry is extracted so the directory hashes to the zip's `h1:` ([`package_h1`]). Only
+/// plain, unique file names are accepted, so entries like `../x` or `a/b` cannot escape
+/// (zip-slip) and none can pose as oxid's own `.oxid*` files.
 pub fn extract_provider_archive(archive: &[u8], dest_dir: &Path) -> Result<PathBuf> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .context("Provider archive is not a valid zip")?;
 
     let mut binary_path = None;
+    let mut seen = std::collections::HashSet::new();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().to_string();
+        let unsafe_name = !entry.is_file()
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\', '\n'])
+            || name.starts_with(OXID_FILE_PREFIX)
+            || !seen.insert(name.clone());
+        if unsafe_name {
+            bail!("Refusing provider archive: unsafe entry name '{}'", name);
+        }
+        let out_path = dest_dir.join(&name);
+        let mut outfile = std::fs::File::create(&out_path)
+            .with_context(|| format!("Failed to create {}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut outfile)
+            .with_context(|| format!("Failed to extract {}", name))?;
 
         // Provider binaries are named terraform-provider-<type>_v<version>
         if name.starts_with("terraform-provider-") {
-            if !entry.is_file() || name.contains(['/', '\\']) {
-                bail!("Refusing provider archive: unsafe entry name '{}'", name);
-            }
-            let out_path = dest_dir.join(&name);
-            let mut outfile = std::fs::File::create(&out_path)
-                .with_context(|| format!("Failed to create {}", out_path.display()))?;
-            std::io::copy(&mut entry, &mut outfile)
-                .with_context(|| format!("Failed to extract {}", name))?;
-
-            // Make executable on Unix
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755))?;
             }
-
             binary_path = Some(out_path);
         }
     }

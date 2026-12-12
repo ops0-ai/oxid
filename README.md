@@ -177,11 +177,14 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 
 ```bash
 oxid init                              # initialize providers and state
+oxid init -upgrade                     # allow provider versions other than the locked ones
 oxid plan                              # preview changes
 oxid apply                             # apply changes
 oxid destroy                           # tear down infrastructure
 oxid state list                        # list managed resources
 oxid state show <address>              # show resource details
+oxid state unlock <address>            # release a lock left by a crashed run
+oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid query "SQL"                       # query state with SQL
 oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --why     # upstream dependency chain
@@ -202,7 +205,41 @@ export OXID_DATABASE_URL="postgres://user:pass@host:5432/dbname"
 oxid init   # tables created automatically
 ```
 
-Sensitive outputs are AES-256 encrypted at rest via pgcrypto.
+Sensitive outputs are AES-256 encrypted at rest via pgcrypto (installed once per database, in
+the `public` schema; `CREATE EXTENSION pgcrypto WITH SCHEMA public` if oxid's user may not).
+
+`oxid query` runs inside a read-only transaction. On PostgreSQL, also give it its own role that
+can read oxid's tables and nothing else, once per schema. The strong setup gives the role a
+login, so a query runs with no way back to oxid's own database user:
+
+```bash
+OXID_QUERY_ROLE_PASSWORD='...' oxid state setup-query-role
+export OXID_QUERY_DATABASE_URL='postgres://oxid_query_<database>_<schema>:...@host:5432/dbname'
+```
+
+`setup-query-role` creates `oxid_query_<database>_<schema>` (lowercase, e.g.
+`oxid_query_infra_public`) with `USAGE` on the schema and `SELECT` on oxid's tables in it (not
+on other tables in the schema), and lets oxid's user switch to it. With
+`OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
+`ALTER ROLE` statement: if your server logs DDL (`log_statement`), set it with your own tools
+instead.
+
+Without a password the role is `NOLOGIN` and `oxid query` switches to it with `SET ROLE`. That
+is weaker: a query can switch back to oxid's user through functions that run SQL text, and
+although oxid refuses the results when that happens, the query has already run. Without the
+role at all, queries run as oxid's own user and only a name-based denylist of server functions
+(`pg_terminate_backend`, `pg_read_file`, `set_config`, `ts_stat`, ...) stands in the way, which
+is easy to get around. For any database other people can query through oxid, use the login
+setup. The SQL, if you prefer to run it yourself:
+
+```sql
+CREATE ROLE oxid_query_<database>_<schema> LOGIN PASSWORD '...';   -- or NOLOGIN
+GRANT oxid_query_<database>_<schema> TO <oxid user>;
+GRANT USAGE ON SCHEMA <schema> TO oxid_query_<database>_<schema>;
+GRANT SELECT ON <schema>.resources, <schema>.workspaces, ... TO oxid_query_<database>_<schema>;
+```
+
+Re-run it after upgrading oxid, so tables added by new versions are readable.
 
 ## Contributing
 

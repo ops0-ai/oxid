@@ -104,6 +104,10 @@ pub trait StateBackend: Send + Sync {
     /// Release locks by ID. Unknown IDs are ignored.
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()>;
 
+    /// Move the expiry of the given locks to `ttl_secs` from now (a running command's
+    /// heartbeat). Fails if any of them no longer exists (expired and reclaimed, or unlocked).
+    async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()>;
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     /// Current versions of the given addresses; missing resources are absent from the map.

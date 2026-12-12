@@ -22,7 +22,38 @@ pub struct ProviderConnection {
     v5_client: Option<V5Client<Channel>>,
     v6_client: Option<V6Client<Channel>>,
     child: Child,
+    pid: Option<u32>,
     schema: Option<std::sync::Arc<ProviderSchema>>,
+}
+
+/// PIDs of running provider processes. An interrupted run kills them before it exits:
+/// `process::exit` skips `kill_on_drop`, and go-plugin providers ignore SIGINT.
+static LIVE_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_live_pids() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    LIVE_PIDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Kill every running provider process (before exiting on Ctrl-C).
+pub fn kill_live_providers() {
+    #[cfg(unix)]
+    for pid in lock_live_pids().drain(..) {
+        // SAFETY: plain kill(2) on a child we started and have not reaped (reaping
+        // happens on drop, which removes the pid first).
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+impl Drop for ProviderConnection {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            lock_live_pids().retain(|p| *p != pid);
+        }
+    }
 }
 
 type SchemaMemo =
@@ -350,11 +381,14 @@ impl ProviderConnection {
             }
         };
 
+        let pid = child.id();
+        lock_live_pids().extend(pid);
         Ok(Self {
             protocol_version,
             v5_client,
             v6_client,
             child,
+            pid,
             schema: None,
         })
     }
@@ -1015,6 +1049,9 @@ impl ProviderConnection {
 
     /// Gracefully stop the provider.
     pub async fn stop(&mut self) -> Result<()> {
+        if let Some(pid) = self.pid.take() {
+            lock_live_pids().retain(|p| *p != pid);
+        }
         if let Some(ref mut client) = self.v5_client {
             let _ = client.stop(super::tfplugin5::stop::Request {}).await;
         }

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-use super::cache::{ProviderCache, VERIFIED_MARKER};
+use super::cache::{ProviderCache, VerifiedProvider, OXID_FILE_PREFIX};
 use super::protocol::{ProviderConnection, ProviderSchema};
 use super::registry::RegistryClient;
 use super::ProtocolVersion;
@@ -44,6 +44,11 @@ pub struct ProviderManager {
     connections: Arc<RwLock<HashMap<String, ProviderConnection>>>,
     /// Schemas by provider binary, shared by all instances (aliases) of that binary.
     schemas: std::sync::Mutex<HashMap<PathBuf, Arc<ProviderSchema>>>,
+    /// Packages verified by this process, keyed by `source@constraint`: hashed once per run.
+    verified: std::sync::Mutex<HashMap<String, VerifiedProvider>>,
+    /// One install or verification at a time per provider directory; different providers
+    /// proceed concurrently.
+    installs: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ProviderManager {
@@ -53,6 +58,8 @@ impl ProviderManager {
             registry: RegistryClient::new(),
             connections: Arc::new(RwLock::new(HashMap::new())),
             schemas: Default::default(),
+            verified: Default::default(),
+            installs: Default::default(),
         }
     }
 
@@ -63,7 +70,16 @@ impl ProviderManager {
             registry,
             connections: Arc::new(RwLock::new(HashMap::new())),
             schemas: Default::default(),
+            verified: Default::default(),
+            installs: Default::default(),
         }
+    }
+
+    /// `oxid init -upgrade`: allow versions other than the locked ones.
+    pub fn with_upgrade(mut self, upgrade: bool) -> Self {
+        self.cache = self.cache.with_upgrade(upgrade);
+        self.registry = self.registry.with_upgrade(upgrade);
+        self
     }
 
     /// Use a lock file other than `./.terraform.lock.hcl` for the default registry.
@@ -87,9 +103,16 @@ impl ProviderManager {
         Ok(instance_source(&base, alias))
     }
 
-    /// Ensure a provider is available (downloaded + cached).
-    /// Returns the path to the provider binary.
-    pub async fn ensure_provider(&self, source: &str, version_constraint: &str) -> Result<PathBuf> {
+    /// Ensure a provider is installed and verified (downloaded, or re-hashed from the cache).
+    pub async fn ensure_provider(
+        &self,
+        source: &str,
+        version_constraint: &str,
+    ) -> Result<VerifiedProvider> {
+        let memo_key = format!("{}@{}", source, version_constraint);
+        if let Some(v) = lock(&self.verified).get(&memo_key) {
+            return Ok(v.clone());
+        }
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let key = format!("{}/{}", namespace, provider_type);
         // `host/ns/type` sources are fetched from, cached under and locked by that host
@@ -110,62 +133,86 @@ impl ProviderManager {
                     "invalid registry host in provider source '{}'",
                     source
                 );
-                host_registry = RegistryClient::with_base_url(&format!("https://{}", host));
+                host_registry = self.registry.for_base_url(&format!("https://{}", host));
                 host_cache = self.cache.for_host(&host);
                 (&host_registry, &host_cache)
             }
             _ => (&self.registry, &self.cache),
         };
 
-        // Check cache first
-        if let Some(cached) = cache.find(&namespace, &provider_type, version_constraint)? {
-            debug!("Provider {} found in cache: {}", key, cached.display());
-            return Ok(cached);
+        let install = Arc::clone(
+            lock(&self.installs)
+                .entry(cache.version_dir(&namespace, &provider_type, ""))
+                .or_default(),
+        );
+        let _installing = install.lock().await;
+        if let Some(v) = lock(&self.verified).get(&memo_key) {
+            return Ok(v.clone());
         }
 
-        // Resolve version from registry
-        info!(
-            event = "provider.resolve",
-            provider = %format!("{}/{}", namespace, provider_type),
-            version_constraint = %version_constraint,
-            "Resolving provider version"
-        );
-        let version = registry
-            .resolve_version(&namespace, &provider_type, version_constraint)
-            .await?;
+        // Hashing a cached package reads the whole binary: keep it off the async workers.
+        let lookup = |version: Option<String>| {
+            let cache = cache.clone();
+            let (namespace, provider_type) = (namespace.clone(), provider_type.clone());
+            let constraint = version_constraint.to_string();
+            async move {
+                tokio::task::spawn_blocking(move || match version {
+                    Some(v) => cache.find_exact(&namespace, &provider_type, &v),
+                    None => cache.find(&namespace, &provider_type, &constraint),
+                })
+                .await
+                .context("provider cache lookup panicked")?
+            }
+        };
 
-        // Check cache with resolved version
-        if let Some(cached) = cache.find_exact(&namespace, &provider_type, &version)? {
-            debug!("Provider {}@{} found in cache", key, version);
-            return Ok(cached);
-        }
+        let verified = if let Some(cached) = lookup(None).await? {
+            debug!(
+                "Provider {} found in cache: {}",
+                key,
+                cached.binary.display()
+            );
+            cached
+        } else {
+            // Resolve version from registry
+            info!(
+                event = "provider.resolve",
+                provider = %key,
+                version_constraint = %version_constraint,
+                "Resolving provider version"
+            );
+            let version = registry
+                .resolve_version(&namespace, &provider_type, version_constraint)
+                .await?;
 
-        // Download from registry
-        info!(
-            event = "provider.download",
-            provider = %format!("{}/{}", namespace, provider_type),
-            version = %version,
-            "Downloading provider"
-        );
-        let download_info = registry
-            .get_download_info(&namespace, &provider_type, &version)
-            .await?;
-
-        let dest_dir = cache.version_dir(&namespace, &provider_type, &version);
-
-        let binary_path = registry
-            .download_provider(&download_info, &dest_dir)
-            .await?;
-
-        info!(
-            event = "provider.download.complete",
-            provider = %format!("{}/{}", namespace, provider_type),
-            version = %version,
-            path = %binary_path.display(),
-            "Provider downloaded"
-        );
-
-        Ok(binary_path)
+            if let Some(cached) = lookup(Some(version.clone())).await? {
+                debug!("Provider {}@{} found in cache", key, version);
+                cached
+            } else {
+                info!(
+                    event = "provider.download",
+                    provider = %key,
+                    version = %version,
+                    "Downloading provider"
+                );
+                let download_info = registry
+                    .get_download_info(&namespace, &provider_type, &version)
+                    .await?;
+                let dest_dir = cache.version_dir(&namespace, &provider_type, &version);
+                let downloaded = registry
+                    .download_provider(&download_info, &dest_dir)
+                    .await?;
+                info!(
+                    event = "provider.download.complete",
+                    provider = %key,
+                    version = %version,
+                    path = %downloaded.binary.display(),
+                    "Provider downloaded"
+                );
+                downloaded
+            }
+        };
+        lock(&self.verified).insert(memo_key, verified.clone());
+        Ok(verified)
     }
 
     /// Start the provider instance `instance` (`source` or `source.alias`), load its schema
@@ -181,13 +228,13 @@ impl ProviderManager {
         if self.connections.read().await.contains_key(&key) {
             return Ok(());
         }
-        let binary = self
+        let provider = self
             .ensure_provider(split_instance(instance).0, version_constraint)
             .await?;
-        let mut conn = ProviderConnection::start(&binary)
+        let mut conn = ProviderConnection::start(&provider.binary)
             .await
             .with_context(|| format!("Failed to start provider {}", key))?;
-        let schema = self.schema_for(&conn, &binary).await?;
+        let schema = self.schema_for(&conn, &provider).await?;
         let config = make_config(schema.summary())?;
         conn.set_schema(schema);
         conn.configure("oxid", &config)
@@ -203,8 +250,9 @@ impl ProviderManager {
     async fn schema_for(
         &self,
         conn: &ProviderConnection,
-        binary: &Path,
+        provider: &VerifiedProvider,
     ) -> Result<Arc<ProviderSchema>> {
+        let binary = provider.binary.as_path();
         let protocol = conn.protocol_version;
         let in_memory = self
             .schemas
@@ -217,8 +265,8 @@ impl ProviderManager {
             Some(s) => Some(s),
             None => {
                 // Reading and decoding megabytes of protobuf: keep it off the async workers
-                let path = binary.to_path_buf();
-                tokio::task::spawn_blocking(move || load_schema_cache(&path, protocol))
+                let provider = provider.clone();
+                tokio::task::spawn_blocking(move || load_schema_cache(&provider, protocol))
                     .await
                     .ok()
                     .flatten()
@@ -230,7 +278,7 @@ impl ProviderManager {
             _ => {
                 let fetched = Arc::new(conn.fetch_schema().await?);
                 if fetched.schema_optional() {
-                    store_schema_cache(binary, &fetched);
+                    store_schema_cache(provider, &fetched);
                 }
                 fetched
             }
@@ -434,19 +482,22 @@ impl ProviderManager {
 
 // ─── On-disk schema cache ────────────────────────────────────────────────────
 
-/// `<version dir>/.oxid-schema-p<protocol>`: a header line naming the cache format, the
-/// protocol and the binary's verified hashes (from [`VERIFIED_MARKER`]; the binary is not
-/// re-hashed), then the GetProviderSchema response as protobuf.
-fn schema_cache_path(binary: &Path, protocol: ProtocolVersion) -> Option<PathBuf> {
-    Some(binary.parent()?.join(format!(".oxid-schema-p{}", protocol)))
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn schema_cache_header(binary: &Path, protocol: ProtocolVersion) -> Option<String> {
-    let marker = std::fs::read_to_string(binary.parent()?.join(VERIFIED_MARKER)).ok()?;
-    let hashes: Vec<&str> = marker.split_whitespace().collect();
-    if hashes.is_empty() {
-        return None;
-    }
+/// `<version dir>/.oxid-schema-p<protocol>`: a header line naming the cache format, the
+/// protocol and the package's `h1:` hash as just computed from the files on disk, then the
+/// GetProviderSchema response as protobuf.
+fn schema_cache_path(binary: &Path, protocol: ProtocolVersion) -> Option<PathBuf> {
+    Some(
+        binary
+            .parent()?
+            .join(format!("{}-schema-p{}", OXID_FILE_PREFIX, protocol)),
+    )
+}
+
+fn schema_cache_header(provider: &VerifiedProvider, protocol: ProtocolVersion) -> String {
     // The proto definitions decide which fields survive decode/encode: a cache written by a
     // build with other protos must not be read as complete.
     use sha2::Digest;
@@ -454,20 +505,23 @@ fn schema_cache_header(binary: &Path, protocol: ProtocolVersion) -> Option<Strin
         .chain_update(include_bytes!("../../proto/tfplugin5.proto"))
         .chain_update(include_bytes!("../../proto/tfplugin6.proto"))
         .finalize();
-    Some(format!(
+    format!(
         "oxid-schema-cache {} {} {} p{} {}\n",
         SCHEMA_CACHE_FORMAT,
         env!("CARGO_PKG_VERSION"),
         hex::encode(&protos[..8]),
         protocol,
-        hashes.join(",")
-    ))
+        provider.h1
+    )
 }
 
 /// Any problem (missing, stale, corrupt) is a miss.
-fn load_schema_cache(binary: &Path, protocol: ProtocolVersion) -> Option<ProviderSchema> {
-    let header = schema_cache_header(binary, protocol)?;
-    let path = schema_cache_path(binary, protocol)?;
+fn load_schema_cache(
+    provider: &VerifiedProvider,
+    protocol: ProtocolVersion,
+) -> Option<ProviderSchema> {
+    let header = schema_cache_header(provider, protocol);
+    let path = schema_cache_path(&provider.binary, protocol)?;
     let bytes = std::fs::read(&path).ok()?;
     let Some(payload) = bytes.strip_prefix(header.as_bytes()) else {
         debug!("Schema cache {} is stale, ignoring", path.display());
@@ -490,19 +544,20 @@ fn load_schema_cache(binary: &Path, protocol: ProtocolVersion) -> Option<Provide
 }
 
 /// Best effort: a failed write only costs the next run a GetProviderSchema call.
-fn store_schema_cache(binary: &Path, schema: &ProviderSchema) {
+fn store_schema_cache(provider: &VerifiedProvider, schema: &ProviderSchema) {
     let protocol = schema.protocol();
-    let (Some(header), Some(path)) = (
-        schema_cache_header(binary, protocol),
-        schema_cache_path(binary, protocol),
-    ) else {
+    let header = schema_cache_header(provider, protocol);
+    let Some(path) = schema_cache_path(&provider.binary, protocol) else {
         return;
     };
     let write = || -> Result<()> {
         use std::io::Write;
         let dir = path.parent().context("no parent dir")?;
-        // Written to a temp file and renamed, so readers never see a partial cache.
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        // Written to a temp file and renamed, so readers never see a partial cache. The
+        // prefix keeps it out of the package hash.
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
+            .tempfile_in(dir)?;
         tmp.write_all(header.as_bytes())?;
         tmp.write_all(&schema.encode())?;
         tmp.persist(&path)?;
