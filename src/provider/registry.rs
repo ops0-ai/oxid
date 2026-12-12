@@ -1,7 +1,16 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use colored::Colorize;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::cache::VERIFIED_MARKER;
+use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
+
+/// Only this exact env var (set to "1") skips GPG verification of provider checksums.
+pub const SKIP_SIGNATURE_ENV: &str = "OXID_INSECURE_SKIP_PROVIDER_SIGNATURE";
 
 /// Information about a provider resolved from the registry.
 #[derive(Debug, Clone)]
@@ -15,6 +24,10 @@ pub struct ProviderSource {
     pub shasum: String,
     pub filename: String,
     pub protocols: Vec<String>,
+    pub shasums_url: String,
+    pub shasums_signature_url: String,
+    /// ASCII-armored OpenPGP public keys trusted to sign the SHA256SUMS file.
+    pub signing_keys: Vec<String>,
 }
 
 /// Response from the registry versions API.
@@ -47,6 +60,22 @@ struct DownloadResponse {
     download_url: String,
     shasum: String,
     protocols: Vec<String>,
+    shasums_url: String,
+    shasums_signature_url: String,
+    // Missing keys make signature verification fail (unless explicitly skipped).
+    #[serde(default)]
+    signing_keys: SigningKeys,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SigningKeys {
+    #[serde(default)]
+    gpg_public_keys: Vec<GpgPublicKey>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GpgPublicKey {
+    ascii_armor: String,
 }
 
 /// The OpenTofu/Terraform provider registry client.
@@ -55,14 +84,12 @@ struct DownloadResponse {
 pub struct RegistryClient {
     http: reqwest::Client,
     base_url: String,
+    lock_file: PathBuf,
 }
 
 impl Default for RegistryClient {
     fn default() -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            base_url: "https://registry.terraform.io".to_string(),
-        }
+        Self::with_base_url("https://registry.terraform.io")
     }
 }
 
@@ -75,7 +102,21 @@ impl RegistryClient {
         Self {
             http: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
+            lock_file: PathBuf::from(LOCK_FILE_NAME),
         }
+    }
+
+    /// Use a lock file other than `./.terraform.lock.hcl`.
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.lock_file = path;
+        self
+    }
+
+    /// Registry hostname used in lock file addresses (e.g. `registry.terraform.io`).
+    fn host(&self) -> &str {
+        self.base_url
+            .split_once("://")
+            .map_or(self.base_url.as_str(), |(_, rest)| rest)
     }
 
     /// Parse a provider source string like "hashicorp/aws" or "registry.terraform.io/hashicorp/aws".
@@ -127,9 +168,11 @@ impl RegistryClient {
             .await
             .context("Failed to parse registry response")?;
 
+        // Versions become cache directory names: drop anything that could escape the cache dir.
         Ok(resp
             .versions
             .into_iter()
+            .filter(|v| is_safe_version(&v.version))
             .map(|v| (v.version, v.protocols))
             .collect())
     }
@@ -142,7 +185,12 @@ impl RegistryClient {
         provider_type: &str,
         constraint: &str,
     ) -> Result<String> {
-        let versions = self.list_versions(namespace, provider_type).await?;
+        let versions: Vec<String> = self
+            .list_versions(namespace, provider_type)
+            .await?
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
 
         if versions.is_empty() {
             bail!(
@@ -152,95 +200,113 @@ impl RegistryClient {
             );
         }
 
-        let constraint = constraint.trim();
+        let lock = LockFile::load(&self.lock_file)?;
+        let address = provider_address(self.host(), namespace, provider_type);
+        let locked = lock.providers.get(&address).map(|p| p.version.as_str());
+        select_version(&versions, constraint, locked)
+            .with_context(|| format!("Provider {}/{}", namespace, provider_type))
+    }
+}
 
-        // Exact version
-        if !constraint.starts_with('~')
-            && !constraint.starts_with('>')
-            && !constraint.starts_with('<')
-            && !constraint.starts_with('=')
-        {
-            if versions.iter().any(|(v, _)| v == constraint) {
-                return Ok(constraint.to_string());
-            }
-            bail!(
-                "Version {} not found for {}/{}",
-                constraint,
-                namespace,
-                provider_type
-            );
+/// Pick the version to install from the registry's `versions` for `constraint`.
+/// If `locked` (the lock file's version) satisfies the constraint it wins, as in Terraform;
+/// otherwise the newest match is chosen.
+pub fn select_version(
+    versions: &[String],
+    constraint: &str,
+    locked: Option<&str>,
+) -> Result<String> {
+    let constraint = constraint.trim();
+    let pick = |mut matching: Vec<&str>| -> Result<String> {
+        if let Some(l) = locked.filter(|l| matching.contains(l)) {
+            return Ok(l.to_string());
         }
-
-        // ~> pessimistic constraint: ~> 1.2 means >= 1.2.0, < 2.0.0
-        if constraint.starts_with("~>") {
-            let version_part = constraint.trim_start_matches("~>").trim();
-            let parts: Vec<u64> = version_part
-                .split('.')
-                .filter_map(|p| p.parse().ok())
-                .collect();
-
-            let mut matching: Vec<&str> = versions
-                .iter()
-                .filter(|(v, _)| {
-                    let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-                    if v_parts.len() < parts.len() {
-                        return false;
-                    }
-                    // Must match all but last constraint part, and last must be >=
-                    for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
-                        if v_parts.get(i) != Some(part) {
-                            return false;
-                        }
-                    }
-                    let last_idx = parts.len() - 1;
-                    v_parts
-                        .get(last_idx)
-                        .map(|v| *v >= parts[last_idx])
-                        .unwrap_or(false)
-                })
-                .map(|(v, _)| v.as_str())
-                .collect();
-
-            matching.sort_by(|a, b| compare_versions(b, a));
-
-            return matching
-                .first()
-                .map(|v| v.to_string())
-                .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint));
-        }
-
-        // >= constraint
-        if constraint.starts_with(">=") {
-            let version_part = constraint.trim_start_matches(">=").trim();
-            let min_parts: Vec<u64> = version_part
-                .split('.')
-                .filter_map(|p| p.parse().ok())
-                .collect();
-
-            let mut matching: Vec<&str> = versions
-                .iter()
-                .filter(|(v, _)| {
-                    let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-                    compare_version_tuples(&v_parts, &min_parts) != std::cmp::Ordering::Less
-                })
-                .map(|(v, _)| v.as_str())
-                .collect();
-
-            matching.sort_by(|a, b| compare_versions(b, a));
-
-            return matching
-                .first()
-                .map(|v| v.to_string())
-                .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint));
-        }
-
-        // Fallback: latest version
-        versions
+        matching.sort_by(|a, b| compare_versions(b, a));
+        matching
             .first()
-            .map(|(v, _)| v.clone())
-            .ok_or_else(|| anyhow::anyhow!("No versions available"))
+            .map(|v| v.to_string())
+            .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint))
+    };
+
+    // Exact version
+    if !constraint.starts_with('~')
+        && !constraint.starts_with('>')
+        && !constraint.starts_with('<')
+        && !constraint.starts_with('=')
+    {
+        if versions.iter().any(|v| v == constraint) {
+            return Ok(constraint.to_string());
+        }
+        bail!("Version {} not found", constraint);
     }
 
+    // ~> pessimistic constraint: ~> 1.2 means >= 1.2.0, < 2.0.0
+    if constraint.starts_with("~>") {
+        let version_part = constraint.trim_start_matches("~>").trim();
+        let parts: Vec<u64> = version_part
+            .split('.')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        if parts.is_empty() {
+            bail!("Invalid version constraint '{}'", constraint);
+        }
+
+        let matching: Vec<&str> = versions
+            .iter()
+            .filter(|v| {
+                let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
+                if v_parts.len() < parts.len() {
+                    return false;
+                }
+                // Must match all but last constraint part, and last must be >=
+                for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
+                    if v_parts.get(i) != Some(part) {
+                        return false;
+                    }
+                }
+                let last_idx = parts.len() - 1;
+                v_parts
+                    .get(last_idx)
+                    .map(|v| *v >= parts[last_idx])
+                    .unwrap_or(false)
+            })
+            .map(|v| v.as_str())
+            .collect();
+
+        return pick(matching);
+    }
+
+    // >= constraint
+    if constraint.starts_with(">=") {
+        let version_part = constraint.trim_start_matches(">=").trim();
+        let min_parts: Vec<u64> = version_part
+            .split('.')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+
+        let matching: Vec<&str> = versions
+            .iter()
+            .filter(|v| {
+                let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
+                compare_version_tuples(&v_parts, &min_parts) != std::cmp::Ordering::Less
+            })
+            .map(|v| v.as_str())
+            .collect();
+
+        return pick(matching);
+    }
+
+    // Fallback (other operators): locked version if listed, else the registry's first entry
+    if let Some(l) = locked.filter(|l| versions.iter().any(|v| v == l)) {
+        return Ok(l.to_string());
+    }
+    versions
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No versions available"))
+}
+
+impl RegistryClient {
     /// Get the download URL and metadata for a specific provider version.
     pub async fn get_download_info(
         &self,
@@ -298,7 +364,31 @@ impl RegistryClient {
             shasum: resp.shasum,
             filename: resp.filename,
             protocols: resp.protocols,
+            shasums_url: resp.shasums_url,
+            shasums_signature_url: resp.shasums_signature_url,
+            signing_keys: resp
+                .signing_keys
+                .gpg_public_keys
+                .into_iter()
+                .map(|k| k.ascii_armor)
+                .collect(),
         })
+    }
+
+    async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to download {} from {}", what, url))?
+            .error_for_status()
+            .with_context(|| format!("Failed to download {} from {}", what, url))?;
+        Ok(resp
+            .bytes()
+            .await
+            .with_context(|| format!("Failed to read {} from {}", what, url))?
+            .to_vec())
     }
 
     /// Download a provider binary to the specified directory.
@@ -308,35 +398,235 @@ impl RegistryClient {
         source: &ProviderSource,
         dest_dir: &Path,
     ) -> Result<PathBuf> {
-        std::fs::create_dir_all(dest_dir)?;
+        let label = format!(
+            "{}/{} v{}",
+            source.namespace, source.provider_type, source.version
+        );
+        if !is_safe_version(&source.version) {
+            bail!("Refusing provider {}: invalid version string", label);
+        }
 
-        let archive_path = dest_dir.join(&source.filename);
+        // Everything is verified in memory before a single byte touches the cache.
+        let zip_bytes = self.fetch(&source.download_url, "provider archive").await?;
+        let sums_bytes = self.fetch(&source.shasums_url, "SHA256SUMS").await?;
 
-        // Download the archive
-        let resp = self
-            .http
-            .get(&source.download_url)
-            .send()
-            .await
-            .context("Failed to download provider archive")?;
+        let skip_signature = std::env::var(SKIP_SIGNATURE_ENV).as_deref() == Ok("1");
+        if skip_signature {
+            eprintln!(
+                "{}",
+                format!(
+                    "WARNING: {}=1 is set. The GPG signature of {} is NOT being verified; \
+                     a compromised registry or mirror could serve you a malicious provider.",
+                    SKIP_SIGNATURE_ENV, label
+                )
+                .red()
+                .bold()
+            );
+        } else {
+            let sig_bytes = self
+                .fetch(&source.shasums_signature_url, "SHA256SUMS signature")
+                .await?;
+            verify_detached_signature(&sums_bytes, &sig_bytes, &source.signing_keys).with_context(
+                || format!("Refusing provider {}: bad SHA256SUMS signature", label),
+            )?;
+        }
 
-        let bytes = resp.bytes().await?;
-        std::fs::write(&archive_path, &bytes)?;
+        let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS is not UTF-8")?;
+        let sums = parse_sha256sums(sums_text)?;
+        let digest = verify_archive_checksum(&zip_bytes, &source.shasum, &sums, &source.filename)
+            .with_context(|| format!("Refusing provider {}", label))?;
+        // h1: lets lock files written by `terraform providers lock` (mirror installs) match too.
+        let own_hashes = vec![format!("zh:{}", digest), h1_hash(&zip_bytes)?];
 
-        // Extract the archive (zip format for terraform providers)
-        let binary_path = extract_provider_archive(&archive_path, dest_dir)?;
+        let address = provider_address(self.host(), &source.namespace, &source.provider_type);
+        LockFile::load(&self.lock_file)?.verify(&address, &source.version, &own_hashes)?;
 
-        // Clean up the archive
-        let _ = std::fs::remove_file(&archive_path);
+        // Stale marker from an earlier install must not vouch for this extraction.
+        std::fs::create_dir_all(dest_dir)
+            .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
+        let marker = dest_dir.join(VERIFIED_MARKER);
+        if marker.exists() {
+            std::fs::remove_file(&marker)
+                .with_context(|| format!("Failed to remove {}", marker.display()))?;
+        }
+        // Leftover binaries (e.g. from pre-verification versions) must not run under a new marker.
+        for entry in std::fs::read_dir(dest_dir)
+            .with_context(|| format!("Failed to read {}", dest_dir.display()))?
+        {
+            let path = entry?.path();
+            let stale = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("terraform-provider-"));
+            if stale {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("Failed to remove {}", path.display()))?;
+            }
+        }
+        let binary_path = extract_provider_archive(&zip_bytes, dest_dir)?;
+        std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
+            .with_context(|| format!("Failed to write {}", marker.display()))?;
+
+        // Lock every hash in the signed SHA256SUMS (all platforms), exactly as `terraform init`.
+        // Unsigned SHA256SUMS must not vouch for other platforms: then lock only our own hashes.
+        let all_platforms = sums
+            .values()
+            .filter(|_| !skip_signature)
+            .map(|hash| format!("zh:{}", hash));
+
+        // Providers download concurrently: serialize the read-modify-write so no entry is lost.
+        // No `.await` happens while this is held.
+        static LOCK_FILE_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK_FILE_UPDATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut lock = LockFile::load(&self.lock_file)?;
+        lock.verify(&address, &source.version, &own_hashes)?;
+        lock.record(
+            &address,
+            &source.version,
+            all_platforms.chain(own_hashes.iter().cloned()),
+        );
+        lock.save(&self.lock_file)?;
 
         Ok(binary_path)
     }
 }
 
-/// Extract a provider binary from a zip archive.
-fn extract_provider_archive(archive_path: &Path, dest_dir: &Path) -> Result<PathBuf> {
-    let file = std::fs::File::open(archive_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+/// Version strings from the registry are used as directory names: allow only semver characters.
+pub(crate) fn is_safe_version(v: &str) -> bool {
+    !v.is_empty()
+        && !v.starts_with('.')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Terraform's `h1:` hash of a provider zip (Go `dirhash.HashZip`): SHA-256 over the sorted
+/// lines `"<hex sha256 of entry>  <entry name>\n"`, base64-encoded.
+pub fn h1_hash(archive: &[u8]) -> Result<String> {
+    use base64::Engine;
+
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .context("Provider archive is not a valid zip")?;
+    let mut files = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name().to_string();
+        if name.contains('\n') {
+            bail!("zip entry name contains a newline");
+        }
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut entry, &mut hasher)
+            .with_context(|| format!("Failed to read {}", name))?;
+        files.push((name, hex::encode(hasher.finalize())));
+    }
+    files.sort();
+    let mut summary = Sha256::new();
+    for (name, hash) in &files {
+        summary.update(format!("{}  {}\n", hash, name));
+    }
+    Ok(format!(
+        "h1:{}",
+        base64::engine::general_purpose::STANDARD.encode(summary.finalize())
+    ))
+}
+
+/// Parse a `SHA256SUMS` file (`<hex>  <filename>` per line) into filename -> lowercase hex.
+pub fn parse_sha256sums(text: &str) -> Result<HashMap<String, String>> {
+    let mut sums = HashMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (hash, name) = line
+            .split_once(char::is_whitespace)
+            .with_context(|| format!("SHA256SUMS line {} is malformed", i + 1))?;
+        // `sha256sum` marks binary mode with a leading '*'.
+        let name = name.trim_start().trim_start_matches('*');
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) || name.is_empty() {
+            bail!("SHA256SUMS line {} is malformed", i + 1);
+        }
+        sums.insert(name.to_string(), hash.to_ascii_lowercase());
+    }
+    Ok(sums)
+}
+
+/// Check the archive against both the registry's `shasum` and its `SHA256SUMS` entry.
+/// Returns the verified lowercase hex digest.
+pub fn verify_archive_checksum(
+    archive: &[u8],
+    registry_shasum: &str,
+    sums: &HashMap<String, String>,
+    filename: &str,
+) -> Result<String> {
+    let actual = sha256_hex(archive);
+    if !actual.eq_ignore_ascii_case(registry_shasum.trim()) {
+        bail!(
+            "checksum mismatch: registry says {}, downloaded archive is {}",
+            registry_shasum,
+            actual
+        );
+    }
+    let listed = sums
+        .get(filename)
+        .with_context(|| format!("{} is not listed in SHA256SUMS", filename))?;
+    if *listed != actual {
+        bail!(
+            "checksum mismatch: SHA256SUMS says {}, downloaded archive is {}",
+            listed,
+            actual
+        );
+    }
+    Ok(actual)
+}
+
+/// Verify a detached OpenPGP signature (binary or armored) over `data` against any of the
+/// ASCII-armored public keys (primary key or a properly bound subkey).
+pub fn verify_detached_signature(
+    data: &[u8],
+    signature: &[u8],
+    armored_keys: &[String],
+) -> Result<()> {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+
+    if armored_keys.is_empty() {
+        bail!("registry returned no signing keys");
+    }
+    let sig = if signature.starts_with(b"-----BEGIN") {
+        DetachedSignature::from_armor_single(signature)
+            .map(|(s, _)| s)
+            .context("Failed to parse armored signature")?
+    } else {
+        DetachedSignature::from_bytes(signature).context("Failed to parse signature")?
+    };
+
+    for armor in armored_keys {
+        // An unparsable key is skipped; verification still fails closed if none match.
+        let Ok((key, _)) = SignedPublicKey::from_string(armor) else {
+            continue;
+        };
+        if sig.verify(&key.primary_key, data).is_ok() {
+            return Ok(());
+        }
+        for sub in &key.public_subkeys {
+            if sub.verify_bindings(&key.primary_key).is_ok() && sig.verify(&sub.key, data).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    bail!("signature does not verify against any registry signing key")
+}
+
+/// Extract provider binaries from an in-memory zip into `dest_dir`.
+/// Only plain file names are accepted, so entries like `../x` or `a/b` cannot escape (zip-slip).
+pub fn extract_provider_archive(archive: &[u8], dest_dir: &Path) -> Result<PathBuf> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .context("Provider archive is not a valid zip")?;
 
     let mut binary_path = None;
 
@@ -346,9 +636,14 @@ fn extract_provider_archive(archive_path: &Path, dest_dir: &Path) -> Result<Path
 
         // Provider binaries are named terraform-provider-<type>_v<version>
         if name.starts_with("terraform-provider-") {
+            if !entry.is_file() || name.contains(['/', '\\']) {
+                bail!("Refusing provider archive: unsafe entry name '{}'", name);
+            }
             let out_path = dest_dir.join(&name);
-            let mut outfile = std::fs::File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut outfile)?;
+            let mut outfile = std::fs::File::create(&out_path)
+                .with_context(|| format!("Failed to create {}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut outfile)
+                .with_context(|| format!("Failed to extract {}", name))?;
 
             // Make executable on Unix
             #[cfg(unix)]

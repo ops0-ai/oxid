@@ -45,8 +45,32 @@ URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARTIFACT}.tar.gz"
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
-# Download and extract
+# Download, verify against the published .sha256, then extract
 curl -fsSL "$URL" -o "${TMPDIR}/${ARTIFACT}.tar.gz"
+curl -fsSL "${URL}.sha256" -o "${TMPDIR}/${ARTIFACT}.tar.gz.sha256"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA_CHECK="sha256sum -c"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA_CHECK="shasum -a 256 -c"
+else
+  echo "Error: neither sha256sum nor shasum found; cannot verify download" >&2
+  exit 1
+fi
+
+# The checksum file must cover exactly our archive (an empty file must not "pass").
+if ! grep -Eq "^[0-9a-fA-F]{64} [ *]${ARTIFACT}\.tar\.gz$" "${TMPDIR}/${ARTIFACT}.tar.gz.sha256" \
+  || [ "$(wc -l < "${TMPDIR}/${ARTIFACT}.tar.gz.sha256" | tr -d ' ')" != "1" ]; then
+  echo "Error: malformed checksum file for ${ARTIFACT}.tar.gz; aborting install" >&2
+  exit 1
+fi
+
+if ! (cd "$TMPDIR" && $SHA_CHECK "${ARTIFACT}.tar.gz.sha256" >/dev/null); then
+  echo "Error: checksum verification FAILED for ${ARTIFACT}.tar.gz; aborting install" >&2
+  exit 1
+fi
+echo "Checksum verified."
+
 tar xzf "${TMPDIR}/${ARTIFACT}.tar.gz" -C "$TMPDIR"
 
 # Install
