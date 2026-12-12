@@ -380,6 +380,18 @@ impl ResourceEngine {
             change.sensitive_attrs =
                 sensitive_attrs(change, schema.ok().flatten().as_deref(), &secrets);
         }
+        // An output showing a masked attribute's value is masked too.
+        let mut hidden = secrets.clone();
+        for c in &changes {
+            for state in [&c.planned_state, &c.prior_state].into_iter().flatten() {
+                masked_strings(&c.sensitive_attrs, state, &mut hidden);
+            }
+        }
+        for o in &mut outputs {
+            if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
+                o.sensitive = true;
+            }
+        }
 
         // Log each planned change
         for change in &changes {
@@ -1977,14 +1989,6 @@ pub fn sensitive_values(
     workspace: &WorkspaceConfig,
     var_values: &HashMap<String, serde_json::Value>,
 ) -> Vec<String> {
-    fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
-        match v {
-            serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
-            serde_json::Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
-            serde_json::Value::Object(m) => m.values().for_each(|i| strings(i, out)),
-            _ => {}
-        }
-    }
     let mut out = Vec::new();
     for var in workspace.variables.iter().filter(|v| v.sensitive) {
         if let Some(v) = var_values.get(&var.name) {
@@ -1994,11 +1998,30 @@ pub fn sensitive_values(
     out
 }
 
+/// The string leaves of `v` (empty ones skipped).
+fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+        serde_json::Value::Object(m) => m.values().for_each(|i| strings(i, out)),
+        _ => {}
+    }
+}
+
+/// Add to `out` the values `state` holds under the masked top-level `keys`.
+pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<String>) {
+    for k in keys {
+        if let Some(v) = state.get(k) {
+            strings(v, out);
+        }
+    }
+}
+
 /// Whether `value` shows one of `secrets`: equal to it or, for secrets of 4+ characters,
 /// containing it.
-// shortcut: sensitivity is matched by value, so a secret changed by a function on the way
-// (e.g. base64encode(var.secret)) is not masked; track sensitive marks through evaluation
-// (as Terraform does) if that is needed.
+// shortcut: sensitivity is matched by string value, so a secret changed by a function on the
+// way (e.g. base64encode(var.secret)) or a sensitive number or bool is not masked; track
+// sensitive marks through evaluation (as Terraform does) if that is needed.
 pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
     match value {
         serde_json::Value::String(s) => secrets

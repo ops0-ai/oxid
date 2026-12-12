@@ -266,37 +266,34 @@ fn extraction_blocks_zip_slip() {
 // ── cache metadata ─────────────────────────────────────────────────────────
 
 #[test]
-fn cache_requires_verification_record_and_matching_lock() {
+fn cache_trusts_only_locked_hashes() {
     let dir = tempfile::tempdir().unwrap();
     let (cache, binary) = installed_package(dir.path(), false);
     let vdir = binary.parent().unwrap().to_path_buf();
     let marker = std::fs::read_to_string(vdir.join(VERIFIED_MARKER)).unwrap();
 
-    // Recorded hashes match the files, no lock file: served.
+    // No lock entry: the install record in the cache directory is not enough (it could have
+    // been written with the binary); the registry is asked and the package downloaded.
     assert!(cache
         .find_exact("hashicorp", "random", "3.6.0")
         .unwrap()
-        .is_some());
+        .is_none());
     assert!(cache
         .find("hashicorp", "random", ">= 1.0")
         .unwrap()
-        .is_some());
-    // No cached version satisfies the constraint: ask the registry.
-    assert!(cache
-        .find("hashicorp", "random", "~> 4.0")
-        .unwrap()
         .is_none());
 
-    // A package without a verification record is not trusted.
-    std::fs::remove_file(vdir.join(VERIFIED_MARKER)).unwrap();
+    // A lock entry without hashes, or with other hashes for this version: download again.
+    let lock_path = dir.path().join(".terraform.lock.hcl");
+    std::fs::write(
+        &lock_path,
+        "provider \"registry.terraform.io/hashicorp/random\" {\n  version = \"3.6.0\"\n  hashes = []\n}\n",
+    )
+    .unwrap();
     assert!(cache
         .find_exact("hashicorp", "random", "3.6.0")
         .unwrap()
         .is_none());
-    std::fs::write(vdir.join(VERIFIED_MARKER), &marker).unwrap();
-
-    // A lock file pinning other hashes for this version wins over the record: re-download.
-    let lock_path = dir.path().join(".terraform.lock.hcl");
     std::fs::write(&lock_path, TF_LOCK).unwrap();
     assert!(cache
         .find_exact("hashicorp", "random", "3.6.0")
@@ -449,35 +446,35 @@ fn installed_package(
 
 #[test]
 fn cached_binary_is_rehashed_not_trusted_from_marker() {
-    for with_lock in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let (cache, binary) = installed_package(dir.path(), with_lock);
-        assert!(
-            cache
-                .find_exact("hashicorp", "random", "3.6.0")
-                .unwrap()
-                .is_some(),
-            "intact package must be served (lock: {with_lock})"
-        );
-        assert!(cache
-            .find("hashicorp", "random", "~> 3.0")
-            .unwrap()
-            .is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, binary) = installed_package(dir.path(), true);
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_some());
+    assert!(cache
+        .find("hashicorp", "random", "~> 3.0")
+        .unwrap()
+        .is_some());
 
-        // A binary planted next to an untouched marker must never be served.
-        std::fs::write(&binary, b"evil binary").unwrap();
-        assert!(
-            cache
-                .find_exact("hashicorp", "random", "3.6.0")
-                .unwrap()
-                .is_none(),
-            "planted binary served (lock: {with_lock})"
-        );
-        assert!(cache
-            .find("hashicorp", "random", "~> 3.0")
-            .unwrap()
-            .is_none());
-    }
+    // A planted binary is never served: not next to the old install record, and not with
+    // a record rewritten to vouch for it.
+    std::fs::write(&binary, b"evil binary").unwrap();
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    let vdir = binary.parent().unwrap();
+    let evil_h1 = oxid::provider::registry::package_h1(vdir).unwrap();
+    std::fs::write(vdir.join(VERIFIED_MARKER), format!("{evil_h1}\n")).unwrap();
+    assert!(cache
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    assert!(cache
+        .find("hashicorp", "random", "~> 3.0")
+        .unwrap()
+        .is_none());
 }
 
 #[test]

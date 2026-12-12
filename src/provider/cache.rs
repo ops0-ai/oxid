@@ -1,15 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use tracing::{debug, warn};
 
 use super::lockfile::{provider_address, upgrade_required, LockFile, LOCK_FILE_NAME};
 use super::registry::{exact_version, is_safe_version, package_h1, select_version};
 
-/// Written next to the binary after its zip passed checksum + signature + lock verification.
-/// Holds the package's `zh:` and `h1:` hashes. It only records what was installed: a cache hit
-/// re-hashes the package and checks it against the lock file (or, without a lock entry,
-/// against this record).
+/// Written next to the binary after its zip passed checksum + signature + lock verification,
+/// holding the package's `zh:` and `h1:` hashes. A record for people only: it sits in the cache
+/// directory, so cache hits trust the lock file, never this.
 pub const VERIFIED_MARKER: &str = ".oxid-verified";
 
 /// Files in a package directory starting with this are oxid's own (marker, schema cache,
@@ -88,9 +87,8 @@ impl ProviderCache {
             .join(version)
     }
 
-    /// Find a verified cached provider matching the constraint: the locked version if the lock
-    /// file has one (it must satisfy the constraint unless upgrading), else the newest cached
-    /// match. `None` means "ask the registry".
+    /// Find a verified cached provider matching the constraint: the locked version (it must
+    /// satisfy the constraint unless upgrading). `None` means "ask the registry".
     pub fn find(
         &self,
         namespace: &str,
@@ -119,37 +117,16 @@ impl ProviderCache {
             return self.find_exact(namespace, provider_type, v);
         }
 
-        let provider_dir = self
-            .root
-            .join(&self.host)
-            .join(namespace)
-            .join(provider_type);
-        if !provider_dir.exists() {
-            return Ok(None);
-        }
-        let mut versions: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&provider_dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if entry.file_type()?.is_dir()
-                && is_safe_version(&name)
-                && entry.path().join(VERIFIED_MARKER).is_file()
-            {
-                versions.push(name);
-            }
-        }
-        match select_version(&versions, constraint, None) {
-            Ok(v) => self.find_exact(namespace, provider_type, &v),
-            Err(_) => Ok(None),
-        }
+        // Not locked yet: the registry picks the version, and its package is downloaded and
+        // verified (a cached copy cannot be trusted without locked hashes).
+        Ok(None)
     }
 
     /// Find a cached provider for an exact version, re-hashing the whole package (`h1:`).
     ///
-    /// The hash must be in the lock file's hashes for this version or, without a lock entry,
-    /// in the install record ([`VERIFIED_MARKER`]). A package that fails returns `None`, so it
-    /// is downloaded (and verified) again; a different locked version is an error unless
-    /// upgrading.
+    /// The hash must be among the lock file's hashes for this version. A package that fails,
+    /// or has no locked hashes, returns `None`, so it is downloaded and verified again; a
+    /// different locked version is an error unless upgrading.
     pub fn find_exact(
         &self,
         namespace: &str,
@@ -180,33 +157,15 @@ impl ProviderCache {
             return Ok(None);
         };
 
-        let marker = version_dir.join(VERIFIED_MARKER);
-        let recorded: Vec<String> = match std::fs::read_to_string(&marker) {
-            Ok(s) => s.lines().map(|l| l.trim().to_string()).collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                debug!(
-                    "Cached provider {} has no verification record; re-downloading",
-                    binary.display()
-                );
-                return Ok(None);
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("Failed to read {}", marker.display()))
-            }
-        };
-        if recorded.is_empty()
-            || !recorded
-                .iter()
-                .all(|h| h.starts_with("zh:") || h.starts_with("h1:"))
-        {
-            bail!("Corrupt verification record {}", marker.display());
-        }
-
-        let (trusted, source) = match locked {
-            Some(l) if l.version == version && !l.hashes.is_empty() => {
-                (l.hashes.as_slice(), LOCK_FILE_NAME)
-            }
-            _ => (recorded.as_slice(), VERIFIED_MARKER),
+        // The lock file is the only trust anchor: everything in the cache directory (binary,
+        // install record) may have been written by someone else. Without locked hashes the
+        // package is downloaded and verified again, which records them.
+        let Some(trusted) = locked.map(|l| &l.hashes).filter(|h| !h.is_empty()) else {
+            debug!(
+                "No locked hashes for {} {}; downloading to verify",
+                address, version
+            );
+            return Ok(None);
         };
         let h1 = match package_h1(&version_dir) {
             Ok(h1) if trusted.contains(&h1) => h1,
@@ -215,7 +174,7 @@ impl ProviderCache {
                     "Cached provider in {} ({}) does not match the hashes in {} (installed by an older oxid, or modified); re-downloading",
                     version_dir.display(),
                     h1,
-                    source
+                    LOCK_FILE_NAME
                 );
                 return Ok(None);
             }

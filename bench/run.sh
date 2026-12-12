@@ -11,7 +11,7 @@
 #
 # Each engine gets its own fresh copy of the config. Providers are downloaded
 # once in an untimed warm-up dir per engine (tf/tofu via TF_PLUGIN_CACHE_DIR +
-# copied lock file, oxid via a copied .oxid/providers), so the timed init and
+# copied lock file, oxid via a copied .oxid/providers + lock file), so the timed init and
 # all plan/apply timings exclude provider download time.
 # Steps are run once each (they are stateful); results go to
 # bench/results/<date>-<size>.md.
@@ -89,10 +89,10 @@ for e in $ENGINES; do
     || echo "warning: $e warm-up init failed, see $WORK/$e.warm.log" >&2
 
   dir="$WORK/$e"; rm -rf "$dir"; cp -R "$WORK/src" "$dir"
+  # oxid serves cached providers only when the lock file vouches for them
+  cp "$warm/.terraform.lock.hcl" "$dir/" 2>/dev/null
   if [ "$e" = oxid ]; then
     mkdir -p "$dir/.oxid" && cp -R "$warm/.oxid/providers" "$dir/.oxid/" 2>/dev/null
-  else
-    cp "$warm/.terraform.lock.hcl" "$dir/" 2>/dev/null
   fi
 
   failed=0

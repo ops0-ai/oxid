@@ -445,11 +445,11 @@ impl StateBackend for SqliteBackend {
         }
         tx.commit()?;
         if renewed < lock_ids.len() {
-            anyhow::bail!(
-                "{} of {} state locks no longer exist (expired and taken by another run?)",
-                lock_ids.len() - renewed,
-                lock_ids.len()
-            );
+            return Err(StateError::LocksLost {
+                lost: lock_ids.len() - renewed,
+                held: lock_ids.len(),
+            }
+            .into());
         }
         Ok(())
     }

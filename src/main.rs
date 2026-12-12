@@ -267,7 +267,7 @@ enum StateCommands {
         address: String,
     },
 
-    /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_reader)
+    /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<schema>)
     SetupQueryRole,
 }
 
@@ -472,7 +472,10 @@ async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
                 display_host.split('?').next().unwrap_or(display_host),
                 schema
             );
-            let backend = PostgresBackend::connect(&connection_string, &schema).await?;
+            let mut backend = PostgresBackend::connect(&connection_string, &schema).await?;
+            if let Ok(url) = std::env::var("OXID_QUERY_DATABASE_URL") {
+                backend = backend.with_query_url(&url);
+            }
             Ok(Box::new(backend))
         }
         #[cfg(not(feature = "postgres"))]
@@ -868,7 +871,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 .filter(|c| c.address.starts_with("data."))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
+            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan.changes).await?;
         }
 
         return Ok(());
@@ -960,7 +963,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .filter(|r| r.address.starts_with("data."))
             .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
             .collect();
-        store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
+        store_outputs(&workspace, &backend, &ws.id, &data_states, &plan.changes).await?;
     }
 
     if summary.failed > 0 {
@@ -1046,6 +1049,8 @@ async fn store_outputs(
     workspace_id: &str,
     // Data sources are not persisted; their states from this run
     data_states: &[(String, serde_json::Value)],
+    // The plan, for which attributes are shown masked
+    changes: &[executor::engine::PlannedChange],
 ) -> Result<()> {
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());
@@ -1065,7 +1070,13 @@ async fn store_outputs(
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    let secrets = executor::engine::sensitive_values(workspace, &var_defaults);
+    // Values no output may show: sensitive variables, and masked attributes as now in state.
+    let mut secrets = executor::engine::sensitive_values(workspace, &var_defaults);
+    for c in changes {
+        if let Some(state) = resource_states.get(&c.address) {
+            executor::engine::masked_strings(&c.sensitive_attrs, &state, &mut secrets);
+        }
+    }
     let (graph, _) = dag::resource_graph::build_resource_dag(
         workspace,
         &executor::engine::build_provider_map(workspace),
@@ -1453,15 +1464,24 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 connection_string,
                 schema,
             } => {
-                PostgresBackend::connect(&connection_string, &schema)
-                    .await?
-                    .setup_query_role()
-                    .await?;
+                let backend = PostgresBackend::connect(&connection_string, &schema).await?;
+                let password = std::env::var("OXID_QUERY_ROLE_PASSWORD").ok();
+                backend.setup_query_role(password.as_deref()).await?;
                 output::formatter::print_success(&format!(
-                    "Role {} can now read the oxid tables in schema {}; `oxid query` runs as it.",
-                    state::postgres::QUERY_ROLE,
+                    "Role {} can now read the oxid tables in schema {}.",
+                    backend.query_role(),
                     schema
                 ));
+                if password.is_some() {
+                    println!(
+                        "  Set OXID_QUERY_DATABASE_URL to a URL that logs in as {} so `oxid query` runs under that login.",
+                        backend.query_role()
+                    );
+                } else {
+                    println!(
+                        "  `oxid query` switches to it with SET ROLE. For full isolation, re-run with OXID_QUERY_ROLE_PASSWORD set and use OXID_QUERY_DATABASE_URL."
+                    );
+                }
             }
             _ => bail!("setup-query-role is for the PostgreSQL backend (set OXID_DATABASE_URL)"),
         },

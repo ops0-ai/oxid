@@ -728,8 +728,8 @@ mod pg {
             role
         );
 
-        b.setup_query_role().await.unwrap();
-        b.setup_query_role().await.unwrap(); // idempotent
+        b.setup_query_role(None).await.unwrap();
+        b.setup_query_role(None).await.unwrap(); // idempotent
         assert_eq!(
             who(b.query_raw("SELECT current_user AS u").await.unwrap()),
             role
@@ -748,6 +748,44 @@ mod pg {
         ] {
             assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
         }
+
+        // The SQL-running functions used to switch back to oxid's user are refused.
+        let escape = "SELECT count(*) AS u FROM ts_stat(concat('select to_tsvector(set', '_config(''role'', session_user, true))'))";
+        assert!(b.query_raw(escape).await.is_err());
+
+        let pool = t.raw().await;
+        for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+            sqlx::query(&sql).execute(&pool).await.unwrap();
+        }
+        t.drop().await;
+    }
+
+    /// With its own login the query role is the session user: there is no oxid user to
+    /// switch back to.
+    #[tokio::test]
+    async fn pg_query_runs_under_its_own_login() {
+        let t = pg_or_skip!();
+        let b = t.backend().await;
+        assert_eq!(b.query_role(), format!("oxid_query_{}", t.name));
+        let role = format!("oxid_ql_{}", uuid::Uuid::new_v4().simple());
+        let b = b.with_query_role(&role).unwrap();
+        b.setup_query_role(Some("p'w")).await.unwrap();
+        let (_, host) = t.url.split_once('@').unwrap();
+        let b = b.with_query_url(&format!("postgres://{role}:p%27w@{host}"));
+        let ws = b.create_workspace("w").await.unwrap();
+        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+            .await
+            .unwrap();
+        let rows = b
+            .query_raw("SELECT current_user::text AS c, session_user::text AS s, count(*) AS n FROM resources")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["c"], role.as_str());
+        assert_eq!(rows[0]["s"], role.as_str());
+        assert!(b
+            .query_raw("SELECT rolpassword FROM pg_authid")
+            .await
+            .is_err());
 
         let pool = t.raw().await;
         for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {

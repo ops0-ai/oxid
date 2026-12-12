@@ -25,6 +25,12 @@ pub enum StateError {
         "state database schema version {found} is newer than this oxid supports ({supported}); upgrade oxid"
     )]
     SchemaTooNew { found: i64, supported: i64 },
+
+    /// Run locks that no longer exist (expired and taken by another run, or force-unlocked).
+    #[error(
+        "{lost} of {held} state locks were lost (expired and taken by another run, or unlocked)"
+    )]
+    LocksLost { lost: usize, held: usize },
 }
 
 /// Hide credentials and query parameters in a database URL before printing it:

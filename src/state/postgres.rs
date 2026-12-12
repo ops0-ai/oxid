@@ -23,10 +23,26 @@ pub struct PostgresBackend {
     schema: String,
     /// Role `oxid query` runs as when it exists (see [`Self::setup_query_role`]).
     query_role: String,
+    /// `OXID_QUERY_DATABASE_URL`: `oxid query` logs in as the query role itself.
+    query_url: Option<String>,
 }
 
-/// Default role for `oxid query`: NOLOGIN, USAGE on the schema, SELECT on its tables.
-pub const QUERY_ROLE: &str = "oxid_query_reader";
+/// The `oxid query` role for a schema: `oxid_query_<schema>` (one per schema, so granting
+/// it for one schema never opens another).
+pub fn query_role_name(schema: &str) -> String {
+    let mut name = format!("oxid_query_{}", schema);
+    name.truncate(63); // PostgreSQL identifier limit; schema names are ASCII
+    name
+}
+
+/// `url` with oxid's schema as the search path, so every pooled connection uses it.
+fn with_search_path(url: &str, schema: &str) -> String {
+    if schema == "public" || schema.is_empty() {
+        return url.to_string();
+    }
+    let separator = if url.contains('?') { "&" } else { "?" };
+    format!("{url}{separator}options=-c search_path%3D{schema}")
+}
 
 /// Identifiers interpolated into SQL: letters, digits and `_`, not starting with a digit.
 fn is_identifier(name: &str) -> bool {
@@ -47,20 +63,7 @@ impl PostgresBackend {
                 schema
             );
         }
-        // Append search_path to connection string so ALL pool connections use it
-        let conn_str = if schema != "public" && !schema.is_empty() {
-            let separator = if connection_string.contains('?') {
-                "&"
-            } else {
-                "?"
-            };
-            format!(
-                "{}{}options=-c search_path%3D{}",
-                connection_string, separator, schema
-            )
-        } else {
-            connection_string.to_string()
-        };
+        let conn_str = with_search_path(connection_string, schema);
 
         let pool = PgPoolOptions::new()
             .max_connections(10)
@@ -81,30 +84,51 @@ impl PostgresBackend {
                 .ok(); // ignore if it already exists or no permission
         }
 
+        let schema = if schema.is_empty() { "public" } else { schema };
         Ok(Self {
             pool,
-            schema: if schema.is_empty() { "public" } else { schema }.to_string(),
-            query_role: QUERY_ROLE.to_string(),
+            schema: schema.to_string(),
+            query_role: query_role_name(schema),
+            query_url: None,
         })
     }
 
-    /// Run `oxid query` as `role` instead of [`QUERY_ROLE`] (when it exists).
+    /// Run `oxid query` over its own login (`OXID_QUERY_DATABASE_URL`, normally the query
+    /// role with a password): then nothing in a query can act as oxid's own user.
+    pub fn with_query_url(mut self, url: &str) -> Self {
+        self.query_url = Some(url.to_string());
+        self
+    }
+
+    /// The role `oxid query` runs as.
+    pub fn query_role(&self) -> &str {
+        &self.query_role
+    }
+
+    /// Run `oxid query` as `role` instead of [`query_role_name`] (when it exists).
     pub fn with_query_role(mut self, role: &str) -> Result<Self> {
         anyhow::ensure!(is_identifier(role), "Invalid role name '{}'", role);
         self.query_role = role.to_string();
         Ok(self)
     }
 
-    /// Create the `oxid query` role if needed (NOLOGIN), let the current user switch to it,
-    /// and grant it USAGE on this schema and SELECT on its tables, nothing else. Idempotent;
-    /// re-run after upgrading oxid so new tables are readable.
-    pub async fn setup_query_role(&self) -> Result<()> {
+    /// Create the `oxid query` role if needed, let the current user switch to it, and grant
+    /// it USAGE on this schema and SELECT on its tables, nothing else. With `password` the role
+    /// can log in (for `OXID_QUERY_DATABASE_URL`); without, it is NOLOGIN. Idempotent; re-run
+    /// after upgrading oxid so new tables are readable.
+    pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
         let (role, schema) = (&self.query_role, &self.schema);
+        // DDL takes no bind parameters: quote the password as a string literal.
+        let login = match password {
+            Some(p) => format!("LOGIN PASSWORD '{}'", p.replace('\'', "''")),
+            None => "NOLOGIN".to_string(),
+        };
         for sql in [
             format!(
                 "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
                  EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
             ),
+            format!("ALTER ROLE {role} {login}"),
             format!("GRANT {role} TO CURRENT_USER"),
             format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
             format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"),
@@ -112,7 +136,10 @@ impl PostgresBackend {
             sqlx::query(&sql)
                 .execute(&self.pool)
                 .await
-                .with_context(|| format!("Failed to set up query role {role}: {sql}"))?;
+                .with_context(|| {
+                    // Never echo the statement: it may hold the password.
+                    format!("Failed to set up query role {role}")
+                })?;
         }
         Ok(())
     }
@@ -315,7 +342,7 @@ fn check_query_functions(sql: &str) -> Result<()> {
     static DENIED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let denied = DENIED.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile\w*|pg_promote|pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_file_\w+|pg_logdir_ls|lo_\w+|dblink\w*|set_config|pg_sleep\w*|query_to_xml\w*|cursor_to_xml\w*|pg_switch_wal|pg_create_restore_point)\b",
+            r"(?i)\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile\w*|pg_promote|pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_file_\w+|pg_logdir_ls|lo_\w+|dblink\w*|set_config|pg_sleep\w*|query_to_xml\w*|cursor_to_xml\w*|pg_switch_wal|pg_create_restore_point|ts_stat|ts_rewrite)\b",
         )
         .expect("valid regex")
     });
@@ -758,11 +785,11 @@ impl StateBackend for PostgresBackend {
                 .await?
                 .rows_affected() as usize;
         if renewed < lock_ids.len() {
-            anyhow::bail!(
-                "{} of {} state locks no longer exist (expired and taken by another run?)",
-                lock_ids.len() - renewed,
-                lock_ids.len()
-            );
+            return Err(StateError::LocksLost {
+                lost: lock_ids.len() - renewed,
+                held: lock_ids.len(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -1136,9 +1163,26 @@ impl StateBackend for PostgresBackend {
         // Read-only transaction; sqlx prepares the statement, so multiple
         // statements are rejected by the server. The connection is detached
         // (closed afterwards) so session state such as pg_advisory_lock() taken
-        // by the query never leaks back into the pool. When the reader role exists the
-        // query runs as that role, which can read oxid's tables and nothing else.
-        let mut conn = self.pool.acquire().await?.detach();
+        // by the query never leaks back into the pool.
+        //
+        // Who the query runs as, strongest first: its own login (OXID_QUERY_DATABASE_URL);
+        // else the query role via SET ROLE, which a query can undo through functions that
+        // run SQL text (the session user stays oxid's), so results are discarded when it
+        // did; else oxid's own user, guarded only by the function denylist.
+        let mut conn = match &self.query_url {
+            Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect(&with_search_path(
+                url,
+                &self.schema,
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to connect with OXID_QUERY_DATABASE_URL ({})",
+                    redact_url(url)
+                )
+            })?,
+            None => self.pool.acquire().await?.detach(),
+        };
         let rows = {
             let mut tx = sqlx::Connection::begin(&mut conn).await?;
             sqlx::query("SET TRANSACTION READ ONLY")
@@ -1147,8 +1191,8 @@ impl StateBackend for PostgresBackend {
             sqlx::query("SET LOCAL statement_timeout = '60s'")
                 .execute(&mut *tx)
                 .await?;
-            let role_exists: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+            let role_exists: bool = self.query_url.is_none()
+                && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
                     .bind(&self.query_role)
                     .fetch_one(&mut *tx)
                     .await?;
@@ -1172,6 +1216,18 @@ impl StateBackend for PostgresBackend {
                     false => "query failed".to_string(),
                 }
             })?;
+            if role_exists {
+                let still: String = sqlx::query_scalar("SELECT current_user::text")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if still != self.query_role {
+                    anyhow::bail!(
+                        "Refusing query results: the query switched away from role {}. \
+                         Use OXID_QUERY_DATABASE_URL to run queries under their own login.",
+                        self.query_role
+                    );
+                }
+            }
             tx.rollback().await?;
             rows
         };

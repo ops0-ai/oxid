@@ -401,7 +401,11 @@ fn spawn_node(
     };
 
     // Show progress for resources only (not outputs, not unchanged)
-    if !is_output && show_progress && mode != WalkMode::Plan {
+    if !is_output
+        && show_progress
+        && mode != WalkMode::Plan
+        && !crate::state::lock::stop_requested()
+    {
         // Use the planned action to determine the verb
         let action = changed_addresses
             .as_ref()
@@ -437,12 +441,23 @@ fn spawn_node(
 
         // A panicking node fails like an error; otherwise its result never arrives and the
         // walk waits forever.
-        let result =
+        // After an interrupt (or lost locks) nothing new starts; running nodes finish.
+        let stopped = crate::state::lock::stop_requested();
+        let result = if stopped {
+            Ok(None)
+        } else {
             futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(executor(idx, node)))
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: panicked")));
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: panicked")))
+        };
 
         let node_result = match result {
+            _ if stopped => NodeResult {
+                node_index: idx,
+                address,
+                status: NodeStatus::Skipped("run interrupted".into()),
+                outputs: None,
+            },
             Ok(outputs) => NodeResult {
                 node_index: idx,
                 address,
