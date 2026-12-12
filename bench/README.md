@@ -40,6 +40,23 @@ groups with `each.key`. All three engines ran the same simplified config.
 oxid's "no-op" plans propose replacing every `time_static` (perpetual diff bug), so its plan
 numbers include that diff. N=100: `results/2026-12-12-100-compat.md`.
 
+### v0.5 (parallel plan, schema cache, 2026-12-12)
+
+Full config (indexed refs). oxid before = `feat/iaad-speed-security` before track C2
+(`results/*-before.md`); after = `results/*-v0.5.md`. Wall-clock seconds, single run.
+
+| step | N | oxid before | oxid after | terraform 1.5.7 | tofu 1.11.5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| init | 1000 | 0.03 | 0.03 | 0.54 | 0.78 |
+| first apply | 100 / 1000 / 5000 | 0.88 / 1.79 / 5.49 | 0.41 / 1.00 / 3.15 | 1.76 / 12.02 / 174.09 | 0.50 / 1.44 / 5.70 |
+| no-op plan (refresh on) | 100 / 1000 / 5000 | 0.16 / 1.06 / 5.04 | 0.07 / 0.36 / 1.47 | 0.36 / 1.00 / 4.33 | 0.34 / 0.99 / 3.37 |
+| no-op plan (refresh off) | 100 / 1000 / 5000 | 0.11 / 0.66 / 3.09 | 0.06 / 0.25 / 0.98 | 0.35 / 0.91 / 3.48 | 0.35 / 0.81 / 2.80 |
+| destroy | 100 / 1000 / 5000 | 0.08 / 0.29 / 1.39 | 0.06 / 0.27 / 1.27 | 1.23 / 14.54 / 246.86 | 0.57 / 1.45 / 5.20 |
+
+`oxid plan --refresh=false` with `hashicorp/aws` 6.32.1 and 20 `aws_ssm_parameter`: 1.9s
+before, 0.65s with lazy per-type schema conversion only, 0.47s with the on-disk schema cache
+(`.oxid-schema-p5` next to the binary, 5.4 MB protobuf).
+
 ## Provider matrix
 
 ```bash
