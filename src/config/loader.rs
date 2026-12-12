@@ -31,6 +31,24 @@ pub fn detect_mode(path: &Path) -> ConfigMode {
 /// - If .yaml/.yml files exist → YAML mode (parse YAML into WorkspaceConfig)
 /// - If both exist → merge both (HCL resources + YAML orchestration)
 pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
+    let workspace = load_any(path)?;
+    // Nothing runs module contents yet: refuse instead of silently planning without them.
+    if let Some(m) = workspace.modules.first() {
+        anyhow::bail!(
+            "module \"{}\": modules are not supported yet ({} module block(s) in the configuration)",
+            m.name,
+            workspace.modules.len()
+        );
+    }
+    Ok(workspace)
+}
+
+/// Whether `path` holds any configuration oxid would load.
+pub fn has_config(path: &Path) -> bool {
+    has_tf_files(path) || has_yaml_files(path)
+}
+
+fn load_any(path: &Path) -> Result<WorkspaceConfig> {
     let mode = detect_mode(path);
 
     match mode {

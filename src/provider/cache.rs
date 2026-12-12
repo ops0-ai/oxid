@@ -1,14 +1,30 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
-use super::registry::{is_safe_version, select_version};
+use super::lockfile::{provider_address, upgrade_required, LockFile, LOCK_FILE_NAME};
+use super::registry::{exact_version, is_safe_version, package_h1, select_version};
 
 /// Written next to the binary after its zip passed checksum + signature + lock verification.
-/// Holds the verified `zh:` hash, so cached runs never re-hash the (large) binary.
+/// Holds the package's `zh:` and `h1:` hashes. It only records what was installed: a cache hit
+/// re-hashes the package and checks it against the lock file (or, without a lock entry,
+/// against this record).
 pub const VERIFIED_MARKER: &str = ".oxid-verified";
+
+/// Files in a package directory starting with this are oxid's own (marker, schema cache,
+/// temp files): not part of the package hash, and refused as names inside provider zips.
+pub const OXID_FILE_PREFIX: &str = ".oxid";
+
+/// A provider package whose contents were just verified.
+#[derive(Debug, Clone)]
+pub struct VerifiedProvider {
+    pub binary: PathBuf,
+    /// Terraform `h1:` hash of the package, computed from the files on disk.
+    pub h1: String,
+    /// Served from the cache rather than downloaded.
+    pub cached: bool,
+}
 
 /// Manages a local cache of downloaded provider binaries.
 ///
@@ -21,11 +37,14 @@ pub const VERIFIED_MARKER: &str = ".oxid-verified";
 ///       hashicorp/google/
 ///         6.10.0/
 ///           terraform-provider-google_v6.10.0_x5
+#[derive(Clone)]
 pub struct ProviderCache {
     root: PathBuf,
     lock_file: PathBuf,
     /// Registry host: first path level of the cache and of lock file addresses.
     host: String,
+    /// `oxid init -upgrade`: versions other than the locked ones may be selected.
+    upgrade: bool,
 }
 
 impl ProviderCache {
@@ -34,6 +53,7 @@ impl ProviderCache {
             root,
             lock_file: PathBuf::from(LOCK_FILE_NAME),
             host: "registry.terraform.io".to_string(),
+            upgrade: false,
         }
     }
 
@@ -41,9 +61,8 @@ impl ProviderCache {
     /// validated as a hostname (it becomes a path component).
     pub fn for_host(&self, host: &str) -> Self {
         Self {
-            root: self.root.clone(),
-            lock_file: self.lock_file.clone(),
             host: host.to_string(),
+            ..self.clone()
         }
     }
 
@@ -53,7 +72,14 @@ impl ProviderCache {
         self
     }
 
-    /// Get the cache directory for a specific provider version.
+    /// Allow versions other than the locked ones (`oxid init -upgrade`).
+    pub fn with_upgrade(mut self, upgrade: bool) -> Self {
+        self.upgrade = upgrade;
+        self
+    }
+
+    /// Get the cache directory for a specific provider version. `version` must have passed
+    /// [`is_safe_version`] (it is a path component).
     pub fn version_dir(&self, namespace: &str, provider_type: &str, version: &str) -> PathBuf {
         self.root
             .join(&self.host)
@@ -62,88 +88,96 @@ impl ProviderCache {
             .join(version)
     }
 
-    /// Find a cached provider binary matching the given constraint.
-    /// For now, supports exact version match or "latest cached".
+    /// Find a verified cached provider matching the constraint: the locked version if the lock
+    /// file has one (it must satisfy the constraint unless upgrading), else the newest cached
+    /// match. `None` means "ask the registry".
     pub fn find(
         &self,
         namespace: &str,
         provider_type: &str,
         version_constraint: &str,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<VerifiedProvider>> {
+        let constraint = version_constraint.trim();
+        if let Some(version) = exact_version(constraint) {
+            return self.find_exact(namespace, provider_type, version);
+        }
+
+        let address = provider_address(&self.host, namespace, provider_type);
+        if self.upgrade {
+            // Upgrading asks the registry for the newest match.
+            return Ok(None);
+        }
+        if let Some(locked) = LockFile::load(&self.lock_file)?.providers.get(&address) {
+            let v = locked.version.as_str();
+            if select_version(&[v.to_string()], constraint, None).is_err() {
+                return Err(upgrade_required(
+                    &address,
+                    v,
+                    &format!("a version matching \"{}\"", constraint),
+                ));
+            }
+            return self.find_exact(namespace, provider_type, v);
+        }
+
         let provider_dir = self
             .root
             .join(&self.host)
             .join(namespace)
             .join(provider_type);
-
         if !provider_dir.exists() {
             return Ok(None);
         }
-
-        // Exact version match
-        let version_constraint = version_constraint.trim();
-        if !version_constraint.starts_with('~')
-            && !version_constraint.starts_with('>')
-            && !version_constraint.starts_with('<')
-            && !version_constraint.starts_with('=')
-        {
-            return self.find_exact(namespace, provider_type, version_constraint);
-        }
-
-        // A version pinned in the lock file wins over "latest cached", as in Terraform.
-        let lock = LockFile::load(&self.lock_file)?;
-        let address = provider_address(&self.host, namespace, provider_type);
-        if let Some(locked) = lock.providers.get(&address) {
-            let v = locked.version.as_str();
-            // Locked version is a path component (validate) and must still satisfy the constraint;
-            // otherwise let the registry resolve a new one.
-            if !is_safe_version(v)
-                || select_version(&[v.to_string()], version_constraint, Some(v)).is_err()
-            {
-                return Ok(None);
-            }
-            return self.find_exact(namespace, provider_type, v);
-        }
-
-        // For constraint-based lookups, find any verified cached version.
-        // The actual version resolution happens in the registry client;
-        // here we just check if we already have any matching version.
-        let entries = std::fs::read_dir(&provider_dir)?;
         let mut versions: Vec<String> = Vec::new();
-
-        for entry in entries {
+        for entry in std::fs::read_dir(&provider_dir)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() && entry.path().join(VERIFIED_MARKER).is_file() {
-                versions.push(entry.file_name().to_string_lossy().to_string());
+            let name = entry.file_name().to_string_lossy().to_string();
+            if entry.file_type()?.is_dir()
+                && is_safe_version(&name)
+                && entry.path().join(VERIFIED_MARKER).is_file()
+            {
+                versions.push(name);
             }
         }
-
-        // Latest version first
-        versions.sort_by(|a, b| compare_versions(b, a));
-        match versions.first() {
-            Some(v) => self.find_exact(namespace, provider_type, v),
-            None => Ok(None),
+        match select_version(&versions, constraint, None) {
+            Ok(v) => self.find_exact(namespace, provider_type, &v),
+            Err(_) => Ok(None),
         }
     }
 
-    /// Find a cached provider binary for an exact version.
+    /// Find a cached provider for an exact version, re-hashing the whole package (`h1:`).
     ///
-    /// Only binaries whose zip was verified at install time count (see [`VERIFIED_MARKER`]);
-    /// unverified ones return `None` so they get re-downloaded and verified. If the lock file
-    /// pins hashes for this version, the recorded hash must be among them.
+    /// The hash must be in the lock file's hashes for this version or, without a lock entry,
+    /// in the install record ([`VERIFIED_MARKER`]). A package that fails returns `None`, so it
+    /// is downloaded (and verified) again; a different locked version is an error unless
+    /// upgrading.
     pub fn find_exact(
         &self,
         namespace: &str,
         provider_type: &str,
         version: &str,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<VerifiedProvider>> {
+        if !is_safe_version(version) {
+            bail!(
+                "Invalid version \"{}\" for provider {}/{}",
+                version,
+                namespace,
+                provider_type
+            );
+        }
+        let address = provider_address(&self.host, namespace, provider_type);
+        let lock = LockFile::load(&self.lock_file)?;
+        let locked = lock.providers.get(&address);
+        if let Some(l) = locked.filter(|l| l.version != version && !self.upgrade) {
+            return Err(upgrade_required(&address, &l.version, version));
+        }
+
         let version_dir = self.version_dir(namespace, provider_type, version);
         let Some(binary) = find_binary_in_dir(&version_dir) else {
             return Ok(None);
         };
 
         let marker = version_dir.join(VERIFIED_MARKER);
-        let hashes: Vec<String> = match std::fs::read_to_string(&marker) {
+        let recorded: Vec<String> = match std::fs::read_to_string(&marker) {
             Ok(s) => s.lines().map(|l| l.trim().to_string()).collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 debug!(
@@ -156,25 +190,46 @@ impl ProviderCache {
                 return Err(e).with_context(|| format!("Failed to read {}", marker.display()))
             }
         };
-        if hashes.is_empty()
-            || !hashes
+        if recorded.is_empty()
+            || !recorded
                 .iter()
                 .all(|h| h.starts_with("zh:") || h.starts_with("h1:"))
         {
             bail!("Corrupt verification record {}", marker.display());
         }
 
-        let address = provider_address(&self.host, namespace, provider_type);
-        LockFile::load(&self.lock_file)?
-            .verify(&address, version, &hashes)
-            .with_context(|| {
-                format!(
-                    "Cached provider in {} does not match the lock file; delete that directory to re-download",
-                    version_dir.display()
-                )
-            })?;
+        let (trusted, source) = match locked {
+            Some(l) if l.version == version && !l.hashes.is_empty() => {
+                (l.hashes.as_slice(), LOCK_FILE_NAME)
+            }
+            _ => (recorded.as_slice(), VERIFIED_MARKER),
+        };
+        let h1 = match package_h1(&version_dir) {
+            Ok(h1) if trusted.contains(&h1) => h1,
+            Ok(h1) => {
+                warn!(
+                    "Cached provider in {} ({}) does not match the hashes in {} (installed by an older oxid, or modified); re-downloading",
+                    version_dir.display(),
+                    h1,
+                    source
+                );
+                return Ok(None);
+            }
+            Err(e) => {
+                warn!(
+                    "Cached provider in {} cannot be verified ({:#}); re-downloading",
+                    version_dir.display(),
+                    e
+                );
+                return Ok(None);
+            }
+        };
 
-        Ok(Some(binary))
+        Ok(Some(VerifiedProvider {
+            binary,
+            h1,
+            cached: true,
+        }))
     }
 
     /// List all cached providers.
@@ -227,6 +282,9 @@ impl ProviderCache {
 
     /// Remove a specific cached provider version.
     pub fn remove(&self, namespace: &str, provider_type: &str, version: &str) -> Result<()> {
+        if !is_safe_version(version) {
+            bail!("Invalid provider version \"{}\"", version);
+        }
         let version_dir = self.version_dir(namespace, provider_type, version);
         if version_dir.exists() {
             std::fs::remove_dir_all(&version_dir)?;
@@ -306,19 +364,4 @@ fn dir_size(path: &Path) -> Result<u64> {
         }
     }
     Ok(total)
-}
-
-fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_parts: Vec<u64> = a.split('.').filter_map(|p| p.parse().ok()).collect();
-    let b_parts: Vec<u64> = b.split('.').filter_map(|p| p.parse().ok()).collect();
-    let max_len = a_parts.len().max(b_parts.len());
-    for i in 0..max_len {
-        let av = a_parts.get(i).copied().unwrap_or(0);
-        let bv = b_parts.get(i).copied().unwrap_or(0);
-        match av.cmp(&bv) {
-            std::cmp::Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    std::cmp::Ordering::Equal
 }

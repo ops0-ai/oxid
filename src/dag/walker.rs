@@ -395,7 +395,7 @@ fn spawn_node(
 
     // Only show progress for resources that have actual changes
     let show_progress = if let Some(ref changed) = changed_addresses {
-        changed.contains_key(&address) || is_data
+        changed.contains_key(&address) || (is_data && mode != WalkMode::Destroy)
     } else {
         true // No filter = show everything (plan mode, destroy mode)
     };

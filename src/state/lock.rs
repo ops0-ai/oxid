@@ -87,3 +87,40 @@ pub(crate) fn lock_expiry(
     let secs = i64::try_from(ttl_secs.filter(|t| *t > 0)?).ok()?;
     now.checked_add_signed(chrono::Duration::try_seconds(secs)?)
 }
+
+/// How long a run lock survives a crashed oxid before another run may reclaim it.
+pub const RUN_LOCK_TTL_SECS: u64 = 2 * 60 * 60;
+
+/// The run was stopped with Ctrl-C (exit status 130).
+#[derive(Debug, thiserror::Error)]
+#[error("interrupted")]
+pub struct Interrupted;
+
+/// Run `work` while holding the locks `lock_ids` (taken with `ttl_secs`): every `ttl_secs / 4`
+/// their expiry is moved `ttl_secs` ahead, so a long run keeps them while a crashed one still
+/// loses them after the TTL. Ctrl-C stops `work` and returns [`Interrupted`]. Releasing the
+/// locks stays with the caller, on every path.
+pub async fn hold_locks<T>(
+    backend: &dyn super::backend::StateBackend,
+    lock_ids: &[String],
+    ttl_secs: u64,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let heartbeat = async {
+        let mut every = tokio::time::interval(std::time::Duration::from_millis(
+            ttl_secs.saturating_mul(250).max(1),
+        ));
+        every.tick().await; // the first tick is immediate
+        loop {
+            every.tick().await;
+            if let Err(e) = backend.renew_locks(lock_ids, ttl_secs).await {
+                tracing::warn!("failed to renew state locks: {e:#}");
+            }
+        }
+    };
+    tokio::select! {
+        out = work => out,
+        _ = heartbeat, if !lock_ids.is_empty() && ttl_secs > 0 => unreachable!("heartbeat never ends"),
+        _ = tokio::signal::ctrl_c() => Err(Interrupted.into()),
+    }
+}
