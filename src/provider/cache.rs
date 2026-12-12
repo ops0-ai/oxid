@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use tracing::debug;
 
 use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
+use super::registry::{is_safe_version, select_version};
 
 /// Written next to the binary after its zip passed checksum + signature + lock verification.
 /// Holds the verified `zh:` hash, so cached runs never re-hash the (large) binary.
@@ -80,7 +81,15 @@ impl ProviderCache {
         let lock = LockFile::load(&self.lock_file)?;
         let address = provider_address("registry.terraform.io", namespace, provider_type);
         if let Some(locked) = lock.providers.get(&address) {
-            return self.find_exact(namespace, provider_type, &locked.version);
+            let v = locked.version.as_str();
+            // Locked version is a path component (validate) and must still satisfy the constraint;
+            // otherwise let the registry resolve a new one.
+            if !is_safe_version(v)
+                || select_version(&[v.to_string()], version_constraint, Some(v)).is_err()
+            {
+                return Ok(None);
+            }
+            return self.find_exact(namespace, provider_type, v);
         }
 
         // For constraint-based lookups, find any verified cached version.

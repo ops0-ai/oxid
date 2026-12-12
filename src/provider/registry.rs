@@ -410,7 +410,8 @@ impl RegistryClient {
         let zip_bytes = self.fetch(&source.download_url, "provider archive").await?;
         let sums_bytes = self.fetch(&source.shasums_url, "SHA256SUMS").await?;
 
-        if std::env::var(SKIP_SIGNATURE_ENV).as_deref() == Ok("1") {
+        let skip_signature = std::env::var(SKIP_SIGNATURE_ENV).as_deref() == Ok("1");
+        if skip_signature {
             eprintln!(
                 "{}",
                 format!(
@@ -448,12 +449,29 @@ impl RegistryClient {
             std::fs::remove_file(&marker)
                 .with_context(|| format!("Failed to remove {}", marker.display()))?;
         }
+        // Leftover binaries (e.g. from pre-verification versions) must not run under a new marker.
+        for entry in std::fs::read_dir(dest_dir)
+            .with_context(|| format!("Failed to read {}", dest_dir.display()))?
+        {
+            let path = entry?.path();
+            let stale = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("terraform-provider-"));
+            if stale {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("Failed to remove {}", path.display()))?;
+            }
+        }
         let binary_path = extract_provider_archive(&zip_bytes, dest_dir)?;
         std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
             .with_context(|| format!("Failed to write {}", marker.display()))?;
 
         // Lock every hash in the signed SHA256SUMS (all platforms), exactly as `terraform init`.
-        let all_platforms = sums.values().map(|hash| format!("zh:{}", hash));
+        // Unsigned SHA256SUMS must not vouch for other platforms: then lock only our own hashes.
+        let all_platforms = sums
+            .values()
+            .filter(|_| !skip_signature)
+            .map(|hash| format!("zh:{}", hash));
 
         // Providers download concurrently: serialize the read-modify-write so no entry is lost.
         // No `.await` happens while this is held.
@@ -475,7 +493,7 @@ impl RegistryClient {
 }
 
 /// Version strings from the registry are used as directory names: allow only semver characters.
-fn is_safe_version(v: &str) -> bool {
+pub(crate) fn is_safe_version(v: &str) -> bool {
     !v.is_empty()
         && !v.starts_with('.')
         && v.chars()
@@ -588,8 +606,10 @@ pub fn verify_detached_signature(
     };
 
     for armor in armored_keys {
-        let (key, _) =
-            SignedPublicKey::from_string(armor).context("Failed to parse registry signing key")?;
+        // An unparsable key is skipped; verification still fails closed if none match.
+        let Ok((key, _)) = SignedPublicKey::from_string(armor) else {
+            continue;
+        };
         if sig.verify(&key.primary_key, data).is_ok() {
             return Ok(());
         }

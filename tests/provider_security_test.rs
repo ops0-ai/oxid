@@ -289,6 +289,11 @@ fn cache_requires_verification_record_and_matching_lock() {
         .find("hashicorp", "random", "~> 3.0")
         .unwrap()
         .is_some());
+    // Constraint moved past the locked version: not served from cache.
+    assert!(cache
+        .find("hashicorp", "random", "~> 4.0")
+        .unwrap()
+        .is_none());
 
     // Lock file disagrees: refuse.
     std::fs::write(
