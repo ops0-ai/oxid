@@ -255,6 +255,12 @@ enum StateCommands {
         /// Destination resource address
         destination: String,
     },
+
+    /// Release a lock left behind by a crashed run (use `__workspace__` for the workspace lock)
+    Unlock {
+        /// Locked resource address
+        address: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -763,7 +769,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         bail!("Validation failed.");
     }
 
-    let backend = open_backend(&cli.working_dir).await?;
+    let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
     let ws = backend
@@ -773,6 +779,15 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism);
+
+    // Resource versions the plan is based on; re-checked after locking so a
+    // concurrent apply between plan and lock cannot be silently overwritten.
+    let planned_versions: std::collections::HashMap<String, i64> = backend
+        .list_resources(&ws.id, &ResourceFilter::default())
+        .await?
+        .into_iter()
+        .map(|r| (r.address, r.version))
+        .collect();
 
     // Plan first
     let plan = engine
@@ -786,14 +801,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
 
         // Still store outputs even when no resource changes
         if !workspace.outputs.is_empty() {
-            let backend_arc: Arc<dyn StateBackend> = Arc::from(backend);
             let data_states: Vec<(String, serde_json::Value)> = plan
                 .changes
                 .iter()
                 .filter(|c| c.address.starts_with("data."))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend_arc, &ws.id, &data_states).await?;
+            store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
         }
 
         return Ok(());
@@ -817,31 +831,58 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         }
     }
 
-    // Record run
-    let run_id = backend
-        .start_run(
-            &ws.id,
-            "apply",
-            (plan.creates + plan.updates + plan.deletes) as i32,
-        )
-        .await?;
+    // Lock only what this run changes, so applies on disjoint resources can
+    // run concurrently against the same state.
+    let changed: Vec<String> = plan
+        .changes
+        .iter()
+        .filter(|c| {
+            !matches!(
+                c.action,
+                executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
+            )
+        })
+        .map(|c| c.address.clone())
+        .collect();
+    let locks = acquire_run_locks(&*backend, &ws.id, &changed).await?;
 
-    // Apply
-    let backend_arc: Arc<dyn StateBackend> = Arc::from(backend);
-    let summary = engine
-        .apply(&workspace, Arc::clone(&backend_arc), &ws.id, &plan)
-        .await?;
+    let applied = async {
+        let current = backend.get_resource_versions(&ws.id, &changed).await?;
+        for address in &changed {
+            if planned_versions.get(address) != current.get(address) {
+                bail!(
+                    "{} changed in state after this plan was made (another run?). Re-run apply.",
+                    address
+                );
+            }
+        }
 
-    // Complete run
-    let status = if summary.failed == 0 {
-        "succeeded"
-    } else {
-        "failed"
-    };
-    let total_succeeded = (summary.added + summary.changed + summary.destroyed) as i32;
-    backend_arc
-        .complete_run(&run_id, status, total_succeeded, summary.failed as i32)
-        .await?;
+        let run_id = backend
+            .start_run(
+                &ws.id,
+                "apply",
+                (plan.creates + plan.updates + plan.deletes) as i32,
+            )
+            .await?;
+
+        let summary = engine
+            .apply(&workspace, Arc::clone(&backend), &ws.id, &plan)
+            .await?;
+
+        let status = if summary.failed == 0 {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let total_succeeded = (summary.added + summary.changed + summary.destroyed) as i32;
+        backend
+            .complete_run(&run_id, status, total_succeeded, summary.failed as i32)
+            .await?;
+        Ok(summary)
+    }
+    .await;
+    release_run_locks(&*backend, &locks).await;
+    let summary = applied?;
 
     engine.shutdown().await?;
 
@@ -857,10 +898,57 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .filter(|r| r.address.starts_with("data."))
             .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
             .collect();
-        store_outputs(&workspace, &backend_arc, &ws.id, &data_states).await?;
+        store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
     }
 
     Ok(())
+}
+
+/// How long a run lock survives a crashed oxid before another run may reclaim it.
+const RUN_LOCK_TTL_SECS: u64 = 2 * 60 * 60;
+
+fn lock_holder() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown".into());
+    let agent = std::env::var("OXID_AGENT_ID")
+        .map(|a| format!(" agent={a}"))
+        .unwrap_or_default();
+    format!("{user} pid={}{agent}", std::process::id())
+}
+
+/// Take all-or-nothing locks on `addresses`, turning a held lock into an actionable error.
+async fn acquire_run_locks(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    addresses: &[String],
+) -> Result<Vec<state::models::Lock>> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    backend
+        .acquire_locks(workspace_id, addresses, &lock_holder(), RUN_LOCK_TTL_SECS)
+        .await
+        .map_err(|e| match e.downcast_ref::<state::error::StateError>() {
+            Some(held @ state::error::StateError::LockHeld { address, .. }) => anyhow::anyhow!(
+                "{held}. Wait for that run to finish, or if it crashed run `oxid state unlock {address}`."
+            ),
+            _ => e,
+        })
+}
+
+async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::Lock]) {
+    if locks.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = locks.iter().map(|l| l.lock_id.clone()).collect();
+    if let Err(e) = backend.release_locks(&ids).await {
+        eprintln!(
+            "{} failed to release state locks: {e:#}. They expire after {}h, or run `oxid state unlock <address>`.",
+            "warning:".yellow().bold(),
+            RUN_LOCK_TTL_SECS / 3600
+        );
+    }
 }
 
 async fn store_outputs(
@@ -1091,28 +1179,39 @@ async fn cmd_destroy(cli: &Cli, _targets: &[String], auto_approve: bool) -> Resu
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism);
 
-    let run_id = backend
-        .start_run(&ws.id, "destroy", resource_count as i32)
-        .await?;
-
+    // Destroy touches everything, so it takes the whole-workspace lock.
     let backend_arc: Arc<dyn StateBackend> = Arc::from(backend);
-    let summary = engine
-        .destroy(&workspace, Arc::clone(&backend_arc), &ws.id)
-        .await?;
-
-    let status = if summary.failed == 0 {
-        "succeeded"
-    } else {
-        "failed"
-    };
-    backend_arc
-        .complete_run(
-            &run_id,
-            status,
-            summary.destroyed as i32,
-            summary.failed as i32,
-        )
-        .await?;
+    let locks = acquire_run_locks(
+        &*backend_arc,
+        &ws.id,
+        &[state::models::WORKSPACE_LOCK_ADDRESS.to_string()],
+    )
+    .await?;
+    let destroyed = async {
+        let run_id = backend_arc
+            .start_run(&ws.id, "destroy", resource_count as i32)
+            .await?;
+        let summary = engine
+            .destroy(&workspace, Arc::clone(&backend_arc), &ws.id)
+            .await?;
+        let status = if summary.failed == 0 {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        backend_arc
+            .complete_run(
+                &run_id,
+                status,
+                summary.destroyed as i32,
+                summary.failed as i32,
+            )
+            .await?;
+        anyhow::Ok(summary)
+    }
+    .await;
+    release_run_locks(&*backend_arc, &locks).await;
+    let summary = destroyed?;
 
     engine.shutdown().await?;
 
@@ -1170,7 +1269,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             if resource.is_none() {
                 bail!("Resource '{}' not found in state.", address);
             }
-            backend.delete_resource(&ws.id, address).await?;
+            let locks = acquire_run_locks(&*backend, &ws.id, std::slice::from_ref(address)).await?;
+            let removed = backend.delete_resource(&ws.id, address).await;
+            release_run_locks(&*backend, &locks).await;
+            removed?;
             output::formatter::print_success(&format!(
                 "Removed {} from state (infrastructure unchanged).",
                 address
@@ -1199,10 +1301,23 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             moved.address = destination.clone();
             moved.id = uuid::Uuid::new_v4().to_string();
             moved.updated_at = chrono::Utc::now().to_rfc3339();
-            backend.upsert_resource(&moved).await?;
-            backend.delete_resource(&ws.id, source).await?;
+            let locks =
+                acquire_run_locks(&*backend, &ws.id, &[source.clone(), destination.clone()])
+                    .await?;
+            let moved_result = async {
+                backend.upsert_resource(&moved).await?;
+                backend.delete_resource(&ws.id, source).await
+            }
+            .await;
+            release_run_locks(&*backend, &locks).await;
+            moved_result?;
 
             output::formatter::print_success(&format!("Moved {} → {}", source, destination));
+        }
+
+        StateCommands::Unlock { address } => {
+            backend.force_unlock(address, &ws.id).await?;
+            output::formatter::print_success(&format!("Released lock on {}", address));
         }
     }
 
