@@ -1,0 +1,1252 @@
+//! Fail-closed expression evaluation.
+//!
+//! Every construct either evaluates to a value or returns an error; nothing silently
+//! becomes `null`. Values that cannot be known until apply evaluate to the unknown
+//! sentinel (see `unknown.rs`) and propagate through operators, functions and templates.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use dashmap::DashMap;
+use serde_json::Value as Json;
+
+use super::unknown::{contains_unknown, is_unknown, unknown};
+use crate::config::types::{
+    BinOp, Expression, ResourceIndex, TemplatePart, UnaryOp, Value, WorkspaceConfig,
+};
+
+/// Names declared in the configuration. Used to tell "declared but not known yet"
+/// (unknown) apart from "does not exist" (error).
+#[derive(Debug, Default)]
+pub struct EvalScope {
+    pub variables: HashSet<String>,
+    pub locals: HashMap<String, Expression>,
+    /// Resource base addresses, e.g. `aws_vpc.main`.
+    pub resources: HashSet<String>,
+    /// Data source base addresses, e.g. `data.aws_ami.ubuntu`.
+    pub data_sources: HashSet<String>,
+}
+
+impl EvalScope {
+    pub fn from_workspace(workspace: &WorkspaceConfig) -> Self {
+        Self {
+            variables: workspace.variables.iter().map(|v| v.name.clone()).collect(),
+            locals: workspace.locals.clone(),
+            resources: workspace
+                .resources
+                .iter()
+                .map(|r| format!("{}.{}", r.resource_type, r.name))
+                .collect(),
+            data_sources: workspace
+                .data_sources
+                .iter()
+                .map(|d| format!("data.{}.{}", d.resource_type, d.name))
+                .collect(),
+        }
+    }
+}
+
+/// Evaluation context for resolving expressions.
+#[derive(Clone)]
+pub struct EvalContext {
+    pub var_defaults: HashMap<String, Json>,
+    /// Resource states keyed by address (e.g. "aws_s3_bucket.public_scripts").
+    /// During plan these are prior/planned states (planned ones may contain unknowns);
+    /// during apply they are filled as resources complete.
+    pub resource_states: Arc<DashMap<String, Json>>,
+    /// Current count index for resources with `count` (e.g. count.index = 3).
+    pub count_index: Option<usize>,
+    /// Current for_each key (e.g. each.key = "us-east-1a").
+    pub each_key: Option<String>,
+    /// Current for_each value.
+    pub each_value: Option<Json>,
+    pub scope: Arc<EvalScope>,
+    /// Variables bound by `for` expressions.
+    bindings: HashMap<String, Json>,
+    /// Locals currently being evaluated (cycle detection).
+    local_stack: Vec<String>,
+}
+
+impl EvalContext {
+    /// Context with only variable values; nothing else is declared.
+    pub fn plan_only(var_defaults: HashMap<String, Json>) -> Self {
+        Self::with_states(var_defaults, Arc::new(DashMap::new()))
+    }
+
+    pub fn with_states(
+        var_defaults: HashMap<String, Json>,
+        resource_states: Arc<DashMap<String, Json>>,
+    ) -> Self {
+        Self {
+            var_defaults,
+            resource_states,
+            count_index: None,
+            each_key: None,
+            each_value: None,
+            scope: Arc::new(EvalScope::default()),
+            bindings: HashMap::new(),
+            local_stack: Vec::new(),
+        }
+    }
+
+    /// Context for a workspace: declarations and locals come from the config.
+    pub fn for_workspace(
+        workspace: &WorkspaceConfig,
+        var_defaults: HashMap<String, Json>,
+        resource_states: Arc<DashMap<String, Json>>,
+    ) -> Self {
+        Self::with_states(var_defaults, resource_states)
+            .with_scope(Arc::new(EvalScope::from_workspace(workspace)))
+    }
+
+    pub fn with_scope(mut self, scope: Arc<EvalScope>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Set count.index / each.key / each.value for an expanded resource instance.
+    pub fn with_index(mut self, index: Option<&ResourceIndex>) -> Self {
+        match index {
+            Some(ResourceIndex::Count(i)) => self.count_index = Some(*i),
+            Some(ResourceIndex::ForEach(k, v)) => {
+                self.each_key = Some(k.clone());
+                self.each_value =
+                    Some(serde_json::from_str(v).unwrap_or_else(|_| Json::String(k.clone())));
+            }
+            None => {}
+        }
+        self
+    }
+}
+
+/// Convert attribute expressions to a JSON object. Errors name the attribute.
+pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext) -> Result<Json> {
+    let mut keys: Vec<&String> = attrs.keys().collect();
+    keys.sort();
+    let mut map = serde_json::Map::new();
+    for key in keys {
+        let value =
+            eval_expression(&attrs[key], ctx).with_context(|| format!("in attribute `{}`", key))?;
+        map.insert(key.clone(), value);
+    }
+    Ok(Json::Object(map))
+}
+
+/// Evaluate an expression to a JSON value.
+pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+    match expr {
+        Expression::Literal(val) => resolve_value_json(val, ctx),
+        Expression::Reference(parts) => resolve_reference(parts, ctx)
+            .with_context(|| format!("in reference `{}`", join_ref(parts))),
+        Expression::Template(parts) => eval_template(parts, ctx),
+        Expression::FunctionCall { name, args } => {
+            call_function(name, args, ctx).with_context(|| format!("in call to {}()", name))
+        }
+        Expression::Conditional {
+            condition,
+            true_val,
+            false_val,
+        } => {
+            let cond = eval_expression(condition, ctx)?;
+            if is_unknown(&cond) {
+                return Ok(unknown());
+            }
+            if to_bool(&cond).context("condition of a conditional expression")? {
+                eval_expression(true_val, ctx)
+            } else {
+                eval_expression(false_val, ctx)
+            }
+        }
+        Expression::Index { collection, key } => {
+            let coll = eval_expression(collection, ctx)?;
+            let k = eval_expression(key, ctx)?;
+            if is_unknown(&coll) || is_unknown(&k) {
+                return Ok(unknown());
+            }
+            index_value(&coll, &k)
+        }
+        Expression::GetAttr { object, name } => {
+            let obj = eval_expression(object, ctx)?;
+            if is_unknown(&obj) {
+                return Ok(unknown());
+            }
+            get_attr(&obj, name)
+        }
+        Expression::BinaryOp { op, left, right } => {
+            let l = eval_expression(left, ctx)?;
+            let r = eval_expression(right, ctx)?;
+            if contains_unknown(&l) || contains_unknown(&r) {
+                return Ok(unknown());
+            }
+            binary_op(*op, &l, &r)
+        }
+        Expression::UnaryOp { op, operand } => {
+            let v = eval_expression(operand, ctx)?;
+            if is_unknown(&v) {
+                return Ok(unknown());
+            }
+            match op {
+                UnaryOp::Not => Ok(Json::Bool(!to_bool(&v).context("operand of `!`")?)),
+                UnaryOp::Neg => number_json(-to_number(&v).context("operand of unary `-`")?),
+            }
+        }
+        Expression::Splat { .. } => bail!("splat expressions are not supported here yet"),
+        Expression::ForExpr {
+            collection,
+            key_var,
+            val_var,
+            key_expr,
+            value_expr,
+            condition,
+            grouping,
+        } => {
+            let coll = eval_expression(collection, ctx)?;
+            if is_unknown(&coll) {
+                return Ok(unknown());
+            }
+            let items: Vec<(Json, Json)> = match coll {
+                Json::Array(arr) => arr
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (Json::from(i), v))
+                    .collect(),
+                Json::Object(map) => map.into_iter().map(|(k, v)| (Json::String(k), v)).collect(),
+                other => bail!(
+                    "`for` expression needs a list, set or map, got {}",
+                    type_name(&other)
+                ),
+            };
+            let mut list = Vec::new();
+            let mut obj = serde_json::Map::new();
+            for (k, v) in items {
+                let mut child = ctx.clone();
+                child.bindings.insert(val_var.clone(), v);
+                if let Some(kv) = key_var {
+                    child.bindings.insert(kv.clone(), k);
+                }
+                if let Some(cond) = condition {
+                    let c = eval_expression(cond, &child)?;
+                    if is_unknown(&c) {
+                        return Ok(unknown());
+                    }
+                    if !to_bool(&c).context("`for` expression `if` clause")? {
+                        continue;
+                    }
+                }
+                let value = eval_expression(value_expr, &child)?;
+                match key_expr {
+                    None => list.push(value),
+                    Some(ke) => {
+                        let key = eval_expression(ke, &child)?;
+                        if is_unknown(&key) {
+                            return Ok(unknown());
+                        }
+                        let key = scalar_to_string(&key).context("`for` expression key")?;
+                        if *grouping {
+                            match obj.entry(key).or_insert_with(|| Json::Array(vec![])) {
+                                Json::Array(group) => group.push(value),
+                                _ => unreachable!("grouped values are always arrays"),
+                            }
+                        } else if obj.insert(key.clone(), value).is_some() {
+                            bail!(
+                                "duplicate key \"{}\" in `for` expression (use `...` to group)",
+                                key
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(if key_expr.is_some() {
+                Json::Object(obj)
+            } else {
+                Json::Array(list)
+            })
+        }
+    }
+}
+
+fn join_ref(parts: &[String]) -> String {
+    let mut s = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 && !p.starts_with('[') {
+            s.push('.');
+        }
+        s.push_str(p);
+    }
+    s
+}
+
+fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
+    let mut out = String::new();
+    let mut any_unknown = false;
+    for part in parts {
+        match part {
+            TemplatePart::Literal(s) => out.push_str(s),
+            TemplatePart::Interpolation(expr) => {
+                let v = eval_expression(expr, ctx)?;
+                if contains_unknown(&v) {
+                    any_unknown = true;
+                    continue;
+                }
+                match v {
+                    Json::String(s) => out.push_str(&s),
+                    Json::Number(n) => out.push_str(&n.to_string()),
+                    Json::Bool(b) => out.push_str(&b.to_string()),
+                    Json::Null => bail!("cannot include a null value in a string template"),
+                    other => bail!(
+                        "cannot include a {} in a string template",
+                        type_name(&other)
+                    ),
+                }
+            }
+            TemplatePart::Directive(_) => bail!("template directives are not supported yet"),
+        }
+    }
+    Ok(if any_unknown {
+        unknown()
+    } else {
+        Json::String(out)
+    })
+}
+
+// ─── References ─────────────────────────────────────────────────────────────
+
+/// Resolve a reference (var.x, local.x, aws_vpc.main.id, data.aws_ami.x.id, ...).
+fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
+    let head = parts[0].as_str();
+    if let Some(v) = ctx.bindings.get(head) {
+        return traverse(v, &parts[1..], ctx);
+    }
+    let name = || -> Result<&str> {
+        match parts.get(1) {
+            Some(n) if !n.starts_with('[') => Ok(n.as_str()),
+            _ => bail!("invalid reference `{}`", join_ref(parts)),
+        }
+    };
+    match head {
+        "var" => {
+            let n = name()?;
+            if let Some(v) = ctx.var_defaults.get(n) {
+                traverse(v, &parts[2..], ctx)
+            } else if ctx.scope.variables.contains(n) {
+                bail!(
+                    "variable `{}` has no value: set a default, a .tfvars entry, or TF_VAR_{}",
+                    n,
+                    n
+                )
+            } else {
+                bail!("reference to undeclared variable `var.{}`", n)
+            }
+        }
+        "local" => {
+            let n = name()?;
+            let Some(expr) = ctx.scope.locals.get(n) else {
+                bail!("reference to undeclared local value `local.{}`", n);
+            };
+            let v = eval_local(n, expr, ctx)?;
+            traverse(&v, &parts[2..], ctx)
+        }
+        "count" => match (name()?, ctx.count_index) {
+            ("index", Some(i)) => traverse(&Json::from(i), &parts[2..], ctx),
+            ("index", None) => bail!("count.index is only valid in a resource that sets `count`"),
+            (other, _) => bail!("unsupported attribute `count.{}`", other),
+        },
+        "each" => {
+            let v = match (name()?, &ctx.each_key, &ctx.each_value) {
+                ("key", Some(k), _) => Json::String(k.clone()),
+                ("value", _, Some(v)) => v.clone(),
+                ("key" | "value", _, _) => {
+                    bail!("each.key / each.value are only valid in a resource that sets `for_each`")
+                }
+                (other, _, _) => bail!("unsupported attribute `each.{}`", other),
+            };
+            traverse(&v, &parts[2..], ctx)
+        }
+        "path" => match name()? {
+            "module" | "root" => Ok(Json::String(".".to_string())),
+            "cwd" => Ok(Json::String(
+                std::env::current_dir()?.to_string_lossy().to_string(),
+            )),
+            other => bail!("unsupported attribute `path.{}`", other),
+        },
+        "self" | "terraform" | "module" => {
+            bail!("`{}.*` references are not supported yet", head)
+        }
+        "data" => {
+            if parts.len() < 3 || parts[1].starts_with('[') || parts[2].starts_with('[') {
+                bail!("invalid data source reference `{}`", join_ref(parts));
+            }
+            let base = format!("data.{}.{}", parts[1], parts[2]);
+            let declared = ctx.scope.data_sources.contains(&base);
+            resolve_resource(&base, &parts[3..], declared, ctx)
+        }
+        _ => {
+            let n = name().map_err(|_| anyhow!("unknown name `{}`", join_ref(parts)))?;
+            let base = format!("{}.{}", head, n);
+            let declared = ctx.scope.resources.contains(&base);
+            resolve_resource(&base, &parts[2..], declared, ctx)
+        }
+    }
+}
+
+fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+    if ctx.local_stack.iter().any(|n| n == name) {
+        bail!(
+            "cycle in local values: {} -> {}",
+            ctx.local_stack
+                .iter()
+                .map(|n| format!("local.{}", n))
+                .collect::<Vec<_>>()
+                .join(" -> "),
+            format_args!("local.{}", name)
+        );
+    }
+    let mut child = ctx.clone();
+    child.count_index = None;
+    child.each_key = None;
+    child.each_value = None;
+    child.bindings.clear();
+    child.local_stack.push(name.to_string());
+    eval_expression(expr, &child).with_context(|| format!("in local.{}", name))
+}
+
+/// Instances of a resource present in state: (index json, address).
+fn instances_of(base: &str, ctx: &EvalContext) -> Vec<(Json, Json)> {
+    let prefix = format!("{}[", base);
+    let mut found: Vec<(Json, Json)> = ctx
+        .resource_states
+        .iter()
+        .filter_map(|e| {
+            let inner = e.key().strip_prefix(&prefix)?.strip_suffix(']')?;
+            let idx = match inner.parse::<u64>() {
+                Ok(n) => Json::from(n),
+                Err(_) => Json::String(inner.trim_matches('"').to_string()),
+            };
+            Some((idx, e.value().clone()))
+        })
+        .collect();
+    found.sort_by(|a, b| match (&a.0, &b.0) {
+        (Json::Number(x), Json::Number(y)) => x.as_u64().cmp(&y.as_u64()),
+        (x, y) => x.to_string().cmp(&y.to_string()),
+    });
+    found
+}
+
+fn resolve_resource(
+    base: &str,
+    rest: &[String],
+    declared: bool,
+    ctx: &EvalContext,
+) -> Result<Json> {
+    let missing = || -> Result<Json> {
+        if declared {
+            // Declared but not created/read yet: known only after apply
+            Ok(unknown())
+        } else {
+            bail!("reference to undeclared resource `{}`", base)
+        }
+    };
+
+    // Splat over instances: aws_instance.web[*].id
+    if rest.first().map(String::as_str) == Some("[*]") {
+        let instances = instances_of(base, ctx);
+        if instances.is_empty() {
+            return match ctx.resource_states.get(base) {
+                Some(state) => traverse(&Json::Array(vec![state.clone()]), rest, ctx),
+                None => missing(),
+            };
+        }
+        let values: Vec<Json> = instances.into_iter().map(|(_, v)| v).collect();
+        return traverse(&Json::Array(values), rest, ctx);
+    }
+
+    // Instance index: aws_instance.web[0].id, aws_instance.web["a"].id
+    if let Some(first) = rest.first().filter(|p| p.starts_with('[')) {
+        if ctx.resource_states.get(base).is_none() {
+            let idx = eval_index(first, ctx)?;
+            if is_unknown(&idx) {
+                return Ok(unknown());
+            }
+            let addr = match &idx {
+                Json::Number(n) => format!("{}[{}]", base, n),
+                Json::String(s) => format!("{}[\"{}\"]", base, s),
+                other => bail!("invalid instance key {} for `{}`", other, base),
+            };
+            return match ctx.resource_states.get(&addr) {
+                Some(state) => {
+                    let state = state.clone();
+                    traverse(&state, &rest[1..], ctx)
+                }
+                None => missing(),
+            };
+        }
+    }
+
+    if let Some(state) = ctx.resource_states.get(base) {
+        let state = state.clone();
+        return traverse(&state, rest, ctx);
+    }
+
+    // Whole multi-instance resource: list (count) or map (for_each)
+    let instances = instances_of(base, ctx);
+    if !instances.is_empty() {
+        let whole = if instances.iter().all(|(k, _)| k.is_number()) {
+            Json::Array(instances.into_iter().map(|(_, v)| v).collect())
+        } else {
+            Json::Object(
+                instances
+                    .into_iter()
+                    .map(|(k, v)| (scalar_to_string(&k).unwrap_or_default(), v))
+                    .collect(),
+            )
+        };
+        return traverse(&whole, rest, ctx);
+    }
+    missing()
+}
+
+/// Evaluate a `[expr]` reference part.
+fn eval_index(part: &str, ctx: &EvalContext) -> Result<Json> {
+    let inner = &part[1..part.len() - 1];
+    if let Ok(n) = inner.parse::<u64>() {
+        return Ok(Json::from(n));
+    }
+    let expr = crate::hcl::parser::parse_expression_str(inner)?;
+    eval_expression(&expr, ctx)
+}
+
+/// Walk attribute names, `[expr]` indexes and `[*]` splats into a value.
+fn traverse(value: &Json, parts: &[String], ctx: &EvalContext) -> Result<Json> {
+    let mut cur = value.clone();
+    for (i, part) in parts.iter().enumerate() {
+        if is_unknown(&cur) {
+            return Ok(unknown());
+        }
+        if part == "[*]" {
+            let items = match cur {
+                Json::Array(items) => items,
+                Json::Null => vec![],
+                other => vec![other],
+            };
+            let rest = &parts[i + 1..];
+            return Ok(Json::Array(
+                items
+                    .iter()
+                    .map(|it| traverse(it, rest, ctx))
+                    .collect::<Result<_>>()?,
+            ));
+        }
+        cur = if part.starts_with('[') {
+            let key = eval_index(part, ctx)?;
+            if is_unknown(&key) {
+                return Ok(unknown());
+            }
+            index_value(&cur, &key)?
+        } else {
+            get_attr(&cur, part)?
+        };
+    }
+    Ok(cur)
+}
+
+fn get_attr(obj: &Json, name: &str) -> Result<Json> {
+    match obj {
+        Json::Object(map) => map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("unsupported attribute `{}`", name)),
+        Json::Null => bail!("cannot access attribute `{}` of a null value", name),
+        other => bail!(
+            "cannot access attribute `{}` of a {}",
+            name,
+            type_name(other)
+        ),
+    }
+}
+
+fn index_value(coll: &Json, key: &Json) -> Result<Json> {
+    match (coll, key) {
+        (Json::Array(arr), k) if k.is_number() || k.is_string() => {
+            let i = to_number(k)?;
+            if i < 0.0 || i.fract() != 0.0 {
+                bail!("invalid list index {}", k);
+            }
+            arr.get(i as usize).cloned().ok_or_else(|| {
+                anyhow!(
+                    "index {} out of range for list of length {}",
+                    i as usize,
+                    arr.len()
+                )
+            })
+        }
+        (Json::Object(map), Json::String(s)) => map
+            .get(s)
+            .cloned()
+            .ok_or_else(|| anyhow!("key \"{}\" not found in map", s)),
+        (Json::Object(map), Json::Number(n)) => map
+            .get(&n.to_string())
+            .cloned()
+            .ok_or_else(|| anyhow!("key \"{}\" not found in map", n)),
+        (Json::Null, _) => bail!("cannot index a null value"),
+        (c, k) => bail!("cannot index a {} with {}", type_name(c), k),
+    }
+}
+
+/// Resolve a literal Value, evaluating `${...}` templates embedded in strings and keys.
+fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
+    Ok(match val {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Int(i) => Json::from(*i),
+        Value::Float(f) => number_json(*f)?,
+        Value::String(s) => {
+            if s.contains("${") {
+                let expr = crate::hcl::parser::parse_template(s)?;
+                eval_expression(&expr, ctx)?
+            } else {
+                Json::String(s.clone())
+            }
+        }
+        Value::List(items) => Json::Array(
+            items
+                .iter()
+                .map(|v| resolve_value_json(v, ctx))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Map(entries) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in entries {
+                let key = if k.contains("${") {
+                    let kv = eval_expression(&crate::hcl::parser::parse_template(k)?, ctx)?;
+                    if is_unknown(&kv) {
+                        return Ok(unknown());
+                    }
+                    scalar_to_string(&kv).with_context(|| format!("map key `{}`", k))?
+                } else {
+                    k.clone()
+                };
+                let value = resolve_value_json(v, ctx).with_context(|| format!("in `{}`", k))?;
+                map.insert(key, value);
+            }
+            Json::Object(map)
+        }
+    })
+}
+
+// ─── Operators ──────────────────────────────────────────────────────────────
+
+fn type_name(v: &Json) -> &'static str {
+    match v {
+        Json::Null => "null",
+        Json::Bool(_) => "bool",
+        Json::Number(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "list",
+        Json::Object(_) => "object",
+    }
+}
+
+fn to_number(v: &Json) -> Result<f64> {
+    match v {
+        Json::Number(n) => n.as_f64().ok_or_else(|| anyhow!("invalid number {}", n)),
+        Json::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| anyhow!("cannot convert \"{}\" to a number", s)),
+        other => bail!("expected a number, got {}", type_name(other)),
+    }
+}
+
+fn to_bool(v: &Json) -> Result<bool> {
+    match v {
+        Json::Bool(b) => Ok(*b),
+        Json::String(s) if s == "true" => Ok(true),
+        Json::String(s) if s == "false" => Ok(false),
+        other => bail!("expected a bool, got {} {}", type_name(other), other),
+    }
+}
+
+fn number_json(f: f64) -> Result<Json> {
+    if !f.is_finite() {
+        bail!("arithmetic result is not a finite number");
+    }
+    if f.fract() == 0.0 && f.abs() < 9.0e15 {
+        Ok(Json::from(f as i64))
+    } else {
+        Ok(serde_json::Number::from_f64(f)
+            .map(Json::Number)
+            .expect("finite"))
+    }
+}
+
+fn scalar_to_string(v: &Json) -> Result<String> {
+    match v {
+        Json::String(s) => Ok(s.clone()),
+        Json::Number(n) => Ok(n.to_string()),
+        Json::Bool(b) => Ok(b.to_string()),
+        other => bail!("expected a string, got {}", type_name(other)),
+    }
+}
+
+fn values_equal(l: &Json, r: &Json) -> bool {
+    match (l, r) {
+        (Json::Number(a), Json::Number(b)) => a.as_f64() == b.as_f64(),
+        _ => l == r,
+    }
+}
+
+fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
+    let nums = || -> Result<(f64, f64)> {
+        Ok((
+            to_number(l).context("left operand")?,
+            to_number(r).context("right operand")?,
+        ))
+    };
+    let bools = || -> Result<(bool, bool)> {
+        Ok((
+            to_bool(l).context("left operand")?,
+            to_bool(r).context("right operand")?,
+        ))
+    };
+    Ok(match op {
+        BinOp::Add => {
+            let (a, b) = nums()?;
+            number_json(a + b)?
+        }
+        BinOp::Sub => {
+            let (a, b) = nums()?;
+            number_json(a - b)?
+        }
+        BinOp::Mul => {
+            let (a, b) = nums()?;
+            number_json(a * b)?
+        }
+        BinOp::Div => {
+            let (a, b) = nums()?;
+            if b == 0.0 {
+                bail!("division by zero");
+            }
+            number_json(a / b)?
+        }
+        BinOp::Mod => {
+            let (a, b) = nums()?;
+            if b == 0.0 {
+                bail!("modulo by zero");
+            }
+            number_json(a % b)?
+        }
+        BinOp::Eq => Json::Bool(values_equal(l, r)),
+        BinOp::NotEq => Json::Bool(!values_equal(l, r)),
+        BinOp::Lt => {
+            let (a, b) = nums()?;
+            Json::Bool(a < b)
+        }
+        BinOp::Lte => {
+            let (a, b) = nums()?;
+            Json::Bool(a <= b)
+        }
+        BinOp::Gt => {
+            let (a, b) = nums()?;
+            Json::Bool(a > b)
+        }
+        BinOp::Gte => {
+            let (a, b) = nums()?;
+            Json::Bool(a >= b)
+        }
+        BinOp::And => {
+            let (a, b) = bools()?;
+            Json::Bool(a && b)
+        }
+        BinOp::Or => {
+            let (a, b) = bools()?;
+            Json::Bool(a || b)
+        }
+    })
+}
+
+// ─── Functions ──────────────────────────────────────────────────────────────
+
+fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<Json> {
+    match name {
+        // try/can catch evaluation errors, so they take unevaluated arguments
+        "try" => {
+            let mut last_err = None;
+            for arg in args {
+                match eval_expression(arg, ctx) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow!("try() needs at least one argument")))
+                .context("no argument of try() evaluated without error")
+        }
+        "can" => {
+            if args.len() != 1 {
+                bail!("can() expects 1 argument, got {}", args.len());
+            }
+            match eval_expression(&args[0], ctx) {
+                Ok(v) if is_unknown(&v) => Ok(unknown()),
+                Ok(_) => Ok(Json::Bool(true)),
+                Err(_) => Ok(Json::Bool(false)),
+            }
+        }
+        _ => {
+            let values = args
+                .iter()
+                .map(|a| eval_expression(a, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            if values.iter().any(contains_unknown) {
+                // Function results over unknown inputs are unknown (whole-value)
+                if !is_builtin(name) {
+                    bail!(
+                        "call to unknown function `{}()` (not supported by oxid)",
+                        name
+                    );
+                }
+                return Ok(unknown());
+            }
+            builtin(name, &values)
+        }
+    }
+}
+
+const BUILTINS: &[&str] = &[
+    "tolist",
+    "toset",
+    "tomap",
+    "tostring",
+    "tonumber",
+    "tobool",
+    "jsonencode",
+    "jsondecode",
+    "length",
+    "concat",
+    "merge",
+    "keys",
+    "values",
+    "lookup",
+    "element",
+    "join",
+    "split",
+    "format",
+    "coalesce",
+    "lower",
+    "upper",
+    "trim",
+    "trimspace",
+    "replace",
+    "compact",
+    "flatten",
+    "distinct",
+    "cidrsubnet",
+    "cidrhost",
+    "cidrnetmask",
+];
+
+fn is_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name)
+}
+
+fn expect_str<'a>(v: &'a Json, what: &str) -> Result<&'a str> {
+    match v {
+        Json::String(s) => Ok(s),
+        other => bail!("{} must be a string, got {}", what, type_name(other)),
+    }
+}
+
+fn expect_array<'a>(v: &'a Json, what: &str) -> Result<&'a Vec<Json>> {
+    match v {
+        Json::Array(a) => Ok(a),
+        other => bail!("{} must be a list, got {}", what, type_name(other)),
+    }
+}
+
+fn expect_object<'a>(v: &'a Json, what: &str) -> Result<&'a serde_json::Map<String, Json>> {
+    match v {
+        Json::Object(m) => Ok(m),
+        other => bail!("{} must be a map or object, got {}", what, type_name(other)),
+    }
+}
+
+fn dedupe(items: &[Json]) -> Vec<Json> {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn flatten_into(items: &[Json], out: &mut Vec<Json>) {
+    for item in items {
+        match item {
+            Json::Array(inner) => flatten_into(inner, out),
+            other => out.push(other.clone()),
+        }
+    }
+}
+
+fn builtin(name: &str, a: &[Json]) -> Result<Json> {
+    let arity = |n: usize| -> Result<()> {
+        if a.len() != n {
+            bail!("{}() expects {} argument(s), got {}", name, n, a.len());
+        }
+        Ok(())
+    };
+    Ok(match name {
+        "tolist" | "toset" => {
+            arity(1)?;
+            match &a[0] {
+                Json::Null => Json::Null,
+                Json::Array(items) if name == "toset" => Json::Array(dedupe(items)),
+                Json::Array(items) => Json::Array(items.clone()),
+                other => bail!("cannot convert {} to a list or set", type_name(other)),
+            }
+        }
+        "tomap" => {
+            arity(1)?;
+            match &a[0] {
+                Json::Null | Json::Object(_) => a[0].clone(),
+                other => bail!("cannot convert {} to a map", type_name(other)),
+            }
+        }
+        "tostring" => {
+            arity(1)?;
+            match &a[0] {
+                Json::Null | Json::String(_) => a[0].clone(),
+                Json::Number(n) => Json::String(n.to_string()),
+                Json::Bool(b) => Json::String(b.to_string()),
+                other => bail!("cannot convert {} to a string", type_name(other)),
+            }
+        }
+        "tonumber" => {
+            arity(1)?;
+            match &a[0] {
+                Json::Null | Json::Number(_) => a[0].clone(),
+                other => number_json(to_number(other)?)?,
+            }
+        }
+        "tobool" => {
+            arity(1)?;
+            match &a[0] {
+                Json::Null => Json::Null,
+                other => Json::Bool(to_bool(other)?),
+            }
+        }
+        "jsonencode" => {
+            arity(1)?;
+            Json::String(serde_json::to_string(&a[0])?)
+        }
+        "jsondecode" => {
+            arity(1)?;
+            let s = expect_str(&a[0], "argument")?;
+            serde_json::from_str(s).context("invalid JSON")?
+        }
+        "length" => {
+            arity(1)?;
+            Json::from(match &a[0] {
+                Json::Array(arr) => arr.len(),
+                Json::Object(m) => m.len(),
+                Json::String(s) => s.chars().count(),
+                other => bail!("cannot take the length of {}", type_name(other)),
+            })
+        }
+        "concat" => {
+            let mut out = Vec::new();
+            for (i, v) in a.iter().enumerate() {
+                out.extend(
+                    expect_array(v, &format!("argument {}", i + 1))?
+                        .iter()
+                        .cloned(),
+                );
+            }
+            Json::Array(out)
+        }
+        "merge" => {
+            let mut out = serde_json::Map::new();
+            for (i, v) in a.iter().enumerate() {
+                if v.is_null() {
+                    continue;
+                }
+                let m = expect_object(v, &format!("argument {}", i + 1))?;
+                out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            Json::Object(out)
+        }
+        "keys" => {
+            arity(1)?;
+            let mut keys: Vec<&String> = expect_object(&a[0], "argument")?.keys().collect();
+            keys.sort();
+            Json::Array(keys.into_iter().map(|k| Json::String(k.clone())).collect())
+        }
+        "values" => {
+            arity(1)?;
+            let m = expect_object(&a[0], "argument")?;
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            Json::Array(keys.into_iter().map(|k| m[k].clone()).collect())
+        }
+        "lookup" => {
+            if a.len() != 2 && a.len() != 3 {
+                bail!("lookup() expects 2 or 3 arguments, got {}", a.len());
+            }
+            let m = expect_object(&a[0], "first argument")?;
+            let k = scalar_to_string(&a[1]).context("second argument")?;
+            match (m.get(&k), a.get(2)) {
+                (Some(v), _) => v.clone(),
+                (None, Some(default)) => default.clone(),
+                (None, None) => bail!("key \"{}\" not found and no default given", k),
+            }
+        }
+        "element" => {
+            arity(2)?;
+            let arr = expect_array(&a[0], "first argument")?;
+            if arr.is_empty() {
+                bail!("cannot use element() on an empty list");
+            }
+            let i = to_number(&a[1])?;
+            if i < 0.0 || i.fract() != 0.0 {
+                bail!("invalid index {}", a[1]);
+            }
+            arr[(i as usize) % arr.len()].clone()
+        }
+        "join" => {
+            arity(2)?;
+            let sep = expect_str(&a[0], "separator")?;
+            let parts = expect_array(&a[1], "second argument")?
+                .iter()
+                .map(|v| scalar_to_string(v).context("list element"))
+                .collect::<Result<Vec<_>>>()?;
+            Json::String(parts.join(sep))
+        }
+        "split" => {
+            arity(2)?;
+            let sep = expect_str(&a[0], "separator")?;
+            let s = expect_str(&a[1], "second argument")?;
+            Json::Array(s.split(sep).map(|p| Json::String(p.to_string())).collect())
+        }
+        "format" => {
+            if a.is_empty() {
+                bail!("format() needs a format string");
+            }
+            Json::String(format_impl(expect_str(&a[0], "format string")?, &a[1..])?)
+        }
+        "coalesce" => a
+            .iter()
+            .find(|v| !v.is_null() && v.as_str() != Some(""))
+            .cloned()
+            .ok_or_else(|| anyhow!("no non-null, non-empty-string arguments"))?,
+        "lower" | "upper" | "trimspace" => {
+            arity(1)?;
+            let s = expect_str(&a[0], "argument")?;
+            Json::String(match name {
+                "lower" => s.to_lowercase(),
+                "upper" => s.to_uppercase(),
+                _ => s.trim().to_string(),
+            })
+        }
+        "trim" => {
+            arity(2)?;
+            let s = expect_str(&a[0], "first argument")?;
+            let cutset = expect_str(&a[1], "second argument")?;
+            Json::String(s.trim_matches(|c| cutset.contains(c)).to_string())
+        }
+        "replace" => {
+            arity(3)?;
+            let s = expect_str(&a[0], "first argument")?;
+            let old = expect_str(&a[1], "second argument")?;
+            let new = expect_str(&a[2], "third argument")?;
+            if old.len() >= 2 && old.starts_with('/') && old.ends_with('/') {
+                let re = regex::Regex::new(&old[1..old.len() - 1]).context("invalid regex")?;
+                Json::String(re.replace_all(s, new).to_string())
+            } else {
+                Json::String(s.replace(old, new))
+            }
+        }
+        "compact" => {
+            arity(1)?;
+            Json::Array(
+                expect_array(&a[0], "argument")?
+                    .iter()
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                    .cloned()
+                    .collect(),
+            )
+        }
+        "flatten" => {
+            arity(1)?;
+            let mut out = Vec::new();
+            flatten_into(expect_array(&a[0], "argument")?, &mut out);
+            Json::Array(out)
+        }
+        "distinct" => {
+            arity(1)?;
+            Json::Array(dedupe(expect_array(&a[0], "argument")?))
+        }
+        "cidrsubnet" => {
+            arity(3)?;
+            cidrsubnet_impl(
+                expect_str(&a[0], "prefix")?,
+                to_u32(&a[1], "newbits")?,
+                to_u32(&a[2], "netnum")?,
+            )?
+        }
+        "cidrhost" => {
+            arity(2)?;
+            cidrhost_impl(expect_str(&a[0], "prefix")?, to_u32(&a[1], "hostnum")?)?
+        }
+        "cidrnetmask" => {
+            arity(1)?;
+            let (_, mask) = parse_cidr(expect_str(&a[0], "prefix")?)?;
+            Json::String(std::net::Ipv4Addr::from(mask_bits(mask)).to_string())
+        }
+        other => bail!(
+            "call to unknown function `{}()` (not supported by oxid)",
+            other
+        ),
+    })
+}
+
+fn to_u32(v: &Json, what: &str) -> Result<u32> {
+    let n = to_number(v).with_context(|| what.to_string())?;
+    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+        bail!("{} must be a non-negative integer, got {}", what, v);
+    }
+    Ok(n as u32)
+}
+
+/// `format()` with the %s %d %v %q %t %f verbs and `%%`.
+fn format_impl(fmt: &str, args: &[Json]) -> Result<String> {
+    let mut out = String::new();
+    let mut next = 0;
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let verb = chars
+            .next()
+            .ok_or_else(|| anyhow!("format string ends with a lone %"))?;
+        if verb == '%' {
+            out.push('%');
+            continue;
+        }
+        let arg = args
+            .get(next)
+            .ok_or_else(|| anyhow!("not enough arguments for format string \"{}\"", fmt))?;
+        next += 1;
+        match verb {
+            's' => out.push_str(&scalar_to_string(arg)?),
+            'v' => match arg {
+                Json::Array(_) | Json::Object(_) => out.push_str(&arg.to_string()),
+                other => out.push_str(&scalar_to_string(other)?),
+            },
+            'q' => out.push_str(&Json::String(scalar_to_string(arg)?).to_string()),
+            't' => out.push_str(&to_bool(arg)?.to_string()),
+            'd' => {
+                let n = to_number(arg)?;
+                if n.fract() != 0.0 {
+                    bail!("%d needs an integer, got {}", arg);
+                }
+                out.push_str(&(n as i64).to_string());
+            }
+            'f' => out.push_str(&format!("{:.6}", to_number(arg)?)),
+            other => bail!("unsupported format verb %{}", other),
+        }
+    }
+    if next < args.len() {
+        bail!("too many arguments for format string \"{}\"", fmt);
+    }
+    Ok(out)
+}
+
+fn parse_cidr(prefix: &str) -> Result<(std::net::Ipv4Addr, u32)> {
+    let (ip, mask) = prefix
+        .split_once('/')
+        .ok_or_else(|| anyhow!("invalid CIDR prefix \"{}\"", prefix))?;
+    let ip: std::net::Ipv4Addr = ip.parse().map_err(|_| {
+        anyhow!(
+            "invalid IPv4 address in \"{}\" (IPv6 is not supported yet)",
+            prefix
+        )
+    })?;
+    let mask: u32 = mask
+        .parse()
+        .ok()
+        .filter(|m| *m <= 32)
+        .ok_or_else(|| anyhow!("invalid prefix length in \"{}\"", prefix))?;
+    Ok((ip, mask))
+}
+
+fn mask_bits(mask: u32) -> u32 {
+    if mask == 0 {
+        0
+    } else {
+        !0u32 << (32 - mask)
+    }
+}
+
+/// `cidrsubnet("10.0.0.0/16", 8, 1)` → `"10.0.1.0/24"`
+fn cidrsubnet_impl(prefix: &str, newbits: u32, netnum: u32) -> Result<Json> {
+    let (ip, mask) = parse_cidr(prefix)?;
+    let new_mask = mask + newbits;
+    if new_mask > 32 {
+        bail!("new prefix length {} exceeds 32", new_mask);
+    }
+    if newbits < 32 && netnum >= (1u32 << newbits) {
+        bail!("netnum {} does not fit in {} bits", netnum, newbits);
+    }
+    let network = u32::from(ip) & mask_bits(mask);
+    let subnet = if new_mask == 32 {
+        netnum
+    } else {
+        netnum << (32 - new_mask)
+    };
+    Ok(Json::String(format!(
+        "{}/{}",
+        std::net::Ipv4Addr::from(network | subnet),
+        new_mask
+    )))
+}
+
+/// `cidrhost("10.0.1.0/24", 5)` → `"10.0.1.5"`
+fn cidrhost_impl(prefix: &str, hostnum: u32) -> Result<Json> {
+    let (ip, mask) = parse_cidr(prefix)?;
+    let host_bits = 32 - mask;
+    if host_bits < 32 && hostnum >= (1u32 << host_bits) {
+        bail!("host number {} does not fit in prefix {}", hostnum, prefix);
+    }
+    let network = u32::from(ip) & mask_bits(mask);
+    Ok(Json::String(
+        std::net::Ipv4Addr::from(network | hostnum).to_string(),
+    ))
+}
+
+/// Build a map of variable name -> value from workspace variables (defaults, after
+/// .tfvars and TF_VAR_* overrides). Variables without a value are absent.
+pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<String, Json>> {
+    let empty_ctx = EvalContext::plan_only(HashMap::new());
+    let mut defaults = HashMap::new();
+    for var in &workspace.variables {
+        if let Some(ref default) = var.default {
+            let value = eval_expression(default, &empty_ctx)
+                .with_context(|| format!("in value of variable `{}`", var.name))?;
+            defaults.insert(var.name.clone(), value);
+        }
+    }
+    Ok(defaults)
+}
+
+/// Evaluate every local once (unknowns allowed) so cycles and bad references
+/// fail up front, even for locals nothing uses.
+pub fn validate_locals(ctx: &EvalContext) -> Result<()> {
+    let mut names: Vec<&String> = ctx.scope.locals.keys().collect();
+    names.sort();
+    for name in names {
+        eval_local(name, &ctx.scope.locals[name], ctx)?;
+    }
+    Ok(())
+}

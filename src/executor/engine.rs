@@ -13,6 +13,12 @@ use crate::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus};
 use crate::provider::manager::ProviderManager;
 use crate::state::backend::StateBackend;
 
+pub use super::eval::{
+    attributes_to_json, build_variable_defaults, eval_expression, validate_locals, EvalContext,
+    EvalScope,
+};
+use super::unknown::{contains_unknown, unknown_paths};
+
 /// The action to take for a resource.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ResourceAction {
@@ -184,9 +190,10 @@ impl ResourceEngine {
         destroy: bool,
     ) -> Result<PlanSummary> {
         let provider_map = build_provider_map(workspace);
-        let var_defaults = build_variable_defaults(workspace);
+        let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+        let scope = Arc::new(EvalScope::from_workspace(workspace));
 
         // Ensure all providers are started and configured
         self.initialize_providers(workspace).await?;
@@ -251,8 +258,15 @@ impl ResourceEngine {
             .count();
         let mut planned_count = 0;
 
-        // Walk the graph to plan each resource
-        for idx in graph.node_indices() {
+        // Fail on cycles or bad references in locals before planning anything
+        validate_locals(
+            &EvalContext::with_states(var_defaults.clone(), Arc::clone(&resource_states))
+                .with_scope(Arc::clone(&scope)),
+        )?;
+
+        // Plan in dependency order so each resource sees its dependencies' planned
+        // state (including unknown computed attributes).
+        for idx in resource_graph::topological_order(&graph)? {
             // Skip nodes not in target set; for outputs, include only if all
             // their dependencies (incoming edges) are in the target set.
             if let Some(ref targets) = target_indices {
@@ -295,27 +309,16 @@ impl ResourceEngine {
                         total_resources,
                     );
 
-                    // Build eval context with count.index / each.key + existing resource states
-                    let mut eval_ctx = EvalContext::with_states(
+                    let eval_ctx = EvalContext::with_states(
                         var_defaults.clone(),
                         Arc::clone(&resource_states),
-                    );
-                    match index {
-                        Some(crate::config::types::ResourceIndex::Count(i)) => {
-                            eval_ctx.count_index = Some(*i)
-                        }
-                        Some(crate::config::types::ResourceIndex::ForEach(k, v)) => {
-                            eval_ctx.each_key = Some(k.clone());
-                            eval_ctx.each_value = Some(
-                                serde_json::from_str(v)
-                                    .unwrap_or(serde_json::Value::String(k.clone())),
-                            );
-                        }
-                        None => {}
-                    }
+                    )
+                    .with_scope(Arc::clone(&scope))
+                    .with_index(index.as_ref());
 
                     // Build the proposed config as JSON
-                    let user_config = attributes_to_json(&config.attributes, &eval_ctx);
+                    let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                        .with_context(|| format!("{}: invalid configuration", address))?;
 
                     // Build full config with all schema attributes for msgpack encoding
                     let config_json = if let Ok(Some(schema)) =
@@ -346,23 +349,26 @@ impl ResourceEngine {
                         None
                     };
 
-                    // Refresh: call ReadResource to get actual cloud state
+                    // Refresh: call ReadResource to get actual cloud state.
+                    // Plan never writes state.
                     let prior_state = if refresh {
                         if let Some(ref padded) = prior_state_padded {
                             match pm
                                 .read_resource(provider_source, resource_type, padded)
                                 .await
+                                .with_context(|| format!("{}: refreshing state failed", address))?
                             {
-                                Ok(Some(refreshed)) => {
+                                Some(refreshed) => {
                                     resource_states.insert(address.clone(), refreshed.clone());
                                     Some(refreshed)
                                 }
-                                Ok(None) => {
-                                    let _ = backend.delete_resource(&ws_id, address).await;
+                                None => {
+                                    // Gone outside oxid: plan a create; apply's create
+                                    // path overwrites the stale state row.
+                                    info!(address = %address, "Resource no longer exists, planning create");
                                     resource_states.remove(address);
                                     None
                                 }
-                                Err(_) => prior_state_padded.clone(),
                             }
                         } else {
                             None
@@ -377,27 +383,34 @@ impl ResourceEngine {
 
                     // In destroy mode, propose null (delete) for resources that exist;
                     // skip resources that don't exist in state.
-                    let proposed_new = if destroy { None } else { Some(&config_json) };
                     if destroy && prior_state.is_none() {
                         continue;
                     }
+                    let proposed_new = if destroy {
+                        None
+                    } else {
+                        Some(match prior_state {
+                            Some(ref prior) => apply_ignore_changes(
+                                &config_json,
+                                prior,
+                                &config.lifecycle.ignore_changes,
+                            ),
+                            None => config_json.clone(),
+                        })
+                    };
 
-                    let plan_result = match pm
+                    let plan_result = pm
                         .plan_resource(
                             provider_source,
                             resource_type,
                             prior_state.as_ref(),
-                            proposed_new,
+                            proposed_new.as_ref(),
                             &config_json,
                         )
                         .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => {
-                            info!("PlanResourceChange failed for {}: {}", address, e);
-                            continue;
-                        }
-                    };
+                        .with_context(|| {
+                            format!("{}: provider failed to plan the change", address)
+                        })?;
 
                     let action = if destroy && prior_state.is_some() {
                         ResourceAction::Delete
@@ -408,6 +421,33 @@ impl ResourceEngine {
                             &plan_result.requires_replace,
                         )
                     };
+                    check_prevent_destroy(address, &action, &config.lifecycle)?;
+
+                    // A replacement is a new object: plan it as a create so computed
+                    // attributes (e.g. id) are unknown, not the old object's values.
+                    let mut plan_result = plan_result;
+                    if action == ResourceAction::Replace {
+                        plan_result.planned_state = pm
+                            .plan_resource(
+                                provider_source,
+                                resource_type,
+                                None,
+                                Some(&config_json),
+                                &config_json,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("{}: provider failed to plan the replacement", address)
+                            })?
+                            .planned_state;
+                    }
+
+                    // Dependents planned later see this resource's planned values
+                    if !destroy {
+                        if let Some(ref planned) = plan_result.planned_state {
+                            resource_states.insert(address.clone(), planned.clone());
+                        }
+                    }
 
                     changes.push(PlannedChange {
                         address: address.clone(),
@@ -467,6 +507,40 @@ impl ResourceEngine {
                         continue;
                     }
 
+                    let ds_eval_ctx = EvalContext::with_states(
+                        var_defaults.clone(),
+                        Arc::clone(&resource_states),
+                    )
+                    .with_scope(Arc::clone(&scope))
+                    .with_index(index.as_ref());
+                    let user_config = attributes_to_json(&config.attributes, &ds_eval_ctx)
+                        .with_context(|| format!("{}: invalid configuration", address))?;
+
+                    // Config depends on values known only after apply: read during apply
+                    if contains_unknown(&user_config) {
+                        println!(
+                            "{}: {} [{}/{}]",
+                            address,
+                            "Will be read during apply (config depends on unknown values)".dimmed(),
+                            planned_count,
+                            total_resources,
+                        );
+                        resource_states.remove(address);
+                        changes.push(PlannedChange {
+                            address: address.clone(),
+                            action: ResourceAction::Read,
+                            resource_type: resource_type.clone(),
+                            provider_source: provider_source.clone(),
+                            planned_state: None,
+                            prior_state: None,
+                            user_config: Some(user_config),
+                            requires_replace: vec![],
+                            planned_private: vec![],
+                            index: resource_index_to_json(index.as_ref()),
+                        });
+                        continue;
+                    }
+
                     println!(
                         "{}: {} [{}/{}]",
                         address,
@@ -474,24 +548,6 @@ impl ResourceEngine {
                         planned_count,
                         total_resources,
                     );
-                    let mut ds_eval_ctx = EvalContext::with_states(
-                        var_defaults.clone(),
-                        Arc::clone(&resource_states),
-                    );
-                    match index {
-                        Some(crate::config::types::ResourceIndex::Count(i)) => {
-                            ds_eval_ctx.count_index = Some(*i);
-                        }
-                        Some(crate::config::types::ResourceIndex::ForEach(k, v)) => {
-                            ds_eval_ctx.each_key = Some(k.clone());
-                            ds_eval_ctx.each_value = Some(
-                                serde_json::from_str(v)
-                                    .unwrap_or(serde_json::Value::String(k.clone())),
-                            );
-                        }
-                        None => {}
-                    }
-                    let user_config = attributes_to_json(&config.attributes, &ds_eval_ctx);
 
                     // Build full config with all schema attributes
                     let config_json = if let Ok(Some(schema)) = pm
@@ -504,31 +560,24 @@ impl ResourceEngine {
                     };
 
                     let read_start = std::time::Instant::now();
-                    let data_state = match pm
+                    let data_state = pm
                         .read_data_source(provider_source, resource_type, &config_json)
                         .await
-                    {
-                        Ok(state) => {
-                            let elapsed = read_start.elapsed().as_secs();
-                            let id_str = state
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map(|id| format!(" [id={}]", id))
-                                .unwrap_or_default();
-                            println!(
-                                "{}: {} after {}s{}",
-                                address,
-                                "Read complete".green(),
-                                elapsed,
-                                id_str,
-                            );
-                            state
-                        }
-                        Err(e) => {
-                            println!("{}: {} — {}", address, "Read FAILED".red().bold(), e,);
-                            continue;
-                        }
-                    };
+                        .with_context(|| format!("{}: reading data source failed", address))?;
+                    let elapsed = read_start.elapsed().as_secs();
+                    let id_str = data_state
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| format!(" [id={}]", id))
+                        .unwrap_or_default();
+                    println!(
+                        "{}: {} after {}s{}",
+                        address,
+                        "Read complete".green(),
+                        elapsed,
+                        id_str,
+                    );
+                    resource_states.insert(address.clone(), data_state.clone());
 
                     changes.push(PlannedChange {
                         address: address.clone(),
@@ -590,17 +639,16 @@ impl ResourceEngine {
             .count();
 
         // Build variables map from workspace config (resolved defaults)
-        let plan_var_defaults = build_variable_defaults(workspace);
         let mut variables = std::collections::HashMap::new();
         for var in &workspace.variables {
-            let value = plan_var_defaults
+            let value = var_defaults
                 .get(&var.name)
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             variables.insert(var.name.clone(), serde_json::json!({"value": value}));
         }
 
-        let configuration = build_plan_configuration(workspace);
+        let configuration = build_plan_configuration(workspace, &var_defaults);
 
         info!(
             event = "plan.summary",
@@ -635,9 +683,10 @@ impl ResourceEngine {
         plan: &PlanSummary,
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
-        let var_defaults = build_variable_defaults(workspace);
+        let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+        let scope = Arc::new(EvalScope::from_workspace(workspace));
 
         let pm = Arc::clone(&self.provider_manager);
         let ws_id = workspace_id.to_string();
@@ -666,6 +715,7 @@ impl ResourceEngine {
             let backend = Arc::clone(&backend_clone);
             let resource_states = Arc::clone(&resource_states);
             let var_defaults = var_defaults.clone();
+            let scope = Arc::clone(&scope);
             let changed_addresses = Arc::clone(&changed_addresses);
 
             Box::pin(async move {
@@ -678,25 +728,14 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
-                        let mut eval_ctx = EvalContext::with_states(
+                        let eval_ctx = EvalContext::with_states(
                             var_defaults.clone(),
                             Arc::clone(&resource_states),
-                        );
-                        match index {
-                            Some(crate::config::types::ResourceIndex::Count(i)) => {
-                                eval_ctx.count_index = Some(*i);
-                            }
-                            Some(crate::config::types::ResourceIndex::ForEach(k, v)) => {
-                                eval_ctx.each_key = Some(k.clone());
-                                eval_ctx.each_value = Some(
-                                    serde_json::from_str(v)
-                                        .unwrap_or(serde_json::Value::String(k.clone())),
-                                );
-                            }
-                            None => {}
-                        }
+                        )
+                        .with_scope(scope)
+                        .with_index(index.as_ref());
                         // Skip unchanged resources — just load their state for dependents
-                        if !changed_addresses.contains_key(address) {
+                        let Some(planned_action) = changed_addresses.get(address) else {
                             if let Some(existing) = backend.get_resource(&ws_id, address).await? {
                                 let state: serde_json::Value =
                                     serde_json::from_str(&existing.attributes_json)?;
@@ -712,9 +751,11 @@ impl ResourceEngine {
                                 return Ok(Some(state));
                             }
                             return Ok(None);
-                        }
+                        };
 
-                        let user_config = attributes_to_json(&config.attributes, &eval_ctx);
+                        let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                            .with_context(|| format!("{}: invalid configuration", address))?;
+                        ensure_known(address, "configuration", &user_config)?;
 
                         // Build full config with all schema attributes for msgpack encoding
                         let config_json = if let Ok(Some(schema)) =
@@ -725,12 +766,20 @@ impl ResourceEngine {
                             user_config
                         };
 
-                        // Get prior state from database
-                        let prior_state_raw = backend
-                            .get_resource(&ws_id, address)
-                            .await?
-                            .map(|r| serde_json::from_str::<serde_json::Value>(&r.attributes_json))
-                            .transpose()?;
+                        // Get prior state from database. A planned create ignores any
+                        // stale row (the object vanished during refresh); the upsert
+                        // below overwrites it.
+                        let prior_state_raw = if planned_action == "+" {
+                            None
+                        } else {
+                            backend
+                                .get_resource(&ws_id, address)
+                                .await?
+                                .map(|r| {
+                                    serde_json::from_str::<serde_json::Value>(&r.attributes_json)
+                                })
+                                .transpose()?
+                        };
 
                         // Pad prior_state with all schema attributes (provider requires all keys)
                         let prior_state = if let Some(ref prior) = prior_state_raw {
@@ -745,16 +794,28 @@ impl ResourceEngine {
                             None
                         };
 
+                        let proposed = match prior_state {
+                            Some(ref prior) => apply_ignore_changes(
+                                &config_json,
+                                prior,
+                                &config.lifecycle.ignore_changes,
+                            ),
+                            None => config_json.clone(),
+                        };
+
                         // Plan
                         let plan_result = pm
                             .plan_resource(
                                 provider_source,
                                 resource_type,
                                 prior_state.as_ref(),
-                                Some(&config_json),
+                                Some(&proposed),
                                 &config_json,
                             )
-                            .await?;
+                            .await
+                            .with_context(|| {
+                                format!("{}: provider failed to plan the change", address)
+                            })?;
 
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
@@ -767,79 +828,75 @@ impl ResourceEngine {
                             }
                         }
 
-                        // If requires_replace is non-empty AND there's a prior state,
-                        // we need to destroy the old resource first, then create new.
-                        let apply_result =
-                            if !plan_result.requires_replace.is_empty() && prior_state.is_some() {
-                                info!(
-                                    address = %address,
-                                    replace_fields = ?plan_result.requires_replace,
-                                    "Resource requires replacement — destroying old, creating new"
-                                );
+                        // Old object to destroy after the replacement is saved
+                        // (create_before_destroy).
+                        let mut destroy_after: Option<serde_json::Value> = None;
 
-                                // Step 1: Destroy the old resource
-                                // Plan a destroy (prior → null)
-                                let destroy_plan = pm
-                                    .plan_resource(
+                        let apply_result = match prior_state {
+                            Some(ref prior) if !plan_result.requires_replace.is_empty() => {
+                                check_prevent_destroy(
+                                    address,
+                                    &ResourceAction::Replace,
+                                    &config.lifecycle,
+                                )?;
+                                if config.lifecycle.create_before_destroy {
+                                    info!(
+                                        address = %address,
+                                        replace_fields = ?plan_result.requires_replace,
+                                        "Resource requires replacement — creating new, then destroying old"
+                                    );
+                                    destroy_after = Some(prior.clone());
+                                    create_instance(
+                                        &pm,
                                         provider_source,
                                         resource_type,
-                                        prior_state.as_ref(),
-                                        None, // proposed_new = null means destroy
                                         &config_json,
                                     )
-                                    .await?;
-
-                                // Apply the destroy
-                                let _destroy_result = pm
-                                    .apply_resource(
+                                    .await
+                                    .with_context(|| {
+                                        format!("{}: creating replacement failed", address)
+                                    })?
+                                } else {
+                                    info!(
+                                        address = %address,
+                                        replace_fields = ?plan_result.requires_replace,
+                                        "Resource requires replacement — destroying old, creating new"
+                                    );
+                                    destroy_instance(
+                                        &pm,
                                         provider_source,
                                         resource_type,
-                                        prior_state.as_ref(),
-                                        None, // planned_state = null means destroy
+                                        prior,
                                         &config_json,
-                                        &destroy_plan.planned_private,
                                     )
-                                    .await?;
-
-                                info!(address = %address, "Old resource destroyed");
-
-                                // Record replacement in history
-                                let _ = backend
-                                    .record_resource_history(
-                                        &ws_id,
-                                        address,
-                                        "replace-destroy",
-                                        None,
-                                        None,
-                                    )
-                                    .await;
-
-                                // Remove from state database
-                                backend.delete_resource(&ws_id, address).await.ok();
-
-                                // Step 2: Create the new resource
-                                // Plan a create (null → new)
-                                let create_plan = pm
-                                    .plan_resource(
+                                    .await
+                                    .with_context(|| {
+                                        format!("{}: destroying old object failed", address)
+                                    })?;
+                                    info!(address = %address, "Old resource destroyed");
+                                    let _ = backend
+                                        .record_resource_history(
+                                            &ws_id,
+                                            address,
+                                            "replace-destroy",
+                                            None,
+                                            None,
+                                        )
+                                        .await;
+                                    backend.delete_resource(&ws_id, address).await.ok();
+                                    create_instance(
+                                        &pm,
                                         provider_source,
                                         resource_type,
-                                        None, // no prior state
-                                        Some(&config_json),
                                         &config_json,
                                     )
-                                    .await?;
-
-                                // Apply the create
-                                pm.apply_resource(
-                                    provider_source,
-                                    resource_type,
-                                    None, // no prior state
-                                    create_plan.planned_state.as_ref(),
-                                    &config_json,
-                                    &create_plan.planned_private,
-                                )
-                                .await?
-                            } else {
+                                    .await
+                                    .with_context(|| {
+                                        format!("{}: creating replacement failed", address)
+                                    })?
+                                }
+                            }
+                            _ => {
                                 // Normal apply (create or in-place update)
                                 pm.apply_resource(
                                     provider_source,
@@ -849,11 +906,14 @@ impl ResourceEngine {
                                     &config_json,
                                     &plan_result.planned_private,
                                 )
-                                .await?
-                            };
+                                .await
+                                .with_context(|| format!("{}: apply failed", address))?
+                            }
+                        };
 
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
+                            ensure_known(address, "provider result", new_state)?;
                             // Insert into shared resource states for dependent resources
                             resource_states.insert(address.clone(), new_state.clone());
 
@@ -908,6 +968,28 @@ impl ResourceEngine {
                             );
                         }
 
+                        // create_before_destroy: the replacement is saved; now remove the old object
+                        if let Some(old) = destroy_after {
+                            destroy_instance(&pm, provider_source, resource_type, &old, &config_json)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "{}: replacement was created and saved, but destroying the old object failed; it must be removed manually",
+                                        address
+                                    )
+                                })?;
+                            info!(address = %address, "Old resource destroyed");
+                            let _ = backend
+                                .record_resource_history(
+                                    &ws_id,
+                                    address,
+                                    "replace-destroy",
+                                    None,
+                                    None,
+                                )
+                                .await;
+                        }
+
                         Ok(apply_result.new_state)
                     }
                     DagNode::DataSource {
@@ -918,24 +1000,15 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
-                        let mut eval_ctx = EvalContext::with_states(
+                        let eval_ctx = EvalContext::with_states(
                             var_defaults.clone(),
                             Arc::clone(&resource_states),
-                        );
-                        match index {
-                            Some(crate::config::types::ResourceIndex::Count(i)) => {
-                                eval_ctx.count_index = Some(*i);
-                            }
-                            Some(crate::config::types::ResourceIndex::ForEach(k, v)) => {
-                                eval_ctx.each_key = Some(k.clone());
-                                eval_ctx.each_value = Some(
-                                    serde_json::from_str(v)
-                                        .unwrap_or(serde_json::Value::String(k.clone())),
-                                );
-                            }
-                            None => {}
-                        }
-                        let user_config = attributes_to_json(&config.attributes, &eval_ctx);
+                        )
+                        .with_scope(scope)
+                        .with_index(index.as_ref());
+                        let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                            .with_context(|| format!("{}: invalid configuration", address))?;
+                        ensure_known(address, "configuration", &user_config)?;
 
                         // Build full config with all schema attributes
                         let config_json = if let Ok(Some(schema)) = pm
@@ -949,7 +1022,8 @@ impl ResourceEngine {
 
                         let state = pm
                             .read_data_source(provider_source, resource_type, &config_json)
-                            .await?;
+                            .await
+                            .with_context(|| format!("{}: reading data source failed", address))?;
                         // Store data source state for dependent resources
                         resource_states.insert(address.clone(), state.clone());
                         Ok(Some(state))
@@ -1019,9 +1093,35 @@ impl ResourceEngine {
         workspace_id: &str,
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
-        let var_defaults = build_variable_defaults(workspace);
+        let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+        let scope = Arc::new(EvalScope::from_workspace(workspace));
+
+        // Current state, for prevent_destroy and for evaluating configs that
+        // reference other resources.
+        let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
+        for res in backend
+            .list_resources(
+                workspace_id,
+                &crate::state::models::ResourceFilter::default(),
+            )
+            .await?
+        {
+            if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&res.attributes_json) {
+                resource_states.insert(res.address.clone(), attrs);
+            }
+        }
+        for idx in graph.node_indices() {
+            if let DagNode::Resource {
+                address, config, ..
+            } = &graph[idx]
+            {
+                if resource_states.contains_key(address) {
+                    check_prevent_destroy(address, &ResourceAction::Delete, &config.lifecycle)?;
+                }
+            }
+        }
 
         // For destroy, we reverse the graph edges so dependents are destroyed first
         let mut reverse_graph = petgraph::graph::DiGraph::new();
@@ -1054,6 +1154,8 @@ impl ResourceEngine {
             let ws_id = ws_id.clone();
             let backend = Arc::clone(&backend_clone);
             let var_defaults = var_defaults.clone();
+            let scope = Arc::clone(&scope);
+            let resource_states = Arc::clone(&resource_states);
 
             Box::pin(async move {
                 match node {
@@ -1065,20 +1167,10 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
-                        let mut eval_ctx = EvalContext::plan_only(var_defaults.clone());
-                        match index {
-                            Some(crate::config::types::ResourceIndex::Count(i)) => {
-                                eval_ctx.count_index = Some(*i);
-                            }
-                            Some(crate::config::types::ResourceIndex::ForEach(k, v)) => {
-                                eval_ctx.each_key = Some(k.clone());
-                                eval_ctx.each_value = Some(
-                                    serde_json::from_str(v)
-                                        .unwrap_or(serde_json::Value::String(k.clone())),
-                                );
-                            }
-                            None => {}
-                        }
+                        let eval_ctx =
+                            EvalContext::with_states(var_defaults.clone(), resource_states)
+                                .with_scope(scope)
+                                .with_index(index.as_ref());
                         // Get current state
                         let current_state_raw = backend
                             .get_resource(&ws_id, address)
@@ -1104,7 +1196,8 @@ impl ResourceEngine {
                             None
                         };
 
-                        let user_config = attributes_to_json(&config.attributes, &eval_ctx);
+                        let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                            .with_context(|| format!("{}: invalid configuration", address))?;
 
                         // Build full config with all schema attributes for msgpack encoding
                         let config_json = if let Ok(Some(schema)) =
@@ -1219,8 +1312,10 @@ impl ResourceEngine {
 
     /// Initialize all providers referenced in the workspace.
     pub async fn initialize_providers(&self, workspace: &WorkspaceConfig) -> Result<()> {
-        // Build variable defaults map for resolving var.xxx references
-        let var_defaults = build_variable_defaults(workspace);
+        // Build variable defaults map for resolving var.xxx / local.xxx references
+        let var_defaults = build_variable_defaults(workspace)?;
+        let ctx = EvalContext::plan_only(var_defaults)
+            .with_scope(Arc::new(EvalScope::from_workspace(workspace)));
 
         for provider in &workspace.providers {
             let version = provider.version_constraint.as_deref().unwrap_or(">= 0.0.0");
@@ -1247,7 +1342,9 @@ impl ResourceEngine {
                 ))?;
 
             // Build full provider config with all attributes (unset ones as null)
-            let user_config = resolve_attributes(&provider.config, &var_defaults);
+            let user_config = attributes_to_json(&provider.config, &ctx).with_context(|| {
+                format!("provider \"{}\": invalid configuration", provider.name)
+            })?;
             let full_config = build_full_provider_config(&user_config, &schema);
             info!(
                 "Configuring provider with {} attributes",
@@ -1258,6 +1355,47 @@ impl ResourceEngine {
                 .configure_provider(&provider.source, &full_config)
                 .await
                 .context(format!("Failed to configure provider {}", provider.source))?;
+        }
+
+        // Providers used by resources but without a `provider` block get an empty config
+        let provider_map = build_provider_map(workspace);
+        let mut implicit: Vec<String> = Vec::new();
+        for r in workspace.resources.iter().chain(&workspace.data_sources) {
+            let local_name = resource_graph::provider_local_name(r);
+            if workspace.providers.iter().any(|p| p.name == local_name) {
+                continue;
+            }
+            let source = resource_graph::resolve_provider_source(r, &provider_map);
+            if !implicit.contains(&source) {
+                implicit.push(source);
+            }
+        }
+        for source in implicit {
+            let version = workspace
+                .terraform_settings
+                .as_ref()
+                .and_then(|tf| {
+                    tf.required_providers
+                        .values()
+                        .find(|r| r.source == source)
+                        .and_then(|r| r.version.clone())
+                })
+                .unwrap_or_else(|| ">= 0.0.0".to_string());
+            info!(provider = %source, version = %version, "Initializing provider (no provider block)");
+            self.provider_manager
+                .get_connection(&source, &version)
+                .await
+                .context(format!("Failed to initialize provider {}", source))?;
+            let schema = self
+                .provider_manager
+                .get_schema(&source, &version)
+                .await
+                .context(format!("Failed to get schema for provider {}", source))?;
+            let full_config = build_full_provider_config(&serde_json::json!({}), &schema);
+            self.provider_manager
+                .configure_provider(&source, &full_config)
+                .await
+                .context(format!("Failed to configure provider {}", source))?;
         }
 
         Ok(())
@@ -1288,847 +1426,11 @@ pub fn build_provider_map(workspace: &WorkspaceConfig) -> HashMap<String, String
     map
 }
 
-/// Evaluation context for resolving expressions.
-/// Contains variable defaults and completed resource states for cross-resource references.
-pub struct EvalContext {
-    pub var_defaults: HashMap<String, serde_json::Value>,
-    /// Completed resource states keyed by address (e.g. "aws_s3_bucket.public_scripts").
-    /// Populated during apply as resources complete. Empty during plan.
-    pub resource_states: Arc<DashMap<String, serde_json::Value>>,
-    /// Current count index for resources with `count` (e.g. count.index = 3).
-    pub count_index: Option<usize>,
-    /// Current for_each key (e.g. each.key = "us-east-1a").
-    pub each_key: Option<String>,
-    /// Current for_each value.
-    pub each_value: Option<serde_json::Value>,
-}
-
-impl EvalContext {
-    pub fn plan_only(var_defaults: HashMap<String, serde_json::Value>) -> Self {
-        Self {
-            var_defaults,
-            resource_states: Arc::new(DashMap::new()),
-            count_index: None,
-            each_key: None,
-            each_value: None,
-        }
-    }
-
-    pub fn with_states(
-        var_defaults: HashMap<String, serde_json::Value>,
-        resource_states: Arc<DashMap<String, serde_json::Value>>,
-    ) -> Self {
-        Self {
-            var_defaults,
-            resource_states,
-            count_index: None,
-            each_key: None,
-            each_value: None,
-        }
-    }
-}
-
-/// Convert attribute expressions to a JSON object, resolving variable and resource references.
-pub fn attributes_to_json(
-    attrs: &HashMap<String, crate::config::types::Expression>,
-    ctx: &EvalContext,
-) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (key, expr) in attrs {
-        map.insert(key.clone(), eval_expression(expr, ctx));
-    }
-    serde_json::Value::Object(map)
-}
-
-/// Evaluate an expression to a JSON value, resolving variable and resource references.
-pub fn eval_expression(
-    expr: &crate::config::types::Expression,
-    ctx: &EvalContext,
-) -> serde_json::Value {
-    use crate::config::types::{Expression, TemplatePart};
-    match expr {
-        Expression::Literal(val) => resolve_value_json(val, ctx),
-        Expression::Reference(parts) => resolve_reference(parts, ctx),
-        Expression::Template(parts) => {
-            let mut result = String::new();
-            for part in parts {
-                match part {
-                    TemplatePart::Literal(s) => result.push_str(s),
-                    TemplatePart::Interpolation(expr) => {
-                        let val = eval_expression(expr, ctx);
-                        match val {
-                            serde_json::Value::String(s) => result.push_str(&s),
-                            serde_json::Value::Number(n) => result.push_str(&n.to_string()),
-                            serde_json::Value::Bool(b) => result.push_str(&b.to_string()),
-                            serde_json::Value::Null => {} // skip nulls in templates
-                            _ => result.push_str(&val.to_string()),
-                        }
-                    }
-                    TemplatePart::Directive(expr) => {
-                        let val = eval_expression(expr, ctx);
-                        if let serde_json::Value::String(s) = val {
-                            result.push_str(&s);
-                        }
-                    }
-                }
-            }
-            serde_json::Value::String(result)
-        }
-        Expression::FunctionCall { name, args } => {
-            let evaluated_args: Vec<serde_json::Value> =
-                args.iter().map(|a| eval_expression(a, ctx)).collect();
-            match name.as_str() {
-                "tolist" | "toset" => evaluated_args
-                    .into_iter()
-                    .next()
-                    .unwrap_or(serde_json::Value::Null),
-                "tostring" => match evaluated_args.into_iter().next() {
-                    Some(serde_json::Value::String(s)) => serde_json::Value::String(s),
-                    Some(v) => serde_json::Value::String(v.to_string()),
-                    None => serde_json::Value::Null,
-                },
-                "tonumber" => match evaluated_args.first() {
-                    Some(serde_json::Value::String(s)) => s
-                        .parse::<f64>()
-                        .map(|n| serde_json::json!(n))
-                        .unwrap_or(serde_json::Value::Null),
-                    Some(v @ serde_json::Value::Number(_)) => v.clone(),
-                    _ => serde_json::Value::Null,
-                },
-                "tobool" => match evaluated_args.first() {
-                    Some(serde_json::Value::String(s)) => match s.as_str() {
-                        "true" => serde_json::Value::Bool(true),
-                        "false" => serde_json::Value::Bool(false),
-                        _ => serde_json::Value::Null,
-                    },
-                    Some(v @ serde_json::Value::Bool(_)) => v.clone(),
-                    _ => serde_json::Value::Null,
-                },
-                "tomap" => evaluated_args
-                    .into_iter()
-                    .next()
-                    .unwrap_or(serde_json::Value::Null),
-                "jsonencode" => {
-                    if let Some(val) = evaluated_args.into_iter().next() {
-                        match serde_json::to_string(&val) {
-                            Ok(s) => serde_json::Value::String(s),
-                            Err(_) => serde_json::Value::Null,
-                        }
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                "jsondecode" => {
-                    if let Some(serde_json::Value::String(s)) = evaluated_args.first() {
-                        serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                "length" => {
-                    if let Some(serde_json::Value::Array(arr)) = evaluated_args.first() {
-                        serde_json::json!(arr.len())
-                    } else if let Some(serde_json::Value::String(s)) = evaluated_args.first() {
-                        serde_json::json!(s.len())
-                    } else if let Some(serde_json::Value::Object(m)) = evaluated_args.first() {
-                        serde_json::json!(m.len())
-                    } else {
-                        serde_json::json!(0)
-                    }
-                }
-                "concat" => {
-                    let mut result = Vec::new();
-                    for arg in &evaluated_args {
-                        if let serde_json::Value::Array(arr) = arg {
-                            result.extend(arr.iter().cloned());
-                        }
-                    }
-                    serde_json::Value::Array(result)
-                }
-                "merge" => {
-                    let mut result = serde_json::Map::new();
-                    for arg in &evaluated_args {
-                        if let serde_json::Value::Object(m) = arg {
-                            result.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
-                        }
-                    }
-                    serde_json::Value::Object(result)
-                }
-                "keys" => {
-                    if let Some(serde_json::Value::Object(m)) = evaluated_args.first() {
-                        serde_json::Value::Array(
-                            m.keys()
-                                .map(|k| serde_json::Value::String(k.clone()))
-                                .collect(),
-                        )
-                    } else {
-                        serde_json::Value::Array(vec![])
-                    }
-                }
-                "values" => {
-                    if let Some(serde_json::Value::Object(m)) = evaluated_args.first() {
-                        serde_json::Value::Array(m.values().cloned().collect())
-                    } else {
-                        serde_json::Value::Array(vec![])
-                    }
-                }
-                "lookup" => {
-                    let map = evaluated_args.first();
-                    let key = evaluated_args.get(1);
-                    let default = evaluated_args.get(2);
-                    if let (
-                        Some(serde_json::Value::Object(m)),
-                        Some(serde_json::Value::String(k)),
-                    ) = (map, key)
-                    {
-                        m.get(k)
-                            .cloned()
-                            .or_else(|| default.cloned())
-                            .unwrap_or(serde_json::Value::Null)
-                    } else {
-                        default.cloned().unwrap_or(serde_json::Value::Null)
-                    }
-                }
-                "element" => {
-                    let list = evaluated_args.first();
-                    let idx = evaluated_args.get(1);
-                    if let (
-                        Some(serde_json::Value::Array(arr)),
-                        Some(serde_json::Value::Number(n)),
-                    ) = (list, idx)
-                    {
-                        let i = n.as_u64().unwrap_or(0) as usize;
-                        arr.get(i % arr.len().max(1))
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null)
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                "join" => {
-                    if let (
-                        Some(serde_json::Value::String(sep)),
-                        Some(serde_json::Value::Array(arr)),
-                    ) = (evaluated_args.first(), evaluated_args.get(1))
-                    {
-                        let parts: Vec<String> = arr
-                            .iter()
-                            .map(|v| match v {
-                                serde_json::Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            })
-                            .collect();
-                        serde_json::Value::String(parts.join(sep))
-                    } else {
-                        serde_json::Value::String(String::new())
-                    }
-                }
-                "split" => {
-                    if let (
-                        Some(serde_json::Value::String(sep)),
-                        Some(serde_json::Value::String(s)),
-                    ) = (evaluated_args.first(), evaluated_args.get(1))
-                    {
-                        serde_json::Value::Array(
-                            s.split(sep.as_str())
-                                .map(|p| serde_json::Value::String(p.to_string()))
-                                .collect(),
-                        )
-                    } else {
-                        serde_json::Value::Array(vec![])
-                    }
-                }
-                "format" => {
-                    if let Some(serde_json::Value::String(fmt)) = evaluated_args.first() {
-                        // Simple %s/%d/%v replacement
-                        let mut result = fmt.clone();
-                        for arg in &evaluated_args[1..] {
-                            let replacement = match arg {
-                                serde_json::Value::String(s) => s.clone(),
-                                serde_json::Value::Number(n) => n.to_string(),
-                                serde_json::Value::Bool(b) => b.to_string(),
-                                other => other.to_string(),
-                            };
-                            if let Some(pos) = result
-                                .find("%s")
-                                .or_else(|| result.find("%d"))
-                                .or_else(|| result.find("%v"))
-                            {
-                                result.replace_range(pos..pos + 2, &replacement);
-                            }
-                        }
-                        serde_json::Value::String(result)
-                    } else {
-                        serde_json::Value::String(String::new())
-                    }
-                }
-                "coalesce" => evaluated_args
-                    .into_iter()
-                    .find(|v| !v.is_null() && *v != serde_json::Value::String(String::new()))
-                    .unwrap_or(serde_json::Value::Null),
-                "lower" => match evaluated_args.into_iter().next() {
-                    Some(serde_json::Value::String(s)) => {
-                        serde_json::Value::String(s.to_lowercase())
-                    }
-                    _ => serde_json::Value::Null,
-                },
-                "upper" => match evaluated_args.into_iter().next() {
-                    Some(serde_json::Value::String(s)) => {
-                        serde_json::Value::String(s.to_uppercase())
-                    }
-                    _ => serde_json::Value::Null,
-                },
-                "trim" | "trimspace" => match evaluated_args.into_iter().next() {
-                    Some(serde_json::Value::String(s)) => {
-                        serde_json::Value::String(s.trim().to_string())
-                    }
-                    _ => serde_json::Value::Null,
-                },
-                "replace" => {
-                    if let (
-                        Some(serde_json::Value::String(s)),
-                        Some(serde_json::Value::String(old)),
-                        Some(serde_json::Value::String(new)),
-                    ) = (
-                        evaluated_args.first(),
-                        evaluated_args.get(1),
-                        evaluated_args.get(2),
-                    ) {
-                        serde_json::Value::String(s.replace(old.as_str(), new.as_str()))
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                "try" => evaluated_args
-                    .into_iter()
-                    .find(|v| !v.is_null())
-                    .unwrap_or(serde_json::Value::Null),
-                "compact" => {
-                    if let Some(serde_json::Value::Array(arr)) = evaluated_args.into_iter().next() {
-                        serde_json::Value::Array(
-                            arr.into_iter()
-                                .filter(|v| {
-                                    !matches!(v, serde_json::Value::String(s) if s.is_empty())
-                                        && !v.is_null()
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        serde_json::Value::Array(vec![])
-                    }
-                }
-                "flatten" => {
-                    if let Some(serde_json::Value::Array(arr)) = evaluated_args.into_iter().next() {
-                        let mut result = Vec::new();
-                        for item in arr {
-                            if let serde_json::Value::Array(inner) = item {
-                                result.extend(inner);
-                            } else {
-                                result.push(item);
-                            }
-                        }
-                        serde_json::Value::Array(result)
-                    } else {
-                        serde_json::Value::Array(vec![])
-                    }
-                }
-                "distinct" => {
-                    if let Some(serde_json::Value::Array(arr)) = evaluated_args.into_iter().next() {
-                        let mut seen = Vec::new();
-                        let mut result = Vec::new();
-                        for item in arr {
-                            let s = item.to_string();
-                            if !seen.contains(&s) {
-                                seen.push(s);
-                                result.push(item);
-                            }
-                        }
-                        serde_json::Value::Array(result)
-                    } else {
-                        serde_json::Value::Array(vec![])
-                    }
-                }
-                // ── Network / CIDR functions ──────────────────────────
-                "cidrsubnet" => {
-                    // cidrsubnet(prefix, newbits, netnum)
-                    if let (
-                        Some(serde_json::Value::String(prefix)),
-                        Some(newbits_val),
-                        Some(netnum_val),
-                    ) = (
-                        evaluated_args.first(),
-                        evaluated_args.get(1),
-                        evaluated_args.get(2),
-                    ) {
-                        let newbits = newbits_val.as_u64().unwrap_or(0) as u32;
-                        let netnum = netnum_val.as_u64().unwrap_or(0) as u32;
-                        cidrsubnet_impl(prefix, newbits, netnum)
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                "cidrhost" => {
-                    // cidrhost(prefix, hostnum)
-                    if let (Some(serde_json::Value::String(prefix)), Some(hostnum_val)) =
-                        (evaluated_args.first(), evaluated_args.get(1))
-                    {
-                        let hostnum = hostnum_val.as_u64().unwrap_or(0) as u32;
-                        cidrhost_impl(prefix, hostnum)
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                "cidrnetmask" => {
-                    // cidrnetmask(prefix)
-                    if let Some(serde_json::Value::String(prefix)) = evaluated_args.first() {
-                        if let Some((_ip, mask_str)) = prefix.split_once('/') {
-                            let mask: u32 = mask_str.parse().unwrap_or(0);
-                            let mask_bits = if mask == 0 { 0 } else { !0u32 << (32 - mask) };
-                            serde_json::Value::String(
-                                std::net::Ipv4Addr::from(mask_bits).to_string(),
-                            )
-                        } else {
-                            serde_json::Value::Null
-                        }
-                    } else {
-                        serde_json::Value::Null
-                    }
-                }
-                other => {
-                    tracing::warn!("Unsupported function: {}()", other);
-                    serde_json::Value::Null
-                }
-            }
-        }
-        Expression::Conditional {
-            condition,
-            true_val,
-            false_val,
-        } => {
-            let cond = eval_expression(condition, ctx);
-            let is_true = match &cond {
-                serde_json::Value::Bool(b) => *b,
-                serde_json::Value::Null => false,
-                _ => true,
-            };
-            if is_true {
-                eval_expression(true_val, ctx)
-            } else {
-                eval_expression(false_val, ctx)
-            }
-        }
-        Expression::Index { collection, key } => {
-            let coll = eval_expression(collection, ctx);
-            let k = eval_expression(key, ctx);
-            match (&coll, &k) {
-                // array[int]
-                (serde_json::Value::Array(arr), serde_json::Value::Number(n)) => {
-                    let idx = n.as_u64().unwrap_or(0) as usize;
-                    arr.get(idx).cloned().unwrap_or(serde_json::Value::Null)
-                }
-                // map["key"]
-                (serde_json::Value::Object(obj), serde_json::Value::String(s)) => {
-                    obj.get(s).cloned().unwrap_or(serde_json::Value::Null)
-                }
-                // map[number_key] — convert number to string key
-                (serde_json::Value::Object(obj), serde_json::Value::Number(n)) => {
-                    let key_str = n.to_string();
-                    obj.get(&key_str)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null)
-                }
-                _ => serde_json::Value::Null,
-            }
-        }
-        Expression::GetAttr { object, name } => {
-            let obj = eval_expression(object, ctx);
-            match obj {
-                serde_json::Value::Object(map) => {
-                    map.get(name).cloned().unwrap_or(serde_json::Value::Null)
-                }
-                _ => serde_json::Value::Null,
-            }
-        }
-        Expression::BinaryOp { op, left, right } => {
-            let l = eval_expression(left, ctx);
-            let r = eval_expression(right, ctx);
-            use crate::config::types::BinOp;
-            match op {
-                BinOp::Add => {
-                    let lf = l.as_f64().unwrap_or(0.0);
-                    let rf = r.as_f64().unwrap_or(0.0);
-                    let sum = lf + rf;
-                    if sum.fract() == 0.0 {
-                        serde_json::json!(sum as i64)
-                    } else {
-                        serde_json::json!(sum)
-                    }
-                }
-                BinOp::Sub => {
-                    let lf = l.as_f64().unwrap_or(0.0);
-                    let rf = r.as_f64().unwrap_or(0.0);
-                    let diff = lf - rf;
-                    if diff.fract() == 0.0 {
-                        serde_json::json!(diff as i64)
-                    } else {
-                        serde_json::json!(diff)
-                    }
-                }
-                _ => serde_json::Value::Null,
-            }
-        }
-        _ => serde_json::Value::Null,
-    }
-}
-
-/// Resolve a reference expression (var.xxx, aws_vpc.main.id, data.aws_ami.xxx.id, etc.)
-fn resolve_reference(parts: &[String], ctx: &EvalContext) -> serde_json::Value {
-    if parts.len() >= 2 && parts[0] == "var" {
-        if let Some(val) = ctx.var_defaults.get(&parts[1]) {
-            if parts.len() > 2 {
-                return traverse_ref_parts(val, &parts[2..], ctx);
-            }
-            return val.clone();
-        }
-        return serde_json::Value::Null;
-    }
-
-    // count.index
-    if parts.len() >= 2 && parts[0] == "count" && parts[1] == "index" {
-        if let Some(idx) = ctx.count_index {
-            return serde_json::json!(idx);
-        }
-        return serde_json::Value::Null;
-    }
-
-    // each.key / each.value
-    if parts.len() >= 2 && parts[0] == "each" {
-        match parts[1].as_str() {
-            "key" => {
-                return ctx
-                    .each_key
-                    .as_ref()
-                    .map(|k| serde_json::Value::String(k.clone()))
-                    .unwrap_or(serde_json::Value::Null);
-            }
-            "value" => {
-                return ctx.each_value.clone().unwrap_or(serde_json::Value::Null);
-            }
-            _ => return serde_json::Value::Null,
-        }
-    }
-
-    // data.TYPE.NAME.ATTR
-    if parts.len() >= 4 && parts[0] == "data" {
-        let address = format!("data.{}.{}", parts[1], parts[2]);
-        if let Some(state) = ctx.resource_states.get(&address) {
-            return traverse_json_value(state.value(), &parts[3..]);
-        }
-        return serde_json::Value::Null;
-    }
-
-    // resource references: TYPE.NAME.ATTR (e.g. aws_s3_bucket.public_scripts.id)
-    // Also handles splat: TYPE.NAME.[*].ATTR → collects from all indexed instances
-    if parts.len() >= 3 {
-        let address = format!("{}.{}", parts[0], parts[1]);
-
-        // Splat: aws_instance.main[*].id → collect attr from all indexed instances
-        if parts.len() >= 4 && parts[2] == "[*]" {
-            let attr_path = &parts[3..];
-            let prefix = format!("{}[", address);
-            let mut values: Vec<(String, serde_json::Value)> = Vec::new();
-            for entry in ctx.resource_states.iter() {
-                if entry.key().starts_with(&prefix) || *entry.key() == address {
-                    let val = traverse_json_value(entry.value(), attr_path);
-                    values.push((entry.key().clone(), val));
-                }
-            }
-            // Sort by key to get consistent ordering (e.g. [0], [1], [2], ...)
-            values.sort_by(|a, b| a.0.cmp(&b.0));
-            return serde_json::Value::Array(values.into_iter().map(|(_, v)| v).collect());
-        }
-
-        // Indexed reference: aws_instance.web[count.index].id or aws_instance.web[0].id
-        if parts.len() >= 4 && parts[2].starts_with('[') && parts[2].ends_with(']') {
-            let index_expr = &parts[2][1..parts[2].len() - 1];
-            let index_val = if index_expr == "count.index" {
-                ctx.count_index
-                    .map(|i| i.to_string())
-                    .unwrap_or_else(|| index_expr.to_string())
-            } else if index_expr == "each.key" {
-                ctx.each_key
-                    .clone()
-                    .unwrap_or_else(|| index_expr.to_string())
-            } else {
-                // Literal index (e.g. [0], [1], ["key"])
-                index_expr.to_string()
-            };
-            let indexed_address = format!("{}[{}]", address, index_val);
-            if let Some(state) = ctx.resource_states.get(&indexed_address) {
-                return traverse_json_value(state.value(), &parts[3..]);
-            }
-        }
-
-        if let Some(state) = ctx.resource_states.get(&address) {
-            return traverse_json_value(state.value(), &parts[2..]);
-        }
-    }
-
-    serde_json::Value::Null
-}
-
-/// Traverse a JSON value by attribute path.
-/// e.g. ["id"] looks up state["id"], ["tags", "Name"] looks up state["tags"]["Name"]
-/// Traverse remaining reference parts that may include `[expr]` index access.
-/// Handles patterns like `var.list[count.index]` where parts = `["[count.index]"]`.
-fn traverse_ref_parts(
-    value: &serde_json::Value,
-    parts: &[String],
-    ctx: &EvalContext,
-) -> serde_json::Value {
-    let mut current = value.clone();
-    for part in parts {
-        if part.starts_with('[') && part.ends_with(']') {
-            // Index access: [expr]
-            let inner = &part[1..part.len() - 1];
-            let index = resolve_index_expr(inner, ctx);
-            match (&current, &index) {
-                (serde_json::Value::Array(arr), serde_json::Value::Number(n)) => {
-                    let idx = n.as_u64().unwrap_or(0) as usize;
-                    current = arr.get(idx).cloned().unwrap_or(serde_json::Value::Null);
-                }
-                (serde_json::Value::Object(obj), serde_json::Value::String(s)) => {
-                    current = obj
-                        .get(s.as_str())
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                }
-                _ => return serde_json::Value::Null,
-            }
-        } else {
-            // Attribute access
-            match &current {
-                serde_json::Value::Object(obj) => {
-                    current = obj
-                        .get(part.as_str())
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                }
-                _ => return serde_json::Value::Null,
-            }
-        }
-    }
-    current
-}
-
-/// Resolve a bracketed index expression like `count.index`, `each.key`, `0`, or a var ref.
-fn resolve_index_expr(expr: &str, ctx: &EvalContext) -> serde_json::Value {
-    if expr == "count.index" {
-        return ctx
-            .count_index
-            .map(|i| serde_json::json!(i))
-            .unwrap_or(serde_json::Value::Null);
-    }
-    if expr == "each.key" {
-        return ctx
-            .each_key
-            .as_ref()
-            .map(|k| serde_json::Value::String(k.clone()))
-            .unwrap_or(serde_json::Value::Null);
-    }
-    // Literal number
-    if let Ok(n) = expr.parse::<u64>() {
-        return serde_json::json!(n);
-    }
-    // General reference (e.g., var.something)
-    let ref_parts: Vec<String> = expr.split('.').map(|s| s.to_string()).collect();
-    resolve_reference(&ref_parts, ctx)
-}
-
-fn traverse_json_value(value: &serde_json::Value, path: &[String]) -> serde_json::Value {
-    let mut current = value;
-    for key in path {
-        match current {
-            serde_json::Value::Object(map) => {
-                if let Some(v) = map.get(key.as_str()) {
-                    current = v;
-                } else {
-                    return serde_json::Value::Null;
-                }
-            }
-            serde_json::Value::Array(arr) => {
-                if let Ok(idx) = key.parse::<usize>() {
-                    if let Some(v) = arr.get(idx) {
-                        current = v;
-                    } else {
-                        return serde_json::Value::Null;
-                    }
-                } else {
-                    return serde_json::Value::Null;
-                }
-            }
-            _ => return serde_json::Value::Null,
-        }
-    }
-    current.clone()
-}
-
-/// Resolve a literal Value to JSON, handling string interpolation in nested values.
-fn resolve_value_json(val: &crate::config::types::Value, ctx: &EvalContext) -> serde_json::Value {
-    use crate::config::types::Value;
-    match val {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Int(i) => serde_json::json!(*i),
-        Value::Float(f) => serde_json::json!(*f),
-        Value::String(s) => {
-            if s.contains("${") {
-                resolve_interpolated_string(s, ctx)
-            } else {
-                serde_json::Value::String(s.clone())
-            }
-        }
-        Value::List(items) => {
-            serde_json::Value::Array(items.iter().map(|v| resolve_value_json(v, ctx)).collect())
-        }
-        Value::Map(entries) => {
-            let map: serde_json::Map<String, serde_json::Value> = entries
-                .iter()
-                .map(|(k, v)| {
-                    // Resolve ${...} in map keys (e.g. "kubernetes.io/cluster/${var.cluster_name}")
-                    let resolved_key = if k.contains("${") {
-                        match resolve_interpolated_string(k, ctx) {
-                            serde_json::Value::String(s) => s,
-                            _ => k.clone(),
-                        }
-                    } else {
-                        k.clone()
-                    };
-                    (resolved_key, resolve_value_json(v, ctx))
-                })
-                .collect();
-            serde_json::Value::Object(map)
-        }
-    }
-}
-
-/// Resolve `${...}` interpolations in a string value.
-/// Handles variable refs (${var.xxx}), resource refs (${aws_s3_bucket.xxx.id}),
-/// and complex expressions like function calls (${concat(a, b)}).
-fn resolve_interpolated_string(s: &str, ctx: &EvalContext) -> serde_json::Value {
-    // If the string is a single interpolation like "${aws_s3_bucket.xxx.id}",
-    // return the raw value (could be non-string)
-    if s.starts_with("${") && s.ends_with('}') && s.matches("${").count() == 1 {
-        let ref_str = &s[2..s.len() - 1];
-
-        // If it contains function calls, splats, or index expressions, parse as full HCL
-        if ref_str.contains('(') || ref_str.contains('[') {
-            if let Some(result) = try_eval_hcl_expression(ref_str, ctx) {
-                return result;
-            }
-        }
-
-        let ref_parts: Vec<String> = ref_str.split('.').map(|p| p.trim().to_string()).collect();
-        let resolved = resolve_reference(&ref_parts, ctx);
-        if !resolved.is_null() {
-            return resolved;
-        }
-
-        // Fallback: try HCL parsing for any unresolved single interpolation
-        if let Some(result) = try_eval_hcl_expression(ref_str, ctx) {
-            return result;
-        }
-    }
-
-    let mut result = String::new();
-    let mut remaining = s;
-
-    while let Some(start) = remaining.find("${") {
-        result.push_str(&remaining[..start]);
-
-        // Find matching closing brace (handling nested parens/brackets)
-        let inner_start = start + 2;
-        if let Some(end) = find_matching_brace(&remaining[inner_start..]) {
-            let ref_str = &remaining[inner_start..inner_start + end];
-
-            // Try HCL parsing for complex expressions (function calls, index, splats)
-            let resolved = if ref_str.contains('(') || ref_str.contains('[') {
-                try_eval_hcl_expression(ref_str, ctx).unwrap_or_else(|| {
-                    let ref_parts: Vec<String> =
-                        ref_str.split('.').map(|p| p.trim().to_string()).collect();
-                    resolve_reference(&ref_parts, ctx)
-                })
-            } else {
-                let ref_parts: Vec<String> =
-                    ref_str.split('.').map(|p| p.trim().to_string()).collect();
-                resolve_reference(&ref_parts, ctx)
-            };
-            match resolved {
-                serde_json::Value::String(s) => result.push_str(&s),
-                serde_json::Value::Number(n) => result.push_str(&n.to_string()),
-                serde_json::Value::Bool(b) => result.push_str(&b.to_string()),
-                serde_json::Value::Null => {} // unresolved ref — skip
-                _ => result.push_str(&resolved.to_string()),
-            }
-            remaining = &remaining[inner_start + end + 1..];
-        } else {
-            result.push_str(remaining);
-            remaining = "";
-        }
-    }
-    result.push_str(remaining);
-
-    serde_json::Value::String(result)
-}
-
-/// Find the position of the matching closing brace `}`, accounting for
-/// nested parentheses and brackets in expressions like `concat(a[*].id, b[*].id)`.
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let mut depth_paren = 0i32;
-    let mut depth_bracket = 0i32;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth_paren += 1,
-            ')' => depth_paren -= 1,
-            '[' => depth_bracket += 1,
-            ']' => depth_bracket -= 1,
-            '}' if depth_paren == 0 && depth_bracket == 0 => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Try to evaluate a string as an HCL expression by wrapping it in a dummy
-/// attribute and parsing with the HCL parser. This handles function calls,
-/// splat expressions, and other complex HCL syntax.
-fn try_eval_hcl_expression(expr_str: &str, ctx: &EvalContext) -> Option<serde_json::Value> {
-    let dummy = format!("x = {}", expr_str);
-    let body: hcl::Body = hcl::from_str(&dummy).ok()?;
-    let attr = body.attributes().next()?;
-    let expr = crate::hcl::parser::hcl_expr_to_expression(attr.expr());
-    let result = eval_expression(&expr, ctx);
-    if result.is_null() {
-        None
-    } else {
-        Some(result)
-    }
-}
-
-/// Build a map of variable name -> default JSON value from workspace variables.
-pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> HashMap<String, serde_json::Value> {
-    let empty_ctx = EvalContext::plan_only(HashMap::new());
-    let mut defaults = HashMap::new();
-    for var in &workspace.variables {
-        if let Some(ref default) = var.default {
-            defaults.insert(var.name.clone(), eval_expression(default, &empty_ctx));
-        }
-    }
-    defaults
-}
-
 /// Build the Terraform-compatible `configuration` section for JSON plan output.
-fn build_plan_configuration(workspace: &WorkspaceConfig) -> serde_json::Value {
+fn build_plan_configuration(
+    workspace: &WorkspaceConfig,
+    var_defaults: &HashMap<String, serde_json::Value>,
+) -> serde_json::Value {
     // --- Provider configs ---
     let mut provider_config = serde_json::Map::new();
     for provider in &workspace.providers {
@@ -2159,15 +1461,14 @@ fn build_plan_configuration(workspace: &WorkspaceConfig) -> serde_json::Value {
     }
 
     // --- Variables ---
-    let empty_ctx = EvalContext::plan_only(HashMap::new());
     let mut variables = serde_json::Map::new();
     for var in &workspace.variables {
         let mut var_obj = serde_json::Map::new();
         if let Some(ref desc) = var.description {
             var_obj.insert("description".into(), serde_json::json!(desc));
         }
-        if let Some(ref default) = var.default {
-            var_obj.insert("default".into(), eval_expression(default, &empty_ctx));
+        if let Some(default) = var_defaults.get(&var.name) {
+            var_obj.insert("default".into(), default.clone());
         }
         if var.sensitive {
             var_obj.insert("sensitive".into(), serde_json::json!(true));
@@ -2439,15 +1740,6 @@ fn collect_expr_refs(expr: &crate::config::types::Expression, refs: &mut Vec<Str
         }
         _ => {}
     }
-}
-
-/// Resolve attribute expressions to JSON, substituting variable references.
-fn resolve_attributes(
-    attrs: &HashMap<String, crate::config::types::Expression>,
-    var_defaults: &HashMap<String, serde_json::Value>,
-) -> serde_json::Value {
-    let ctx = EvalContext::plan_only(var_defaults.clone());
-    attributes_to_json(attrs, &ctx)
 }
 
 /// Build the full provider config object with all schema attributes.
@@ -2766,46 +2058,6 @@ fn collect_dependencies(
 }
 
 /// Convert a ResourceIndex to a JSON value for the plan output.
-/// Implement `cidrsubnet(prefix, newbits, netnum)`.
-/// Example: `cidrsubnet("10.0.0.0/16", 8, 1)` → `"10.0.1.0/24"`
-fn cidrsubnet_impl(prefix: &str, newbits: u32, netnum: u32) -> serde_json::Value {
-    let Some((ip_str, mask_str)) = prefix.split_once('/') else {
-        return serde_json::Value::Null;
-    };
-    let mask: u32 = mask_str.parse().unwrap_or(0);
-    let new_mask = mask + newbits;
-    if new_mask > 32 {
-        tracing::warn!("cidrsubnet: new prefix length {} exceeds 32", new_mask);
-        return serde_json::Value::Null;
-    }
-    let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
-        return serde_json::Value::Null;
-    };
-    let ip_u32 = u32::from(ip);
-    let network_mask = if mask == 0 { 0 } else { !0u32 << (32 - mask) };
-    let network = ip_u32 & network_mask;
-    let subnet = netnum << (32 - new_mask);
-    let result_ip = std::net::Ipv4Addr::from(network | subnet);
-    serde_json::Value::String(format!("{}/{}", result_ip, new_mask))
-}
-
-/// Implement `cidrhost(prefix, hostnum)`.
-/// Example: `cidrhost("10.0.1.0/24", 5)` → `"10.0.1.5"`
-fn cidrhost_impl(prefix: &str, hostnum: u32) -> serde_json::Value {
-    let Some((ip_str, mask_str)) = prefix.split_once('/') else {
-        return serde_json::Value::Null;
-    };
-    let mask: u32 = mask_str.parse().unwrap_or(0);
-    let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
-        return serde_json::Value::Null;
-    };
-    let ip_u32 = u32::from(ip);
-    let network_mask = if mask == 0 { 0 } else { !0u32 << (32 - mask) };
-    let network = ip_u32 & network_mask;
-    let result_ip = std::net::Ipv4Addr::from(network | hostnum);
-    serde_json::Value::String(result_ip.to_string())
-}
-
 fn resource_index_to_json(
     index: Option<&crate::config::types::ResourceIndex>,
 ) -> Option<serde_json::Value> {
@@ -2820,8 +2072,121 @@ fn resource_index_to_json(
     }
 }
 
+/// Replace ignored top-level attributes in the proposed config with prior state values
+/// (`lifecycle.ignore_changes`, Terraform semantics; `all` ignores every attribute).
+pub fn apply_ignore_changes(
+    config: &serde_json::Value,
+    prior: &serde_json::Value,
+    ignore: &[String],
+) -> serde_json::Value {
+    let (Some(cfg), Some(prior)) = (config.as_object(), prior.as_object()) else {
+        return config.clone();
+    };
+    let mut out = cfg.clone();
+    for (key, value) in out.iter_mut() {
+        if ignore.iter().any(|i| i == "all" || i == key) {
+            if let Some(p) = prior.get(key) {
+                *value = p.clone();
+            }
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Refuse to delete or replace a resource that sets `lifecycle.prevent_destroy`.
+pub fn check_prevent_destroy(
+    address: &str,
+    action: &ResourceAction,
+    lifecycle: &crate::config::types::LifecycleConfig,
+) -> Result<()> {
+    let verb = match action {
+        ResourceAction::Delete => "destroyed",
+        ResourceAction::Replace => "replaced",
+        _ => return Ok(()),
+    };
+    if lifecycle.prevent_destroy {
+        anyhow::bail!(
+            "{}: lifecycle.prevent_destroy is set, but this plan would have it {}. \
+             Remove prevent_destroy or change the configuration so it is not {}.",
+            address,
+            verb,
+            verb
+        );
+    }
+    Ok(())
+}
+
+/// Fail if a value sent to or received from a provider during apply is still unknown.
+fn ensure_known(address: &str, what: &str, value: &serde_json::Value) -> Result<()> {
+    if contains_unknown(value) {
+        anyhow::bail!(
+            "{}: {} contains values that are still unknown during apply: {}",
+            address,
+            what,
+            unknown_paths(value).join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Create a new object (plan null -> config, then apply).
+async fn create_instance(
+    pm: &ProviderManager,
+    provider_source: &str,
+    resource_type: &str,
+    config_json: &serde_json::Value,
+) -> Result<crate::provider::protocol::ApplyResult> {
+    let create_plan = pm
+        .plan_resource(
+            provider_source,
+            resource_type,
+            None,
+            Some(config_json),
+            config_json,
+        )
+        .await?;
+    pm.apply_resource(
+        provider_source,
+        resource_type,
+        None,
+        create_plan.planned_state.as_ref(),
+        config_json,
+        &create_plan.planned_private,
+    )
+    .await
+}
+
+/// Destroy an existing object (plan prior -> null, then apply).
+async fn destroy_instance(
+    pm: &ProviderManager,
+    provider_source: &str,
+    resource_type: &str,
+    prior: &serde_json::Value,
+    config_json: &serde_json::Value,
+) -> Result<()> {
+    let destroy_plan = pm
+        .plan_resource(
+            provider_source,
+            resource_type,
+            Some(prior),
+            None,
+            config_json,
+        )
+        .await?;
+    pm.apply_resource(
+        provider_source,
+        resource_type,
+        Some(prior),
+        None,
+        config_json,
+        &destroy_plan.planned_private,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Determine what action to take based on prior and planned state.
-fn determine_action(
+pub fn determine_action(
     prior: Option<&serde_json::Value>,
     planned: Option<&serde_json::Value>,
     requires_replace: &[String],

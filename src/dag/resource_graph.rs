@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use petgraph::graph::{DiGraph, NodeIndex};
 
 use crate::config::types::{Expression, ResourceConfig, ResourceIndex, WorkspaceConfig};
-use crate::executor::engine::{eval_expression, EvalContext};
+use crate::executor::engine::{eval_expression, EvalContext, EvalScope};
+use crate::executor::unknown::contains_unknown;
 
 /// A node in the resource-level dependency graph.
 #[derive(Debug, Clone)]
@@ -89,13 +90,15 @@ pub fn build_resource_dag(
     let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
     // Maps base_address -> Vec<NodeIndex> for expanded resources
     let mut base_to_indices: HashMap<String, Vec<NodeIndex>> = HashMap::new();
+    let eval_ctx = EvalContext::plan_only(var_defaults.clone())
+        .with_scope(std::sync::Arc::new(EvalScope::from_workspace(workspace)));
 
     // Add all resources as nodes (expanding count/for_each)
     for resource in &workspace.resources {
         let base_address = format!("{}.{}", resource.resource_type, resource.name);
         let provider_source = resolve_provider_source(resource, provider_map);
 
-        if let Some(count) = evaluate_count(resource, var_defaults)? {
+        if let Some(count) = evaluate_count(resource, &eval_ctx)? {
             for i in 0..count {
                 let address = format!("{}[{}]", base_address, i);
                 let node = DagNode::Resource {
@@ -114,7 +117,7 @@ pub fn build_resource_dag(
                     .or_default()
                     .push(idx);
             }
-        } else if let Some(keys) = evaluate_for_each(resource, var_defaults)? {
+        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx)? {
             for (key, value) in &keys {
                 let address = format!("{}[\"{}\"]", base_address, key);
                 let value_json = serde_json::to_string(value).unwrap_or_default();
@@ -224,8 +227,12 @@ pub fn build_resource_dag(
             }
         }
 
-        // Implicit dependencies from expressions
-        let refs = extract_references_from_attributes(&resource.attributes);
+        // Implicit dependencies from expressions (including through locals)
+        let mut refs = extract_references_from_attributes(&resource.attributes);
+        for expr in resource.count.iter().chain(resource.for_each.iter()) {
+            refs.extend(extract_references_from_expression(expr));
+        }
+        let refs = resolve_through_locals(refs, &workspace.locals);
         for ref_address in &refs {
             let from_indices = resolve_dep_indices(ref_address, &node_map, &base_to_indices);
             for &from_idx in &from_indices {
@@ -249,7 +256,10 @@ pub fn build_resource_dag(
                 }
             }
 
-            let refs = extract_references_from_expression(&output.value);
+            let refs = resolve_through_locals(
+                extract_references_from_expression(&output.value),
+                &workspace.locals,
+            );
             for ref_address in &refs {
                 let from_indices = resolve_dep_indices(ref_address, &node_map, &base_to_indices);
                 for &from_idx in &from_indices {
@@ -285,82 +295,87 @@ fn resolve_dep_indices(
 }
 
 /// Evaluate the count expression and return the count, or None if no count is set.
-fn evaluate_count(
-    resource: &ResourceConfig,
-    var_defaults: &HashMap<String, serde_json::Value>,
-) -> Result<Option<usize>> {
+fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option<usize>> {
     let Some(ref count_expr) = resource.count else {
         return Ok(None);
     };
-    let ctx = EvalContext::plan_only(var_defaults.clone());
-    let val = eval_expression(count_expr, &ctx);
+    let addr = format!("{}.{}", resource.resource_type, resource.name);
+    let val = eval_expression(count_expr, ctx).with_context(|| format!("{}: in `count`", addr))?;
+    if contains_unknown(&val) {
+        bail!(
+            "{}: `count` depends on values that are not known until apply",
+            addr
+        );
+    }
     match val {
         serde_json::Value::Number(n) => {
             let count = n.as_u64().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "count must be a non-negative integer for {}.{}, got {}",
-                    resource.resource_type,
-                    resource.name,
-                    n
-                )
+                anyhow::anyhow!("{}: count must be a non-negative integer, got {}", addr, n)
             })?;
             Ok(Some(count as usize))
         }
-        serde_json::Value::Null => {
-            bail!(
-                "Cannot determine count for {}.{}: count expression resolved to null (missing variable?)",
-                resource.resource_type, resource.name
-            );
-        }
-        _ => bail!(
-            "count for {}.{} must evaluate to a number, got {:?}",
-            resource.resource_type,
-            resource.name,
-            val
-        ),
+        _ => bail!("{}: count must evaluate to a number, got {}", addr, val),
     }
 }
 
 /// Evaluate the for_each expression and return key-value pairs, or None if not set.
 fn evaluate_for_each(
     resource: &ResourceConfig,
-    var_defaults: &HashMap<String, serde_json::Value>,
+    ctx: &EvalContext,
 ) -> Result<Option<Vec<(String, serde_json::Value)>>> {
     let Some(ref for_each_expr) = resource.for_each else {
         return Ok(None);
     };
-    let ctx = EvalContext::plan_only(var_defaults.clone());
-    let val = eval_expression(for_each_expr, &ctx);
+    let addr = format!("{}.{}", resource.resource_type, resource.name);
+    let val =
+        eval_expression(for_each_expr, ctx).with_context(|| format!("{}: in `for_each`", addr))?;
+    if contains_unknown(&val) {
+        bail!(
+            "{}: `for_each` depends on values that are not known until apply",
+            addr
+        );
+    }
     match val {
         serde_json::Value::Object(map) => Ok(Some(map.into_iter().collect())),
-        serde_json::Value::Array(arr) => Ok(Some(
-            arr.into_iter()
-                .map(|v| {
-                    let key = match &v {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    (key, v)
-                })
-                .collect(),
-        )),
-        serde_json::Value::Null | serde_json::Value::String(_) => {
-            // for_each references another resource (e.g. `for_each = aws_subnet.public`)
-            // which can't be resolved at DAG-build time. Treat as a single unindexed node;
-            // the dependency is still tracked via expression references.
-            tracing::debug!(
-                "for_each for {}.{} resolved to {:?} (likely a resource reference), treating as single node",
-                resource.resource_type, resource.name, val
-            );
-            Ok(None)
-        }
+        serde_json::Value::Array(arr) => arr
+            .into_iter()
+            .map(|v| match &v {
+                serde_json::Value::String(s) => Ok((s.clone(), v.clone())),
+                other => bail!(
+                    "{}: for_each over a set needs string elements, got {}",
+                    addr,
+                    other
+                ),
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
         _ => bail!(
-            "for_each for {}.{} must evaluate to a map or set, got {:?}",
-            resource.resource_type,
-            resource.name,
+            "{}: for_each must evaluate to a map or a set of strings, got {}",
+            addr,
             val
         ),
     }
+}
+
+/// Replace `local.NAME` markers with the resource references those locals use,
+/// transitively. Cycles are reported by evaluation, so they are simply cut here.
+fn resolve_through_locals(refs: Vec<String>, locals: &HashMap<String, Expression>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = refs;
+    while let Some(r) = stack.pop() {
+        match r.strip_prefix("local.") {
+            Some(name) => {
+                if seen.insert(name.to_string()) {
+                    if let Some(expr) = locals.get(name) {
+                        stack.extend(extract_references_from_expression(expr));
+                    }
+                }
+            }
+            None => out.push(r),
+        }
+    }
+    out
 }
 
 /// Extract resource references from a map of attributes.
@@ -385,9 +400,11 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
         Expression::Reference(parts) => {
             if parts.len() >= 2 {
                 let first = &parts[0];
-                // Skip "var.", "local.", "each.", "count.", "path.", "terraform."
+                // Skip "var.", "each.", "count.", "path.", "terraform."; locals are
+                // returned as `local.NAME` and expanded by resolve_through_locals.
                 match first.as_str() {
-                    "var" | "local" | "each" | "count" | "path" | "terraform" | "self" => {}
+                    "var" | "each" | "count" | "path" | "terraform" | "self" => {}
+                    "local" => refs.push(format!("local.{}", parts[1])),
                     "data" if parts.len() >= 3 => {
                         refs.push(format!("data.{}.{}", parts[1], parts[2]));
                     }
@@ -513,7 +530,6 @@ fn extract_refs_from_interpolation(s: &str, refs: &mut Vec<String>) {
     // We look for sequences of word chars separated by dots that look like resource addresses.
     let skip = [
         "var",
-        "local",
         "each",
         "count",
         "path",
@@ -542,6 +558,7 @@ fn extract_refs_from_interpolation(s: &str, refs: &mut Vec<String>) {
             }
             match type_name {
                 t if skip.contains(&t) => {}
+                "local" => refs.push(format!("local.{}", name)),
                 "data" if parts.len() >= 3 => {
                     let data_name = parts[2].split('[').next().unwrap_or(parts[2]);
                     refs.push(format!("data.{}.{}", name, data_name));
@@ -559,7 +576,19 @@ fn extract_refs_from_interpolation(s: &str, refs: &mut Vec<String>) {
 
 /// Resolve the provider source for a resource.
 /// Uses `provider_ref` if set, otherwise derives from resource type prefix.
-fn resolve_provider_source(
+/// The provider local name a resource uses (`provider = aws.west` → `aws`, else the type prefix).
+pub fn provider_local_name(resource: &ResourceConfig) -> &str {
+    match resource.provider_ref {
+        Some(ref provider_ref) => provider_ref.split('.').next().unwrap_or(provider_ref),
+        None => resource
+            .resource_type
+            .split('_')
+            .next()
+            .unwrap_or(&resource.resource_type),
+    }
+}
+
+pub fn resolve_provider_source(
     resource: &ResourceConfig,
     provider_map: &HashMap<String, String>,
 ) -> String {

@@ -1,3 +1,4 @@
+use crate::executor::unknown::{contains_unknown, is_unknown, strip_unknowns};
 use colored::Colorize;
 
 use crate::executor::engine::{PlanSummary, PlannedChange, ResourceAction};
@@ -228,7 +229,7 @@ fn print_resource_change(change: &PlannedChange) {
                 let is_user_set = user_keys.contains(key.as_str());
                 let prior_value = prior_obj.and_then(|p| p.get(key.as_str()));
 
-                let display_val = format_plan_value(value, is_user_set, prior_value);
+                let display_val = format_value_short(value);
 
                 // Show change marker for updates
                 let attr_icon = match change.action {
@@ -293,26 +294,14 @@ fn print_resource_change(change: &PlannedChange) {
     println!();
 }
 
-/// Format a value for the plan display.
-fn format_plan_value(
-    value: &serde_json::Value,
-    is_user_set: bool,
-    _prior_value: Option<&serde_json::Value>,
-) -> String {
-    if is_user_set {
-        format_value_short(value)
-    } else if value.is_null() {
-        "(known after apply)".dimmed().to_string()
-    } else {
-        format_value_short(value)
-    }
-}
-
 /// Format a JSON value for short inline display.
 fn format_value_short(value: &serde_json::Value) -> String {
+    if is_unknown(value) {
+        return "(known after apply)".dimmed().to_string();
+    }
     match value {
         serde_json::Value::String(s) => format!("\"{}\"", s),
-        serde_json::Value::Null => "(known after apply)".dimmed().to_string(),
+        serde_json::Value::Null => "null".dimmed().to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Array(arr) => {
@@ -355,6 +344,9 @@ fn format_value_short(value: &serde_json::Value) -> String {
 /// Format an output value for display after apply, matching Terraform's style.
 pub fn format_output_value(value: &serde_json::Value, indent: usize) -> String {
     let pad = "  ".repeat(indent);
+    if is_unknown(value) {
+        return "(known after apply)".to_string();
+    }
     match value {
         serde_json::Value::String(s) => format!("\"{}\"", s),
         serde_json::Value::Null => "null".to_string(),
@@ -410,31 +402,31 @@ fn action_to_tf_actions(action: &ResourceAction) -> Vec<&'static str> {
 
 /// Build `after_unknown` — marks fields in planned_state that are unknown (null in planned
 /// but not explicitly set by user config).
-fn build_after_unknown(
-    planned: Option<&serde_json::Value>,
-    user_config: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(serde_json::Value::Object(planned_map)) = planned else {
-        return serde_json::json!({});
-    };
-    let user_map = user_config.and_then(|v| v.as_object());
-
-    let mut unknown = serde_json::Map::new();
-    for (key, value) in planned_map {
-        // If the planned value contains an "unknown" marker or is null but not in user config,
-        // mark it as unknown
-        let in_user_config = user_map.map(|m| m.contains_key(key)).unwrap_or(false);
-        if value.is_null() && !in_user_config {
-            unknown.insert(key.clone(), serde_json::Value::Bool(true));
-        } else if let serde_json::Value::Object(_) = value {
-            // Recurse for nested objects
-            let nested = build_after_unknown(Some(value), user_config.and_then(|u| u.get(key)));
-            if nested.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-                unknown.insert(key.clone(), nested);
-            }
+fn build_after_unknown(planned: Option<&serde_json::Value>) -> serde_json::Value {
+    match planned {
+        Some(v) if is_unknown(v) => serde_json::Value::Bool(true),
+        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(
+            map.iter()
+                .filter(|(_, v)| contains_unknown(v))
+                .map(|(k, v)| (k.clone(), build_after_unknown(Some(v))))
+                .collect(),
+        ),
+        Some(serde_json::Value::Array(items)) if items.iter().any(contains_unknown) => {
+            serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|v| {
+                        if contains_unknown(v) {
+                            build_after_unknown(Some(v))
+                        } else {
+                            serde_json::Value::Bool(false)
+                        }
+                    })
+                    .collect(),
+            )
         }
+        _ => serde_json::json!({}),
     }
-    serde_json::Value::Object(unknown)
 }
 
 /// Parse address into (type, name) — e.g. "aws_vpc.main" → ("aws_vpc", "main")
@@ -505,11 +497,8 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 "change": {
                     "actions": actions,
                     "before": c.prior_state,
-                    "after": c.planned_state,
-                    "after_unknown": build_after_unknown(
-                        c.planned_state.as_ref(),
-                        c.user_config.as_ref(),
-                    ),
+                    "after": c.planned_state.as_ref().map(strip_unknowns),
+                    "after_unknown": build_after_unknown(c.planned_state.as_ref()),
                     "before_sensitive": before_sensitive,
                     "after_sensitive": after_sensitive,
                 }
@@ -545,7 +534,7 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 "name": name,
                 "provider_name": provider_name,
                 "schema_version": 0,
-                "values": c.planned_state,
+                "values": c.planned_state.as_ref().map(strip_unknowns),
                 "sensitive_values": build_sensitive_values(c.planned_state.as_ref()),
             });
             if let Some(ref idx) = c.index {

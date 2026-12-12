@@ -1,0 +1,467 @@
+//! Fail-closed evaluation, unknown values, locals and lifecycle decisions.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use oxid::config::types::{LifecycleConfig, WorkspaceConfig};
+use oxid::dag::resource_graph::build_resource_dag;
+use oxid::executor::engine::{
+    apply_ignore_changes, attributes_to_json, build_variable_defaults, check_prevent_destroy,
+    determine_action, eval_expression, validate_locals, EvalContext, ResourceAction,
+};
+use oxid::executor::unknown::{contains_unknown, is_unknown, unknown, UNKNOWN_SENTINEL};
+use oxid::hcl::parser::parse_hcl;
+use serde_json::{json, Value};
+
+fn parse(src: &str) -> anyhow::Result<WorkspaceConfig> {
+    parse_hcl(src, Path::new("test.tf"))
+}
+
+fn ctx(ws: &WorkspaceConfig, states: &[(&str, Value)]) -> EvalContext {
+    let map = DashMap::new();
+    for (k, v) in states {
+        map.insert(k.to_string(), v.clone());
+    }
+    EvalContext::for_workspace(ws, build_variable_defaults(ws).unwrap(), Arc::new(map))
+}
+
+/// Evaluate the attributes of the first resource.
+fn eval_attrs(ws: &WorkspaceConfig, states: &[(&str, Value)]) -> anyhow::Result<Value> {
+    attributes_to_json(&ws.resources[0].attributes, &ctx(ws, states))
+}
+
+fn err_of(r: anyhow::Result<impl std::fmt::Debug>) -> String {
+    format!("{:#}", r.expect_err("expected an error"))
+}
+
+// ─── Parser: unsupported constructs are errors ─────────────────────────────
+
+#[test]
+fn unsupported_top_level_blocks_error() {
+    for block in ["moved", "removed", "import", "check"] {
+        let src = format!("{} {{\n}}\n", block);
+        let e = err_of(parse(&src));
+        assert!(e.contains("not supported yet"), "{}: {}", block, e);
+        assert!(e.contains(block), "{}", e);
+    }
+    let e = err_of(parse("bogus \"x\" {\n}\n"));
+    assert!(e.contains("unknown top-level block type `bogus`"), "{}", e);
+}
+
+#[test]
+fn dynamic_blocks_and_provisioners_error() {
+    let e = err_of(parse(
+        r#"resource "aws_sg" "x" {
+  dynamic "ingress" {
+    for_each = [1]
+    content { from_port = ingress.value }
+  }
+}"#,
+    ));
+    assert!(e.contains("dynamic blocks are not supported yet"), "{}", e);
+
+    let e = err_of(parse(
+        r#"resource "null_resource" "x" {
+  provisioner "local-exec" { command = "echo hi" }
+}"#,
+    ));
+    assert!(
+        e.contains("provisioner blocks are not supported yet"),
+        "{}",
+        e
+    );
+}
+
+#[test]
+fn lifecycle_parsing() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  lifecycle {
+    prevent_destroy       = true
+    create_before_destroy = true
+    ignore_changes        = [tags, ami]
+  }
+}
+resource "a_b" "y" {
+  lifecycle { ignore_changes = all }
+}"#,
+    )
+    .unwrap();
+    let lc = &ws.resources[0].lifecycle;
+    assert!(lc.prevent_destroy && lc.create_before_destroy);
+    assert_eq!(lc.ignore_changes, vec!["tags", "ami"]);
+    assert_eq!(ws.resources[1].lifecycle.ignore_changes, vec!["all"]);
+
+    let e = err_of(parse(
+        r#"resource "a_b" "x" {
+  lifecycle { replace_triggered_by = [a_b.y] }
+}"#,
+    ));
+    assert!(
+        e.contains("replace_triggered_by is not supported yet"),
+        "{}",
+        e
+    );
+}
+
+// ─── Functions and operators ───────────────────────────────────────────────
+
+#[test]
+fn unknown_function_is_an_error_naming_it() {
+    let ws = parse(r#"resource "a_b" "x" { v = frobnicate("a") }"#).unwrap();
+    let e = err_of(eval_attrs(&ws, &[]));
+    assert!(e.contains("frobnicate()"), "{}", e);
+    assert!(e.contains("attribute `v`"), "{}", e);
+}
+
+#[test]
+fn operators_evaluate_or_error() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  sum   = 1 + 2 * 3
+  div   = 7 / 2
+  cmp   = 5 > 3 && 2 <= 2
+  eq    = "a" == "a"
+  neq   = 1 != 1.0
+  not   = !false
+  neg   = -4
+  modv  = 7 % 3
+  cond  = 2 > 1 ? "yes" : "no"
+  tmpl  = "${upper("ab")}-${1 + 1}"
+  obj   = { k = lower("X"), n = [1 + 1, "z"] }
+  fe    = [for s in ["a", "b"] : upper(s)]
+  fm    = { for k, v in { a = 1, b = 2 } : k => v * 10 if v > 1 }
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["sum"], json!(7));
+    assert_eq!(v["div"], json!(3.5));
+    assert_eq!(v["cmp"], json!(true));
+    assert_eq!(v["eq"], json!(true));
+    assert_eq!(v["neq"], json!(false));
+    assert_eq!(v["not"], json!(true));
+    assert_eq!(v["neg"], json!(-4));
+    assert_eq!(v["modv"], json!(1));
+    assert_eq!(v["cond"], json!("yes"));
+    assert_eq!(v["tmpl"], json!("AB-2"));
+    assert_eq!(v["obj"], json!({"k": "x", "n": [2, "z"]}));
+    assert_eq!(v["fe"], json!(["A", "B"]));
+    assert_eq!(v["fm"], json!({"b": 20}));
+
+    for (src, needle) in [
+        (r#"v = "a" * 2"#, "cannot convert \"a\" to a number"),
+        (r#"v = true + 1"#, "expected a number"),
+        (r#"v = 1 && true"#, "expected a bool"),
+        (r#"v = 1 / 0"#, "division by zero"),
+        (r#"v = [1][3]"#, "out of range"),
+        (r#"v = "x${null}""#, "null value in a string template"),
+    ] {
+        let ws = parse(&format!("resource \"a_b\" \"x\" {{ {} }}", src)).unwrap();
+        let e = err_of(eval_attrs(&ws, &[]));
+        assert!(e.contains(needle), "{}: {}", src, e);
+    }
+}
+
+// ─── References ────────────────────────────────────────────────────────────
+
+#[test]
+fn undeclared_and_unset_references_error() {
+    let ws = parse(
+        r#"variable "noval" {}
+resource "a_b" "x" { v = var.missing }"#,
+    )
+    .unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("undeclared variable `var.missing`"));
+
+    let ws = parse(
+        r#"variable "noval" {}
+resource "a_b" "x" { v = var.noval }"#,
+    )
+    .unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("TF_VAR_noval"));
+
+    let ws = parse(r#"resource "a_b" "x" { v = local.nope }"#).unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("undeclared local value `local.nope`"));
+
+    let ws = parse(r#"resource "a_b" "x" { v = c_d.ghost.id }"#).unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("undeclared resource `c_d.ghost`"));
+
+    let ws = parse(r#"resource "a_b" "x" { v = data.c_d.ghost.id }"#).unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("undeclared resource `data.c_d.ghost`"));
+}
+
+#[test]
+fn declared_resource_without_state_is_unknown() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  id_ref = c_d.y.id
+  tmpl   = "pre-${c_d.y.id}"
+  fn     = upper(c_d.y.id)
+  op     = c_d.y.n + 1
+  known  = c_d.y.name
+}
+resource "c_d" "y" { name = "n" }"#,
+    )
+    .unwrap();
+    // No state yet: everything is unknown
+    let v = eval_attrs(&ws, &[]).unwrap();
+    for k in ["id_ref", "tmpl", "fn", "op", "known"] {
+        assert!(is_unknown(&v[k]), "{} = {}", k, v[k]);
+    }
+    // Planned state with an unknown id but a known name
+    let planned = json!({"id": UNKNOWN_SENTINEL, "name": "n", "n": 1});
+    let v = eval_attrs(&ws, &[("c_d.y", planned)]).unwrap();
+    assert!(is_unknown(&v["id_ref"]) && is_unknown(&v["tmpl"]) && is_unknown(&v["fn"]));
+    assert_eq!(v["op"], json!(2));
+    assert_eq!(v["known"], json!("n"));
+    // Applied state: fully known
+    let v = eval_attrs(&ws, &[("c_d.y", json!({"id": "i-1", "name": "n", "n": 1}))]).unwrap();
+    assert_eq!(v["tmpl"], json!("pre-i-1"));
+    assert_eq!(v["fn"], json!("I-1"));
+}
+
+#[test]
+fn indexed_instance_references() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  by_key   = c_d.y["k1"].id
+  by_count = e_f.z[1].id
+  splat    = e_f.z[*].id
+}
+resource "c_d" "y" {
+  for_each = { k1 = 1 }
+}
+resource "e_f" "z" {
+  count = 2
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(
+        &ws,
+        &[
+            ("c_d.y[\"k1\"]", json!({"id": "a"})),
+            ("e_f.z[0]", json!({"id": "z0"})),
+            ("e_f.z[1]", json!({"id": "z1"})),
+        ],
+    )
+    .unwrap();
+    assert_eq!(v["by_key"], json!("a"));
+    assert_eq!(v["by_count"], json!("z1"));
+    assert_eq!(v["splat"], json!(["z0", "z1"]));
+}
+
+// ─── Locals ────────────────────────────────────────────────────────────────
+
+#[test]
+fn locals_are_evaluated_in_dependency_order() {
+    let ws = parse(
+        r#"variable "env" { default = "dev" }
+locals {
+  full   = "${local.prefix}-app"
+  prefix = "oxid-${var.env}"
+  id     = c_d.y.id
+}
+resource "a_b" "x" {
+  name = local.full
+  ref  = local.id
+}
+resource "c_d" "y" {}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["name"], json!("oxid-dev-app"));
+    assert!(
+        is_unknown(&v["ref"]),
+        "local depending on unknown is unknown"
+    );
+    let v = eval_attrs(&ws, &[("c_d.y", json!({"id": "y-1"}))]).unwrap();
+    assert_eq!(v["ref"], json!("y-1"));
+}
+
+#[test]
+fn local_cycle_is_an_error() {
+    let ws = parse(
+        r#"locals {
+  a = local.b
+  b = "${local.a}x"
+}
+resource "a_b" "x" { v = 1 }"#,
+    )
+    .unwrap();
+    let e = err_of(validate_locals(&ctx(&ws, &[])));
+    assert!(e.contains("cycle in local values"), "{}", e);
+}
+
+#[test]
+fn dag_edges_follow_locals_transitively() {
+    let ws = parse(
+        r#"locals {
+  vpc_id = aws_vpc.main.id
+  wrapped = { id = local.vpc_id }
+}
+resource "aws_vpc" "main" { cidr_block = "10.0.0.0/16" }
+resource "aws_subnet" "a" { vpc_id = local.wrapped.id }"#,
+    )
+    .unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let (graph, nodes) = build_resource_dag(&ws, &HashMap::new(), &vars).unwrap();
+    let vpc = nodes["aws_vpc.main"];
+    let subnet = nodes["aws_subnet.a"];
+    assert!(
+        graph.contains_edge(vpc, subnet),
+        "subnet must depend on vpc via locals"
+    );
+}
+
+#[test]
+fn count_on_unknown_value_errors() {
+    let ws = parse(
+        r#"resource "c_d" "y" {}
+resource "a_b" "x" { count = c_d.y.n }"#,
+    )
+    .unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let e = err_of(build_resource_dag(&ws, &HashMap::new(), &vars).map(|_| ()));
+    assert!(e.contains("not known until apply"), "{}", e);
+}
+
+// ─── Unknown sentinel ──────────────────────────────────────────────────────
+
+#[test]
+fn unknown_helpers_and_msgpack_codec() {
+    let v = json!({"a": UNKNOWN_SENTINEL, "b": [1, "x"], "c": null});
+    assert!(contains_unknown(&v) && !is_unknown(&v) && is_unknown(&unknown()));
+
+    let bytes = oxid::provider::protocol::encode_json_msgpack(&v).unwrap();
+    // cty unknown: fixext1 (0xd4), ext type 0, one data byte
+    assert!(
+        bytes.windows(3).any(|w| w == [0xd4, 0x00, 0x00]),
+        "{:?}",
+        bytes
+    );
+    let back = oxid::provider::protocol::decode_msgpack_json(&bytes).unwrap();
+    assert_eq!(back, v, "unknown survives the round trip; null stays null");
+
+    // Values without unknowns encode exactly as before
+    let plain = json!({"n": 1, "s": "x", "f": 1.5});
+    assert_eq!(
+        oxid::provider::protocol::encode_json_msgpack(&plain).unwrap(),
+        rmp_serde::to_vec_named(&plain).unwrap()
+    );
+}
+
+#[test]
+fn formatter_distinguishes_null_from_unknown() {
+    use oxid::output::formatter::format_output_value;
+    assert_eq!(format_output_value(&unknown(), 0), "(known after apply)");
+    assert_eq!(format_output_value(&Value::Null, 0), "null");
+}
+
+// ─── Lifecycle decisions ───────────────────────────────────────────────────
+
+#[test]
+fn ignore_changes_replaces_with_prior_values() {
+    let config = json!({"ami": "new", "tags": {"a": "2"}, "size": "big"});
+    let prior = json!({"ami": "old", "tags": {"a": "1"}, "size": "small", "id": "i-1"});
+    let out = apply_ignore_changes(&config, &prior, &["tags".into(), "ami".into()]);
+    assert_eq!(
+        out,
+        json!({"ami": "old", "tags": {"a": "1"}, "size": "big"})
+    );
+    let all = apply_ignore_changes(&config, &prior, &["all".into()]);
+    assert_eq!(
+        all,
+        json!({"ami": "old", "tags": {"a": "1"}, "size": "small"})
+    );
+    assert_eq!(apply_ignore_changes(&config, &prior, &[]), config);
+}
+
+#[test]
+fn prevent_destroy_blocks_delete_and_replace() {
+    let lc = LifecycleConfig {
+        prevent_destroy: true,
+        ..Default::default()
+    };
+    for action in [ResourceAction::Delete, ResourceAction::Replace] {
+        let e = err_of(check_prevent_destroy("a_b.x", &action, &lc));
+        assert!(
+            e.contains("a_b.x") && e.contains("prevent_destroy"),
+            "{}",
+            e
+        );
+    }
+    for action in [
+        ResourceAction::Create,
+        ResourceAction::Update,
+        ResourceAction::NoOp,
+    ] {
+        check_prevent_destroy("a_b.x", &action, &lc).unwrap();
+    }
+    check_prevent_destroy(
+        "a_b.x",
+        &ResourceAction::Delete,
+        &LifecycleConfig::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn determine_action_cases() {
+    let a = json!({"x": 1});
+    let b = json!({"x": 2});
+    assert_eq!(
+        determine_action(None, Some(&a), &[]),
+        ResourceAction::Create
+    );
+    assert_eq!(
+        determine_action(Some(&a), Some(&a), &[]),
+        ResourceAction::NoOp
+    );
+    assert_eq!(
+        determine_action(Some(&a), Some(&b), &[]),
+        ResourceAction::Update
+    );
+    assert_eq!(
+        determine_action(Some(&a), Some(&b), &["x".into()]),
+        ResourceAction::Replace
+    );
+    assert_eq!(
+        determine_action(Some(&a), None, &[]),
+        ResourceAction::Delete
+    );
+}
+
+#[test]
+fn try_and_can_catch_errors() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  t = try(var.nope, "fallback")
+  c = can(var.nope)
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["t"], json!("fallback"));
+    assert_eq!(v["c"], json!(false));
+    // eval_expression is usable directly too
+    let ws2 = parse(r#"output "o" { value = format("%s-%d", "a", 3) }"#).unwrap();
+    assert_eq!(
+        eval_expression(&ws2.outputs[0].value, &ctx(&ws2, &[])).unwrap(),
+        json!("a-3")
+    );
+}
+
+#[test]
+fn template_escapes_and_heredocs() {
+    let ws = parse(
+        "variable \"x\" { default = \"v\" }\nresource \"a_b\" \"x\" {\n  q = \"a\\\"b\\n${var.x}\"\n  h = <<EOT\nline ${var.x}\nEOT\n  o = { k = \"p\\\"${var.x}\" }\n}\n",
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["q"], json!("a\"b\nv"));
+    assert_eq!(v["h"], json!("line v\n"));
+    assert_eq!(v["o"], json!({"k": "p\"v"}));
+}
