@@ -888,11 +888,16 @@ async fn store_outputs(
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    let eval_ctx = executor::engine::EvalContext::for_workspace(
+    let (graph, _) = dag::resource_graph::build_resource_dag(
         workspace,
-        var_defaults,
-        Arc::clone(&resource_states),
-    );
+        &executor::engine::build_provider_map(workspace),
+        &var_defaults,
+    )?;
+    let eval_ctx =
+        executor::engine::EvalContext::with_states(var_defaults, Arc::clone(&resource_states))
+            .with_scope(Arc::new(
+                executor::engine::EvalScope::from_workspace(workspace).with_graph(&graph),
+            ));
 
     println!();
     println!("{}:", "Outputs".bold());

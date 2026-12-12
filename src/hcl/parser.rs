@@ -268,6 +268,10 @@ fn parse_resource_body(
                     "count" => count = Some(expr()?),
                     "for_each" => for_each = Some(expr()?),
                     "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
+                    // tf.json can deliver these as attributes rather than blocks
+                    "dynamic" => bail!("dynamic blocks are not supported yet"),
+                    "provisioner" => bail!("provisioner blocks are not supported yet"),
+                    "connection" => bail!("connection blocks are not supported yet"),
                     _ => {
                         attributes.insert(key.to_string(), expr()?);
                     }
@@ -830,21 +834,20 @@ fn expr_to_string_list(expr: &hcl::Expression) -> Result<Vec<String>> {
     }
 }
 
-/// Strings nested in list/map values are stored as template source, so a literal
-/// `${` / `%{` (written `$${` / `%%{` in HCL) must be re-escaped.
+/// Map keys are stored as template source, so a literal `${` / `%{`
+/// (written `$${` / `%%{` in HCL) must be re-escaped.
 fn escape_template(s: &str) -> String {
     s.replace("${", "$${").replace("%{", "%%{")
 }
 
 /// Convert an expression nested inside a list/object literal to a `Value`.
-/// Non-literal parts are preserved as `${<hcl expr>}` strings, which the evaluator
-/// re-parses; rendering uses hcl's own formatter so the round trip is exact.
+/// Non-literal parts are kept as `Value::Expr` for the evaluator.
 fn expr_to_value(expr: &hcl::Expression) -> Result<Value> {
     Ok(match expr {
         hcl::Expression::Null => Value::Null,
         hcl::Expression::Bool(b) => Value::Bool(*b),
         hcl::Expression::Number(n) => number_to_value(n)?,
-        hcl::Expression::String(s) => Value::String(escape_template(s)),
+        hcl::Expression::String(s) => Value::String(s.clone()),
         hcl::Expression::Array(arr) => {
             Value::List(arr.iter().map(expr_to_value).collect::<Result<_>>()?)
         }
@@ -853,17 +856,7 @@ fn expr_to_value(expr: &hcl::Expression) -> Result<Value> {
                 .map(|(k, v)| Ok((object_key_to_string(k)?, expr_to_value(v)?)))
                 .collect::<Result<_>>()?,
         ),
-        hcl::Expression::TemplateExpr(template) => {
-            let raw = template.to_string();
-            // Validate now so unsupported templates fail at parse time
-            parse_template(&raw)?;
-            Value::String(raw)
-        }
         hcl::Expression::Parenthesis(inner) => expr_to_value(inner)?,
-        other => {
-            // Validate the expression converts, then keep it as an interpolation
-            hcl_expr_to_expression(other)?;
-            Value::String(format!("${{{}}}", other))
-        }
+        other => Value::Expr(Box::new(hcl_expr_to_expression(other)?)),
     })
 }

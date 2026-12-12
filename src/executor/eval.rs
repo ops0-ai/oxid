@@ -197,8 +197,6 @@ pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext
 /// Evaluate an expression to a JSON value.
 pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
     match expr {
-        // A top-level string literal is literal (`$${...}` escapes are already decoded)
-        Expression::Literal(Value::String(s)) => Ok(Json::String(s.clone())),
         Expression::Literal(val) => resolve_value_json(val, ctx),
         Expression::Reference(parts) => resolve_reference(parts, ctx)
             .with_context(|| format!("in reference `{}`", join_ref(parts))),
@@ -719,15 +717,8 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(i) => Json::from(*i),
         Value::Float(f) => number_json(*f)?,
-        // Strings nested in list/map literals are templates (see parser `expr_to_value`)
-        Value::String(s) => {
-            if is_template(s) {
-                let expr = crate::hcl::parser::parse_template(s)?;
-                eval_expression(&expr, ctx)?
-            } else {
-                Json::String(s.clone())
-            }
-        }
+        Value::String(s) => Json::String(s.clone()),
+        Value::Expr(expr) => eval_expression(expr, ctx)?,
         Value::List(items) => Json::Array(
             items
                 .iter()

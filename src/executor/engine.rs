@@ -967,18 +967,31 @@ impl ResourceEngine {
                             );
                         }
 
-                        // Saved first so the object is tracked; an unknown here is a provider bug
-                        if let Some(ref new_state) = apply_result.new_state {
-                            ensure_known(address, "provider result", new_state)?;
-                        }
-
                         // create_before_destroy: the replacement is saved; now remove the old object
                         if let Some(old) = destroy_after {
-                            destroy_instance(&pm, provider_source, resource_type, &old, &config_json)
-                                .await
-                                .with_context(|| {
+                            let destroyed = destroy_instance(
+                                &pm,
+                                provider_source,
+                                resource_type,
+                                &old,
+                                &config_json,
+                            )
+                            .await;
+                            if destroyed.is_err() {
+                                // Keep the old object's attributes discoverable (no deposed state yet)
+                                let _ = backend
+                                    .record_resource_history(
+                                        &ws_id,
+                                        address,
+                                        "deposed",
+                                        Some(&serde_json::to_string(&old)?),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            destroyed.with_context(|| {
                                     format!(
-                                        "{}: replacement was created and saved, but destroying the old object failed; it must be removed manually",
+                                        "{}: replacement was created and saved, but destroying the old object failed; it must be removed manually (its attributes are in resource history as `deposed`)",
                                         address
                                     )
                                 })?;
@@ -992,6 +1005,11 @@ impl ResourceEngine {
                                     None,
                                 )
                                 .await;
+                        }
+
+                        // Saved first so the object is tracked; an unknown here is a provider bug
+                        if let Some(ref new_state) = apply_result.new_state {
+                            ensure_known(address, "provider result", new_state)?;
                         }
 
                         Ok(apply_result.new_state)
@@ -1352,7 +1370,10 @@ impl ResourceEngine {
             let user_config = attributes_to_json(&provider.config, &ctx).with_context(|| {
                 format!("provider \"{}\": invalid configuration", provider.name)
             })?;
-            let full_config = build_full_provider_config(&user_config, &schema);
+            let full_config =
+                build_full_provider_config(&user_config, &schema).with_context(|| {
+                    format!("provider \"{}\": invalid configuration", provider.name)
+                })?;
             info!(
                 "Configuring provider with {} attributes",
                 full_config.as_object().map(|m| m.len()).unwrap_or(0)
@@ -1378,6 +1399,11 @@ impl ResourceEngine {
             }
         }
         for source in implicit {
+            if source == "hashicorp/terraform" {
+                anyhow::bail!(
+                    "the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet"
+                );
+            }
             let version = workspace
                 .terraform_settings
                 .as_ref()
@@ -1398,7 +1424,7 @@ impl ResourceEngine {
                 .get_schema(&source, &version)
                 .await
                 .context(format!("Failed to get schema for provider {}", source))?;
-            let full_config = build_full_provider_config(&serde_json::json!({}), &schema);
+            let full_config = build_full_provider_config(&serde_json::json!({}), &schema)?;
             self.provider_manager
                 .configure_provider(&source, &full_config)
                 .await
@@ -1596,6 +1622,7 @@ fn value_to_config_json(val: &crate::config::types::Value) -> serde_json::Value 
                 serde_json::json!({"references": all_refs})
             }
         }
+        Value::Expr(expr) => expr_to_config_json(expr),
         _ => serde_json::json!({"constant_value": val.to_json()}),
     }
 }
@@ -1754,39 +1781,32 @@ fn collect_expr_refs(expr: &crate::config::types::Expression, refs: &mut Vec<Str
 fn build_full_provider_config(
     user_config: &serde_json::Value,
     schema: &serde_json::Value,
-) -> serde_json::Value {
-    let mut full = serde_json::Map::new();
-
-    if let Some(provider_schema) = schema.get("provider") {
-        if let Some(block) = provider_schema.get("block") {
-            if let Some(attrs) = block.get("attributes").and_then(|a| a.as_array()) {
-                for attr in attrs {
-                    if let Some(name) = attr.get("name").and_then(|n| n.as_str()) {
-                        let value = user_config
-                            .get(name)
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null);
-                        full.insert(name.to_string(), value);
-                    }
-                }
-            }
-            if let Some(block_types) = block.get("block_types").and_then(|b| b.as_array()) {
-                for bt in block_types {
-                    if let Some(name) = bt.get("type_name").and_then(|n| n.as_str()) {
-                        if !full.contains_key(name) {
-                            full.insert(name.to_string(), serde_json::json!([]));
-                        }
-                    }
-                }
-            }
+) -> Result<serde_json::Value> {
+    let Some(provider_schema) = schema.get("provider").filter(|p| p.get("block").is_some()) else {
+        return Ok(user_config.clone());
+    };
+    let block = &provider_schema["block"];
+    let names = |key: &str, field: &str| -> Vec<String> {
+        block
+            .get(key)
+            .and_then(|a| a.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i.get(field).and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut known = names("attributes", "name");
+    known.extend(names("block_types", "type_name"));
+    if let Some(obj) = user_config.as_object() {
+        if let Some(bad) = obj.keys().find(|k| !known.contains(k)) {
+            anyhow::bail!("unsupported provider argument or block `{}`", bad);
         }
     }
-
-    if full.is_empty() {
-        return user_config.clone();
-    }
-
-    serde_json::Value::Object(full)
+    // Same padding as resources, so nested blocks (assume_role, default_tags) are kept
+    Ok(build_full_resource_config(user_config, provider_schema))
 }
 
 /// Build a full resource config with all schema attributes.

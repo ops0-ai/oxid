@@ -525,6 +525,45 @@ fn dollar_escape_stays_literal() {
 }
 
 #[test]
+fn nested_expressions_keep_escapes_and_dependencies() {
+    let ws = parse(
+        r#"variable "v" { default = "x" }
+resource "a_b" "x" {
+  t = { a = upper("q\"${var.v}") }
+  p = var.m[c_d.y.id]
+  l = { k = concat([c_d.z.id], []) }
+}
+variable "m" { default = {} }
+resource "c_d" "y" {}
+resource "c_d" "z" {}"#,
+    )
+    .unwrap();
+    let mut attrs = ws.resources[0].attributes.clone();
+    attrs.remove("p");
+    let v = attributes_to_json(&attrs, &ctx(&ws, &[])).unwrap();
+    assert_eq!(v["t"], json!({"a": "Q\"X"}));
+
+    let vars = build_variable_defaults(&ws).unwrap();
+    let (graph, nodes) = build_resource_dag(&ws, &HashMap::new(), &vars).unwrap();
+    for dep in ["c_d.y", "c_d.z"] {
+        assert!(
+            graph.contains_edge(nodes[dep], nodes["a_b.x"]),
+            "missing edge from {}",
+            dep
+        );
+    }
+}
+
+#[test]
+fn tf_json_dynamic_is_rejected() {
+    let e = err_of(oxid::hcl::json_parser::parse_tf_json(
+        r#"{"resource": {"a_b": {"x": {"dynamic": {"ingress": {"for_each": [], "content": {}}}}}}}"#,
+        Path::new("t.tf.json"),
+    ));
+    assert!(e.contains("dynamic blocks are not supported yet"), "{}", e);
+}
+
+#[test]
 fn cidrsubnet_rejects_huge_newbits() {
     let ws =
         parse(r#"resource "a_b" "x" { v = cidrsubnet("10.0.0.0/16", 4294967295, 0) }"#).unwrap();

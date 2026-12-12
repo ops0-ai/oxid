@@ -403,6 +403,14 @@ fn extract_references_from_expression(expr: &Expression) -> Vec<String> {
 fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
     match expr {
         Expression::Reference(parts) => {
+            // References inside index brackets, e.g. var.m[aws_vpc.m.id]
+            for part in parts.iter().filter(|p| p.starts_with('[') && *p != "[*]") {
+                if let Ok(inner) =
+                    crate::hcl::parser::parse_expression_str(&part[1..part.len() - 1])
+                {
+                    collect_references(&inner, refs);
+                }
+            }
             if parts.len() >= 2 {
                 let first = &parts[0];
                 // Skip "var.", "each.", "count.", "path.", "terraform."; locals are
@@ -523,6 +531,7 @@ fn collect_references_from_value(val: &crate::config::types::Value, refs: &mut V
                 collect_references_from_value(v, refs);
             }
         }
+        Value::Expr(expr) => collect_references(expr, refs),
         _ => {}
     }
 }
