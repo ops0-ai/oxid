@@ -792,3 +792,67 @@ mod pg {
         t.drop().await;
     }
 }
+
+/// Apply saves the plan's upgraded prior state for unchanged resources, but never over a
+/// newer write or a resource another run has locked.
+#[tokio::test]
+async fn upgraded_states_are_saved_only_when_safe() {
+    use oxid::executor::engine::{
+        save_upgraded_states, PlanSummary, PlannedChange, ResourceAction,
+    };
+    let b = sqlite().await;
+    let ws = b.create_workspace("u").await.unwrap();
+    for a in ["t.a", "t.b", "t.c"] {
+        let mut r = ResourceState::new(&ws, "t", a, a);
+        r.schema_version = Some(0);
+        b.upsert_resource(&r).await.unwrap();
+    }
+    let change = |address: &str| PlannedChange {
+        address: address.into(),
+        action: ResourceAction::NoOp,
+        resource_type: "t".into(),
+        provider_source: "p".into(),
+        planned_state: None,
+        prior_state: Some(serde_json::json!({"id": address, "new": true})),
+        user_config: None,
+        requires_replace: vec![],
+        planned_private: vec![],
+        prior_private: b"pp".to_vec(),
+        upgraded_schema_version: Some(2),
+        index: None,
+    };
+    let plan = PlanSummary {
+        changes: vec![change("t.a"), change("t.b"), change("t.c")],
+        outputs: vec![],
+        creates: 0,
+        updates: 0,
+        deletes: 0,
+        replaces: 0,
+        no_ops: 3,
+        variables: Default::default(),
+        configuration: serde_json::Value::Null,
+    };
+    let planned: std::collections::HashMap<String, i64> = [("t.a", 1), ("t.b", 1), ("t.c", 1)]
+        .map(|(a, v)| (a.to_string(), v))
+        .into();
+    // t.b written after the plan; t.c locked by another run
+    let r = b.get_resource(&ws, "t.b").await.unwrap().unwrap();
+    b.upsert_resource(&r).await.unwrap();
+    b.acquire_locks(&ws, &s(&["t.c"]), "other", 60)
+        .await
+        .unwrap();
+
+    save_upgraded_states(&b, &ws, &plan, &planned)
+        .await
+        .unwrap();
+    let a = b.get_resource(&ws, "t.a").await.unwrap().unwrap();
+    assert_eq!(a.attributes_json, r#"{"id":"t.a","new":true}"#);
+    assert_eq!(
+        (a.schema_version, a.private.as_slice()),
+        (Some(2), &b"pp"[..])
+    );
+    for addr in ["t.b", "t.c"] {
+        let r = b.get_resource(&ws, addr).await.unwrap().unwrap();
+        assert_eq!(r.schema_version, Some(0), "{addr} must be left alone");
+    }
+}

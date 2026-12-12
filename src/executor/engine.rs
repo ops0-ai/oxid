@@ -55,10 +55,12 @@ pub struct PlannedChange {
     pub user_config: Option<serde_json::Value>,
     pub requires_replace: Vec<String>,
     pub planned_private: Vec<u8>,
-    /// Provider private data for `prior_state` (stored, or from the refresh).
-    #[serde(default)]
+    /// Provider private data for `prior_state` (stored, or from the refresh). Not written
+    /// to plan files (opaque provider data; apply reads it from state).
+    #[serde(default, skip_serializing)]
     pub prior_private: Vec<u8>,
-    /// Set when the stored state was upgraded to this provider schema version for the plan.
+    /// Set when the stored state's schema version was older or unknown: apply saves the
+    /// prior state with this version even when nothing else changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgraded_schema_version: Option<i32>,
     /// Count index (0, 1, ...) or for_each key for indexed resources.
@@ -2309,8 +2311,8 @@ async fn destroy_instance(
     Ok(())
 }
 
-/// Save the prior states this plan upgraded to the provider's current schema for resources
-/// it leaves unchanged (apply writes the changed ones), so later runs need no upgrade.
+/// Save the prior states this plan upgraded to (or first recorded) the provider's current
+/// schema version for resources it leaves unchanged (apply writes the changed ones), so later runs need no upgrade.
 /// Each write is checked against the row version the plan was made from
 /// (`planned_versions`); a resource written since is left as it is.
 pub async fn save_upgraded_states(
@@ -2331,6 +2333,16 @@ pub async fn save_upgraded_states(
         ) else {
             continue;
         };
+        // Another run holds it: leave it to that run (it may be about to re-check versions)
+        let ws_lock = crate::state::models::WORKSPACE_LOCK_ADDRESS;
+        if backend
+            .is_locked(&change.address, workspace_id)
+            .await?
+            .is_some()
+            || backend.is_locked(ws_lock, workspace_id).await?.is_some()
+        {
+            continue;
+        }
         let Some(mut row) = backend.get_resource(workspace_id, &change.address).await? else {
             continue;
         };
@@ -2383,7 +2395,8 @@ pub fn schema_version_of(schema: &serde_json::Value) -> Option<i32> {
 }
 
 /// The stored state in the provider's current schema: UpgradeResourceState when it was
-/// written with an older schema version. Also returns the version it was upgraded to.
+/// written with an older schema version. Also returns the version to record for it when
+/// the stored one is outdated or unknown (`None` when nothing needs saving).
 pub async fn upgrade_stored(
     pm: &ProviderManager,
     provider_source: &str,
@@ -2391,9 +2404,12 @@ pub async fn upgrade_stored(
     stored: &StoredInstance,
     schema: Option<&serde_json::Value>,
 ) -> Result<(serde_json::Value, Option<i32>)> {
-    let (Some(from), Some(current)) = (stored.schema_version, schema.and_then(schema_version_of))
-    else {
+    let Some(current) = schema.and_then(schema_version_of) else {
         return Ok((stored.state.clone(), None));
+    };
+    // Unknown (written before oxid recorded versions): taken as current, recorded once saved
+    let Some(from) = stored.schema_version else {
+        return Ok((stored.state.clone(), Some(current)));
     };
     if from == current {
         return Ok((stored.state.clone(), None));
