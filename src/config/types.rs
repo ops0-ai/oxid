@@ -205,7 +205,7 @@ pub struct OutputConfig {
 
 /// Expression represents any value or computation in HCL or YAML configs.
 /// This is the core type that bridges both config formats.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expression {
     /// A literal value (string, number, bool, null, list, map).
     Literal(Value),
@@ -279,6 +279,8 @@ pub enum Value {
     String(String),
     List(Vec<Value>),
     Map(Vec<(String, Value)>),
+    /// A non-literal expression nested inside a list/map literal or block.
+    Expr(Box<Expression>),
 }
 
 impl Value {
@@ -320,6 +322,8 @@ impl Value {
                     .collect();
                 serde_json::Value::Object(map)
             }
+            // Not a constant: only the evaluator can produce its value
+            Value::Expr(_) => serde_json::Value::Null,
         }
     }
 }
@@ -334,11 +338,12 @@ impl fmt::Display for Value {
             Value::String(s) => write!(f, "{}", s),
             Value::List(_) => write!(f, "{}", serde_json::to_string(&self.to_json()).unwrap()),
             Value::Map(_) => write!(f, "{}", serde_json::to_string(&self.to_json()).unwrap()),
+            Value::Expr(e) => write!(f, "{:?}", e),
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TemplatePart {
     Literal(String),
     Interpolation(Box<Expression>),

@@ -355,8 +355,7 @@ impl ProviderConnection {
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 let client = self.v5_client.as_mut().context("No v5 client")?;
-                let config_msgpack = rmp_serde::to_vec_named(config)
-                    .context("Failed to encode config as msgpack")?;
+                let config_msgpack = json_to_msgpack(config)?;
                 let request = super::tfplugin5::configure::Request {
                     terraform_version: terraform_version.to_string(),
                     config: Some(super::tfplugin5::DynamicValue {
@@ -373,8 +372,7 @@ impl ProviderConnection {
             }
             ProtocolVersion::V6 => {
                 let client = self.v6_client.as_mut().context("No v6 client")?;
-                let config_msgpack = rmp_serde::to_vec_named(config)
-                    .context("Failed to encode config as msgpack")?;
+                let config_msgpack = json_to_msgpack(config)?;
                 let request = super::tfplugin6::configure_provider::Request {
                     terraform_version: terraform_version.to_string(),
                     config: Some(super::tfplugin6::DynamicValue {
@@ -1037,12 +1035,58 @@ fn rmpv_to_json(val: rmpv::Value) -> serde_json::Value {
             }
             serde_json::Value::Object(map)
         }
-        rmpv::Value::Ext(_type_id, _data) => {
-            // cty extension type 0 = unknown value (will be computed at apply time)
-            // All extension types treated as null for planning purposes
-            serde_json::Value::Null
-        }
+        // cty uses ext 0 for unknown and ext 12 for refined unknown; cty defines no others.
+        rmpv::Value::Ext(_type_id, _data) => crate::executor::unknown::unknown(),
     }
+}
+
+/// Encode JSON as msgpack for the provider, mapping the unknown sentinel to the cty
+/// unknown extension (fixext1, type 0, data [0]).
+fn json_to_msgpack(value: &serde_json::Value) -> Result<Vec<u8>> {
+    if !crate::executor::unknown::contains_unknown(value) {
+        return rmp_serde::to_vec_named(value).context("Failed to encode value as msgpack");
+    }
+    let mut buf = Vec::new();
+    rmpv::encode::write_value(&mut buf, &json_to_rmpv(value))
+        .context("Failed to encode value as msgpack")?;
+    Ok(buf)
+}
+
+fn json_to_rmpv(value: &serde_json::Value) -> rmpv::Value {
+    match value {
+        serde_json::Value::Null => rmpv::Value::Nil,
+        serde_json::Value::Bool(b) => rmpv::Value::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                rmpv::Value::from(i)
+            } else if let Some(u) = n.as_u64() {
+                rmpv::Value::from(u)
+            } else {
+                rmpv::Value::F64(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        v if crate::executor::unknown::is_unknown(v) => rmpv::Value::Ext(0, vec![0]),
+        serde_json::Value::String(s) => rmpv::Value::from(s.as_str()),
+        serde_json::Value::Array(items) => {
+            rmpv::Value::Array(items.iter().map(json_to_rmpv).collect())
+        }
+        serde_json::Value::Object(map) => rmpv::Value::Map(
+            map.iter()
+                .map(|(k, v)| (rmpv::Value::from(k.as_str()), json_to_rmpv(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Round-trip helpers exposed for tests of the unknown-value codec.
+pub fn encode_json_msgpack(value: &serde_json::Value) -> Result<Vec<u8>> {
+    json_to_msgpack(value)
+}
+
+pub fn decode_msgpack_json(bytes: &[u8]) -> Result<serde_json::Value> {
+    let raw: rmpv::Value =
+        rmpv::decode::read_value(&mut &bytes[..]).context("Failed to decode msgpack")?;
+    Ok(rmpv_to_json(raw))
 }
 
 /// Simple base64 encoding for binary msgpack values.
@@ -1075,7 +1119,7 @@ fn base64_encode(data: &[u8]) -> String {
 
 fn json_to_dynamic_v5(value: &serde_json::Value) -> super::tfplugin5::DynamicValue {
     super::tfplugin5::DynamicValue {
-        msgpack: rmp_serde::to_vec_named(value).unwrap_or_default(),
+        msgpack: json_to_msgpack(value).unwrap_or_default(),
         json: vec![],
     }
 }
@@ -1138,7 +1182,7 @@ fn check_diagnostics_v5(diagnostics: &[super::tfplugin5::Diagnostic]) -> Result<
 
 fn json_to_dynamic_v6(value: &serde_json::Value) -> super::tfplugin6::DynamicValue {
     super::tfplugin6::DynamicValue {
-        msgpack: rmp_serde::to_vec_named(value).unwrap_or_default(),
+        msgpack: json_to_msgpack(value).unwrap_or_default(),
         json: vec![],
     }
 }

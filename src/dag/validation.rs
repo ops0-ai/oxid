@@ -306,6 +306,7 @@ fn check_value(
                 check_value(v, multi_instance, source_addr, attr_name, errors);
             }
         }
+        Value::Expr(expr) => check_expression(expr, multi_instance, source_addr, attr_name, errors),
         _ => {}
     }
 }

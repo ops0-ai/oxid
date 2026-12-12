@@ -121,7 +121,8 @@ fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
     let mut values = HashMap::new();
     for attr in body.attributes() {
         let name = attr.key().to_string();
-        let expr = parser::hcl_expr_to_expression(attr.expr());
+        let expr = parser::hcl_expr_to_expression(attr.expr())
+            .with_context(|| format!("{}: variable `{}`", path.display(), name))?;
         values.insert(name, expr);
     }
 

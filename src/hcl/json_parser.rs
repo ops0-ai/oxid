@@ -389,6 +389,12 @@ fn json_value_to_expression(value: &JsonValue) -> hcl::Expression {
                 hcl::Expression::Null
             }
         }
+        // Interpolations in tf.json strings are templates, like quoted HCL strings
+        JsonValue::String(s) if s.contains("${") || s.contains("%{") => {
+            hcl::Expression::TemplateExpr(Box::new(hcl::expr::TemplateExpr::QuotedString(
+                s.clone(),
+            )))
+        }
         JsonValue::String(s) => hcl::Expression::String(s.clone()),
         JsonValue::Array(arr) => {
             let items: Vec<hcl::Expression> = arr.iter().map(json_value_to_expression).collect();

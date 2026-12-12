@@ -787,7 +787,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         // Still store outputs even when no resource changes
         if !workspace.outputs.is_empty() {
             let backend_arc: Arc<dyn StateBackend> = Arc::from(backend);
-            store_outputs(&workspace, &backend_arc, &ws.id).await;
+            let data_states: Vec<(String, serde_json::Value)> = plan
+                .changes
+                .iter()
+                .filter(|c| c.address.starts_with("data."))
+                .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
+                .collect();
+            store_outputs(&workspace, &backend_arc, &ws.id, &data_states).await?;
         }
 
         return Ok(());
@@ -845,7 +851,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
 
     // Evaluate and print outputs
     if !workspace.outputs.is_empty() && summary.failed == 0 {
-        store_outputs(&workspace, &backend_arc, &ws.id).await;
+        let data_states: Vec<(String, serde_json::Value)> = summary
+            .results
+            .iter()
+            .filter(|r| r.address.starts_with("data."))
+            .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
+            .collect();
+        store_outputs(&workspace, &backend_arc, &ws.id, &data_states).await?;
     }
 
     Ok(())
@@ -855,26 +867,37 @@ async fn store_outputs(
     workspace: &config::types::WorkspaceConfig,
     backend: &Arc<dyn StateBackend>,
     workspace_id: &str,
-) {
+    // Data sources are not persisted; their states from this run
+    data_states: &[(String, serde_json::Value)],
+) -> Result<()> {
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());
-    let all_resources = backend
+    let resources = backend
         .list_resources(
             workspace_id,
             &crate::state::models::ResourceFilter::default(),
         )
-        .await;
-    if let Ok(resources) = all_resources {
-        for r in &resources {
-            if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
-                resource_states.insert(r.address.clone(), attrs);
-            }
+        .await?;
+    for r in &resources {
+        if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
+            resource_states.insert(r.address.clone(), attrs);
         }
     }
+    for (address, state) in data_states {
+        resource_states.insert(address.clone(), state.clone());
+    }
 
-    let var_defaults = executor::engine::build_variable_defaults(workspace);
+    let var_defaults = executor::engine::build_variable_defaults(workspace)?;
+    let (graph, _) = dag::resource_graph::build_resource_dag(
+        workspace,
+        &executor::engine::build_provider_map(workspace),
+        &var_defaults,
+    )?;
     let eval_ctx =
-        executor::engine::EvalContext::with_states(var_defaults, Arc::clone(&resource_states));
+        executor::engine::EvalContext::with_states(var_defaults, Arc::clone(&resource_states))
+            .with_scope(Arc::new(
+                executor::engine::EvalScope::from_workspace(workspace).with_graph(&graph),
+            ));
 
     println!();
     println!("{}:", "Outputs".bold());
@@ -887,7 +910,14 @@ async fn store_outputs(
         .unwrap_or(10);
 
     for output in &workspace.outputs {
-        let value = executor::engine::eval_expression(&output.value, &eval_ctx);
+        let value = executor::engine::eval_expression(&output.value, &eval_ctx)
+            .with_context(|| format!("output \"{}\"", output.name))?;
+        if executor::unknown::contains_unknown(&value) {
+            bail!(
+                "output \"{}\" is still unknown after apply (it references something that was not created or read)",
+                output.name
+            );
+        }
         let display = if output.sensitive {
             "<sensitive>".to_string()
         } else {
@@ -903,6 +933,7 @@ async fn store_outputs(
             tracing::warn!("Failed to store output '{}': {}", output.name, e);
         }
     }
+    Ok(())
 }
 
 async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
@@ -1383,7 +1414,7 @@ async fn cmd_graph(cli: &Cli, graph_type: &str) -> Result<()> {
     match graph_type {
         "resource" => {
             let provider_map = executor::engine::build_provider_map(&workspace);
-            let var_defaults = executor::engine::build_variable_defaults(&workspace);
+            let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
             let (graph, _) =
                 dag::resource_graph::build_resource_dag(&workspace, &provider_map, &var_defaults)?;
             let dot = dag::resource_graph::to_dot(&graph);
@@ -1958,7 +1989,7 @@ async fn cmd_blast_radius(
 
     let workspace = loader::load_workspace(Path::new(&cli.config))?;
     let provider_map = executor::engine::build_provider_map(&workspace);
-    let var_defaults = executor::engine::build_variable_defaults(&workspace);
+    let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
     let (graph, node_map) =
         dag::resource_graph::build_resource_dag(&workspace, &provider_map, &var_defaults)?;
 
@@ -2437,13 +2468,17 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .await?;
 
     // Resources in config (expanded for count/for_each)
-    let var_defaults = executor::engine::build_variable_defaults(&workspace);
+    let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
     let mut config_addresses: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in &workspace.resources {
         let base = format!("{}.{}", r.resource_type, r.name);
         if let Some(ref count_expr) = r.count {
-            let ctx = executor::engine::EvalContext::plan_only(var_defaults.clone());
-            let val = executor::engine::eval_expression(count_expr, &ctx);
+            let ctx = executor::engine::EvalContext::for_workspace(
+                &workspace,
+                var_defaults.clone(),
+                Default::default(),
+            );
+            let val = executor::engine::eval_expression(count_expr, &ctx)?;
             if let Some(n) = val.as_u64() {
                 for i in 0..n as usize {
                     config_addresses.insert(format!("{}[{}]", base, i));
@@ -2452,8 +2487,12 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                 config_addresses.insert(base);
             }
         } else if let Some(ref for_each_expr) = r.for_each {
-            let ctx = executor::engine::EvalContext::plan_only(var_defaults.clone());
-            let val = executor::engine::eval_expression(for_each_expr, &ctx);
+            let ctx = executor::engine::EvalContext::for_workspace(
+                &workspace,
+                var_defaults.clone(),
+                Default::default(),
+            );
+            let val = executor::engine::eval_expression(for_each_expr, &ctx)?;
             match val {
                 serde_json::Value::Object(map) => {
                     for key in map.keys() {
