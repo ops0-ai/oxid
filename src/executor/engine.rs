@@ -325,10 +325,24 @@ impl ResourceEngine {
                         continue;
                     }
                 }
+                // Evaluate now so a broken output fails the plan, not the apply.
+                let mut value_known = false;
+                if !destroy {
+                    if let Some(out) = workspace.outputs.iter().find(|o| &o.name == name) {
+                        let ctx = EvalContext::with_states(
+                            var_defaults.clone(),
+                            Arc::clone(&planner.resource_states),
+                        )
+                        .with_scope(Arc::clone(&planner.scope));
+                        let value = eval_expression(&out.value, &ctx)
+                            .with_context(|| format!("in output \"{name}\""))?;
+                        value_known = !crate::executor::unknown::contains_unknown(&value);
+                    }
+                }
                 outputs.push(PlannedOutput {
                     name: name.clone(),
                     action: ResourceAction::Create,
-                    value_known: false,
+                    value_known,
                 });
             }
         }

@@ -524,6 +524,7 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
                     }
                 }
 
+                let mut failed: Vec<String> = Vec::new();
                 for (source, version_constraint) in providers_to_download.values() {
                     let version = version_constraint.as_deref().unwrap_or(">= 0.0.0");
                     tracing::info!(
@@ -537,7 +538,8 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
                             downloaded += 1;
                         }
                         Err(e) => {
-                            println!("  {} {} — {}", "!".yellow(), source.bold(), e);
+                            println!("  {} {} — {}", "✗".red().bold(), source.bold(), e);
+                            failed.push(source.clone());
                         }
                     }
                 }
@@ -547,6 +549,14 @@ async fn cmd_init(cli: &Cli) -> Result<()> {
                         "{} Downloaded {} provider(s).",
                         "✓".green().bold(),
                         downloaded
+                    );
+                }
+                // A provider that failed verification must fail init, so CI notices.
+                if !failed.is_empty() {
+                    bail!(
+                        "{} provider(s) could not be installed: {}",
+                        failed.len(),
+                        failed.join(", ")
                     );
                 }
             }
