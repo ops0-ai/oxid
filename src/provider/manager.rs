@@ -75,7 +75,7 @@ impl ProviderManager {
 
     /// Connection key: `host/namespace/type[.alias]`, so the same namespace/type from two
     /// registries never shares a running binary and each alias gets its own instance.
-    fn conn_key(&self, instance: &str) -> Result<String> {
+    pub fn instance_key(&self, instance: &str) -> Result<String> {
         let (source, alias) = split_instance(instance);
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let host = match source.split('/').collect::<Vec<_>>()[..] {
@@ -177,7 +177,7 @@ impl ProviderManager {
         version_constraint: &str,
         make_config: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value>,
     ) -> Result<()> {
-        let key = self.conn_key(instance)?;
+        let key = self.instance_key(instance)?;
         if self.connections.read().await.contains_key(&key) {
             return Ok(());
         }
@@ -206,14 +206,25 @@ impl ProviderManager {
         binary: &Path,
     ) -> Result<Arc<ProviderSchema>> {
         let protocol = conn.protocol_version;
-        let known = self
+        let in_memory = self
             .schemas
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(binary)
             .cloned()
-            .filter(|s| s.protocol() == protocol)
-            .or_else(|| load_schema_cache(binary, protocol).map(Arc::new));
+            .filter(|s| s.protocol() == protocol);
+        let known = match in_memory {
+            Some(s) => Some(s),
+            None => {
+                // Reading and decoding megabytes of protobuf: keep it off the async workers
+                let path = binary.to_path_buf();
+                tokio::task::spawn_blocking(move || load_schema_cache(&path, protocol))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            }
+        };
         let schema = match known {
             Some(s) if s.schema_optional() => s,
             _ => {
@@ -241,7 +252,7 @@ impl ProviderManager {
         proposed_new_state: Option<&serde_json::Value>,
         config: &serde_json::Value,
     ) -> Result<super::protocol::PlanResult> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns.get(&key).context(format!(
@@ -264,7 +275,7 @@ impl ProviderManager {
         config: &serde_json::Value,
         planned_private: &[u8],
     ) -> Result<super::protocol::ApplyResult> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -288,7 +299,7 @@ impl ProviderManager {
         type_name: &str,
         current_state: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -305,7 +316,7 @@ impl ProviderManager {
         type_name: &str,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -321,7 +332,7 @@ impl ProviderManager {
         source: &str,
         type_name: &str,
     ) -> Result<Option<Arc<serde_json::Value>>> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -337,7 +348,7 @@ impl ProviderManager {
         source: &str,
         type_name: &str,
     ) -> Result<Option<Arc<serde_json::Value>>> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -361,7 +372,7 @@ impl ProviderManager {
 
     /// Stop a specific provider.
     pub async fn stop_provider(&self, source: &str) -> Result<()> {
-        let key = self.conn_key(source)?;
+        let key = self.instance_key(source)?;
 
         let mut conns = self.connections.write().await;
         if let Some(mut conn) = conns.remove(&key) {

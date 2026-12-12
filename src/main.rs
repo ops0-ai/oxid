@@ -2529,24 +2529,31 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
             .await?;
         // The provider instance comes from the config where the resource is still in it:
         // rows written before aliases were supported store the source without its alias.
-        let config_sources: std::collections::HashMap<String, String> = {
-            let (graph, _) = dag::resource_graph::build_resource_dag(
-                &workspace,
-                &executor::engine::build_provider_map(&workspace),
-                &executor::engine::build_variable_defaults(&workspace)?,
-            )?;
-            graph
-                .node_weights()
-                .filter_map(|n| match n {
-                    dag::resource_graph::DagNode::Resource {
-                        address,
-                        provider_source,
-                        ..
-                    } => Some((address.clone(), provider_source.clone())),
-                    _ => None,
-                })
-                .collect()
-        };
+        // A config the DAG cannot be built from still gets drift from state alone.
+        let config_sources: std::collections::HashMap<String, String> =
+            match executor::engine::build_variable_defaults(&workspace).and_then(|vars| {
+                dag::resource_graph::build_resource_dag(
+                    &workspace,
+                    &executor::engine::build_provider_map(&workspace),
+                    &vars,
+                )
+            }) {
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "Cannot map resources to provider configurations; using the providers stored in state");
+                    Default::default()
+                }
+                Ok((graph, _)) => graph
+                    .node_weights()
+                    .filter_map(|n| match n {
+                        dag::resource_graph::DagNode::Resource {
+                            address,
+                            provider_source,
+                            ..
+                        } => Some((address.clone(), provider_source.clone())),
+                        _ => None,
+                    })
+                    .collect(),
+            };
 
         // Read resources concurrently (at most --parallelism at once), in state order.
         use futures::StreamExt;

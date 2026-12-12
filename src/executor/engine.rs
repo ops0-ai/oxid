@@ -267,7 +267,7 @@ impl ResourceEngine {
             let planner = Arc::clone(&walker_planner);
             Box::pin(async move { planner.run(idx, node).await })
         });
-        DagWalker::new(self.parallelism)
+        let results = DagWalker::new(self.parallelism)
             .walk(
                 &graph,
                 Arc::new(executor),
@@ -277,6 +277,14 @@ impl ResourceEngine {
 
         let order = resource_graph::topological_order(&graph)?;
         let mut errors = std::mem::take(&mut *lock(&planner.errors));
+        // Failures that never reached the planner (a panicking node)
+        for r in results {
+            if let NodeStatus::Failed(msg) = r.status {
+                errors
+                    .entry(r.node_index)
+                    .or_insert_with(|| anyhow::anyhow!("{}: {}", r.address, msg));
+            }
+        }
         if !errors.is_empty() {
             // Report the first failure in dependency order, so the error is deterministic.
             let first = order
@@ -1059,13 +1067,16 @@ impl ResourceEngine {
 
         // (instance source, version constraint, label for errors, user config)
         let mut instances: Vec<(String, String, String, serde_json::Value)> = Vec::new();
+        // Connection keys, so `hashicorp/aws` and `registry.terraform.io/hashicorp/aws` match
+        let mut keys = std::collections::HashSet::new();
+        let pm = &self.provider_manager;
         for provider in &workspace.providers {
             let label = match provider.alias {
                 Some(ref alias) => format!("{}.{}", provider.name, alias),
                 None => provider.name.clone(),
             };
             let instance = instance_source(&provider.source, provider.alias.as_deref());
-            if instances.iter().any(|(i, ..)| *i == instance) {
+            if !keys.insert(pm.instance_key(&instance)?) {
                 anyhow::bail!(
                     "duplicate provider configuration `{}`: give each extra `provider \"{}\"` block a distinct alias",
                     label,
@@ -1117,7 +1128,7 @@ impl ResourceEngine {
                     "the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet"
                 );
             }
-            if instances.iter().any(|(i, ..)| *i == source) {
+            if !keys.insert(pm.instance_key(&source)?) {
                 continue;
             }
             let version = workspace
@@ -1133,7 +1144,6 @@ impl ResourceEngine {
             instances.push((source.clone(), version, source, serde_json::json!({})));
         }
 
-        let pm = &self.provider_manager;
         for (instance, version, label, _) in &instances {
             info!(provider = %label, version = %version, "Initializing provider");
             pm.ensure_provider(split_instance(instance).0, version)
@@ -1185,8 +1195,9 @@ struct NodePlanner {
 impl NodePlanner {
     async fn run(&self, idx: NodeIndex, node: DagNode) -> Result<Option<serde_json::Value>> {
         let skip = self.targets.as_ref().is_some_and(|t| !t.contains(&idx));
-        // After a failure the plan is lost anyway: finish the walk quickly.
-        if skip || !lock(&self.errors).is_empty() {
+        // Every node still plans after a failure (plan is read-only), so the error reported
+        // first in dependency order does not depend on timing.
+        if skip {
             return Ok(None);
         }
         match self.plan_node(&node).await {
