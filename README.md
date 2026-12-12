@@ -177,11 +177,14 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 
 ```bash
 oxid init                              # initialize providers and state
+oxid init -upgrade                     # allow provider versions other than the locked ones
 oxid plan                              # preview changes
 oxid apply                             # apply changes
 oxid destroy                           # tear down infrastructure
 oxid state list                        # list managed resources
 oxid state show <address>              # show resource details
+oxid state unlock <address>            # release a lock left by a crashed run
+oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid query "SQL"                       # query state with SQL
 oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --why     # upstream dependency chain
@@ -202,7 +205,31 @@ export OXID_DATABASE_URL="postgres://user:pass@host:5432/dbname"
 oxid init   # tables created automatically
 ```
 
-Sensitive outputs are AES-256 encrypted at rest via pgcrypto.
+Sensitive outputs are AES-256 encrypted at rest via pgcrypto (installed once per database, in
+the `public` schema; `CREATE EXTENSION pgcrypto WITH SCHEMA public` if oxid's user may not).
+
+`oxid query` runs inside a read-only transaction. On PostgreSQL, also give it a role that can
+read oxid's tables and nothing else, once per schema:
+
+```bash
+oxid state setup-query-role
+```
+
+This creates `oxid_query_reader` (NOLOGIN) with `USAGE` on the oxid schema and `SELECT` on its
+tables, and lets oxid's user switch to it; every query then runs as that role. Without it,
+queries run as oxid's own database user and only a name-based denylist of server functions
+(`pg_terminate_backend`, `pg_read_file`, `set_config`, ...) stands in the way, which is easy to
+get around. Set the role up for any database other people can query through oxid. The SQL, if
+you prefer to run it yourself:
+
+```sql
+CREATE ROLE oxid_query_reader NOLOGIN;
+GRANT oxid_query_reader TO <oxid user>;
+GRANT USAGE ON SCHEMA <schema> TO oxid_query_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA <schema> TO oxid_query_reader;
+```
+
+Re-run it after upgrading oxid, so tables added by new versions are readable.
 
 ## Contributing
 
