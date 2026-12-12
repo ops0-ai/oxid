@@ -17,7 +17,7 @@ Oxid is a standalone infrastructure-as-code engine (Apache-2.0) — an alternati
 - **protoc** (protobuf compiler) — required by `build.rs` for gRPC codegen from `proto/tfplugin5.proto` and `proto/tfplugin6.proto`
 
 ```bash
-mise install                   # Install all tools (rust, protoc, bd, etc.)
+mise install                   # Install all tools (rust, protoc, etc.)
 ```
 
 **Shell setup** — ensure both are in `~/.zshrc`:
@@ -41,8 +41,8 @@ Feature flags: `sqlite` (default), `postgres` (optional, enables sqlx).
 
 ## Standards & Checklists
 
-- **Architecture principles:** `.specledger/memory/constitution.md` — 8 design principles (MVP-first, YAGNI, correctness, compatibility, etc.) consulted during spec/plan phases
-- **Code review checklist:** `.specledger/memory/rust-code-quality-checklist.md` — 42-item Rust-specific checklist (clippy, error handling, async patterns, safety, testing, output conventions)
+- **Architecture principles:** `docs/standards/constitution.md` — 8 design principles (MVP-first, YAGNI, correctness, compatibility, etc.) consulted when writing PRDs and design docs
+- **Code review checklist:** `docs/standards/rust-code-quality-checklist.md` — 42-item Rust-specific checklist (clippy, error handling, async patterns, safety, testing, output conventions)
 
 ## Architecture
 
@@ -96,17 +96,10 @@ All tests are integration tests in `tests/` (no unit tests in `src/`):
 - All state backend operations are async (`#[async_trait]`)
 - Error handling: `anyhow::Result` with `.context()` chains, `thiserror` for custom types
 
-## Issue Tracking
+## Workflow
 
-This project uses **bd (beads)** for issue tracking — not markdown TODOs. See AGENTS.md for workflow. Key commands: `bd ready`, `bd create`, `bd update`, `bd close`, `bd sync`.
+PRD → Design Doc (`docs/design/NNNN-<slug>.md`) → build and test with parallel subagents in git worktrees, each track owning disjoint files. See AGENTS.md for the workflow, review passes and quality gates.
 
 ## Commit Style
 
 Conventional prefixes: `feat:`, `fix:`, `chore:`, `docs:`. Imperative mood, under 72 chars. Mention proto changes, migrations, or new binaries in the body.
-
-## Active Technologies
-- Rust 1.93+ (pinned via mise.toml) + hcl-rs 0.18, serde_json (already in Cargo.toml) (001-tf-json-parsing)
-- N/A (no state changes) (001-tf-json-parsing)
-
-## Recent Changes
-- 001-tf-json-parsing: Added Rust 1.93+ (pinned via mise.toml) + hcl-rs 0.18, serde_json (already in Cargo.toml)

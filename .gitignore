@@ -28,13 +28,6 @@ oxid-infrastructure-as-code/
 
 # Claude Code
 .claude/*
-!.claude/commands/
-.claude/commands/*
-!.claude/commands/specledger*
-!.claude/skills/
-.claude/skills/*
-!.claude/skills/bd-issue-tracking/
-!.claude/skills/specledger-deps/
 claude-code-prompt.md
 
 # Environment

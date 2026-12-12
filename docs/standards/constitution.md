@@ -1,27 +1,3 @@
-<!--
-Sync Impact Report
-- Version change: 0.0.0 → 1.0.0 (initial ratification)
-- Added principles:
-  - I. Shortest Path to MVP
-  - II. Short-Lived Branches
-  - III. YAGNI / Simplicity
-  - IV. Correctness Over Speed
-  - V. Terraform & OpenTofu Compatibility
-  - VI. Validate Before Merge
-  - VII. Separation of Concerns
-  - VIII. DRY / Single Responsibility
-- Added sections:
-  - Scope & Delivery
-  - Quality & Compliance
-  - Governance
-- Templates requiring updates:
-  - .specledger/templates/plan-template.md ✅ aligned (Constitution Check
-    references constitution.md generically)
-  - .specledger/templates/spec-template.md ✅ aligned (no constitution refs)
-  - .specledger/templates/tasks-template.md ✅ aligned (no constitution refs)
-- Follow-up TODOs: none
--->
-
 # Oxid Constitution
 
 ## Core Principles
