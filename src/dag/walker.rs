@@ -36,6 +36,8 @@ pub struct NodeResult {
 pub enum WalkMode {
     Apply,
     Destroy,
+    /// No progress lines: the plan executor prints Terraform-style refresh lines itself.
+    Plan,
 }
 
 /// Message sent back from worker tasks to the walker.
@@ -67,7 +69,10 @@ pub struct DagWalker {
 
 impl DagWalker {
     pub fn new(max_parallelism: usize) -> Self {
-        Self { max_parallelism }
+        Self {
+            // A zero-permit semaphore would never run anything
+            max_parallelism: max_parallelism.max(1),
+        }
     }
 
     /// Walk the DAG, executing nodes via the provided executor function.
@@ -325,7 +330,7 @@ impl DagWalker {
                             let skip_is_output = matches!(graph[skip_idx], DagNode::Output { .. });
                             let reason = format!("Dependency '{}' failed", result.address);
 
-                            if !skip_is_output {
+                            if !skip_is_output && mode != WalkMode::Plan {
                                 resource_completed += 1;
                                 println!(
                                     "{}: {} — {}",
@@ -396,7 +401,7 @@ fn spawn_node(
     };
 
     // Show progress for resources only (not outputs, not unchanged)
-    if !is_output && show_progress {
+    if !is_output && show_progress && mode != WalkMode::Plan {
         // Use the planned action to determine the verb
         let action = changed_addresses
             .as_ref()
@@ -405,6 +410,7 @@ fn spawn_node(
 
         let (verb_progress, verb_past) = match mode {
             WalkMode::Destroy => ("Destroying", "Destruction"),
+            WalkMode::Plan => ("Planning", "Plan"),
             WalkMode::Apply if is_data => ("Reading", "Read"),
             WalkMode::Apply => match action {
                 Some("~") => ("Updating", "Update"),

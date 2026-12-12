@@ -180,6 +180,10 @@ impl ResourceEngine {
     /// When `refresh` is true, reads each resource from the cloud provider (detects drift, slower).
     /// When `refresh` is false, uses cached state from the database (fast).
     /// When `targets` is non-empty, only plan those resources and their transitive dependencies.
+    ///
+    /// Nodes are planned through the DAG walker (`parallelism` at a time); a node starts once
+    /// its dependencies' planned states are in the shared map. Changes are returned in
+    /// topological order whatever the parallelism, and any node failure fails the plan.
     pub async fn plan(
         &self,
         workspace: &WorkspaceConfig,
@@ -197,9 +201,6 @@ impl ResourceEngine {
 
         // Ensure all providers are started and configured
         self.initialize_providers(workspace).await?;
-
-        let pm = Arc::clone(&self.provider_manager);
-        let ws_id = workspace_id.to_string();
 
         // Build target filter: targeted resources + all transitive dependencies
         let target_indices: Option<std::collections::HashSet<petgraph::graph::NodeIndex>> =
@@ -226,37 +227,22 @@ impl ResourceEngine {
                 Some(included)
             };
 
-        // Pre-load existing resource states so cross-resource references resolve during plan
+        // Pre-load existing resource states once: prior states for planning, and the shared
+        // map so cross-resource references resolve.
         let resource_states = Arc::new(DashMap::new());
+        let mut prior_states = HashMap::new();
+        for res in backend
+            .list_resources(
+                workspace_id,
+                &crate::state::models::ResourceFilter::default(),
+            )
+            .await?
         {
-            let existing = backend
-                .list_resources(
-                    &ws_id,
-                    &crate::state::models::ResourceFilter {
-                        resource_type: None,
-                        module_path: None,
-                        status: None,
-                        address_pattern: None,
-                    },
-                )
-                .await?;
-            for res in existing {
-                if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&res.attributes_json) {
-                    resource_states.insert(res.address.clone(), attrs);
-                }
-            }
+            let attrs = serde_json::from_str::<serde_json::Value>(&res.attributes_json)
+                .with_context(|| format!("{}: corrupt state", res.address))?;
+            resource_states.insert(res.address.clone(), attrs.clone());
+            prior_states.insert(res.address, attrs);
         }
-
-        let mut changes = Vec::new();
-        let mut outputs = Vec::new();
-
-        // Count resources for progress (only targeted ones if filtered)
-        let total_resources = graph
-            .node_indices()
-            .filter(|&idx| !matches!(graph[idx], DagNode::Output { .. }))
-            .filter(|idx| target_indices.as_ref().is_none_or(|t| t.contains(idx)))
-            .count();
-        let mut planned_count = 0;
 
         // Fail on cycles or bad references in locals before planning anything
         validate_locals(
@@ -264,346 +250,71 @@ impl ResourceEngine {
                 .with_scope(Arc::clone(&scope)),
         )?;
 
-        // Plan in dependency order so each resource sees its dependencies' planned
-        // state (including unknown computed attributes).
-        for idx in resource_graph::topological_order(&graph)? {
-            // Skip nodes not in target set; for outputs, include only if all
-            // their dependencies (incoming edges) are in the target set.
-            if let Some(ref targets) = target_indices {
-                if matches!(graph[idx], DagNode::Output { .. }) {
-                    let all_deps_included = graph
-                        .neighbors_directed(idx, petgraph::Direction::Incoming)
-                        .all(|dep| targets.contains(&dep));
-                    let has_deps = graph
-                        .neighbors_directed(idx, petgraph::Direction::Incoming)
-                        .next()
-                        .is_some();
-                    if !has_deps || !all_deps_included {
-                        continue;
-                    }
-                } else if !targets.contains(&idx) {
-                    continue;
-                }
+        let planner = Arc::new(NodePlanner {
+            pm: Arc::clone(&self.provider_manager),
+            var_defaults: var_defaults.clone(),
+            scope,
+            resource_states,
+            prior_states,
+            refresh,
+            destroy,
+            targets: target_indices.clone(),
+            changes: Default::default(),
+            errors: Default::default(),
+        });
+        let walker_planner = Arc::clone(&planner);
+        let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
+            let planner = Arc::clone(&walker_planner);
+            Box::pin(async move { planner.run(idx, node).await })
+        });
+        DagWalker::new(self.parallelism)
+            .walk(
+                &graph,
+                Arc::new(executor),
+                crate::dag::walker::WalkMode::Plan,
+            )
+            .await?;
+
+        let order = resource_graph::topological_order(&graph)?;
+        let mut errors = std::mem::take(&mut *lock(&planner.errors));
+        if !errors.is_empty() {
+            // Report the first failure in dependency order, so the error is deterministic.
+            let first = order
+                .iter()
+                .position(|i| errors.contains_key(i))
+                .map(|p| order[p])
+                .context("plan failed")?;
+            let err = errors.remove(&first).context("plan failed")?;
+            if errors.is_empty() {
+                return Err(err);
             }
-            let node = &graph[idx];
-            match node {
-                DagNode::Resource {
-                    address,
-                    resource_type,
-                    provider_source,
-                    config,
-                    index,
-                    ..
-                } => {
-                    planned_count += 1;
-                    let status_msg = if refresh {
-                        "Refreshing state..."
-                    } else {
-                        "Planning..."
-                    };
-                    println!(
-                        "{}: {} [{}/{}]",
-                        address,
-                        status_msg.dimmed(),
-                        planned_count,
-                        total_resources,
-                    );
-
-                    let eval_ctx = EvalContext::with_states(
-                        var_defaults.clone(),
-                        Arc::clone(&resource_states),
-                    )
-                    .with_scope(Arc::clone(&scope))
-                    .with_index(index.as_ref());
-
-                    // Build the proposed config as JSON
-                    let user_config = attributes_to_json(&config.attributes, &eval_ctx)
-                        .with_context(|| format!("{}: invalid configuration", address))?;
-
-                    // Build full config with all schema attributes for msgpack encoding
-                    let config_json = if let Ok(Some(schema)) =
-                        pm.get_resource_schema(provider_source, resource_type).await
-                    {
-                        build_full_resource_config(&user_config, &schema)
-                    } else {
-                        user_config.clone()
-                    };
-
-                    // Check if resource exists in state
-                    let prior_state_raw = backend
-                        .get_resource(&ws_id, address)
-                        .await?
-                        .map(|r| serde_json::from_str::<serde_json::Value>(&r.attributes_json))
-                        .transpose()?;
-
-                    // Pad prior_state with all schema attributes (provider requires all keys)
-                    let prior_state_padded = if let Some(ref prior) = prior_state_raw {
-                        if let Ok(Some(ref schema)) =
-                            pm.get_resource_schema(provider_source, resource_type).await
-                        {
-                            Some(build_full_resource_config(prior, schema))
-                        } else {
-                            prior_state_raw.clone()
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Refresh: call ReadResource to get actual cloud state.
-                    // Plan never writes state.
-                    let prior_state = if refresh {
-                        if let Some(ref padded) = prior_state_padded {
-                            match pm
-                                .read_resource(provider_source, resource_type, padded)
-                                .await
-                                .with_context(|| format!("{}: refreshing state failed", address))?
-                            {
-                                Some(refreshed) => {
-                                    resource_states.insert(address.clone(), refreshed.clone());
-                                    Some(refreshed)
-                                }
-                                None => {
-                                    // Gone outside oxid: plan a create; apply's create
-                                    // path overwrites the stale state row.
-                                    info!(address = %address, "Resource no longer exists, planning create");
-                                    resource_states.remove(address);
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        // --refresh=false: use cached state from DB directly
-                        if let Some(ref padded) = prior_state_padded {
-                            resource_states.insert(address.clone(), padded.clone());
-                        }
-                        prior_state_padded.clone()
-                    };
-
-                    // In destroy mode, propose null (delete) for resources that exist;
-                    // skip resources that don't exist in state.
-                    if destroy && prior_state.is_none() {
+            return Err(err.context(format!(
+                "plan failed ({} more resource(s) failed too)",
+                errors.len()
+            )));
+        }
+        let mut planned = std::mem::take(&mut *lock(&planner.changes));
+        let mut changes = Vec::new();
+        let mut outputs = Vec::new();
+        for idx in order {
+            if let Some(change) = planned.remove(&idx) {
+                changes.push(change);
+            }
+            // Outputs are listed when all their dependencies are targeted.
+            if let DagNode::Output { ref name, .. } = graph[idx] {
+                if let Some(ref targets) = target_indices {
+                    let mut deps = graph
+                        .neighbors_directed(idx, petgraph::Direction::Incoming)
+                        .peekable();
+                    if deps.peek().is_none() || !deps.all(|dep| targets.contains(&dep)) {
                         continue;
                     }
-                    let proposed_new = if destroy {
-                        None
-                    } else {
-                        Some(match prior_state {
-                            Some(ref prior) => proposed_state(
-                                pm.get_resource_schema(provider_source, resource_type)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .as_ref(),
-                                prior,
-                                &config_json,
-                                &config.lifecycle.ignore_changes,
-                            ),
-                            None => config_json.clone(),
-                        })
-                    };
-
-                    let plan_result = pm
-                        .plan_resource(
-                            provider_source,
-                            resource_type,
-                            prior_state.as_ref(),
-                            proposed_new.as_ref(),
-                            &config_json,
-                        )
-                        .await
-                        .with_context(|| {
-                            format!("{}: provider failed to plan the change", address)
-                        })?;
-
-                    let action = if destroy && prior_state.is_some() {
-                        ResourceAction::Delete
-                    } else {
-                        determine_action(
-                            prior_state.as_ref(),
-                            plan_result.planned_state.as_ref(),
-                            &plan_result.requires_replace,
-                        )
-                    };
-                    check_prevent_destroy(address, &action, &config.lifecycle)?;
-
-                    // A replacement is a new object: plan it as a create so computed
-                    // attributes (e.g. id) are unknown, not the old object's values.
-                    let mut plan_result = plan_result;
-                    if action == ResourceAction::Replace {
-                        plan_result.planned_state = pm
-                            .plan_resource(
-                                provider_source,
-                                resource_type,
-                                None,
-                                Some(&config_json),
-                                &config_json,
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("{}: provider failed to plan the replacement", address)
-                            })?
-                            .planned_state;
-                    }
-
-                    // Dependents planned later see this resource's planned values
-                    if !destroy {
-                        if let Some(ref planned) = plan_result.planned_state {
-                            resource_states.insert(address.clone(), planned.clone());
-                        }
-                    }
-
-                    changes.push(PlannedChange {
-                        address: address.clone(),
-                        action,
-                        resource_type: resource_type.clone(),
-                        provider_source: provider_source.clone(),
-                        planned_state: plan_result.planned_state,
-                        prior_state,
-                        user_config: Some(user_config),
-                        requires_replace: plan_result.requires_replace,
-                        planned_private: plan_result.planned_private,
-                        index: resource_index_to_json(index.as_ref()),
-                    });
                 }
-                DagNode::DataSource {
-                    address,
-                    resource_type,
-                    provider_source,
-                    config,
-                    index,
-                    ..
-                } => {
-                    planned_count += 1;
-
-                    // --refresh=false: skip data source cloud reads, use cached state
-                    if !refresh {
-                        // Check if we already have cached state for this data source
-                        if let Some(cached) = resource_states.get(address) {
-                            println!(
-                                "{}: {} [{}/{}]",
-                                address,
-                                "Using cached state".dimmed(),
-                                planned_count,
-                                total_resources,
-                            );
-                            changes.push(PlannedChange {
-                                address: address.clone(),
-                                action: ResourceAction::Read,
-                                resource_type: resource_type.clone(),
-                                provider_source: provider_source.clone(),
-                                planned_state: Some(cached.clone()),
-                                prior_state: None,
-                                user_config: None,
-                                requires_replace: vec![],
-                                planned_private: vec![],
-                                index: resource_index_to_json(index.as_ref()),
-                            });
-                        } else {
-                            println!(
-                                "{}: {} [{}/{}]",
-                                address,
-                                "Skipped (no cached state, use --refresh to read)".dimmed(),
-                                planned_count,
-                                total_resources,
-                            );
-                        }
-                        continue;
-                    }
-
-                    let ds_eval_ctx = EvalContext::with_states(
-                        var_defaults.clone(),
-                        Arc::clone(&resource_states),
-                    )
-                    .with_scope(Arc::clone(&scope))
-                    .with_index(index.as_ref());
-                    let user_config = attributes_to_json(&config.attributes, &ds_eval_ctx)
-                        .with_context(|| format!("{}: invalid configuration", address))?;
-
-                    // Config depends on values known only after apply: read during apply
-                    if contains_unknown(&user_config) {
-                        println!(
-                            "{}: {} [{}/{}]",
-                            address,
-                            "Will be read during apply (config depends on unknown values)".dimmed(),
-                            planned_count,
-                            total_resources,
-                        );
-                        resource_states.remove(address);
-                        changes.push(PlannedChange {
-                            address: address.clone(),
-                            action: ResourceAction::Read,
-                            resource_type: resource_type.clone(),
-                            provider_source: provider_source.clone(),
-                            planned_state: None,
-                            prior_state: None,
-                            user_config: Some(user_config),
-                            requires_replace: vec![],
-                            planned_private: vec![],
-                            index: resource_index_to_json(index.as_ref()),
-                        });
-                        continue;
-                    }
-
-                    println!(
-                        "{}: {} [{}/{}]",
-                        address,
-                        "Reading...".cyan(),
-                        planned_count,
-                        total_resources,
-                    );
-
-                    // Build full config with all schema attributes
-                    let config_json = if let Ok(Some(schema)) = pm
-                        .get_data_source_schema(provider_source, resource_type)
-                        .await
-                    {
-                        build_full_resource_config(&user_config, &schema)
-                    } else {
-                        user_config.clone()
-                    };
-
-                    let read_start = std::time::Instant::now();
-                    let data_state = pm
-                        .read_data_source(provider_source, resource_type, &config_json)
-                        .await
-                        .with_context(|| format!("{}: reading data source failed", address))?;
-                    let elapsed = read_start.elapsed().as_secs();
-                    let id_str = data_state
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(|id| format!(" [id={}]", id))
-                        .unwrap_or_default();
-                    println!(
-                        "{}: {} after {}s{}",
-                        address,
-                        "Read complete".green(),
-                        elapsed,
-                        id_str,
-                    );
-                    resource_states.insert(address.clone(), data_state.clone());
-
-                    changes.push(PlannedChange {
-                        address: address.clone(),
-                        action: ResourceAction::Read,
-                        resource_type: resource_type.clone(),
-                        provider_source: provider_source.clone(),
-                        planned_state: Some(data_state),
-                        prior_state: None,
-                        user_config: Some(user_config),
-                        requires_replace: vec![],
-                        planned_private: vec![],
-                        index: resource_index_to_json(index.as_ref()),
-                    });
-                }
-                DagNode::Output { ref name, .. } => {
-                    outputs.push(PlannedOutput {
-                        name: name.clone(),
-                        action: ResourceAction::Create,
-                        value_known: false,
-                    });
-                }
+                outputs.push(PlannedOutput {
+                    name: name.clone(),
+                    action: ResourceAction::Create,
+                    value_known: false,
+                });
             }
         }
 
@@ -622,26 +333,12 @@ impl ResourceEngine {
             }
         }
 
-        let creates = changes
-            .iter()
-            .filter(|c| c.action == ResourceAction::Create)
-            .count();
-        let updates = changes
-            .iter()
-            .filter(|c| c.action == ResourceAction::Update)
-            .count();
-        let deletes = changes
-            .iter()
-            .filter(|c| c.action == ResourceAction::Delete)
-            .count();
-        let replaces = changes
-            .iter()
-            .filter(|c| c.action == ResourceAction::Replace)
-            .count();
-        let no_ops = changes
-            .iter()
-            .filter(|c| c.action == ResourceAction::NoOp)
-            .count();
+        let count = |action: ResourceAction| changes.iter().filter(|c| c.action == action).count();
+        let creates = count(ResourceAction::Create);
+        let updates = count(ResourceAction::Update);
+        let deletes = count(ResourceAction::Delete);
+        let replaces = count(ResourceAction::Replace);
+        let no_ops = count(ResourceAction::NoOp);
 
         // Build variables map from workspace config (resolved defaults)
         let mut variables = std::collections::HashMap::new();
@@ -700,6 +397,22 @@ impl ResourceEngine {
         // As each resource completes, its new state is inserted here so dependents can
         // resolve references like `aws_s3_bucket.public_scripts.id`.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
+        // Stored states, read once (the run holds locks on everything it changes).
+        let stored_states: Arc<HashMap<String, serde_json::Value>> = Arc::new(
+            backend
+                .list_resources(
+                    workspace_id,
+                    &crate::state::models::ResourceFilter::default(),
+                )
+                .await?
+                .into_iter()
+                .map(|r| {
+                    let attrs = serde_json::from_str(&r.attributes_json)
+                        .with_context(|| format!("{}: corrupt state", r.address))?;
+                    Ok((r.address, attrs))
+                })
+                .collect::<Result<_>>()?,
+        );
 
         // Build a map of addresses that have actual changes (non-NoOp) with their action
         let changed_addresses: Arc<std::collections::HashMap<String, String>> = Arc::new(
@@ -722,6 +435,7 @@ impl ResourceEngine {
             let var_defaults = var_defaults.clone();
             let scope = Arc::clone(&scope);
             let changed_addresses = Arc::clone(&changed_addresses);
+            let stored_states = Arc::clone(&stored_states);
 
             Box::pin(async move {
                 match node {
@@ -741,9 +455,7 @@ impl ResourceEngine {
                         .with_index(index.as_ref());
                         // Skip unchanged resources — just load their state for dependents
                         let Some(planned_action) = changed_addresses.get(address) else {
-                            if let Some(existing) = backend.get_resource(&ws_id, address).await? {
-                                let state: serde_json::Value =
-                                    serde_json::from_str(&existing.attributes_json)?;
+                            if let Some(state) = stored_states.get(address).cloned() {
                                 resource_states.insert(address.clone(), state.clone());
                                 debug!(
                                     event = "resource.skip",
@@ -762,50 +474,30 @@ impl ResourceEngine {
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
 
-                        // Build full config with all schema attributes for msgpack encoding
-                        let config_json = if let Ok(Some(schema)) =
-                            pm.get_resource_schema(provider_source, resource_type).await
-                        {
-                            build_full_resource_config(&user_config, &schema)
-                        } else {
-                            user_config
+                        // Pad config and prior state with all schema attributes (cty msgpack
+                        // needs every key)
+                        let schema = pm
+                            .get_resource_schema(provider_source, resource_type)
+                            .await
+                            .ok()
+                            .flatten();
+                        let pad = |v: &serde_json::Value| match schema {
+                            Some(ref s) => build_full_resource_config(v, s),
+                            None => v.clone(),
                         };
+                        let config_json = pad(&user_config);
 
-                        // Get prior state from database. A planned create ignores any
-                        // stale row (the object vanished during refresh); the upsert
-                        // below overwrites it.
-                        let prior_state_raw = if planned_action == "+" {
+                        // A planned create ignores any stale row (the object vanished
+                        // during refresh); the upsert below overwrites it.
+                        let prior_state = if planned_action == "+" {
                             None
                         } else {
-                            backend
-                                .get_resource(&ws_id, address)
-                                .await?
-                                .map(|r| {
-                                    serde_json::from_str::<serde_json::Value>(&r.attributes_json)
-                                })
-                                .transpose()?
-                        };
-
-                        // Pad prior_state with all schema attributes (provider requires all keys)
-                        let prior_state = if let Some(ref prior) = prior_state_raw {
-                            if let Ok(Some(ref schema)) =
-                                pm.get_resource_schema(provider_source, resource_type).await
-                            {
-                                Some(build_full_resource_config(prior, schema))
-                            } else {
-                                prior_state_raw.clone()
-                            }
-                        } else {
-                            None
+                            stored_states.get(address).map(pad)
                         };
 
                         let proposed = match prior_state {
                             Some(ref prior) => proposed_state(
-                                pm.get_resource_schema(provider_source, resource_type)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .as_ref(),
+                                schema.as_deref(),
                                 prior,
                                 &config_json,
                                 &config.lifecycle.ignore_changes,
@@ -1151,9 +843,9 @@ impl ResourceEngine {
             )
             .await?
         {
-            if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&res.attributes_json) {
-                resource_states.insert(res.address.clone(), attrs);
-            }
+            let attrs = serde_json::from_str::<serde_json::Value>(&res.attributes_json)
+                .with_context(|| format!("{}: corrupt state", res.address))?;
+            resource_states.insert(res.address, attrs);
         }
         for idx in graph.node_indices() {
             if let DagNode::Resource {
@@ -1210,16 +902,12 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
+                        // Current state, as loaded under the workspace lock
+                        let current_state_raw = resource_states.get(address).map(|s| s.clone());
                         let eval_ctx =
                             EvalContext::with_states(var_defaults.clone(), resource_states)
                                 .with_scope(scope)
                                 .with_index(index.as_ref());
-                        // Get current state
-                        let current_state_raw = backend
-                            .get_resource(&ws_id, address)
-                            .await?
-                            .map(|r| serde_json::from_str::<serde_json::Value>(&r.attributes_json))
-                            .transpose()?;
 
                         if current_state_raw.is_none() {
                             debug!(address = %address, "Resource not in state, skipping destroy");
@@ -1356,74 +1044,81 @@ impl ResourceEngine {
         })
     }
 
-    /// Initialize all providers referenced in the workspace.
+    /// Start and configure every provider instance the workspace uses: one per `provider`
+    /// block (aliases included) plus an unconfigured one for providers used without a block.
+    /// Binaries are installed one at a time (shared cache and lock file); instances then
+    /// start, load schemas and configure concurrently.
     pub async fn initialize_providers(&self, workspace: &WorkspaceConfig) -> Result<()> {
+        use crate::provider::manager::{instance_source, split_instance};
+        use futures::{StreamExt, TryStreamExt};
+
         // Build variable defaults map for resolving var.xxx / local.xxx references
         let var_defaults = build_variable_defaults(workspace)?;
         let ctx = EvalContext::plan_only(var_defaults)
             .with_scope(Arc::new(EvalScope::from_workspace(workspace)));
 
+        // (instance source, version constraint, label for errors, user config)
+        let mut instances: Vec<(String, String, String, serde_json::Value)> = Vec::new();
         for provider in &workspace.providers {
-            let version = provider.version_constraint.as_deref().unwrap_or(">= 0.0.0");
-
-            info!(
-                provider = %provider.source,
-                version = %version,
-                "Initializing provider"
-            );
-
-            self.provider_manager
-                .get_connection(&provider.source, version)
-                .await
-                .context(format!("Failed to initialize provider {}", provider.source))?;
-
-            // Get schema so we know all provider config attributes (required for cty msgpack)
-            let schema = self
-                .provider_manager
-                .get_schema(&provider.source, version)
-                .await
-                .context(format!(
-                    "Failed to get schema for provider {}",
-                    provider.source
-                ))?;
-
-            // Build full provider config with all attributes (unset ones as null)
-            let user_config = attributes_to_json(&provider.config, &ctx).with_context(|| {
-                format!("provider \"{}\": invalid configuration", provider.name)
-            })?;
-            let full_config =
-                build_full_provider_config(&user_config, &schema).with_context(|| {
-                    format!("provider \"{}\": invalid configuration", provider.name)
-                })?;
-            info!(
-                "Configuring provider with {} attributes",
-                full_config.as_object().map(|m| m.len()).unwrap_or(0)
-            );
-
-            self.provider_manager
-                .configure_provider(&provider.source, &full_config)
-                .await
-                .context(format!("Failed to configure provider {}", provider.source))?;
+            let label = match provider.alias {
+                Some(ref alias) => format!("{}.{}", provider.name, alias),
+                None => provider.name.clone(),
+            };
+            let instance = instance_source(&provider.source, provider.alias.as_deref());
+            if instances.iter().any(|(i, ..)| *i == instance) {
+                anyhow::bail!(
+                    "duplicate provider configuration `{}`: give each extra `provider \"{}\"` block a distinct alias",
+                    label,
+                    provider.name
+                );
+            }
+            let user_config = attributes_to_json(&provider.config, &ctx)
+                .with_context(|| format!("provider \"{}\": invalid configuration", label))?;
+            let version = provider
+                .version_constraint
+                .clone()
+                .unwrap_or_else(|| ">= 0.0.0".to_string());
+            instances.push((instance, version, label, user_config));
         }
 
-        // Providers used by resources but without a `provider` block get an empty config
+        // Providers used by resources but without a `provider` block get an empty config;
+        // an alias must have its block.
         let provider_map = build_provider_map(workspace);
-        let mut implicit: Vec<String> = Vec::new();
         for r in workspace.resources.iter().chain(&workspace.data_sources) {
             let local_name = resource_graph::provider_local_name(r);
-            if workspace.providers.iter().any(|p| p.name == local_name) {
+            if let Some((_, alias)) = r.provider_ref.as_deref().and_then(|p| p.split_once('.')) {
+                if !workspace
+                    .providers
+                    .iter()
+                    .any(|p| p.name == local_name && p.alias.as_deref() == Some(alias))
+                {
+                    anyhow::bail!(
+                        "{}.{}: provider `{}.{}` is not configured; add a `provider \"{}\"` block with `alias = \"{}\"`",
+                        r.resource_type,
+                        r.name,
+                        local_name,
+                        alias,
+                        local_name,
+                        alias
+                    );
+                }
+                continue;
+            }
+            if workspace
+                .providers
+                .iter()
+                .any(|p| p.name == local_name && p.alias.is_none())
+            {
                 continue;
             }
             let source = resource_graph::resolve_provider_source(r, &provider_map);
-            if !implicit.contains(&source) {
-                implicit.push(source);
-            }
-        }
-        for source in implicit {
             if source == "hashicorp/terraform" {
                 anyhow::bail!(
                     "the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet"
                 );
+            }
+            if instances.iter().any(|(i, ..)| *i == source) {
+                continue;
             }
             let version = workspace
                 .terraform_settings
@@ -1435,29 +1130,319 @@ impl ResourceEngine {
                         .and_then(|r| r.version.clone())
                 })
                 .unwrap_or_else(|| ">= 0.0.0".to_string());
-            info!(provider = %source, version = %version, "Initializing provider (no provider block)");
-            self.provider_manager
-                .get_connection(&source, &version)
-                .await
-                .context(format!("Failed to initialize provider {}", source))?;
-            let schema = self
-                .provider_manager
-                .get_schema(&source, &version)
-                .await
-                .context(format!("Failed to get schema for provider {}", source))?;
-            let full_config = build_full_provider_config(&serde_json::json!({}), &schema)?;
-            self.provider_manager
-                .configure_provider(&source, &full_config)
-                .await
-                .context(format!("Failed to configure provider {}", source))?;
+            instances.push((source.clone(), version, source, serde_json::json!({})));
         }
 
+        let pm = &self.provider_manager;
+        for (instance, version, label, _) in &instances {
+            info!(provider = %label, version = %version, "Initializing provider");
+            pm.ensure_provider(split_instance(instance).0, version)
+                .await
+                .with_context(|| format!("Failed to initialize provider {}", label))?;
+        }
+        futures::stream::iter(&instances)
+            .map(|(instance, version, label, user_config)| async move {
+                pm.start_provider(instance, version, |schema| {
+                    build_full_provider_config(user_config, schema)
+                        .with_context(|| format!("provider \"{}\": invalid configuration", label))
+                })
+                .await
+                .with_context(|| format!("Failed to initialize provider {}", label))
+            })
+            .buffer_unordered(self.parallelism.max(1))
+            .try_collect::<Vec<()>>()
+            .await?;
         Ok(())
     }
 
     /// Stop all running providers.
     pub async fn shutdown(&self) -> Result<()> {
         self.provider_manager.stop_all().await
+    }
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Plans one DAG node at a time for the walker; shared by all plan tasks.
+struct NodePlanner {
+    pm: Arc<ProviderManager>,
+    var_defaults: HashMap<String, serde_json::Value>,
+    scope: Arc<EvalScope>,
+    /// Prior states, then planned states as nodes finish (read by dependents).
+    resource_states: Arc<DashMap<String, serde_json::Value>>,
+    /// Stored states, as loaded at the start of the plan.
+    prior_states: HashMap<String, serde_json::Value>,
+    refresh: bool,
+    destroy: bool,
+    targets: Option<std::collections::HashSet<NodeIndex>>,
+    changes: std::sync::Mutex<HashMap<NodeIndex, PlannedChange>>,
+    errors: std::sync::Mutex<HashMap<NodeIndex, anyhow::Error>>,
+}
+
+impl NodePlanner {
+    async fn run(&self, idx: NodeIndex, node: DagNode) -> Result<Option<serde_json::Value>> {
+        let skip = self.targets.as_ref().is_some_and(|t| !t.contains(&idx));
+        // After a failure the plan is lost anyway: finish the walk quickly.
+        if skip || !lock(&self.errors).is_empty() {
+            return Ok(None);
+        }
+        match self.plan_node(&node).await {
+            Ok(change) => {
+                if let Some(change) = change {
+                    lock(&self.changes).insert(idx, change);
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                let msg = format!("{:#}", e);
+                lock(&self.errors).insert(idx, e);
+                Err(anyhow::anyhow!(msg))
+            }
+        }
+    }
+
+    fn eval_ctx(&self, index: Option<&crate::config::types::ResourceIndex>) -> EvalContext {
+        EvalContext::with_states(self.var_defaults.clone(), Arc::clone(&self.resource_states))
+            .with_scope(Arc::clone(&self.scope))
+            .with_index(index)
+    }
+
+    async fn plan_node(&self, node: &DagNode) -> Result<Option<PlannedChange>> {
+        let pm = &self.pm;
+        let resource_states = &self.resource_states;
+        match node {
+            DagNode::Resource {
+                address,
+                resource_type,
+                provider_source,
+                config,
+                index,
+                ..
+            } => {
+                let eval_ctx = self.eval_ctx(index.as_ref());
+
+                // Build the proposed config as JSON
+                let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                    .with_context(|| format!("{}: invalid configuration", address))?;
+
+                // Pad configs and states with all schema attributes (cty msgpack needs every key)
+                let schema = pm
+                    .get_resource_schema(provider_source, resource_type)
+                    .await
+                    .ok()
+                    .flatten();
+                let pad = |v: &serde_json::Value| match schema {
+                    Some(ref s) => build_full_resource_config(v, s),
+                    None => v.clone(),
+                };
+                let config_json = pad(&user_config);
+                let prior_state_padded = self.prior_states.get(address).map(pad);
+
+                // Refresh: call ReadResource to get actual cloud state.
+                // Plan never writes state.
+                let prior_state = match prior_state_padded {
+                    Some(padded) if self.refresh => {
+                        let id = padded
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|id| format!(" [id={}]", id))
+                            .unwrap_or_default();
+                        println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
+                        match pm
+                            .read_resource(provider_source, resource_type, &padded)
+                            .await
+                            .with_context(|| format!("{}: refreshing state failed", address))?
+                        {
+                            Some(refreshed) => {
+                                resource_states.insert(address.clone(), refreshed.clone());
+                                Some(refreshed)
+                            }
+                            None => {
+                                // Gone outside oxid: plan a create; apply's create
+                                // path overwrites the stale state row.
+                                info!(address = %address, "Resource no longer exists, planning create");
+                                resource_states.remove(address);
+                                None
+                            }
+                        }
+                    }
+                    Some(padded) => {
+                        // --refresh=false: use cached state from DB directly
+                        resource_states.insert(address.clone(), padded.clone());
+                        Some(padded)
+                    }
+                    None => None,
+                };
+
+                // In destroy mode, propose null (delete) for resources that exist;
+                // skip resources that don't exist in state.
+                if self.destroy && prior_state.is_none() {
+                    return Ok(None);
+                }
+                let proposed_new = if self.destroy {
+                    None
+                } else {
+                    Some(match prior_state {
+                        Some(ref prior) => proposed_state(
+                            schema.as_deref(),
+                            prior,
+                            &config_json,
+                            &config.lifecycle.ignore_changes,
+                        ),
+                        None => config_json.clone(),
+                    })
+                };
+
+                let mut plan_result = pm
+                    .plan_resource(
+                        provider_source,
+                        resource_type,
+                        prior_state.as_ref(),
+                        proposed_new.as_ref(),
+                        &config_json,
+                    )
+                    .await
+                    .with_context(|| format!("{}: provider failed to plan the change", address))?;
+
+                let action = if self.destroy {
+                    ResourceAction::Delete
+                } else {
+                    determine_action(
+                        prior_state.as_ref(),
+                        plan_result.planned_state.as_ref(),
+                        &plan_result.requires_replace,
+                    )
+                };
+                check_prevent_destroy(address, &action, &config.lifecycle)?;
+
+                // A replacement is a new object: plan it as a create so computed
+                // attributes (e.g. id) are unknown, not the old object's values.
+                if action == ResourceAction::Replace {
+                    plan_result.planned_state = pm
+                        .plan_resource(
+                            provider_source,
+                            resource_type,
+                            None,
+                            Some(&config_json),
+                            &config_json,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("{}: provider failed to plan the replacement", address)
+                        })?
+                        .planned_state;
+                }
+
+                // Dependents planned later see this resource's planned values
+                if !self.destroy {
+                    if let Some(ref planned) = plan_result.planned_state {
+                        resource_states.insert(address.clone(), planned.clone());
+                    }
+                }
+
+                Ok(Some(PlannedChange {
+                    address: address.clone(),
+                    action,
+                    resource_type: resource_type.clone(),
+                    provider_source: provider_source.clone(),
+                    planned_state: plan_result.planned_state,
+                    prior_state,
+                    user_config: Some(user_config),
+                    requires_replace: plan_result.requires_replace,
+                    planned_private: plan_result.planned_private,
+                    index: resource_index_to_json(index.as_ref()),
+                }))
+            }
+            DagNode::DataSource {
+                address,
+                resource_type,
+                provider_source,
+                config,
+                index,
+                ..
+            } => {
+                let read_change = |planned_state, user_config| PlannedChange {
+                    address: address.clone(),
+                    action: ResourceAction::Read,
+                    resource_type: resource_type.clone(),
+                    provider_source: provider_source.clone(),
+                    planned_state,
+                    prior_state: None,
+                    user_config,
+                    requires_replace: vec![],
+                    planned_private: vec![],
+                    index: resource_index_to_json(index.as_ref()),
+                };
+
+                // --refresh=false: skip data source cloud reads, use cached state
+                if !self.refresh {
+                    let cached = resource_states.get(address).map(|c| c.clone());
+                    return Ok(match cached {
+                        Some(cached) => {
+                            println!("{}: {}", address, "Using cached state".dimmed());
+                            Some(read_change(Some(cached), None))
+                        }
+                        None => {
+                            println!(
+                                "{}: {}",
+                                address,
+                                "Skipped (no cached state, use --refresh to read)".dimmed()
+                            );
+                            None
+                        }
+                    });
+                }
+
+                let user_config =
+                    attributes_to_json(&config.attributes, &self.eval_ctx(index.as_ref()))
+                        .with_context(|| format!("{}: invalid configuration", address))?;
+
+                // Config depends on values known only after apply: read during apply
+                if contains_unknown(&user_config) {
+                    println!(
+                        "{}: {}",
+                        address,
+                        "Will be read during apply (config depends on unknown values)".dimmed(),
+                    );
+                    resource_states.remove(address);
+                    return Ok(Some(read_change(None, Some(user_config))));
+                }
+
+                println!("{}: {}", address, "Reading...".cyan());
+
+                // Build full config with all schema attributes
+                let config_json = match pm
+                    .get_data_source_schema(provider_source, resource_type)
+                    .await
+                {
+                    Ok(Some(schema)) => build_full_resource_config(&user_config, &schema),
+                    _ => user_config.clone(),
+                };
+
+                let read_start = std::time::Instant::now();
+                let data_state = pm
+                    .read_data_source(provider_source, resource_type, &config_json)
+                    .await
+                    .with_context(|| format!("{}: reading data source failed", address))?;
+                let id_str = data_state
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| format!(" [id={}]", id))
+                    .unwrap_or_default();
+                println!(
+                    "{}: {} after {}s{}",
+                    address,
+                    "Read complete".green(),
+                    read_start.elapsed().as_secs(),
+                    id_str,
+                );
+                resource_states.insert(address.clone(), data_state.clone());
+                Ok(Some(read_change(Some(data_state), Some(user_config))))
+            }
+            DagNode::Output { .. } => Ok(None),
+        }
     }
 }
 

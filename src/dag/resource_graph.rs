@@ -602,17 +602,22 @@ pub fn provider_local_name(resource: &ResourceConfig) -> &str {
     }
 }
 
+/// The provider instance a resource uses: its source, plus `.alias` for `provider = aws.west`
+/// (see [`crate::provider::manager::instance_source`]).
 pub fn resolve_provider_source(
     resource: &ResourceConfig,
     provider_map: &HashMap<String, String>,
 ) -> String {
     if let Some(ref provider_ref) = resource.provider_ref {
-        // Strip alias: "aws.west" → "aws"
-        let base = provider_ref.split('.').next().unwrap_or(provider_ref);
-        provider_map
+        let (base, alias) = match provider_ref.split_once('.') {
+            Some((base, alias)) => (base, Some(alias)),
+            None => (provider_ref.as_str(), None),
+        };
+        let source = provider_map
             .get(base)
             .cloned()
-            .unwrap_or_else(|| format!("hashicorp/{}", base))
+            .unwrap_or_else(|| format!("hashicorp/{}", base));
+        crate::provider::manager::instance_source(&source, alias)
     } else {
         // Derive from resource type: "aws_vpc" → "aws"
         let prefix = resource

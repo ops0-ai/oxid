@@ -1,24 +1,49 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, info};
+use tokio::sync::RwLock;
+use tracing::{debug, info, warn};
 
-use super::cache::ProviderCache;
-use super::protocol::ProviderConnection;
+use super::cache::{ProviderCache, VERIFIED_MARKER};
+use super::protocol::{ProviderConnection, ProviderSchema};
 use super::registry::RegistryClient;
+use super::ProtocolVersion;
+
+/// Bump when the on-disk schema cache layout changes.
+const SCHEMA_CACHE_FORMAT: u32 = 1;
+
+/// The provider instance a resource uses: `source` for the default configuration,
+/// `source.alias` for an aliased one (`hashicorp/aws.west`).
+pub fn instance_source(source: &str, alias: Option<&str>) -> String {
+    match alias {
+        Some(alias) => format!("{}.{}", source, alias),
+        None => source.to_string(),
+    }
+}
+
+/// Split an instance source into the registry source and the alias (provider types
+/// cannot contain dots, so a dot in the last segment starts the alias).
+pub fn split_instance(instance: &str) -> (&str, Option<&str>) {
+    let type_start = instance.rfind('/').map_or(0, |i| i + 1);
+    match instance[type_start..].find('.') {
+        Some(dot) => (
+            &instance[..type_start + dot],
+            Some(&instance[type_start + dot + 1..]),
+        ),
+        None => (instance, None),
+    }
+}
 
 /// Manages provider lifecycles: discovery, download, startup, and connection pooling.
 pub struct ProviderManager {
     cache: ProviderCache,
     registry: RegistryClient,
-    /// Running provider connections keyed by "namespace/type".
-    /// Uses RwLock: gRPC calls take read lock (concurrent), startup/configure take write lock.
+    /// Running, configured provider instances keyed by `host/namespace/type[.alias]`.
     connections: Arc<RwLock<HashMap<String, ProviderConnection>>>,
-    /// Cached schemas keyed by "namespace/type".
-    schemas: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    /// Schemas by provider binary, shared by all instances (aliases) of that binary.
+    schemas: std::sync::Mutex<HashMap<PathBuf, Arc<ProviderSchema>>>,
 }
 
 impl ProviderManager {
@@ -27,7 +52,7 @@ impl ProviderManager {
             cache: ProviderCache::new(cache_dir),
             registry: RegistryClient::new(),
             connections: Arc::new(RwLock::new(HashMap::new())),
-            schemas: Arc::new(Mutex::new(HashMap::new())),
+            schemas: Default::default(),
         }
     }
 
@@ -37,19 +62,30 @@ impl ProviderManager {
             cache: ProviderCache::new(cache_dir).for_host(registry.host()),
             registry,
             connections: Arc::new(RwLock::new(HashMap::new())),
-            schemas: Arc::new(Mutex::new(HashMap::new())),
+            schemas: Default::default(),
         }
     }
 
-    /// Connection / schema key: `host/namespace/type`, so the same namespace/type from two
-    /// registries never shares a running binary.
-    fn conn_key(&self, source: &str) -> Result<String> {
+    /// Use a lock file other than `./.terraform.lock.hcl` for the default registry.
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.cache = self.cache.with_lock_file(path.clone());
+        self.registry = self.registry.with_lock_file(path);
+        self
+    }
+
+    /// Connection key: `host/namespace/type[.alias]`, so the same namespace/type from two
+    /// registries never shares a running binary and each alias gets its own instance.
+    fn conn_key(&self, instance: &str) -> Result<String> {
+        let (source, alias) = split_instance(instance);
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let host = match source.split('/').collect::<Vec<_>>()[..] {
             [host, _, _] => host,
             _ => self.registry.host(),
         };
-        Ok(format!("{}/{}/{}", host, namespace, provider_type).to_ascii_lowercase())
+        Ok(
+            instance_source(&format!("{}/{}/{}", host, namespace, provider_type), alias)
+                .to_ascii_lowercase(),
+        )
     }
 
     /// Ensure a provider is available (downloaded + cached).
@@ -133,63 +169,67 @@ impl ProviderManager {
         Ok(binary_path)
     }
 
-    /// Get or start a provider connection. Reuses existing connections.
-    pub async fn get_connection(&self, source: &str, version_constraint: &str) -> Result<()> {
-        let key = self.conn_key(source)?;
-
-        // Check with read lock first (fast path)
-        {
-            let conns = self.connections.read().await;
-            if conns.contains_key(&key) {
-                return Ok(());
-            }
+    /// Start the provider instance `instance` (`source` or `source.alias`), load its schema
+    /// and configure it with `make_config(schema summary)`. No-op if it is already running.
+    /// The binary must already be installed (`ensure_provider`).
+    pub async fn start_provider(
+        &self,
+        instance: &str,
+        version_constraint: &str,
+        make_config: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value>,
+    ) -> Result<()> {
+        let key = self.conn_key(instance)?;
+        if self.connections.read().await.contains_key(&key) {
+            return Ok(());
         }
-
-        let binary_path = self.ensure_provider(source, version_constraint).await?;
-
-        let conn = ProviderConnection::start(&binary_path)
+        let binary = self
+            .ensure_provider(split_instance(instance).0, version_constraint)
+            .await?;
+        let mut conn = ProviderConnection::start(&binary)
             .await
-            .context(format!("Failed to start provider {}", key))?;
-
-        let mut conns = self.connections.write().await;
-        conns.insert(key, conn);
+            .with_context(|| format!("Failed to start provider {}", key))?;
+        let schema = self.schema_for(&conn, &binary).await?;
+        let config = make_config(schema.summary())?;
+        conn.set_schema(schema);
+        conn.configure("oxid", &config)
+            .await
+            .with_context(|| format!("Failed to configure provider {}", key))?;
+        // A concurrent start of the same instance may have won; dropping ours kills it.
+        self.connections.write().await.entry(key).or_insert(conn);
         Ok(())
     }
 
-    /// Get the schema for a provider. Starts the provider if not running.
-    pub async fn get_schema(
+    /// The schema for `conn` (running `binary`): from memory, then the on-disk cache, then
+    /// GetProviderSchema. Providers that require GetProviderSchema always get the RPC.
+    async fn schema_for(
         &self,
-        source: &str,
-        version_constraint: &str,
-    ) -> Result<serde_json::Value> {
-        let key = self.conn_key(source)?;
-
-        // Check schema cache
-        {
-            let schemas = self.schemas.lock().await;
-            if let Some(schema) = schemas.get(&key) {
-                return Ok(schema.clone());
+        conn: &ProviderConnection,
+        binary: &Path,
+    ) -> Result<Arc<ProviderSchema>> {
+        let protocol = conn.protocol_version;
+        let known = self
+            .schemas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(binary)
+            .cloned()
+            .filter(|s| s.protocol() == protocol)
+            .or_else(|| load_schema_cache(binary, protocol).map(Arc::new));
+        let schema = match known {
+            Some(s) if s.schema_optional() => s,
+            _ => {
+                let fetched = Arc::new(conn.fetch_schema().await?);
+                if fetched.schema_optional() {
+                    store_schema_cache(binary, &fetched);
+                }
+                fetched
             }
-        }
-
-        // Ensure connection exists
-        self.get_connection(source, version_constraint).await?;
-
-        // Get schema from provider (returns JSON directly) — needs write lock for caching
-        let mut conns = self.connections.write().await;
-        let conn = conns
-            .get_mut(&key)
-            .context(format!("Provider {} not connected", key))?;
-
-        let schema_json = conn.get_schema().await?;
-
-        // Cache it
-        {
-            let mut schemas = self.schemas.lock().await;
-            schemas.insert(key, schema_json.clone());
-        }
-
-        Ok(schema_json)
+        };
+        self.schemas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(binary.to_path_buf(), Arc::clone(&schema));
+        Ok(schema)
     }
 
     /// Execute a plan for a single resource.
@@ -281,7 +321,7 @@ impl ProviderManager {
         &self,
         source: &str,
         type_name: &str,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<Arc<serde_json::Value>>> {
         let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
@@ -297,7 +337,7 @@ impl ProviderManager {
         &self,
         source: &str,
         type_name: &str,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<Arc<serde_json::Value>>> {
         let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
@@ -306,18 +346,6 @@ impl ProviderManager {
             .context(format!("Provider {} not connected", key))?;
 
         Ok(conn.get_data_source_schema(type_name))
-    }
-
-    /// Configure a running provider. Needs write lock (mutates connection state).
-    pub async fn configure_provider(&self, source: &str, config: &serde_json::Value) -> Result<()> {
-        let key = self.conn_key(source)?;
-
-        let mut conns = self.connections.write().await;
-        let conn = conns
-            .get_mut(&key)
-            .context(format!("Provider {} not connected", key))?;
-
-        conn.configure("oxid", config).await
     }
 
     /// Stop all running providers.
@@ -350,9 +378,74 @@ impl ProviderManager {
     }
 }
 
-impl Drop for ProviderManager {
-    fn drop(&mut self) {
-        // Best-effort cleanup — child processes are killed on drop anyway
-        // due to `kill_on_drop(true)` in ProviderConnection.
+// ─── On-disk schema cache ────────────────────────────────────────────────────
+
+/// `<version dir>/.oxid-schema-p<protocol>`: a header line naming the cache format, the
+/// protocol and the binary's verified hashes (from [`VERIFIED_MARKER`]; the binary is not
+/// re-hashed), then the GetProviderSchema response as protobuf.
+fn schema_cache_path(binary: &Path, protocol: ProtocolVersion) -> Option<PathBuf> {
+    Some(binary.parent()?.join(format!(".oxid-schema-p{}", protocol)))
+}
+
+fn schema_cache_header(binary: &Path, protocol: ProtocolVersion) -> Option<String> {
+    let marker = std::fs::read_to_string(binary.parent()?.join(VERIFIED_MARKER)).ok()?;
+    let hashes: Vec<&str> = marker.split_whitespace().collect();
+    if hashes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "oxid-schema-cache {} p{} {}\n",
+        SCHEMA_CACHE_FORMAT,
+        protocol,
+        hashes.join(",")
+    ))
+}
+
+/// Any problem (missing, stale, corrupt) is a miss.
+fn load_schema_cache(binary: &Path, protocol: ProtocolVersion) -> Option<ProviderSchema> {
+    let header = schema_cache_header(binary, protocol)?;
+    let path = schema_cache_path(binary, protocol)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let Some(payload) = bytes.strip_prefix(header.as_bytes()) else {
+        debug!("Schema cache {} is stale, ignoring", path.display());
+        return None;
+    };
+    match ProviderSchema::decode(protocol, payload) {
+        Ok(schema) => {
+            debug!("Loaded provider schema from {}", path.display());
+            Some(schema)
+        }
+        Err(e) => {
+            debug!(
+                "Schema cache {} is unreadable ({:#}), ignoring",
+                path.display(),
+                e
+            );
+            None
+        }
+    }
+}
+
+/// Best effort: a failed write only costs the next run a GetProviderSchema call.
+fn store_schema_cache(binary: &Path, schema: &ProviderSchema) {
+    let protocol = schema.protocol();
+    let (Some(header), Some(path)) = (
+        schema_cache_header(binary, protocol),
+        schema_cache_path(binary, protocol),
+    ) else {
+        return;
+    };
+    let write = || -> Result<()> {
+        use std::io::Write;
+        let dir = path.parent().context("no parent dir")?;
+        // Written to a temp file and renamed, so readers never see a partial cache.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(header.as_bytes())?;
+        tmp.write_all(&schema.encode())?;
+        tmp.persist(&path)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        warn!("Failed to write schema cache {}: {:#}", path.display(), e);
     }
 }

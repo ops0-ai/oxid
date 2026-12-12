@@ -2527,34 +2527,41 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         let resources = backend
             .list_resources(&ws.id, &ResourceFilter::default())
             .await?;
+        // Read resources concurrently (at most --parallelism at once), in state order.
+        use futures::StreamExt;
+        let pm = engine.provider_manager();
+        let reads: Vec<_> =
+            futures::stream::iter(resources.iter().filter(|r| !r.provider_source.is_empty()))
+                .map(|resource| async move {
+                    let stored_state: serde_json::Value =
+                        serde_json::from_str(&resource.attributes_json).unwrap_or_default();
+
+                    // Pad with schema so ReadResource gets all required attributes
+                    let padded_state = if let Ok(Some(ref schema)) = pm
+                        .get_resource_schema(&resource.provider_source, &resource.resource_type)
+                        .await
+                    {
+                        executor::engine::build_full_resource_config(&stored_state, schema)
+                    } else {
+                        stored_state.clone()
+                    };
+
+                    let read = pm
+                        .read_resource(
+                            &resource.provider_source,
+                            &resource.resource_type,
+                            &padded_state,
+                        )
+                        .await;
+                    (resource, stored_state, read)
+                })
+                .buffered(cli.parallelism.max(1))
+                .collect()
+                .await;
+
         let mut refreshed = 0;
-        for resource in &resources {
-            if resource.provider_source.is_empty() {
-                continue;
-            }
-            let stored_state: serde_json::Value =
-                serde_json::from_str(&resource.attributes_json).unwrap_or_default();
-
-            // Pad with schema so ReadResource gets all required attributes
-            let padded_state = if let Ok(Some(ref schema)) = engine
-                .provider_manager()
-                .get_resource_schema(&resource.provider_source, &resource.resource_type)
-                .await
-            {
-                executor::engine::build_full_resource_config(&stored_state, schema)
-            } else {
-                stored_state.clone()
-            };
-
-            match engine
-                .provider_manager()
-                .read_resource(
-                    &resource.provider_source,
-                    &resource.resource_type,
-                    &padded_state,
-                )
-                .await
-            {
+        for (resource, stored_state, read) in reads {
+            match read {
                 Ok(Some(cloud_state)) => {
                     // Compare stored state vs cloud state — read-only, don't update DB
                     let changed_attrs = diff_attributes(&stored_state, &cloud_state);
