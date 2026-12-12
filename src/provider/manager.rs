@@ -32,12 +32,24 @@ impl ProviderManager {
     }
 
     pub fn with_registry(cache_dir: PathBuf, registry_url: &str) -> Self {
+        let registry = RegistryClient::with_base_url(registry_url);
         Self {
-            cache: ProviderCache::new(cache_dir),
-            registry: RegistryClient::with_base_url(registry_url),
+            cache: ProviderCache::new(cache_dir).for_host(registry.host()),
+            registry,
             connections: Arc::new(RwLock::new(HashMap::new())),
             schemas: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Connection / schema key: `host/namespace/type`, so the same namespace/type from two
+    /// registries never shares a running binary.
+    fn conn_key(&self, source: &str) -> Result<String> {
+        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
+        let host = match source.split('/').collect::<Vec<_>>()[..] {
+            [host, _, _] => host,
+            _ => self.registry.host(),
+        };
+        Ok(format!("{}/{}/{}", host, namespace, provider_type).to_ascii_lowercase())
     }
 
     /// Ensure a provider is available (downloaded + cached).
@@ -123,8 +135,7 @@ impl ProviderManager {
 
     /// Get or start a provider connection. Reuses existing connections.
     pub async fn get_connection(&self, source: &str, version_constraint: &str) -> Result<()> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         // Check with read lock first (fast path)
         {
@@ -151,8 +162,7 @@ impl ProviderManager {
         source: &str,
         version_constraint: &str,
     ) -> Result<serde_json::Value> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         // Check schema cache
         {
@@ -192,8 +202,7 @@ impl ProviderManager {
         proposed_new_state: Option<&serde_json::Value>,
         config: &serde_json::Value,
     ) -> Result<super::protocol::PlanResult> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns.get(&key).context(format!(
@@ -216,8 +225,7 @@ impl ProviderManager {
         config: &serde_json::Value,
         planned_private: &[u8],
     ) -> Result<super::protocol::ApplyResult> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -241,8 +249,7 @@ impl ProviderManager {
         type_name: &str,
         current_state: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -259,8 +266,7 @@ impl ProviderManager {
         type_name: &str,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -276,8 +282,7 @@ impl ProviderManager {
         source: &str,
         type_name: &str,
     ) -> Result<Option<serde_json::Value>> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -293,8 +298,7 @@ impl ProviderManager {
         source: &str,
         type_name: &str,
     ) -> Result<Option<serde_json::Value>> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -306,8 +310,7 @@ impl ProviderManager {
 
     /// Configure a running provider. Needs write lock (mutates connection state).
     pub async fn configure_provider(&self, source: &str, config: &serde_json::Value) -> Result<()> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let mut conns = self.connections.write().await;
         let conn = conns
@@ -331,8 +334,7 @@ impl ProviderManager {
 
     /// Stop a specific provider.
     pub async fn stop_provider(&self, source: &str) -> Result<()> {
-        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
-        let key = format!("{}/{}", namespace, provider_type);
+        let key = self.conn_key(source)?;
 
         let mut conns = self.connections.write().await;
         if let Some(mut conn) = conns.remove(&key) {

@@ -87,7 +87,16 @@ fn source_forms_parse_with_or_without_host() {
         let (n, t) = RegistryClient::parse_source(src).unwrap();
         assert_eq!((n.as_str(), t.as_str()), (ns, ty), "{}", src);
     }
-    assert!(RegistryClient::parse_source("a/b/c/d").is_err());
+    for bad in [
+        "a/b/c/d",
+        "evil.example/../..",
+        "../x",
+        "ns/..",
+        "ns/a b",
+        "/x",
+    ] {
+        assert!(RegistryClient::parse_source(bad).is_err(), "{}", bad);
+    }
 }
 
 // ─── Schema-driven type conversion ─────────────────────────────────────────
