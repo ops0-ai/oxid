@@ -22,17 +22,137 @@ pub struct ProviderConnection {
     v5_client: Option<V5Client<Channel>>,
     v6_client: Option<V6Client<Channel>>,
     child: Child,
-    /// Cached schema type names for resource_types()/data_source_types().
-    schemas: Option<SchemaCache>,
-    /// Full schema as JSON for external caching.
-    schema_json: Option<serde_json::Value>,
+    schema: Option<std::sync::Arc<ProviderSchema>>,
 }
 
-/// Cached schema info extracted from either v5 or v6 GetSchema responses.
-struct SchemaCache {
-    resource_schemas: std::collections::HashMap<String, serde_json::Value>,
-    data_source_schemas: std::collections::HashMap<String, serde_json::Value>,
-    provider_meta_schema: Option<serde_json::Value>,
+type SchemaMemo =
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>>;
+
+/// A provider's GetProviderSchema response. Per-type JSON schemas are converted on first
+/// use: converting all of them (~2,300 types for AWS) up front costs about a second per run.
+pub struct ProviderSchema {
+    raw: RawSchema,
+    /// Provider config schema plus the resource and data source type names.
+    summary: serde_json::Value,
+    provider_meta: Option<serde_json::Value>,
+    resources: SchemaMemo,
+    data_sources: SchemaMemo,
+}
+
+enum RawSchema {
+    V5(super::tfplugin5::get_provider_schema::Response),
+    V6(super::tfplugin6::get_provider_schema::Response),
+}
+
+impl ProviderSchema {
+    fn new(raw: RawSchema) -> Result<Self> {
+        let (summary, provider_meta) = match &raw {
+            RawSchema::V5(r) => {
+                check_diagnostics_v5(&r.diagnostics)?;
+                (
+                    serde_json::json!({
+                        "provider": r.provider.as_ref().map(schema_to_json_v5),
+                        "resource_types": r.resource_schemas.keys().collect::<Vec<_>>(),
+                        "data_source_types": r.data_source_schemas.keys().collect::<Vec<_>>(),
+                    }),
+                    r.provider_meta.as_ref().map(schema_to_json_v5),
+                )
+            }
+            RawSchema::V6(r) => {
+                check_diagnostics_v6(&r.diagnostics)?;
+                (
+                    serde_json::json!({
+                        "provider": r.provider.as_ref().map(schema_to_json_v6),
+                        "resource_types": r.resource_schemas.keys().collect::<Vec<_>>(),
+                        "data_source_types": r.data_source_schemas.keys().collect::<Vec<_>>(),
+                    }),
+                    r.provider_meta.as_ref().map(schema_to_json_v6),
+                )
+            }
+        };
+        Ok(Self {
+            raw,
+            summary,
+            provider_meta,
+            resources: Default::default(),
+            data_sources: Default::default(),
+        })
+    }
+
+    /// Decode a response previously serialized with [`ProviderSchema::encode`].
+    pub fn decode(protocol: ProtocolVersion, bytes: &[u8]) -> Result<Self> {
+        use prost::Message;
+        Self::new(match protocol {
+            ProtocolVersion::V5 => RawSchema::V5(
+                super::tfplugin5::get_provider_schema::Response::decode(bytes)?,
+            ),
+            ProtocolVersion::V6 => RawSchema::V6(
+                super::tfplugin6::get_provider_schema::Response::decode(bytes)?,
+            ),
+        })
+    }
+
+    /// The raw response as protobuf bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        use prost::Message;
+        match &self.raw {
+            RawSchema::V5(r) => r.encode_to_vec(),
+            RawSchema::V6(r) => r.encode_to_vec(),
+        }
+    }
+
+    pub fn protocol(&self) -> ProtocolVersion {
+        match self.raw {
+            RawSchema::V5(_) => ProtocolVersion::V5,
+            RawSchema::V6(_) => ProtocolVersion::V6,
+        }
+    }
+
+    /// The provider lets callers skip GetProviderSchema and use a cached copy.
+    pub fn schema_optional(&self) -> bool {
+        match &self.raw {
+            RawSchema::V5(r) => r
+                .server_capabilities
+                .as_ref()
+                .is_some_and(|c| c.get_provider_schema_optional),
+            RawSchema::V6(r) => r
+                .server_capabilities
+                .as_ref()
+                .is_some_and(|c| c.get_provider_schema_optional),
+        }
+    }
+
+    /// `{"provider": <config schema>, "resource_types": [...], "data_source_types": [...]}`.
+    pub fn summary(&self) -> &serde_json::Value {
+        &self.summary
+    }
+
+    pub fn resource(&self, type_name: &str) -> Option<std::sync::Arc<serde_json::Value>> {
+        memo(&self.resources, type_name, || match &self.raw {
+            RawSchema::V5(r) => r.resource_schemas.get(type_name).map(schema_to_json_v5),
+            RawSchema::V6(r) => r.resource_schemas.get(type_name).map(schema_to_json_v6),
+        })
+    }
+
+    pub fn data_source(&self, type_name: &str) -> Option<std::sync::Arc<serde_json::Value>> {
+        memo(&self.data_sources, type_name, || match &self.raw {
+            RawSchema::V5(r) => r.data_source_schemas.get(type_name).map(schema_to_json_v5),
+            RawSchema::V6(r) => r.data_source_schemas.get(type_name).map(schema_to_json_v6),
+        })
+    }
+}
+
+fn memo(
+    map: &SchemaMemo,
+    name: &str,
+    convert: impl FnOnce() -> Option<serde_json::Value>,
+) -> Option<std::sync::Arc<serde_json::Value>> {
+    let lock = || map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(v) = lock().get(name) {
+        return Some(v.clone());
+    }
+    let converted = std::sync::Arc::new(convert()?);
+    Some(lock().entry(name.to_string()).or_insert(converted).clone())
 }
 
 impl ProviderConnection {
@@ -235,25 +355,17 @@ impl ProviderConnection {
             v5_client,
             v6_client,
             child,
-            schemas: None,
-            schema_json: None,
+            schema: None,
         })
     }
 
-    /// Fetch the provider schema. Returns a lightweight JSON with provider config schema
-    /// and resource/data source type names.
-    pub async fn get_schema(&mut self) -> Result<serde_json::Value> {
-        if let Some(ref cached) = self.schema_json {
-            return Ok(cached.clone());
-        }
-
+    /// Fetch the provider schema with the GetProviderSchema RPC.
+    pub async fn fetch_schema(&self) -> Result<ProviderSchema> {
         info!("Fetching provider schema (this may take a moment for large providers)...");
-
         let timeout_dur = std::time::Duration::from_secs(300);
-
-        let schema_json = match self.protocol_version {
+        let raw = match self.protocol_version {
             ProtocolVersion::V5 => {
-                let client = self.v5_client.as_mut().context("No v5 client")?;
+                let mut client = self.v5_client.clone().context("No v5 client")?;
                 let response = tokio::time::timeout(
                     timeout_dur,
                     client.get_schema(super::tfplugin5::get_provider_schema::Request {}),
@@ -261,44 +373,10 @@ impl ProviderConnection {
                 .await
                 .map_err(|_| anyhow::anyhow!("GetSchema RPC timed out after 300s"))?
                 .context("GetSchema RPC failed")?;
-                let inner = response.into_inner();
-                check_diagnostics_v5(&inner.diagnostics)?;
-                info!(
-                    "Schema loaded: {} resource types, {} data source types",
-                    inner.resource_schemas.len(),
-                    inner.data_source_schemas.len()
-                );
-                let resource_schemas: std::collections::HashMap<String, serde_json::Value> = inner
-                    .resource_schemas
-                    .iter()
-                    .map(|(k, v)| (k.clone(), schema_to_json_v5(v)))
-                    .collect();
-                let data_source_schemas: std::collections::HashMap<String, serde_json::Value> =
-                    inner
-                        .data_source_schemas
-                        .iter()
-                        .map(|(k, v)| (k.clone(), schema_to_json_v5(v)))
-                        .collect();
-                let resource_types: Vec<&String> = resource_schemas.keys().collect();
-                let data_source_types: Vec<&String> = data_source_schemas.keys().collect();
-                let schema_json = serde_json::json!({
-                    "provider": inner.provider.as_ref().map(schema_to_json_v5),
-                    "resource_types": resource_types,
-                    "data_source_types": data_source_types,
-                });
-                let provider_meta_schema = inner.provider_meta.as_ref().map(schema_to_json_v5);
-                if provider_meta_schema.is_some() {
-                    info!("Provider has provider_meta schema");
-                }
-                self.schemas = Some(SchemaCache {
-                    resource_schemas,
-                    data_source_schemas,
-                    provider_meta_schema,
-                });
-                schema_json
+                RawSchema::V5(response.into_inner())
             }
             ProtocolVersion::V6 => {
-                let client = self.v6_client.as_mut().context("No v6 client")?;
+                let mut client = self.v6_client.clone().context("No v6 client")?;
                 let response = tokio::time::timeout(
                     timeout_dur,
                     client.get_provider_schema(super::tfplugin6::get_provider_schema::Request {}),
@@ -306,43 +384,15 @@ impl ProviderConnection {
                 .await
                 .map_err(|_| anyhow::anyhow!("GetProviderSchema RPC timed out after 300s"))?
                 .context("GetProviderSchema RPC failed")?;
-                let inner = response.into_inner();
-                check_diagnostics_v6(&inner.diagnostics)?;
-                info!(
-                    "Schema loaded: {} resource types, {} data source types",
-                    inner.resource_schemas.len(),
-                    inner.data_source_schemas.len()
-                );
-                let resource_schemas: std::collections::HashMap<String, serde_json::Value> = inner
-                    .resource_schemas
-                    .iter()
-                    .map(|(k, v)| (k.clone(), schema_to_json_v6(v)))
-                    .collect();
-                let data_source_schemas: std::collections::HashMap<String, serde_json::Value> =
-                    inner
-                        .data_source_schemas
-                        .iter()
-                        .map(|(k, v)| (k.clone(), schema_to_json_v6(v)))
-                        .collect();
-                let resource_types: Vec<&String> = resource_schemas.keys().collect();
-                let data_source_types: Vec<&String> = data_source_schemas.keys().collect();
-                let schema_json = serde_json::json!({
-                    "provider": inner.provider.as_ref().map(schema_to_json_v6),
-                    "resource_types": resource_types,
-                    "data_source_types": data_source_types,
-                });
-                let provider_meta_schema = inner.provider_meta.as_ref().map(schema_to_json_v6);
-                self.schemas = Some(SchemaCache {
-                    resource_schemas,
-                    data_source_schemas,
-                    provider_meta_schema,
-                });
-                schema_json
+                RawSchema::V6(response.into_inner())
             }
         };
+        ProviderSchema::new(raw)
+    }
 
-        self.schema_json = Some(schema_json.clone());
-        Ok(schema_json)
+    /// Use `schema` (fetched from this or another instance of the same binary).
+    pub fn set_schema(&mut self, schema: std::sync::Arc<ProviderSchema>) {
+        self.schema = Some(schema);
     }
 
     /// Configure the provider.
@@ -905,39 +955,33 @@ impl ProviderConnection {
         type_name: &str,
         state: Option<serde_json::Value>,
     ) -> Option<serde_json::Value> {
-        let block = self
-            .schemas
-            .as_ref()
-            .and_then(|s| s.resource_schemas.get(type_name))
-            .and_then(|s| s.get("block"));
-        match (state, block) {
+        let schema = self.get_resource_schema(type_name);
+        match (state, schema.as_ref().and_then(|s| s.get("block"))) {
             (Some(v), Some(b)) => Some(crate::executor::objchange::normalize_blocks(b, v)),
             (state, _) => state,
         }
     }
 
     /// Get the schema for a specific resource type.
-    pub fn get_resource_schema(&self, type_name: &str) -> Option<serde_json::Value> {
-        self.schemas
-            .as_ref()
-            .and_then(|s| s.resource_schemas.get(type_name).cloned())
+    pub fn get_resource_schema(
+        &self,
+        type_name: &str,
+    ) -> Option<std::sync::Arc<serde_json::Value>> {
+        self.schema.as_ref()?.resource(type_name)
     }
 
     /// Get the schema for a specific data source type.
-    pub fn get_data_source_schema(&self, type_name: &str) -> Option<serde_json::Value> {
-        self.schemas
-            .as_ref()
-            .and_then(|s| s.data_source_schemas.get(type_name).cloned())
+    pub fn get_data_source_schema(
+        &self,
+        type_name: &str,
+    ) -> Option<std::sync::Arc<serde_json::Value>> {
+        self.schema.as_ref()?.data_source(type_name)
     }
 
     /// Build the provider_meta DynamicValue from the stored schema.
     /// Populates all attributes with null values.
     fn build_provider_meta(&self) -> serde_json::Value {
-        if let Some(schema) = self
-            .schemas
-            .as_ref()
-            .and_then(|s| s.provider_meta_schema.as_ref())
-        {
+        if let Some(schema) = self.schema.as_ref().and_then(|s| s.provider_meta.as_ref()) {
             if let Some(block) = schema.get("block") {
                 let mut meta = serde_json::Map::new();
                 if let Some(attrs) = block.get("attributes").and_then(|a| a.as_array()) {
@@ -953,29 +997,6 @@ impl ProviderConnection {
             }
         }
         serde_json::json!({})
-    }
-
-    /// Get the provider_meta schema (if the provider defines one).
-    pub fn get_provider_meta_schema(&self) -> Option<serde_json::Value> {
-        self.schemas
-            .as_ref()
-            .and_then(|s| s.provider_meta_schema.clone())
-    }
-
-    /// Get the resource types supported by this provider.
-    pub fn resource_types(&self) -> Vec<String> {
-        self.schemas
-            .as_ref()
-            .map(|s| s.resource_schemas.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Get the data source types supported by this provider.
-    pub fn data_source_types(&self) -> Vec<String> {
-        self.schemas
-            .as_ref()
-            .map(|s| s.data_source_schemas.keys().cloned().collect())
-            .unwrap_or_default()
     }
 }
 

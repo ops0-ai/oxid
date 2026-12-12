@@ -1,0 +1,255 @@
+//! Parallel plan, provider aliases and the on-disk schema cache, against the real
+//! hashicorp/null and hashicorp/random providers (downloaded and verified on first use,
+//! so these tests need network access).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use oxid::executor::engine::{PlanSummary, ResourceEngine};
+use oxid::hcl::parser::parse_hcl;
+use oxid::provider::manager::{instance_source, split_instance, ProviderManager};
+use oxid::state::backend::StateBackend;
+use oxid::state::sqlite::SqliteBackend;
+
+const CONFIG: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+
+provider "random" {}
+provider "random" { alias = "b" }
+
+resource "random_pet" "root" {}
+
+resource "null_resource" "c0" { triggers = { prev = random_pet.root.id } }
+resource "null_resource" "c1" { triggers = { prev = null_resource.c0.id } }
+resource "null_resource" "c2" { triggers = { prev = null_resource.c1.id } }
+
+resource "random_id" "cnt" {
+  count       = 4
+  byte_length = 4
+  keepers     = { pet = random_pet.root.id }
+}
+
+resource "null_resource" "each" {
+  for_each = { a = 1, b = 2, c = 3 }
+  triggers = { id = random_id.cnt[0].hex, key = each.key }
+}
+
+resource "random_pet" "aliased" {
+  provider = random.b
+  prefix   = random_pet.root.id
+}
+
+resource "random_pet" "independent" {
+  count = 8
+}
+
+output "tail" { value = null_resource.c2.id }
+"#;
+
+fn workspace() -> oxid::config::types::WorkspaceConfig {
+    let mut ws = parse_hcl(CONFIG, Path::new("main.tf")).unwrap();
+    ws.resolve_provider_sources();
+    ws
+}
+
+fn manager(dir: &Path) -> Arc<ProviderManager> {
+    Arc::new(ProviderManager::new(dir.join("providers")).with_lock_file(dir.join("lock.hcl")))
+}
+
+/// The plan as JSON, so two plans compare field by field.
+async fn plan(
+    pm: &Arc<ProviderManager>,
+    parallelism: usize,
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    refresh: bool,
+    destroy: bool,
+) -> serde_json::Value {
+    let plan: PlanSummary = ResourceEngine::new(Arc::clone(pm), parallelism)
+        .plan(&workspace(), backend, ws_id, refresh, &[], destroy)
+        .await
+        .unwrap();
+    serde_json::to_value(&plan).unwrap()
+}
+
+fn schema_cache_files(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".oxid-schema-"))
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn plan_is_identical_at_any_parallelism() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(dir.path());
+    let backend: Arc<dyn StateBackend> = Arc::new(SqliteBackend::open_memory().unwrap());
+    backend.initialize().await.unwrap();
+    let ws_id = backend.create_workspace("default").await.unwrap();
+
+    // Empty state: everything is a create
+    let serial = plan(&pm, 1, &*backend, &ws_id, true, false).await;
+    assert_eq!(serial, plan(&pm, 10, &*backend, &ws_id, true, false).await);
+    assert_eq!(serial["creates"], 20);
+    let addresses: Vec<&str> = serial["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["address"].as_str().unwrap())
+        .collect();
+    // Dependencies come first
+    let pos = |a: &str| addresses.iter().position(|x| *x == a).unwrap();
+    assert!(pos("random_pet.root") < pos("null_resource.c0"));
+    assert!(pos("null_resource.c1") < pos("null_resource.c2"));
+    assert!(pos("random_id.cnt[0]") < pos("null_resource.each[\"a\"]"));
+
+    // Aliased resources use their own provider instance
+    let aliased = serial["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["address"] == "random_pet.aliased")
+        .unwrap();
+    assert_eq!(aliased["provider_source"], "hashicorp/random.b");
+
+    // Apply, then no-op plans (refresh on and off) and destroy plans must match too
+    let engine = ResourceEngine::new(Arc::clone(&pm), 10);
+    let to_apply = engine
+        .plan(&workspace(), &*backend, &ws_id, true, &[], false)
+        .await
+        .unwrap();
+    let applied = engine
+        .apply(&workspace(), Arc::clone(&backend), &ws_id, &to_apply)
+        .await
+        .unwrap();
+    assert_eq!((applied.added, applied.failed), (20, 0));
+
+    for (refresh, destroy) in [(true, false), (false, false), (true, true)] {
+        let serial = plan(&pm, 1, &*backend, &ws_id, refresh, destroy).await;
+        assert_eq!(
+            serial,
+            plan(&pm, 10, &*backend, &ws_id, refresh, destroy).await,
+            "refresh={refresh} destroy={destroy}"
+        );
+        if destroy {
+            assert_eq!(serial["deletes"], 20);
+        } else {
+            assert_eq!(serial["no_ops"], 20, "refresh={refresh}: {serial}");
+        }
+    }
+
+    let destroyed = engine
+        .destroy(&workspace(), Arc::clone(&backend), &ws_id)
+        .await
+        .unwrap();
+    assert_eq!((destroyed.destroyed, destroyed.failed), (20, 0));
+    pm.stop_all().await.unwrap();
+
+    // Both framework providers allow a cached schema: one cache file each
+    let caches = schema_cache_files(&dir.path().join("providers"));
+    assert_eq!(caches.len(), 2, "{caches:?}");
+
+    // A fresh manager plans from the cache; a corrupt cache is a miss, not an error
+    let fresh = manager(dir.path());
+    assert_eq!(
+        plan(&fresh, 10, &*backend, &ws_id, true, false).await["creates"],
+        20
+    );
+    fresh.stop_all().await.unwrap();
+    for cache in &caches {
+        let mut bytes = std::fs::read(cache).unwrap();
+        let len = bytes.len();
+        bytes.truncate(len / 2);
+        bytes.extend_from_slice(b"garbage");
+        std::fs::write(cache, bytes).unwrap();
+    }
+    let fresh = manager(dir.path());
+    assert_eq!(
+        plan(&fresh, 10, &*backend, &ws_id, true, false).await["creates"],
+        20
+    );
+    fresh.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn undeclared_alias_fails_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(dir.path());
+    let backend = SqliteBackend::open_memory().unwrap();
+    backend.initialize().await.unwrap();
+    let ws_id = backend.create_workspace("default").await.unwrap();
+    let mut ws = parse_hcl(
+        r#"resource "random_pet" "p" { provider = random.nope }"#,
+        Path::new("main.tf"),
+    )
+    .unwrap();
+    ws.resolve_provider_sources();
+    let err = ResourceEngine::new(pm, 10)
+        .plan(&ws, &backend, &ws_id, true, &[], false)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("provider `random.nope` is not configured"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn instance_sources_round_trip() {
+    for (source, alias) in [
+        ("hashicorp/aws", None),
+        ("hashicorp/aws", Some("west")),
+        ("registry.opentofu.org/hashicorp/aws", None),
+        ("registry.opentofu.org/hashicorp/aws", Some("eu")),
+    ] {
+        let instance = instance_source(source, alias);
+        assert_eq!(split_instance(&instance), (source, alias), "{instance}");
+    }
+}
+
+#[tokio::test]
+async fn any_node_failure_fails_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(dir.path());
+    let backend = SqliteBackend::open_memory().unwrap();
+    backend.initialize().await.unwrap();
+    let ws_id = backend.create_workspace("default").await.unwrap();
+    let mut ws = parse_hcl(
+        r#"
+resource "random_pet" "ok" { count = 12 }
+resource "random_pet" "bad" { length = var.missing }
+resource "random_pet" "after_bad" { prefix = random_pet.bad.id }
+"#,
+        Path::new("main.tf"),
+    )
+    .unwrap();
+    ws.resolve_provider_sources();
+    for parallelism in [1, 10] {
+        let err = ResourceEngine::new(Arc::clone(&pm), parallelism)
+            .plan(&ws, &backend, &ws_id, true, &[], false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("random_pet.bad: invalid configuration"),
+            "parallelism {parallelism}: {err:#}"
+        );
+    }
+    pm.stop_all().await.unwrap();
+}
