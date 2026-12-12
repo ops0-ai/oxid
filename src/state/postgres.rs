@@ -27,12 +27,35 @@ pub struct PostgresBackend {
     query_url: Option<String>,
 }
 
-/// The `oxid query` role for a schema: `oxid_query_<schema>` (one per schema, so granting
-/// it for one schema never opens another).
-pub fn query_role_name(schema: &str) -> String {
-    let mut name = format!("oxid_query_{}", schema);
-    name.truncate(63); // PostgreSQL identifier limit; schema names are ASCII
+/// The `oxid query` role for a database and schema: `oxid_query_<database>_<schema>`, lowercase
+/// as PostgreSQL folds unquoted names (roles are server-wide: one per database and schema, so
+/// granting it for one never opens another).
+pub fn query_role_name(database: &str, schema: &str) -> String {
+    let mut name: String = format!("oxid_query_{}_{}", database, schema)
+        .chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9' | '_') => c,
+            _ => '_',
+        })
+        .collect();
+    name.truncate(63); // PostgreSQL identifier limit
     name
+}
+
+/// oxid's own tables, from the migrations, so the query role gets SELECT on them and nothing
+/// else in the schema.
+fn oxid_tables() -> Vec<String> {
+    let create =
+        regex::Regex::new(r"(?i)CREATE TABLE (?:IF NOT EXISTS )?(\w+)").expect("valid regex");
+    let mut tables: Vec<String> = postgres_schema::PG_MIGRATIONS
+        .iter()
+        .flat_map(|(_, stmts)| stmts.iter())
+        .flat_map(|sql| create.captures_iter(sql).map(|c| c[1].to_lowercase()))
+        .chain(["schema_migrations".to_string()])
+        .collect();
+    tables.sort();
+    tables.dedup();
+    tables
 }
 
 /// `url` with oxid's schema as the search path, so every pooled connection uses it.
@@ -85,10 +108,13 @@ impl PostgresBackend {
         }
 
         let schema = if schema.is_empty() { "public" } else { schema };
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&pool)
+            .await?;
         Ok(Self {
             pool,
-            schema: schema.to_string(),
-            query_role: query_role_name(schema),
+            schema: schema.to_lowercase(),
+            query_role: query_role_name(&database, schema),
             query_url: None,
         })
     }
@@ -108,7 +134,8 @@ impl PostgresBackend {
     /// Run `oxid query` as `role` instead of [`query_role_name`] (when it exists).
     pub fn with_query_role(mut self, role: &str) -> Result<Self> {
         anyhow::ensure!(is_identifier(role), "Invalid role name '{}'", role);
-        self.query_role = role.to_string();
+        // Unquoted in SQL, so PostgreSQL folds it: compare it folded too.
+        self.query_role = role.to_ascii_lowercase();
         Ok(self)
     }
 
@@ -118,11 +145,32 @@ impl PostgresBackend {
     /// after upgrading oxid so new tables are readable.
     pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
         let (role, schema) = (&self.query_role, &self.schema);
-        // DDL takes no bind parameters: quote the password as a string literal.
-        let login = match password {
-            Some(p) => format!("LOGIN PASSWORD '{}'", p.replace('\'', "''")),
+        // DDL takes no bind parameters: let the server quote the password (correct whatever
+        // standard_conforming_strings is).
+        let login: String = match password {
+            Some(p) => {
+                sqlx::query_scalar("SELECT format('LOGIN PASSWORD %L', $1::text)")
+                    .bind(p)
+                    .fetch_one(&self.pool)
+                    .await?
+            }
             None => "NOLOGIN".to_string(),
         };
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1",
+        )
+        .bind(schema)
+        .fetch_all(&self.pool)
+        .await?;
+        let tables: Vec<String> = oxid_tables()
+            .into_iter()
+            .filter(|t| existing.contains(t))
+            .map(|t| format!("{schema}.{t}"))
+            .collect();
+        anyhow::ensure!(
+            !tables.is_empty(),
+            "No oxid tables in schema {schema}; run `oxid init` first"
+        );
         for sql in [
             format!(
                 "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
@@ -131,7 +179,7 @@ impl PostgresBackend {
             format!("ALTER ROLE {role} {login}"),
             format!("GRANT {role} TO CURRENT_USER"),
             format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
-            format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"),
+            format!("GRANT SELECT ON {} TO {role}", tables.join(", ")),
         ] {
             sqlx::query(&sql)
                 .execute(&self.pool)

@@ -328,7 +328,10 @@ impl DagWalker {
                             }
                             let skip_address = graph[skip_idx].address().to_string();
                             let skip_is_output = matches!(graph[skip_idx], DagNode::Output { .. });
-                            let reason = format!("Dependency '{}' failed", result.address);
+                            let reason = match &result.status {
+                                NodeStatus::Skipped(why) => why.clone(),
+                                _ => format!("Dependency '{}' failed", result.address),
+                            };
 
                             if !skip_is_output && mode != WalkMode::Plan {
                                 resource_completed += 1;

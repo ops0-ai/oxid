@@ -140,6 +140,8 @@ pub async fn hold_locks<T>(
             }
         }
     };
+    // A previous hold in this process (a library caller, a test) must not stop this one.
+    STOP.store(false, Ordering::SeqCst);
     let mut interrupts = Interrupts::new()?;
     let mut interrupted = false;
     tokio::pin!(work, heartbeat);

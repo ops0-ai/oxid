@@ -738,6 +738,11 @@ impl ResourceEngine {
                             resource_state.private = apply_result.private_data.clone();
                             resource_state.schema_version =
                                 schema.as_deref().and_then(schema_version_of);
+                            // `oxid state show` masks these.
+                            resource_state.sensitive_attrs = schema
+                                .as_deref()
+                                .map(schema_sensitive_keys)
+                                .unwrap_or_default();
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -2040,6 +2045,29 @@ fn sensitive_attrs(
     schema: Option<&serde_json::Value>,
     secrets: &[String],
 ) -> Vec<String> {
+    let mut keys = schema.map(schema_sensitive_keys).unwrap_or_default();
+    for state in [
+        &change.user_config,
+        &change.planned_state,
+        &change.prior_state,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (k, v) in state.as_object().into_iter().flatten() {
+            if reveals(v, secrets) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Top-level attributes a resource schema marks sensitive; a block or nested attribute with
+/// any sensitive part counts whole.
+pub fn schema_sensitive_keys(schema: &serde_json::Value) -> Vec<String> {
     fn items<'a>(
         block: &'a serde_json::Value,
         key: &str,
@@ -2059,7 +2087,7 @@ fn sensitive_attrs(
             || items(block, "block_types").any(|bt| bt.get("block").is_some_and(block_sensitive))
     }
     let mut keys: Vec<String> = Vec::new();
-    if let Some(block) = schema.and_then(|s| s.get("block")) {
+    if let Some(block) = schema.get("block") {
         for a in items(block, "attributes").filter(|a| attr_sensitive(a)) {
             keys.extend(a.get("name").and_then(|n| n.as_str()).map(String::from));
         }
@@ -2073,22 +2101,6 @@ fn sensitive_attrs(
             }
         }
     }
-    for state in [
-        &change.user_config,
-        &change.planned_state,
-        &change.prior_state,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for (k, v) in state.as_object().into_iter().flatten() {
-            if reveals(v, secrets) {
-                keys.push(k.clone());
-            }
-        }
-    }
-    keys.sort();
-    keys.dedup();
     keys
 }
 

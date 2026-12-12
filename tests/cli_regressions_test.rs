@@ -262,6 +262,11 @@ output "pw" { value = random_password.p.result }
     assert!(!apply.contains(&password), "{apply}");
     let plan = ok(oxid_env(dir.path(), &["plan"], &[("TF_VAR_v", "two")]));
     assert!(!plan.contains(&password), "{plan}");
+    let shown = ok(oxid(dir.path(), &["state", "show", "random_password.p"]));
+    assert!(
+        !shown.contains(&password) && shown.contains("(sensitive)"),
+        "{shown}"
+    );
 }
 
 /// Ctrl-C (to the whole process group, as a terminal sends it) lets the operation in progress
@@ -335,4 +340,9 @@ resource "time_sleep" "second" {
     );
     let rows = query(dir.path(), "SELECT COUNT(*) AS n FROM resource_locks");
     assert_eq!(rows[0]["n"], 0, "locks left behind");
+    let rows = query(dir.path(), "SELECT status FROM runs");
+    assert_eq!(
+        rows[0]["status"], "failed",
+        "an interrupted run is not a success"
+    );
 }

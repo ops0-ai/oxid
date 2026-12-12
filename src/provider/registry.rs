@@ -246,7 +246,7 @@ impl RegistryClient {
 /// The version an exact constraint (`1.2.3` or `= 1.2.3`) names; `None` for other operators.
 pub fn exact_version(constraint: &str) -> Option<&str> {
     let c = constraint.trim();
-    if c.starts_with(['~', '>', '<', '!']) {
+    if c.starts_with(['~', '>', '<', '!']) || c.contains(',') {
         return None;
     }
     Some(c.strip_prefix('=').map_or(c, str::trim))
@@ -270,38 +270,44 @@ pub fn select_version(
             .map(String::as_str)
             .filter(|v| *v == exact)
             .collect()
-    } else if let Some(version_part) = constraint.strip_prefix("~>") {
-        // ~> 1.2 means >= 1.2.0, < 2.0.0
-        let parts = parse(version_part.trim());
-        if parts.is_empty() {
-            bail!("Invalid version constraint '{}'", constraint);
+    } else {
+        // Comma-separated parts must all hold: ">= 5.0, < 6.0".
+        let mut parts = Vec::new();
+        for part in constraint.split(',').map(str::trim) {
+            let op = ["~>", ">=", "<=", "!=", ">", "<", "="]
+                .into_iter()
+                .find(|op| part.starts_with(op))
+                .unwrap_or("=");
+            let want = parse(part.trim_start_matches(op).trim());
+            if want.is_empty() {
+                bail!("Invalid version constraint '{}'", constraint);
+            }
+            parts.push((op, want));
         }
-        let last_idx = parts.len() - 1;
         versions
             .iter()
             .map(String::as_str)
             .filter(|v| {
-                let v_parts = parse(v);
-                // All but the last constraint part must match; the last must be >=
-                v_parts.len() >= parts.len()
-                    && parts[..last_idx]
-                        .iter()
-                        .enumerate()
-                        .all(|(i, part)| v_parts[i] == *part)
-                    && v_parts[last_idx] >= parts[last_idx]
+                let have = parse(v);
+                parts.iter().all(|(op, want)| {
+                    let cmp = compare_version_tuples(&have, want);
+                    match *op {
+                        // ~> 1.2 means >= 1.2, < 2.0: all but the last part fixed
+                        "~>" => {
+                            cmp != std::cmp::Ordering::Less
+                                && have.len() >= want.len()
+                                && have[..want.len() - 1] == want[..want.len() - 1]
+                        }
+                        ">=" => cmp != std::cmp::Ordering::Less,
+                        "<=" => cmp != std::cmp::Ordering::Greater,
+                        ">" => cmp == std::cmp::Ordering::Greater,
+                        "<" => cmp == std::cmp::Ordering::Less,
+                        "!=" => cmp != std::cmp::Ordering::Equal,
+                        _ => cmp == std::cmp::Ordering::Equal,
+                    }
+                })
             })
             .collect()
-    } else if let Some(version_part) = constraint.strip_prefix(">=") {
-        let min_parts = parse(version_part.trim());
-        versions
-            .iter()
-            .map(String::as_str)
-            .filter(|v| compare_version_tuples(&parse(v), &min_parts) != std::cmp::Ordering::Less)
-            .collect()
-    } else {
-        // shortcut: other operators (<, !=, comma lists) are not evaluated and match any
-        // version; evaluate them if users report wrong picks.
-        versions.iter().map(String::as_str).collect()
     };
 
     if let Some(l) = locked {
@@ -468,18 +474,34 @@ impl RegistryClient {
             &own_hashes,
         )?;
 
-        // Start from an empty directory: the cached package is later re-verified by hashing
-        // everything in it, and no stale marker or binary may survive into this install.
+        // Extract into a fresh sibling directory, then swap it in: another oxid process never
+        // sees a half-written package, and no stale marker or binary survives (the package is
+        // re-verified by hashing everything in its directory).
+        let parent = dest_dir
+            .parent()
+            .context("provider cache directory has no parent")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        let staging = tempfile::Builder::new()
+            .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
+            .tempdir_in(parent)
+            .with_context(|| {
+                format!(
+                    "Failed to create a staging directory in {}",
+                    parent.display()
+                )
+            })?;
+        let staged_binary = extract_provider_archive(&zip_bytes, staging.path())?;
+        let marker = staging.path().join(VERIFIED_MARKER);
+        std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
+            .with_context(|| format!("Failed to write {}", marker.display()))?;
         if dest_dir.exists() {
             std::fs::remove_dir_all(dest_dir)
                 .with_context(|| format!("Failed to clear {}", dest_dir.display()))?;
         }
-        std::fs::create_dir_all(dest_dir)
-            .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
-        let marker = dest_dir.join(VERIFIED_MARKER);
-        let binary_path = extract_provider_archive(&zip_bytes, dest_dir)?;
-        std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
-            .with_context(|| format!("Failed to write {}", marker.display()))?;
+        std::fs::rename(staging.path(), dest_dir)
+            .with_context(|| format!("Failed to install into {}", dest_dir.display()))?;
+        let binary_path = dest_dir.join(staged_binary.file_name().context("binary has no name")?);
 
         // Lock every hash in the signed SHA256SUMS (all platforms), exactly as `terraform init`.
         // Unsigned SHA256SUMS must not vouch for other platforms: then lock only our own hashes.

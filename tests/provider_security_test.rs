@@ -378,6 +378,21 @@ fn locked_version_wins_when_it_satisfies_constraint() {
         assert!(format!("{e:#}").contains("oxid init -upgrade"), "{e:#}");
     }
     assert_eq!(select_version(&versions, "2.0.0", None).unwrap(), "2.0.0");
+    // Comma lists: every part must hold.
+    for (constraint, want) in [
+        (">= 2.0, < 3.7", "3.6.0"),
+        ("> 2.0.0, != 3.7.0", "3.6.0"),
+        ("< 3.0", "2.0.0"),
+        ("<= 3.6.0", "3.6.0"),
+        ("~> 3.6.0", "3.6.0"),
+    ] {
+        assert_eq!(
+            select_version(&versions, constraint, None).unwrap(),
+            want,
+            "{constraint}"
+        );
+    }
+    assert!(select_version(&versions, ">= 4.0, < 5.0", None).is_err());
     assert_eq!(select_version(&versions, "= 2.0.0", None).unwrap(), "2.0.0");
     assert!(select_version(&versions, "9.9.9", None).is_err());
     // Used to panic (empty version after "~>").

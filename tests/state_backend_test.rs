@@ -766,7 +766,12 @@ mod pg {
     async fn pg_query_runs_under_its_own_login() {
         let t = pg_or_skip!();
         let b = t.backend().await;
-        assert_eq!(b.query_role(), format!("oxid_query_{}", t.name));
+        // Per database and schema, folded to lowercase as PostgreSQL folds unquoted names.
+        assert_eq!(b.query_role(), format!("oxid_query_oxid_{}", t.name));
+        assert_eq!(
+            oxid::state::postgres::query_role_name("My-DB", "MySchema"),
+            "oxid_query_my_db_myschema"
+        );
         let role = format!("oxid_ql_{}", uuid::Uuid::new_v4().simple());
         let b = b.with_query_role(&role).unwrap();
         b.setup_query_role(Some("p'w")).await.unwrap();

@@ -267,7 +267,7 @@ enum StateCommands {
         address: String,
     },
 
-    /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<schema>)
+    /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<database>_<schema>)
     SetupQueryRole,
 }
 
@@ -925,7 +925,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .start_run(
                 &ws.id,
                 "apply",
-                (plan.creates + plan.updates + plan.deletes) as i32,
+                (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
             )
             .await?;
 
@@ -934,12 +934,27 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
-        let status = if summary.failed == 0 {
+        // Skipped nodes (after a failure or an interrupt) mean the run did not finish.
+        let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
         } else {
             "failed"
         };
-        let total_succeeded = (summary.added + summary.changed + summary.destroyed) as i32;
+        let total_succeeded = summary
+            .results
+            .iter()
+            .filter(|r| r.status == dag::walker::NodeStatus::Succeeded)
+            .filter(|r| {
+                plan.changes.iter().any(|c| {
+                    c.address == r.address
+                        && !matches!(
+                            c.action,
+                            executor::engine::ResourceAction::NoOp
+                                | executor::engine::ResourceAction::Read
+                        )
+                })
+            })
+            .count() as i32;
         backend
             .complete_run(&run_id, status, total_succeeded, summary.failed as i32)
             .await?;
@@ -1329,7 +1344,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
         let summary = engine
             .destroy(&workspace, Arc::clone(&backend), &ws.id, targets)
             .await?;
-        let status = if summary.failed == 0 {
+        let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
         } else {
             "failed"
