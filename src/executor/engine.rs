@@ -193,7 +193,7 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace));
+        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Ensure all providers are started and configured
         self.initialize_providers(workspace).await?;
@@ -686,7 +686,7 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace));
+        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         let pm = Arc::clone(&self.provider_manager);
         let ws_id = workspace_id.to_string();
@@ -913,7 +913,6 @@ impl ResourceEngine {
 
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
-                            ensure_known(address, "provider result", new_state)?;
                             // Insert into shared resource states for dependent resources
                             resource_states.insert(address.clone(), new_state.clone());
 
@@ -966,6 +965,11 @@ impl ResourceEngine {
                                 workspace = %ws_id,
                                 "Resource applied successfully"
                             );
+                        }
+
+                        // Saved first so the object is tracked; an unknown here is a provider bug
+                        if let Some(ref new_state) = apply_result.new_state {
+                            ensure_known(address, "provider result", new_state)?;
                         }
 
                         // create_before_destroy: the replacement is saved; now remove the old object
@@ -1096,7 +1100,7 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace));
+        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
@@ -1196,8 +1200,11 @@ impl ResourceEngine {
                             None
                         };
 
-                        let user_config = attributes_to_json(&config.attributes, &eval_ctx)
-                            .with_context(|| format!("{}: invalid configuration", address))?;
+                        // Values not in state (e.g. data sources) are sent as null for a delete
+                        let user_config = super::unknown::strip_unknowns(
+                            &attributes_to_json(&config.attributes, &eval_ctx)
+                                .with_context(|| format!("{}: invalid configuration", address))?,
+                        );
 
                         // Build full config with all schema attributes for msgpack encoding
                         let config_json = if let Ok(Some(schema)) =

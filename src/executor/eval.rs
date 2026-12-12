@@ -26,6 +26,15 @@ pub struct EvalScope {
     pub resources: HashSet<String>,
     /// Data source base addresses, e.g. `data.aws_ami.ubuntu`.
     pub data_sources: HashSet<String>,
+    /// True when built from a workspace: only declared names resolve, even if a
+    /// stale state row exists for an undeclared one.
+    pub strict: bool,
+    /// Expected instance keys of `count` / `for_each` resources (from the DAG), so
+    /// splats, `length()` and indexing see exactly the configured instances.
+    /// Value: (is `count`, keys).
+    pub instances: HashMap<String, (bool, Vec<Json>)>,
+    /// count / for_each resources (base address → is `count`).
+    multi_instance: HashMap<String, bool>,
 }
 
 impl EvalScope {
@@ -43,8 +52,60 @@ impl EvalScope {
                 .iter()
                 .map(|d| format!("data.{}.{}", d.resource_type, d.name))
                 .collect(),
+            strict: true,
+            instances: HashMap::new(),
+            multi_instance: workspace
+                .resources
+                .iter()
+                .filter(|r| r.count.is_some() || r.for_each.is_some())
+                .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
+                .collect(),
         }
     }
+
+    /// Record the expanded instances of every `count` / `for_each` resource.
+    pub fn with_graph(mut self, graph: &crate::dag::resource_graph::ResourceGraph) -> Self {
+        // From the config, not the graph: `count = 0` has no nodes but is still known
+        let multi: Vec<(String, bool)> = self
+            .multi_instance
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (base, is_count) in multi {
+            self.instances.insert(base, (is_count, Vec::new()));
+        }
+        for node in graph.node_weights() {
+            if let crate::dag::resource_graph::DagNode::Resource {
+                base_address,
+                index: Some(index),
+                ..
+            } = node
+            {
+                let key = match index {
+                    ResourceIndex::Count(i) => Json::from(*i),
+                    ResourceIndex::ForEach(k, _) => Json::String(k.clone()),
+                };
+                if let Some((_, keys)) = self.instances.get_mut(base_address) {
+                    keys.push(key);
+                }
+            }
+        }
+        for (_, keys) in self.instances.values_mut() {
+            keys.sort_by(|a, b| match (a, b) {
+                (Json::Number(x), Json::Number(y)) => x.as_u64().cmp(&y.as_u64()),
+                (x, y) => x.to_string().cmp(&y.to_string()),
+            });
+        }
+        self
+    }
+}
+
+fn instance_address(base: &str, key: &Json) -> Result<String> {
+    Ok(match key {
+        Json::Number(n) if n.as_u64().is_some() => format!("{}[{}]", base, n),
+        Json::String(s) => format!("{}[\"{}\"]", base, s),
+        other => bail!("invalid instance key {} for `{}`", other, base),
+    })
 }
 
 /// Evaluation context for resolving expressions.
@@ -136,6 +197,8 @@ pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext
 /// Evaluate an expression to a JSON value.
 pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
     match expr {
+        // A top-level string literal is literal (`$${...}` escapes are already decoded)
+        Expression::Literal(Value::String(s)) => Ok(Json::String(s.clone())),
         Expression::Literal(val) => resolve_value_json(val, ctx),
         Expression::Reference(parts) => resolve_reference(parts, ctx)
             .with_context(|| format!("in reference `{}`", join_ref(parts))),
@@ -447,6 +510,58 @@ fn resolve_resource(
             bail!("reference to undeclared resource `{}`", base)
         }
     };
+    if ctx.scope.strict && !declared {
+        return missing();
+    }
+
+    // count / for_each resource with known expansion: exactly the configured instances
+    if let Some((is_count, keys)) = ctx.scope.instances.get(base) {
+        let state_of = |key: &Json| -> Result<Json> {
+            let addr = instance_address(base, key)?;
+            Ok(ctx
+                .resource_states
+                .get(&addr)
+                .map(|s| s.clone())
+                .unwrap_or_else(unknown))
+        };
+        match rest.first().map(String::as_str) {
+            Some("[*]") => {
+                let values = keys.iter().map(state_of).collect::<Result<Vec<_>>>()?;
+                return traverse(&Json::Array(values), rest, ctx);
+            }
+            Some(first) if first.starts_with('[') => {
+                let idx = eval_index(first, ctx)?;
+                if is_unknown(&idx) {
+                    return Ok(unknown());
+                }
+                let want = instance_address(base, &idx)?;
+                let found = keys
+                    .iter()
+                    .find(|k| instance_address(base, k).ok().as_deref() == Some(want.as_str()));
+                let Some(key) = found else {
+                    bail!(
+                        "`{}` has no instance {} (it has {} configured)",
+                        base,
+                        first,
+                        keys.len()
+                    );
+                };
+                return traverse(&state_of(key)?, &rest[1..], ctx);
+            }
+            _ => {
+                let whole = if *is_count {
+                    Json::Array(keys.iter().map(state_of).collect::<Result<Vec<_>>>()?)
+                } else {
+                    Json::Object(
+                        keys.iter()
+                            .map(|k| Ok((scalar_to_string(k)?, state_of(k)?)))
+                            .collect::<Result<_>>()?,
+                    )
+                };
+                return traverse(&whole, rest, ctx);
+            }
+        }
+    }
 
     // Splat over instances: aws_instance.web[*].id
     if rest.first().map(String::as_str) == Some("[*]") {
@@ -593,6 +708,10 @@ fn index_value(coll: &Json, key: &Json) -> Result<Json> {
     }
 }
 
+fn is_template(s: &str) -> bool {
+    s.contains("${") || s.contains("%{")
+}
+
 /// Resolve a literal Value, evaluating `${...}` templates embedded in strings and keys.
 fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
     Ok(match val {
@@ -600,8 +719,9 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(i) => Json::from(*i),
         Value::Float(f) => number_json(*f)?,
+        // Strings nested in list/map literals are templates (see parser `expr_to_value`)
         Value::String(s) => {
-            if s.contains("${") {
+            if is_template(s) {
                 let expr = crate::hcl::parser::parse_template(s)?;
                 eval_expression(&expr, ctx)?
             } else {
@@ -617,7 +737,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
         Value::Map(entries) => {
             let mut map = serde_json::Map::new();
             for (k, v) in entries {
-                let key = if k.contains("${") {
+                let key = if is_template(k) {
                     let kv = eval_expression(&crate::hcl::parser::parse_template(k)?, ctx)?;
                     if is_unknown(&kv) {
                         return Ok(unknown());
@@ -1192,7 +1312,7 @@ fn mask_bits(mask: u32) -> u32 {
 /// `cidrsubnet("10.0.0.0/16", 8, 1)` → `"10.0.1.0/24"`
 fn cidrsubnet_impl(prefix: &str, newbits: u32, netnum: u32) -> Result<Json> {
     let (ip, mask) = parse_cidr(prefix)?;
-    let new_mask = mask + newbits;
+    let new_mask = mask.saturating_add(newbits);
     if new_mask > 32 {
         bail!("new prefix length {} exceeds 32", new_mask);
     }

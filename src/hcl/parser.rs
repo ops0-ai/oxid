@@ -599,14 +599,8 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
         hcl::Expression::Null => Expression::Literal(Value::Null),
         hcl::Expression::Bool(b) => Expression::Literal(Value::Bool(*b)),
         hcl::Expression::Number(n) => Expression::Literal(number_to_value(n)?),
-        hcl::Expression::String(s) => {
-            // Strings built by the tf.json parser may still contain interpolations
-            if s.contains("${") {
-                parse_template(s)?
-            } else {
-                Expression::Literal(Value::String(s.clone()))
-            }
-        }
+        // A plain string is literal; templates arrive as TemplateExpr (HCL and tf.json)
+        hcl::Expression::String(s) => Expression::Literal(Value::String(s.clone())),
         hcl::Expression::Array(_) | hcl::Expression::Object(_) => {
             Expression::Literal(expr_to_value(expr)?)
         }
@@ -815,7 +809,7 @@ fn expr_to_string(expr: &hcl::Expression) -> String {
 fn object_key_to_string(key: &hcl::expr::ObjectKey) -> Result<String> {
     Ok(match key {
         hcl::expr::ObjectKey::Identifier(id) => id.to_string(),
-        hcl::expr::ObjectKey::Expression(hcl::Expression::String(s)) => s.clone(),
+        hcl::expr::ObjectKey::Expression(hcl::Expression::String(s)) => escape_template(s),
         hcl::expr::ObjectKey::Expression(hcl::Expression::TemplateExpr(t)) => t.to_string(),
         // Bare identifiers are literal keys in HCL (`{ foo = 1 }`)
         hcl::expr::ObjectKey::Expression(hcl::Expression::Variable(v)) => v.to_string(),
@@ -836,6 +830,12 @@ fn expr_to_string_list(expr: &hcl::Expression) -> Result<Vec<String>> {
     }
 }
 
+/// Strings nested in list/map values are stored as template source, so a literal
+/// `${` / `%{` (written `$${` / `%%{` in HCL) must be re-escaped.
+fn escape_template(s: &str) -> String {
+    s.replace("${", "$${").replace("%{", "%%{")
+}
+
 /// Convert an expression nested inside a list/object literal to a `Value`.
 /// Non-literal parts are preserved as `${<hcl expr>}` strings, which the evaluator
 /// re-parses; rendering uses hcl's own formatter so the round trip is exact.
@@ -844,7 +844,7 @@ fn expr_to_value(expr: &hcl::Expression) -> Result<Value> {
         hcl::Expression::Null => Value::Null,
         hcl::Expression::Bool(b) => Value::Bool(*b),
         hcl::Expression::Number(n) => number_to_value(n)?,
-        hcl::Expression::String(s) => Value::String(s.clone()),
+        hcl::Expression::String(s) => Value::String(escape_template(s)),
         hcl::Expression::Array(arr) => {
             Value::List(arr.iter().map(expr_to_value).collect::<Result<_>>()?)
         }

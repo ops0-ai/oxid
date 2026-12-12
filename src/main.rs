@@ -787,7 +787,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         // Still store outputs even when no resource changes
         if !workspace.outputs.is_empty() {
             let backend_arc: Arc<dyn StateBackend> = Arc::from(backend);
-            store_outputs(&workspace, &backend_arc, &ws.id).await?;
+            let data_states: Vec<(String, serde_json::Value)> = plan
+                .changes
+                .iter()
+                .filter(|c| c.address.starts_with("data."))
+                .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
+                .collect();
+            store_outputs(&workspace, &backend_arc, &ws.id, &data_states).await?;
         }
 
         return Ok(());
@@ -845,7 +851,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
 
     // Evaluate and print outputs
     if !workspace.outputs.is_empty() && summary.failed == 0 {
-        store_outputs(&workspace, &backend_arc, &ws.id).await?;
+        let data_states: Vec<(String, serde_json::Value)> = summary
+            .results
+            .iter()
+            .filter(|r| r.address.starts_with("data."))
+            .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
+            .collect();
+        store_outputs(&workspace, &backend_arc, &ws.id, &data_states).await?;
     }
 
     Ok(())
@@ -855,21 +867,24 @@ async fn store_outputs(
     workspace: &config::types::WorkspaceConfig,
     backend: &Arc<dyn StateBackend>,
     workspace_id: &str,
+    // Data sources are not persisted; their states from this run
+    data_states: &[(String, serde_json::Value)],
 ) -> Result<()> {
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());
-    let all_resources = backend
+    let resources = backend
         .list_resources(
             workspace_id,
             &crate::state::models::ResourceFilter::default(),
         )
-        .await;
-    if let Ok(resources) = all_resources {
-        for r in &resources {
-            if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
-                resource_states.insert(r.address.clone(), attrs);
-            }
+        .await?;
+    for r in &resources {
+        if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
+            resource_states.insert(r.address.clone(), attrs);
         }
+    }
+    for (address, state) in data_states {
+        resource_states.insert(address.clone(), state.clone());
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
@@ -892,6 +907,12 @@ async fn store_outputs(
     for output in &workspace.outputs {
         let value = executor::engine::eval_expression(&output.value, &eval_ctx)
             .with_context(|| format!("output \"{}\"", output.name))?;
+        if executor::unknown::contains_unknown(&value) {
+            bail!(
+                "output \"{}\" is still unknown after apply (it references something that was not created or read)",
+                output.name
+            );
+        }
         let display = if output.sensitive {
             "<sensitive>".to_string()
         } else {

@@ -160,8 +160,13 @@ pub fn build_resource_dag(
     for data_source in &workspace.data_sources {
         let base_address = format!("data.{}.{}", data_source.resource_type, data_source.name);
         let provider_source = resolve_provider_source(data_source, provider_map);
+        if data_source.count.is_some() || data_source.for_each.is_some() {
+            bail!(
+                "{}: count / for_each on data sources is not supported yet",
+                base_address
+            );
+        }
 
-        // Data sources rarely use count, but support it
         let node = DagNode::DataSource {
             address: base_address.clone(),
             base_address: base_address.clone(),

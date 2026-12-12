@@ -9,7 +9,7 @@ use oxid::config::types::{LifecycleConfig, WorkspaceConfig};
 use oxid::dag::resource_graph::build_resource_dag;
 use oxid::executor::engine::{
     apply_ignore_changes, attributes_to_json, build_variable_defaults, check_prevent_destroy,
-    determine_action, eval_expression, validate_locals, EvalContext, ResourceAction,
+    determine_action, eval_expression, validate_locals, EvalContext, EvalScope, ResourceAction,
 };
 use oxid::executor::unknown::{contains_unknown, is_unknown, unknown, UNKNOWN_SENTINEL};
 use oxid::hcl::parser::parse_hcl;
@@ -452,6 +452,83 @@ fn try_and_can_catch_errors() {
         eval_expression(&ws2.outputs[0].value, &ctx(&ws2, &[])).unwrap(),
         json!("a-3")
     );
+}
+
+/// Context whose scope knows the DAG expansion of count / for_each resources.
+fn graph_ctx(ws: &WorkspaceConfig, states: &[(&str, Value)]) -> EvalContext {
+    let vars = build_variable_defaults(ws).unwrap();
+    let (graph, _) = build_resource_dag(ws, &HashMap::new(), &vars).unwrap();
+    ctx(ws, states).with_scope(Arc::new(EvalScope::from_workspace(ws).with_graph(&graph)))
+}
+
+#[test]
+fn expansion_aware_references() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  ids   = c_d.none[*].id
+  n     = length(c_d.none)
+  m     = e_f.empty
+  two   = length(c_d.two)
+}
+resource "c_d" "none" { count = 0 }
+resource "c_d" "two" { count = 2 }
+resource "e_f" "empty" { for_each = {} }"#,
+    )
+    .unwrap();
+    // Stale rows for instances no longer configured are ignored
+    let states = [
+        ("c_d.two[0]", json!({"id": "a"})),
+        ("c_d.two[1]", json!({"id": "b"})),
+        ("c_d.two[2]", json!({"id": "stale"})),
+    ];
+    let v = attributes_to_json(&ws.resources[0].attributes, &graph_ctx(&ws, &states)).unwrap();
+    assert_eq!(v["ids"], json!([]));
+    assert_eq!(v["n"], json!(0));
+    assert_eq!(v["m"], json!({}));
+    assert_eq!(v["two"], json!(2));
+
+    let ws = parse(
+        r#"resource "a_b" "x" { v = c_d.two[5].id }
+resource "c_d" "two" { count = 2 }"#,
+    )
+    .unwrap();
+    let e = err_of(attributes_to_json(
+        &ws.resources[0].attributes,
+        &graph_ctx(&ws, &[]),
+    ));
+    assert!(e.contains("has no instance [5]"), "{}", e);
+}
+
+#[test]
+fn stale_state_row_for_undeclared_resource_is_an_error() {
+    let ws = parse(r#"resource "a_b" "x" { v = c_d.old.id }"#).unwrap();
+    let e = err_of(eval_attrs(&ws, &[("c_d.old", json!({"id": "x"}))]));
+    assert!(e.contains("undeclared resource `c_d.old`"), "{}", e);
+}
+
+#[test]
+fn dollar_escape_stays_literal() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  s = "$${aws:username}"
+  o = { k = "$${aws:username}", t = "%%{x}" }
+  b {
+    p = "arn:$${aws:username}"
+  }
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["s"], json!("${aws:username}"));
+    assert_eq!(v["o"], json!({"k": "${aws:username}", "t": "%{x}"}));
+    assert_eq!(v["b"], json!({"p": "arn:${aws:username}"}));
+}
+
+#[test]
+fn cidrsubnet_rejects_huge_newbits() {
+    let ws =
+        parse(r#"resource "a_b" "x" { v = cidrsubnet("10.0.0.0/16", 4294967295, 0) }"#).unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("exceeds 32"));
 }
 
 #[test]
