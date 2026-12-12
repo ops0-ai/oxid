@@ -1,67 +1,79 @@
-use anyhow::Result;
-use rusqlite::Connection;
+//! Versioned, additive schema migrations.
+//!
+//! Applied versions are recorded in `schema_migrations (version, applied_at)`.
+//! Migrations only ever add (tables, columns, indexes, backfills) — never drop data.
+//! A database whose version is newer than this binary knows is refused.
 
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, TransactionBehavior};
+
+use super::error::StateError;
 use super::schema;
 
-/// Check and apply migrations for SQLite backend.
-pub fn check_and_migrate(conn: &Connection) -> Result<()> {
-    // Check if schema_version table exists
-    let table_exists: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|c| c > 0)
-        .unwrap_or(false);
+/// SQLite migration 2: optimistic-concurrency versions, workspace lineage/serial,
+/// and an index for workspace-wide lock checks.
+const SQLITE_V2: &str = "
+ALTER TABLE resources ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workspaces ADD COLUMN lineage TEXT;
+ALTER TABLE workspaces ADD COLUMN serial INTEGER NOT NULL DEFAULT 0;
+UPDATE workspaces SET lineage =
+    lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' ||
+    substr(lower(hex(randomblob(2))), 2) || '-' ||
+    substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) || '-' ||
+    lower(hex(randomblob(6)))
+  WHERE lineage IS NULL;
+CREATE INDEX IF NOT EXISTS idx_resource_locks_workspace ON resource_locks(workspace_id);
+";
 
-    if !table_exists {
-        // Fresh install — apply full schema
-        conn.execute_batch(schema::CREATE_TABLES_SQL)?;
-        conn.execute_batch(schema::CREATE_INDEXES_SQL)?;
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO schema_version (version, applied_at, description) VALUES (?1, ?2, ?3)",
-            rusqlite::params![schema::SCHEMA_VERSION, now, "Initial schema"],
-        )?;
-        return Ok(());
+/// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
+/// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
+pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
+    (1, &[schema::CREATE_TABLES_SQL, schema::CREATE_INDEXES_SQL]),
+    (2, &[SQLITE_V2]),
+];
+
+/// Highest schema version this binary understands (same for both backends).
+pub const LATEST_VERSION: i64 = 2;
+
+/// Fail if the database was written by a newer oxid.
+pub fn ensure_not_newer(found: i64) -> Result<()> {
+    if found > LATEST_VERSION {
+        return Err(StateError::SchemaTooNew {
+            found,
+            supported: LATEST_VERSION,
+        }
+        .into());
     }
-
-    let current_version: i32 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-
-    if current_version < schema::SCHEMA_VERSION {
-        apply_migrations(conn, current_version)?;
-    }
-
     Ok(())
 }
 
-fn apply_migrations(conn: &Connection, from_version: i32) -> Result<()> {
-    let now = chrono::Utc::now().to_rfc3339();
+/// Apply pending SQLite migrations in one IMMEDIATE transaction (serializes
+/// concurrent processes migrating the same file).
+pub fn migrate_sqlite(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )",
+    )?;
+    let current: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure_not_newer(current)?;
 
-    // Future migrations go here
-    // Each migration bumps the version and applies incremental DDL
-    if from_version < 1 {
-        // Migration 0 -> 1: Initial schema
-        conn.execute_batch(schema::CREATE_TABLES_SQL)?;
-        conn.execute_batch(schema::CREATE_INDEXES_SQL)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_version (version, applied_at, description) VALUES (?1, ?2, ?3)",
-            rusqlite::params![1, now, "Initial resource-level schema"],
+    for (version, stmts) in SQLITE_MIGRATIONS.iter().filter(|(v, _)| *v > current) {
+        for sql in *stmts {
+            tx.execute_batch(sql)
+                .with_context(|| format!("SQLite migration {version} failed"))?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![version, chrono::Utc::now().to_rfc3339()],
         )?;
     }
-
-    // Migration 1 -> 2 would go here when schema changes
-    // if from_version < 2 {
-    //     conn.execute_batch("ALTER TABLE resources ADD COLUMN new_col TEXT;")?;
-    //     conn.execute("INSERT INTO schema_version ...", params![2, now, "Add new_col"])?;
-    // }
-
+    tx.commit()?;
     Ok(())
 }

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 use super::models::{
     ImportResult, Lock, LockInfo, OutputValue, ResourceFilter, ResourceHistory, ResourceResult,
@@ -88,6 +89,48 @@ pub trait StateBackend: Send + Sync {
     /// Check if a resource is locked.
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>>;
 
+    /// Acquire locks on all `addresses` (sorted, de-duplicated) in one transaction,
+    /// all-or-nothing. Expired locks are reclaimed. `ttl_secs == 0` means no expiry.
+    /// `WORKSPACE_LOCK_ADDRESS` conflicts with every lock in the workspace.
+    /// Fails with `StateError::LockHeld` on conflict.
+    async fn acquire_locks(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+        holder: &str,
+        ttl_secs: u64,
+    ) -> Result<Vec<Lock>>;
+
+    /// Release locks by ID. Unknown IDs are ignored.
+    async fn release_locks(&self, lock_ids: &[String]) -> Result<()>;
+
+    // ─── Optimistic concurrency ─────────────────────────────────────────────
+
+    /// Current versions of the given addresses; missing resources are absent from the map.
+    async fn get_resource_versions(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+    ) -> Result<HashMap<String, i64>>;
+
+    /// Write a resource only if its version matches: `None` = must not exist,
+    /// `Some(v)` = must currently be `v`. Returns the new version.
+    /// Fails with `StateError::StaleResource` on mismatch.
+    async fn upsert_resource_checked(
+        &self,
+        resource: &ResourceState,
+        expected_version: Option<i64>,
+    ) -> Result<i64>;
+
+    /// Delete a resource only if it currently has `expected_version`.
+    /// Fails with `StateError::StaleResource` on mismatch.
+    async fn delete_resource_checked(
+        &self,
+        workspace_id: &str,
+        address: &str,
+        expected_version: i64,
+    ) -> Result<()>;
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     /// Set an output value.
@@ -168,8 +211,8 @@ pub trait StateBackend: Send + Sync {
 
     // ─── Query ──────────────────────────────────────────────────────────────
 
-    /// Execute a raw SQL query against the state database.
-    /// Returns rows as JSON values.
+    /// Execute a single read-only SQL statement against the state database.
+    /// Writes and multiple statements are rejected. Returns rows as JSON values.
     async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>>;
 
     // ─── Import ─────────────────────────────────────────────────────────────

@@ -1,0 +1,599 @@
+//! StateBackend tests: migrations, optimistic concurrency, multi-resource locks,
+//! read-only queries. Postgres variants run only when OXID_TEST_PG_URL is set;
+//! each uses its own schema so tests can run in parallel.
+
+use oxid::state::backend::StateBackend;
+use oxid::state::error::{redact_url, StateError};
+use oxid::state::models::{ResourceState, WORKSPACE_LOCK_ADDRESS};
+use oxid::state::query::{execute_query, QueryFormat};
+use oxid::state::schema;
+use oxid::state::sqlite::SqliteBackend;
+use tempfile::TempDir;
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+fn state_err(e: &anyhow::Error) -> &StateError {
+    e.downcast_ref::<StateError>()
+        .unwrap_or_else(|| panic!("expected StateError, got: {e:#}"))
+}
+
+// ─── Shared scenarios (run against every backend) ──────────────────────────
+
+async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
+    let mut r = ResourceState::new(&ws, "aws_s3_bucket", "a", "aws_s3_bucket.a");
+
+    assert_eq!(b.upsert_resource_checked(&r, None).await.unwrap(), 1);
+    let e = b.upsert_resource_checked(&r, None).await.unwrap_err();
+    assert!(matches!(
+        state_err(&e),
+        StateError::StaleResource {
+            expected: None,
+            actual: Some(1),
+            ..
+        }
+    ));
+
+    r.attributes_json = r#"{"id":"x"}"#.into();
+    assert_eq!(b.upsert_resource_checked(&r, Some(1)).await.unwrap(), 2);
+    let e = b.upsert_resource_checked(&r, Some(1)).await.unwrap_err();
+    assert!(matches!(
+        state_err(&e),
+        StateError::StaleResource {
+            expected: Some(1),
+            actual: Some(2),
+            ..
+        }
+    ));
+    let e = ResourceState::new(&ws, "aws_s3_bucket", "zz", "aws_s3_bucket.zz");
+    let err = b.upsert_resource_checked(&e, Some(3)).await.unwrap_err();
+    assert!(matches!(
+        state_err(&err),
+        StateError::StaleResource { actual: None, .. }
+    ));
+
+    // Unchecked writes bump the version too.
+    b.upsert_resource(&r).await.unwrap();
+    let got = b
+        .get_resource(&ws, "aws_s3_bucket.a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.version, 3);
+    assert_eq!(got.attributes_json, r#"{"id":"x"}"#);
+
+    let v = b
+        .get_resource_versions(&ws, &s(&["aws_s3_bucket.a", "missing"]))
+        .await
+        .unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v["aws_s3_bucket.a"], 3);
+    assert!(b.get_resource_versions(&ws, &[]).await.unwrap().is_empty());
+
+    let e = b
+        .delete_resource_checked(&ws, "aws_s3_bucket.a", 2)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        state_err(&e),
+        StateError::StaleResource {
+            actual: Some(3),
+            ..
+        }
+    ));
+    b.delete_resource_checked(&ws, "aws_s3_bucket.a", 3)
+        .await
+        .unwrap();
+    assert!(b
+        .get_resource(&ws, "aws_s3_bucket.a")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2 successful checked writes + 1 unchecked + 1 checked delete = 4 serial bumps.
+    let w = b.get_workspace(ws_name).await.unwrap().unwrap();
+    assert_eq!(w.serial, serial0 + 4);
+    assert_eq!(w.lineage.len(), 36);
+}
+
+async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+
+    // Sorted, de-duplicated, all-or-nothing.
+    let held = b
+        .acquire_locks(&ws, &s(&["b", "a", "b"]), "alice", 300)
+        .await
+        .unwrap();
+    let addrs: Vec<_> = held.iter().map(|l| l.resource_address.as_str()).collect();
+    assert_eq!(addrs, ["a", "b"]);
+
+    let e = b
+        .acquire_locks(&ws, &s(&["c", "b"]), "bob", 300)
+        .await
+        .unwrap_err();
+    match state_err(&e) {
+        StateError::LockHeld {
+            address, holder, ..
+        } => {
+            assert_eq!(address, "b");
+            assert_eq!(holder, "alice");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Nothing partial was left behind: "c" is still free.
+    let c = b.acquire_locks(&ws, &s(&["c"]), "bob", 300).await.unwrap();
+
+    // Workspace lock conflicts with any resource lock, and vice versa.
+    assert_held(
+        b.acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "carol", 300)
+            .await,
+    );
+    let ids: Vec<String> = held.iter().chain(&c).map(|l| l.lock_id.clone()).collect();
+    b.release_locks(&ids).await.unwrap();
+    b.release_locks(&ids).await.unwrap(); // idempotent
+    let wl = b
+        .acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "carol", 300)
+        .await
+        .unwrap();
+    assert_held(b.acquire_locks(&ws, &s(&["z"]), "dave", 300).await);
+    b.release_locks(&[wl[0].lock_id.clone()]).await.unwrap();
+
+    // TTL expiry: an expired lock is reclaimable.
+    b.acquire_locks(&ws, &s(&["t"]), "eve", 1).await.unwrap();
+    assert_held(b.acquire_locks(&ws, &s(&["t"]), "frank", 1).await);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let t = b.acquire_locks(&ws, &s(&["t"]), "frank", 60).await.unwrap();
+    assert_eq!(t[0].locked_by, "frank");
+
+    // Legacy single-address API shares the same table and semantics.
+    let info = oxid::state::models::LockInfo {
+        locked_by: "legacy".into(),
+        operation: "apply".into(),
+        info: None,
+        ttl_secs: None,
+    };
+    assert!(matches!(
+        state_err(&b.acquire_lock("t", &ws, &info).await.unwrap_err()),
+        StateError::LockHeld { .. }
+    ));
+    let l = b.acquire_lock("u", &ws, &info).await.unwrap();
+    b.release_lock(&l.lock_id).await.unwrap();
+
+    // Huge or zero TTLs never wrap into an already-expired lock.
+    let ttls = [("big", u64::MAX), ("zero", 0)];
+    for (addr, ttl) in ttls {
+        let l = b.acquire_locks(&ws, &s(&[addr]), "g", ttl).await.unwrap();
+        assert!(l[0].expires_at.is_none());
+        assert_held(b.acquire_locks(&ws, &s(&[addr]), "h", 1).await);
+    }
+    let zero = oxid::state::models::LockInfo {
+        ttl_secs: Some(0),
+        ..info
+    };
+    assert!(b
+        .acquire_lock("v", &ws, &zero)
+        .await
+        .unwrap()
+        .expires_at
+        .is_none());
+}
+
+fn assert_held(r: anyhow::Result<Vec<oxid::state::models::Lock>>) {
+    let e = r.expect_err("lock should be held");
+    assert!(
+        matches!(state_err(&e), StateError::LockHeld { .. }),
+        "{e:#}"
+    );
+}
+
+async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('x','x','x','x')",
+        "DELETE FROM resources",
+        "DROP TABLE resources",
+        "SELECT 1; DROP TABLE resources",
+        "SELECT 1; DELETE FROM resources",
+    ] {
+        assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
+        assert!(
+            execute_query(b, sql, QueryFormat::Json).await.is_err(),
+            "should reject: {sql}"
+        );
+    }
+    assert_eq!(b.count_resources(&ws).await.unwrap(), 1);
+    let rows = b
+        .query_raw("SELECT address FROM resources WHERE address = 't.n'; ")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+// ─── SQLite ─────────────────────────────────────────────────────────────────
+
+async fn sqlite() -> SqliteBackend {
+    let b = SqliteBackend::open_memory().unwrap();
+    b.initialize().await.unwrap();
+    b
+}
+
+#[tokio::test]
+async fn sqlite_versions() {
+    check_versions(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_locks() {
+    check_locks(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_query_read_only() {
+    let b = sqlite().await;
+    check_query_read_only(&b, "ws").await;
+    // stmt_readonly() alone would let these through.
+    let dir = TempDir::new().unwrap();
+    let attach = format!(
+        "ATTACH DATABASE '{}' AS x",
+        dir.path().join("x.db").display()
+    );
+    for sql in [attach.as_str(), "BEGIN", "PRAGMA journal_mode=DELETE"] {
+        assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
+    }
+    assert!(!dir.path().join("x.db").exists());
+    // The authorizer is removed afterwards: normal writes still work.
+    let ws = b.get_workspace("ws").await.unwrap().unwrap();
+    b.set_output(&ws.id, "", "o", "1", false).await.unwrap();
+    b.clear_outputs(&ws.id, "").await.unwrap();
+    let after = b.get_workspace("ws").await.unwrap().unwrap();
+    assert_eq!(after.serial, ws.serial + 2);
+}
+
+/// v0.4.4's `initialize()` ran exactly these statements (schema.rs is unchanged
+/// since v0.4.4 and frozen as migration 1).
+fn create_v044_sqlite(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(schema::CREATE_TABLES_SQL).unwrap();
+    conn.execute_batch(schema::CREATE_INDEXES_SQL).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at, description) VALUES (1, 'now', 'Initial schema')",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w1', 'default', 't', 't');
+         INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+             attributes_json, created_at, updated_at)
+         VALUES ('r1', 'w1', 'aws_vpc', 'main', 'aws_vpc.main', 'created', '{\"id\":\"vpc-1\"}', 't', 't');
+         INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id, operation)
+         VALUES ('aws_vpc.main', 'w1', 't', 'old', 'l1', 'apply');",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v044_in_place() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    create_v044_sqlite(&path);
+
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    b.initialize().await.unwrap(); // idempotent
+
+    let ws = b.get_workspace("default").await.unwrap().unwrap();
+    assert_eq!(ws.lineage.len(), 36);
+    assert_eq!(ws.serial, 0);
+    let r = b.get_resource("w1", "aws_vpc.main").await.unwrap().unwrap();
+    assert_eq!(r.attributes_json, r#"{"id":"vpc-1"}"#);
+    assert_eq!(r.version, 0);
+    assert!(b.is_locked("aws_vpc.main", "w1").await.unwrap().is_some());
+    // Pre-existing rows take part in optimistic concurrency from version 0.
+    assert_eq!(b.upsert_resource_checked(&r, Some(0)).await.unwrap(), 1);
+
+    let rows = b
+        .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["v"], 2);
+}
+
+#[tokio::test]
+async fn sqlite_refuses_newer_schema() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    {
+        let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+        b.initialize().await.unwrap();
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 'x')",
+            [],
+        )
+        .unwrap();
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    let e = b.initialize().await.unwrap_err();
+    assert!(matches!(
+        state_err(&e),
+        StateError::SchemaTooNew { found: 99, .. }
+    ));
+}
+
+#[test]
+fn redacts_database_urls() {
+    assert_eq!(
+        redact_url("postgres://oxid:secret@db:5432/oxid?sslmode=require&password=x"),
+        "postgres://oxid:***@db:5432/oxid"
+    );
+    assert_eq!(redact_url("postgres://db/oxid"), "postgres://db/oxid");
+}
+
+// ─── Postgres ───────────────────────────────────────────────────────────────
+
+#[cfg(feature = "postgres")]
+mod pg {
+    use super::*;
+    use oxid::state::postgres::PostgresBackend;
+    use oxid::state::postgres_schema;
+    use std::sync::Arc;
+
+    struct TestSchema {
+        url: String,
+        name: String,
+    }
+
+    impl TestSchema {
+        fn new() -> Option<Self> {
+            let url = std::env::var("OXID_TEST_PG_URL").ok()?;
+            let name = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+            Some(Self { url, name })
+        }
+
+        async fn backend(&self) -> PostgresBackend {
+            let b = PostgresBackend::connect(&self.url, &self.name)
+                .await
+                .unwrap();
+            b.initialize().await.unwrap();
+            b
+        }
+
+        async fn raw(&self) -> sqlx::PgPool {
+            let url = format!(
+                "{}{}options=-c search_path%3D{}",
+                self.url,
+                if self.url.contains('?') { "&" } else { "?" },
+                self.name
+            );
+            sqlx::PgPool::connect(&url).await.unwrap()
+        }
+
+        async fn drop(self) {
+            let pool = sqlx::PgPool::connect(&self.url).await.unwrap();
+            sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.name))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    macro_rules! pg_or_skip {
+        () => {
+            match TestSchema::new() {
+                Some(t) => t,
+                None => {
+                    eprintln!("OXID_TEST_PG_URL not set; skipping");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn pg_versions() {
+        let t = pg_or_skip!();
+        check_versions(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_locks() {
+        let t = pg_or_skip!();
+        check_locks(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_query_read_only() {
+        let t = pg_or_skip!();
+        check_query_read_only(&t.backend().await, "ws").await;
+        // Data-modifying CTE is blocked by the read-only transaction.
+        let b = t.backend().await;
+        assert!(b
+            .query_raw("WITH d AS (DELETE FROM resources RETURNING 1) SELECT * FROM d")
+            .await
+            .is_err());
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_query_session_state_does_not_leak() {
+        let t = pg_or_skip!();
+        let b = t.backend().await;
+        let ws = b.create_workspace("leak").await.unwrap();
+        // Run on every pooled connection's worth of attempts.
+        for _ in 0..12 {
+            b.query_raw(&format!("SELECT pg_advisory_lock(hashtext('{ws}'))"))
+                .await
+                .unwrap();
+        }
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            b.acquire_locks(&ws, &s(&["a"]), "h", 60),
+        )
+        .await
+        .expect("acquire_locks blocked by a leaked advisory lock");
+        got.unwrap();
+        t.drop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pg_concurrent_lock_race() {
+        let t = pg_or_skip!();
+        let b = Arc::new(t.backend().await);
+        let ws = b.create_workspace("race").await.unwrap();
+
+        for round in 0..20 {
+            // Overlapping sets: exactly one of the racers wins.
+            let sets = [
+                s(&["a", "b", "c"]),
+                s(&["c", "d"]),
+                s(&["e", "a"]),
+                s(&[WORKSPACE_LOCK_ADDRESS]),
+            ];
+            let handles: Vec<_> = sets
+                .into_iter()
+                .enumerate()
+                .map(|(i, set)| {
+                    let (b, ws) = (b.clone(), ws.clone());
+                    tokio::spawn(
+                        async move { b.acquire_locks(&ws, &set, &format!("h{i}"), 60).await },
+                    )
+                })
+                .collect();
+            let mut winners = vec![];
+            for h in handles {
+                match h.await.unwrap() {
+                    Ok(locks) => winners.push(locks),
+                    Err(e) => assert!(matches!(state_err(&e), StateError::LockHeld { .. })),
+                }
+            }
+            // a/b/c conflicts with c/d and e/a; the workspace lock conflicts with all.
+            // c/d and e/a are disjoint, so 1 or 2 winners, never conflicting ones.
+            assert!(!winners.is_empty(), "round {round}: nobody won");
+            let held: Vec<&str> = winners
+                .iter()
+                .flatten()
+                .map(|l| l.resource_address.as_str())
+                .collect();
+            let mut dedup = held.clone();
+            dedup.sort();
+            dedup.dedup();
+            assert_eq!(
+                dedup.len(),
+                held.len(),
+                "round {round}: double-held {held:?}"
+            );
+            if held.contains(&WORKSPACE_LOCK_ADDRESS) {
+                assert_eq!(held.len(), 1);
+            }
+            let ids: Vec<String> = winners
+                .iter()
+                .flatten()
+                .map(|l| l.lock_id.clone())
+                .collect();
+            b.release_locks(&ids).await.unwrap();
+        }
+
+        // Same set raced by many tasks: exactly one wins.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (b, ws) = (b.clone(), ws.clone());
+                tokio::spawn(async move {
+                    b.acquire_locks(&ws, &s(&["x", "y"]), &format!("h{i}"), 60)
+                        .await
+                })
+            })
+            .collect();
+        let mut wins = 0;
+        for h in handles {
+            wins += h.await.unwrap().is_ok() as usize;
+        }
+        assert_eq!(wins, 1);
+
+        // Disjoint sets both win.
+        let (p, q) = (s(&["p"]), s(&["q"]));
+        let (r1, r2) = tokio::join!(
+            b.acquire_locks(&ws, &p, "h1", 60),
+            b.acquire_locks(&ws, &q, "h2", 60)
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+        t.drop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pg_concurrent_checked_writes() {
+        let t = pg_or_skip!();
+        let b = Arc::new(t.backend().await);
+        let ws = b.create_workspace("cw").await.unwrap();
+        let r = ResourceState::new(&ws, "t", "n", "t.n");
+        b.upsert_resource_checked(&r, None).await.unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (b, r) = (b.clone(), r.clone());
+                tokio::spawn(async move { b.upsert_resource_checked(&r, Some(1)).await })
+            })
+            .collect();
+        let mut wins = 0;
+        for h in handles {
+            wins += h.await.unwrap().is_ok() as usize;
+        }
+        assert_eq!(wins, 1);
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_upgrades_v044_in_place() {
+        let t = pg_or_skip!();
+        // Create the schema, then replay v0.4.4's initialize() verbatim.
+        drop(PostgresBackend::connect(&t.url, &t.name).await.unwrap());
+        let pool = t.raw().await;
+        for sql in [
+            postgres_schema::PG_CREATE_TABLES_SQL,
+            postgres_schema::PG_CREATE_INDEXES_SQL,
+        ] {
+            for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                sqlx::query(stmt).execute(&pool).await.unwrap();
+            }
+        }
+        sqlx::raw_sql(
+            "INSERT INTO schema_version (version, applied_at, description) VALUES (2, now(), 'x');
+             INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w1', 'default', now(), now());
+             INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+                 attributes_json, created_at, updated_at)
+             VALUES ('r1', 'w1', 'aws_vpc', 'main', 'aws_vpc.main', 'created', '{\"id\":\"vpc-1\"}', now(), now())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let b = t.backend().await;
+        t.backend().await; // second initialize is a no-op
+        let ws = b.get_workspace("default").await.unwrap().unwrap();
+        assert_eq!(ws.lineage.len(), 36);
+        let r = b.get_resource("w1", "aws_vpc.main").await.unwrap().unwrap();
+        assert_eq!(r.attributes_json, r#"{"id":"vpc-1"}"#);
+        assert_eq!(r.version, 0);
+        assert_eq!(b.upsert_resource_checked(&r, Some(0)).await.unwrap(), 1);
+
+        // A newer schema is refused, not "repaired".
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (99, now())")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e = b.initialize().await.unwrap_err();
+        assert!(matches!(
+            state_err(&e),
+            StateError::SchemaTooNew { found: 99, .. }
+        ));
+        pool.close().await;
+        t.drop().await;
+    }
+}

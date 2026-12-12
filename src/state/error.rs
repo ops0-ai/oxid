@@ -1,0 +1,44 @@
+use thiserror::Error;
+
+/// Typed state errors. Returned inside `anyhow::Error`; callers recover them with
+/// `err.downcast_ref::<StateError>()`.
+#[derive(Debug, Error)]
+pub enum StateError {
+    /// Optimistic concurrency check failed. `None` means "does not exist".
+    #[error(
+        "state for {address} changed concurrently (expected version {expected:?}, found {actual:?})"
+    )]
+    StaleResource {
+        address: String,
+        expected: Option<i64>,
+        actual: Option<i64>,
+    },
+
+    #[error("{address} is locked by {holder} since {acquired_at}")]
+    LockHeld {
+        address: String,
+        holder: String,
+        acquired_at: String,
+    },
+
+    #[error(
+        "state database schema version {found} is newer than this oxid supports ({supported}); upgrade oxid"
+    )]
+    SchemaTooNew { found: i64, supported: i64 },
+}
+
+/// Hide credentials and query parameters in a database URL before printing it:
+/// `postgres://user:pass@host/db?password=x` -> `postgres://user:***@host/db`.
+pub fn redact_url(url: &str) -> String {
+    let url = url.split('?').next().unwrap_or("");
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split(':').next().unwrap_or("");
+            format!("{scheme}://{user}:***@{host}")
+        }
+        None => url.to_string(),
+    }
+}

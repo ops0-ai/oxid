@@ -4,6 +4,7 @@
 ///
 /// This schema is used ONLY by the PostgreSQL backend. SQLite continues
 /// to use the shared schema in `schema.rs`.
+/// Frozen v0.4.x baseline (migration 1). Never edit; add to `PG_MIGRATIONS` instead.
 pub const PG_SCHEMA_VERSION: i32 = 2;
 
 pub const PG_CREATE_TABLES_SQL: &str = "
@@ -154,3 +155,21 @@ CREATE INDEX IF NOT EXISTS idx_resource_history_workspace ON resource_history(wo
 CREATE INDEX IF NOT EXISTS idx_resource_history_captured ON resource_history(captured_at);
 CREATE INDEX IF NOT EXISTS idx_resource_history_addr_time ON resource_history(address, captured_at)
 ";
+
+/// Migration 2: optimistic-concurrency versions, workspace lineage/serial,
+/// index for workspace-wide lock checks.
+pub const PG_V2_SQL: &str = "
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS lineage TEXT;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS serial BIGINT NOT NULL DEFAULT 0;
+UPDATE workspaces SET lineage = md5(random()::text || clock_timestamp()::text || id)::uuid::text
+    WHERE lineage IS NULL;
+CREATE INDEX IF NOT EXISTS idx_resource_locks_workspace ON resource_locks(workspace_id)
+";
+
+/// Ordered Postgres migrations: (version, `;`-separated statements).
+/// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
+pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
+    (1, &[PG_CREATE_TABLES_SQL, PG_CREATE_INDEXES_SQL]),
+    (2, &[PG_V2_SQL]),
+];

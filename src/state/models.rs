@@ -20,6 +20,9 @@ pub struct ResourceState {
     pub schema_version: i32,
     pub created_at: String,
     pub updated_at: String,
+    /// Optimistic-concurrency version: 1 on insert, +1 on every write.
+    #[serde(default)]
+    pub version: i64,
 }
 
 impl ResourceState {
@@ -46,6 +49,7 @@ impl ResourceState {
             schema_version: 0,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            version: 0,
         }
     }
 }
@@ -70,6 +74,12 @@ pub struct Workspace {
     pub name: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Stable UUID identifying this workspace's state history.
+    #[serde(default)]
+    pub lineage: String,
+    /// Incremented on every state-changing write in this workspace.
+    #[serde(default)]
+    pub serial: i64,
 }
 
 // ─── Dependencies ───────────────────────────────────────────────────────────
@@ -99,6 +109,10 @@ pub struct OutputValue {
 }
 
 // ─── Locking ────────────────────────────────────────────────────────────────
+
+/// Reserved lock address covering the whole workspace (destroy, import, state mv).
+/// Conflicts with every per-resource lock in the same workspace.
+pub const WORKSPACE_LOCK_ADDRESS: &str = "__workspace__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lock {
