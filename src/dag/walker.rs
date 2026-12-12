@@ -275,6 +275,13 @@ impl DagWalker {
                     if succeeded {
                         if let Some(deps) = dependents.get(&node_idx) {
                             for &dependent_idx in deps {
+                                // Parallel edges list a dependent more than once: spawn it once.
+                                if statuses
+                                    .get(&dependent_idx)
+                                    .is_some_and(|s| *s != NodeStatus::Pending)
+                                {
+                                    continue;
+                                }
                                 let all_deps_met = dependencies
                                     .get(&dependent_idx)
                                     .map(|dep_list| {
@@ -307,6 +314,13 @@ impl DagWalker {
                     } else {
                         let skipped = collect_transitive_dependents(node_idx, &dependents);
                         for &skip_idx in &skipped {
+                            // Already skipped by an earlier failure: count it once.
+                            if statuses
+                                .get(&skip_idx)
+                                .is_some_and(|s| *s != NodeStatus::Pending)
+                            {
+                                continue;
+                            }
                             let skip_address = graph[skip_idx].address().to_string();
                             let skip_is_output = matches!(graph[skip_idx], DagNode::Output { .. });
                             let reason = format!("Dependency '{}' failed", result.address);
@@ -427,7 +441,7 @@ fn spawn_node(
             Err(e) => NodeResult {
                 node_index: idx,
                 address,
-                status: NodeStatus::Failed(e.to_string()),
+                status: NodeStatus::Failed(format!("{:#}", e)),
                 outputs: None,
             },
         };

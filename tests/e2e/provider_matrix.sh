@@ -3,7 +3,8 @@
 # for one minimal config per provider, then a PASS/FAIL table.
 #
 # Usage: tests/e2e/provider_matrix.sh [case...]
-#   default cases: random null time tls local external shell docker aws localstack gcp
+#   default cases: random noblock indexed null time tls local external archive shell docker
+#                  aws localstack gcp
 # Env:
 #   OXID_BIN          oxid binary (default: <repo>/target/release/oxid)
 #   E2E_AWS=1         real AWS: free-tier aws_ssm_parameter in us-east-1
@@ -22,7 +23,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
 CACHE=${E2E_PROVIDER_CACHE:-$HOME/.cache/oxid-e2e/providers}
 GCP_PROJECT=${GCP_PROJECT:-ops0-470113}
-CASES=${*:-random noblock null time tls local external shell docker aws localstack gcp}
+CASES=${*:-random noblock indexed null time tls local external archive shell docker aws localstack gcp}
 ROOT=$(mktemp -d -t oxid-matrix)
 RUN_ID=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)
 export NO_COLOR=1
@@ -35,7 +36,7 @@ LOCALSTACK_CONTAINER=""
 
 AWS_PARAM="oxid-e2e-$RUN_ID"
 LS_PARAM="oxid-e2e-ls-$RUN_ID"
-LS_BUCKET="oxid-e2e-ls-$RUN_ID"
+LS_QUEUE="oxid-e2e-ls-$RUN_ID"
 GCP_BUCKET="oxid-e2e-$RUN_ID"
 DOCKER_NET="oxid-e2e-$RUN_ID"
 
@@ -58,6 +59,35 @@ EOF
 
 # Same as random but without a provider block (valid Terraform: blocks are optional).
 cfg_noblock() { cfg_random | grep -v '^provider '; }
+
+# count / for_each instances referenced by index, key, splat and as a whole.
+cfg_indexed() { cat <<'EOF'
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "3.7.2" }
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+resource "random_id" "cnt" {
+  count       = 2
+  byte_length = 4
+}
+resource "random_id" "fe" {
+  for_each    = toset(["a", "b"])
+  byte_length = 4
+}
+resource "null_resource" "n" {
+  triggers = {
+    idx   = random_id.cnt[0].hex
+    key   = random_id.fe["a"].hex
+    splat = join(",", random_id.cnt[*].hex)
+    count = length(random_id.cnt)
+    keys  = join(",", keys(random_id.fe))
+  }
+}
+output "hexes" { value = random_id.cnt[*].hex }
+EOF
+}
 
 cfg_null() { cat <<'EOF'
 terraform {
@@ -129,6 +159,29 @@ resource "null_resource" "n" {
 EOF
 }
 
+# Data source only (no provider block), feeding a resource.
+cfg_archive() { cat <<EOF
+terraform {
+  required_providers {
+    archive = { source = "hashicorp/archive", version = "~> 2.7" }
+    local   = { source = "hashicorp/local", version = "2.5.3" }
+  }
+}
+data "archive_file" "z" {
+  type        = "zip"
+  output_path = "$1/out.zip"
+  source {
+    content  = "hello from oxid"
+    filename = "hello.txt"
+  }
+}
+resource "local_file" "sum" {
+  filename = "$1/sum.txt"
+  content  = data.archive_file.z.output_sha
+}
+EOF
+}
+
 # Third-party namespace, no credentials: runs local shell commands.
 cfg_shell() { cat <<'EOF'
 terraform {
@@ -146,7 +199,8 @@ resource "shell_script" "s" {
 EOF
 }
 
-# Third-party namespace against the local Docker daemon (no image pull).
+# Third-party namespace against the local Docker daemon: network, image pull, container.
+# keep_locally: destroy must not delete an alpine:3.20 image the user already had.
 cfg_docker() { cat <<EOF
 terraform {
   required_providers {
@@ -155,6 +209,16 @@ terraform {
 }
 provider "docker" {}
 resource "docker_network" "n" { name = "$DOCKER_NET" }
+resource "docker_image" "alpine" {
+  name         = "alpine:3.20"
+  keep_locally = true
+}
+resource "docker_container" "c" {
+  name    = "$DOCKER_NET"
+  image   = docker_image.alpine.image_id
+  command = ["sleep", "600"]
+  networks_advanced { name = docker_network.n.name }
+}
 EOF
 }
 
@@ -190,16 +254,17 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    s3  = "http://localhost:$1"
+    sqs = "http://localhost:$1"
     ssm = "http://localhost:$1"
     sts = "http://localhost:$1"
   }
 }
-resource "aws_s3_bucket" "b" { bucket = "$LS_BUCKET" }
+# SQS, not S3: aws provider 6.x CreateBucket gets MalformedXML from LocalStack 4.4 (Terraform too).
+resource "aws_sqs_queue" "q" { name = "$LS_QUEUE" }
 resource "aws_ssm_parameter" "p" {
   name  = "$LS_PARAM"
   type  = "String"
-  value = aws_s3_bucket.b.id
+  value = aws_sqs_queue.q.url
 }
 EOF
 }
@@ -234,6 +299,9 @@ cleanup_gcp() {
   return 0
 }
 cleanup_docker() {
+  docker container inspect "$DOCKER_NET" >/dev/null 2>&1 \
+    && docker rm -f "$DOCKER_NET" >/dev/null 2>&1 \
+    && echo "cleanup: removed leftover docker container $DOCKER_NET" >&2
   docker network rm "$DOCKER_NET" >/dev/null 2>&1 \
     && echo "cleanup: removed leftover docker network $DOCKER_NET" >&2
   return 0
@@ -328,7 +396,7 @@ run_case() {
   case $c in aws|gcp|docker) CLEANUPS="$CLEANUPS $c" ;; esac
 
   case $c in
-    local) cfg_local "$dir" ;;
+    local|archive) "cfg_$c" "$dir" ;;
     localstack) cfg_localstack "$port" ;;
     *) "cfg_$c" ;;
   esac > "$dir/main.tf"
@@ -352,8 +420,10 @@ run_case() {
   case $c in
     aws) aws ssm get-parameter --region us-east-1 --name "$AWS_PARAM" >/dev/null 2>&1 && leftover=yes ;;
     gcp) gcloud storage buckets describe "gs://$GCP_BUCKET" >/dev/null 2>&1 && leftover=yes ;;
-    docker) docker network inspect "$DOCKER_NET" >/dev/null 2>&1 && leftover=yes ;;
+    docker) { docker network inspect "$DOCKER_NET" || docker container inspect "$DOCKER_NET"; } \
+              >/dev/null 2>&1 && leftover=yes ;;
     local) [ -e "$dir/hello.txt" ] && leftover=yes ;;
+    archive) [ -e "$dir/sum.txt" ] && leftover=yes ;;
   esac
   if [ -n "$leftover" ]; then
     destroy="$destroy (LEFTOVER)"

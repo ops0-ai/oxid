@@ -451,7 +451,7 @@ fn parse_address(address: &str) -> (&str, &str) {
 /// Normalize provider source to full registry path.
 /// e.g. "hashicorp/aws" → "registry.terraform.io/hashicorp/aws"
 fn normalize_provider_name(source: &str) -> String {
-    if source.contains('/') && !source.contains("registry.terraform.io") {
+    if source.matches('/').count() == 1 {
         format!("registry.terraform.io/{}", source)
     } else {
         source.to_string()

@@ -901,6 +901,9 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         store_outputs(&workspace, &backend, &ws.id, &data_states).await?;
     }
 
+    if summary.failed > 0 {
+        anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
+    }
     Ok(())
 }
 
@@ -1219,6 +1222,9 @@ async fn cmd_destroy(cli: &Cli, _targets: &[String], auto_approve: bool) -> Resu
     println!();
     println!("{}", summary);
 
+    if summary.failed > 0 {
+        anyhow::bail!("Destroy failed: {} resource(s) failed", summary.failed);
+    }
     Ok(())
 }
 

@@ -1,0 +1,372 @@
+//! Provider compatibility: source resolution, schema-driven type conversion, the proposed
+//! new state sent to PlanResourceChange, block normalization and one-run-per-node walking.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use oxid::dag::resource_graph::{build_resource_dag, resolve_provider_source};
+use oxid::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus, WalkMode};
+use oxid::executor::engine::{build_full_resource_config, build_provider_map, proposed_state};
+use oxid::executor::objchange::{normalize_blocks, proposed_new};
+use oxid::hcl::parser::parse_hcl;
+use oxid::provider::cache::ProviderCache;
+use oxid::provider::manager::ProviderManager;
+use oxid::provider::registry::RegistryClient;
+use serde_json::{json, Value};
+
+fn parse(src: &str) -> oxid::config::types::WorkspaceConfig {
+    let mut ws = parse_hcl(src, Path::new("main.tf")).unwrap();
+    ws.resolve_provider_sources();
+    ws
+}
+
+// ─── Source resolution ─────────────────────────────────────────────────────
+
+#[test]
+fn provider_block_takes_source_and_version_from_required_providers() {
+    let ws = parse(
+        r#"terraform {
+  required_providers {
+    shell  = { source = "scottwinkler/shell", version = "1.7.10" }
+    docker = { source = "registry.opentofu.org/kreuzwerker/docker" }
+    aws    = "~> 6.0"
+  }
+}
+provider "shell" {}
+provider "docker" {}
+provider "aws" { alias = "west" }
+provider "random" {}
+resource "shell_script" "s" {}
+resource "docker_network" "n" {}"#,
+    );
+    let by_name = |n: &str| ws.providers.iter().find(|p| p.name == n).unwrap();
+    assert_eq!(by_name("shell").source, "scottwinkler/shell");
+    assert_eq!(
+        by_name("shell").version_constraint.as_deref(),
+        Some("1.7.10")
+    );
+    assert_eq!(
+        by_name("docker").source,
+        "registry.opentofu.org/kreuzwerker/docker"
+    );
+    // Legacy `name = "constraint"` form: version only, hashicorp namespace
+    assert_eq!(by_name("aws").source, "hashicorp/aws");
+    assert_eq!(by_name("aws").version_constraint.as_deref(), Some("~> 6.0"));
+    assert_eq!(by_name("aws").alias.as_deref(), Some("west"));
+    // No required_providers entry: hashicorp default
+    assert_eq!(by_name("random").source, "hashicorp/random");
+
+    let map = build_provider_map(&ws);
+    assert_eq!(
+        resolve_provider_source(&ws.resources[0], &map),
+        "scottwinkler/shell"
+    );
+    assert_eq!(
+        resolve_provider_source(&ws.resources[1], &map),
+        "registry.opentofu.org/kreuzwerker/docker"
+    );
+}
+
+#[test]
+fn source_forms_parse_with_or_without_host() {
+    for (src, ns, ty) in [
+        ("scottwinkler/shell", "scottwinkler", "shell"),
+        (
+            "registry.terraform.io/kreuzwerker/docker",
+            "kreuzwerker",
+            "docker",
+        ),
+        (
+            "registry.opentofu.org/hashicorp/random",
+            "hashicorp",
+            "random",
+        ),
+    ] {
+        let (n, t) = RegistryClient::parse_source(src).unwrap();
+        assert_eq!((n.as_str(), t.as_str()), (ns, ty), "{}", src);
+    }
+    for bad in [
+        "a/b/c/d",
+        "evil.example/../..",
+        "../x",
+        "ns/..",
+        "ns/a b",
+        "/x",
+    ] {
+        assert!(RegistryClient::parse_source(bad).is_err(), "{}", bad);
+    }
+}
+
+// ─── Schema-driven type conversion ─────────────────────────────────────────
+
+#[test]
+fn config_values_convert_to_schema_primitive_types() {
+    // aws provider 6.x declares skip_metadata_api_check as a string
+    let schema = json!({"block": {"attributes": [
+        {"name": "skip_metadata_api_check", "type": "string", "optional": true},
+        {"name": "max_retries", "type": "number", "optional": true},
+        {"name": "insecure", "type": "bool", "optional": true},
+        {"name": "ports", "type": ["list", "string"], "optional": true}
+    ]}});
+    let cfg = json!({
+        "skip_metadata_api_check": true,
+        "max_retries": "5",
+        "insecure": "false",
+        "ports": [80, 443]
+    });
+    assert_eq!(
+        build_full_resource_config(&cfg, &schema),
+        json!({
+            "skip_metadata_api_check": "true",
+            "max_retries": 5,
+            "insecure": false,
+            "ports": ["80", "443"]
+        })
+    );
+}
+
+// ─── Proposed new state ────────────────────────────────────────────────────
+
+fn block_schema() -> Value {
+    json!({
+        "attributes": [
+            {"name": "name", "type": "string", "required": true},
+            {"name": "id", "type": "string", "computed": true},
+            {"name": "rfc3339", "type": "string", "optional": true, "computed": true},
+            {"name": "tags", "type": ["map", "string"], "optional": true}
+        ],
+        "block_types": [
+            {"type_name": "rule", "nesting": 2, "block": {"attributes": [
+                {"name": "port", "type": "number", "required": true},
+                {"name": "arn", "type": "string", "computed": true}
+            ]}},
+            {"type_name": "port", "nesting": 3, "block": {"attributes": [
+                {"name": "internal", "type": "number", "required": true},
+                {"name": "ip", "type": "string", "optional": true, "computed": true}
+            ]}},
+            {"type_name": "env", "nesting": 4, "block": {"attributes": [
+                {"name": "v", "type": "string", "optional": true},
+                {"name": "h", "type": "string", "computed": true}
+            ]}},
+            {"type_name": "single", "nesting": 1, "block": {"attributes": [
+                {"name": "x", "type": "string", "optional": true},
+                {"name": "y", "type": "string", "computed": true}
+            ]}}
+        ]
+    })
+}
+
+#[test]
+fn computed_attributes_left_null_keep_their_prior_value() {
+    let prior = json!({
+        "name": "a", "id": "i-1", "rfc3339": "2026-01-01T00:00:00Z", "tags": {"k": "v"},
+        "rule": [{"port": 80, "arn": "arn:1"}, {"port": 81, "arn": "arn:2"}],
+        "port": [{"internal": 1, "ip": "1.1.1.1"}, {"internal": 2, "ip": "2.2.2.2"}],
+        "env": {"a": {"v": "x", "h": "hash"}},
+        "single": {"x": "s", "y": "computed"}
+    });
+    let config = json!({
+        "name": "b", "id": null, "rfc3339": null, "tags": null,
+        "rule": [{"port": 80, "arn": null}, {"port": 82, "arn": null}],
+        "port": [{"internal": 2, "ip": null}, {"internal": 3, "ip": null}],
+        "env": {"a": {"v": "x", "h": null}, "b": {"v": "y", "h": null}},
+        "single": {"x": "s", "y": null}
+    });
+    assert_eq!(
+        proposed_new(&block_schema(), &prior, &config),
+        json!({
+            // config wins for non-computed (including a removed optional map)
+            "name": "b", "id": "i-1", "rfc3339": "2026-01-01T00:00:00Z", "tags": null,
+            // lists pair by index
+            "rule": [{"port": 80, "arn": "arn:1"}, {"port": 82, "arn": "arn:2"}],
+            // sets pair by configured values; new elements stay as configured
+            "port": [{"internal": 2, "ip": "2.2.2.2"}, {"internal": 3, "ip": null}],
+            // maps pair by key
+            "env": {"a": {"v": "x", "h": "hash"}, "b": {"v": "y", "h": null}},
+            "single": {"x": "s", "y": "computed"}
+        })
+    );
+}
+
+#[test]
+fn configured_value_overrides_computed_prior() {
+    let prior = json!({"name": "a", "id": "i-1", "rfc3339": "old"});
+    let config = json!({"name": "a", "id": null, "rfc3339": "new"});
+    let p = proposed_new(&block_schema(), &prior, &config);
+    assert_eq!(p["rfc3339"], json!("new"));
+    assert_eq!(p["id"], json!("i-1"));
+}
+
+#[test]
+fn create_proposes_the_config_and_ignore_changes_still_applies() {
+    let config = json!({"name": "a", "id": null});
+    assert_eq!(proposed_new(&block_schema(), &Value::Null, &config), config);
+
+    let schema = json!({"block": block_schema()});
+    let prior = json!({"name": "old", "id": "i-1", "tags": {"k": "v"}});
+    let config = json!({"name": "new", "id": null, "tags": {"k": "w"}});
+    let p = proposed_state(Some(&schema), &prior, &config, &["tags".to_string()]);
+    assert_eq!(p, json!({"name": "new", "id": "i-1", "tags": {"k": "v"}}));
+    // Without a schema the config is proposed unchanged
+    assert_eq!(proposed_state(None, &prior, &config, &[]), config);
+}
+
+// ─── Block normalization ───────────────────────────────────────────────────
+
+#[test]
+fn null_collection_blocks_normalize_to_empty() {
+    let v = json!({
+        "name": "a", "rule": null, "port": null, "env": null, "single": null,
+        "tags": null
+    });
+    assert_eq!(
+        normalize_blocks(&block_schema(), v),
+        json!({
+            "name": "a", "rule": [], "port": [], "env": {}, "single": null,
+            "tags": null
+        })
+    );
+    // Recurses into nested blocks
+    let schema = json!({"block_types": [{"type_name": "outer", "nesting": 2,
+        "block": {"block_types": [{"type_name": "inner", "nesting": 3, "block": {}}]}}]});
+    assert_eq!(
+        normalize_blocks(&schema, json!({"outer": [{"inner": null}]})),
+        json!({"outer": [{"inner": []}]})
+    );
+}
+
+#[test]
+fn null_blocks_in_stored_state_pad_to_empty() {
+    let schema = json!({"block": block_schema()});
+    let padded = build_full_resource_config(&json!({"name": "a", "rule": null}), &schema);
+    assert_eq!(padded["rule"], json!([]));
+    assert_eq!(padded["env"], json!({}));
+    assert_eq!(padded["single"], Value::Null);
+}
+
+// ─── Walker ────────────────────────────────────────────────────────────────
+
+/// Walk the graph of `src`; `dep[0]` finishes last, `fail` makes those addresses fail.
+async fn walk(src: &str, fail: &'static [&'static str]) -> (usize, Vec<NodeResult>, usize) {
+    let ws = parse(src);
+    let (graph, _) = build_resource_dag(&ws, &HashMap::new(), &HashMap::new()).unwrap();
+    let total = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&total);
+    let exec: NodeExecutor = Box::new(move |_, node| {
+        t.fetch_add(1, Ordering::SeqCst);
+        let addr = node.address().to_string();
+        Box::pin(async move {
+            if addr == "a_b.dep[0]" {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if fail.contains(&addr.as_str()) {
+                anyhow::bail!("boom");
+            }
+            Ok(None)
+        })
+    });
+    let results = DagWalker::new(4)
+        .walk(&graph, Arc::new(exec), WalkMode::Apply)
+        .await
+        .unwrap();
+    let edges = graph.edge_count();
+    (total.load(Ordering::SeqCst), results, edges)
+}
+
+#[tokio::test]
+async fn node_with_several_edges_to_one_dependency_runs_once() {
+    let (runs, results, edges) = walk(
+        r#"resource "a_b" "dep" { count = 2 }
+resource "a_b" "x" {
+  one   = a_b.dep[0].id
+  again = a_b.dep[0].id
+  all   = a_b.dep[*].id
+}"#,
+        &[],
+    )
+    .await;
+    assert!(edges > 2, "test needs parallel edges, got {}", edges);
+    assert_eq!(runs, 3);
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.status == NodeStatus::Succeeded));
+}
+
+#[tokio::test]
+async fn dependent_of_two_failed_nodes_is_skipped_once() {
+    let (runs, results, _) = walk(
+        r#"resource "a_b" "dep" { count = 2 }
+resource "a_b" "x" { all = a_b.dep[*].id }"#,
+        &["a_b.dep[0]", "a_b.dep[1]"],
+    )
+    .await;
+    assert_eq!(runs, 2);
+    let skipped: Vec<_> = results
+        .iter()
+        .filter(|r| matches!(r.status, NodeStatus::Skipped(_)))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{:?}", results);
+    assert_eq!(results.len(), 3);
+    let failed = results.iter().find(|r| r.address == "a_b.dep[1]").unwrap();
+    assert_eq!(failed.status, NodeStatus::Failed("boom".into()));
+}
+
+#[test]
+fn set_elements_match_through_nested_blocks_with_computed_values() {
+    let schema = json!({"block_types": [{"type_name": "rule", "nesting": 3, "block": {
+        "attributes": [
+            {"name": "port", "type": "number", "required": true},
+            {"name": "id", "type": "string", "computed": true}
+        ],
+        "block_types": [{"type_name": "target", "nesting": 2, "block": {"attributes": [
+            {"name": "host", "type": "string", "required": true},
+            {"name": "ip", "type": "string", "computed": true}
+        ]}}]
+    }}]});
+    let prior = json!({"rule": [
+        {"port": 1, "id": "r1", "target": [{"host": "a", "ip": "1.1.1.1"}]},
+        {"port": 2, "id": "r2", "target": [{"host": "b", "ip": "2.2.2.2"}]}
+    ]});
+    let config = json!({"rule": [
+        {"port": 2, "id": null, "target": [{"host": "b", "ip": null}]},
+        {"port": 1, "id": null, "target": [{"host": "changed", "ip": null}]}
+    ]});
+    assert_eq!(
+        proposed_new(&schema, &prior, &config),
+        json!({"rule": [
+            {"port": 2, "id": "r2", "target": [{"host": "b", "ip": "2.2.2.2"}]},
+            {"port": 1, "id": null, "target": [{"host": "changed", "ip": null}]}
+        ]})
+    );
+}
+
+#[test]
+fn cache_paths_and_lock_addresses_are_per_registry_host() {
+    let cache = ProviderCache::new("/c".into());
+    assert_eq!(
+        cache.version_dir("hashicorp", "random", "3.7.2"),
+        Path::new("/c/registry.terraform.io/hashicorp/random/3.7.2")
+    );
+    assert_eq!(
+        cache
+            .for_host("registry.opentofu.org")
+            .version_dir("hashicorp", "random", "3.7.2"),
+        Path::new("/c/registry.opentofu.org/hashicorp/random/3.7.2")
+    );
+}
+
+#[tokio::test]
+async fn unsafe_registry_host_is_rejected_before_any_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProviderManager::new(dir.path().to_path_buf());
+    for src in ["../evil/x", "..a/evil/x", "a..b/evil/x", "ev il/n/x"] {
+        let e = pm.ensure_provider(src, "1.0.0").await.unwrap_err();
+        assert!(
+            format!("{:#}", e).contains("invalid registry host"),
+            "{}: {:#}",
+            src,
+            e
+        );
+    }
+}

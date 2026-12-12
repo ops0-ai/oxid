@@ -113,7 +113,7 @@ impl RegistryClient {
     }
 
     /// Registry hostname used in lock file addresses (e.g. `registry.terraform.io`).
-    fn host(&self) -> &str {
+    pub fn host(&self) -> &str {
         self.base_url
             .split_once("://")
             .map_or(self.base_url.as_str(), |(_, rest)| rest)
@@ -122,11 +122,24 @@ impl RegistryClient {
     /// Parse a provider source string like "hashicorp/aws" or "registry.terraform.io/hashicorp/aws".
     pub fn parse_source(source: &str) -> Result<(String, String)> {
         let parts: Vec<&str> = source.split('/').collect();
-        match parts.len() {
-            2 => Ok((parts[0].to_string(), parts[1].to_string())),
-            3 => Ok((parts[1].to_string(), parts[2].to_string())),
+        let (namespace, provider_type) = match parts.len() {
+            2 => (parts[0], parts[1]),
+            3 => (parts[1], parts[2]),
             _ => bail!("Invalid provider source '{}'. Expected format: namespace/type or hostname/namespace/type", source),
+        };
+        // Both become URL and cache path components: Terraform's name rules, no `..`.
+        let valid = |n: &str| {
+            n.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        };
+        if !valid(namespace) || !valid(provider_type) {
+            bail!(
+                "Invalid provider source '{}': bad namespace or type",
+                source
+            );
         }
+        Ok((namespace.to_string(), provider_type.to_string()))
     }
 
     /// List available versions for a provider.

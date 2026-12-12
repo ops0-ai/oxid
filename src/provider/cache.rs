@@ -24,6 +24,8 @@ pub const VERIFIED_MARKER: &str = ".oxid-verified";
 pub struct ProviderCache {
     root: PathBuf,
     lock_file: PathBuf,
+    /// Registry host: first path level of the cache and of lock file addresses.
+    host: String,
 }
 
 impl ProviderCache {
@@ -31,6 +33,17 @@ impl ProviderCache {
         Self {
             root,
             lock_file: PathBuf::from(LOCK_FILE_NAME),
+            host: "registry.terraform.io".to_string(),
+        }
+    }
+
+    /// The same cache for providers from another registry host. `host` must already be
+    /// validated as a hostname (it becomes a path component).
+    pub fn for_host(&self, host: &str) -> Self {
+        Self {
+            root: self.root.clone(),
+            lock_file: self.lock_file.clone(),
+            host: host.to_string(),
         }
     }
 
@@ -43,7 +56,7 @@ impl ProviderCache {
     /// Get the cache directory for a specific provider version.
     pub fn version_dir(&self, namespace: &str, provider_type: &str, version: &str) -> PathBuf {
         self.root
-            .join("registry.terraform.io")
+            .join(&self.host)
             .join(namespace)
             .join(provider_type)
             .join(version)
@@ -59,7 +72,7 @@ impl ProviderCache {
     ) -> Result<Option<PathBuf>> {
         let provider_dir = self
             .root
-            .join("registry.terraform.io")
+            .join(&self.host)
             .join(namespace)
             .join(provider_type);
 
@@ -79,7 +92,7 @@ impl ProviderCache {
 
         // A version pinned in the lock file wins over "latest cached", as in Terraform.
         let lock = LockFile::load(&self.lock_file)?;
-        let address = provider_address("registry.terraform.io", namespace, provider_type);
+        let address = provider_address(&self.host, namespace, provider_type);
         if let Some(locked) = lock.providers.get(&address) {
             let v = locked.version.as_str();
             // Locked version is a path component (validate) and must still satisfy the constraint;
@@ -151,7 +164,7 @@ impl ProviderCache {
             bail!("Corrupt verification record {}", marker.display());
         }
 
-        let address = provider_address("registry.terraform.io", namespace, provider_type);
+        let address = provider_address(&self.host, namespace, provider_type);
         LockFile::load(&self.lock_file)?
             .verify(&address, version, &hashes)
             .with_context(|| {
