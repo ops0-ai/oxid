@@ -82,10 +82,9 @@ impl ProviderManager {
             [host, _, _] => host,
             _ => self.registry.host(),
         };
-        Ok(
-            instance_source(&format!("{}/{}/{}", host, namespace, provider_type), alias)
-                .to_ascii_lowercase(),
-        )
+        // Aliases are case-sensitive in Terraform; the registry address is not.
+        let base = format!("{}/{}/{}", host, namespace, provider_type).to_ascii_lowercase();
+        Ok(instance_source(&base, alias))
     }
 
     /// Ensure a provider is available (downloaded + cached).
@@ -393,9 +392,18 @@ fn schema_cache_header(binary: &Path, protocol: ProtocolVersion) -> Option<Strin
     if hashes.is_empty() {
         return None;
     }
+    // The proto definitions decide which fields survive decode/encode: a cache written by a
+    // build with other protos must not be read as complete.
+    use sha2::Digest;
+    let protos = sha2::Sha256::new()
+        .chain_update(include_bytes!("../../proto/tfplugin5.proto"))
+        .chain_update(include_bytes!("../../proto/tfplugin6.proto"))
+        .finalize();
     Some(format!(
-        "oxid-schema-cache {} p{} {}\n",
+        "oxid-schema-cache {} {} {} p{} {}\n",
         SCHEMA_CACHE_FORMAT,
+        env!("CARGO_PKG_VERSION"),
+        hex::encode(&protos[..8]),
         protocol,
         hashes.join(",")
     ))

@@ -1149,7 +1149,8 @@ impl ResourceEngine {
                 .await
                 .with_context(|| format!("Failed to initialize provider {}", label))
             })
-            .buffer_unordered(self.parallelism.max(1))
+            // Each instance is a provider process (hundreds of MB for AWS): start a few at a time.
+            .buffer_unordered(self.parallelism.clamp(1, 4))
             .try_collect::<Vec<()>>()
             .await?;
         Ok(())

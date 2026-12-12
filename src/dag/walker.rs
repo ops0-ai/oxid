@@ -435,7 +435,12 @@ fn spawn_node(
     tokio::spawn(async move {
         let _permit = semaphore.acquire().await.unwrap();
 
-        let result = executor(idx, node).await;
+        // A panicking node fails like an error; otherwise its result never arrives and the
+        // walk waits forever.
+        let result =
+            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(executor(idx, node)))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error: panicked")));
 
         let node_result = match result {
             Ok(outputs) => NodeResult {

@@ -2527,37 +2527,56 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         let resources = backend
             .list_resources(&ws.id, &ResourceFilter::default())
             .await?;
+        // The provider instance comes from the config where the resource is still in it:
+        // rows written before aliases were supported store the source without its alias.
+        let config_sources: std::collections::HashMap<String, String> = {
+            let (graph, _) = dag::resource_graph::build_resource_dag(
+                &workspace,
+                &executor::engine::build_provider_map(&workspace),
+                &executor::engine::build_variable_defaults(&workspace)?,
+            )?;
+            graph
+                .node_weights()
+                .filter_map(|n| match n {
+                    dag::resource_graph::DagNode::Resource {
+                        address,
+                        provider_source,
+                        ..
+                    } => Some((address.clone(), provider_source.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+
         // Read resources concurrently (at most --parallelism at once), in state order.
         use futures::StreamExt;
         let pm = engine.provider_manager();
-        let reads: Vec<_> =
-            futures::stream::iter(resources.iter().filter(|r| !r.provider_source.is_empty()))
-                .map(|resource| async move {
-                    let stored_state: serde_json::Value =
-                        serde_json::from_str(&resource.attributes_json).unwrap_or_default();
+        let reads: Vec<_> = futures::stream::iter(resources.iter().filter_map(|r| {
+            let source = config_sources.get(&r.address).unwrap_or(&r.provider_source);
+            (!source.is_empty()).then_some((r, source))
+        }))
+        .map(|(resource, source)| async move {
+            let stored_state: serde_json::Value =
+                serde_json::from_str(&resource.attributes_json).unwrap_or_default();
 
-                    // Pad with schema so ReadResource gets all required attributes
-                    let padded_state = if let Ok(Some(ref schema)) = pm
-                        .get_resource_schema(&resource.provider_source, &resource.resource_type)
-                        .await
-                    {
-                        executor::engine::build_full_resource_config(&stored_state, schema)
-                    } else {
-                        stored_state.clone()
-                    };
+            // Pad with schema so ReadResource gets all required attributes
+            let padded_state = if let Ok(Some(ref schema)) = pm
+                .get_resource_schema(source, &resource.resource_type)
+                .await
+            {
+                executor::engine::build_full_resource_config(&stored_state, schema)
+            } else {
+                stored_state.clone()
+            };
 
-                    let read = pm
-                        .read_resource(
-                            &resource.provider_source,
-                            &resource.resource_type,
-                            &padded_state,
-                        )
-                        .await;
-                    (resource, stored_state, read)
-                })
-                .buffered(cli.parallelism.max(1))
-                .collect()
+            let read = pm
+                .read_resource(source, &resource.resource_type, &padded_state)
                 .await;
+            (resource, stored_state, read)
+        })
+        .buffered(cli.parallelism.max(1))
+        .collect()
+        .await;
 
         let mut refreshed = 0;
         for (resource, stored_state, read) in reads {

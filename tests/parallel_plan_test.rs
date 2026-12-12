@@ -223,3 +223,33 @@ fn instance_sources_round_trip() {
         assert_eq!(split_instance(&instance), (source, alias), "{instance}");
     }
 }
+
+#[tokio::test]
+async fn any_node_failure_fails_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = manager(dir.path());
+    let backend = SqliteBackend::open_memory().unwrap();
+    backend.initialize().await.unwrap();
+    let ws_id = backend.create_workspace("default").await.unwrap();
+    let mut ws = parse_hcl(
+        r#"
+resource "random_pet" "ok" { count = 12 }
+resource "random_pet" "bad" { length = var.missing }
+resource "random_pet" "after_bad" { prefix = random_pet.bad.id }
+"#,
+        Path::new("main.tf"),
+    )
+    .unwrap();
+    ws.resolve_provider_sources();
+    for parallelism in [1, 10] {
+        let err = ResourceEngine::new(Arc::clone(&pm), parallelism)
+            .plan(&ws, &backend, &ws_id, true, &[], false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("random_pet.bad: invalid configuration"),
+            "parallelism {parallelism}: {err:#}"
+        );
+    }
+    pm.stop_all().await.unwrap();
+}
