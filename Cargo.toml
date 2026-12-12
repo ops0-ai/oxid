@@ -81,6 +81,7 @@ aws-config = { version = "1", features = ["behavior-version-latest"], optional =
 # Provider SHA256SUMS signature verification (pure-Rust OpenPGP). 0.21.1 rather than the newest
 # 0.22.x, which was under two weeks old when adopted; bzip2 default feature not needed.
 pgp = { version = "0.21.1", default-features = false }
+base64 = "0.22"
 
 [features]
 default = ["sqlite", "postgres", "s3-backend"]

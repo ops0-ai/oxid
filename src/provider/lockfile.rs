@@ -108,10 +108,27 @@ impl LockFile {
 
     /// Atomically write the lock file (temp file + rename).
     pub fn save(&self, path: &Path) -> Result<()> {
-        let tmp = path.with_extension("hcl.tmp");
-        std::fs::write(&tmp, self.to_hcl_string())
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("Failed to write {}", path.display()))
+        use std::io::Write;
+
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("Failed to create temp file in {}", dir.display()))?;
+        tmp.write_all(self.to_hcl_string().as_bytes())
+            .context("Failed to write lock file")?;
+        // NamedTempFile is 0600; the lock file is meant to be committed and shared.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+                .context("Failed to set lock file permissions")?;
+        }
+        tmp.persist(path)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+        Ok(())
     }
 
     /// Refuse if the lock file pins hashes for this provider version and none of `hashes` match.

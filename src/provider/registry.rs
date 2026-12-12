@@ -62,10 +62,12 @@ struct DownloadResponse {
     protocols: Vec<String>,
     shasums_url: String,
     shasums_signature_url: String,
+    // Missing keys make signature verification fail (unless explicitly skipped).
+    #[serde(default)]
     signing_keys: SigningKeys,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SigningKeys {
     #[serde(default)]
     gpg_public_keys: Vec<GpgPublicKey>,
@@ -183,7 +185,12 @@ impl RegistryClient {
         provider_type: &str,
         constraint: &str,
     ) -> Result<String> {
-        let versions = self.list_versions(namespace, provider_type).await?;
+        let versions: Vec<String> = self
+            .list_versions(namespace, provider_type)
+            .await?
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
 
         if versions.is_empty() {
             bail!(
@@ -193,95 +200,113 @@ impl RegistryClient {
             );
         }
 
-        let constraint = constraint.trim();
+        let lock = LockFile::load(&self.lock_file)?;
+        let address = provider_address(self.host(), namespace, provider_type);
+        let locked = lock.providers.get(&address).map(|p| p.version.as_str());
+        select_version(&versions, constraint, locked)
+            .with_context(|| format!("Provider {}/{}", namespace, provider_type))
+    }
+}
 
-        // Exact version
-        if !constraint.starts_with('~')
-            && !constraint.starts_with('>')
-            && !constraint.starts_with('<')
-            && !constraint.starts_with('=')
-        {
-            if versions.iter().any(|(v, _)| v == constraint) {
-                return Ok(constraint.to_string());
-            }
-            bail!(
-                "Version {} not found for {}/{}",
-                constraint,
-                namespace,
-                provider_type
-            );
+/// Pick the version to install from the registry's `versions` for `constraint`.
+/// If `locked` (the lock file's version) satisfies the constraint it wins, as in Terraform;
+/// otherwise the newest match is chosen.
+pub fn select_version(
+    versions: &[String],
+    constraint: &str,
+    locked: Option<&str>,
+) -> Result<String> {
+    let constraint = constraint.trim();
+    let pick = |mut matching: Vec<&str>| -> Result<String> {
+        if let Some(l) = locked.filter(|l| matching.contains(l)) {
+            return Ok(l.to_string());
         }
-
-        // ~> pessimistic constraint: ~> 1.2 means >= 1.2.0, < 2.0.0
-        if constraint.starts_with("~>") {
-            let version_part = constraint.trim_start_matches("~>").trim();
-            let parts: Vec<u64> = version_part
-                .split('.')
-                .filter_map(|p| p.parse().ok())
-                .collect();
-
-            let mut matching: Vec<&str> = versions
-                .iter()
-                .filter(|(v, _)| {
-                    let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-                    if v_parts.len() < parts.len() {
-                        return false;
-                    }
-                    // Must match all but last constraint part, and last must be >=
-                    for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
-                        if v_parts.get(i) != Some(part) {
-                            return false;
-                        }
-                    }
-                    let last_idx = parts.len() - 1;
-                    v_parts
-                        .get(last_idx)
-                        .map(|v| *v >= parts[last_idx])
-                        .unwrap_or(false)
-                })
-                .map(|(v, _)| v.as_str())
-                .collect();
-
-            matching.sort_by(|a, b| compare_versions(b, a));
-
-            return matching
-                .first()
-                .map(|v| v.to_string())
-                .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint));
-        }
-
-        // >= constraint
-        if constraint.starts_with(">=") {
-            let version_part = constraint.trim_start_matches(">=").trim();
-            let min_parts: Vec<u64> = version_part
-                .split('.')
-                .filter_map(|p| p.parse().ok())
-                .collect();
-
-            let mut matching: Vec<&str> = versions
-                .iter()
-                .filter(|(v, _)| {
-                    let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-                    compare_version_tuples(&v_parts, &min_parts) != std::cmp::Ordering::Less
-                })
-                .map(|(v, _)| v.as_str())
-                .collect();
-
-            matching.sort_by(|a, b| compare_versions(b, a));
-
-            return matching
-                .first()
-                .map(|v| v.to_string())
-                .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint));
-        }
-
-        // Fallback: latest version
-        versions
+        matching.sort_by(|a, b| compare_versions(b, a));
+        matching
             .first()
-            .map(|(v, _)| v.clone())
-            .ok_or_else(|| anyhow::anyhow!("No versions available"))
+            .map(|v| v.to_string())
+            .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint))
+    };
+
+    // Exact version
+    if !constraint.starts_with('~')
+        && !constraint.starts_with('>')
+        && !constraint.starts_with('<')
+        && !constraint.starts_with('=')
+    {
+        if versions.iter().any(|v| v == constraint) {
+            return Ok(constraint.to_string());
+        }
+        bail!("Version {} not found", constraint);
     }
 
+    // ~> pessimistic constraint: ~> 1.2 means >= 1.2.0, < 2.0.0
+    if constraint.starts_with("~>") {
+        let version_part = constraint.trim_start_matches("~>").trim();
+        let parts: Vec<u64> = version_part
+            .split('.')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        if parts.is_empty() {
+            bail!("Invalid version constraint '{}'", constraint);
+        }
+
+        let matching: Vec<&str> = versions
+            .iter()
+            .filter(|v| {
+                let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
+                if v_parts.len() < parts.len() {
+                    return false;
+                }
+                // Must match all but last constraint part, and last must be >=
+                for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
+                    if v_parts.get(i) != Some(part) {
+                        return false;
+                    }
+                }
+                let last_idx = parts.len() - 1;
+                v_parts
+                    .get(last_idx)
+                    .map(|v| *v >= parts[last_idx])
+                    .unwrap_or(false)
+            })
+            .map(|v| v.as_str())
+            .collect();
+
+        return pick(matching);
+    }
+
+    // >= constraint
+    if constraint.starts_with(">=") {
+        let version_part = constraint.trim_start_matches(">=").trim();
+        let min_parts: Vec<u64> = version_part
+            .split('.')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+
+        let matching: Vec<&str> = versions
+            .iter()
+            .filter(|v| {
+                let v_parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
+                compare_version_tuples(&v_parts, &min_parts) != std::cmp::Ordering::Less
+            })
+            .map(|v| v.as_str())
+            .collect();
+
+        return pick(matching);
+    }
+
+    // Fallback (other operators): locked version if listed, else the registry's first entry
+    if let Some(l) = locked.filter(|l| versions.iter().any(|v| v == l)) {
+        return Ok(l.to_string());
+    }
+    versions
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No versions available"))
+}
+
+impl RegistryClient {
     /// Get the download URL and metadata for a specific provider version.
     pub async fn get_download_info(
         &self,
@@ -409,14 +434,11 @@ impl RegistryClient {
         let sums = parse_sha256sums(sums_text)?;
         let digest = verify_archive_checksum(&zip_bytes, &source.shasum, &sums, &source.filename)
             .with_context(|| format!("Refusing provider {}", label))?;
-        let zh = format!("zh:{}", digest);
+        // h1: lets lock files written by `terraform providers lock` (mirror installs) match too.
+        let own_hashes = vec![format!("zh:{}", digest), h1_hash(&zip_bytes)?];
 
         let address = provider_address(self.host(), &source.namespace, &source.provider_type);
-        LockFile::load(&self.lock_file)?.verify(
-            &address,
-            &source.version,
-            std::slice::from_ref(&zh),
-        )?;
+        LockFile::load(&self.lock_file)?.verify(&address, &source.version, &own_hashes)?;
 
         // Stale marker from an earlier install must not vouch for this extraction.
         std::fs::create_dir_all(dest_dir)
@@ -427,18 +449,11 @@ impl RegistryClient {
                 .with_context(|| format!("Failed to remove {}", marker.display()))?;
         }
         let binary_path = extract_provider_archive(&zip_bytes, dest_dir)?;
-        std::fs::write(&marker, format!("{}\n", zh))
+        std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
             .with_context(|| format!("Failed to write {}", marker.display()))?;
 
-        // Lock every platform's zip hash (from the signed SHA256SUMS), like `terraform init`.
-        let prefix = format!(
-            "terraform-provider-{}_{}_",
-            source.provider_type, source.version
-        );
-        let all_platforms = sums
-            .iter()
-            .filter(|(name, _)| name.starts_with(&prefix) && name.ends_with(".zip"))
-            .map(|(_, hash)| format!("zh:{}", hash));
+        // Lock every hash in the signed SHA256SUMS (all platforms), exactly as `terraform init`.
+        let all_platforms = sums.values().map(|hash| format!("zh:{}", hash));
 
         // Providers download concurrently: serialize the read-modify-write so no entry is lost.
         // No `.await` happens while this is held.
@@ -447,11 +462,11 @@ impl RegistryClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut lock = LockFile::load(&self.lock_file)?;
-        lock.verify(&address, &source.version, std::slice::from_ref(&zh))?;
+        lock.verify(&address, &source.version, &own_hashes)?;
         lock.record(
             &address,
             &source.version,
-            all_platforms.chain(std::iter::once(zh)),
+            all_platforms.chain(own_hashes.iter().cloned()),
         );
         lock.save(&self.lock_file)?;
 
@@ -470,6 +485,36 @@ fn is_safe_version(v: &str) -> bool {
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Terraform's `h1:` hash of a provider zip (Go `dirhash.HashZip`): SHA-256 over the sorted
+/// lines `"<hex sha256 of entry>  <entry name>\n"`, base64-encoded.
+pub fn h1_hash(archive: &[u8]) -> Result<String> {
+    use base64::Engine;
+
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .context("Provider archive is not a valid zip")?;
+    let mut files = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name().to_string();
+        if name.contains('\n') {
+            bail!("zip entry name contains a newline");
+        }
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut entry, &mut hasher)
+            .with_context(|| format!("Failed to read {}", name))?;
+        files.push((name, hex::encode(hasher.finalize())));
+    }
+    files.sort();
+    let mut summary = Sha256::new();
+    for (name, hash) in &files {
+        summary.update(format!("{}  {}\n", hash, name));
+    }
+    Ok(format!(
+        "h1:{}",
+        base64::engine::general_purpose::STANDARD.encode(summary.finalize())
+    ))
 }
 
 /// Parse a `SHA256SUMS` file (`<hex>  <filename>` per line) into filename -> lowercase hex.

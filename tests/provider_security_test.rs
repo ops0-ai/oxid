@@ -7,8 +7,8 @@ use std::io::Write;
 use oxid::provider::cache::{ProviderCache, VERIFIED_MARKER};
 use oxid::provider::lockfile::LockFile;
 use oxid::provider::registry::{
-    extract_provider_archive, parse_sha256sums, sha256_hex, verify_archive_checksum,
-    verify_detached_signature,
+    extract_provider_archive, h1_hash, parse_sha256sums, select_version, sha256_hex,
+    verify_archive_checksum, verify_detached_signature,
 };
 
 // ── checksums ──────────────────────────────────────────────────────────────
@@ -297,6 +297,61 @@ fn cache_requires_verification_record_and_matching_lock() {
     )
     .unwrap();
     assert!(cache.find_exact("hashicorp", "random", "3.6.0").is_err());
+}
+
+// ── h1 hash + version pinning ──────────────────────────────────────────────
+
+#[test]
+fn h1_hash_is_order_independent_and_content_sensitive() {
+    // The algorithm was checked manually: it reproduces the h1: that `terraform providers lock`
+    // writes for hashicorp/random 3.9.1 darwin_arm64 (PlW+UZ4E...).
+    let a = make_zip(&[("terraform-provider-x_v1", b"bin"), ("LICENSE", b"MIT")]);
+    let b = make_zip(&[("LICENSE", b"MIT"), ("terraform-provider-x_v1", b"bin")]);
+    let c = make_zip(&[("LICENSE", b"MIT"), ("terraform-provider-x_v1", b"BIN")]);
+    let ha = h1_hash(&a).unwrap();
+    assert!(ha.starts_with("h1:"));
+    assert_eq!(ha, h1_hash(&b).unwrap());
+    assert_ne!(ha, h1_hash(&c).unwrap());
+
+    // A lock file holding only h1: hashes (mirror installs) accepts the matching package.
+    let lock = LockFile::parse(&format!(
+        "provider \"registry.terraform.io/x/y\" {{\n  version = \"1.0.0\"\n  hashes = [\"{ha}\"]\n}}\n"
+    ))
+    .unwrap();
+    let zh = format!("zh:{}", sha256_hex(&a));
+    assert!(lock
+        .verify("registry.terraform.io/x/y", "1.0.0", &[zh.clone(), ha])
+        .is_ok());
+    assert!(lock
+        .verify("registry.terraform.io/x/y", "1.0.0", &[zh])
+        .is_err());
+}
+
+#[test]
+fn locked_version_wins_when_it_satisfies_constraint() {
+    let versions: Vec<String> = ["3.7.0", "3.6.0", "2.0.0"].map(String::from).to_vec();
+    assert_eq!(select_version(&versions, "~> 3.0", None).unwrap(), "3.7.0");
+    assert_eq!(
+        select_version(&versions, "~> 3.0", Some("3.6.0")).unwrap(),
+        "3.6.0"
+    );
+    assert_eq!(
+        select_version(&versions, ">= 0.0.0", Some("3.6.0")).unwrap(),
+        "3.6.0"
+    );
+    // Lock no longer satisfies the constraint: newest match wins (lock entry gets re-recorded).
+    assert_eq!(
+        select_version(&versions, "~> 3.0", Some("2.0.0")).unwrap(),
+        "3.7.0"
+    );
+    // Exact constraint always wins.
+    assert_eq!(
+        select_version(&versions, "2.0.0", Some("3.6.0")).unwrap(),
+        "2.0.0"
+    );
+    assert!(select_version(&versions, "9.9.9", None).is_err());
+    // Used to panic (empty version after "~>").
+    assert!(select_version(&versions, "~>", None).is_err());
 }
 
 // ── network ────────────────────────────────────────────────────────────────

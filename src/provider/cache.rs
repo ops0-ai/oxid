@@ -121,8 +121,8 @@ impl ProviderCache {
         };
 
         let marker = version_dir.join(VERIFIED_MARKER);
-        let hash = match std::fs::read_to_string(&marker) {
-            Ok(s) => s.trim().to_string(),
+        let hashes: Vec<String> = match std::fs::read_to_string(&marker) {
+            Ok(s) => s.lines().map(|l| l.trim().to_string()).collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 debug!(
                     "Cached provider {} has no verification record; re-downloading",
@@ -134,13 +134,17 @@ impl ProviderCache {
                 return Err(e).with_context(|| format!("Failed to read {}", marker.display()))
             }
         };
-        if !hash.starts_with("zh:") {
+        if hashes.is_empty()
+            || !hashes
+                .iter()
+                .all(|h| h.starts_with("zh:") || h.starts_with("h1:"))
+        {
             bail!("Corrupt verification record {}", marker.display());
         }
 
         let address = provider_address("registry.terraform.io", namespace, provider_type);
         LockFile::load(&self.lock_file)?
-            .verify(&address, version, &[hash])
+            .verify(&address, version, &hashes)
             .with_context(|| {
                 format!(
                     "Cached provider in {} does not match the lock file; delete that directory to re-download",
