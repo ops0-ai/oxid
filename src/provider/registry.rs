@@ -113,7 +113,7 @@ impl RegistryClient {
     }
 
     /// Registry hostname used in lock file addresses (e.g. `registry.terraform.io`).
-    fn host(&self) -> &str {
+    pub fn host(&self) -> &str {
         self.base_url
             .split_once("://")
             .map_or(self.base_url.as_str(), |(_, rest)| rest)

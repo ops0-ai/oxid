@@ -60,6 +60,8 @@ pub fn parse_directory(dir: &Path) -> Result<WorkspaceConfig> {
         merge_workspace(&mut workspace, partial);
     }
 
+    workspace.resolve_provider_sources();
+
     // Load .tfvars files and apply them to variable defaults.
     // Precedence (highest to lowest):
     //   1. TF_VAR_xxx environment variables

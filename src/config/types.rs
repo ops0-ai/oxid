@@ -78,6 +78,24 @@ pub struct WorkspaceConfig {
     pub terraform_settings: Option<TerraformSettings>,
 }
 
+impl WorkspaceConfig {
+    /// Point every `provider` block at its `required_providers` entry (source and
+    /// version), the way Terraform does. Without an entry the source stays `hashicorp/<name>`.
+    pub fn resolve_provider_sources(&mut self) {
+        let Some(tf) = &self.terraform_settings else {
+            return;
+        };
+        for p in &mut self.providers {
+            if let Some(req) = tf.required_providers.get(&p.name) {
+                p.source = req.source.clone();
+                if p.version_constraint.is_none() {
+                    p.version_constraint = req.version.clone();
+                }
+            }
+        }
+    }
+}
+
 /// terraform {} block settings (required_providers, backend, etc.)
 #[derive(Debug, Clone, Default)]
 pub struct TerraformSettings {

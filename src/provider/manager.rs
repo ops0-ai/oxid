@@ -45,8 +45,19 @@ impl ProviderManager {
     pub async fn ensure_provider(&self, source: &str, version_constraint: &str) -> Result<PathBuf> {
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let key = format!("{}/{}", namespace, provider_type);
+        // `host/ns/type` sources are fetched from that host (e.g. registry.opentofu.org).
+        let host_registry;
+        let registry = match source.split('/').collect::<Vec<_>>()[..] {
+            [host, _, _] if !host.eq_ignore_ascii_case(self.registry.host()) => {
+                host_registry = RegistryClient::with_base_url(&format!("https://{}", host));
+                &host_registry
+            }
+            _ => &self.registry,
+        };
 
         // Check cache first
+        // shortcut: the cache is keyed by ns/type, not host; same-named providers from two
+        // registries share a slot. Key it by host if that ever matters.
         if let Some(cached) = self
             .cache
             .find(&namespace, &provider_type, version_constraint)?
@@ -62,8 +73,7 @@ impl ProviderManager {
             version_constraint = %version_constraint,
             "Resolving provider version"
         );
-        let version = self
-            .registry
+        let version = registry
             .resolve_version(&namespace, &provider_type, version_constraint)
             .await?;
 
@@ -83,15 +93,13 @@ impl ProviderManager {
             version = %version,
             "Downloading provider"
         );
-        let download_info = self
-            .registry
+        let download_info = registry
             .get_download_info(&namespace, &provider_type, &version)
             .await?;
 
         let dest_dir = self.cache.version_dir(&namespace, &provider_type, &version);
 
-        let binary_path = self
-            .registry
+        let binary_path = registry
             .download_provider(&download_info, &dest_dir)
             .await?;
 

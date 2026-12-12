@@ -44,6 +44,8 @@ impl ProviderConnection {
             .env(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
             .env("PLUGIN_MIN_PORT", "10000")
             .env("PLUGIN_MAX_PORT", "25000")
+            // Without this go-plugin falls back to the SDK's default (4 for older SDKs).
+            .env("PLUGIN_PROTOCOL_VERSIONS", "5,6")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
@@ -462,10 +464,13 @@ impl ProviderConnection {
                     }
                 }
                 check_diagnostics_v5(&inner.diagnostics)?;
-                let planned_state = inner
-                    .planned_state
-                    .map(|dv| dynamic_to_json_v5(&dv))
-                    .transpose()?;
+                let planned_state = self.normalize_state(
+                    type_name,
+                    inner
+                        .planned_state
+                        .map(|dv| dynamic_to_json_v5(&dv))
+                        .transpose()?,
+                );
                 let requires_replace: Vec<String> = inner
                     .requires_replace
                     .iter()
@@ -510,10 +515,13 @@ impl ProviderConnection {
                         })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
-                let planned_state = inner
-                    .planned_state
-                    .map(|dv| dynamic_to_json_v6(&dv))
-                    .transpose()?;
+                let planned_state = self.normalize_state(
+                    type_name,
+                    inner
+                        .planned_state
+                        .map(|dv| dynamic_to_json_v6(&dv))
+                        .transpose()?,
+                );
                 let requires_replace: Vec<String> = inner
                     .requires_replace
                     .iter()
@@ -591,10 +599,13 @@ impl ProviderConnection {
                     }
                 }
                 check_diagnostics_v5(&inner.diagnostics)?;
-                let new_state = inner
-                    .new_state
-                    .map(|dv| dynamic_to_json_v5(&dv))
-                    .transpose()?;
+                let new_state = self.normalize_state(
+                    type_name,
+                    inner
+                        .new_state
+                        .map(|dv| dynamic_to_json_v5(&dv))
+                        .transpose()?,
+                );
                 Ok(ApplyResult {
                     new_state,
                     private_data: inner.private,
@@ -629,10 +640,13 @@ impl ProviderConnection {
                         })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
-                let new_state = inner
-                    .new_state
-                    .map(|dv| dynamic_to_json_v6(&dv))
-                    .transpose()?;
+                let new_state = self.normalize_state(
+                    type_name,
+                    inner
+                        .new_state
+                        .map(|dv| dynamic_to_json_v6(&dv))
+                        .transpose()?,
+                );
                 Ok(ApplyResult {
                     new_state,
                     private_data: inner.private,
@@ -671,10 +685,11 @@ impl ProviderConnection {
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
-                inner
+                let new_state = inner
                     .new_state
                     .map(|dv| dynamic_to_json_v5(&dv))
-                    .transpose()
+                    .transpose()?;
+                Ok(self.normalize_state(type_name, new_state))
             }
             ProtocolVersion::V6 => {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
@@ -696,10 +711,11 @@ impl ProviderConnection {
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
-                inner
+                let new_state = inner
                     .new_state
                     .map(|dv| dynamic_to_json_v6(&dv))
-                    .transpose()
+                    .transpose()?;
+                Ok(self.normalize_state(type_name, new_state))
             }
         }
     }
@@ -878,6 +894,24 @@ impl ProviderConnection {
         }
         let _ = self.child.kill().await;
         Ok(())
+    }
+
+    /// Normalize a managed resource object returned by the provider (null list/set/map
+    /// blocks become empty), so stored, planned and refreshed states compare equal.
+    fn normalize_state(
+        &self,
+        type_name: &str,
+        state: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let block = self
+            .schemas
+            .as_ref()
+            .and_then(|s| s.resource_schemas.get(type_name))
+            .and_then(|s| s.get("block"));
+        match (state, block) {
+            (Some(v), Some(b)) => Some(crate::executor::objchange::normalize_blocks(b, v)),
+            (state, _) => state,
+        }
     }
 
     /// Get the schema for a specific resource type.

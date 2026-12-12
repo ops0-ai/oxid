@@ -390,9 +390,14 @@ impl ResourceEngine {
                         None
                     } else {
                         Some(match prior_state {
-                            Some(ref prior) => apply_ignore_changes(
-                                &config_json,
+                            Some(ref prior) => proposed_state(
+                                pm.get_resource_schema(provider_source, resource_type)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .as_ref(),
                                 prior,
+                                &config_json,
                                 &config.lifecycle.ignore_changes,
                             ),
                             None => config_json.clone(),
@@ -795,9 +800,14 @@ impl ResourceEngine {
                         };
 
                         let proposed = match prior_state {
-                            Some(ref prior) => apply_ignore_changes(
-                                &config_json,
+                            Some(ref prior) => proposed_state(
+                                pm.get_resource_schema(provider_source, resource_type)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .as_ref(),
                                 prior,
+                                &config_json,
                                 &config.lifecycle.ignore_changes,
                             ),
                             None => config_json.clone(),
@@ -1079,10 +1089,21 @@ impl ResourceEngine {
             .filter(|r| matches!(r.status, NodeStatus::Skipped(_)))
             .count();
 
-        // Count by action type from the plan
-        let added = plan.creates + plan.replaces;
-        let changed = plan.updates;
-        let destroyed = plan.deletes;
+        // Count only changes that actually succeeded, by their planned action
+        let (mut added, mut changed, mut destroyed) = (0, 0, 0);
+        for r in results.iter().filter(|r| r.status == NodeStatus::Succeeded) {
+            match plan
+                .changes
+                .iter()
+                .find(|c| c.address == r.address)
+                .map(|c| &c.action)
+            {
+                Some(ResourceAction::Create) | Some(ResourceAction::Replace) => added += 1,
+                Some(ResourceAction::Update) => changed += 1,
+                Some(ResourceAction::Delete) => destroyed += 1,
+                _ => {}
+            }
+        }
 
         info!(
             event = "apply.summary",
@@ -1864,7 +1885,11 @@ fn populate_block_attributes(
                 let nested_block_schema = bt.get("block");
 
                 // Get user value from either full (if it was inserted as an attribute) or user_config
-                let user_val = full.remove(name).or_else(|| user_config.get(name).cloned());
+                // A null LIST/SET/MAP block (old state rows) gets the empty default below.
+                let user_val = full
+                    .remove(name)
+                    .or_else(|| user_config.get(name).cloned())
+                    .filter(|v| !v.is_null());
 
                 if let Some(user_val) = user_val {
                     let val = match (is_list_or_set, &user_val) {
@@ -2097,6 +2122,21 @@ fn resource_index_to_json(
         }
         None => None,
     }
+}
+
+/// The proposed new state sent to PlanResourceChange: Terraform's ProposedNew
+/// (computed attributes left null in config keep their prior value), then `ignore_changes`.
+pub fn proposed_state(
+    schema: Option<&serde_json::Value>,
+    prior: &serde_json::Value,
+    config: &serde_json::Value,
+    ignore: &[String],
+) -> serde_json::Value {
+    let proposed = match schema.and_then(|s| s.get("block")) {
+        Some(block) => super::objchange::proposed_new(block, prior, config),
+        None => config.clone(),
+    };
+    apply_ignore_changes(&proposed, prior, ignore)
 }
 
 /// Replace ignored top-level attributes in the proposed config with prior state values

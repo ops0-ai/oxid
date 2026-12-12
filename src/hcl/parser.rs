@@ -107,7 +107,7 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                         for attr_structure in inner_block.body().iter() {
                             if let hcl::Structure::Attribute(attr) = attr_structure {
                                 let name = attr.key.to_string();
-                                let req = parse_required_provider(&attr.expr)?;
+                                let req = parse_required_provider(&name, &attr.expr)?;
                                 settings.required_providers.insert(name, req);
                             }
                         }
@@ -158,19 +158,26 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
     }
 }
 
-fn parse_required_provider(expr: &hcl::Expression) -> Result<RequiredProvider> {
+fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<RequiredProvider> {
     let mut source = String::new();
     let mut version = None;
 
-    if let hcl::Expression::Object(obj) = expr {
-        for (key_expr, value_expr) in obj {
-            let key = object_key_to_string(key_expr)?;
-            match key.as_str() {
-                "source" => source = expr_to_string(value_expr),
-                "version" => version = Some(expr_to_string(value_expr)),
-                _ => {}
+    match expr {
+        hcl::Expression::Object(obj) => {
+            for (key_expr, value_expr) in obj {
+                let key = object_key_to_string(key_expr)?;
+                match key.as_str() {
+                    "source" => source = expr_to_string(value_expr),
+                    "version" => version = Some(expr_to_string(value_expr)),
+                    _ => {}
+                }
             }
         }
+        // Legacy form: `aws = "~> 5.0"` is a version constraint only.
+        other => version = Some(expr_to_string(other)),
+    }
+    if source.is_empty() {
+        source = format!("hashicorp/{}", name);
     }
 
     Ok(RequiredProvider { source, version })
