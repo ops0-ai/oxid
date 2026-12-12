@@ -1,7 +1,7 @@
 <p align="center">
   <h1 align="center">Oxid</h1>
   <p align="center">
-    <strong>Open-source infrastructure-as-code engine. Drop-in alternative to Terraform and OpenTofu.</strong>
+    <strong>Open-source infrastructure-as-code engine for your existing Terraform configs, with your infrastructure state in a real database.</strong>
   </p>
   <p align="center">
     <a href="https://oxid.sh/docs">Documentation</a> |
@@ -19,7 +19,7 @@
 
 ---
 
-Oxid reads your existing `.tf` files, talks directly to AWS/GCP/Azure providers via gRPC, and stores state in SQLite or PostgreSQL. No Terraform or OpenTofu binary required.
+Oxid reads your existing `.tf` files, talks directly to any Terraform provider via gRPC, and stores state in SQLite or PostgreSQL. No Terraform or OpenTofu binary required.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
@@ -29,18 +29,18 @@ curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
 
 | | Terraform / OpenTofu | Oxid |
 |---|---|---|
-| Execution Model | Wave-based (batch) | Event-driven per-resource |
-| Parallelism | Resources in same wave wait for slowest | Dependents start instantly when deps complete |
-| State Backend | JSON file or remote backend | SQLite (local) / PostgreSQL (teams) |
-| Config Language | HCL only | HCL + YAML |
-| Provider Protocol | Wraps binary / shared lib | Direct gRPC (tfplugin5/6) |
-| Queryable State | `terraform show` | Full SQL queries |
+| State | One JSON document per workspace | Rows in SQLite (local) or PostgreSQL (teams), one per resource, with a version number |
+| Concurrent applies | One lock for the whole state | Locks only the resources a run changes; applies on different resources run in parallel |
+| Stale writes | Last writer wins inside a lock | Apply refuses if a resource changed between plan and lock |
+| Provider Protocol | Terraform core plus providers | Direct gRPC to the same providers (tfplugin5/6), no Terraform binary |
+| Provider supply chain | SHA-256, GPG, `.terraform.lock.hcl` | Same checks, compatible lock file |
+| Unsupported config | Error | Error (Oxid never guesses a value it cannot evaluate) |
+| Queryable State | `terraform show` | Read-only SQL queries |
 | Resource History | No built-in audit trail | Full change history with attribute diffs |
 | Blast Radius | No native support | Forward + reverse dependency analysis with depth levels |
 | Drift Detection | Manual plan comparison | Built-in `oxid drift` command |
 | Sensitive Output Encryption | Stored as plain text in state | AES-256 encrypted at rest (pgcrypto) |
 | Structured Logging | `TF_LOG` env var, unstructured text | JSON log file with resource IDs, actions, timing (Datadog/Splunk/OTel ready) |
-| Apply Efficiency | Re-evaluates all resources each apply | Smart apply - only touches changed resources, skips unchanged |
 | License | BSL / MPL | Apache-2.0 |
 
 ## Get Started
@@ -52,7 +52,7 @@ oxid plan       # preview changes
 oxid apply      # apply infrastructure
 ```
 
-Your existing `.tf` files, `.tfvars`, and `TF_VAR_*` environment variables work unchanged.
+Your existing `.tf` files, `.tfvars`, and `TF_VAR_*` environment variables work unchanged. Modules, `dynamic` blocks, `moved`/`import` blocks and provisioners are not supported yet; Oxid stops with a clear error when it meets one rather than planning something wrong.
 
 **[Full documentation at oxid.sh/docs](https://oxid.sh/docs)**
 
