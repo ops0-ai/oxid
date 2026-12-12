@@ -2110,9 +2110,16 @@ pub fn check_config_against_schema(
                     continue;
                 };
                 let within = format!("{within}{key}.");
+                // nesting MAP (4) is `{ label = { ... } }`
+                let is_map = bt.get("nesting").and_then(|n| n.as_i64()) == Some(4);
                 match value {
                     serde_json::Value::Array(items) => {
                         for item in items {
+                            check(address, &within, item, nested)?;
+                        }
+                    }
+                    serde_json::Value::Object(m) if is_map => {
+                        for item in m.values() {
                             check(address, &within, item, nested)?;
                         }
                     }

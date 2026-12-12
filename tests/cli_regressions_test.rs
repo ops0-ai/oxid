@@ -137,6 +137,30 @@ fn unknown_resource_arguments_and_blocks_are_refused() {
 }
 
 #[test]
+fn changing_a_locked_version_needs_init_upgrade() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let lock = || std::fs::read_to_string(dir.path().join(".terraform.lock.hcl")).unwrap();
+    assert!(lock().contains("version     = \"3.2.4\""), "{}", lock());
+
+    std::fs::write(
+        dir.path().join("main.tf"),
+        NULL_ONLY.replace("3.2.4", "3.2.3") + "resource \"null_resource\" \"a\" {}\n",
+    )
+    .unwrap();
+    for args in [&["plan"][..], &["init"]] {
+        let o = oxid(dir.path(), args);
+        assert!(!o.status.success(), "{args:?} should fail");
+        assert!(text(&o).contains("oxid init -upgrade"), "{}", text(&o));
+    }
+    ok(oxid(dir.path(), &["init", "-upgrade"]));
+    assert!(lock().contains("version     = \"3.2.3\""), "{}", lock());
+    ok(oxid(dir.path(), &["plan"]));
+}
+
+#[test]
 fn second_init_reports_cached_provider() {
     let dir = project(&format!(
         "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"

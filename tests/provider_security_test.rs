@@ -537,4 +537,22 @@ fn lock_file_refuses_a_different_version() {
         let e = cache.find("hashicorp", "random", constraint).unwrap_err();
         assert!(format!("{e:#}").contains("oxid init -upgrade"), "{e:#}");
     }
+
+    // -upgrade asks the registry, and a version other than the locked one is downloaded
+    // (verified and recorded in the lock file) even when it is cached.
+    let upgrading = cache.clone().with_upgrade(true);
+    assert!(upgrading
+        .find("hashicorp", "random", "~> 3.0")
+        .unwrap()
+        .is_none());
+    std::fs::write(
+        dir.path().join(".terraform.lock.hcl"),
+        "provider \"registry.terraform.io/hashicorp/random\" {\n  version = \"3.5.0\"\n  hashes = []\n}\n",
+    )
+    .unwrap();
+    assert!(upgrading
+        .find_exact("hashicorp", "random", "3.6.0")
+        .unwrap()
+        .is_none());
+    assert!(cache.find_exact("hashicorp", "random", "3.6.0").is_err());
 }

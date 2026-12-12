@@ -167,8 +167,12 @@ impl ProviderCache {
         let address = provider_address(&self.host, namespace, provider_type);
         let lock = LockFile::load(&self.lock_file)?;
         let locked = lock.providers.get(&address);
-        if let Some(l) = locked.filter(|l| l.version != version && !self.upgrade) {
-            return Err(upgrade_required(&address, &l.version, version));
+        if let Some(l) = locked.filter(|l| l.version != version) {
+            if !self.upgrade {
+                return Err(upgrade_required(&address, &l.version, version));
+            }
+            // Upgrading: download it, which verifies it and records it in the lock file.
+            return Ok(None);
         }
 
         let version_dir = self.version_dir(namespace, provider_type, version);

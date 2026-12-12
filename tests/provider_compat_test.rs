@@ -370,3 +370,41 @@ async fn unsafe_registry_host_is_rejected_before_any_download() {
         );
     }
 }
+
+#[test]
+fn config_is_checked_against_the_schema() {
+    use oxid::executor::engine::check_config_against_schema;
+    let schema = json!({"block": {
+        "attributes": [{"name": "name", "type": "string"}, {"name": "tags", "type": ["map", "string"]}],
+        "block_types": [
+            {"type_name": "rule", "nesting": 2, "block": {"attributes": [{"name": "port", "type": "number"}]}},
+            {"type_name": "named", "nesting": 4, "block": {"attributes": [{"name": "v", "type": "string"}]}},
+            {"type_name": "timeouts", "nesting": 1, "block": {"attributes": [{"name": "create", "type": "string"}]}}
+        ]
+    }});
+    let ok = json!({
+        "name": "a",
+        "tags": {"anything": "goes"},
+        "rule": [{"port": 1}, {"port": 2}],
+        "named": {"x": {"v": "1"}, "y": {"v": "2"}},
+        "timeouts": {"create": "5m"}
+    });
+    check_config_against_schema("t.a", &ok, &schema).unwrap();
+    for (config, needle) in [
+        (
+            json!({"bogus": 1}),
+            "Unsupported argument: an argument named \"bogus\"",
+        ),
+        (
+            json!({"foo": {}}),
+            "Unsupported block type: blocks of type \"foo\"",
+        ),
+        (json!({"rule": [{"port": 1, "nope": 2}]}), "\"rule.nope\""),
+        (json!({"rule": {"nope": 2}}), "\"rule.nope\""),
+        (json!({"named": {"x": {"nope": "1"}}}), "\"named.nope\""),
+    ] {
+        let e = check_config_against_schema("t.a", &config, &schema).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains(needle) && msg.starts_with("t.a: "), "{msg}");
+    }
+}

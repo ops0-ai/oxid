@@ -333,10 +333,7 @@ fn format_change(old: &serde_json::Value, new: &serde_json::Value) -> String {
         lines.push(format!("          {line}"));
     }
     lines.push("        }".to_string());
-    lines.join(
-        "
-",
-    )
+    lines.join("\n")
 }
 
 /// Format a JSON value for short inline display.
