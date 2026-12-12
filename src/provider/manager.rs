@@ -251,6 +251,7 @@ impl ProviderManager {
         prior_state: Option<&serde_json::Value>,
         proposed_new_state: Option<&serde_json::Value>,
         config: &serde_json::Value,
+        prior_private: &[u8],
     ) -> Result<super::protocol::PlanResult> {
         let key = self.instance_key(source)?;
 
@@ -260,8 +261,14 @@ impl ProviderManager {
             key
         ))?;
 
-        conn.plan_resource_change(type_name, prior_state, proposed_new_state, config)
-            .await
+        conn.plan_resource_change(
+            type_name,
+            prior_state,
+            proposed_new_state,
+            config,
+            prior_private,
+        )
+        .await
     }
 
     /// Execute an apply for a single resource.
@@ -298,7 +305,8 @@ impl ProviderManager {
         source: &str,
         type_name: &str,
         current_state: &serde_json::Value,
-    ) -> Result<Option<serde_json::Value>> {
+        private: &[u8],
+    ) -> Result<super::protocol::ReadResult> {
         let key = self.instance_key(source)?;
 
         let conns = self.connections.read().await;
@@ -306,7 +314,43 @@ impl ProviderManager {
             .get(&key)
             .context(format!("Provider {} not connected", key))?;
 
-        conn.read_resource(type_name, current_state).await
+        conn.read_resource(type_name, current_state, private).await
+    }
+
+    /// Upgrade a stored state written with schema `version` (UpgradeResourceState).
+    pub async fn upgrade_resource_state(
+        &self,
+        source: &str,
+        type_name: &str,
+        version: i64,
+        raw_json: &[u8],
+    ) -> Result<serde_json::Value> {
+        let key = self.instance_key(source)?;
+
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+
+        conn.upgrade_resource_state(type_name, version, raw_json)
+            .await
+    }
+
+    /// Import an existing object by ID (ImportResourceState).
+    pub async fn import_resource(
+        &self,
+        source: &str,
+        type_name: &str,
+        id: &str,
+    ) -> Result<Vec<super::protocol::ImportedResource>> {
+        let key = self.instance_key(source)?;
+
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+
+        conn.import_resource(type_name, id).await
     }
 
     /// Read a data source.

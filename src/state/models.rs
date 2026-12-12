@@ -17,12 +17,18 @@ pub struct ResourceState {
     pub status: String,
     pub attributes_json: String,
     pub sensitive_attrs: Vec<String>,
-    pub schema_version: i32,
+    /// The provider's resource schema version the attributes were written with.
+    /// `None` for rows written before oxid recorded it (taken as the current version).
+    pub schema_version: Option<i32>,
     pub created_at: String,
     pub updated_at: String,
     /// Optimistic-concurrency version: 1 on insert, +1 on every write.
     #[serde(default)]
     pub version: i64,
+    /// Opaque provider data stored with the instance (`private` in the provider protocol),
+    /// passed back on every later RPC for it. Empty when the provider sent none.
+    #[serde(default, skip_serializing)]
+    pub private: Vec<u8>,
 }
 
 impl ResourceState {
@@ -46,12 +52,22 @@ impl ResourceState {
             status: "planned".to_string(),
             attributes_json: "{}".to_string(),
             sensitive_attrs: vec![],
-            schema_version: 0,
+            schema_version: None,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
             version: 0,
+            private: vec![],
         }
     }
+}
+
+/// Decode a Terraform state instance's base64 `private` field (invalid or empty: none).
+pub fn decode_tfstate_private(private: Option<&str>) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(private?)
+        .ok()?;
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// Resource status values.

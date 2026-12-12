@@ -21,6 +21,63 @@ fn state_err(e: &anyhow::Error) -> &StateError {
 
 // ─── Shared scenarios (run against every backend) ──────────────────────────
 
+/// Provider private data and the resource schema version round-trip through every write path.
+async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let mut r = ResourceState::new(&ws, "random_password", "p", "random_password.p");
+    r.private = vec![0, 1, 2, 255];
+    r.schema_version = Some(3);
+    b.upsert_resource(&r).await.unwrap();
+    let got = b.get_resource(&ws, &r.address).await.unwrap().unwrap();
+    assert_eq!(got.private, vec![0, 1, 2, 255]);
+    assert_eq!(got.schema_version, Some(3));
+
+    // Checked update replaces both; empty private is stored as NULL and reads back empty.
+    let mut next = got.clone();
+    next.private = vec![];
+    next.schema_version = Some(4);
+    b.upsert_resource_checked(&next, Some(got.version))
+        .await
+        .unwrap();
+    let got = &b.list_resources(&ws, &Default::default()).await.unwrap()[0];
+    assert!(got.private.is_empty());
+    assert_eq!(got.schema_version, Some(4));
+    let rows = b
+        .query_raw("SELECT COUNT(*) AS n FROM resources WHERE private IS NULL")
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["n"], 1);
+
+    // Terraform state carries private as base64 and the schema version per instance.
+    let tfstate = r#"{"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
+        "provider":"provider[\"registry.terraform.io/hashicorp/aws\"]",
+        "instances":[{"schema_version":1,"private":"eyJhIjoxfQ==","attributes":{"id":"q1"}}]}]}"#;
+    b.import_tfstate(&ws, tfstate).await.unwrap();
+    let q = b
+        .get_resource(&ws, "aws_sqs_queue.q")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q.private, br#"{"a":1}"#);
+    assert_eq!(q.schema_version, Some(1));
+    // Sync updates them for an existing address too.
+    b.sync_tfstate(
+        &ws,
+        &tfstate
+            .replace("eyJhIjoxfQ==", "eyJhIjoyfQ==")
+            .replace("\"schema_version\":1", "\"schema_version\":2"),
+    )
+    .await
+    .unwrap();
+    let q = b
+        .get_resource(&ws, "aws_sqs_queue.q")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q.private, br#"{"a":2}"#);
+    assert_eq!(q.schema_version, Some(2));
+}
+
 async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
@@ -229,6 +286,11 @@ async fn sqlite_versions() {
 }
 
 #[tokio::test]
+async fn sqlite_private_and_schema_version() {
+    check_private_and_schema_version(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
 async fn sqlite_locks() {
     check_locks(&sqlite().await, "ws").await;
 }
@@ -301,7 +363,68 @@ async fn sqlite_upgrades_v044_in_place() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 2);
+    assert_eq!(rows[0]["v"], 3);
+}
+
+/// A database at migration 2 (v0.5 before provider private data).
+fn create_v2_sqlite(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    )
+    .unwrap();
+    for (version, stmts) in &oxid::state::migration::SQLITE_MIGRATIONS[..2] {
+        for sql in *stmts {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 'now')",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
+             VALUES ('w1', 'default', 't', 't', 'l', 5);
+         INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+             attributes_json, schema_version, created_at, updated_at, version)
+         VALUES ('r1', 'w1', 'random_pet', 'a', 'random_pet.a', 'created', '{\"id\":\"x\"}', 0, 't', 't', 7),
+                ('r2', 'w1', 'aws_vpc', 'b', 'aws_vpc.b', 'created', '{\"id\":\"vpc-1\"}', 1, 't', 't', 2);",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v2_to_v3() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    create_v2_sqlite(&path);
+
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    b.initialize().await.unwrap(); // idempotent
+
+    let ws = b.get_workspace("default").await.unwrap().unwrap();
+    assert_eq!((ws.lineage.as_str(), ws.serial), ("l", 5));
+    let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
+    assert_eq!(a.attributes_json, r#"{"id":"x"}"#);
+    assert_eq!(a.version, 7);
+    // oxid wrote 0 whatever the provider's version was: unknown
+    assert_eq!(a.schema_version, None);
+    assert!(a.private.is_empty());
+    // A real version (from imported Terraform state) is kept
+    let v = b.get_resource("w1", "aws_vpc.b").await.unwrap().unwrap();
+    assert_eq!((v.schema_version, v.version), (Some(1), 2));
+
+    let mut next = a.clone();
+    next.private = b"p".to_vec();
+    next.schema_version = Some(0);
+    assert_eq!(b.upsert_resource_checked(&next, Some(7)).await.unwrap(), 8);
+    let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
+    assert_eq!(
+        (a.private.as_slice(), a.schema_version),
+        (&b"p"[..], Some(0))
+    );
 }
 
 #[tokio::test]
@@ -400,6 +523,78 @@ mod pg {
     async fn pg_versions() {
         let t = pg_or_skip!();
         check_versions(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_private_and_schema_version() {
+        let t = pg_or_skip!();
+        check_private_and_schema_version(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_upgrades_v2_to_v3() {
+        let t = pg_or_skip!();
+        // Schema at migration 2, written the way v0.5 before migration 3 did.
+        drop(PostgresBackend::connect(&t.url, &t.name).await.unwrap());
+        let pool = t.raw().await;
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (version, stmts) in &postgres_schema::PG_MIGRATIONS[..2] {
+            for sql in *stmts {
+                for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    sqlx::query(stmt).execute(&pool).await.unwrap();
+                }
+            }
+            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, now())")
+                .bind(version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
+                 VALUES ('w1', 'default', now(), now(), 'l', 5);
+             INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+                 attributes_json, schema_version, created_at, updated_at, version)
+             VALUES ('r1', 'w1', 'random_pet', 'a', 'random_pet.a', 'created', '{\"id\":\"x\"}', 0, now(), now(), 7),
+                    ('r2', 'w1', 'aws_vpc', 'b', 'aws_vpc.b', 'created', '{\"id\":\"vpc-1\"}', 1, now(), now(), 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let b = t.backend().await;
+        t.backend().await; // second initialize is a no-op
+        let ws = b.get_workspace("default").await.unwrap().unwrap();
+        assert_eq!((ws.lineage.as_str(), ws.serial), ("l", 5));
+        let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
+        assert_eq!(a.attributes_json, r#"{"id":"x"}"#);
+        assert_eq!((a.schema_version, a.version), (None, 7));
+        assert!(a.private.is_empty());
+        let v = b.get_resource("w1", "aws_vpc.b").await.unwrap().unwrap();
+        assert_eq!((v.schema_version, v.version), (Some(1), 2));
+
+        let mut next = a.clone();
+        next.private = b"p".to_vec();
+        next.schema_version = Some(0);
+        assert_eq!(b.upsert_resource_checked(&next, Some(7)).await.unwrap(), 8);
+        let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
+        assert_eq!(
+            (a.private.as_slice(), a.schema_version),
+            (&b"p"[..], Some(0))
+        );
+        let rows = b
+            .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["v"], 3);
+        pool.close().await;
         t.drop().await;
     }
 

@@ -25,15 +25,24 @@ UPDATE workspaces SET lineage =
 CREATE INDEX IF NOT EXISTS idx_resource_locks_workspace ON resource_locks(workspace_id);
 ";
 
+/// SQLite migration 3: provider private data per instance. Before v3 oxid wrote 0 as the
+/// schema version whatever the provider's was, so a 0 is unknown (NULL: taken as current);
+/// non-zero values came from imported Terraform state and are real.
+const SQLITE_V3: &str = "
+ALTER TABLE resources ADD COLUMN private BLOB;
+UPDATE resources SET schema_version = NULL WHERE schema_version = 0;
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (1, &[schema::CREATE_TABLES_SQL, schema::CREATE_INDEXES_SQL]),
     (2, &[SQLITE_V2]),
+    (3, &[SQLITE_V3]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 2;
+pub const LATEST_VERSION: i64 = 3;
 
 /// Fail if the database was written by a newer oxid.
 pub fn ensure_not_newer(found: i64) -> Result<()> {

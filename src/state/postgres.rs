@@ -344,7 +344,7 @@ impl StateBackend for PostgresBackend {
         let row = sqlx::query(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
              FROM resources WHERE workspace_id = $1 AND address = $2",
         )
         .bind(workspace_id)
@@ -365,15 +365,16 @@ impl StateBackend for PostgresBackend {
             "WITH up AS (
                 INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
                 ON CONFLICT(workspace_id, address) DO UPDATE SET
                     status = EXCLUDED.status,
                     attributes_json = EXCLUDED.attributes_json,
                     sensitive_attrs = EXCLUDED.sensitive_attrs,
                     schema_version = EXCLUDED.schema_version,
                     updated_at = EXCLUDED.updated_at,
-                    version = resources.version + 1
+                    version = resources.version + 1,
+                    private = EXCLUDED.private
                 RETURNING workspace_id)
              UPDATE workspaces SET serial = serial + 1 WHERE id IN (SELECT workspace_id FROM up)",
         )
@@ -392,6 +393,7 @@ impl StateBackend for PostgresBackend {
         .bind(resource.schema_version)
         .bind(created_at)
         .bind(updated_at)
+        .bind(private_param(&resource.private))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -418,7 +420,7 @@ impl StateBackend for PostgresBackend {
         let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
              FROM resources WHERE workspace_id = $1",
         );
         let mut param_values: Vec<String> = vec![workspace_id.to_string()];
@@ -634,8 +636,8 @@ impl StateBackend for PostgresBackend {
                     "WITH up AS (
                         INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                             resource_mode, provider_source, index_key, address, status,
-                            attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1)
+                            attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
                         ON CONFLICT(workspace_id, address) DO NOTHING
                         RETURNING workspace_id, version),
                      s AS (UPDATE workspaces SET serial = serial + 1
@@ -657,6 +659,7 @@ impl StateBackend for PostgresBackend {
                 .bind(r.schema_version)
                 .bind(parse_ts(&r.created_at))
                 .bind(updated_at)
+                .bind(private_param(&r.private))
                 .fetch_optional(&self.pool)
                 .await?
             }
@@ -664,7 +667,7 @@ impl StateBackend for PostgresBackend {
                 sqlx::query_scalar(
                     "WITH up AS (
                         UPDATE resources SET status = $1, attributes_json = $2, sensitive_attrs = $3,
-                            schema_version = $4, updated_at = $5, version = version + 1
+                            schema_version = $4, updated_at = $5, version = version + 1, private = $9
                         WHERE workspace_id = $6 AND address = $7 AND version = $8
                         RETURNING workspace_id, version),
                      s AS (UPDATE workspaces SET serial = serial + 1
@@ -679,6 +682,7 @@ impl StateBackend for PostgresBackend {
                 .bind(&r.workspace_id)
                 .bind(&r.address)
                 .bind(v)
+                .bind(private_param(&r.private))
                 .fetch_optional(&self.pool)
                 .await?
             }
@@ -1116,8 +1120,8 @@ impl StateBackend for PostgresBackend {
                 let result = sqlx::query(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
                      ON CONFLICT(workspace_id, address) DO NOTHING",
                 )
                 .bind(&id)
@@ -1135,6 +1139,7 @@ impl StateBackend for PostgresBackend {
                 .bind(instance.schema_version.unwrap_or(0))
                 .bind(now)
                 .bind(now)
+                .bind(instance.private_bytes())
                 .execute(&self.pool)
                 .await;
 
@@ -1254,13 +1259,15 @@ impl StateBackend for PostgresBackend {
                 let result = sqlx::query(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
                      ON CONFLICT(workspace_id, address) DO UPDATE SET
                         attributes_json = EXCLUDED.attributes_json,
                         sensitive_attrs = EXCLUDED.sensitive_attrs,
                         provider_source = EXCLUDED.provider_source,
                         status = EXCLUDED.status,
+                        schema_version = EXCLUDED.schema_version,
+                        private = EXCLUDED.private,
                         updated_at = EXCLUDED.updated_at,
                         version = resources.version + 1",
                 )
@@ -1279,6 +1286,7 @@ impl StateBackend for PostgresBackend {
                 .bind(instance.schema_version.unwrap_or(0))
                 .bind(now)
                 .bind(now)
+                .bind(instance.private_bytes())
                 .execute(&self.pool)
                 .await;
 
@@ -1443,7 +1451,17 @@ fn resource_from_row(row: &sqlx::postgres::PgRow) -> ResourceState {
         created_at: read_ts(row, "created_at"),
         updated_at: read_ts(row, "updated_at"),
         version: row.try_get("version").unwrap_or_default(),
+        private: row
+            .try_get::<Option<Vec<u8>>, _>("private")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     }
+}
+
+/// Empty private data is stored as NULL.
+fn private_param(private: &[u8]) -> Option<&[u8]> {
+    (!private.is_empty()).then_some(private)
 }
 
 fn workspace_from_row(r: &sqlx::postgres::PgRow) -> Workspace {
@@ -1541,6 +1559,9 @@ struct TfInstance {
     index_key: Option<String>,
     #[serde(default)]
     schema_version: Option<i32>,
+    /// Base64 provider private data, as Terraform writes it.
+    #[serde(default)]
+    private: Option<String>,
     #[serde(default)]
     attributes: serde_json::Value,
     #[serde(default)]
@@ -1548,6 +1569,12 @@ struct TfInstance {
     #[serde(default)]
     #[allow(dead_code)]
     dependencies: Vec<serde_json::Value>,
+}
+
+impl TfInstance {
+    fn private_bytes(&self) -> Option<Vec<u8>> {
+        super::models::decode_tfstate_private(self.private.as_deref())
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

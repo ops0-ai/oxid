@@ -167,9 +167,17 @@ UPDATE workspaces SET lineage = md5(random()::text || clock_timestamp()::text ||
 CREATE INDEX IF NOT EXISTS idx_resource_locks_workspace ON resource_locks(workspace_id)
 ";
 
+/// Migration 3: provider private data per instance; legacy 0 schema versions become
+/// unknown (see `migration::SQLITE_V3`).
+pub const PG_V3_SQL: &str = "
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS private BYTEA;
+UPDATE resources SET schema_version = NULL WHERE schema_version = 0
+";
+
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
 pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (1, &[PG_CREATE_TABLES_SQL, PG_CREATE_INDEXES_SQL]),
     (2, &[PG_V2_SQL]),
+    (3, &[PG_V3_SQL]),
 ];

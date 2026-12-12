@@ -55,6 +55,12 @@ pub struct PlannedChange {
     pub user_config: Option<serde_json::Value>,
     pub requires_replace: Vec<String>,
     pub planned_private: Vec<u8>,
+    /// Provider private data for `prior_state` (stored, or from the refresh).
+    #[serde(default)]
+    pub prior_private: Vec<u8>,
+    /// Set when the stored state was upgraded to this provider schema version for the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded_schema_version: Option<i32>,
     /// Count index (0, 1, ...) or for_each key for indexed resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
@@ -238,10 +244,9 @@ impl ResourceEngine {
             )
             .await?
         {
-            let attrs = serde_json::from_str::<serde_json::Value>(&res.attributes_json)
-                .with_context(|| format!("{}: corrupt state", res.address))?;
-            resource_states.insert(res.address.clone(), attrs.clone());
-            prior_states.insert(res.address, attrs);
+            let stored = StoredInstance::from_row(&res)?;
+            resource_states.insert(res.address.clone(), stored.state.clone());
+            prior_states.insert(res.address, stored);
         }
 
         // Fail on cycles or bad references in locals before planning anything
@@ -406,19 +411,15 @@ impl ResourceEngine {
         // resolve references like `aws_s3_bucket.public_scripts.id`.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
         // Stored states, read once (the run holds locks on everything it changes).
-        let stored_states: Arc<HashMap<String, serde_json::Value>> = Arc::new(
+        let stored_states: Arc<HashMap<String, StoredInstance>> = Arc::new(
             backend
                 .list_resources(
                     workspace_id,
                     &crate::state::models::ResourceFilter::default(),
                 )
                 .await?
-                .into_iter()
-                .map(|r| {
-                    let attrs = serde_json::from_str(&r.attributes_json)
-                        .with_context(|| format!("{}: corrupt state", r.address))?;
-                    Ok((r.address, attrs))
-                })
+                .iter()
+                .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
                 .collect::<Result<_>>()?,
         );
 
@@ -461,9 +462,24 @@ impl ResourceEngine {
                         )
                         .with_scope(scope)
                         .with_index(index.as_ref());
+                        let schema = pm
+                            .get_resource_schema(provider_source, resource_type)
+                            .await
+                            .ok()
+                            .flatten();
+                        let stored = stored_states.get(address);
                         // Skip unchanged resources — just load their state for dependents
                         let Some(planned_action) = changed_addresses.get(address) else {
-                            if let Some(state) = stored_states.get(address).cloned() {
+                            if let Some(stored) = stored {
+                                let (state, _) = upgrade_stored(
+                                    &pm,
+                                    provider_source,
+                                    resource_type,
+                                    stored,
+                                    schema.as_deref(),
+                                )
+                                .await
+                                .with_context(|| format!("{}: upgrading state failed", address))?;
                                 resource_states.insert(address.clone(), state.clone());
                                 debug!(
                                     event = "resource.skip",
@@ -484,11 +500,6 @@ impl ResourceEngine {
 
                         // Pad config and prior state with all schema attributes (cty msgpack
                         // needs every key)
-                        let schema = pm
-                            .get_resource_schema(provider_source, resource_type)
-                            .await
-                            .ok()
-                            .flatten();
                         let pad = |v: &serde_json::Value| match schema {
                             Some(ref s) => build_full_resource_config(v, s),
                             None => v.clone(),
@@ -497,10 +508,20 @@ impl ResourceEngine {
 
                         // A planned create ignores any stale row (the object vanished
                         // during refresh); the upsert below overwrites it.
-                        let prior_state = if planned_action == "+" {
-                            None
-                        } else {
-                            stored_states.get(address).map(pad)
+                        let stored = stored.filter(|_| planned_action != "+");
+                        let prior_private = stored.map(|s| s.private.as_slice()).unwrap_or(&[]);
+                        let prior_state = match stored {
+                            Some(stored) => Some(pad(&upgrade_stored(
+                                &pm,
+                                provider_source,
+                                resource_type,
+                                stored,
+                                schema.as_deref(),
+                            )
+                            .await
+                            .with_context(|| format!("{}: upgrading state failed", address))?
+                            .0)),
+                            None => None,
                         };
 
                         let proposed = match prior_state {
@@ -521,6 +542,7 @@ impl ResourceEngine {
                                 prior_state.as_ref(),
                                 Some(&proposed),
                                 &config_json,
+                                prior_private,
                             )
                             .await
                             .with_context(|| {
@@ -577,6 +599,7 @@ impl ResourceEngine {
                                         provider_source,
                                         resource_type,
                                         prior,
+                                        prior_private,
                                         &config_json,
                                     )
                                     .await
@@ -635,6 +658,9 @@ impl ResourceEngine {
                             resource_state.provider_source = provider_source.to_string();
                             resource_state.status = "created".to_string();
                             resource_state.attributes_json = serde_json::to_string(new_state)?;
+                            resource_state.private = apply_result.private_data.clone();
+                            resource_state.schema_version =
+                                schema.as_deref().and_then(schema_version_of);
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -684,6 +710,7 @@ impl ResourceEngine {
                                 provider_source,
                                 resource_type,
                                 &old,
+                                prior_private,
                                 &config_json,
                             )
                             .await;
@@ -844,6 +871,7 @@ impl ResourceEngine {
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
+        let mut stored_states = HashMap::new();
         for res in backend
             .list_resources(
                 workspace_id,
@@ -851,10 +879,11 @@ impl ResourceEngine {
             )
             .await?
         {
-            let attrs = serde_json::from_str::<serde_json::Value>(&res.attributes_json)
-                .with_context(|| format!("{}: corrupt state", res.address))?;
-            resource_states.insert(res.address, attrs);
+            let stored = StoredInstance::from_row(&res)?;
+            resource_states.insert(res.address.clone(), stored.state.clone());
+            stored_states.insert(res.address, stored);
         }
+        let stored_states = Arc::new(stored_states);
         for idx in graph.node_indices() {
             if let DagNode::Resource {
                 address, config, ..
@@ -899,6 +928,7 @@ impl ResourceEngine {
             let var_defaults = var_defaults.clone();
             let scope = Arc::clone(&scope);
             let resource_states = Arc::clone(&resource_states);
+            let stored_states = Arc::clone(&stored_states);
 
             Box::pin(async move {
                 match node {
@@ -911,29 +941,34 @@ impl ResourceEngine {
                         ..
                     } => {
                         // Current state, as loaded under the workspace lock
-                        let current_state_raw = resource_states.get(address).map(|s| s.clone());
+                        let Some(stored) = stored_states.get(address) else {
+                            debug!(address = %address, "Resource not in state, skipping destroy");
+                            return Ok(None);
+                        };
                         let eval_ctx =
                             EvalContext::with_states(var_defaults.clone(), resource_states)
                                 .with_scope(scope)
                                 .with_index(index.as_ref());
 
-                        if current_state_raw.is_none() {
-                            debug!(address = %address, "Resource not in state, skipping destroy");
-                            return Ok(None);
-                        }
-
+                        let schema = pm
+                            .get_resource_schema(provider_source, resource_type)
+                            .await
+                            .ok()
+                            .flatten();
+                        let (upgraded, _) = upgrade_stored(
+                            &pm,
+                            provider_source,
+                            resource_type,
+                            stored,
+                            schema.as_deref(),
+                        )
+                        .await
+                        .with_context(|| format!("{}: upgrading state failed", address))?;
                         // Pad current_state with all schema attributes (provider requires all keys)
-                        let current_state = if let Some(ref raw) = current_state_raw {
-                            if let Ok(Some(ref schema)) =
-                                pm.get_resource_schema(provider_source, resource_type).await
-                            {
-                                Some(build_full_resource_config(raw, schema))
-                            } else {
-                                current_state_raw.clone()
-                            }
-                        } else {
-                            None
-                        };
+                        let current_state = Some(match schema {
+                            Some(ref schema) => build_full_resource_config(&upgraded, schema),
+                            None => upgraded,
+                        });
 
                         // Values not in state (e.g. data sources) are sent as null for a delete
                         let user_config = super::unknown::strip_unknowns(
@@ -942,12 +977,9 @@ impl ResourceEngine {
                         );
 
                         // Build full config with all schema attributes for msgpack encoding
-                        let config_json = if let Ok(Some(schema)) =
-                            pm.get_resource_schema(provider_source, resource_type).await
-                        {
-                            build_full_resource_config(&user_config, &schema)
-                        } else {
-                            user_config
+                        let config_json = match schema {
+                            Some(ref schema) => build_full_resource_config(&user_config, schema),
+                            None => user_config,
                         };
 
                         // Plan destroy (proposed_new_state = null)
@@ -958,6 +990,7 @@ impl ResourceEngine {
                                 current_state.as_ref(),
                                 None, // null planned state = destroy
                                 &config_json,
+                                &stored.private,
                             )
                             .await?;
 
@@ -1184,7 +1217,7 @@ struct NodePlanner {
     /// Prior states, then planned states as nodes finish (read by dependents).
     resource_states: Arc<DashMap<String, serde_json::Value>>,
     /// Stored states, as loaded at the start of the plan.
-    prior_states: HashMap<String, serde_json::Value>,
+    prior_states: HashMap<String, StoredInstance>,
     refresh: bool,
     destroy: bool,
     targets: Option<std::collections::HashSet<NodeIndex>>,
@@ -1250,7 +1283,25 @@ impl NodePlanner {
                     None => v.clone(),
                 };
                 let config_json = pad(&user_config);
-                let prior_state_padded = self.prior_states.get(address).map(pad);
+                let stored = self.prior_states.get(address);
+                let mut prior_private = stored.map(|s| s.private.clone()).unwrap_or_default();
+                let mut upgraded_schema_version = None;
+                let prior_state_padded = match stored {
+                    Some(stored) => {
+                        let (state, upgraded) = upgrade_stored(
+                            pm,
+                            provider_source,
+                            resource_type,
+                            stored,
+                            schema.as_deref(),
+                        )
+                        .await
+                        .with_context(|| format!("{}: upgrading state failed", address))?;
+                        upgraded_schema_version = upgraded;
+                        Some(pad(&state))
+                    }
+                    None => None,
+                };
 
                 // Refresh: call ReadResource to get actual cloud state.
                 // Plan never writes state.
@@ -1262,11 +1313,12 @@ impl NodePlanner {
                             .map(|id| format!(" [id={}]", id))
                             .unwrap_or_default();
                         println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
-                        match pm
-                            .read_resource(provider_source, resource_type, &padded)
+                        let read = pm
+                            .read_resource(provider_source, resource_type, &padded, &prior_private)
                             .await
-                            .with_context(|| format!("{}: refreshing state failed", address))?
-                        {
+                            .with_context(|| format!("{}: refreshing state failed", address))?;
+                        prior_private = read.private;
+                        match read.new_state {
                             Some(refreshed) => {
                                 resource_states.insert(address.clone(), refreshed.clone());
                                 Some(refreshed)
@@ -1314,6 +1366,7 @@ impl NodePlanner {
                         prior_state.as_ref(),
                         proposed_new.as_ref(),
                         &config_json,
+                        &prior_private,
                     )
                     .await
                     .with_context(|| format!("{}: provider failed to plan the change", address))?;
@@ -1339,6 +1392,7 @@ impl NodePlanner {
                             None,
                             Some(&config_json),
                             &config_json,
+                            &[],
                         )
                         .await
                         .with_context(|| {
@@ -1364,6 +1418,8 @@ impl NodePlanner {
                     user_config: Some(user_config),
                     requires_replace: plan_result.requires_replace,
                     planned_private: plan_result.planned_private,
+                    prior_private,
+                    upgraded_schema_version,
                     index: resource_index_to_json(index.as_ref()),
                 }))
             }
@@ -1385,6 +1441,8 @@ impl NodePlanner {
                     user_config,
                     requires_replace: vec![],
                     planned_private: vec![],
+                    prior_private: vec![],
+                    upgraded_schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                 };
 
@@ -2206,6 +2264,7 @@ async fn create_instance(
             None,
             Some(config_json),
             config_json,
+            &[],
         )
         .await?;
     pm.apply_resource(
@@ -2225,6 +2284,7 @@ async fn destroy_instance(
     provider_source: &str,
     resource_type: &str,
     prior: &serde_json::Value,
+    prior_private: &[u8],
     config_json: &serde_json::Value,
 ) -> Result<()> {
     let destroy_plan = pm
@@ -2234,6 +2294,7 @@ async fn destroy_instance(
             Some(prior),
             None,
             config_json,
+            prior_private,
         )
         .await?;
     pm.apply_resource(
@@ -2246,6 +2307,111 @@ async fn destroy_instance(
     )
     .await?;
     Ok(())
+}
+
+/// Save the prior states this plan upgraded to the provider's current schema for resources
+/// it leaves unchanged (apply writes the changed ones), so later runs need no upgrade.
+/// Each write is checked against the row version the plan was made from
+/// (`planned_versions`); a resource written since is left as it is.
+pub async fn save_upgraded_states(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    plan: &PlanSummary,
+    planned_versions: &HashMap<String, i64>,
+) -> Result<()> {
+    for change in plan
+        .changes
+        .iter()
+        .filter(|c| c.action == ResourceAction::NoOp)
+    {
+        let (Some(schema_version), Some(state), Some(&expected)) = (
+            change.upgraded_schema_version,
+            change.prior_state.as_ref(),
+            planned_versions.get(&change.address),
+        ) else {
+            continue;
+        };
+        let Some(mut row) = backend.get_resource(workspace_id, &change.address).await? else {
+            continue;
+        };
+        row.attributes_json = serde_json::to_string(state)?;
+        row.private = change.prior_private.clone();
+        row.schema_version = Some(schema_version);
+        row.updated_at = chrono::Utc::now().to_rfc3339();
+        match backend.upsert_resource_checked(&row, Some(expected)).await {
+            Ok(_) => info!(address = %change.address, schema_version, "Saved upgraded state"),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<crate::state::error::StateError>(),
+                    Some(crate::state::error::StateError::StaleResource { .. })
+                ) =>
+            {
+                debug!(address = %change.address, "State changed since the plan, not saving upgrade");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// A stored resource instance: attributes plus what the provider protocol carries with them.
+#[derive(Debug, Clone)]
+pub struct StoredInstance {
+    pub state: serde_json::Value,
+    pub private: Vec<u8>,
+    /// `None`: written before oxid recorded it, taken as the provider's current version.
+    pub schema_version: Option<i32>,
+}
+
+impl StoredInstance {
+    pub fn from_row(row: &crate::state::models::ResourceState) -> Result<Self> {
+        Ok(Self {
+            state: serde_json::from_str(&row.attributes_json)
+                .with_context(|| format!("{}: corrupt state", row.address))?,
+            private: row.private.clone(),
+            schema_version: row.schema_version,
+        })
+    }
+}
+
+/// The schema version of a resource schema (`{"version": n, "block": ...}`).
+pub fn schema_version_of(schema: &serde_json::Value) -> Option<i32> {
+    schema
+        .get("version")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+}
+
+/// The stored state in the provider's current schema: UpgradeResourceState when it was
+/// written with an older schema version. Also returns the version it was upgraded to.
+pub async fn upgrade_stored(
+    pm: &ProviderManager,
+    provider_source: &str,
+    resource_type: &str,
+    stored: &StoredInstance,
+    schema: Option<&serde_json::Value>,
+) -> Result<(serde_json::Value, Option<i32>)> {
+    let (Some(from), Some(current)) = (stored.schema_version, schema.and_then(schema_version_of))
+    else {
+        return Ok((stored.state.clone(), None));
+    };
+    if from == current {
+        return Ok((stored.state.clone(), None));
+    }
+    if from > current {
+        anyhow::bail!(
+            "the state was written by a newer version of the provider (resource schema version {}, \
+             the installed provider has {}); use that provider version or newer",
+            from,
+            current
+        );
+    }
+    let raw = serde_json::to_vec(&stored.state)?;
+    let upgraded = pm
+        .upgrade_resource_state(provider_source, resource_type, from.into(), &raw)
+        .await?;
+    debug!(resource_type, from, to = current, "Upgraded stored state");
+    Ok((upgraded, Some(current)))
 }
 
 /// Determine what action to take based on prior and planned state.

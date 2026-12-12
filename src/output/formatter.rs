@@ -709,7 +709,9 @@ pub fn print_resource_detail(resource: &ResourceState) {
     println!(
         "  {:<18} {}",
         "Schema Version:".bold(),
-        resource.schema_version
+        resource
+            .schema_version
+            .map_or("unknown".to_string(), |v| v.to_string())
     );
     println!("  {:<18} {}", "Created:".bold(), resource.created_at);
     println!("  {:<18} {}", "Updated:".bold(), resource.updated_at);
