@@ -452,6 +452,7 @@ impl ProviderConnection {
         prior_state: Option<&serde_json::Value>,
         proposed_new_state: Option<&serde_json::Value>,
         config: &serde_json::Value,
+        prior_private: &[u8],
     ) -> Result<PlanResult> {
         debug!(
             "PlanResourceChange for {}: config keys = {:?}",
@@ -476,7 +477,7 @@ impl ProviderConnection {
                         proposed_new_state.unwrap_or(&null_val),
                     )),
                     config: Some(json_to_dynamic_v5(config)),
-                    prior_private: vec![],
+                    prior_private: prior_private.to_vec(),
                     provider_meta: Some(json_to_dynamic_v5(&provider_meta_val)),
                     client_capabilities: None,
                     prior_identity: None,
@@ -542,7 +543,7 @@ impl ProviderConnection {
                         proposed_new_state.unwrap_or(&null_val),
                     )),
                     config: Some(json_to_dynamic_v6(config)),
-                    prior_private: vec![],
+                    prior_private: prior_private.to_vec(),
                     provider_meta: None,
                     client_capabilities: None,
                     prior_identity: None,
@@ -710,7 +711,8 @@ impl ProviderConnection {
         &self,
         type_name: &str,
         current_state: &serde_json::Value,
-    ) -> Result<Option<serde_json::Value>> {
+        private: &[u8],
+    ) -> Result<ReadResult> {
         let timeout_dur = std::time::Duration::from_secs(30);
         let provider_meta_val = self.build_provider_meta();
 
@@ -720,7 +722,7 @@ impl ProviderConnection {
                 let request = super::tfplugin5::read_resource::Request {
                     type_name: type_name.to_string(),
                     current_state: Some(json_to_dynamic_v5(current_state)),
-                    private: vec![],
+                    private: private.to_vec(),
                     provider_meta: Some(json_to_dynamic_v5(&provider_meta_val)),
                     client_capabilities: None,
                     current_identity: None,
@@ -739,14 +741,17 @@ impl ProviderConnection {
                     .new_state
                     .map(|dv| dynamic_to_json_v5(&dv))
                     .transpose()?;
-                Ok(self.normalize_state(type_name, new_state))
+                Ok(ReadResult {
+                    new_state: self.normalize_state(type_name, new_state.filter(|v| !v.is_null())),
+                    private: inner.private,
+                })
             }
             ProtocolVersion::V6 => {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
                 let request = super::tfplugin6::read_resource::Request {
                     type_name: type_name.to_string(),
                     current_state: Some(json_to_dynamic_v6(current_state)),
-                    private: vec![],
+                    private: private.to_vec(),
                     provider_meta: Some(json_to_dynamic_v6(&provider_meta_val)),
                     client_capabilities: None,
                     current_identity: None,
@@ -765,9 +770,83 @@ impl ProviderConnection {
                     .new_state
                     .map(|dv| dynamic_to_json_v6(&dv))
                     .transpose()?;
-                Ok(self.normalize_state(type_name, new_state))
+                Ok(ReadResult {
+                    new_state: self.normalize_state(type_name, new_state.filter(|v| !v.is_null())),
+                    private: inner.private,
+                })
             }
         }
+    }
+
+    /// Upgrade a stored state (JSON, written with schema `version`) to the provider's
+    /// current schema for `type_name` (UpgradeResourceState).
+    pub async fn upgrade_resource_state(
+        &self,
+        type_name: &str,
+        version: i64,
+        raw_json: &[u8],
+    ) -> Result<serde_json::Value> {
+        let timeout_dur = std::time::Duration::from_secs(30);
+        let timed_out = || {
+            anyhow::anyhow!(
+                "UpgradeResourceState RPC timed out after 30s for {}",
+                type_name
+            )
+        };
+        let failed =
+            |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
+        let upgraded = match self.protocol_version {
+            ProtocolVersion::V5 => {
+                let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
+                let request = super::tfplugin5::upgrade_resource_state::Request {
+                    type_name: type_name.to_string(),
+                    version,
+                    raw_state: Some(super::tfplugin5::RawState {
+                        json: raw_json.to_vec(),
+                        flatmap: Default::default(),
+                    }),
+                };
+                let inner =
+                    tokio::time::timeout(timeout_dur, client.upgrade_resource_state(request))
+                        .await
+                        .map_err(|_| timed_out())?
+                        .map_err(failed)?
+                        .into_inner();
+                check_diagnostics_v5(&inner.diagnostics)?;
+                inner
+                    .upgraded_state
+                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .transpose()?
+            }
+            ProtocolVersion::V6 => {
+                let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
+                let request = super::tfplugin6::upgrade_resource_state::Request {
+                    type_name: type_name.to_string(),
+                    version,
+                    raw_state: Some(super::tfplugin6::RawState {
+                        json: raw_json.to_vec(),
+                        flatmap: Default::default(),
+                    }),
+                };
+                let inner =
+                    tokio::time::timeout(timeout_dur, client.upgrade_resource_state(request))
+                        .await
+                        .map_err(|_| timed_out())?
+                        .map_err(failed)?
+                        .into_inner();
+                check_diagnostics_v6(&inner.diagnostics)?;
+                inner
+                    .upgraded_state
+                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .transpose()?
+            }
+        };
+        let upgraded = upgraded
+            .filter(|v| !v.is_null())
+            .with_context(|| format!("UpgradeResourceState returned no state for {}", type_name))?;
+        Ok(self
+            .normalize_state(type_name, Some(upgraded))
+            .unwrap_or_default())
     }
 
     /// Read a data source.
@@ -1007,6 +1086,13 @@ pub struct PlanResult {
     pub planned_state: Option<serde_json::Value>,
     pub requires_replace: Vec<String>,
     pub planned_private: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct ReadResult {
+    /// `None` when the object no longer exists (the provider returned null).
+    pub new_state: Option<serde_json::Value>,
+    pub private: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -1345,25 +1431,59 @@ fn schema_to_json_v6(schema: &super::tfplugin6::Schema) -> serde_json::Value {
     })
 }
 
+/// A protocol 6 attribute. A nested attribute (`nested_type`) has no cty type of its own:
+/// it gets `nested_type` (`{"nesting", "attributes"}`) and the type it implies, so padding,
+/// coercion and msgpack encoding treat it like any object-typed attribute.
+fn attribute_to_json_v6(a: &super::tfplugin6::schema::Attribute) -> serde_json::Value {
+    let nested_type = a.nested_type.as_ref().map(|o| {
+        serde_json::json!({
+            "nesting": o.nesting,
+            "attributes": o.attributes.iter().map(attribute_to_json_v6).collect::<Vec<_>>(),
+        })
+    });
+    let cty_type = match nested_type {
+        Some(ref nt) => Some(nested_cty_type(nt)),
+        None if !a.r#type.is_empty() => serde_json::from_slice::<serde_json::Value>(&a.r#type).ok(),
+        None => None,
+    };
+    serde_json::json!({
+        "name": a.name,
+        "type": cty_type,
+        "nested_type": nested_type,
+        "required": a.required,
+        "optional": a.optional,
+        "computed": a.computed,
+        "sensitive": a.sensitive,
+        "description": a.description,
+    })
+}
+
+/// The cty type of a nested attribute: an object of its attributes; for LIST, SET and MAP
+/// nesting a list, set or map of that object.
+pub fn nested_cty_type(nested_type: &serde_json::Value) -> serde_json::Value {
+    let attrs: serde_json::Map<String, serde_json::Value> = nested_type
+        .get("attributes")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let name = a.get("name")?.as_str()?;
+            Some((name.to_string(), a.get("type").cloned().unwrap_or_default()))
+        })
+        .collect();
+    let object = serde_json::json!(["object", attrs]);
+    match nested_type.get("nesting").and_then(|n| n.as_i64()) {
+        Some(2) => serde_json::json!(["list", object]),
+        Some(3) => serde_json::json!(["set", object]),
+        Some(4) => serde_json::json!(["map", object]),
+        _ => object,
+    }
+}
+
 fn block_to_json_v6(block: &super::tfplugin6::schema::Block) -> serde_json::Value {
     serde_json::json!({
         "version": block.version,
-        "attributes": block.attributes.iter().map(|a| {
-            let cty_type = if !a.r#type.is_empty() {
-                serde_json::from_slice::<serde_json::Value>(&a.r#type).ok()
-            } else {
-                None
-            };
-            serde_json::json!({
-                "name": a.name,
-                "type": cty_type,
-                "required": a.required,
-                "optional": a.optional,
-                "computed": a.computed,
-                "sensitive": a.sensitive,
-                "description": a.description,
-            })
-        }).collect::<Vec<_>>(),
+        "attributes": block.attributes.iter().map(attribute_to_json_v6).collect::<Vec<_>>(),
         "block_types": block.block_types.iter().map(|bt| {
             serde_json::json!({
                 "type_name": bt.type_name,

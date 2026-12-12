@@ -3,6 +3,10 @@
 //! the prior state. Providers (especially plugin-framework ones) plan against this; sending
 //! the bare config makes every computed attribute look changed, so they plan an update or
 //! a replacement on every run.
+//!
+//! Protocol 6 nested attributes (an attribute with `nested_type`, `{"nesting", "attributes"}`)
+//! are handled like blocks of the same nesting: the attributes inside them get the same
+//! treatment, so computed values inside them are carried over too.
 
 use serde_json::{Map, Value};
 
@@ -19,10 +23,22 @@ pub fn proposed_new(block: &Value, prior: &Value, config: &Value) -> Value {
             continue;
         };
         let computed = attr.get("computed").and_then(Value::as_bool) == Some(true);
-        if computed && cfg.get(name).is_none_or(Value::is_null) {
-            if let Some(p) = prior.get(name) {
+        let c = cfg.get(name).unwrap_or(&Value::Null);
+        let p = prior.get(name);
+        if computed && c.is_null() {
+            // An optional nested attribute removed from config stays removed when the prior
+            // holds configured values (Terraform's optionalValueNotComputable).
+            let optional = attr.get("optional").and_then(Value::as_bool) == Some(true);
+            let removed = optional
+                && nested_type(attr).is_some_and(|nt| {
+                    has_configured_value(nesting(nt), nt, p.unwrap_or(&Value::Null))
+                });
+            if let Some(p) = p.filter(|_| !removed) {
                 out.insert(name.to_string(), p.clone());
             }
+        } else if let Some(nt) = nested_type(attr) {
+            let v = proposed_nested(nesting(nt), nt, p.unwrap_or(&Value::Null), c);
+            out.insert(name.to_string(), v);
         }
     }
 
@@ -33,52 +49,56 @@ pub fn proposed_new(block: &Value, prior: &Value, config: &Value) -> Value {
         let Some(c) = cfg.get(name) else { continue };
         let nested = bt.get("block").unwrap_or(&Value::Null);
         let p = prior.get(name).unwrap_or(&Value::Null);
-        let v = match (bt.get("nesting").and_then(Value::as_i64), c) {
-            // LIST: pair elements by position
-            (Some(2), Value::Array(items)) => Value::Array(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ce)| proposed_new(nested, p.get(i).unwrap_or(&Value::Null), ce))
-                    .collect(),
-            ),
-            // SET: pair each config element with a prior one that has the same configurable values
-            (Some(3), Value::Array(items)) => {
-                let mut prior_items: Vec<&Value> =
-                    p.as_array().map(|a| a.iter().collect()).unwrap_or_default();
-                Value::Array(
-                    items
-                        .iter()
-                        .map(|ce| {
-                            match prior_items
-                                .iter()
-                                .position(|pe| same_config(nested, pe, ce))
-                            {
-                                Some(i) => proposed_new(nested, prior_items.remove(i), ce),
-                                None => ce.clone(),
-                            }
-                        })
-                        .collect(),
-                )
-            }
-            // MAP: pair by key
-            (Some(4), Value::Object(items)) => Value::Object(
-                items
-                    .iter()
-                    .map(|(k, ce)| {
-                        let pe = p.get(k).unwrap_or(&Value::Null);
-                        (k.clone(), proposed_new(nested, pe, ce))
-                    })
-                    .collect::<Map<_, _>>(),
-            ),
-            // SINGLE / GROUP
-            (_, Value::Object(_)) => proposed_new(nested, p, c),
-            _ => c.clone(),
-        };
-        out.insert(name.to_string(), v);
+        out.insert(name.to_string(), proposed_nested(nesting(bt), nested, p, c));
     }
 
     Value::Object(out)
+}
+
+/// ProposedNew for a nested block or nested attribute value with the given nesting mode.
+fn proposed_nested(nesting: Option<i64>, nested: &Value, p: &Value, c: &Value) -> Value {
+    match (nesting, c) {
+        // LIST: pair elements by position
+        (Some(2), Value::Array(items)) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, ce)| proposed_new(nested, p.get(i).unwrap_or(&Value::Null), ce))
+                .collect(),
+        ),
+        // SET: pair each config element with a prior one that has the same configurable values
+        (Some(3), Value::Array(items)) => {
+            let mut prior_items: Vec<&Value> =
+                p.as_array().map(|a| a.iter().collect()).unwrap_or_default();
+            Value::Array(
+                items
+                    .iter()
+                    .map(|ce| {
+                        match prior_items
+                            .iter()
+                            .position(|pe| same_config(nested, pe, ce))
+                        {
+                            Some(i) => proposed_new(nested, prior_items.remove(i), ce),
+                            None => ce.clone(),
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        // MAP: pair by key
+        (Some(4), Value::Object(items)) => Value::Object(
+            items
+                .iter()
+                .map(|(k, ce)| {
+                    let pe = p.get(k).unwrap_or(&Value::Null);
+                    (k.clone(), proposed_new(nested, pe, ce))
+                })
+                .collect::<Map<_, _>>(),
+        ),
+        // SINGLE / GROUP
+        (_, Value::Object(_)) => proposed_new(nested, p, c),
+        _ => c.clone(),
+    }
 }
 
 /// A set element in config matches a prior element when every configured value is equal,
@@ -89,30 +109,67 @@ fn same_config(block: &Value, prior: &Value, config: &Value) -> bool {
         let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
         let computed = a.get("computed").and_then(Value::as_bool) == Some(true);
         let c = get(config, name);
-        (computed && c.is_null()) || c == get(prior, name)
+        (computed && c.is_null())
+            || match nested_type(a) {
+                Some(nt) => same_nested(nesting(nt), nt, &get(prior, name), &c),
+                None => c == get(prior, name),
+            }
     }) && list(block, "block_types").iter().all(|bt| {
         let name = bt
             .get("type_name")
             .and_then(Value::as_str)
             .unwrap_or_default();
         let nested = bt.get("block").unwrap_or(&Value::Null);
-        match (get(config, name), get(prior, name)) {
-            // shortcut: nested lists/sets are compared in order; a nested set the provider
-            // reordered counts as different (falls back to the configured element).
-            (Value::Array(c), Value::Array(p)) => {
-                c.len() == p.len() && c.iter().zip(&p).all(|(c, p)| same_config(nested, p, c))
-            }
-            (Value::Object(c), Value::Object(p))
-                if bt.get("nesting").and_then(Value::as_i64) == Some(4) =>
-            {
-                c.len() == p.len()
-                    && c.iter()
-                        .all(|(k, cv)| p.get(k).is_some_and(|pv| same_config(nested, pv, cv)))
-            }
-            (c @ Value::Object(_), p @ Value::Object(_)) => same_config(nested, &p, &c),
-            (c, p) => c == p,
-        }
+        same_nested(nesting(bt), nested, &get(prior, name), &get(config, name))
     })
+}
+
+/// `same_config` for a nested block or nested attribute value.
+fn same_nested(nesting: Option<i64>, nested: &Value, prior: &Value, config: &Value) -> bool {
+    match (config, prior) {
+        // shortcut: nested lists/sets are compared in order; a nested set the provider
+        // reordered counts as different (falls back to the configured element).
+        (Value::Array(c), Value::Array(p)) => {
+            c.len() == p.len() && c.iter().zip(p).all(|(c, p)| same_config(nested, p, c))
+        }
+        (Value::Object(c), Value::Object(p)) if nesting == Some(4) => {
+            c.len() == p.len()
+                && c.iter()
+                    .all(|(k, cv)| p.get(k).is_some_and(|pv| same_config(nested, pv, cv)))
+        }
+        (c @ Value::Object(_), p @ Value::Object(_)) => same_config(nested, p, c),
+        (c, p) => c == p,
+    }
+}
+
+/// Whether a nested attribute value holds a non-null value for any non-computed attribute
+/// inside it, at any depth.
+fn has_configured_value(mode: Option<i64>, nested: &Value, value: &Value) -> bool {
+    let object = |obj: &Value| {
+        list(nested, "attributes").iter().any(|a| {
+            let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
+            let v = obj.get(name).unwrap_or(&Value::Null);
+            match nested_type(a) {
+                Some(nt) => has_configured_value(nesting(nt), nt, v),
+                None => a.get("computed").and_then(Value::as_bool) != Some(true) && !v.is_null(),
+            }
+        })
+    };
+    match (mode, value) {
+        (_, Value::Array(items)) => items.iter().any(object),
+        (Some(4), Value::Object(items)) => items.values().any(object),
+        (_, v @ Value::Object(_)) => object(v),
+        _ => false,
+    }
+}
+
+/// The `nested_type` (`{"nesting", "attributes"}`) of a protocol 6 nested attribute.
+fn nested_type(attr: &Value) -> Option<&Value> {
+    attr.get("nested_type").filter(|n| n.is_object())
+}
+
+fn nesting(v: &Value) -> Option<i64> {
+    v.get("nesting").and_then(Value::as_i64)
 }
 
 /// Null LIST/SET/MAP blocks become empty collections, recursively. Terraform normalizes

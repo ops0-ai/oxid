@@ -174,7 +174,7 @@ impl StateBackend for SqliteBackend {
         let mut stmt = conn.prepare(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
              FROM resources WHERE workspace_id = ?1 AND address = ?2",
         )?;
         let result = stmt
@@ -192,15 +192,16 @@ impl StateBackend for SqliteBackend {
         tx.execute(
             "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                 resource_mode, provider_source, index_key, address, status,
-                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
              ON CONFLICT(workspace_id, address) DO UPDATE SET
                 status = excluded.status,
                 attributes_json = excluded.attributes_json,
                 sensitive_attrs = excluded.sensitive_attrs,
                 schema_version = excluded.schema_version,
                 updated_at = excluded.updated_at,
-                version = resources.version + 1",
+                version = resources.version + 1,
+                private = excluded.private",
             params![
                 resource.id,
                 resource.workspace_id,
@@ -217,6 +218,7 @@ impl StateBackend for SqliteBackend {
                 resource.schema_version,
                 resource.created_at,
                 resource.updated_at,
+                private_param(&resource.private),
             ],
         )?;
         bump_serial(&tx, &resource.workspace_id)?;
@@ -247,7 +249,7 @@ impl StateBackend for SqliteBackend {
         let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
              FROM resources WHERE workspace_id = ?1",
         );
         let mut param_values: Vec<String> = vec![workspace_id.to_string()];
@@ -472,8 +474,8 @@ impl StateBackend for SqliteBackend {
                 .query_row(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
                      ON CONFLICT(workspace_id, address) DO NOTHING
                      RETURNING version",
                     params![
@@ -492,6 +494,7 @@ impl StateBackend for SqliteBackend {
                         r.schema_version,
                         r.created_at,
                         r.updated_at,
+                        private_param(&r.private),
                     ],
                     |row| row.get(0),
                 )
@@ -499,7 +502,7 @@ impl StateBackend for SqliteBackend {
             Some(v) => tx
                 .query_row(
                     "UPDATE resources SET status = ?1, attributes_json = ?2, sensitive_attrs = ?3,
-                        schema_version = ?4, updated_at = ?5, version = version + 1
+                        schema_version = ?4, updated_at = ?5, version = version + 1, private = ?9
                      WHERE workspace_id = ?6 AND address = ?7 AND version = ?8
                      RETURNING version",
                     params![
@@ -511,6 +514,7 @@ impl StateBackend for SqliteBackend {
                         r.workspace_id,
                         r.address,
                         v,
+                        private_param(&r.private),
                     ],
                     |row| row.get(0),
                 )
@@ -882,8 +886,8 @@ impl StateBackend for SqliteBackend {
                     let result = conn.execute(
                         "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                             resource_mode, provider_source, index_key, address, status,
-                            attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+                            attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
                          ON CONFLICT(workspace_id, address) DO NOTHING",
                         params![
                             id,
@@ -901,6 +905,7 @@ impl StateBackend for SqliteBackend {
                             instance.schema_version.unwrap_or(0),
                             now,
                             now,
+                            instance.private_bytes(),
                         ],
                     );
 
@@ -1010,13 +1015,15 @@ impl StateBackend for SqliteBackend {
                     let result = conn.execute(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
                      ON CONFLICT(workspace_id, address) DO UPDATE SET
                         attributes_json = excluded.attributes_json,
                         sensitive_attrs = excluded.sensitive_attrs,
                         provider_source = excluded.provider_source,
                         status = excluded.status,
+                        schema_version = excluded.schema_version,
+                        private = excluded.private,
                         updated_at = excluded.updated_at,
                         version = resources.version + 1",
                     params![
@@ -1035,6 +1042,7 @@ impl StateBackend for SqliteBackend {
                         instance.schema_version.unwrap_or(0),
                         now,
                         now,
+                        instance.private_bytes(),
                     ],
                 );
 
@@ -1208,7 +1216,17 @@ fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
         created_at: row.get(13).unwrap_or_default(),
         updated_at: row.get(14).unwrap_or_default(),
         version: row.get(15).unwrap_or_default(),
+        private: row
+            .get::<_, Option<Vec<u8>>>(16)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     }
+}
+
+/// Empty private data is stored as NULL.
+fn private_param(private: &[u8]) -> Option<&[u8]> {
+    (!private.is_empty()).then_some(private)
 }
 
 fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
@@ -1284,6 +1302,9 @@ struct TfInstance {
     index_key: Option<String>,
     #[serde(default)]
     schema_version: Option<i32>,
+    /// Base64 provider private data, as Terraform writes it.
+    #[serde(default)]
+    private: Option<String>,
     #[serde(default)]
     attributes: serde_json::Value,
     #[serde(default)]
@@ -1291,6 +1312,12 @@ struct TfInstance {
     #[serde(default)]
     #[allow(dead_code)]
     dependencies: Vec<serde_json::Value>,
+}
+
+impl TfInstance {
+    fn private_bytes(&self) -> Option<Vec<u8>> {
+        super::models::decode_tfstate_private(self.private.as_deref())
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

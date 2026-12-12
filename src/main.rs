@@ -798,6 +798,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     if plan.creates == 0 && plan.updates == 0 && plan.deletes == 0 && plan.replaces == 0 {
         println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
         engine.shutdown().await?;
+        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
         // Still store outputs even when no resource changes
         if !workspace.outputs.is_empty() {
@@ -868,6 +869,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         let summary = engine
             .apply(&workspace, Arc::clone(&backend), &ws.id, &plan)
             .await?;
+        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
         let status = if summary.failed == 0 {
             "succeeded"
@@ -905,6 +907,20 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
     }
     Ok(())
+}
+
+/// Best effort: a failed save only means the next run upgrades the state again.
+async fn save_upgraded_states(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    plan: &executor::engine::PlanSummary,
+    planned_versions: &std::collections::HashMap<String, i64>,
+) {
+    if let Err(e) =
+        executor::engine::save_upgraded_states(backend, workspace_id, plan, planned_versions).await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "Failed to save upgraded resource states");
+    }
 }
 
 /// How long a run lock survives a crashed oxid before another run may reclaim it.
@@ -1414,43 +1430,92 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
         }
 
         ImportCommands::Resource { address, id } => {
-            // Parse address to get resource type
-            let parts: Vec<&str> = address.splitn(2, '.').collect();
-            if parts.len() != 2 {
+            let workspace = loader::load_workspace(Path::new(&cli.config))?;
+            let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
+            let (graph, _) = dag::resource_graph::build_resource_dag(
+                &workspace,
+                &executor::engine::build_provider_map(&workspace),
+                &var_defaults,
+            )?;
+            let Some((resource_type, provider_source, config, index)) =
+                graph.node_weights().find_map(|n| match n {
+                    dag::resource_graph::DagNode::Resource {
+                        address: a,
+                        resource_type,
+                        provider_source,
+                        config,
+                        index,
+                        ..
+                    } if a == address => Some((resource_type, provider_source, config, index)),
+                    _ => None,
+                })
+            else {
                 bail!(
-                    "Invalid resource address '{}'. Expected format: type.name",
+                    "{} is not in the configuration; add a resource block for it before importing",
                     address
                 );
+            };
+            if backend.get_resource(&ws.id, address).await?.is_some() {
+                bail!("{} is already in state", address);
             }
-            let resource_type = parts[0];
-            let resource_name = parts[1];
-
-            let workspace = loader::load_workspace(Path::new(&cli.config))?;
-
-            // Find the provider for this resource type
-            let provider_prefix = resource_type.split('_').next().unwrap_or(resource_type);
-            let provider_source = workspace
-                .providers
-                .iter()
-                .find(|p| p.name == provider_prefix || p.source.contains(provider_prefix))
-                .map(|p| p.source.clone())
-                .context(format!(
-                    "No provider found for resource type '{}'",
-                    resource_type
-                ))?;
 
             let pm = Arc::new(provider_manager(&cli.working_dir));
-            let engine = ResourceEngine::new(pm, cli.parallelism);
-
-            // Use the provider's ImportResourceState RPC
-            // For now, create a resource state entry with the provider ID
-            let mut resource = ResourceState::new(&ws.id, resource_type, resource_name, address);
-            resource.provider_source = provider_source;
-            resource.status = "created".to_string();
-            resource.attributes_json = serde_json::json!({ "id": id }).to_string();
-
-            backend.upsert_resource(&resource).await?;
+            let engine = ResourceEngine::new(Arc::clone(&pm), cli.parallelism);
+            let imported = async {
+                engine.initialize_providers(&workspace).await?;
+                // ImportResourceState, then ReadResource for the full object (as Terraform does)
+                let object = pm
+                    .import_resource(provider_source, resource_type, id)
+                    .await?
+                    .into_iter()
+                    .find(|r| r.type_name == *resource_type)
+                    .with_context(|| {
+                        format!("provider imported no {} for id {}", resource_type, id)
+                    })?;
+                let schema = pm
+                    .get_resource_schema(provider_source, resource_type)
+                    .await?;
+                let state = match schema {
+                    Some(ref s) => executor::engine::build_full_resource_config(&object.state, s),
+                    None => object.state,
+                };
+                let read = pm
+                    .read_resource(provider_source, resource_type, &state, &object.private_data)
+                    .await?;
+                let state = read
+                    .new_state
+                    .with_context(|| format!("no {} with id {} exists", resource_type, id))?;
+                anyhow::Ok((state, read.private, schema))
+            }
+            .await;
             engine.shutdown().await?;
+            let (state, private, schema) =
+                imported.with_context(|| format!("{}: import failed", address))?;
+
+            let mut resource = ResourceState::new(&ws.id, resource_type, &config.name, address);
+            resource.provider_source = provider_source.clone();
+            resource.status = "created".to_string();
+            resource.attributes_json = serde_json::to_string(&state)?;
+            resource.private = private;
+            resource.schema_version = schema
+                .as_deref()
+                .and_then(executor::engine::schema_version_of);
+            resource.index_key = match index {
+                Some(config::types::ResourceIndex::Count(i)) => Some(i.to_string()),
+                Some(config::types::ResourceIndex::ForEach(k, _)) => Some(k.clone()),
+                None => None,
+            };
+            // Fails if another run stored the address meanwhile
+            backend.upsert_resource_checked(&resource, None).await?;
+            let _ = backend
+                .record_resource_history(
+                    &ws.id,
+                    address,
+                    "import",
+                    Some(&resource.attributes_json),
+                    None,
+                )
+                .await;
 
             output::formatter::print_success(&format!("Imported {} (id: {}).", address, id));
         }
@@ -2563,32 +2628,50 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
             (!source.is_empty()).then_some((r, source))
         }))
         .map(|(resource, source)| async move {
-            let stored_state: serde_json::Value =
-                serde_json::from_str(&resource.attributes_json).unwrap_or_default();
-
-            // Pad with schema so ReadResource gets all required attributes
-            let padded_state = if let Ok(Some(ref schema)) = pm
-                .get_resource_schema(source, &resource.resource_type)
-                .await
-            {
-                executor::engine::build_full_resource_config(&stored_state, schema)
-            } else {
-                stored_state.clone()
-            };
-
-            let read = pm
-                .read_resource(source, &resource.resource_type, &padded_state)
-                .await;
-            (resource, stored_state, read)
+            let read = async {
+                let stored = executor::engine::StoredInstance::from_row(resource)?;
+                let schema = pm
+                    .get_resource_schema(source, &resource.resource_type)
+                    .await
+                    .ok()
+                    .flatten();
+                // In the provider's current schema, so upgraded attributes are not drift
+                let (stored_state, _) = executor::engine::upgrade_stored(
+                    pm,
+                    source,
+                    &resource.resource_type,
+                    &stored,
+                    schema.as_deref(),
+                )
+                .await?;
+                // Pad with schema so ReadResource gets all required attributes
+                let padded_state = match schema {
+                    Some(ref schema) => {
+                        executor::engine::build_full_resource_config(&stored_state, schema)
+                    }
+                    None => stored_state.clone(),
+                };
+                let read = pm
+                    .read_resource(
+                        source,
+                        &resource.resource_type,
+                        &padded_state,
+                        &stored.private,
+                    )
+                    .await?;
+                anyhow::Ok((stored_state, read.new_state))
+            }
+            .await;
+            (resource, read)
         })
         .buffered(cli.parallelism.max(1))
         .collect()
         .await;
 
         let mut refreshed = 0;
-        for (resource, stored_state, read) in reads {
+        for (resource, read) in reads {
             match read {
-                Ok(Some(cloud_state)) => {
+                Ok((stored_state, Some(cloud_state))) => {
                     // Compare stored state vs cloud state — read-only, don't update DB
                     let changed_attrs = diff_attributes(&stored_state, &cloud_state);
                     if !changed_attrs.is_empty() {
@@ -2596,7 +2679,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                     }
                     refreshed += 1;
                 }
-                Ok(None) => {
+                Ok((_, None)) => {
                     // Resource deleted outside of oxid
                     deleted_resources.push(resource.address.clone());
                 }
