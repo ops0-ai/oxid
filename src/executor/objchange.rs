@@ -26,7 +26,14 @@ pub fn proposed_new(block: &Value, prior: &Value, config: &Value) -> Value {
         let c = cfg.get(name).unwrap_or(&Value::Null);
         let p = prior.get(name);
         if computed && c.is_null() {
-            if let Some(p) = p {
+            // An optional nested attribute removed from config stays removed when the prior
+            // holds configured values (Terraform's optionalValueNotComputable).
+            let optional = attr.get("optional").and_then(Value::as_bool) == Some(true);
+            let removed = optional
+                && nested_type(attr).is_some_and(|nt| {
+                    has_configured_value(nesting(nt), nt, p.unwrap_or(&Value::Null))
+                });
+            if let Some(p) = p.filter(|_| !removed) {
                 out.insert(name.to_string(), p.clone());
             }
         } else if let Some(nt) = nested_type(attr) {
@@ -132,6 +139,27 @@ fn same_nested(nesting: Option<i64>, nested: &Value, prior: &Value, config: &Val
         }
         (c @ Value::Object(_), p @ Value::Object(_)) => same_config(nested, p, c),
         (c, p) => c == p,
+    }
+}
+
+/// Whether a nested attribute value holds a non-null value for any non-computed attribute
+/// inside it, at any depth.
+fn has_configured_value(mode: Option<i64>, nested: &Value, value: &Value) -> bool {
+    let object = |obj: &Value| {
+        list(nested, "attributes").iter().any(|a| {
+            let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
+            let v = obj.get(name).unwrap_or(&Value::Null);
+            match nested_type(a) {
+                Some(nt) => has_configured_value(nesting(nt), nt, v),
+                None => a.get("computed").and_then(Value::as_bool) != Some(true) && !v.is_null(),
+            }
+        })
+    };
+    match (mode, value) {
+        (_, Value::Array(items)) => items.iter().any(object),
+        (Some(4), Value::Object(items)) => items.values().any(object),
+        (_, v @ Value::Object(_)) => object(v),
+        _ => false,
     }
 }
 

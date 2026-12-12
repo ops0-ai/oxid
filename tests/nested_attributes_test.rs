@@ -204,6 +204,30 @@ fn computed_values_inside_nested_attributes_keep_their_prior_value() {
 }
 
 #[test]
+fn removed_optional_computed_nested_attribute_with_configured_values_is_removed() {
+    let block = json!({"attributes": [{
+        "name": "settings", "computed": true, "optional": true,
+        "nested_type": {"nesting": 1, "attributes": [
+            {"name": "mode", "type": "string", "optional": true},
+            {"name": "arn", "type": "string", "computed": true}
+        ]},
+        "type": ["object", {"mode": "string", "arn": "string"}]
+    }]});
+    // The prior holds a configured value: removing it from config is a change
+    let prior = json!({"settings": {"mode": "fast", "arn": "arn:1"}});
+    assert_eq!(
+        proposed_new(&block, &prior, &json!({"settings": null})),
+        json!({"settings": null})
+    );
+    // Only computed values inside: the provider chose them, keep them
+    let prior = json!({"settings": {"mode": null, "arn": "arn:1"}});
+    assert_eq!(
+        proposed_new(&block, &prior, &json!({"settings": null})),
+        prior
+    );
+}
+
+#[test]
 fn computed_nested_attribute_left_null_keeps_prior() {
     let block = json!({"attributes": [{
         "name": "status", "computed": true, "optional": true,

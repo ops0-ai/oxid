@@ -798,7 +798,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     if plan.creates == 0 && plan.updates == 0 && plan.deletes == 0 && plan.replaces == 0 {
         println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
         engine.shutdown().await?;
-        executor::engine::save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await?;
+        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
         // Still store outputs even when no resource changes
         if !workspace.outputs.is_empty() {
@@ -869,7 +869,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         let summary = engine
             .apply(&workspace, Arc::clone(&backend), &ws.id, &plan)
             .await?;
-        executor::engine::save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await?;
+        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
         let status = if summary.failed == 0 {
             "succeeded"
@@ -907,6 +907,20 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
     }
     Ok(())
+}
+
+/// Best effort: a failed save only means the next run upgrades the state again.
+async fn save_upgraded_states(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    plan: &executor::engine::PlanSummary,
+    planned_versions: &std::collections::HashMap<String, i64>,
+) {
+    if let Err(e) =
+        executor::engine::save_upgraded_states(backend, workspace_id, plan, planned_versions).await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "Failed to save upgraded resource states");
+    }
 }
 
 /// How long a run lock survives a crashed oxid before another run may reclaim it.

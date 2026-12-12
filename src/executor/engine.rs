@@ -512,17 +512,21 @@ impl ResourceEngine {
                         // during refresh); the upsert below overwrites it.
                         let stored = stored.filter(|_| planned_action != "+");
                         let prior_private = stored.map(|s| s.private.as_slice()).unwrap_or(&[]);
+                        let mut record_version = None;
                         let prior_state = match stored {
-                            Some(stored) => Some(pad(&upgrade_stored(
-                                &pm,
-                                provider_source,
-                                resource_type,
-                                stored,
-                                schema.as_deref(),
-                            )
-                            .await
-                            .with_context(|| format!("{}: upgrading state failed", address))?
-                            .0)),
+                            Some(stored) => {
+                                let (state, version) = upgrade_stored(
+                                    &pm,
+                                    provider_source,
+                                    resource_type,
+                                    stored,
+                                    schema.as_deref(),
+                                )
+                                .await
+                                .with_context(|| format!("{}: upgrading state failed", address))?;
+                                record_version = version;
+                                Some(pad(&state))
+                            }
                             None => None,
                         };
 
@@ -557,6 +561,17 @@ impl ResourceEngine {
                             if plan_result.planned_state.as_ref() == Some(prior)
                                 && plan_result.requires_replace.is_empty()
                             {
+                                // Still save an upgraded (or newly versioned) state; this run
+                                // holds the lock on the address.
+                                if let (Some(version), Some(mut row)) =
+                                    (record_version, backend.get_resource(&ws_id, address).await?)
+                                {
+                                    row.attributes_json = serde_json::to_string(prior)?;
+                                    row.private = prior_private.to_vec();
+                                    row.schema_version = Some(version);
+                                    row.updated_at = chrono::Utc::now().to_rfc3339();
+                                    backend.upsert_resource(&row).await?;
+                                }
                                 resource_states.insert(address.clone(), prior.clone());
                                 return Ok(Some(prior.clone()));
                             }
