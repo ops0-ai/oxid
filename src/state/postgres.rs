@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use super::backend::StateBackend;
 use super::error::{redact_url, StateError};
-use super::lock::{find_lock_conflict, normalize_lock_addresses};
+use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
 use super::postgres_schema;
@@ -97,7 +97,7 @@ impl PostgresBackend {
             return Ok(vec![]);
         }
         let now = Self::now_dt();
-        let expires_at = ttl_secs.map(|ttl| now + chrono::Duration::seconds(ttl as i64));
+        let expires_at = lock_expiry(now, ttl_secs);
 
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
@@ -589,8 +589,7 @@ impl StateBackend for PostgresBackend {
         holder: &str,
         ttl_secs: u64,
     ) -> Result<Vec<Lock>> {
-        let ttl = (ttl_secs > 0).then_some(ttl_secs);
-        self.acquire_locks_inner(workspace_id, addresses, holder, "run", None, ttl)
+        self.acquire_locks_inner(workspace_id, addresses, holder, "run", None, Some(ttl_secs))
             .await
     }
 
@@ -1020,13 +1019,23 @@ impl StateBackend for PostgresBackend {
 
     async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
         // Read-only transaction; sqlx prepares the statement, so multiple
-        // statements are rejected by the server.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        let rows = sqlx::query(sql).fetch_all(&mut *tx).await?;
-        tx.rollback().await?;
+        // statements are rejected by the server. The connection is detached
+        // (closed afterwards) so session state such as pg_advisory_lock() taken
+        // by the query never leaks back into the pool.
+        let mut conn = self.pool.acquire().await?.detach();
+        let rows = {
+            let mut tx = sqlx::Connection::begin(&mut conn).await?;
+            sqlx::query("SET TRANSACTION READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '60s'")
+                .execute(&mut *tx)
+                .await?;
+            let rows = sqlx::query(sql).fetch_all(&mut *tx).await?;
+            tx.rollback().await?;
+            rows
+        };
+        let _ = sqlx::Connection::close(conn).await;
 
         let mut result = Vec::new();
         for row in &rows {

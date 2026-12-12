@@ -127,10 +127,10 @@ async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
     let c = b.acquire_locks(&ws, &s(&["c"]), "bob", 300).await.unwrap();
 
     // Workspace lock conflicts with any resource lock, and vice versa.
-    assert!(b
-        .acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "carol", 300)
-        .await
-        .is_err());
+    assert_held(
+        b.acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "carol", 300)
+            .await,
+    );
     let ids: Vec<String> = held.iter().chain(&c).map(|l| l.lock_id.clone()).collect();
     b.release_locks(&ids).await.unwrap();
     b.release_locks(&ids).await.unwrap(); // idempotent
@@ -138,12 +138,12 @@ async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
         .acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "carol", 300)
         .await
         .unwrap();
-    assert!(b.acquire_locks(&ws, &s(&["z"]), "dave", 300).await.is_err());
+    assert_held(b.acquire_locks(&ws, &s(&["z"]), "dave", 300).await);
     b.release_locks(&[wl[0].lock_id.clone()]).await.unwrap();
 
     // TTL expiry: an expired lock is reclaimable.
     b.acquire_locks(&ws, &s(&["t"]), "eve", 1).await.unwrap();
-    assert!(b.acquire_locks(&ws, &s(&["t"]), "frank", 1).await.is_err());
+    assert_held(b.acquire_locks(&ws, &s(&["t"]), "frank", 1).await);
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let t = b.acquire_locks(&ws, &s(&["t"]), "frank", 60).await.unwrap();
     assert_eq!(t[0].locked_by, "frank");
@@ -155,9 +155,38 @@ async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
         info: None,
         ttl_secs: None,
     };
-    assert!(b.acquire_lock("t", &ws, &info).await.is_err());
+    assert!(matches!(
+        state_err(&b.acquire_lock("t", &ws, &info).await.unwrap_err()),
+        StateError::LockHeld { .. }
+    ));
     let l = b.acquire_lock("u", &ws, &info).await.unwrap();
     b.release_lock(&l.lock_id).await.unwrap();
+
+    // Huge or zero TTLs never wrap into an already-expired lock.
+    let ttls = [("big", u64::MAX), ("zero", 0)];
+    for (addr, ttl) in ttls {
+        let l = b.acquire_locks(&ws, &s(&[addr]), "g", ttl).await.unwrap();
+        assert!(l[0].expires_at.is_none());
+        assert_held(b.acquire_locks(&ws, &s(&[addr]), "h", 1).await);
+    }
+    let zero = oxid::state::models::LockInfo {
+        ttl_secs: Some(0),
+        ..info
+    };
+    assert!(b
+        .acquire_lock("v", &ws, &zero)
+        .await
+        .unwrap()
+        .expires_at
+        .is_none());
+}
+
+fn assert_held(r: anyhow::Result<Vec<oxid::state::models::Lock>>) {
+    let e = r.expect_err("lock should be held");
+    assert!(
+        matches!(state_err(&e), StateError::LockHeld { .. }),
+        "{e:#}"
+    );
 }
 
 async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
@@ -391,6 +420,27 @@ mod pg {
             .query_raw("WITH d AS (DELETE FROM resources RETURNING 1) SELECT * FROM d")
             .await
             .is_err());
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_query_session_state_does_not_leak() {
+        let t = pg_or_skip!();
+        let b = t.backend().await;
+        let ws = b.create_workspace("leak").await.unwrap();
+        // Run on every pooled connection's worth of attempts.
+        for _ in 0..12 {
+            b.query_raw(&format!("SELECT pg_advisory_lock(hashtext('{ws}'))"))
+                .await
+                .unwrap();
+        }
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            b.acquire_locks(&ws, &s(&["a"]), "h", 60),
+        )
+        .await
+        .expect("acquire_locks blocked by a leaked advisory lock");
+        got.unwrap();
         t.drop().await;
     }
 

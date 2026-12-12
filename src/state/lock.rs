@@ -77,3 +77,13 @@ pub(crate) fn find_lock_conflict(
             acquired_at: acquired_at.clone(),
         })
 }
+
+/// Expiry for a lock taken at `now`. `None`, `Some(0)` and out-of-range TTLs
+/// mean "no expiry" (never wrap into an already-expired lock).
+pub(crate) fn lock_expiry(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl_secs: Option<u64>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let secs = i64::try_from(ttl_secs.filter(|t| *t > 0)?).ok()?;
+    now.checked_add_signed(chrono::Duration::try_seconds(secs)?)
+}

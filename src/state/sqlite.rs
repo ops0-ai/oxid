@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use super::backend::StateBackend;
 use super::error::StateError;
-use super::lock::{find_lock_conflict, normalize_lock_addresses};
+use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
 
@@ -62,9 +62,9 @@ impl SqliteBackend {
         if addrs.is_empty() {
             return Ok(vec![]);
         }
-        let now = Self::now();
-        let expires_at = ttl_secs
-            .map(|ttl| (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64)).to_rfc3339());
+        let now_dt = chrono::Utc::now();
+        let now = now_dt.to_rfc3339();
+        let expires_at = lock_expiry(now_dt, ttl_secs).map(|t| t.to_rfc3339());
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -417,8 +417,7 @@ impl StateBackend for SqliteBackend {
         holder: &str,
         ttl_secs: u64,
     ) -> Result<Vec<Lock>> {
-        let ttl = (ttl_secs > 0).then_some(ttl_secs);
-        self.acquire_locks_inner(workspace_id, addresses, holder, "run", None, ttl)
+        self.acquire_locks_inner(workspace_id, addresses, holder, "run", None, Some(ttl_secs))
     }
 
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()> {
