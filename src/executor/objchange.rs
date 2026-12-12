@@ -81,10 +81,10 @@ pub fn proposed_new(block: &Value, prior: &Value, config: &Value) -> Value {
     Value::Object(out)
 }
 
-/// A set element in config matches a prior element when every non-computed attribute and
-/// every nested block is equal (computed values only exist in the prior element).
+/// A set element in config matches a prior element when every configured value is equal,
+/// at every nesting level (computed values left null in config only exist in the prior).
 fn same_config(block: &Value, prior: &Value, config: &Value) -> bool {
-    let get = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+    let get = |v: &'_ Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
     list(block, "attributes").iter().all(|a| {
         let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
         let computed = a.get("computed").and_then(Value::as_bool) == Some(true);
@@ -95,7 +95,23 @@ fn same_config(block: &Value, prior: &Value, config: &Value) -> bool {
             .get("type_name")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        get(config, name) == get(prior, name)
+        let nested = bt.get("block").unwrap_or(&Value::Null);
+        match (get(config, name), get(prior, name)) {
+            // shortcut: nested lists/sets are compared in order; a nested set the provider
+            // reordered counts as different (falls back to the configured element).
+            (Value::Array(c), Value::Array(p)) => {
+                c.len() == p.len() && c.iter().zip(&p).all(|(c, p)| same_config(nested, p, c))
+            }
+            (Value::Object(c), Value::Object(p))
+                if bt.get("nesting").and_then(Value::as_i64) == Some(4) =>
+            {
+                c.len() == p.len()
+                    && c.iter()
+                        .all(|(k, cv)| p.get(k).is_some_and(|pv| same_config(nested, pv, cv)))
+            }
+            (c @ Value::Object(_), p @ Value::Object(_)) => same_config(nested, &p, &c),
+            (c, p) => c == p,
+        }
     })
 }
 

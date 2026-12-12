@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use oxid::dag::resource_graph::{build_resource_dag, resolve_provider_source};
-use oxid::dag::walker::{DagWalker, NodeExecutor, NodeStatus, WalkMode};
+use oxid::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus, WalkMode};
 use oxid::executor::engine::{build_full_resource_config, build_provider_map, proposed_state};
 use oxid::executor::objchange::{normalize_blocks, proposed_new};
 use oxid::hcl::parser::parse_hcl;
+use oxid::provider::cache::ProviderCache;
+use oxid::provider::manager::ProviderManager;
 use oxid::provider::registry::RegistryClient;
 use serde_json::{json, Value};
 
@@ -237,33 +239,125 @@ fn null_blocks_in_stored_state_pad_to_empty() {
 
 // ─── Walker ────────────────────────────────────────────────────────────────
 
+/// Walk the graph of `src`; `dep[0]` finishes last, `fail` makes those addresses fail.
+async fn walk(src: &str, fail: &'static [&'static str]) -> (usize, Vec<NodeResult>, usize) {
+    let ws = parse(src);
+    let (graph, _) = build_resource_dag(&ws, &HashMap::new(), &HashMap::new()).unwrap();
+    let total = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&total);
+    let exec: NodeExecutor = Box::new(move |_, node| {
+        t.fetch_add(1, Ordering::SeqCst);
+        let addr = node.address().to_string();
+        Box::pin(async move {
+            if addr == "a_b.dep[0]" {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if fail.contains(&addr.as_str()) {
+                anyhow::bail!("boom");
+            }
+            Ok(None)
+        })
+    });
+    let results = DagWalker::new(4)
+        .walk(&graph, Arc::new(exec), WalkMode::Apply)
+        .await
+        .unwrap();
+    let edges = graph.edge_count();
+    (total.load(Ordering::SeqCst), results, edges)
+}
+
 #[tokio::test]
 async fn node_with_several_edges_to_one_dependency_runs_once() {
-    let ws = parse(
+    let (runs, results, edges) = walk(
         r#"resource "a_b" "dep" { count = 2 }
 resource "a_b" "x" {
   one   = a_b.dep[0].id
   again = a_b.dep[0].id
   all   = a_b.dep[*].id
 }"#,
-    );
-    let (graph, _) = build_resource_dag(&ws, &HashMap::new(), &HashMap::new()).unwrap();
-    let runs: Arc<std::sync::Mutex<HashMap<String, usize>>> = Arc::default();
-    let total = Arc::new(AtomicUsize::new(0));
-    let (r, t) = (Arc::clone(&runs), Arc::clone(&total));
-    let exec: NodeExecutor = Box::new(move |_, node| {
-        *r.lock()
-            .unwrap()
-            .entry(node.address().to_string())
-            .or_default() += 1;
-        t.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(None) })
-    });
-    let results = DagWalker::new(4)
-        .walk(&graph, Arc::new(exec), WalkMode::Apply)
-        .await
-        .unwrap();
-    assert_eq!(total.load(Ordering::SeqCst), graph.node_count());
-    assert!(runs.lock().unwrap().values().all(|&n| n == 1), "{:?}", runs);
+        &[],
+    )
+    .await;
+    assert!(edges > 2, "test needs parallel edges, got {}", edges);
+    assert_eq!(runs, 3);
+    assert_eq!(results.len(), 3);
     assert!(results.iter().all(|r| r.status == NodeStatus::Succeeded));
+}
+
+#[tokio::test]
+async fn dependent_of_two_failed_nodes_is_skipped_once() {
+    let (runs, results, _) = walk(
+        r#"resource "a_b" "dep" { count = 2 }
+resource "a_b" "x" { all = a_b.dep[*].id }"#,
+        &["a_b.dep[0]", "a_b.dep[1]"],
+    )
+    .await;
+    assert_eq!(runs, 2);
+    let skipped: Vec<_> = results
+        .iter()
+        .filter(|r| matches!(r.status, NodeStatus::Skipped(_)))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{:?}", results);
+    assert_eq!(results.len(), 3);
+    let failed = results.iter().find(|r| r.address == "a_b.dep[1]").unwrap();
+    assert_eq!(failed.status, NodeStatus::Failed("boom".into()));
+}
+
+#[test]
+fn set_elements_match_through_nested_blocks_with_computed_values() {
+    let schema = json!({"block_types": [{"type_name": "rule", "nesting": 3, "block": {
+        "attributes": [
+            {"name": "port", "type": "number", "required": true},
+            {"name": "id", "type": "string", "computed": true}
+        ],
+        "block_types": [{"type_name": "target", "nesting": 2, "block": {"attributes": [
+            {"name": "host", "type": "string", "required": true},
+            {"name": "ip", "type": "string", "computed": true}
+        ]}}]
+    }}]});
+    let prior = json!({"rule": [
+        {"port": 1, "id": "r1", "target": [{"host": "a", "ip": "1.1.1.1"}]},
+        {"port": 2, "id": "r2", "target": [{"host": "b", "ip": "2.2.2.2"}]}
+    ]});
+    let config = json!({"rule": [
+        {"port": 2, "id": null, "target": [{"host": "b", "ip": null}]},
+        {"port": 1, "id": null, "target": [{"host": "changed", "ip": null}]}
+    ]});
+    assert_eq!(
+        proposed_new(&schema, &prior, &config),
+        json!({"rule": [
+            {"port": 2, "id": "r2", "target": [{"host": "b", "ip": "2.2.2.2"}]},
+            {"port": 1, "id": null, "target": [{"host": "changed", "ip": null}]}
+        ]})
+    );
+}
+
+#[test]
+fn cache_paths_and_lock_addresses_are_per_registry_host() {
+    let cache = ProviderCache::new("/c".into());
+    assert_eq!(
+        cache.version_dir("hashicorp", "random", "3.7.2"),
+        Path::new("/c/registry.terraform.io/hashicorp/random/3.7.2")
+    );
+    assert_eq!(
+        cache
+            .for_host("registry.opentofu.org")
+            .version_dir("hashicorp", "random", "3.7.2"),
+        Path::new("/c/registry.opentofu.org/hashicorp/random/3.7.2")
+    );
+}
+
+#[tokio::test]
+async fn unsafe_registry_host_is_rejected_before_any_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProviderManager::new(dir.path().to_path_buf());
+    for src in ["../evil/x", "..a/evil/x", "a..b/evil/x", "ev il/n/x"] {
+        let e = pm.ensure_provider(src, "1.0.0").await.unwrap_err();
+        assert!(
+            format!("{:#}", e).contains("invalid registry host"),
+            "{}: {:#}",
+            src,
+            e
+        );
+    }
 }

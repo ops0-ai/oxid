@@ -174,7 +174,12 @@ fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<Require
             }
         }
         // Legacy form: `aws = "~> 5.0"` is a version constraint only.
-        other => version = Some(expr_to_string(other)),
+        hcl::Expression::String(v) => version = Some(v.clone()),
+        other => bail!(
+            "required_providers.{}: expected an object or a version string, got `{}`",
+            name,
+            other
+        ),
     }
     if source.is_empty() {
         source = format!("hashicorp/{}", name);

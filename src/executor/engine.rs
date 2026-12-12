@@ -1488,9 +1488,7 @@ fn build_plan_configuration(
     // --- Provider configs ---
     let mut provider_config = serde_json::Map::new();
     for provider in &workspace.providers {
-        let full_name = if provider.source.contains('/')
-            && !provider.source.contains("registry.terraform.io")
-        {
+        let full_name = if provider.source.matches('/').count() == 1 {
             format!("registry.terraform.io/{}", provider.source)
         } else {
             provider.source.clone()
@@ -1888,6 +1886,7 @@ fn populate_block_attributes(
                 // A null LIST/SET/MAP block (old state rows) gets the empty default below.
                 let user_val = full
                     .remove(name)
+                    .filter(|v| !v.is_null())
                     .or_else(|| user_config.get(name).cloned())
                     .filter(|v| !v.is_null());
 

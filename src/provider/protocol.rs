@@ -795,6 +795,7 @@ impl ProviderConnection {
                         .state
                         .map(|dv| dynamic_to_json_v5(&dv))
                         .transpose()?;
+                    let state = self.normalize_state(&imported.type_name, state);
                     results.push(ImportedResource {
                         type_name: imported.type_name,
                         state: state.unwrap_or(serde_json::Value::Null),
@@ -822,6 +823,7 @@ impl ProviderConnection {
                         .state
                         .map(|dv| dynamic_to_json_v6(&dv))
                         .transpose()?;
+                    let state = self.normalize_state(&imported.type_name, state);
                     results.push(ImportedResource {
                         type_name: imported.type_name,
                         state: state.unwrap_or(serde_json::Value::Null),
