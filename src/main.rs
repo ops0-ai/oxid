@@ -2288,9 +2288,23 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                         .await?;
                     saved += 1;
                 }
-                (None, _) => {
-                    backend.clear_pending_ops(ws_id, &o.address).await?;
-                }
+                (None, _) => match old_op {
+                    // A replacement's old object that still exists: journaled (once), so the
+                    // next plan lists it, never cleared.
+                    Some(op) => {
+                        let journaled = backend
+                            .list_pending_ops(ws_id, state::lock::process_holder())
+                            .await?
+                            .iter()
+                            .any(|p| p.address == o.address && p.action == "replace-destroy");
+                        if !journaled {
+                            backend.add_pending_op(&op).await?;
+                        }
+                    }
+                    None => {
+                        backend.clear_pending_ops(ws_id, &o.address).await?;
+                    }
+                },
             }
         }
         anyhow::Ok((saved, conflicts))

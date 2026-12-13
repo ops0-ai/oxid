@@ -655,7 +655,8 @@ impl ProviderConnection {
                 let new_state = match decoded {
                     Ok(state) => self.normalize_state(type_name, state),
                     // The provider's own error first, if it reported one.
-                    Err(e) => return Err(diagnostics.err().unwrap_or(e)),
+                    // Unknown what exists: no ApplyFailed (the journal row stays).
+                    Err(e) => return Err(undecodable_state(diagnostics, e)),
                 };
                 apply_outcome(diagnostics, new_state, inner.private)
             }
@@ -703,7 +704,8 @@ impl ProviderConnection {
                 let new_state = match decoded {
                     Ok(state) => self.normalize_state(type_name, state),
                     // The provider's own error first, if it reported one.
-                    Err(e) => return Err(diagnostics.err().unwrap_or(e)),
+                    // Unknown what exists: no ApplyFailed (the journal row stays).
+                    Err(e) => return Err(undecodable_state(diagnostics, e)),
                 };
                 apply_outcome(diagnostics, new_state, inner.private)
             }
@@ -1117,6 +1119,14 @@ pub struct ApplyFailed {
     pub message: String,
     pub new_state: Option<serde_json::Value>,
     pub private_data: Vec<u8>,
+}
+
+/// A new state that could not be decoded, with the provider's own errors first if any.
+fn undecodable_state(diagnostics: Result<()>, e: anyhow::Error) -> anyhow::Error {
+    match diagnostics {
+        Ok(()) => e,
+        Err(d) => anyhow::anyhow!("{d:#}\n(and its new state could not be decoded: {e:#})"),
+    }
 }
 
 /// An ApplyResourceChange response as a result: its state, or [`ApplyFailed`] carrying it.

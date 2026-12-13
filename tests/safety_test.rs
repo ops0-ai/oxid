@@ -539,3 +539,132 @@ resource "null_resource" "a" {{}}
     assert!(out.contains("Refusing to create null_resource.a"), "{out}");
     assert!(state_addresses(dir.path()).is_empty());
 }
+
+/// History that records an object no state row tracks (a create_before_destroy replacement's
+/// old object, `deposed`) is a state write like any other: if it fails, the run fails and the
+/// old object goes to the errored file.
+#[test]
+fn a_failed_deposed_history_write_is_fatal_and_saved_to_the_errored_file() {
+    let config = |v: &str| {
+        format!(
+            r#"{PROVIDERS}
+resource "null_resource" "a" {{
+  triggers = {{ v = "{v}" }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+"#
+        )
+    };
+    let dir = project(&config("1"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let old = query(dir.path(), "SELECT attributes_json FROM resources")[0]["attributes_json"]
+        ["id"]
+        .clone();
+    std::fs::write(dir.path().join("main.tf"), config("2")).unwrap();
+    // The replacement is created in part (provider error with state): the old object is
+    // recorded as deposed, and that write fails.
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[(
+            "OXID_TEST_FAULT",
+            "apply-diagnostic:null_resource,fail-history:null_resource.a",
+        )],
+    ));
+    let file = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("errored-"))
+        .unwrap_or_else(|| panic!("no errored file\n{out}"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let objects = saved["objects"].as_array().unwrap();
+    assert!(
+        objects
+            .iter()
+            .any(|o| o["action"] == "deposed" && o["old_object"]["id"] == old),
+        "{saved:#}"
+    );
+}
+
+/// `workspace delete` counts journaled operations as content: they may be real objects.
+#[test]
+fn workspace_delete_refuses_a_workspace_with_pending_operations() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "w1"]));
+    ok(oxid(dir.path(), &["workspace", "select", "default"]));
+    let db = dir.path().join(".oxid/oxid.db");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("w1").await.unwrap().unwrap().id;
+        b.add_pending_op(&oxid::state::models::PendingOp {
+            id: "op1".into(),
+            workspace_id: ws,
+            run_id: None,
+            address: "null_resource.a".into(),
+            action: "create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    });
+    let out = fails(oxid(dir.path(), &["workspace", "delete", "w1"]));
+    assert!(out.contains("null_resource.a"), "{out}");
+    ok(oxid(dir.path(), &["workspace", "delete", "w1", "-force"]));
+}
+
+/// A run that is interrupted after a failed state write still names the errored file.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_still_names_the_errored_file() {
+    use std::io::{BufRead, BufReader};
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+resource "time_sleep" "slow" {{ create_duration = "4s" }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "fail-save:null_resource.a")],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("null_resource.a: FAILED") {
+                let _ = tx.send(());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the save never failed");
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) };
+    let o = child.wait_with_output().unwrap();
+    let out = format!(
+        "{}{}",
+        reader.join().unwrap(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status.code(), Some(130), "{out}");
+    assert!(out.contains(".oxid/errored-"), "{out}");
+}

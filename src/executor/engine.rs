@@ -752,7 +752,6 @@ impl ResourceEngine {
         // The run its history rows belong to
         run_id: Option<&str>,
     ) -> Result<ApplySummary> {
-        let owned_run_id = run_id.map(str::to_string);
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         let (mut graph, _node_map) =
@@ -827,9 +826,11 @@ impl ResourceEngine {
                     row.version,
                 )
                 .await?;
-            let _ = backend
+            // A state write like the move itself: fatal (nothing has been applied yet).
+            backend
                 .record_resource_history(workspace_id, &c.address, "move", None, run_id)
-                .await;
+                .await
+                .with_context(|| format!("{}: saving the move to history failed", c.address))?;
             info!(from = %from, to = %c.address, "Moved resource instance");
             if let Some(mut stored) = stored_states.remove(from) {
                 stored.version = moved.version;
@@ -906,7 +907,6 @@ impl ResourceEngine {
             let changed_addresses = Arc::clone(&changed_addresses);
             let stored_states = Arc::clone(&stored_states);
             let plan_sensitive = Arc::clone(&plan_sensitive);
-            let run_id = owned_run_id.clone();
             let writer = writer.clone();
 
             Box::pin(async move {
@@ -1201,20 +1201,6 @@ impl ResourceEngine {
                                     // Unknowns in a partial result are saved as null, as OpenTofu.
                                     let state = &super::unknown::strip_unknowns(state);
                                     let attrs = history_attributes(state, &marks)?;
-                                    if let Some(ref old) = destroy_after {
-                                        // create_before_destroy: as in OpenTofu the partial
-                                        // replacement becomes current; the old object, still
-                                        // existing, stays findable in history (no deposed state).
-                                        let _ = backend
-                                            .record_resource_history(
-                                                &ws_id,
-                                                address,
-                                                "deposed",
-                                                Some(&history_attributes(old, &marks)?),
-                                                run_id.as_deref(),
-                                            )
-                                            .await;
-                                    }
                                     let status = match action {
                                         "update" => crate::state::models::status::CREATED,
                                         _ => crate::state::models::status::TAINTED,
@@ -1230,7 +1216,18 @@ impl ResourceEngine {
                                         )
                                         .await
                                         .map_err(|se| anyhow::anyhow!("{e:#}\n{se:#}"))?;
-                                    if destroy_after.is_some() {
+                                    if let Some(ref old) = destroy_after {
+                                        // create_before_destroy: as in OpenTofu the partial
+                                        // replacement became current; the old object, still
+                                        // existing, is also kept in history (no deposed state).
+                                        writer
+                                            .record_deposed(
+                                                address,
+                                                old,
+                                                &history_attributes(old, &marks)?,
+                                            )
+                                            .await
+                                            .map_err(|he| anyhow::anyhow!("{e:#}\n{he:#}"))?;
                                         return Err(e.context(format!(
                                             "{address}: the replacement was created in part and saved (tainted); \
                                              the old object still exists and must be removed manually (the next \
@@ -1293,17 +1290,16 @@ impl ResourceEngine {
                                 &config_json,
                             )
                             .await;
-                            if destroyed.is_err() {
+                            if let Err(ref e) = destroyed {
                                 // Keep the old object's attributes discoverable (no deposed state yet)
-                                let _ = backend
-                                    .record_resource_history(
-                                        &ws_id,
+                                writer
+                                    .record_deposed(
                                         address,
-                                        "deposed",
-                                        Some(&history_attributes(&old, &marks)?),
-                                        run_id.as_deref(),
+                                        &old,
+                                        &history_attributes(&old, &marks)?,
                                     )
-                                    .await;
+                                    .await
+                                    .map_err(|he| anyhow::anyhow!("{e:#}\n{he:#}"))?;
                             }
                             destroyed.with_context(|| {
                                     format!(

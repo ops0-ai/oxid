@@ -245,6 +245,44 @@ impl StateWriter {
         }
     }
 
+    /// Record in history (`deposed`) a create_before_destroy replacement's old object, which
+    /// still exists and no row tracks. A failure is fatal like any state write: the object goes
+    /// to the errored file (where recover journals it).
+    pub async fn record_deposed(
+        &self,
+        address: &str,
+        old: &serde_json::Value,
+        history_attributes: &str,
+    ) -> Result<()> {
+        let saved = if super::test_fault("fail-history", address) {
+            Err(anyhow::anyhow!("injected history write failure"))
+        } else {
+            self.backend
+                .record_resource_history(
+                    &self.ws_id,
+                    address,
+                    "deposed",
+                    Some(history_attributes),
+                    self.run_id.as_deref(),
+                )
+                .await
+        };
+        saved.map_err(|e| {
+            let unsaved = UnsavedObject {
+                address: address.to_string(),
+                write: "none".into(),
+                action: "deposed".into(),
+                old_object: Some(old.clone()),
+                error: format!("{e:#}"),
+                ..Default::default()
+            };
+            self.failed(&e, Some(unsaved));
+            e.context(format!(
+                "{address}: recording the old object in history failed; no new operations start"
+            ))
+        })
+    }
+
     /// The provider answered and nothing is left to record: end this run's journal row.
     pub async fn forget(&self, address: &str) {
         let Some((id, _)) = self.ops().remove(address) else {
