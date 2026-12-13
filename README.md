@@ -140,75 +140,94 @@ oxid plan       # preview changes
 oxid apply      # apply infrastructure
 ```
 
-Oxid reads your existing `.tf` files, `.tfvars` and `TF_VAR_*` environment variables as they are. Not everything Terraform supports is implemented yet: modules, `dynamic` blocks, `moved`/`import`/`removed`/`check` blocks, provisioners, template directives, splat expressions outside references and many built-in functions. Oxid stops with an error naming what it cannot handle rather than planning something wrong, so try `oxid plan` on a configuration before relying on it.
+Oxid reads your existing `.tf` files, `.tfvars` and `TF_VAR_*` environment variables as they are. Not everything Terraform supports is implemented yet: modules, `dynamic` blocks, `moved`/`import`/`removed`/`check` blocks, provisioners, `replace_triggered_by`, template directives, splat expressions outside references and many built-in functions. Oxid stops with an error naming what it cannot handle rather than planning something wrong, so try `oxid plan` on a configuration before relying on it.
 
 **[Full documentation at oxid.sh/docs](https://oxid.sh/docs)**
 
 ## Key Features
 
+The example output below comes from a small configuration of `null`, `random` and `time`
+resources.
+
 ### Blast Radius Analysis
 
-See exactly what breaks before you touch anything:
+See which resources depend on one before you change it:
 
 ```bash
-$ oxid blast-radius aws_vpc.main
+$ oxid blast-radius random_pet.vpc
 
-  Severity: HIGH  (32 resources, 3 levels deep)
+💥  Blast radius for random_pet.vpc
 
-  Types: 4 aws_subnet, 3 aws_route_table, 1 aws_eks_cluster, 1 aws_eks_node_group...
+  Severity: MEDIUM  (5 resources, 3 levels deep)
 
-  Depth 1 - direct dependent (10 resources):
-    ~ aws_internet_gateway.main
-    ~ aws_subnet.private[0]
-    ~ aws_security_group.eks_cluster
-    ...
+  Types: 1 null_resource, 1 output, 2 random_id, 1 time_static
 
-  Depth 2 - transitive dependent (12 resources):
-    ~ aws_eks_cluster.main
-    ~ aws_nat_gateway.main[0]
-    ...
+  ▸ Depth 1 — direct dependent (3 resources):
+    ~ pet (output)
+    ~ random_id.subnet[0]
+    ~ random_id.subnet[1]
+
+  ▸ Depth 2 — transitive dependent (1 resources):
+    ~ null_resource.cluster
+
+  ▸ Depth 3 — transitive dependent (1 resources):
+    ~ time_static.created
+
+  ⚠ Changing random_pet.vpc may affect 5 other resource(s) across 3 level(s).
 ```
 
-Reverse mode shows upstream dependencies:
+`--reverse` shows upstream dependencies instead:
 
 ```bash
-$ oxid blast-radius aws_eks_node_group.main --why
+$ oxid blast-radius time_static.created --reverse
 
-  Dependencies of aws_eks_node_group.main
-  14 upstream dependencies, 2 levels deep
+🔍  Dependencies of time_static.created
+
+  4 upstream dependencies, 3 levels deep
+  ...
 ```
 
-Works with resource types too: `oxid blast-radius aws_subnet`
-
-
+It also takes a resource type (`oxid blast-radius random_id`), `--state` to show only
+resources that exist in state, and `--plan` to run it for each resource the current plan
+changes.
 
 ### Resource Change History
 
-Full audit trail for every resource. Track tag changes, instance type changes, scaling events:
+Every change Oxid makes to a resource is recorded. Creates and updates keep the attributes
+after the change. A replace is recorded as two entries: a `replace-destroy` (shown as
+`-/+ replace`) and an `update` with the new object. Deletes and imports are recorded too, and
+`state mv` carries a resource's history to its new address.
 
 ```bash
-$ oxid history aws_vpc.main
+$ oxid history time_sleep.wait
 
-  2026-05-07T10:30:02+00:00 ~  update  (2h ago)
-    id: vpc-0626c706762a661e9
-    cidr_block: 10.0.0.0/16
-    tags: {"env":"prod","iac":"oxid"}
-    changes:
-      ~ tag "iac" = "terraform" -> "oxid"
+📋  Change history for time_sleep.wait
 
-  2026-05-07T08:15:00+00:00 +  create  (4h ago)
-    id: vpc-0626c706762a661e9
-    cidr_block: 10.0.0.0/16
-    tags: {"env":"prod","iac":"terraform"}
+  2026-12-13T19:28:36.948055+00:00 ~  update (6m ago)
+    id: 2026-12-13T19:26:33Z
+
+  2026-12-13T19:26:46.730405+00:00 ~  update (8m ago)
+    id: 2026-12-13T19:26:33Z
+
+  2026-12-13T19:26:33.964392+00:00 ~  update (8m ago)
+    id: 2026-12-13T19:26:33Z
+
+  2026-12-13T19:26:33.913136+00:00 +  create (8m ago)
+    id: 2026-12-13T19:26:33Z
+
+
+  4 entries shown (use -n 50 for more)
 ```
+
+For resources that have them, it also prints `tags` and common sizing attributes
+(`instance_type`, `cidr_block`, `desired_size`, ...) and the tag and size changes between
+entries. `-n` sets how many entries to show and `--json` prints the full records.
 
 Query history with SQL:
 
 ```sql
 oxid query "SELECT address, action, captured_at FROM resource_history ORDER BY captured_at DESC"
 ```
-
-
 
 ### Structured JSON Logging
 
@@ -218,10 +237,12 @@ Write structured logs for Datadog, Splunk, ELK, or OpenTelemetry:
 oxid apply --log-file ./oxid.log
 ```
 
-Every event includes resource address, resource ID, action, provider, and timing:
+Each line is one JSON event. A `resource.apply.complete` event carries the address, type,
+resource ID, action and provider; the `apply.summary` event carries the counts and elapsed time:
 
 ```json
-{"timestamp":"...","level":"INFO","fields":{"event":"resource.apply.complete","address":"aws_vpc.main","resource_id":"vpc-0626c706762a661e9","action":"update","provider":"hashicorp/aws","elapsed_secs":1.2}}
+{"timestamp":"2026-12-13T19:26:46.730509Z","level":"INFO","fields":{"message":"Resource applied successfully","event":"resource.apply.complete","address":"time_sleep.wait","resource_type":"time_sleep","resource_id":"2026-12-13T19:26:33Z","provider":"hashicorp/time","action":"update","workspace":"ec509a73-0c3a-4aa8-b8e3-9b71e3ff73fd"},"target":"oxid::executor::engine"}
+{"timestamp":"2026-12-13T19:26:46.730552Z","level":"INFO","fields":{"message":"Apply complete","event":"apply.summary","added":0,"changed":1,"destroyed":0,"failed":0,"skipped":0,"elapsed_secs":0},"target":"oxid::executor::engine"}
 ```
 
 ### Terraform/OpenTofu Log Bridge
@@ -233,15 +254,13 @@ terraform apply -auto-approve -json | oxid watch --log-file ./tf.log
 tofu apply -auto-approve -json | oxid watch --log-file ./tf.log
 ```
 
-
-
 ### SQL-Queryable State
 
 ```sql
 -- Find all t3.micro instances
 oxid query "SELECT address FROM resources WHERE attributes_json->>'instance_type' = 't3.micro'"
 
--- Resources missing tags
+-- Resources with an empty tags map
 oxid query "SELECT address FROM resources WHERE attributes_json->'tags' = '{}'"
 
 -- Count by resource type
@@ -254,13 +273,17 @@ text. A PostgreSQL column of a type oxid cannot show is an error; cast it (`col:
 
 ### Smart Apply
 
-Oxid only sends changed resources to providers. Unchanged resources are skipped entirely - no provider API calls, no noise in the output:
+Every resource is refreshed and planned, but only resources whose plan has changes are sent
+to the provider to apply. Unchanged resources get a `Refreshing state...` line but no apply
+call and no apply line. The end of an apply where one of seven resources changed (the
+`[7/7]` counter counts every resource in the plan):
 
 ```
+...
 Plan: 0 to add, 1 to change, 0 to destroy.
 
-aws_vpc.main: Updating...
-aws_vpc.main: Update complete after 0s [id=vpc-0626c706762a661e9]
+time_sleep.wait: Updating...
+time_sleep.wait: Update complete after 0s [7/7] [id=2026-12-13T19:26:33Z]
 
 Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 ```
@@ -268,31 +291,43 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 ## All Commands
 
 ```bash
-oxid init                              # initialize providers and state
+oxid init                              # download providers, create state, import existing state
 oxid init -upgrade                     # allow provider versions other than the locked ones
 oxid plan                              # preview changes
-oxid plan --detailed-exitcode          # exit 2 when there are changes, 0 when none
-oxid apply                             # apply changes
+oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: changes
+oxid plan -out=tfplan                  # save the plan to inspect (apply cannot use it)
+oxid show tfplan                       # show a saved plan
+oxid apply                             # apply changes (exit 1 if you decline)
 oxid destroy                           # tear down infrastructure
 oxid state list                        # list managed resources
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
+oxid state rm <address>                # forget a resource without destroying it
+oxid state mv <from> <to>              # move a resource to a new address
 oxid state unlock <address>            # release a lock left by a crashed run
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
-oxid query "SQL"                       # query state with SQL
+oxid import tfstate [path]             # import a .tfstate file or the configured backend
+oxid import resource <address> <id>    # import one existing resource by its provider ID
+oxid query "SQL"                       # query state with SQL (--format table|json|csv)
 oxid blast-radius <resource>           # downstream impact analysis
-oxid blast-radius <resource> --why     # upstream dependency chain
+oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
 oxid history <resource>                # resource change audit trail
 oxid drift                             # detect drift (exit 2 when found)
-oxid sync                              # sync from Terraform remote backend
+oxid sync                              # sync from an S3 Terraform backend or a local .tfstate
 oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
 oxid providers                         # required providers, source and locked version
-oxid workspace new|select|list|delete  # workspaces; the selected one applies to every command
+oxid workspace new|select|list|delete  # workspaces; the selected one applies to other commands
 oxid validate                          # validate configuration
 ```
+
+Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`.
+
+Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
+`workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
+`default` is empty).
 
 ## PostgreSQL for Teams
 
@@ -301,14 +336,18 @@ export OXID_DATABASE_URL="postgres://user:pass@host:5432/dbname"
 oxid init   # tables created automatically
 ```
 
+Tables go in the `public` schema unless `OXID_DATABASE_SCHEMA` names another, so several states
+can share one database.
+
 Sensitive outputs are stored encrypted with pgcrypto (`pgp_sym_encrypt`, AES-256) under the
 passphrase in `OXID_STATE_ENCRYPTION_KEY`. Set it to a long random secret (e.g.
 `openssl rand -hex 32`), the same for everyone who applies to this state, and keep it out of the
 database URL. Without it, an apply that has a sensitive output fails at the end (its resources
 are saved) and the output is not stored; oxid never stores one in clear text on PostgreSQL. The
 key is sent to the database server with each statement that encrypts or decrypts, so whoever can
-read the server's statement logs can see it. pgcrypto is installed once per database in the
-`public` schema (`CREATE EXTENSION pgcrypto WITH SCHEMA public` if oxid's user may not).
+read the server's statement logs can see it. If the database does not have pgcrypto yet, oxid
+creates it in `public` (run `CREATE EXTENSION pgcrypto WITH SCHEMA public` yourself if oxid's
+user may not); if it already exists in another schema, oxid uses it there.
 Outputs that earlier versions encrypted with a key derived from `OXID_DATABASE_URL` still read, and are
 re-encrypted with the new key when next written.
 
@@ -317,7 +356,7 @@ marks sensitive such as passwords) are stored as plain JSON on both backends, as
 state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensitive outputs are
 plain text too.
 
-`oxid query` runs inside a read-only transaction. On PostgreSQL, also give it its own role that
+`oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction). On PostgreSQL, also give it its own role that
 can read oxid's tables and nothing else, once per schema. The strong setup gives the role a
 login, so a query runs with no way back to oxid's own database user:
 
@@ -326,7 +365,7 @@ OXID_QUERY_ROLE_PASSWORD='...' oxid state setup-query-role
 export OXID_QUERY_DATABASE_URL='postgres://oxid_query_<database>_<schema>:...@host:5432/dbname'
 ```
 
-`setup-query-role` creates `oxid_query_<database>_<schema>` (lowercase, e.g.
+`setup-query-role` creates `oxid_query_<database>_<schema>` (lowercase, other characters as `_`, e.g.
 `oxid_query_infra_public`) with `USAGE` on the schema and `SELECT` on oxid's tables in it (not
 on other tables in the schema), and lets oxid's user switch to it. With
 `OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
@@ -349,7 +388,9 @@ GRANT USAGE ON SCHEMA <schema> TO oxid_query_<database>_<schema>;
 GRANT SELECT ON <schema>.resources, <schema>.workspaces, ... TO oxid_query_<database>_<schema>;
 ```
 
-Re-run it after upgrading oxid, so tables added by new versions are readable.
+Re-run it after upgrading oxid, so tables added by new versions are readable. Set
+`OXID_QUERY_ROLE_PASSWORD` again when you do: a re-run without it turns the role back to
+`NOLOGIN`.
 
 ## Contributing
 
