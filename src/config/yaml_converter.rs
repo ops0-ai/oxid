@@ -49,7 +49,7 @@ fn yaml_value_to_expression(value: &serde_yaml::Value) -> Expression {
         serde_yaml::Value::Bool(b) => Expression::Literal(Value::Bool(*b)),
         serde_yaml::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Expression::Literal(Value::Int(i))
+                Expression::Literal(Value::Int(i.into()))
             } else if let Some(f) = n.as_f64() {
                 Expression::Literal(Value::Float(f))
             } else {
@@ -89,7 +89,7 @@ fn yaml_value_to_value(value: &serde_yaml::Value) -> Value {
         serde_yaml::Value::Bool(b) => Value::Bool(*b),
         serde_yaml::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Value::Int(i)
+                Value::Int(i.into())
             } else if let Some(f) = n.as_f64() {
                 Value::Float(f)
             } else {

@@ -921,13 +921,16 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     output::formatter::print_resource_plan(&plan, &[]);
 
     if !plan.has_changes() {
-        // Output changes alone are saved below (the plan listed them).
+        // Output changes alone are saved below (the plan listed them), once confirmed.
         if plan
             .outputs
             .iter()
             .all(|o| o.action == executor::engine::ResourceAction::NoOp)
         {
             println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
+        } else if !auto_approve && !confirm_apply()? {
+            engine.shutdown().await?;
+            return Ok(());
         }
         engine.shutdown().await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -946,22 +949,9 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         return Ok(());
     }
 
-    // Confirm
-    if !auto_approve {
-        println!(
-            "\nDo you want to perform these actions? Only '{}' will be accepted.",
-            "yes".bold()
-        );
-        print!("  Enter a value: ");
-        use std::io::Write;
-        std::io::stdout().flush()?;
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
-        if input.trim() != "yes" {
-            println!("\n{}", "Apply cancelled.".yellow());
-            engine.shutdown().await?;
-            return Ok(());
-        }
+    if !auto_approve && !confirm_apply()? {
+        engine.shutdown().await?;
+        return Ok(());
     }
 
     // Lock only what this run changes (a move: both addresses), so applies on disjoint
@@ -1056,6 +1046,24 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
     }
     Ok(())
+}
+
+/// Asks to apply the plan shown; only `yes` is accepted.
+fn confirm_apply() -> Result<bool> {
+    println!(
+        "\nDo you want to perform these actions? Only '{}' will be accepted.",
+        "yes".bold()
+    );
+    print!("  Enter a value: ");
+    use std::io::Write;
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let yes = input.trim() == "yes";
+    if !yes {
+        println!("\n{}", "Apply cancelled.".yellow());
+    }
+    Ok(yes)
 }
 
 /// Best effort: a failed save only means the next run upgrades the state again.
@@ -3005,6 +3013,14 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
 
     // Resources in config (expanded for count/for_each)
     let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
+    // Keys made from secrets are never shown.
+    executor::marks::Marks::new(
+        &workspace,
+        Default::default(),
+        &var_defaults,
+        &Default::default(),
+    )
+    .refuse_sensitive_for_each()?;
     let mut config_addresses: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in &workspace.resources {
         let base = format!("{}.{}", r.resource_type, r.name);

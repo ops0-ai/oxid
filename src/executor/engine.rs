@@ -291,19 +291,11 @@ impl ResourceEngine {
             let keys = schema.ok().flatten().as_deref().map(schema_sensitive_keys);
             schema_keys.insert(base, keys.unwrap_or_default());
         }
+        // `count = 0` and the like: no instances, so nothing to mark.
+        let empty = resource_graph::statically_empty(workspace, &var_defaults);
         if !destroy {
-            let mut marks = super::marks::Marks::new(workspace, schema_keys.clone(), &var_defaults);
-            for r in &workspace.resources {
-                let base = format!("{}.{}", r.resource_type, r.name);
-                if marks.for_each_sensitive(&base) {
-                    anyhow::bail!(
-                        "{base}: Invalid for_each argument\n\n\
-                         Sensitive values, or values derived from sensitive values, cannot be \
-                         used as for_each arguments. If used, the sensitive value could be \
-                         exposed as a resource instance key."
-                    );
-                }
-            }
+            super::marks::Marks::new(workspace, schema_keys.clone(), &var_defaults, &empty)
+                .refuse_sensitive_for_each()?;
         }
 
         let (graph, node_map) =
@@ -373,6 +365,14 @@ impl ResourceEngine {
             refresh,
             destroy,
             targets: target_indices.clone(),
+            data_deps: graph
+                .node_indices()
+                .filter(|&i| matches!(graph[i], DagNode::DataSource { .. }))
+                .map(|i| {
+                    let deps = graph.neighbors_directed(i, petgraph::Direction::Incoming);
+                    (i, deps.collect())
+                })
+                .collect(),
             changes: Default::default(),
             errors: Default::default(),
         });
@@ -418,12 +418,7 @@ impl ResourceEngine {
         let mut planned = std::mem::take(&mut *lock(&planner.changes));
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
-        // Schema marks come from the graph's instances: a `count = 0` resource has none to
-        // mark (OpenTofu marks values, and it has no values).
-        let bases: std::collections::HashSet<&str> =
-            graph.node_weights().map(|n| n.base_address()).collect();
-        schema_keys.retain(|base, _| bases.contains(base.as_str()));
-        let mut marks = super::marks::Marks::new(workspace, schema_keys, &var_defaults);
+        let mut marks = super::marks::Marks::new(workspace, schema_keys, &var_defaults, &empty);
         let secrets = sensitive_values(workspace, &var_defaults);
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
@@ -611,21 +606,33 @@ impl ResourceEngine {
             .map(|o| (o.output_name.clone(), o))
             .collect();
         for o in &mut outputs {
-            let Some(prior) = stored.remove(&o.name) else {
-                continue;
+            let prior = stored.remove(&o.name);
+            // A null output is no output, as OpenTofu stores none: null to a value adds it,
+            // a value to null removes it.
+            let value = prior
+                .as_ref()
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(&p.output_value).ok())
+                .filter(|v| !v.is_null());
+            let was_sensitive = prior.as_ref().is_some_and(|p| p.sensitive);
+            o.action = match (&value, o.value.as_ref().is_some_and(|v| v.is_null())) {
+                (None, true) => ResourceAction::NoOp,
+                (None, false) => ResourceAction::Create,
+                (Some(_), true) => ResourceAction::Delete,
+                (v, false) if v == &o.value && was_sensitive == o.sensitive => ResourceAction::NoOp,
+                _ => ResourceAction::Update,
             };
-            let value = serde_json::from_str(&prior.output_value).ok();
-            o.action = match o.value.is_some() && value == o.value && prior.sensitive == o.sensitive
-            {
-                true => ResourceAction::NoOp,
-                false => ResourceAction::Update,
-            };
-            o.sensitive |= prior.sensitive || value.as_ref().is_some_and(|v| reveals(v, &hidden));
+            o.sensitive |= was_sensitive || value.as_ref().is_some_and(|v| reveals(v, &hidden));
             o.prior = value;
         }
         for (name, prior) in stored {
             if destroy || !workspace.outputs.iter().any(|o| o.name == name) {
-                let value = serde_json::from_str(&prior.output_value).ok();
+                let value: Option<serde_json::Value> = serde_json::from_str(&prior.output_value)
+                    .ok()
+                    .filter(|v: &serde_json::Value| !v.is_null());
+                // A null output is no output (apply still drops its row).
+                if value.is_none() && !prior.sensitive {
+                    continue;
+                }
                 outputs.push(PlannedOutput {
                     name,
                     action: ResourceAction::Delete,
@@ -1644,6 +1651,8 @@ struct NodePlanner {
     refresh: bool,
     destroy: bool,
     targets: Option<std::collections::HashSet<NodeIndex>>,
+    /// What each data source depends on (explicitly or by reference).
+    data_deps: HashMap<NodeIndex, Vec<NodeIndex>>,
     changes: std::sync::Mutex<HashMap<NodeIndex, PlannedChange>>,
     errors: std::sync::Mutex<HashMap<NodeIndex, anyhow::Error>>,
 }
@@ -1656,7 +1665,19 @@ impl NodePlanner {
         if skip {
             return Ok(None);
         }
-        match self.plan_node(&node).await {
+        // A data source depending on pending changes is read during apply, as in OpenTofu
+        // (dependencies plan first, so their changes are in).
+        let pending = self.data_deps.get(&idx).is_some_and(|deps| {
+            let changes = lock(&self.changes);
+            deps.iter()
+                .filter_map(|d| changes.get(d))
+                .any(|c| match c.action {
+                    ResourceAction::NoOp => false,
+                    ResourceAction::Read => c.planned_state.is_none(),
+                    _ => true,
+                })
+        });
+        match self.plan_node(&node, pending).await {
             Ok(change) => {
                 if let Some(change) = change {
                     lock(&self.changes).insert(idx, change);
@@ -1677,7 +1698,8 @@ impl NodePlanner {
             .with_index(index)
     }
 
-    async fn plan_node(&self, node: &DagNode) -> Result<Option<PlannedChange>> {
+    /// `pending`: a data source's dependencies have changes pending.
+    async fn plan_node(&self, node: &DagNode, pending: bool) -> Result<Option<PlannedChange>> {
         let pm = &self.pm;
         let resource_states = &self.resource_states;
         match node {
@@ -1916,12 +1938,20 @@ impl NodePlanner {
                     check_config_against_schema(address, &user_config, s)?;
                 }
 
-                // Config depends on values known only after apply: read during apply
-                if contains_unknown(&user_config) {
+                // Config depends on values known only after apply, or on changes not made
+                // yet: read during apply
+                let deferred = match contains_unknown(&user_config) {
+                    true => Some("config depends on unknown values"),
+                    false if pending && !self.destroy => {
+                        Some("depends on a resource with changes pending")
+                    }
+                    false => None,
+                };
+                if let Some(why) = deferred {
                     println!(
                         "{}: {}",
                         address,
-                        "Will be read during apply (config depends on unknown values)".dimmed(),
+                        format!("Will be read during apply ({why})").dimmed(),
                     );
                     resource_states.remove(address);
                     return Ok(Some(read_change(None, Some(user_config))));
@@ -2767,6 +2797,8 @@ pub fn coerce_value_to_cty_type(
             "number" => match &value {
                 serde_json::Value::String(s) => {
                     if let Ok(n) = s.parse::<i64>() {
+                        serde_json::Value::Number(n.into())
+                    } else if let Ok(n) = s.parse::<u64>() {
                         serde_json::Value::Number(n.into())
                     } else if let Ok(n) = s.parse::<f64>() {
                         serde_json::Number::from_f64(n)

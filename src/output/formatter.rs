@@ -107,19 +107,18 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
                 ResourceAction::Delete => ("-", |s: &str| s.red()),
                 _ => ("+", |s: &str| s.green()),
             };
-            let new = match &output.value {
-                Some(v) if output.value_known => format_output_value(v, 1),
-                _ => "(known after apply)".to_string(),
-            };
+            let new = output.value.as_ref().filter(|_| output.value_known);
             let value_display = match (&output.action, &output.prior) {
+                (ResourceAction::Delete, _) if output.sensitive => {
+                    "(sensitive value) -> null".to_string()
+                }
                 _ if output.sensitive => "(sensitive value)".to_string(),
-                (ResourceAction::Delete, Some(p)) => {
-                    format!("{} -> null", format_output_value(p, 1))
-                }
-                (ResourceAction::Update, Some(p)) => {
-                    format!("{} -> {new}", format_output_value(p, 1))
-                }
-                _ => new,
+                (ResourceAction::Delete, Some(p)) => format!("{} -> null", render(p, '-', 0)),
+                (ResourceAction::Update, Some(p)) => match new {
+                    Some(n) => diff(p, n, 0),
+                    None => format!("{} -> (known after apply)", render(p, '-', 0)),
+                },
+                _ => new.map_or("(known after apply)".to_string(), |n| render(n, '+', 0)),
             };
             let line = format!(
                 "  {} {:<width$} = {}",
@@ -325,7 +324,10 @@ fn print_resource_change(change: &PlannedChange) {
                 println!("{}", color_fn(&line));
             }
         }
-    } else if change.action == ResourceAction::Create || change.action == ResourceAction::Replace {
+    } else if matches!(
+        change.action,
+        ResourceAction::Create | ResourceAction::Replace | ResourceAction::Read
+    ) {
         // No planned state yet — show user config
         if let Some(ref config) = change.user_config {
             if let Some(obj) = config.as_object() {
@@ -426,7 +428,7 @@ fn format_value(value: &serde_json::Value, sign: char) -> String {
         serde_json::Value::String(s) if s == MASKED || s == MASKED_NEW => {
             "(sensitive value)".to_string()
         }
-        serde_json::Value::String(s) => format!("\"{}\"", s),
+        serde_json::Value::String(s) => quote(s),
         serde_json::Value::Null => "null".dimmed().to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
@@ -455,7 +457,7 @@ fn format_value(value: &serde_json::Value, sign: char) -> String {
                 for (k, v) in obj {
                     lines.push(format!(
                         "          {sign} {:<width$} = {}",
-                        format!("\"{}\"", k),
+                        quote(k),
                         format_value(v, sign),
                         width = max_key_len + 2,
                     ));
@@ -467,6 +469,212 @@ fn format_value(value: &serde_json::Value, sign: char) -> String {
     }
 }
 
+/// A string quoted as OpenTofu shows it (`"say \"hi\""`).
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// An object key as OpenTofu shows it: quoted unless it is an identifier.
+fn key(k: &str) -> String {
+    let ident = k.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && k.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    match ident {
+        true => k.to_string(),
+        false => quote(k),
+    }
+}
+
+/// The lines of a multi-line string shown as a heredoc (without the newline ending it).
+fn heredoc_lines(s: &str) -> Vec<&str> {
+    s.strip_suffix('\n').unwrap_or(s).split('\n').collect()
+}
+
+/// The edit script from `a` to `b` (a longest common subsequence): `' '` kept, `'-'`
+/// removed, `'+'` added.
+fn edits<'v, T: PartialEq>(a: &'v [T], b: &'v [T]) -> Vec<(char, &'v T)> {
+    let (n, m) = (a.len(), b.len());
+    // shortcut: long sequences keep only their common start and end (no quadratic table),
+    // so a big output stays cheap to show; diff them exactly if that ever matters.
+    if n.saturating_mul(m) > 1 << 20 {
+        let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let suf = a[pre..]
+            .iter()
+            .rev()
+            .zip(b[pre..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let mut out: Vec<_> = a[..pre].iter().map(|v| (' ', v)).collect();
+        out.extend(a[pre..n - suf].iter().map(|v| ('-', v)));
+        out.extend(b[pre..m - suf].iter().map(|v| ('+', v)));
+        out.extend(a[n - suf..].iter().map(|v| (' ', v)));
+        return out;
+    }
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = match a[i] == b[j] {
+                true => lcs[i + 1][j + 1] + 1,
+                false => lcs[i + 1][j].max(lcs[i][j + 1]),
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            out.push((' ', &a[i]));
+            (i, j) = (i + 1, j + 1);
+        } else if i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            out.push(('-', &a[i]));
+            i += 1;
+        } else {
+            out.push(('+', &b[j]));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Indentation of the elements of a value shown at `depth`, and of its closing line.
+fn indents(depth: usize) -> (String, String) {
+    (" ".repeat(2 + 4 * (depth + 1)), " ".repeat(4 * (depth + 1)))
+}
+
+/// An output value as OpenTofu shows it in a plan at nesting `depth`, `sign` before each
+/// element (`+` added, `-` removed, ` ` unchanged).
+fn render(v: &serde_json::Value, sign: char, depth: usize) -> String {
+    use serde_json::Value as Json;
+    if is_unknown(v) {
+        return "(known after apply)".to_string();
+    }
+    let (inner, close) = indents(depth);
+    match v {
+        Json::String(s) if s.contains('\n') => {
+            let lines: String = heredoc_lines(s)
+                .iter()
+                .map(|l| format!("{inner}  {l}\n"))
+                .collect();
+            format!("<<-EOT\n{lines}{close}EOT")
+        }
+        Json::String(s) => quote(s),
+        Json::Array(a) if !a.is_empty() => {
+            let items: String = a
+                .iter()
+                .map(|v| format!("{inner}{sign} {},\n", render(v, sign, depth + 1)))
+                .collect();
+            format!("[\n{items}{close}]")
+        }
+        Json::Object(m) if !m.is_empty() => {
+            let width = m.keys().map(|k| key(k).chars().count()).max().unwrap_or(0);
+            let items: String = m
+                .iter()
+                .map(|(k, v)| {
+                    let v = render(v, sign, depth + 1);
+                    format!("{inner}{sign} {:<width$} = {v}\n", key(k))
+                })
+                .collect();
+            format!("{{\n{items}{close}}}")
+        }
+        v => v.to_string(),
+    }
+}
+
+/// A changed output value as OpenTofu shows it: what changes inside objects and lists
+/// (unchanged attributes hidden, one unchanged element kept around each change), lines of
+/// multi-line strings, else `old -> new`.
+// shortcut: maps and objects both say "attribute" (OpenTofu says "element" for maps), and
+// lists of objects pair a removed and an added element by position, not by similarity.
+fn diff(old: &serde_json::Value, new: &serde_json::Value, depth: usize) -> String {
+    use serde_json::Value as Json;
+    let (inner, close) = indents(depth);
+    let hidden = |n: usize, what: &str| match n {
+        0 => String::new(),
+        1 => format!("{inner}  # (1 unchanged {what} hidden)\n"),
+        n => format!("{inner}  # ({n} unchanged {what}s hidden)\n"),
+    };
+    match (old, new) {
+        _ if old == new => render(new, ' ', depth),
+        (Json::Object(o), Json::Object(n)) => {
+            let mut keys: Vec<&String> = o.keys().chain(n.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            let mut lines = Vec::new();
+            for k in &keys {
+                match (o.get(*k), n.get(*k)) {
+                    (Some(a), Some(b)) if a == b => {}
+                    (Some(a), Some(b)) => lines.push(('~', key(k), diff(a, b, depth + 1))),
+                    (None, Some(b)) => lines.push(('+', key(k), render(b, '+', depth + 1))),
+                    (Some(a), None) => {
+                        let a = render(a, '-', depth + 1);
+                        lines.push(('-', key(k), format!("{a} -> null")));
+                    }
+                    (None, None) => {}
+                }
+            }
+            let width = lines.iter().map(|l| l.1.chars().count()).max().unwrap_or(0);
+            let shown: String = lines
+                .iter()
+                .map(|(s, k, v)| format!("{inner}{s} {k:<width$} = {v}\n"))
+                .collect();
+            let hidden = hidden(keys.len() - lines.len(), "attribute");
+            format!("{{\n{shown}{hidden}{close}}}")
+        }
+        (Json::Array(o), Json::Array(n)) => {
+            // A removed object or list followed by an added one changes in place.
+            let mut ops: Vec<(char, &Json, Option<&Json>)> = Vec::new();
+            for (s, v) in edits(o, n) {
+                let same_kind =
+                    |p: &Json| (p.is_object() && v.is_object()) || (p.is_array() && v.is_array());
+                match ops.last_mut() {
+                    Some((c @ '-', p, next @ None)) if s == '+' && same_kind(p) => {
+                        (*c, *next) = ('~', Some(v));
+                    }
+                    _ => ops.push((s, v, None)),
+                }
+            }
+            let shown = |i: usize| {
+                ops[i.saturating_sub(1)..(i + 2).min(ops.len())]
+                    .iter()
+                    .any(|o| o.0 != ' ')
+            };
+            let (mut out, mut skipped) = (String::from("[\n"), 0);
+            for (i, (s, v, next)) in ops.iter().enumerate() {
+                if !shown(i) {
+                    skipped += 1;
+                    continue;
+                }
+                out += &hidden(std::mem::take(&mut skipped), "element");
+                let v = match (s, next) {
+                    ('~', Some(n)) => diff(v, n, depth + 1),
+                    _ => render(v, *s, depth + 1),
+                };
+                out += &format!("{inner}{s} {v},\n");
+            }
+            format!("{out}{}{close}]", hidden(skipped, "element"))
+        }
+        (Json::String(a), Json::String(b)) if a.contains('\n') || b.contains('\n') => {
+            let lines: String = edits(&heredoc_lines(a), &heredoc_lines(b))
+                .iter()
+                .map(|(s, l)| format!("{inner}{s} {l}\n"))
+                .collect();
+            format!("<<-EOT\n{lines}{close}EOT")
+        }
+        _ => format!("{} -> {}", render(old, '-', depth), render(new, '+', depth)),
+    }
+}
+
 /// Format an output value for display after apply, matching Terraform's style.
 pub fn format_output_value(value: &serde_json::Value, indent: usize) -> String {
     let pad = "  ".repeat(indent);
@@ -474,7 +682,8 @@ pub fn format_output_value(value: &serde_json::Value, indent: usize) -> String {
         return "(known after apply)".to_string();
     }
     match value {
-        serde_json::Value::String(s) => format!("\"{}\"", s),
+        serde_json::Value::String(s) if s.contains('\n') => format!("<<EOT\n{s}\nEOT"),
+        serde_json::Value::String(s) => quote(s),
         serde_json::Value::Null => "null".to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
@@ -503,7 +712,7 @@ pub fn format_output_value(value: &serde_json::Value, indent: usize) -> String {
                 lines.push(format!(
                     "{}  {:<width$} = {}",
                     pad,
-                    format!("\"{}\"", k),
+                    quote(k),
                     format_output_value(v, indent + 1),
                     width = key_width + 2,
                 ));

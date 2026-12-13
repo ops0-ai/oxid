@@ -752,7 +752,10 @@ fn tf_var_values_follow_the_variable_type() {
         &["plan"],
         &[("TF_VAR_ids", "[\"1\", 2]")],
     ));
-    assert!(plan.contains("+ o = [\n    1,\n    2,\n  ]"), "{plan}");
+    assert!(
+        plan.contains("+ o = [\n      + 1,\n      + 2,\n    ]"),
+        "{plan}"
+    );
     let o = oxid_env(dir.path(), &["plan"], &[("TF_VAR_ids", "[\"x\"]")]);
     assert!(!o.status.success(), "{}", text(&o));
     assert!(text(&o).contains("a number is required"), "{}", text(&o));
@@ -1852,4 +1855,305 @@ output "s" {
         plan.contains("No changes.") && !plan.contains("Changes to Outputs"),
         "{plan}"
     );
+}
+
+/// The stored JSON text of output `name`.
+fn stored_output(dir: &Path, name: &str) -> String {
+    let conn = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
+    conn.query_row(
+        "SELECT output_value FROM resource_outputs WHERE output_name = ?1",
+        [name],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Functions OpenTofu keeps element marks apart through, and those whose result is not
+/// marked: what OpenTofu shows is shown, the secret's own element is still refused.
+#[test]
+fn marks_follow_elements_through_list_functions() {
+    let dir = project("");
+    let write = |output: &str| {
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!(
+                r#"{SECRET_VAR}
+locals {{
+  lst = ["plain", var.secret]
+  obj = {{ pw = var.secret, name = "n" }}
+}}
+output "o" {{ value = {output} }}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    ok(oxid(dir.path(), &["init"]));
+    for (output, shown) in [
+        ("can(var.secret)", "true"),
+        ("reverse(local.lst)[1]", "\"plain\""),
+        ("slice(local.lst, 0, 1)", "[\n      + \"plain\",\n    ]"),
+        ("zipmap([\"a\", \"b\"], local.lst)[\"a\"]", "\"plain\""),
+        ("values(local.obj)[0]", "\"n\""),
+        ("element(local.lst, 2)", "\"plain\""),
+        ("one(slice(local.lst, 0, 1))", "\"plain\""),
+    ] {
+        write(output);
+        let plan = ok(oxid(dir.path(), &["plan"]));
+        assert!(plan.contains(&format!("+ o = {shown}")), "{output}: {plan}");
+    }
+    for output in [
+        "reverse(local.lst)[0]",
+        "slice(local.lst, 1, 2)",
+        "zipmap([\"a\", \"b\"], local.lst)[\"b\"]",
+        "zipmap([var.secret], [\"x\"])",
+        "values(local.obj)[1]",
+        "element(local.lst, 3)",
+        "one(slice(local.lst, 1, 2))",
+    ] {
+        write(output);
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Output refers to sensitive values"),
+            "{output}: {t}"
+        );
+        assert!(!t.contains("hunter2"), "{output}: {t}");
+    }
+}
+
+/// A resource with `count = 0` has no instances: a splat over it is a known empty list with
+/// nothing marked, so a `for_each` over it plans no instances, as in OpenTofu.
+#[test]
+fn for_each_over_a_resource_without_instances_is_empty() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "random_password" "z" {{
+  count  = 0
+  length = 8
+}}
+resource "null_resource" "x" {{
+  for_each = toset(random_password.z[*].result)
+}}
+resource "null_resource" "y" {{
+  for_each = null_resource.x
+}}
+resource "null_resource" "z" {{
+  count = 0
+}}
+resource "null_resource" "w" {{
+  for_each = toset(null_resource.z[*].id)
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes."), "{plan}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(state_addresses(dir.path()).is_empty());
+}
+
+/// Changed outputs show as OpenTofu 1.11 shows them (this block is its plan for the same
+/// change): nested diffs, escaped strings, heredocs, exact big integers, a null output
+/// that gets a value as added and a removed sensitive one as `-> null`.
+#[test]
+fn output_changes_show_as_in_opentofu() {
+    let config = |outputs: &str| format!("{SECRET_VAR}{outputs}");
+    let dir = project(&config(
+        r#"
+output "pw" {
+  value     = var.secret
+  sensitive = true
+}
+output "lst" { value = ["a", "b", "c"] }
+output "m" { value = { a = "1", b = "2" } }
+output "n" { value = null }
+output "q" { value = "say \"hi\"" }
+output "ml" { value = "l1\nl2\n" }
+output "big" { value = 12345678901234567890 }
+output "nested" { value = { x = [1, 2], y = { z = "q" } } }
+output "gone" { value = ["g1", "g2"] }
+output "long" { value = ["a", "b", "c", "d", "e", "f", "g"] }
+output "lo" { value = [{ a = 1, b = 2 }, { a = 3, b = 4 }] }
+"#,
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    for shown in [
+        "12345678901234567890",
+        r#""say \"hi\"""#,
+        "<<EOT\nl1\nl2\n\nEOT",
+    ] {
+        assert!(apply.contains(shown), "{shown}: {apply}");
+    }
+    assert_eq!(stored_output(dir.path(), "big"), "12345678901234567890");
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config(
+            r#"
+output "lst" { value = ["a", "x", "c", "d"] }
+output "m" { value = { a = "1", b = "3", c = "4" } }
+output "n" { value = "now" }
+output "q" { value = "say \"bye\"" }
+output "ml" { value = "l1\nl3\n" }
+output "big" { value = 12345678901234567890 + 1 }
+output "nested" { value = { x = [1, 3], y = { z = "r" } } }
+output "new" { value = "x\ty\"z" }
+output "long" { value = ["a", "b", "c", "X", "e", "f", "g"] }
+output "lo" { value = [{ a = 1, b = 2 }, { a = 3, b = 5 }] }
+output "obj" { value = { a = "1", "b c" = ["2"], d = {} } }
+output "ml2" { value = "a\nb" }
+"#,
+        ),
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    let tofu = r#"Changes to Outputs:
+  ~ big    = 12345678901234567890 -> 12345678901234567891
+  - gone   = [
+      - "g1",
+      - "g2",
+    ] -> null
+  ~ lo     = [
+        {
+            a = 1
+            b = 2
+        },
+      ~ {
+          ~ b = 4 -> 5
+            # (1 unchanged attribute hidden)
+        },
+    ]
+  ~ long   = [
+        # (2 unchanged elements hidden)
+        "c",
+      - "d",
+      + "X",
+        "e",
+        # (2 unchanged elements hidden)
+    ]
+  ~ lst    = [
+        "a",
+      - "b",
+      + "x",
+        "c",
+      + "d",
+    ]
+  ~ m      = {
+      ~ b = "2" -> "3"
+      + c = "4"
+        # (1 unchanged attribute hidden)
+    }
+  ~ ml     = <<-EOT
+        l1
+      - l2
+      + l3
+    EOT
+  + ml2    = <<-EOT
+        a
+        b
+    EOT
+  + n      = "now"
+  ~ nested = {
+      ~ x = [
+            1,
+          - 2,
+          + 3,
+        ]
+      ~ y = {
+          ~ z = "q" -> "r"
+        }
+    }
+  + new    = "x\ty\"z"
+  + obj    = {
+      + a     = "1"
+      + "b c" = [
+          + "2",
+        ]
+      + d     = {}
+    }
+  - pw     = (sensitive value) -> null
+  ~ q      = "say \"hi\"" -> "say \"bye\""
+"#;
+    assert!(plan.contains(tofu), "{plan}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(stored_output(dir.path(), "big"), "12345678901234567891");
+}
+
+/// Output changes alone are saved only once confirmed, as in OpenTofu: anything but `yes`
+/// (here: no input) writes nothing.
+#[test]
+fn apply_asks_before_saving_output_changes() {
+    let dir = project(r#"output "v" { value = "one" }"#);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        r#"output "v" { value = "two" }"#,
+    )
+    .unwrap();
+    let apply = ok(oxid(dir.path(), &["apply"]));
+    assert!(apply.contains("Apply cancelled."), "{apply}");
+    assert_eq!(stored_output(dir.path(), "v"), "\"one\"");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(stored_output(dir.path(), "v"), "\"two\"");
+}
+
+/// Every command that expands `for_each` refuses one made from a secret before showing a
+/// key.
+#[test]
+fn commands_never_show_for_each_keys_made_from_secrets() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}{SECRET_VAR}
+resource "null_resource" "x" {{
+  for_each = toset([var.secret])
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    for args in [&["graph"][..], &["drift"]] {
+        let o = oxid(dir.path(), args);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Invalid for_each argument"),
+            "{args:?}: {t}"
+        );
+        assert!(!t.contains("hunter2"), "{args:?}: {t}");
+    }
+}
+
+/// A data source depending on a resource with changes pending is read during apply, as in
+/// OpenTofu, even when its arguments are known; dependents get its value, and the plan
+/// right after apply has no changes.
+#[test]
+fn data_sources_depending_on_pending_changes_are_read_during_apply() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "local_file" "f" {{
+  filename = "${{path.module}}/f.txt"
+  content  = "hello"
+}}
+data "local_file" "r" {{
+  filename = local_file.f.filename
+}}
+resource "null_resource" "u" {{
+  triggers = {{ c = data.local_file.r.content }}
+}}
+output "c" {{ value = data.local_file.r.content }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("data.local_file.r will be read during apply"),
+        "{plan}"
+    );
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("c = \"hello\""), "{apply}");
+    assert_eq!(
+        attributes(dir.path(), "null_resource.u")["triggers"]["c"],
+        "hello"
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes."), "{plan}");
 }

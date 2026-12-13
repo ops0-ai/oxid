@@ -66,6 +66,16 @@ impl EvalScope {
         }
     }
 
+    /// Record that the `count` / `for_each` resources `bases` have no instances.
+    pub fn with_empty(mut self, bases: &HashSet<String>) -> Self {
+        for base in bases {
+            if let Some(&is_count) = self.multi_instance.get(base) {
+                self.instances.insert(base.clone(), (is_count, Vec::new()));
+            }
+        }
+        self
+    }
+
     /// Record the expanded instances of every `count` / `for_each` resource.
     pub fn with_graph(mut self, graph: &crate::dag::resource_graph::ResourceGraph) -> Self {
         // From the config, not the graph: `count = 0` has no nodes but is still known
@@ -735,7 +745,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
     Ok(match val {
         Value::Null => Json::Null,
         Value::Bool(b) => Json::Bool(*b),
-        Value::Int(i) => Json::from(*i),
+        Value::Int(i) => serde_json::Number::from_i128(*i).map_or(Json::Null, Json::Number),
         Value::Float(f) => number_json(*f)?,
         Value::String(s) => Json::String(s.clone()),
         Value::Expr(expr) => eval_expression(expr, ctx)?,
@@ -830,8 +840,28 @@ fn scalar_to_string(v: &Json) -> Result<String> {
 
 fn values_equal(l: &Json, r: &Json) -> bool {
     match (l, r) {
-        (Json::Number(a), Json::Number(b)) => a.as_f64() == b.as_f64(),
+        (Json::Number(a), Json::Number(b)) => match (a.as_i128(), b.as_i128()) {
+            (Some(a), Some(b)) => a == b,
+            _ => a.as_f64() == b.as_f64(),
+        },
         _ => l == r,
+    }
+}
+
+/// A number parsed from a string; integers stay exact (`12345678901234567890`).
+fn parse_number(s: &str) -> Option<Json> {
+    let s = s.trim();
+    match s
+        .parse::<i128>()
+        .ok()
+        .and_then(serde_json::Number::from_i128)
+    {
+        Some(n) => Some(Json::Number(n)),
+        None => s
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .and_then(|f| number_json(f).ok()),
     }
 }
 
@@ -842,6 +872,19 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
             to_number(r).context("right operand")?,
         ))
     };
+    // Integer sums, differences and products stay exact while they fit in i64 or u64.
+    let int = |v: &Json| v.as_number().and_then(serde_json::Number::as_i128);
+    if let (Some(a), Some(b)) = (int(l), int(r)) {
+        let exact = match op {
+            BinOp::Add => a.checked_add(b),
+            BinOp::Sub => a.checked_sub(b),
+            BinOp::Mul => a.checked_mul(b),
+            _ => None,
+        };
+        if let Some(n) = exact.and_then(serde_json::Number::from_i128) {
+            return Ok(Json::Number(n));
+        }
+    }
     Ok(match op {
         BinOp::Add => {
             let (a, b) = nums()?;
@@ -1113,6 +1156,9 @@ const BUILTINS: &[&str] = &[
     "substr",
     "one",
     "sum",
+    "reverse",
+    "slice",
+    "zipmap",
 ];
 
 fn is_builtin(name: &str) -> bool {
@@ -1277,6 +1323,8 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null | Json::Number(_) => a[0].clone(),
+                Json::String(s) => parse_number(s)
+                    .ok_or_else(|| anyhow!("cannot convert \"{}\" to a number", s))?,
                 other => number_json(to_number(other)?)?,
             }
         }
@@ -1537,6 +1585,47 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             }
             number_json(total)?
         }
+        "reverse" => {
+            arity(1)?;
+            Json::Array(
+                expect_array(&a[0], "argument")?
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .collect(),
+            )
+        }
+        "slice" => {
+            arity(3)?;
+            let list = expect_array(&a[0], "first argument")?;
+            let start = to_u32(&a[1], "start_index")? as usize;
+            let end = to_u32(&a[2], "end_index")? as usize;
+            if end > list.len() {
+                bail!("end_index must not be greater than the length of the list");
+            }
+            if start > end {
+                bail!("start_index must be less than or equal to end_index");
+            }
+            Json::Array(list[start..end].to_vec())
+        }
+        "zipmap" => {
+            arity(2)?;
+            let keys = expect_array(&a[0], "keys")?;
+            let values = expect_array(&a[1], "values")?;
+            if keys.len() != values.len() {
+                bail!(
+                    "number of keys ({}) does not match number of values ({})",
+                    keys.len(),
+                    values.len()
+                );
+            }
+            // A repeated key takes its last value.
+            let mut out = serde_json::Map::new();
+            for (k, v) in keys.iter().zip(values) {
+                out.insert(scalar_to_string(k).context("key")?, v.clone());
+            }
+            Json::Object(out)
+        }
         other => bail!(
             "call to unknown function `{}()` (not supported by oxid)",
             other
@@ -1755,12 +1844,7 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
             },
             "number" => match &v {
                 Json::Number(_) => Ok(v),
-                Json::String(s) => s
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .map_or_else(|| Err(at("a number")), number_json),
+                Json::String(s) => parse_number(s).ok_or_else(|| at("a number")),
                 _ => Err(at("a number")),
             },
             "bool" => match v.as_str() {
