@@ -74,7 +74,7 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 | | Terraform / OpenTofu | Oxid |
 |---|---|---|
 | Stale plans | One lock covers the whole run, so other runs wait while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. |
-| Crashed runs | A stuck lock blocks the whole workspace until someone force-unlocks it. | Locks are renewed while a run is alive and expire after 2 hours. `oxid state unlock <address>` frees one resource. Ctrl-C finishes in-flight work, saves it and releases the locks. |
+| Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). | Locks are renewed while a run is alive and expire after 2 hours. `oxid state unlock <address>` frees one resource. Ctrl-C finishes in-flight work, saves it and releases the locks. |
 | Asking questions | `terraform show` and `jq`. | `oxid query` runs SQL in a read-only transaction. On PostgreSQL it can run as its own reader role. |
 | Upgrades | State format versions inside the file. | Versioned, additive migrations. 0.4 databases upgrade in place; an older Oxid refuses a newer schema instead of damaging it. |
 | History | Only what your backend keeps. | Every change is a row with the attribute diff, plus a workspace lineage and serial. |
