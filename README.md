@@ -62,6 +62,8 @@ Measured against current releases: Oxid 0.5.0, Terraform 1.17.3 and OpenTofu 1.1
 
 The provider here (`null_resource` chains from `bench/gen.py`) makes no network calls, so these numbers measure the engine: parsing, graph walking, provider calls and state writes. Against a real cloud the API calls take most of the time, and the gap narrows. Reproduce with `bench/run.sh 1000 oxid terraform tofu`. Destroy is not measured in these runs.
 
+These configurations do not stress `count`/`for_each`: configurations with dense `count`/`for_each` cross-references currently plan slower than Terraform (a fix is in progress).
+
 ## State as a database
 
 One row per resource instead of one JSON file. Terraform and OpenTofu keep a workspace's state as one document behind one lock. Oxid keeps it in SQLite locally or PostgreSQL for teams, with a version on every row.
@@ -124,13 +126,13 @@ Oxid is built for runs nobody is watching. An agent can:
 
 ## FAQ
 
-**Is Oxid a drop-in replacement for Terraform?** For configurations that use what Oxid supports, yes: it reads the same `.tf` files and runs the same providers, and `oxid init` imports existing Terraform state. Modules, `dynamic` blocks, `moved`/`import`/`removed`/`check` blocks and provisioners are not supported yet; Oxid stops with an error naming them.
+**Can Oxid run my existing Terraform configuration?** If it uses only what Oxid supports: it reads the same `.tf` and `.tofu` files and runs the same providers, and `oxid init` imports existing Terraform state. Modules, `dynamic` blocks, `moved`/`import`/`removed`/`check` blocks and provisioners are not supported yet; Oxid stops with an error naming them.
 
 **Does it work with OpenTofu providers and registries?** Yes. Providers from `registry.terraform.io` and `registry.opentofu.org`, in any namespace, over plugin protocols 5 and 6.
 
 **How is this different from the `pg` backend in Terraform or OpenTofu?** That backend stores the whole state as one document in one row behind one lock. Oxid stores one row per resource with a version, so runs that touch different resources proceed in parallel and stale plans are refused.
 
-**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3× and a no-op plan 2.4× faster; init is the same. Against Terraform 1.17.3 the gap is larger (11× on first apply). See [Speed](#speed).
+**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3× and a no-op plan 2.4× faster; init is the same. Against Terraform 1.17.3 the gap is larger (11× on first apply). Configurations with dense `count`/`for_each` cross-references currently plan slower than Terraform (a fix is in progress). See [Speed](#speed).
 
 **Is it open source?** Yes, Apache-2.0.
 
@@ -421,8 +423,9 @@ marks sensitive such as passwords) are stored as plain JSON on both backends, as
 state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensitive outputs are
 plain text too.
 
-`oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction). On PostgreSQL, also give it its own role that
-can read oxid's tables and nothing else, once per schema. The strong setup gives the role a
+`oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction, with a
+statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`). On PostgreSQL it runs only as its
+own role, which can read oxid's tables and nothing else: create it once per schema. The strong setup gives the role a
 login, so a query runs with no way back to oxid's own database user:
 
 ```bash
@@ -440,11 +443,11 @@ instead.
 Without a password the role is `NOLOGIN` and `oxid query` switches to it with `SET ROLE`. That
 is weaker: a query can switch back to oxid's user through functions that run SQL text, and
 although oxid refuses the results when that happens, the query has already run. Without the
-role at all, queries run as oxid's own user and only a name-based denylist of server functions
-(`pg_terminate_backend`, `pg_read_file`, `set_config`, `ts_stat`, ...) stands in the way, which
-is easy to get around: `oxid query` is then not reliably read-only. For any database other
-people can query through oxid, use the login
-setup. The SQL, if you prefer to run it yourself:
+role at all, `oxid query` refuses to run on PostgreSQL: oxid's own user can read other schemas
+and server catalogs. A name-based denylist of server functions (`pg_terminate_backend`,
+`pg_read_file`, `pg_create_physical_replication_slot`, `pg_stat_reset`, `set_config`, ...) is
+applied in every case as a backstop. For any database other people can query through oxid, use
+the login setup. The SQL, if you prefer to run it yourself:
 
 ```sql
 CREATE ROLE oxid_query_<database>_<schema> LOGIN PASSWORD '...';   -- or NOLOGIN
