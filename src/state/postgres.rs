@@ -436,7 +436,7 @@ fn check_query_functions(sql: &str) -> Result<()> {
     static DENIED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let denied = DENIED.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile\w*|pg_promote|pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_file_\w+|pg_logdir_ls|lo_\w+|dblink\w*|set_config|pg_sleep\w*|query_to_xml\w*|cursor_to_xml\w*|pg_switch_wal|pg_create_restore_point|ts_stat|ts_rewrite)\b",
+            r"(?i)\b(pg_terminate_backend|pg_cancel_backend|pg_signal_backend|pg_create_\w*replication_slot|pg_drop_replication_slot|pg_copy_\w*replication_slot|pg_replication_slot_advance|pg_replication_origin_\w+|pg_logical_\w+|pg_stat_reset\w*|pg_stat_statements_reset|pg_backup_\w+|pg_start_backup|pg_stop_backup|pg_wal_replay_\w+|pg_log_backend_memory_contexts|pg_import_system_collations|pg_reload_conf|pg_rotate_logfile\w*|pg_promote|pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_file_\w+|pg_logdir_ls|lo_\w+|dblink\w*|set_config|pg_sleep\w*|query_to_xml\w*|cursor_to_xml\w*|pg_switch_wal|pg_create_restore_point|ts_stat|ts_rewrite)\b",
         )
         .expect("valid regex")
     });
@@ -453,6 +453,10 @@ fn check_query_functions(sql: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// `oxid query`'s statement timeout on PostgreSQL, as PostgreSQL reads it (`30s`, `2min`,
+/// `5000` ms); 30s by default.
+pub const QUERY_TIMEOUT_ENV: &str = "OXID_QUERY_TIMEOUT";
 
 // ─── Encryption helpers ─────────────────────────────────────────────────────
 
@@ -1491,7 +1495,7 @@ impl StateBackend for PostgresBackend {
         // Who the query runs as, strongest first: its own login (OXID_QUERY_DATABASE_URL);
         // else the query role via SET ROLE, which a query can undo through functions that
         // run SQL text (the session user stays oxid's), so results are discarded when it
-        // did; else oxid's own user, guarded only by the function denylist.
+        // did. Never oxid's own user: it can read other schemas and the server catalogs.
         let mut conn = match &self.query_url {
             Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect(&with_search_path(
                 url,
@@ -1511,14 +1515,27 @@ impl StateBackend for PostgresBackend {
             sqlx::query("SET TRANSACTION READ ONLY")
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("SET LOCAL statement_timeout = '60s'")
+            // Bound, so any value is only ever a setting (an invalid one fails here).
+            let timeout = std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into());
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(&timeout)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .with_context(|| format!("invalid {QUERY_TIMEOUT_ENV}={timeout:?}"))?;
             let role_exists: bool = self.query_url.is_none()
                 && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
                     .bind(&self.query_role)
                     .fetch_one(&mut *tx)
                     .await?;
+            if self.query_url.is_none() && !role_exists {
+                anyhow::bail!(
+                    "oxid query on PostgreSQL runs only as the read-only query role {}, which \
+                     does not exist. Run `oxid state setup-query-role` once as the oxid database \
+                     user (with OXID_QUERY_ROLE_PASSWORD set to give it a login, then set \
+                     OXID_QUERY_DATABASE_URL to log in as it).",
+                    self.query_role
+                );
+            }
             if role_exists {
                 sqlx::query(&format!("SET LOCAL ROLE {}", self.query_role))
                     .execute(&mut *tx)

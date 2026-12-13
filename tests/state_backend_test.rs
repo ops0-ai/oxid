@@ -1034,13 +1034,19 @@ mod pg {
     struct TestSchema {
         url: String,
         name: String,
+        /// Query roles made by `query_backend`, dropped with the schema.
+        roles: std::sync::Mutex<Vec<String>>,
     }
 
     impl TestSchema {
         fn new() -> Option<Self> {
             let url = std::env::var("OXID_TEST_PG_URL").ok()?;
             let name = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
-            Some(Self { url, name })
+            Some(Self {
+                url,
+                name,
+                roles: Default::default(),
+            })
         }
 
         async fn backend(&self) -> PostgresBackend {
@@ -1048,6 +1054,15 @@ mod pg {
                 .await
                 .unwrap();
             b.initialize().await.unwrap();
+            b
+        }
+
+        /// A backend whose `oxid query` runs as its own read-only role, as it must.
+        async fn query_backend(&self) -> PostgresBackend {
+            let role = format!("oxid_qr_{}", uuid::Uuid::new_v4().simple());
+            let b = self.backend().await.with_query_role(&role).unwrap();
+            b.setup_query_role(None).await.unwrap();
+            self.roles.lock().unwrap().push(role);
             b
         }
 
@@ -1067,6 +1082,11 @@ mod pg {
                 .execute(&pool)
                 .await
                 .unwrap();
+            for role in self.roles.lock().unwrap().drain(..) {
+                for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+                    sqlx::query(&sql).execute(&pool).await.unwrap();
+                }
+            }
         }
     }
 
@@ -1099,7 +1119,7 @@ mod pg {
     #[tokio::test]
     async fn pg_private_and_schema_version() {
         let t = pg_or_skip!();
-        check_private_and_schema_version(&t.backend().await, "ws").await;
+        check_private_and_schema_version(&t.query_backend().await, "ws").await;
         t.drop().await;
     }
 
@@ -1159,11 +1179,11 @@ mod pg {
             (a.private.as_slice(), a.schema_version),
             (&b"p"[..], Some(0))
         );
-        let rows = b
-            .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
+        let v: i64 = sqlx::query_scalar("SELECT MAX(version)::int8 FROM schema_migrations")
+            .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(rows[0]["v"], 7);
+        assert_eq!(v, 7);
         pool.close().await;
         t.drop().await;
     }
@@ -1312,7 +1332,7 @@ mod pg {
     #[tokio::test]
     async fn pg_query_decodes_every_column_type() {
         let t = pg_or_skip!();
-        let b = t.backend().await;
+        let b = t.query_backend().await;
         let rows = b
             .query_raw(
                 "SELECT 1.5::float8 AS f8, 2.25::float4 AS f4, 12345678.0125::numeric AS num,
@@ -1342,9 +1362,9 @@ mod pg {
     #[tokio::test]
     async fn pg_query_read_only() {
         let t = pg_or_skip!();
-        check_query_read_only(&t.backend().await, "ws").await;
+        let b = t.query_backend().await;
+        check_query_read_only(&b, "ws").await;
         // Data-modifying CTE is blocked by the read-only transaction.
-        let b = t.backend().await;
         assert!(b
             .query_raw("WITH d AS (DELETE FROM resources RETURNING 1) SELECT * FROM d")
             .await
@@ -1566,15 +1586,21 @@ mod pg {
         t.drop().await;
     }
 
-    /// Without the reader role, server-side admin functions are refused by name.
+    /// Server-side admin functions are refused by name, whatever the role may do.
     #[tokio::test]
     async fn pg_query_refuses_admin_functions() {
         let t = pg_or_skip!();
-        let b = t.backend().await;
+        let b = t.query_backend().await;
         for sql in [
             "SELECT pg_reload_conf()",
             "SELECT pg_terminate_backend(0)",
             "SELECT pg_cancel_backend(0)",
+            "SELECT pg_create_physical_replication_slot('oxid_test_slot')",
+            "SELECT * FROM pg_create_logical_replication_slot('s', 'test_decoding')",
+            "SELECT pg_drop_replication_slot('oxid_test_slot')",
+            "SELECT pg_stat_reset()",
+            "SELECT pg_stat_reset_shared('bgwriter')",
+            "SELECT pg_signal_backend(0, 15)",
             "SELECT pg_ls_dir('.')",
             "SELECT pg_read_file('postgresql.conf')",
             "SELECT \"set_config\"('role', 'x', true)",
@@ -1582,9 +1608,28 @@ mod pg {
             "SELECT lo_import('/etc/hosts')",
             "SELECT query_to_xml('select 1', true, false, '')",
         ] {
-            assert!(b.query_raw(sql).await.is_err(), "should reject: {sql}");
+            let e = b.query_raw(sql).await.expect_err(sql);
+            // Refused by name, before the server sees it.
+            assert!(format!("{e:#}").contains("is not allowed"), "{sql}: {e:#}");
         }
         assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
+        t.drop().await;
+    }
+
+    /// Queries have a statement timeout: 30s, or `OXID_QUERY_TIMEOUT`.
+    #[tokio::test]
+    async fn pg_query_has_a_statement_timeout() {
+        let t = pg_or_skip!();
+        let b = t.query_backend().await;
+        let sql = "SELECT current_setting('statement_timeout') AS t";
+        std::env::remove_var("OXID_QUERY_TIMEOUT");
+        assert_eq!(b.query_raw(sql).await.unwrap()[0]["t"], "30s");
+        std::env::set_var("OXID_QUERY_TIMEOUT", "2min");
+        assert_eq!(b.query_raw(sql).await.unwrap()[0]["t"], "2min");
+        std::env::set_var("OXID_QUERY_TIMEOUT", "soon");
+        let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
+        std::env::remove_var("OXID_QUERY_TIMEOUT");
+        assert!(format!("{e:#}").contains("OXID_QUERY_TIMEOUT"), "{e:#}");
         t.drop().await;
     }
 
@@ -1599,10 +1644,13 @@ mod pg {
             .await
             .unwrap();
         let who = |rows: Vec<serde_json::Value>| rows[0]["u"].as_str().unwrap().to_string();
-        assert_ne!(
-            who(b.query_raw("SELECT current_user AS u").await.unwrap()),
-            role
-        );
+        // Without the role, queries are refused: oxid's own user reads other schemas and
+        // the server catalogs.
+        let e = b
+            .query_raw("SELECT current_user AS u")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
 
         b.setup_query_role(None).await.unwrap();
         b.setup_query_role(None).await.unwrap(); // idempotent
@@ -1678,7 +1726,7 @@ mod pg {
     #[tokio::test]
     async fn pg_query_session_state_does_not_leak() {
         let t = pg_or_skip!();
-        let b = t.backend().await;
+        let b = t.query_backend().await;
         let ws = b.create_workspace("leak").await.unwrap();
         // Run on every pooled connection's worth of attempts.
         for _ in 0..12 {
