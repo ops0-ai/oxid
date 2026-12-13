@@ -42,27 +42,27 @@ $ oxid query "SELECT address, version FROM resources WHERE resource_type = 'aws_
 
 ## Speed
 
-Faster at every step we measured. Wall-clock seconds on the same generated configuration, providers already cached. 1,000 resources is the median of 3 runs; 5,000 is one run. Oxid 0.5.0, Terraform 1.5.7, OpenTofu 1.11.5 on an Apple M3 Max (16 cores).
+Measured against current releases: Oxid 0.5.0, Terraform 1.17.3 and OpenTofu 1.13.11 on an Apple M3 Max (16 cores). Wall-clock seconds on the same generated configuration, providers already cached. 1,000 resources is the median of 5 runs; 5,000 is one run. Raw results are in [`bench/results/`](bench/results/).
 
 **1,000 resources**
 
 | step | Oxid | Terraform | OpenTofu | Oxid vs Terraform | Oxid vs OpenTofu |
 |---|---:|---:|---:|---:|---:|
-| init | 0.06s | 0.48s | 0.38s | 8.0× | 6.3× |
-| first apply | 0.96s | 12.30s | 1.51s | 13× | 1.6× |
-| no-op plan | 0.36s | 1.00s | 0.91s | 2.8× | 2.5× |
-| no-op plan, `-refresh=false` | 0.26s | 0.89s | 0.80s | 3.4× | 3.1× |
+| init | 0.06s | 0.54s | 0.06s | 9.0× | same |
+| first apply | 1.03s | 10.98s | 1.37s | 11× | 1.3× |
+| no-op plan | 0.36s | 0.92s | 0.88s | 2.6× | 2.4× |
+| no-op plan, refresh off | 0.26s | 0.80s | 0.75s | 3.1× | 2.9× |
 
 **5,000 resources**
 
 | step | Oxid | Terraform | OpenTofu | Oxid vs Terraform | Oxid vs OpenTofu |
 |---|---:|---:|---:|---:|---:|
-| init | 0.08s | 0.58s | 0.43s | 7.2× | 5.4× |
-| first apply | 3.30s | 173s | 5.62s | 52× | 1.7× |
-| no-op plan | 1.48s | 4.29s | 3.31s | 2.9× | 2.2× |
-| no-op plan, `-refresh=false` | 0.99s | 3.66s | 2.76s | 3.7× | 2.8× |
+| init | 0.08s | 0.75s | 0.10s | 9.4× | 1.3× |
+| first apply | 3.22s | 145s | 5.62s | 45× | 1.7× |
+| no-op plan | 1.50s | 3.55s | 3.38s | 2.4× | 2.3× |
+| no-op plan, refresh off | 1.01s | 2.61s | 2.72s | 2.6× | 2.7× |
 
-The provider here (`null_resource` chains from `bench/gen.py`) makes no network calls, so these numbers measure the engine: parsing, graph walking, provider calls and state writes. Against a real cloud the API calls take most of the time, and the gap narrows. Reproduce with `bench/run.sh 1000 oxid terraform tofu`. Destroy is left out of the final numbers because a local policy blocks running it; on an earlier 0.5 build it took 0.27s vs 14.5s (Terraform) and 1.45s (OpenTofu).
+The provider here (`null_resource` chains from `bench/gen.py`) makes no network calls, so these numbers measure the engine: parsing, graph walking, provider calls and state writes. Against a real cloud the API calls take most of the time, and the gap narrows. Reproduce with `bench/run.sh 1000 oxid terraform tofu`. Destroy is not measured in these runs.
 
 ## State as a database
 
@@ -109,6 +109,28 @@ Where Oxid stops with an error today:
 - Integers past 64 bits are approximated
 
 PostgreSQL users with sensitive outputs must set `OXID_STATE_ENCRYPTION_KEY` before their first 0.5 apply.
+
+## Using Oxid from a coding agent
+
+Oxid is built for runs nobody is watching. An agent can:
+
+- install it with `curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash`
+- apply without a prompt: `oxid apply --auto-approve`
+- read machine output: `oxid plan --json`, `oxid output --json`, `oxid query --format json "SELECT ..."`
+- name itself in lock messages: set `OXID_AGENT_ID=<name>`, and a blocked run reports which agent holds the lock
+- work alongside other agents on one state: runs lock only the resources they change, and an apply whose plan went stale is refused instead of overwriting newer work
+
+## FAQ
+
+**Is Oxid a drop-in replacement for Terraform?** For configurations that use what Oxid supports, yes: it reads the same `.tf` files and runs the same providers, and `oxid init` imports existing Terraform state. Modules, `dynamic` blocks, `moved`/`import`/`removed`/`check` blocks and provisioners are not supported yet; Oxid stops with an error naming them.
+
+**Does it work with OpenTofu providers and registries?** Yes. Providers from `registry.terraform.io` and `registry.opentofu.org`, in any namespace, over plugin protocols 5 and 6.
+
+**How is this different from the `pg` backend in Terraform or OpenTofu?** That backend stores the whole state as one document in one row behind one lock. Oxid stores one row per resource with a version, so runs that touch different resources proceed in parallel and stale plans are refused.
+
+**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3× and a no-op plan 2.4× faster; init is the same. Against Terraform 1.17.3 the gap is larger (11× on first apply). See [Speed](#speed).
+
+**Is it open source?** Yes, Apache-2.0.
 
 ## Get Started
 
