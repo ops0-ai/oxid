@@ -22,7 +22,15 @@ pub fn print_error(msg: &str) {
 pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     println!();
 
-    if plan.changes.is_empty() && plan.outputs.is_empty() {
+    // Outputs that change, by name as OpenTofu lists them.
+    let mut outputs: Vec<_> = plan
+        .outputs
+        .iter()
+        .filter(|o| o.action != ResourceAction::NoOp)
+        .collect();
+    outputs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if plan.changes.is_empty() && outputs.is_empty() {
         println!("{}", "No changes. Infrastructure is up-to-date.".green());
         return;
     }
@@ -85,30 +93,33 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     }
 
     // Print summary
-    println!("{}", plan);
-    println!();
+    if plan.has_changes() || outputs.is_empty() {
+        println!("{}", plan);
+        println!();
+    }
 
-    // Print output changes
-    if !plan.outputs.is_empty() {
+    if !outputs.is_empty() {
         println!("Changes to Outputs:");
-        let name_width = plan
-            .outputs
-            .iter()
-            .map(|o| o.name.len())
-            .max()
-            .unwrap_or(10);
-
-        for output in &plan.outputs {
+        let name_width = outputs.iter().map(|o| o.name.len()).max().unwrap_or(10);
+        for output in &outputs {
             let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match output.action {
-                ResourceAction::Create => ("+", |s: &str| s.green()),
                 ResourceAction::Update => ("~", |s: &str| s.yellow()),
                 ResourceAction::Delete => ("-", |s: &str| s.red()),
                 _ => ("+", |s: &str| s.green()),
             };
-            let value_display = match &output.value {
-                _ if output.sensitive => "(sensitive value)".to_string(),
+            let new = match &output.value {
                 Some(v) if output.value_known => format_output_value(v, 1),
                 _ => "(known after apply)".to_string(),
+            };
+            let value_display = match (&output.action, &output.prior) {
+                _ if output.sensitive => "(sensitive value)".to_string(),
+                (ResourceAction::Delete, Some(p)) => {
+                    format!("{} -> null", format_output_value(p, 1))
+                }
+                (ResourceAction::Update, Some(p)) => {
+                    format!("{} -> {new}", format_output_value(p, 1))
+                }
+                _ => new,
             };
             let line = format!(
                 "  {} {:<width$} = {}",
@@ -120,6 +131,13 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
             println!("{}", color_fn(&line));
         }
         println!();
+        if !plan.has_changes() {
+            println!(
+                "You can apply this plan to save these new output values to the Oxid state, \
+                 without changing any real infrastructure."
+            );
+            println!();
+        }
     }
 }
 

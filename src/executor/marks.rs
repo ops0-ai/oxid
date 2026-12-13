@@ -6,8 +6,9 @@
 //! Marks are path-precise where the configuration shows the structure: an element of an
 //! object or tuple literal, `each.value` of one instance, or one attribute of the loop
 //! variable over a resource collection. Where a path cannot be followed exactly the whole
-//! value counts as marked. Marks come from the configuration and the schemas alone, never
-//! from values, so they are the same whether values are known or not.
+//! value counts as marked. Marks come from the configuration, the schemas and the variable
+//! values (only to tell a list from a single value), never from other values, so they are
+//! the same whether values are known or not.
 //!
 //! Saved marks are paths: a top-level attribute name (the whole attribute, as saved by
 //! earlier versions) followed by `["key"]` / `[0]` steps into it (see [`path_steps`]).
@@ -24,8 +25,6 @@ enum M {
     Clean,
     /// The value itself (so all of it).
     Whole,
-    /// Something inside, where is not known.
-    Some,
     /// Elements by key (object or map); a missing name is unmarked.
     Obj(BTreeMap<String, M>),
     /// Elements by position (tuple or list).
@@ -92,7 +91,6 @@ impl M {
         match (self, other) {
             (M::Clean, m) | (m, M::Clean) => m.clone(),
             (M::Whole, _) | (_, M::Whole) => M::Whole,
-            (M::Some, _) | (_, M::Some) => M::Some,
             (M::Obj(a), M::Obj(b)) => {
                 let mut m = a.clone();
                 for (k, v) in b {
@@ -144,6 +142,7 @@ pub struct Marks<'a> {
     sensitive_vars: HashSet<&'a str>,
     configs: HashMap<String, &'a ResourceConfig>,
     schema: HashMap<String, Vec<String>>,
+    vars: &'a HashMap<String, serde_json::Value>,
     /// Instance marks by base address and instance key (`None`: any instance).
     memo: HashMap<(String, Option<String>), M>,
     locals: HashMap<String, M>,
@@ -155,8 +154,13 @@ pub struct Marks<'a> {
 }
 
 impl<'a> Marks<'a> {
-    /// `schema`: the schema-sensitive top-level keys of each base address.
-    pub fn new(workspace: &'a WorkspaceConfig, schema: HashMap<String, Vec<String>>) -> Self {
+    /// `schema`: the schema-sensitive top-level keys of each base address; `vars`: the
+    /// variable values.
+    pub fn new(
+        workspace: &'a WorkspaceConfig,
+        schema: HashMap<String, Vec<String>>,
+        vars: &'a HashMap<String, serde_json::Value>,
+    ) -> Self {
         let resources = workspace
             .resources
             .iter()
@@ -175,6 +179,7 @@ impl<'a> Marks<'a> {
                 .collect(),
             configs: resources.chain(data).collect(),
             schema,
+            vars,
             memo: HashMap::new(),
             locals: HashMap::new(),
             visiting: HashSet::new(),
@@ -211,7 +216,7 @@ impl<'a> Marks<'a> {
     }
 
     /// Runs `f` outside any `for` and with `each.value` marked `each`.
-    fn scoped(&mut self, each: M, f: impl FnOnce(&mut Self) -> M) -> M {
+    fn scoped<T>(&mut self, each: M, f: impl FnOnce(&mut Self) -> T) -> T {
         let bound = std::mem::take(&mut self.bound);
         let each = std::mem::replace(&mut self.each, each);
         let m = f(self);
@@ -260,21 +265,48 @@ impl<'a> Marks<'a> {
         match expr {
             Expression::Reference(parts) => self.reference(parts),
             Expression::Literal(v) => self.value(v),
-            Expression::FunctionCall { name, args } => {
-                let args: Vec<M> = args.iter().map(|a| self.mark(a)).collect();
-                let whole = || args.contains(&M::Whole);
+            Expression::FunctionCall { name, args: exprs } => {
+                let args: Vec<M> = exprs.iter().map(|a| self.mark(a)).collect();
+                let arg = |i: usize| args.get(i).cloned().unwrap_or(M::Clean);
                 match name.as_str() {
                     "nonsensitive" => M::Clean,
                     "sensitive" => M::Whole,
+                    // A marked argument marks the result, as OpenTofu unmarks it for the call.
+                    _ if args.contains(&M::Whole) => M::Whole,
+                    _ if !args.iter().any(M::deep) => M::Clean,
                     // The result is one of the arguments, or made of their elements.
-                    "try" | "merge" | "tomap" => args.iter().fold(M::Clean, |a, b| a.join(b)),
+                    "try" | "merge" | "tomap" | "tolist" => {
+                        args.iter().fold(M::Clean, |a, b| a.join(b))
+                    }
                     // Counted or listed without the element values.
-                    "length" | "keys" if !whole() => M::Clean,
-                    // Set elements cannot hold marks: they mark the set.
-                    "toset" if args.iter().any(M::deep) => M::Whole,
-                    _ if whole() => M::Whole,
-                    _ if args.iter().any(M::deep) => M::Some,
-                    _ => M::Clean,
+                    "length" | "keys" => M::Clean,
+                    "values" => M::elems(arg(0).any()),
+                    "lookup" | "element" => {
+                        let picked = match exprs.get(1).and_then(constant) {
+                            Some(Const::Str(k) | Const::Num(k)) => arg(0).get(&k),
+                            _ => arg(0).any(),
+                        };
+                        picked.join(&arg(2))
+                    }
+                    "concat" => match exprs
+                        .iter()
+                        .map(|e| self.items(e))
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(items) => M::list(items.concat()),
+                        None => M::elems(args.iter().fold(M::Clean, |a, b| a.join(&b.any()))),
+                    },
+                    "flatten" => match exprs.first().and_then(|e| self.flat(e)) {
+                        Some(items) => M::list(items),
+                        // A marked nested list marks the result.
+                        None => match flat_any(&arg(0)) {
+                            M::Whole => M::Whole,
+                            m => M::elems(m),
+                        },
+                    },
+                    // Any other function (`toset` included: set elements cannot hold marks)
+                    // marks its result, as OpenTofu does for marks it does not keep apart.
+                    _ => M::Whole,
                 }
             }
             // Either branch marks the result, whatever the condition picks (as in OpenTofu).
@@ -358,6 +390,87 @@ impl<'a> Marks<'a> {
                 M::elems(self.mark(source).any().join(&self.mark(each)))
             }
         }
+    }
+
+    /// The element marks of list-valued `e`, when the configuration shows its length.
+    fn items(&mut self, e: &Expression) -> Option<Vec<M>> {
+        match e {
+            Expression::Literal(Value::List(items)) => {
+                Some(items.iter().map(|i| self.value(i)).collect())
+            }
+            Expression::FunctionCall { name, args } if name == "concat" => {
+                let mut out = Vec::new();
+                for a in args {
+                    out.extend(self.items(a)?);
+                }
+                Some(out)
+            }
+            Expression::FunctionCall { name, args } if name == "flatten" && args.len() == 1 => {
+                self.flat(&args[0])
+            }
+            e => self.local(e, |s, e| s.items(e))?,
+        }
+    }
+
+    /// The element marks of `flatten(e)`, when the configuration shows which elements are
+    /// lists and how long they are.
+    fn flat(&mut self, e: &Expression) -> Option<Vec<M>> {
+        match e {
+            Expression::Literal(Value::List(items)) => {
+                let mut out = Vec::new();
+                for i in items {
+                    match i {
+                        Value::List(_) => out.extend(self.flat(&Expression::Literal(i.clone()))?),
+                        Value::Expr(e) if self.single(e) => out.push(self.mark(e)),
+                        Value::Expr(e) => out.extend(self.flat(e)?),
+                        v => out.push(self.value(v)),
+                    }
+                }
+                Some(out)
+            }
+            e => self.local(e, |s, e| s.flat(e))?,
+        }
+    }
+
+    /// Whether `e` is known not to be a list (so `flatten` keeps it as one element).
+    fn single(&mut self, e: &Expression) -> bool {
+        match e {
+            Expression::Literal(Value::Expr(e)) => self.single(e),
+            Expression::Literal(v) => !matches!(v, Value::List(_)),
+            Expression::Template(_) | Expression::BinaryOp { .. } | Expression::UnaryOp { .. } => {
+                true
+            }
+            Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
+                self.vars.get(&p[1]).is_some_and(|v| !v.is_array())
+            }
+            e => self.local(e, |s, e| s.single(e)).unwrap_or(false),
+        }
+    }
+
+    /// `f` on the expression of the local `e` names (`local.NAME` exactly), if any.
+    fn local<T>(
+        &mut self,
+        e: &Expression,
+        f: impl FnOnce(&mut Self, &Expression) -> T,
+    ) -> Option<T> {
+        let Expression::Reference(p) = e else {
+            return None;
+        };
+        let [head, n] = p.as_slice() else {
+            return None;
+        };
+        let expr = self
+            .workspace
+            .locals
+            .get(n.as_str())
+            .filter(|_| head == "local")?;
+        let key = format!("local.{n}");
+        if self.bound.iter().any(|(b, _)| b == head) || !self.visiting.insert(key.clone()) {
+            return None;
+        }
+        let out = self.scoped(M::Clean, |s| f(s, expr));
+        self.visiting.remove(&key);
+        Some(out)
     }
 
     fn value(&mut self, v: &Value) -> M {
@@ -467,6 +580,15 @@ impl<'a> Marks<'a> {
             }
             Some(_) => steps(M::elems(self.instance(base, None)), rest),
         }
+    }
+}
+
+/// The marks of any element of `flatten(m)`.
+fn flat_any(m: &M) -> M {
+    match m {
+        M::List(v) => v.iter().fold(M::Clean, |a, b| a.join(&flat_any(b))),
+        M::Elems(m) => flat_any(m),
+        m => m.clone(),
     }
 }
 

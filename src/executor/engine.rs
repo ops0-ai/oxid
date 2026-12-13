@@ -104,6 +104,9 @@ pub struct PlannedOutput {
     /// `sensitive = true`, or the value shows a secret (display safety net): never displayed.
     #[serde(default)]
     pub sensitive: bool,
+    /// The stored value it changes or removes (`sensitive`: either is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<serde_json::Value>,
 }
 
 /// Summary of a plan operation.
@@ -258,17 +261,54 @@ impl ResourceEngine {
     ) -> Result<PlanSummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (graph, node_map) =
-            resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Start and configure all providers (verifying their packages) while state loads.
         let filter = crate::state::models::ResourceFilter::default();
-        let (initialized, rows) = tokio::join!(
+        let (initialized, rows, stored_outputs) = tokio::join!(
             self.initialize_providers(workspace),
-            backend.list_resources(workspace_id, &filter)
+            backend.list_resources(workspace_id, &filter),
+            backend.list_outputs(workspace_id, Some("")),
         );
         initialized?;
+
+        // Marks from references (see `marks.rs`): the same whether values are known or not.
+        // A sensitive `for_each` is refused before it is expanded, so its keys never show.
+        let mut schema_keys: HashMap<String, Vec<String>> = HashMap::new();
+        let configs = workspace.resources.iter().map(|r| (r, false));
+        for (r, data) in configs.chain(workspace.data_sources.iter().map(|d| (d, true))) {
+            let source = resource_graph::resolve_provider_source(r, &provider_map);
+            let pm = &self.provider_manager;
+            let (base, schema) = match data {
+                true => (
+                    format!("data.{}.{}", r.resource_type, r.name),
+                    pm.get_data_source_schema(&source, &r.resource_type).await,
+                ),
+                false => (
+                    format!("{}.{}", r.resource_type, r.name),
+                    pm.get_resource_schema(&source, &r.resource_type).await,
+                ),
+            };
+            let keys = schema.ok().flatten().as_deref().map(schema_sensitive_keys);
+            schema_keys.insert(base, keys.unwrap_or_default());
+        }
+        if !destroy {
+            let mut marks = super::marks::Marks::new(workspace, schema_keys.clone(), &var_defaults);
+            for r in &workspace.resources {
+                let base = format!("{}.{}", r.resource_type, r.name);
+                if marks.for_each_sensitive(&base) {
+                    anyhow::bail!(
+                        "{base}: Invalid for_each argument\n\n\
+                         Sensitive values, or values derived from sensitive values, cannot be \
+                         used as for_each arguments. If used, the sensitive value could be \
+                         exposed as a resource instance key."
+                    );
+                }
+            }
+        }
+
+        let (graph, node_map) =
+            resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Build target filter: targeted resources + all transitive dependencies
         let target_indices: Option<std::collections::HashSet<petgraph::graph::NodeIndex>> =
@@ -378,58 +418,12 @@ impl ResourceEngine {
         let mut planned = std::mem::take(&mut *lock(&planner.changes));
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
-        // Marks from references (see `marks.rs`): the same whether values are known or not.
         // Schema marks come from the graph's instances: a `count = 0` resource has none to
         // mark (OpenTofu marks values, and it has no values).
-        let mut schema_keys: HashMap<String, Vec<String>> = HashMap::new();
-        for node in graph.node_weights() {
-            let (base, source, rtype, data) = match node {
-                DagNode::Resource {
-                    base_address,
-                    provider_source,
-                    resource_type,
-                    ..
-                } => (base_address, provider_source, resource_type, false),
-                DagNode::DataSource {
-                    base_address,
-                    provider_source,
-                    resource_type,
-                    ..
-                } => (base_address, provider_source, resource_type, true),
-                DagNode::Output { .. } => continue,
-            };
-            if schema_keys.contains_key(base) {
-                continue;
-            }
-            let schema = match data {
-                true => {
-                    self.provider_manager
-                        .get_data_source_schema(source, rtype)
-                        .await
-                }
-                false => {
-                    self.provider_manager
-                        .get_resource_schema(source, rtype)
-                        .await
-                }
-            };
-            let keys = schema.ok().flatten().as_deref().map(schema_sensitive_keys);
-            schema_keys.insert(base.clone(), keys.unwrap_or_default());
-        }
-        let mut marks = super::marks::Marks::new(workspace, schema_keys);
-        if !destroy {
-            for r in &workspace.resources {
-                let base = format!("{}.{}", r.resource_type, r.name);
-                if marks.for_each_sensitive(&base) {
-                    anyhow::bail!(
-                        "{base}: Invalid for_each argument\n\n\
-                         Sensitive values, or values derived from sensitive values, cannot be \
-                         used as for_each arguments. If used, the sensitive value could be \
-                         exposed as a resource instance key."
-                    );
-                }
-            }
-        }
+        let bases: std::collections::HashSet<&str> =
+            graph.node_weights().map(|n| n.base_address()).collect();
+        schema_keys.retain(|base, _| bases.contains(base.as_str()));
+        let mut marks = super::marks::Marks::new(workspace, schema_keys, &var_defaults);
         let secrets = sensitive_values(workspace, &var_defaults);
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
@@ -437,6 +431,10 @@ impl ResourceEngine {
             }
             // Outputs are listed when all their dependencies are targeted.
             if let DagNode::Output { ref name, .. } = graph[idx] {
+                // Destroy removes every output (below).
+                if destroy {
+                    continue;
+                }
                 if let Some(ref targets) = target_indices {
                     let mut deps = graph
                         .neighbors_directed(idx, petgraph::Direction::Incoming)
@@ -449,7 +447,7 @@ impl ResourceEngine {
                 let (mut value, mut sensitive) = (None, false);
                 if let Some(out) = workspace.outputs.iter().find(|o| &o.name == name) {
                     sensitive = out.sensitive;
-                    if !destroy && !out.sensitive && marks.expr(&out.value) {
+                    if !out.sensitive && marks.expr(&out.value) {
                         anyhow::bail!(
                             "output \"{name}\": Output refers to sensitive values\n\n\
                              To reduce the risk of accidentally exporting sensitive data that \
@@ -460,16 +458,14 @@ impl ResourceEngine {
                              as sensitive by adding the following argument:\n    sensitive = true"
                         );
                     }
-                    if !destroy {
-                        let ctx = EvalContext::with_states(
-                            var_defaults.clone(),
-                            Arc::clone(&planner.resource_states),
-                        )
-                        .with_scope(Arc::clone(&planner.scope));
-                        let v = eval_expression(&out.value, &ctx)
-                            .with_context(|| format!("in output \"{name}\""))?;
-                        value = Some(v).filter(|v| !contains_unknown(v));
-                    }
+                    let ctx = EvalContext::with_states(
+                        var_defaults.clone(),
+                        Arc::clone(&planner.resource_states),
+                    )
+                    .with_scope(Arc::clone(&planner.scope));
+                    let v = eval_expression(&out.value, &ctx)
+                        .with_context(|| format!("in output \"{name}\""))?;
+                    value = Some(v).filter(|v| !contains_unknown(v));
                 }
                 outputs.push(PlannedOutput {
                     name: name.clone(),
@@ -477,6 +473,7 @@ impl ResourceEngine {
                     value_known: value.is_some(),
                     value,
                     sensitive,
+                    prior: None,
                 });
             }
         }
@@ -606,6 +603,38 @@ impl ResourceEngine {
         for o in &mut outputs {
             if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
                 o.sensitive = true;
+            }
+        }
+        // Against the stored outputs: unchanged ones are no-ops, unconfigured ones removed.
+        let mut stored: std::collections::BTreeMap<String, _> = stored_outputs?
+            .into_iter()
+            .map(|o| (o.output_name.clone(), o))
+            .collect();
+        for o in &mut outputs {
+            let Some(prior) = stored.remove(&o.name) else {
+                continue;
+            };
+            let value = serde_json::from_str(&prior.output_value).ok();
+            o.action = match o.value.is_some() && value == o.value && prior.sensitive == o.sensitive
+            {
+                true => ResourceAction::NoOp,
+                false => ResourceAction::Update,
+            };
+            o.sensitive |= prior.sensitive || value.as_ref().is_some_and(|v| reveals(v, &hidden));
+            o.prior = value;
+        }
+        for (name, prior) in stored {
+            if destroy || !workspace.outputs.iter().any(|o| o.name == name) {
+                let value = serde_json::from_str(&prior.output_value).ok();
+                outputs.push(PlannedOutput {
+                    name,
+                    action: ResourceAction::Delete,
+                    value_known: true,
+                    value: None,
+                    sensitive: prior.sensitive
+                        || value.as_ref().is_some_and(|v| reveals(v, &hidden)),
+                    prior: value,
+                });
             }
         }
 
