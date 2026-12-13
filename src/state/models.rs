@@ -273,6 +273,10 @@ pub struct RunRecord {
     pub resources_succeeded: i32,
     pub resources_failed: i32,
     pub error_message: Option<String>,
+    /// The process that ran it, as it holds locks (`lock::process_holder`); `None` for runs
+    /// recorded before oxid stored it.
+    #[serde(default)]
+    pub holder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +305,65 @@ pub mod run_status {
     pub const SUCCEEDED: &str = "succeeded";
     pub const FAILED: &str = "failed";
     pub const CANCELLED: &str = "cancelled";
+    /// Its process died without finishing it (found by a later run on the same host, or
+    /// released with `oxid state unlock --run`).
+    pub const CRASHED: &str = "crashed";
+}
+
+// ─── Intent journal ─────────────────────────────────────────────────────────
+
+/// A provider operation that may create or delete a real object, written (`pending_ops`)
+/// before the request is sent and removed in the transaction that saves its outcome. A row
+/// left behind means the process died in between: the object may exist without being in
+/// state (or be gone while still in it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOp {
+    pub id: String,
+    pub workspace_id: String,
+    pub run_id: Option<String>,
+    pub address: String,
+    /// `create`, `replace-create` or `delete`.
+    pub action: String,
+    /// The planned object (create) or the object being deleted, as JSON.
+    pub planned_json: Option<String>,
+    pub created_at: String,
+}
+
+/// How [`ChangeCommit`] writes the resource row.
+#[derive(Debug, Clone, Copy)]
+pub enum RowWrite<'a> {
+    /// `upsert_resource_checked(resource, expected_version)`.
+    Upsert(&'a ResourceState, Option<i64>),
+    /// `delete_resource_checked(.., expected_version)`.
+    Delete(i64),
+    /// The row stays as it is (e.g. the old object of a create_before_destroy replacement).
+    Keep,
+}
+
+/// Which `pending_ops` rows a [`ChangeCommit`] removes.
+#[derive(Debug, Clone, Copy)]
+pub enum JournalClear<'a> {
+    /// The operation whose outcome this saves (others at the address are other runs').
+    Op(&'a str),
+    /// Every row of the address (import, recover: the address is resolved).
+    Address,
+    /// None (a change that was not journaled, e.g. an in-place update).
+    Nothing,
+}
+
+/// The outcome of one provider operation, saved in one transaction: the resource row, a
+/// history row, the end of its journal row(s), and optionally a new journal row (the old
+/// object of a create_before_destroy replacement, still to be destroyed).
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeCommit<'a> {
+    pub workspace_id: &'a str,
+    pub address: &'a str,
+    pub run_id: Option<&'a str>,
+    pub write: RowWrite<'a>,
+    pub history_action: &'a str,
+    pub history_attributes: Option<&'a str>,
+    pub clears: JournalClear<'a>,
+    pub journal: Option<&'a PendingOp>,
 }
 
 // ─── Query Results ──────────────────────────────────────────────────────────

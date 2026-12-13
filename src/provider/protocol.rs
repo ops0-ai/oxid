@@ -624,7 +624,14 @@ impl ProviderConnection {
                                 e
                             )
                         })?;
-                let inner = response.into_inner();
+                let mut inner = response.into_inner();
+                if crate::executor::test_fault("apply-diagnostic", type_name) {
+                    inner.diagnostics.push(super::tfplugin5::Diagnostic {
+                        severity: super::tfplugin5::diagnostic::Severity::Error as i32,
+                        summary: "injected apply error".into(),
+                        ..Default::default()
+                    });
+                }
                 for d in &inner.diagnostics {
                     if d.severity == super::tfplugin5::diagnostic::Severity::Error as i32 {
                         if let Some(ref attr) = d.attribute {
@@ -639,18 +646,19 @@ impl ProviderConnection {
                         }
                     }
                 }
-                check_diagnostics_v5(&inner.diagnostics)?;
-                let new_state = self.normalize_state(
-                    type_name,
-                    inner
-                        .new_state
-                        .map(|dv| dynamic_to_json_v5(&dv))
-                        .transpose()?,
-                );
-                Ok(ApplyResult {
-                    new_state,
-                    private_data: inner.private,
-                })
+                // The new state first: with errors it is what the provider did in part.
+                let decoded = inner
+                    .new_state
+                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .transpose();
+                let diagnostics = check_diagnostics_v5(&inner.diagnostics);
+                let new_state = match decoded {
+                    Ok(state) => self.normalize_state(type_name, state),
+                    // The provider's own error first, if it reported one.
+                    // Unknown what exists: no ApplyFailed (the journal row stays).
+                    Err(e) => return Err(undecodable_state(diagnostics, e)),
+                };
+                apply_outcome(diagnostics, new_state, inner.private)
             }
             ProtocolVersion::V6 => {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
@@ -679,19 +687,27 @@ impl ProviderConnection {
                                 e
                             )
                         })?;
-                let inner = response.into_inner();
-                check_diagnostics_v6(&inner.diagnostics)?;
-                let new_state = self.normalize_state(
-                    type_name,
-                    inner
-                        .new_state
-                        .map(|dv| dynamic_to_json_v6(&dv))
-                        .transpose()?,
-                );
-                Ok(ApplyResult {
-                    new_state,
-                    private_data: inner.private,
-                })
+                let mut inner = response.into_inner();
+                if crate::executor::test_fault("apply-diagnostic", type_name) {
+                    inner.diagnostics.push(super::tfplugin6::Diagnostic {
+                        severity: super::tfplugin6::diagnostic::Severity::Error as i32,
+                        summary: "injected apply error".into(),
+                        ..Default::default()
+                    });
+                }
+                // The new state first: with errors it is what the provider did in part.
+                let decoded = inner
+                    .new_state
+                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .transpose();
+                let diagnostics = check_diagnostics_v6(&inner.diagnostics);
+                let new_state = match decoded {
+                    Ok(state) => self.normalize_state(type_name, state),
+                    // The provider's own error first, if it reported one.
+                    // Unknown what exists: no ApplyFailed (the journal row stays).
+                    Err(e) => return Err(undecodable_state(diagnostics, e)),
+                };
+                apply_outcome(diagnostics, new_state, inner.private)
             }
         }
     }
@@ -1092,6 +1108,45 @@ pub struct ReadResult {
 pub struct ApplyResult {
     pub new_state: Option<serde_json::Value>,
     pub private_data: Vec<u8>,
+}
+
+/// ApplyResourceChange answered with errors. `new_state` is the object as the provider left
+/// it (`None`: there is none, e.g. a create that made nothing); a create's partial object must
+/// be saved, tainted, as OpenTofu does.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ApplyFailed {
+    pub message: String,
+    pub new_state: Option<serde_json::Value>,
+    pub private_data: Vec<u8>,
+}
+
+/// A new state that could not be decoded, with the provider's own errors first if any.
+fn undecodable_state(diagnostics: Result<()>, e: anyhow::Error) -> anyhow::Error {
+    match diagnostics {
+        Ok(()) => e,
+        Err(d) => anyhow::anyhow!("{d:#}\n(and its new state could not be decoded: {e:#})"),
+    }
+}
+
+/// An ApplyResourceChange response as a result: its state, or [`ApplyFailed`] carrying it.
+pub fn apply_outcome(
+    diagnostics: Result<()>,
+    new_state: Option<serde_json::Value>,
+    private_data: Vec<u8>,
+) -> Result<ApplyResult> {
+    match diagnostics {
+        Ok(()) => Ok(ApplyResult {
+            new_state,
+            private_data,
+        }),
+        Err(e) => Err(ApplyFailed {
+            message: format!("{e:#}"),
+            new_state: new_state.filter(|s| !s.is_null()),
+            private_data,
+        }
+        .into()),
+    }
 }
 
 #[derive(Debug)]

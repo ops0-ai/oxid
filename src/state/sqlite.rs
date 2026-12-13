@@ -453,6 +453,40 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
+    async fn lock_holders(&self, workspace_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT locked_by FROM resource_locks
+             WHERE workspace_id = ?1 AND (expires_at IS NULL OR expires_at >= ?2)",
+        )?;
+        let rows = stmt
+            .query_map(params![workspace_id, Self::now()], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let released = tx.execute(
+            "DELETE FROM resource_locks WHERE workspace_id = ?1 AND locked_by = ?2",
+            params![workspace_id, holder],
+        )?;
+        tx.execute(
+            "UPDATE runs SET status = ?3, completed_at = ?4
+             WHERE workspace_id = ?1 AND holder = ?2 AND status = ?5",
+            params![
+                workspace_id,
+                holder,
+                run_status::CRASHED,
+                Self::now(),
+                run_status::RUNNING
+            ],
+        )?;
+        tx.commit()?;
+        Ok(released)
+    }
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     async fn get_resource_versions(
@@ -487,70 +521,9 @@ impl StateBackend for SqliteBackend {
         r: &ResourceState,
         expected_version: Option<i64>,
     ) -> Result<i64> {
-        let sensitive_json = serde_json::to_string(&r.sensitive_attrs)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let new_version: Option<i64> = match expected_version {
-            None => tx
-                .query_row(
-                    "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                        resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
-                     ON CONFLICT(workspace_id, address) DO NOTHING
-                     RETURNING version",
-                    params![
-                        r.id,
-                        r.workspace_id,
-                        r.module_path,
-                        r.resource_type,
-                        r.resource_name,
-                        r.resource_mode,
-                        r.provider_source,
-                        r.index_key,
-                        r.address,
-                        r.status,
-                        r.attributes_json,
-                        sensitive_json,
-                        r.schema_version,
-                        r.created_at,
-                        r.updated_at,
-                        private_param(&r.private),
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?,
-            Some(v) => tx
-                .query_row(
-                    "UPDATE resources SET status = ?1, attributes_json = ?2, sensitive_attrs = ?3,
-                        schema_version = ?4, updated_at = ?5, version = version + 1, private = ?9
-                     WHERE workspace_id = ?6 AND address = ?7 AND version = ?8
-                     RETURNING version",
-                    params![
-                        r.status,
-                        r.attributes_json,
-                        sensitive_json,
-                        r.schema_version,
-                        r.updated_at,
-                        r.workspace_id,
-                        r.address,
-                        v,
-                        private_param(&r.private),
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?,
-        };
-        let Some(version) = new_version else {
-            let actual = resource_version(&tx, &r.workspace_id, &r.address)?;
-            return Err(StateError::StaleResource {
-                address: r.address.clone(),
-                expected: expected_version,
-                actual,
-            }
-            .into());
-        };
-        bump_serial(&tx, &r.workspace_id)?;
+        let version = upsert_checked(&tx, r, expected_version)?;
         tx.commit()?;
         Ok(version)
     }
@@ -563,20 +536,7 @@ impl StateBackend for SqliteBackend {
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n = tx.execute(
-            "DELETE FROM resources WHERE workspace_id = ?1 AND address = ?2 AND version = ?3",
-            params![workspace_id, address, expected_version],
-        )?;
-        if n == 0 {
-            let actual = resource_version(&tx, workspace_id, address)?;
-            return Err(StateError::StaleResource {
-                address: address.to_string(),
-                expected: Some(expected_version),
-                actual,
-            }
-            .into());
-        }
-        bump_serial(&tx, workspace_id)?;
+        delete_checked(&tx, workspace_id, address, expected_version)?;
         tx.commit()?;
         Ok(())
     }
@@ -625,6 +585,88 @@ impl StateBackend for SqliteBackend {
             params![to, workspace_id, from],
         )?;
         bump_serial(&tx, workspace_id)?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    // ─── Intent journal ─────────────────────────────────────────────────────
+
+    async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
+        insert_pending_op(&self.conn.lock().unwrap(), op)
+    }
+
+    async fn list_pending_ops(&self, workspace_id: &str, holder: &str) -> Result<Vec<PendingOp>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
+             FROM pending_ops p WHERE workspace_id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM resource_locks l WHERE l.workspace_id = p.workspace_id
+                  AND l.resource_address IN (p.address, ?2) AND l.locked_by <> ?4
+                  AND (l.expires_at IS NULL OR l.expires_at >= ?3))
+             ORDER BY address, created_at",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![workspace_id, WORKSPACE_LOCK_ADDRESS, Self::now(), holder],
+                pending_op_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
+            params![workspace_id, address],
+        )?)
+    }
+
+    async fn remove_pending_op(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = match c.write {
+            RowWrite::Upsert(r, expected) => Some(upsert_checked(&tx, r, expected)?),
+            RowWrite::Delete(expected) => {
+                delete_checked(&tx, c.workspace_id, c.address, expected)?;
+                None
+            }
+            RowWrite::Keep => None,
+        };
+        tx.execute(
+            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                c.workspace_id,
+                c.address,
+                c.history_action,
+                c.history_attributes,
+                c.run_id,
+                Self::now()
+            ],
+        )?;
+        match c.clears {
+            JournalClear::Op(id) => {
+                tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
+            }
+            JournalClear::Address => {
+                tx.execute(
+                    "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
+                    params![c.workspace_id, c.address],
+                )?;
+            }
+            JournalClear::Nothing => {}
+        }
+        if let Some(op) = c.journal {
+            insert_pending_op(&tx, op)?;
+        }
         tx.commit()?;
         Ok(version)
     }
@@ -763,14 +805,15 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
+        holder: &str,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned)
-             VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
-            params![id, workspace_id, now, operation, resources_planned],
+            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6)",
+            params![id, workspace_id, now, operation, resources_planned, holder],
         )?;
         Ok(id)
     }
@@ -815,53 +858,16 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn get_latest_run(&self, workspace_id: &str) -> Result<Option<RunRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, started_at, completed_at, status, operation,
-                    resources_planned, resources_succeeded, resources_failed, error_message
-             FROM runs WHERE workspace_id = ?1 ORDER BY started_at DESC LIMIT 1",
-        )?;
-        let result = stmt
-            .query_row(params![workspace_id], |row| {
-                Ok(RunRecord {
-                    id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    started_at: row.get(2)?,
-                    completed_at: row.get(3)?,
-                    status: row.get(4)?,
-                    operation: row.get(5)?,
-                    resources_planned: row.get(6)?,
-                    resources_succeeded: row.get(7)?,
-                    resources_failed: row.get(8)?,
-                    error_message: row.get(9)?,
-                })
-            })
-            .ok();
-        Ok(result)
+        Ok(self.list_runs(workspace_id, 1).await?.pop())
     }
 
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, started_at, completed_at, status, operation,
-                    resources_planned, resources_succeeded, resources_failed, error_message
-             FROM runs WHERE workspace_id = ?1 ORDER BY started_at DESC LIMIT ?2",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE workspace_id = ?1 ORDER BY started_at DESC LIMIT ?2"
+        ))?;
         let rows = stmt
-            .query_map(params![workspace_id, limit as i64], |row| {
-                Ok(RunRecord {
-                    id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    started_at: row.get(2)?,
-                    completed_at: row.get(3)?,
-                    status: row.get(4)?,
-                    operation: row.get(5)?,
-                    resources_planned: row.get(6)?,
-                    resources_succeeded: row.get(7)?,
-                    resources_failed: row.get(8)?,
-                    error_message: row.get(9)?,
-                })
-            })?
+            .query_map(params![workspace_id, limit as i64], run_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1339,6 +1345,149 @@ fn bump_serial(conn: &Connection, workspace_id: &str) -> rusqlite::Result<usize>
         "UPDATE workspaces SET serial = serial + 1 WHERE id = ?1",
         params![workspace_id],
     )
+}
+
+/// The checked insert/update of `upsert_resource_checked`, inside the caller's transaction.
+fn upsert_checked(
+    tx: &Connection,
+    r: &ResourceState,
+    expected_version: Option<i64>,
+) -> Result<i64> {
+    let sensitive_json = serde_json::to_string(&r.sensitive_attrs)?;
+    let new_version: Option<i64> = match expected_version {
+        None => tx
+            .query_row(
+                "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
+                    resource_mode, provider_source, index_key, address, status,
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
+                 ON CONFLICT(workspace_id, address) DO NOTHING
+                 RETURNING version",
+                params![
+                    r.id,
+                    r.workspace_id,
+                    r.module_path,
+                    r.resource_type,
+                    r.resource_name,
+                    r.resource_mode,
+                    r.provider_source,
+                    r.index_key,
+                    r.address,
+                    r.status,
+                    r.attributes_json,
+                    sensitive_json,
+                    r.schema_version,
+                    r.created_at,
+                    r.updated_at,
+                    private_param(&r.private),
+                ],
+                |row| row.get(0),
+            )
+            .optional()?,
+        Some(v) => tx
+            .query_row(
+                "UPDATE resources SET status = ?1, attributes_json = ?2, sensitive_attrs = ?3,
+                    schema_version = ?4, updated_at = ?5, version = version + 1, private = ?9
+                 WHERE workspace_id = ?6 AND address = ?7 AND version = ?8
+                 RETURNING version",
+                params![
+                    r.status,
+                    r.attributes_json,
+                    sensitive_json,
+                    r.schema_version,
+                    r.updated_at,
+                    r.workspace_id,
+                    r.address,
+                    v,
+                    private_param(&r.private),
+                ],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    let Some(version) = new_version else {
+        let actual = resource_version(tx, &r.workspace_id, &r.address)?;
+        return Err(StateError::StaleResource {
+            address: r.address.clone(),
+            expected: expected_version,
+            actual,
+        }
+        .into());
+    };
+    bump_serial(tx, &r.workspace_id)?;
+    Ok(version)
+}
+
+/// The checked delete of `delete_resource_checked`, inside the caller's transaction.
+fn delete_checked(
+    tx: &Connection,
+    workspace_id: &str,
+    address: &str,
+    expected_version: i64,
+) -> Result<()> {
+    let n = tx.execute(
+        "DELETE FROM resources WHERE workspace_id = ?1 AND address = ?2 AND version = ?3",
+        params![workspace_id, address, expected_version],
+    )?;
+    if n == 0 {
+        let actual = resource_version(tx, workspace_id, address)?;
+        return Err(StateError::StaleResource {
+            address: address.to_string(),
+            expected: Some(expected_version),
+            actual,
+        }
+        .into());
+    }
+    bump_serial(tx, workspace_id)?;
+    Ok(())
+}
+
+fn insert_pending_op(conn: &Connection, op: &PendingOp) -> Result<()> {
+    conn.execute(
+        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            op.id,
+            op.workspace_id,
+            op.run_id,
+            op.address,
+            op.action,
+            op.planned_json,
+            op.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
+    Ok(PendingOp {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        run_id: r.get(2)?,
+        address: r.get(3)?,
+        action: r.get(4)?,
+        planned_json: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
+const RUN_COLUMNS: &str = "id, workspace_id, started_at, completed_at, status, operation,
+    resources_planned, resources_succeeded, resources_failed, error_message, holder";
+
+fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        started_at: row.get(2)?,
+        completed_at: row.get(3)?,
+        status: row.get(4)?,
+        operation: row.get(5)?,
+        resources_planned: row.get(6)?,
+        resources_succeeded: row.get(7)?,
+        resources_failed: row.get(8)?,
+        error_message: row.get(9)?,
+        holder: row.get(10)?,
+    })
 }
 
 fn resource_version(conn: &Connection, workspace_id: &str, address: &str) -> Result<Option<i64>> {

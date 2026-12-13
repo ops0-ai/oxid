@@ -1,0 +1,670 @@
+//! Crash safety against the real hashicorp/null and time providers (downloaded on first use,
+//! so these tests need network access): failed state writes, partial provider state, the
+//! intent journal, dead-process locks, per-process workspaces and lock contention. Faults are
+//! injected with `OXID_TEST_FAULT`, honoured by debug builds only (see `executor::test_fault`).
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn oxid_cmd(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+    cmd.current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .env_remove("OXID_WORKSPACE")
+        .env_remove("TF_WORKSPACE")
+        .env_remove("OXID_TEST_FAULT")
+        .stdin(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+fn oxid_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    oxid_cmd(dir, args, env).output().unwrap()
+}
+
+fn oxid(dir: &Path, args: &[&str]) -> Output {
+    oxid_env(dir, args, &[])
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[track_caller]
+fn ok(o: Output) -> String {
+    let t = text(&o);
+    assert!(o.status.success(), "command failed:\n{t}");
+    t
+}
+
+#[track_caller]
+fn fails(o: Output) -> String {
+    let t = text(&o);
+    assert!(!o.status.success(), "command succeeded:\n{t}");
+    t
+}
+
+fn project(config: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.tf"), config).unwrap();
+    dir
+}
+
+fn query(dir: &Path, sql: &str) -> Vec<serde_json::Value> {
+    let o = oxid(dir, &["query", sql, "-f", "json"]);
+    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+    ok(o);
+    match stdout.find('[') {
+        Some(start) => serde_json::from_str(stdout[start..].trim()).unwrap(),
+        None => Vec::new(),
+    }
+}
+
+fn state_addresses(dir: &Path) -> Vec<String> {
+    query(dir, "SELECT address FROM resources ORDER BY address")
+        .iter()
+        .map(|r| r["address"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn count(dir: &Path, table: &str) -> i64 {
+    query(dir, &format!("SELECT COUNT(*) AS n FROM {table}"))[0]["n"]
+        .as_i64()
+        .unwrap()
+}
+
+/// Provider processes of a killed oxid outlive it (it never stopped them): end its group.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+}
+
+const PROVIDERS: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+"#;
+
+/// Item 1: A state write that fails stops the run: nothing new starts, what is in flight finishes,
+/// the unsaved objects go to `.oxid/errored-<run>.json`, locks are released, the run is
+/// failed, and `oxid state recover` puts the objects into state.
+#[test]
+fn failed_state_write_stops_the_run_and_saves_objects_to_a_file() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+resource "time_sleep" "slow" {{ create_duration = "3s" }}
+resource "null_resource" "after" {{
+  count    = 3
+  triggers = {{ t = time_sleep.slow.id }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "fail-save:null_resource.a")],
+    );
+    let out = fails(o);
+    // In flight when the write failed: finished and saved. Not yet started: never started.
+    assert_eq!(state_addresses(dir.path()), ["time_sleep.slow"], "{out}");
+    assert!(!out.contains("null_resource.after[0]: Creating"), "{out}");
+
+    let files: Vec<_> = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("errored-")
+        })
+        .collect();
+    assert_eq!(files.len(), 1, "{out}");
+    let file = &files[0];
+    assert!(
+        out.contains(&*file.file_name().unwrap().to_string_lossy()),
+        "{out}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved["format_version"], 1);
+    let objects = saved["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 1, "{saved:#}");
+    assert_eq!(objects[0]["address"], "null_resource.a");
+    assert_eq!(objects[0]["write"], "upsert");
+    assert!(objects[0]["attributes"]["id"].is_string());
+
+    assert_eq!(count(dir.path(), "resource_locks"), 0, "locks left behind");
+    let runs = query(dir.path(), "SELECT status FROM runs");
+    assert_eq!(runs[0]["status"], "failed");
+
+    let file = file.to_string_lossy().to_string();
+    ok(oxid(dir.path(), &["state", "recover", &file]));
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.a", "time_sleep.slow"]
+    );
+    assert_eq!(count(dir.path(), "pending_ops"), 0);
+    // Recovering twice is harmless (the object is already there).
+    ok(oxid(dir.path(), &["state", "recover", &file]));
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(out.contains("3 added"), "{out}");
+}
+
+/// Item 2: A provider error that comes with a new state keeps the object: saved tainted, and
+/// replaced by the next apply.
+#[test]
+fn partial_state_from_a_failed_create_is_saved_tainted_and_replaced() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "apply-diagnostic:null_resource")],
+    ));
+    assert!(out.contains("injected apply error"), "{out}");
+    let rows = query(
+        dir.path(),
+        "SELECT address, status, attributes_json FROM resources",
+    );
+    assert_eq!(rows.len(), 1, "the partial object is kept\n{out}");
+    assert_eq!(rows[0]["status"], "tainted");
+    let id = rows[0]["attributes_json"]["id"].clone();
+    assert_eq!(count(dir.path(), "pending_ops"), 0);
+
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("null_resource.a must be replaced"), "{plan}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let rows = query(dir.path(), "SELECT status, attributes_json FROM resources");
+    assert_eq!(rows[0]["status"], "created");
+    assert_ne!(rows[0]["attributes_json"]["id"], id, "replaced");
+}
+
+/// Start an apply that SIGKILLs itself right after the provider created `address`; returns
+/// the output.
+#[cfg(unix)]
+fn apply_killed_after(dir: &Path, address: &str) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    let fault = format!("kill-after-apply:{address}");
+    let child = oxid_cmd(
+        dir,
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", &fault)],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let pid = child.id();
+    let o = child.wait_with_output().unwrap();
+    kill_group(pid);
+    assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{}", text(&o));
+    text(&o)
+}
+
+/// Items 3 and 4: after kill -9 right after a create: the next run reports the object that may
+/// exist but is not in state and refuses to create it again until the pending row is cleared
+/// (or the object imported); the dead run's locks are reclaimed and the run marked crashed;
+/// `oxid state unlock --run` releases a run's locks.
+#[cfg(unix)]
+#[test]
+fn kill_9_after_create_is_journaled_and_its_locks_reclaimed() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+
+    // The killed run leaves its locks; `state unlock --run` releases all of them.
+    apply_killed_after(dir.path(), "null_resource.a");
+    assert!(count(dir.path(), "resource_locks") > 0);
+    let run = query(dir.path(), "SELECT id FROM runs")[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = ok(oxid(dir.path(), &["state", "unlock", "--run", &run]));
+    assert!(out.contains("Released 2 lock"), "{out}");
+    assert_eq!(count(dir.path(), "resource_locks"), 0);
+    let runs = query(dir.path(), "SELECT status FROM runs");
+    assert_eq!(runs[0]["status"], "crashed");
+
+    // The create is journaled: reported, and blocked until cleared.
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("may exist in reality but is not in state")
+            && plan.contains("null_resource.a")
+            && plan.contains("oxid import resource null_resource.a")
+            && plan.contains("oxid state pending clear null_resource.a"),
+        "{plan}"
+    );
+    let out = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(out.contains("null_resource.a"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+    ok(oxid(
+        dir.path(),
+        &["state", "pending", "clear", "null_resource.a"],
+    ));
+    assert_eq!(count(dir.path(), "pending_ops"), 0);
+
+    // Killed again (after b): the next run reclaims the dead process's locks by itself.
+    apply_killed_after(dir.path(), "null_resource.b");
+    assert!(count(dir.path(), "resource_locks") > 0);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("crashed"), "{plan}");
+    assert_eq!(count(dir.path(), "resource_locks"), 0);
+    let runs = query(
+        dir.path(),
+        "SELECT status FROM runs WHERE status = 'running'",
+    );
+    assert!(runs.is_empty(), "the dead run is closed out");
+    assert!(plan.contains("null_resource.b"), "{plan}");
+    ok(oxid(
+        dir.path(),
+        &["state", "pending", "clear", "null_resource.b"],
+    ));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.a", "null_resource.b"]
+    );
+}
+
+/// Item 5: `OXID_WORKSPACE` (or `TF_WORKSPACE`) selects the workspace for one process, validated
+/// like `workspace select`, and `workspace select`/`new` refuse while it is set (as OpenTofu).
+#[test]
+fn workspace_env_overrides_the_selected_workspace() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "w1"]));
+    ok(oxid(dir.path(), &["workspace", "select", "default"]));
+
+    for var in ["OXID_WORKSPACE", "TF_WORKSPACE"] {
+        let out = ok(oxid_env(dir.path(), &["workspace", "list"], &[(var, "w1")]));
+        assert!(out.contains("* w1"), "{out}");
+        let out = fails(oxid_env(
+            dir.path(),
+            &["workspace", "select", "default"],
+            &[(var, "w1")],
+        ));
+        assert!(out.contains("overridden"), "{out}");
+        let out = fails(oxid_env(dir.path(), &["plan"], &[(var, "a/b")]));
+        assert!(out.contains("Invalid workspace name"), "{out}");
+    }
+    // OXID_WORKSPACE wins over TF_WORKSPACE; both over the file.
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_WORKSPACE", "w1"), ("TF_WORKSPACE", "default")],
+    ));
+    let rows = query(
+        dir.path(),
+        "SELECT w.name FROM resources r JOIN workspaces w ON w.id = r.workspace_id",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "w1");
+    let out = ok(oxid(dir.path(), &["workspace", "list"]));
+    assert!(out.contains("* default"), "the file is unchanged\n{out}");
+}
+
+/// Item 6: `-lock-timeout` retries a held lock until the timeout (and names the holder when it
+/// gives up); `-input=false` without `-auto-approve` fails before asking anything.
+#[test]
+fn lock_timeout_waits_for_the_holder_and_input_false_never_prompts() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+
+    let out = fails(oxid(dir.path(), &["apply", "-input=false"]));
+    assert!(
+        out.contains("cannot ask for interactive approval when -input=false is set"),
+        "{out}"
+    );
+    assert!(!out.contains("Enter a value"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+
+    // Someone else (another host) holds the lock.
+    let db = dir.path().join(".oxid/oxid.db");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (backend, ws, lock) = rt.block_on(async {
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        let held = b
+            .acquire_locks(
+                &ws,
+                &["null_resource.a".into()],
+                "carol@elsewhere pid=1",
+                600,
+            )
+            .await
+            .unwrap();
+        (b, ws, held)
+    });
+    let _ = ws;
+
+    let started = std::time::Instant::now();
+    let out = fails(oxid(
+        dir.path(),
+        &["apply", "-auto-approve", "-lock-timeout=2s"],
+    ));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2),
+        "{out}"
+    );
+    assert!(out.contains("carol@elsewhere"), "{out}");
+
+    // Released while a run waits: it goes ahead.
+    let ids: Vec<String> = lock.iter().map(|l| l.lock_id.clone()).collect();
+    let waiter = std::thread::spawn({
+        let dir = dir.path().to_path_buf();
+        move || oxid(&dir, &["apply", "--auto-approve", "--lock-timeout", "30s"])
+    });
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    rt.block_on(async {
+        use oxid::state::backend::StateBackend;
+        backend.release_locks(&ids).await.unwrap();
+    });
+    ok(waiter.join().unwrap());
+    assert_eq!(state_addresses(dir.path()), ["null_resource.a"]);
+}
+
+#[test]
+fn lock_timeouts_parse_as_go_durations() {
+    use oxid::state::lock::parse_duration;
+    use std::time::Duration;
+    assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+    assert_eq!(parse_duration("0s").unwrap(), Duration::ZERO);
+    assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+    assert_eq!(parse_duration("1m30s").unwrap(), Duration::from_secs(90));
+    assert_eq!(parse_duration("1.5h").unwrap(), Duration::from_secs(5400));
+    for bad in ["", "5", "s", "1x", "-1s", "1.2.3s"] {
+        assert!(parse_duration(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn only_dead_holders_of_this_host_are_reclaimable() {
+    use oxid::state::lock::{holder_is_dead_here, process_holder};
+    let me = process_holder();
+    assert!(!holder_is_dead_here(me), "this process is alive");
+    let host = me
+        .split_whitespace()
+        .find(|t| t.starts_with("host="))
+        .unwrap();
+    // A PID that cannot exist: dead, on this host.
+    assert!(holder_is_dead_here(&format!(
+        "u@h pid=999999999 {host} id=x"
+    )));
+    // Another host, an older oxid's holder (no host id), a live process: never.
+    assert!(!holder_is_dead_here(
+        "u@h pid=999999999 host=000000000000 id=x"
+    ));
+    assert!(!holder_is_dead_here("u pid=999999999"));
+    assert!(!holder_is_dead_here(&format!("u@h pid=1 {host} id=x")));
+    // An earlier process that had this process's PID is gone.
+    let pid = std::process::id();
+    assert!(holder_is_dead_here(&format!("u@h pid={pid} {host} id=old")));
+}
+
+/// Recover writes over the row the failed write was checked against: here the old object of
+/// a create_before_destroy replacement, still current when saving the replacement failed.
+#[test]
+fn recover_replaces_the_row_the_failed_write_expected() {
+    let config = |v: &str| {
+        format!(
+            r#"{PROVIDERS}
+resource "null_resource" "a" {{
+  triggers = {{ v = "{v}" }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+"#
+        )
+    };
+    let dir = project(&config("1"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let old = query(dir.path(), "SELECT attributes_json FROM resources")[0]["attributes_json"]
+        ["id"]
+        .clone();
+    std::fs::write(dir.path().join("main.tf"), config("2")).unwrap();
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "fail-save:null_resource.a")],
+    ));
+    let file = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("errored-"))
+        .unwrap_or_else(|| panic!("no errored file\n{out}"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let new = saved["objects"][0]["attributes"]["id"].clone();
+    assert_ne!(new, old);
+    ok(oxid(
+        dir.path(),
+        &["state", "recover", &file.to_string_lossy()],
+    ));
+    let rows = query(dir.path(), "SELECT attributes_json FROM resources");
+    assert_eq!(
+        rows[0]["attributes_json"]["id"], new,
+        "the replacement is in state"
+    );
+}
+
+/// A journaled create hidden behind another run's lock when apply planned is still caught
+/// once apply holds the lock itself (the other run died and its lock was released).
+#[test]
+fn pending_creates_are_rechecked_under_the_locks() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let db = dir.path().join(".oxid/oxid.db");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (backend, held) = rt.block_on(async {
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        b.add_pending_op(&oxid::state::models::PendingOp {
+            id: "op1".into(),
+            workspace_id: ws.clone(),
+            run_id: Some("other".into()),
+            address: "null_resource.a".into(),
+            action: "create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        let held = b
+            .acquire_locks(
+                &ws,
+                &["null_resource.a".into()],
+                "carol@elsewhere pid=1",
+                600,
+            )
+            .await
+            .unwrap();
+        (b, held)
+    });
+    let waiter = std::thread::spawn({
+        let dir = dir.path().to_path_buf();
+        move || oxid(&dir, &["apply", "--auto-approve", "--lock-timeout", "30s"])
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    rt.block_on(async {
+        use oxid::state::backend::StateBackend;
+        let ids: Vec<String> = held.iter().map(|l| l.lock_id.clone()).collect();
+        backend.release_locks(&ids).await.unwrap();
+    });
+    let out = fails(waiter.join().unwrap());
+    assert!(out.contains("Refusing to create null_resource.a"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+}
+
+/// History that records an object no state row tracks (a create_before_destroy replacement's
+/// old object, `deposed`) is a state write like any other: if it fails, the run fails and the
+/// old object goes to the errored file.
+#[test]
+fn a_failed_deposed_history_write_is_fatal_and_saved_to_the_errored_file() {
+    let config = |v: &str| {
+        format!(
+            r#"{PROVIDERS}
+resource "null_resource" "a" {{
+  triggers = {{ v = "{v}" }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+"#
+        )
+    };
+    let dir = project(&config("1"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let old = query(dir.path(), "SELECT attributes_json FROM resources")[0]["attributes_json"]
+        ["id"]
+        .clone();
+    std::fs::write(dir.path().join("main.tf"), config("2")).unwrap();
+    // The replacement is created in part (provider error with state): the old object is
+    // recorded as deposed, and that write fails.
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[(
+            "OXID_TEST_FAULT",
+            "apply-diagnostic:null_resource,fail-history:null_resource.a",
+        )],
+    ));
+    let file = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("errored-"))
+        .unwrap_or_else(|| panic!("no errored file\n{out}"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let objects = saved["objects"].as_array().unwrap();
+    assert!(
+        objects
+            .iter()
+            .any(|o| o["action"] == "deposed" && o["old_object"]["id"] == old),
+        "{saved:#}"
+    );
+}
+
+/// `workspace delete` counts journaled operations as content: they may be real objects.
+#[test]
+fn workspace_delete_refuses_a_workspace_with_pending_operations() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "w1"]));
+    ok(oxid(dir.path(), &["workspace", "select", "default"]));
+    let db = dir.path().join(".oxid/oxid.db");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("w1").await.unwrap().unwrap().id;
+        b.add_pending_op(&oxid::state::models::PendingOp {
+            id: "op1".into(),
+            workspace_id: ws,
+            run_id: None,
+            address: "null_resource.a".into(),
+            action: "create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    });
+    let out = fails(oxid(dir.path(), &["workspace", "delete", "w1"]));
+    assert!(out.contains("null_resource.a"), "{out}");
+    ok(oxid(dir.path(), &["workspace", "delete", "w1", "-force"]));
+}
+
+/// A run that is interrupted after a failed state write still names the errored file.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_still_names_the_errored_file() {
+    use std::io::{BufRead, BufReader};
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+resource "time_sleep" "slow" {{ create_duration = "4s" }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "fail-save:null_resource.a")],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("null_resource.a: FAILED") {
+                let _ = tx.send(());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the save never failed");
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) };
+    let o = child.wait_with_output().unwrap();
+    let out = format!(
+        "{}{}",
+        reader.join().unwrap(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status.code(), Some(130), "{out}");
+    assert!(out.contains(".oxid/errored-"), "{out}");
+}

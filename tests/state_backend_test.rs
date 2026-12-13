@@ -453,12 +453,168 @@ async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
     );
 }
 
+async fn pending_addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
+    let ops = b.list_pending_ops(ws, "me").await.unwrap();
+    ops.into_iter().map(|p| p.address).collect()
+}
+
+/// The intent journal and `commit_change` (row, history and journal in one transaction),
+/// and releasing a dead holder's locks and runs.
+async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
+    use oxid::state::models::{ChangeCommit, JournalClear, PendingOp, RowWrite};
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let op = |address: &str| PendingOp {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        run_id: Some("run1".into()),
+        address: address.into(),
+        action: "create".into(),
+        planned_json: Some(r#"{"id":null}"#.into()),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    b.add_pending_op(&op("a")).await.unwrap();
+    b.add_pending_op(&op("b")).await.unwrap();
+    assert_eq!(pending_addresses(b, &ws).await, ["a", "b"]);
+    let got = &b.list_pending_ops(&ws, "me").await.unwrap()[0];
+    assert_eq!(got.planned_json.as_deref(), Some(r#"{"id":null}"#));
+    assert_eq!(got.run_id.as_deref(), Some("run1"));
+    // An address another holder locks is a run at work on it: not left behind. One the
+    // caller locks itself is.
+    let held = b.acquire_locks(&ws, &s(&["b"]), "h", 60).await.unwrap();
+    assert_eq!(pending_addresses(b, &ws).await, ["a"]);
+    let mine = b.acquire_locks(&ws, &s(&["a"]), "me", 60).await.unwrap();
+    assert_eq!(pending_addresses(b, &ws).await, ["a"]);
+    b.release_locks(&mine.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
+        .await
+        .unwrap();
+
+    // The row, its history and the end of its journal commit together.
+    let r = ResourceState::new(&ws, "t", "a", "a");
+    let commit = |write, action| ChangeCommit {
+        workspace_id: &ws,
+        address: "a",
+        run_id: Some("run1"),
+        write,
+        history_action: action,
+        history_attributes: Some(r#"{"id":"x"}"#),
+        clears: JournalClear::Address,
+        journal: None,
+    };
+    let v = b
+        .commit_change(&commit(RowWrite::Upsert(&r, None), "create"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b.get_resource(&ws, "a").await.unwrap().is_some());
+    assert!(pending_addresses(b, &ws).await.is_empty());
+    let history = b.get_resource_history(&ws, "a", 10).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].action, "create");
+    assert_eq!(history[0].run_id.as_deref(), Some("run1"));
+
+    // A stale write saves nothing: no history, the journal stays.
+    b.add_pending_op(&op("a")).await.unwrap();
+    let e = b
+        .commit_change(&commit(RowWrite::Upsert(&r, Some(v + 100)), "update"))
+        .await
+        .unwrap_err();
+    assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
+    assert_eq!(b.get_resource_history(&ws, "a", 10).await.unwrap().len(), 1);
+    assert_eq!(pending_addresses(b, &ws).await, ["a"]);
+
+    let e = b
+        .commit_change(&commit(RowWrite::Delete(v + 1), "delete"))
+        .await
+        .unwrap_err();
+    assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
+    assert_eq!(
+        b.commit_change(&commit(RowWrite::Delete(v), "delete"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(b.get_resource(&ws, "a").await.unwrap().is_none());
+    assert!(pending_addresses(b, &ws).await.is_empty());
+    b.commit_change(&commit(RowWrite::Keep, "replace-destroy"))
+        .await
+        .unwrap();
+    assert_eq!(b.get_resource_history(&ws, "a", 10).await.unwrap().len(), 3);
+
+    // Clearing one operation leaves another run's at the address; a commit can journal the
+    // next one (a replacement's old object) with it; an operation is removed by id.
+    let (first, second, next) = (op("c"), op("c"), op("c"));
+    b.add_pending_op(&first).await.unwrap();
+    b.add_pending_op(&second).await.unwrap();
+    b.commit_change(&ChangeCommit {
+        address: "c",
+        clears: JournalClear::Op(&first.id),
+        journal: Some(&next),
+        ..commit(RowWrite::Keep, "create")
+    })
+    .await
+    .unwrap();
+    let ids = |ops: Vec<PendingOp>| {
+        let mut v: Vec<String> = ops.into_iter().map(|p| p.id).collect();
+        v.sort();
+        v
+    };
+    let mut want = vec![second.id.clone(), next.id.clone()];
+    want.sort();
+    assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
+    b.commit_change(&ChangeCommit {
+        address: "c",
+        clears: JournalClear::Nothing,
+        ..commit(RowWrite::Keep, "update")
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
+    b.remove_pending_op(&second.id).await.unwrap();
+    assert_eq!(
+        ids(b.list_pending_ops(&ws, "me").await.unwrap()),
+        std::slice::from_ref(&next.id)
+    );
+    b.clear_pending_ops(&ws, "c").await.unwrap();
+
+    b.release_locks(&held.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    assert_eq!(pending_addresses(b, &ws).await, ["b"]);
+    assert_eq!(b.clear_pending_ops(&ws, "b").await.unwrap(), 1);
+    assert!(pending_addresses(b, &ws).await.is_empty());
+
+    // A dead holder: its locks go and its running runs become crashed; others stay.
+    let run = b.start_run(&ws, "apply", 1, "dead").await.unwrap();
+    let other = b.start_run(&ws, "apply", 1, "alive").await.unwrap();
+    b.acquire_locks(&ws, &s(&["x", "y"]), "dead", 60)
+        .await
+        .unwrap();
+    b.acquire_locks(&ws, &s(&["z"]), "alive", 60).await.unwrap();
+    let mut holders = b.lock_holders(&ws).await.unwrap();
+    holders.sort();
+    assert_eq!(holders, ["alive", "dead"]);
+    assert_eq!(b.release_holder(&ws, "dead").await.unwrap(), 2);
+    assert_eq!(b.lock_holders(&ws).await.unwrap(), ["alive"]);
+    let runs = b.list_runs(&ws, 10).await.unwrap();
+    let status = |id: &str| runs.iter().find(|r| r.id == id).unwrap().status.clone();
+    assert_eq!(status(&run), "crashed");
+    assert_eq!(status(&other), "running");
+    let dead = runs.iter().find(|r| r.id == run).unwrap();
+    assert_eq!(dead.holder.as_deref(), Some("dead"));
+    assert!(dead.completed_at.is_some());
+}
+
 // ─── SQLite ─────────────────────────────────────────────────────────────────
 
 async fn sqlite() -> SqliteBackend {
     let b = SqliteBackend::open_memory().unwrap();
     b.initialize().await.unwrap();
     b
+}
+
+#[tokio::test]
+async fn sqlite_journal_and_holders() {
+    check_journal_and_holders(&sqlite().await, "ws").await;
 }
 
 #[tokio::test]
@@ -578,7 +734,7 @@ async fn sqlite_upgrades_v044_in_place() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 6);
+    assert_eq!(rows[0]["v"], 7);
 }
 
 /// A database at migration 2 (v0.5 before provider private data).
@@ -727,7 +883,7 @@ async fn sqlite_v4_rewrites_imported_addresses() {
         row("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap()[0]["v"],
-        6
+        7
     );
 }
 
@@ -821,7 +977,7 @@ async fn sqlite_v6_rewrites_imported_marks() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 6);
+    assert_eq!(rows[0]["v"], 7);
 
     // A cty path left in a row (written by another tool) is still read as a mark.
     conn.execute(
@@ -1007,8 +1163,15 @@ mod pg {
             .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap();
-        assert_eq!(rows[0]["v"], 6);
+        assert_eq!(rows[0]["v"], 7);
         pool.close().await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_journal_and_holders() {
+        let t = pg_or_skip!();
+        check_journal_and_holders(&t.backend().await, "ws").await;
         t.drop().await;
     }
 
@@ -1073,7 +1236,7 @@ mod pg {
         );
         assert_eq!(
             one("SELECT MAX(version)::text FROM schema_migrations").await,
-            "6"
+            "7"
         );
         pool.close().await;
         t.drop().await;
@@ -1116,7 +1279,7 @@ mod pg {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(v, "6");
+        assert_eq!(v, "7");
 
         // A cty path left in a row (written by another tool) is still read as a mark.
         sqlx::query(

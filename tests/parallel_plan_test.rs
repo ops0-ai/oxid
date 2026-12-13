@@ -135,7 +135,10 @@ async fn plan_is_identical_at_any_parallelism() {
         .plan(&workspace(), &*backend, &ws_id, true, &[], false)
         .await
         .unwrap();
-    let apply_run = backend.start_run(&ws_id, "apply", 20).await.unwrap();
+    let apply_run = backend
+        .start_run(&ws_id, "apply", 20, "test")
+        .await
+        .unwrap();
     let applied = engine
         .apply(
             &workspace(),
@@ -162,7 +165,10 @@ async fn plan_is_identical_at_any_parallelism() {
         }
     }
 
-    let destroy_run = backend.start_run(&ws_id, "destroy", 20).await.unwrap();
+    let destroy_run = backend
+        .start_run(&ws_id, "destroy", 20, "test")
+        .await
+        .unwrap();
     let destroyed = engine
         .destroy(
             &workspace(),
