@@ -111,6 +111,71 @@ pub fn decode_tfstate_private(private: Option<&str>) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
+/// The saved marks (`result`, `triggers["s"]`, `l[0]`) of a stored `sensitive_attrs` value:
+/// oxid's own (strings), or a Terraform state's `sensitive_attributes`, cty paths such as
+/// `[[{"type":"get_attr","value":"triggers"},{"type":"index","value":{"value":"s","type":"string"}}]]`.
+/// Never fails open: a path read only in part marks what contains it, and anything else not
+/// understood marks every top-level attribute of `attributes` but `id`.
+pub fn stored_marks(stored: &serde_json::Value, attributes: &serde_json::Value) -> Vec<String> {
+    let all = || -> Vec<String> {
+        let keys = attributes.as_object().into_iter().flatten().map(|(k, _)| k);
+        keys.filter(|k| *k != "id").cloned().collect()
+    };
+    let Some(items) = stored.as_array() else {
+        return if stored.is_null() { Vec::new() } else { all() };
+    };
+    let mut marks = Vec::new();
+    for item in items {
+        match item {
+            serde_json::Value::String(mark) => marks.push(mark.clone()),
+            serde_json::Value::Array(steps) => match cty_path_mark(steps) {
+                Some(mark) => marks.push(mark),
+                None => return all(),
+            },
+            _ => return all(),
+        }
+    }
+    marks.sort();
+    marks.dedup();
+    marks
+}
+
+/// [`stored_marks`] of a `sensitive_attrs` column as JSON text (not JSON: every attribute).
+pub fn read_marks(stored: &str, attributes_json: &str) -> Vec<String> {
+    if let Ok(marks) = serde_json::from_str::<Vec<String>>(stored) {
+        return marks;
+    }
+    let attributes = serde_json::from_str(attributes_json).unwrap_or_default();
+    let stored = serde_json::from_str(stored).unwrap_or(serde_json::Value::Bool(false));
+    stored_marks(&stored, &attributes)
+}
+
+/// A cty path as a saved mark; steps after the first not understood (e.g. a set element) are
+/// left out, so the mark covers what contains them.
+fn cty_path_mark(steps: &[serde_json::Value]) -> Option<String> {
+    let step = |s: &serde_json::Value| -> Option<serde_json::Value> {
+        let value = s.get("value")?;
+        match s.get("type")?.as_str()? {
+            "get_attr" => value.as_str().map(serde_json::Value::from),
+            "index" => value
+                .get("value")
+                .filter(|k| k.is_string() || k.is_u64())
+                .cloned(),
+            _ => None,
+        }
+    };
+    let (first, rest) = steps.split_first()?;
+    let mut mark = match step(first)? {
+        serde_json::Value::String(top) if first["type"] == "get_attr" => top,
+        _ => return None,
+    };
+    for s in rest.iter().map(step) {
+        let Some(key) = s else { break };
+        mark.push_str(&format!("[{key}]"));
+    }
+    Some(mark)
+}
+
 /// Resource status values.
 pub mod status {
     pub const PLANNED: &str = "planned";

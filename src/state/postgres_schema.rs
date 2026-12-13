@@ -205,4 +205,5 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (3, &[PG_V3_SQL]),
     (4, &[PG_V4_SQL]),
     (5, &[super::migration::V5_RUN_ACTION_WORDS]),
+    (6, &[]), // postgres::v6_marks
 ];

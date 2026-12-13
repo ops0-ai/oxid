@@ -969,8 +969,8 @@ impl StateBackend for SqliteBackend {
                     let id = uuid::Uuid::new_v4().to_string();
                     let attrs_json = serde_json::to_string(&instance.attributes)
                         .unwrap_or_else(|_| "{}".to_string());
-                    let sensitive_json = serde_json::to_string(&instance.sensitive_attributes)
-                        .unwrap_or_else(|_| "[]".to_string());
+                    let marks = instance.marks();
+                    let sensitive_json = serde_json::to_string(&marks)?;
 
                     let result = conn.execute(
                         "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
@@ -1001,9 +1001,7 @@ impl StateBackend for SqliteBackend {
                     match result {
                         Ok(rows) if rows > 0 => {
                             imported += 1;
-                            let attrs_str =
-                                serde_json::to_string(&instance.attributes).unwrap_or_default();
-                            history_entries.push((address.clone(), attrs_str));
+                            history_entries.push((address.clone(), instance.history(&marks)?));
                         }
                         Ok(_) => {
                             skipped += 1;
@@ -1085,23 +1083,30 @@ impl StateBackend for SqliteBackend {
                         .unwrap_or_else(|_| "{}".to_string());
 
                     // Check existing state to determine action
-                    let existing_attrs: Option<String> = conn
+                    let existing: Option<(String, String)> = conn
                         .query_row(
-                            "SELECT attributes_json FROM resources WHERE workspace_id = ?1 AND address = ?2",
+                            "SELECT attributes_json, sensitive_attrs FROM resources WHERE workspace_id = ?1 AND address = ?2",
                             params![workspace_id, address],
-                            |row| row.get(0),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .ok();
 
-                    let action = match &existing_attrs {
+                    let action = match &existing {
                         None => Some("create"),
-                        Some(old) if *old != attrs_json => Some("update"),
+                        Some((old, _)) if *old != attrs_json => Some("update"),
                         _ => None, // no change
                     };
 
                     let id = uuid::Uuid::new_v4().to_string();
-                    let sensitive_json = serde_json::to_string(&instance.sensitive_attributes)
-                        .unwrap_or_else(|_| "[]".to_string());
+                    let marks = match existing {
+                        // State without `sensitive_attributes` (before Terraform 0.15) keeps
+                        // the marks saved.
+                        Some((old, stored)) if instance.sensitive_attributes.is_null() => {
+                            super::models::read_marks(&stored, &old)
+                        }
+                        _ => instance.marks(),
+                    };
+                    let sensitive_json = serde_json::to_string(&marks)?;
 
                     let result = conn.execute(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
@@ -1143,7 +1148,7 @@ impl StateBackend for SqliteBackend {
                                 added += 1;
                                 history_entries.push((
                                     address.clone(),
-                                    attrs_json.clone(),
+                                    instance.history(&marks)?,
                                     act.to_string(),
                                 ));
                             }
@@ -1285,7 +1290,8 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<ser
 
 fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
     let sensitive_json: String = row.get(11).unwrap_or_default();
-    let sensitive_attrs: Vec<String> = serde_json::from_str(&sensitive_json).unwrap_or_default();
+    let attributes_json: String = row.get(10).unwrap_or_default();
+    let sensitive_attrs = super::models::read_marks(&sensitive_json, &attributes_json);
 
     ResourceState {
         id: row.get(0).unwrap_or_default(),
@@ -1298,7 +1304,7 @@ fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
         index_key: row.get(7).unwrap_or_default(),
         address: row.get(8).unwrap_or_default(),
         status: row.get(9).unwrap_or_default(),
-        attributes_json: row.get(10).unwrap_or_default(),
+        attributes_json,
         sensitive_attrs,
         schema_version: row.get(12).unwrap_or_default(),
         created_at: row.get(13).unwrap_or_default(),
@@ -1393,6 +1399,16 @@ struct TfInstance {
 impl TfInstance {
     fn private_bytes(&self) -> Option<Vec<u8>> {
         super::models::decode_tfstate_private(self.private.as_deref())
+    }
+
+    /// The saved marks of `sensitive_attributes`.
+    fn marks(&self) -> Vec<String> {
+        super::models::stored_marks(&self.sensitive_attributes, &self.attributes)
+    }
+
+    /// The attributes as `resource_history` stores them: masked by `marks`, as apply does.
+    fn history(&self, marks: &[String]) -> Result<String> {
+        crate::executor::engine::history_attributes(&self.attributes, marks)
     }
 }
 

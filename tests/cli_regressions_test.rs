@@ -3188,3 +3188,176 @@ fn sync_history_rows_have_a_run_id() {
         [serde_json::json!({"action": "create", "op": "sync", "status": "succeeded"})]
     );
 }
+
+/// Secrets in state OpenTofu wrote stay masked once `init` imports it and `sync` updates it:
+/// its `sensitive_attributes` are cty paths (`[[{"type":"get_attr","value":"result"}]]`),
+/// saved as oxid's marks (`result`, `triggers["s"]`). Needs `tofu` (skipped without it).
+#[test]
+fn imported_and_synced_opentofu_secrets_stay_masked() {
+    if Command::new("tofu").arg("version").output().is_err() {
+        eprintln!("tofu not installed; skipping");
+        return;
+    }
+    let config = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" { length = 16 }
+resource "null_resource" "n" {
+  triggers = { s = random_password.p.result }
+}
+"#;
+    let dir = project(config);
+    let tofu = |args: &[&str]| {
+        Command::new("tofu")
+            .current_dir(dir.path())
+            .args(args)
+            .arg("-no-color")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // Downloads providers: retried, as the network may drop a connection.
+    let init = (0..3).map(|_| tofu(&["init"])).find(|o| o.status.success());
+    assert!(init.is_some(), "tofu init failed");
+    let tofu = |args: &[&str]| ok(tofu(args));
+    tofu(&["apply", "-auto-approve"]);
+    ok(oxid(dir.path(), &["init"]));
+    let p = attributes(dir.path(), "random_password.p");
+    let secrets = [
+        p["result"].as_str().unwrap().to_string(),
+        p["bcrypt_hash"].as_str().unwrap().to_string(),
+    ];
+    let check = |addresses: &[&str]| {
+        for address in addresses {
+            for args in [
+                &["state", "show", address][..],
+                &["history", address, "--json"],
+                &["history", address],
+                // Stored masked too, as apply stores it.
+                &["query", "SELECT attributes_json FROM resource_history"],
+            ] {
+                let shown = ok(oxid(dir.path(), args));
+                for s in &secrets {
+                    assert!(!shown.contains(s.as_str()), "{args:?}: {shown}");
+                }
+            }
+        }
+    };
+    check(&["random_password.p", "null_resource.n"]);
+    let marks = || {
+        query(
+            dir.path(),
+            "SELECT sensitive_attrs FROM resources ORDER BY address",
+        )
+    };
+    let n = serde_json::json!({"sensitive_attrs": ["triggers[\"s\"]"]});
+    let p = serde_json::json!({"sensitive_attrs": ["bcrypt_hash", "result"]});
+    assert_eq!(marks(), [n.clone(), p.clone()]);
+
+    // A resource OpenTofu adds later comes in with `sync`, its history masked; the marks
+    // saved stay oxid's.
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{config}resource \"null_resource\" \"m\" {{\n  triggers = {{ s = random_password.p.result }}\n}}\n"),
+    )
+    .unwrap();
+    tofu(&["apply", "-auto-approve"]);
+    ok(oxid(
+        dir.path(),
+        &["sync", "--state-file", "terraform.tfstate"],
+    ));
+    check(&["random_password.p", "null_resource.n", "null_resource.m"]);
+    assert_eq!(marks(), [n.clone(), n.clone(), p.clone()]);
+
+    // State written without `sensitive_attributes` (before Terraform 0.15): `sync` keeps the
+    // marks saved; once imported, the next apply saves the marks the provider schema and the
+    // configuration give, as OpenTofu does.
+    let path = dir.path().join("terraform.tfstate");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for r in state["resources"].as_array_mut().unwrap() {
+        for i in r["instances"].as_array_mut().unwrap() {
+            i.as_object_mut().unwrap().remove("sensitive_attributes");
+        }
+    }
+    std::fs::write(&path, state.to_string()).unwrap();
+    ok(oxid(
+        dir.path(),
+        &["sync", "--state-file", "terraform.tfstate"],
+    ));
+    assert_eq!(marks(), [n.clone(), n.clone(), p.clone()]);
+    for db in ["oxid.db", "oxid.db-wal", "oxid.db-shm"] {
+        let _ = std::fs::remove_file(dir.path().join(".oxid").join(db));
+    }
+    ok(oxid(dir.path(), &["init"]));
+    assert_eq!(marks(), vec![serde_json::json!({"sensitive_attrs": []}); 3]);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    for s in &secrets {
+        assert!(!plan.contains(s.as_str()), "{plan}");
+    }
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert_eq!(marks(), [n.clone(), n, p]);
+    // History is shown masked by the marks now saved. (Its import rows are stored as
+    // imported: no marks were known then.)
+    for address in ["random_password.p", "null_resource.n", "null_resource.m"] {
+        for args in [
+            &["state", "show", address][..],
+            &["history", address, "--json"],
+        ] {
+            let shown = ok(oxid(dir.path(), args));
+            for s in &secrets {
+                assert!(!shown.contains(s.as_str()), "{args:?}: {shown}");
+            }
+        }
+    }
+}
+
+/// As in OpenTofu, `workspace new`, `select` and `delete` refuse names `url.PathEscape`
+/// would change (whitespace, `/`, control characters, non-ASCII); oxid also refuses the
+/// empty name (an empty `.workspace` selects `default`). A `.workspace` file is read as
+/// written but for its trailing newline.
+#[test]
+fn workspace_names_must_be_url_safe() {
+    let dir = project("variable \"v\" { default = 1 }\n");
+    ok(oxid(dir.path(), &["init"]));
+    for name in ["dev ", " dev", "a/b", "a\tb", "a\nb", "ü", "a%b", ""] {
+        for cmd in ["new", "select", "delete"] {
+            let o = oxid(dir.path(), &["workspace", cmd, name]);
+            let t = text(&o);
+            assert!(!o.status.success(), "{cmd} {name:?}: {t}");
+            assert!(
+                t.contains(&format!(
+                    "The workspace name {name:?} is not allowed. The name must contain only URL safe\ncharacters, and no path separators."
+                )),
+                "{cmd} {name:?}: {t}"
+            );
+        }
+    }
+    let list = ok(oxid(dir.path(), &["workspace", "list"]));
+    assert!(!list.contains("dev"), "{list}");
+
+    // What OpenTofu allows: letters, digits and - _ . ~ $ & + : = @
+    let allowed = "a-b_c.d~e$f&g+h:i=j@k";
+    ok(oxid(dir.path(), &["workspace", "new", allowed]));
+    std::fs::write(dir.path().join(".oxid/.workspace"), format!("{allowed}\n")).unwrap();
+    let list = ok(oxid(dir.path(), &["workspace", "list"]));
+    assert!(list.contains(&format!("* {allowed}")), "{list}");
+
+    // A `.workspace` naming a workspace not allowed fails rather than acting on another one.
+    ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    std::fs::write(dir.path().join(".oxid/.workspace"), "dev \n").unwrap();
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(
+        t.contains("The workspace name \"dev \" is not allowed"),
+        "{t}"
+    );
+    // Selecting a workspace fixes it.
+    ok(oxid(dir.path(), &["workspace", "select", "dev"]));
+    ok(oxid(dir.path(), &["plan"]));
+}

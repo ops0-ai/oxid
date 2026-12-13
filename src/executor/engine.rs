@@ -93,6 +93,10 @@ pub struct PlannedChange {
     /// inside these mask outputs that show them.
     #[serde(skip)]
     pub schema_sensitive: Vec<String>,
+    /// Schema marks an unchanged stored row lacks (imported from state written without
+    /// `sensitive_attributes`): apply saves them, as OpenTofu does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_marks: Vec<String>,
     /// Version of the stored row this change was planned from (`None`: not in state).
     /// Apply refuses to run the change if the row has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,6 +534,7 @@ impl ResourceEngine {
                 sensitive_attrs: Vec::new(),
                 new_sensitive: Vec::new(),
                 schema_sensitive: Vec::new(),
+                missing_marks: Vec::new(),
                 prior_version: Some(stored.version),
                 prior_fingerprint: Some(stored.fingerprint),
                 moved_from: None,
@@ -597,6 +602,10 @@ impl ResourceEngine {
                 if extra(&s.sensitive_attrs) != extra(&change.new_sensitive) {
                     change.action = ResourceAction::Update;
                 }
+                change.missing_marks = (change.schema_sensitive.iter())
+                    .filter(|k| !s.sensitive_attrs.contains(k))
+                    .cloned()
+                    .collect();
             }
             // Unchanged resources are only shown (so masked) in plan files and JSON plans.
             if change.action == ResourceAction::NoOp
@@ -1930,6 +1939,7 @@ impl NodePlanner {
                     sensitive_attrs: Vec::new(),
                     new_sensitive: Vec::new(),
                     schema_sensitive: Vec::new(),
+                    missing_marks: Vec::new(),
                     prior_version: stored.map(|s| s.version),
                     prior_fingerprint: stored.map(|s| s.fingerprint),
                     moved_from: None,
@@ -1959,6 +1969,7 @@ impl NodePlanner {
                     sensitive_attrs: Vec::new(),
                     new_sensitive: Vec::new(),
                     schema_sensitive: Vec::new(),
+                    missing_marks: Vec::new(),
                     prior_version: None,
                     prior_fingerprint: None,
                     moved_from: None,
@@ -2502,7 +2513,7 @@ pub fn masked_at(
 
 /// `state` as stored in `resource_history`: masked by `marks`, so history holds no secret
 /// even once the resource and its marks are gone from state.
-fn history_attributes(state: &serde_json::Value, marks: &[String]) -> Result<String> {
+pub fn history_attributes(state: &serde_json::Value, marks: &[String]) -> Result<String> {
     let none = Secrets::new(&[])?;
     Ok(serde_json::to_string(&history_masked(state, marks, &none))?)
 }
@@ -3615,7 +3626,8 @@ async fn destroy_instance(
 }
 
 /// Save the prior states this plan upgraded to (or first recorded) the provider's current
-/// schema version for resources it leaves unchanged (apply writes the changed ones), so later runs need no upgrade.
+/// schema version for resources it leaves unchanged (apply writes the changed ones), so later runs need no upgrade,
+/// and the schema marks they lack (`missing_marks`).
 /// Each write is checked against the row version the plan was made from
 /// (`planned_versions`); a resource written since is left as it is.
 pub async fn save_upgraded_states(
@@ -3629,13 +3641,15 @@ pub async fn save_upgraded_states(
         .iter()
         .filter(|c| c.action == ResourceAction::NoOp)
     {
-        let (Some(schema_version), Some(state), Some(&expected)) = (
-            change.upgraded_schema_version,
-            change.prior_state.as_ref(),
-            planned_versions.get(&change.address),
-        ) else {
+        let upgraded = change
+            .upgraded_schema_version
+            .zip(change.prior_state.as_ref());
+        let Some(&expected) = planned_versions.get(&change.address) else {
             continue;
         };
+        if upgraded.is_none() && change.missing_marks.is_empty() {
+            continue;
+        }
         // Another run holds it: leave it to that run (it may be about to re-check versions)
         let ws_lock = crate::state::models::WORKSPACE_LOCK_ADDRESS;
         if backend
@@ -3649,12 +3663,18 @@ pub async fn save_upgraded_states(
         let Some(mut row) = backend.get_resource(workspace_id, &change.address).await? else {
             continue;
         };
-        row.attributes_json = serde_json::to_string(state)?;
-        row.private = change.prior_private.clone();
-        row.schema_version = Some(schema_version);
+        if let Some((schema_version, state)) = upgraded {
+            row.attributes_json = serde_json::to_string(state)?;
+            row.private = change.prior_private.clone();
+            row.schema_version = Some(schema_version);
+        }
+        row.sensitive_attrs
+            .extend(change.missing_marks.iter().cloned());
+        row.sensitive_attrs.sort();
+        row.sensitive_attrs.dedup();
         row.updated_at = chrono::Utc::now().to_rfc3339();
         match backend.upsert_resource_checked(&row, Some(expected)).await {
-            Ok(_) => info!(address = %change.address, schema_version, "Saved upgraded state"),
+            Ok(_) => info!(address = %change.address, "Saved upgraded state"),
             Err(e)
                 if matches!(
                     e.downcast_ref::<crate::state::error::StateError>(),

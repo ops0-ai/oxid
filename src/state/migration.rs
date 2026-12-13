@@ -76,10 +76,49 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (3, &[SQLITE_V3]),
     (4, &[SQLITE_V4]),
     (5, &[V5_RUN_ACTION_WORDS]),
+    (6, &[]), // sqlite_v6_marks
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 5;
+pub const LATEST_VERSION: i64 = 6;
+
+/// Migration 6 (both backends, in code): marks `import tfstate`, `init` and `sync` saved as
+/// Terraform's cty paths become oxid's (see `models::stored_marks`), and the history of those
+/// resources is masked by them, as apply stores it.
+fn sqlite_v6_marks(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let rows: Vec<(String, String, Option<String>, String)> = tx
+        .prepare("SELECT workspace_id, address, attributes_json, sensitive_attrs FROM resources WHERE sensitive_attrs <> '[]'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (ws, address, attributes, stored) in rows {
+        if serde_json::from_str::<Vec<String>>(&stored).is_ok() {
+            continue;
+        }
+        let marks = super::models::read_marks(&stored, attributes.as_deref().unwrap_or("{}"));
+        tx.execute(
+            "UPDATE resources SET sensitive_attrs = ?1 WHERE workspace_id = ?2 AND address = ?3",
+            params![serde_json::to_string(&marks)?, ws, address],
+        )?;
+        let history: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT id, attributes_json FROM resource_history
+                 WHERE workspace_id = ?1 AND address = ?2 AND attributes_json IS NOT NULL",
+            )?
+            .query_map(params![ws, address], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, attrs) in history {
+            let Ok(state) = serde_json::from_str(&attrs) else {
+                continue;
+            };
+            let masked = crate::executor::engine::history_attributes(&state, &marks)?;
+            tx.execute(
+                "UPDATE resource_history SET attributes_json = ?1 WHERE id = ?2",
+                params![masked, id],
+            )?;
+        }
+    }
+    Ok(())
+}
 
 /// Fail if the database was written by a newer oxid.
 pub fn ensure_not_newer(found: i64) -> Result<()> {
@@ -114,6 +153,9 @@ pub fn migrate_sqlite(conn: &mut Connection) -> Result<()> {
         for sql in *stmts {
             tx.execute_batch(sql)
                 .with_context(|| format!("SQLite migration {version} failed"))?;
+        }
+        if *version == 6 {
+            sqlite_v6_marks(&tx).context("SQLite migration 6 failed")?;
         }
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",

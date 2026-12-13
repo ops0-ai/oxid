@@ -538,19 +538,42 @@ async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
 }
 
 /// The workspace chosen by `oxid workspace select` (`<working dir>/.workspace`), or `default`.
-fn selected_workspace_name(cli: &Cli) -> String {
-    std::fs::read_to_string(format!("{}/.workspace", cli.working_dir))
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_WORKSPACE.to_string())
+fn selected_workspace_name(cli: &Cli) -> Result<String> {
+    let path = format!("{}/.workspace", cli.working_dir);
+    let Ok(file) = std::fs::read_to_string(&path) else {
+        return Ok(DEFAULT_WORKSPACE.to_string());
+    };
+    // Only a trailing newline is dropped: trimming more would select another workspace.
+    let name = file.strip_suffix('\n').unwrap_or(&file);
+    let name = name.strip_suffix('\r').unwrap_or(name);
+    if name.is_empty() {
+        return Ok(DEFAULT_WORKSPACE.to_string());
+    }
+    check_workspace_name(name).with_context(|| {
+        format!("{path} selects a workspace that cannot exist; run `oxid workspace select <name>`")
+    })?;
+    Ok(name.to_string())
+}
+
+/// As in OpenTofu, a workspace name must be one `url.PathEscape` leaves as it is: ASCII
+/// letters, digits and `-_.~$&+:=@`. The empty name is refused too: an empty `.workspace`
+/// selects `default`.
+fn check_workspace_name(name: &str) -> Result<()> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-_.~$&+:=@".contains(c);
+    if name.is_empty() || !name.chars().all(safe) {
+        bail!(
+            "The workspace name {name:?} is not allowed. The name must contain only URL safe\n\
+             characters, and no path separators."
+        );
+    }
+    Ok(())
 }
 
 async fn selected_workspace(
     cli: &Cli,
     backend: &dyn StateBackend,
 ) -> Result<state::models::Workspace> {
-    let name = selected_workspace_name(cli);
+    let name = selected_workspace_name(cli)?;
     match backend.get_workspace(&name).await? {
         Some(ws) => Ok(ws),
         None if name == DEFAULT_WORKSPACE => bail!("No default workspace. Run 'oxid init' first."),
@@ -1986,9 +2009,9 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let selected = selected_workspace_name(cli);
     match command {
         WorkspaceCommands::List => {
+            let selected = selected_workspace_name(cli)?;
             let workspaces = backend.list_workspaces().await?;
             if workspaces.is_empty() {
                 println!("{}", "No workspaces.".dimmed());
@@ -2009,6 +2032,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         }
 
         WorkspaceCommands::New { name } => {
+            check_workspace_name(name)?;
             if backend.get_workspace(name).await?.is_some() {
                 bail!("Workspace '{}' already exists.", name);
             }
@@ -2020,6 +2044,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         }
 
         WorkspaceCommands::Select { name } => {
+            check_workspace_name(name)?;
             backend
                 .get_workspace(name)
                 .await?
@@ -2034,16 +2059,18 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             if name == DEFAULT_WORKSPACE {
                 bail!("Cannot delete the default workspace.");
             }
-            if *name == selected {
+            let ws = backend.get_workspace(name).await?;
+            // One an earlier version created can still be deleted.
+            if ws.is_none() {
+                check_workspace_name(name)?;
+            }
+            if *name == selected_workspace_name(cli)? {
                 bail!(
                     "Workspace '{}' is your active workspace. Select another workspace first.",
                     name
                 );
             }
-            let ws = backend
-                .get_workspace(name)
-                .await?
-                .context(format!("Workspace '{}' not found.", name))?;
+            let ws = ws.context(format!("Workspace '{}' not found.", name))?;
             // As in OpenTofu: deleting would forget these objects, leaving them unmanaged.
             let rows = backend
                 .list_resources(&ws.id, &ResourceFilter::default())
@@ -3149,7 +3176,12 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                         &stored.private,
                     )
                     .await?;
-                anyhow::Ok((stored_state, read.new_state))
+                // Masked as the schema marks them too: rows imported without marks.
+                let schema_marks = schema
+                    .as_deref()
+                    .map(executor::engine::schema_sensitive_keys)
+                    .unwrap_or_default();
+                anyhow::Ok((stored_state, read.new_state, schema_marks))
             }
             .await;
             (resource, read)
@@ -3162,11 +3194,11 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         let secrets = state_secrets(&*backend, &ws.id).await?;
         for (resource, read) in reads {
             match read {
-                Ok((stored_state, Some(cloud_state))) => {
+                Ok((stored_state, Some(cloud_state), schema_marks)) => {
                     // Compare stored state vs cloud state — read-only, don't update DB
                     let mut changed_attrs = diff_attributes(&stored_state, &cloud_state);
                     // Sensitive values are shown masked, as in `state show`.
-                    let marks = &resource.sensitive_attrs;
+                    let marks = &[resource.sensitive_attrs.clone(), schema_marks].concat();
                     for (attr, stored_val, cloud_val) in &mut changed_attrs {
                         let masked = |state| {
                             executor::engine::masked_at(state, attr, marks, &secrets)
@@ -3184,7 +3216,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                     }
                     refreshed += 1;
                 }
-                Ok((_, None)) => {
+                Ok((_, None, _)) => {
                     // Resource deleted outside of oxid
                     deleted_resources.push(resource.address.clone());
                 }
