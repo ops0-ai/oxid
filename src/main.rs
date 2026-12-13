@@ -1553,16 +1553,15 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         destination
                     );
                 }
-                // Create at new address, delete old
-                let mut moved = resource.clone();
-                moved.address = destination.clone();
-                moved.resource_name = dest_name;
-                moved.index_key = dest_index;
-                moved.id = uuid::Uuid::new_v4().to_string();
-                moved.updated_at = chrono::Utc::now().to_rfc3339();
-                backend.upsert_resource_checked(&moved, None).await?;
                 backend
-                    .delete_resource_checked(&ws.id, source, resource.version)
+                    .move_resource(
+                        &ws.id,
+                        source,
+                        destination,
+                        &dest_name,
+                        dest_index.as_deref(),
+                        resource.version,
+                    )
                     .await
             }
             .await;

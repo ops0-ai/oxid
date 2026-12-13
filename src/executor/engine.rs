@@ -633,13 +633,21 @@ impl ResourceEngine {
                 continue;
             };
             let mut moved = row.clone();
-            moved.id = uuid::Uuid::new_v4().to_string();
             moved.address = c.address.clone();
-            moved.index_key = c.index.as_ref().map(|i| i.to_string());
-            moved.updated_at = chrono::Utc::now().to_rfc3339();
-            moved.version = backend.upsert_resource_checked(&moved, None).await?;
-            backend
-                .delete_resource_checked(workspace_id, from, row.version)
+            moved.index_key = c.index.as_ref().map(|i| match i {
+                serde_json::Value::String(k) => k.clone(),
+                i => i.to_string(),
+            });
+            // One write: an interrupted move must not leave the object at both addresses.
+            moved.version = backend
+                .move_resource(
+                    workspace_id,
+                    from,
+                    &moved.address,
+                    &moved.resource_name,
+                    moved.index_key.as_deref(),
+                    row.version,
+                )
                 .await?;
             let _ = backend
                 .record_resource_history(workspace_id, &c.address, "move", None, None)

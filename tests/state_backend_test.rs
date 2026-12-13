@@ -221,6 +221,78 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     }
 }
 
+/// A move rewrites the row in place, in one version-checked write: never two rows (the
+/// object at both addresses) or none.
+async fn check_move(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let mut r = ResourceState::new(&ws, "null_resource", "x", "null_resource.x");
+    r.attributes_json = r#"{"id":"1"}"#.into();
+    let v = b.upsert_resource_checked(&r, None).await.unwrap();
+    b.record_resource_history(&ws, "null_resource.x", "create", None, None)
+        .await
+        .unwrap();
+    let taken = ResourceState::new(&ws, "null_resource", "y", "null_resource.y");
+    b.upsert_resource_checked(&taken, None).await.unwrap();
+    let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
+
+    // A stale version or a taken destination changes nothing.
+    let e = b
+        .move_resource(
+            &ws,
+            "null_resource.x",
+            "null_resource.x[0]",
+            "x",
+            Some("0"),
+            v + 1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
+    let e = b
+        .move_resource(&ws, "null_resource.x", "null_resource.y", "y", None, v)
+        .await
+        .unwrap_err();
+    assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
+    assert_eq!(
+        addresses(b, &ws).await,
+        ["null_resource.x", "null_resource.y"]
+    );
+
+    let moved = b
+        .move_resource(
+            &ws,
+            "null_resource.x",
+            "null_resource.x[0]",
+            "x",
+            Some("0"),
+            v,
+        )
+        .await
+        .unwrap();
+    assert!(moved > v);
+    assert_eq!(
+        addresses(b, &ws).await,
+        ["null_resource.x[0]", "null_resource.y"]
+    );
+    let got = b
+        .get_resource(&ws, "null_resource.x[0]")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((got.id, got.version), (r.id, moved));
+    assert_eq!(got.index_key.as_deref(), Some("0"));
+    assert_eq!(got.attributes_json, r#"{"id":"1"}"#);
+    let history = b
+        .get_resource_history(&ws, "null_resource.x[0]", 10)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        b.get_workspace(ws_name).await.unwrap().unwrap().serial,
+        serial0 + 1
+    );
+}
+
 async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
 
@@ -370,6 +442,11 @@ async fn sqlite() -> SqliteBackend {
 #[tokio::test]
 async fn sqlite_versions() {
     check_versions(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_move() {
+    check_move(&sqlite().await, "ws").await;
 }
 
 #[tokio::test]
@@ -713,6 +790,13 @@ mod pg {
     async fn pg_versions() {
         let t = pg_or_skip!();
         check_versions(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_move() {
+        let t = pg_or_skip!();
+        check_move(&t.backend().await, "ws").await;
         t.drop().await;
     }
 
