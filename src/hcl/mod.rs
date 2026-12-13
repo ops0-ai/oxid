@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 
 use crate::config::types::{Expression, Value, WorkspaceConfig};
 
-/// Parse all .tf and .tf.json files in a directory into a unified WorkspaceConfig.
-/// A single `.tf`/`.tf.json` file is loaded alone, with the `.tfvars` of its directory.
+/// Parse all .tf, .tf.json, .tofu and .tofu.json files in a directory into a unified
+/// WorkspaceConfig. A single config file is loaded alone, with the `.tfvars` of its directory.
 pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
     let mut workspace = WorkspaceConfig::default();
 
@@ -30,35 +30,16 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
         ),
     };
 
-    // Collect .tf files (native HCL)
-    let mut tf_files: Vec<std::path::PathBuf> = all_entries
-        .iter()
-        .filter(|p| p.extension().map(|e| e == "tf").unwrap_or(false))
-        .cloned()
-        .collect();
-    tf_files.sort();
-
-    // Collect .tf.json files
-    let mut tf_json_files: Vec<std::path::PathBuf> = all_entries
-        .iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".tf.json"))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    tf_json_files.sort();
+    let (tf_files, tf_json_files) = config_files(&all_entries);
 
     if tf_files.is_empty() && tf_json_files.is_empty() {
         anyhow::bail!(
-            "No .tf or .tf.json files found in directory: {}",
+            "No .tf, .tf.json, .tofu or .tofu.json files found in directory: {}",
             dir.display()
         );
     }
 
-    // Parse .tf files first, then .tf.json files (matches Terraform behavior)
+    // Parse native files first, then JSON files (matches Terraform behavior)
     for file in &tf_files {
         tracing::debug!("Parsing HCL file: {}", file.display());
         let content = std::fs::read_to_string(file)?;
@@ -86,6 +67,42 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
     apply_tfvars(&mut workspace, &values);
 
     Ok(workspace)
+}
+
+/// Whether `name` is a configuration file: `.tf`, `.tofu`, `.tf.json` or `.tofu.json`.
+pub fn is_config_file(name: &str) -> bool {
+    [".tf", ".tofu", ".tf.json", ".tofu.json"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+/// The native-syntax and JSON config files among `entries`, each sorted. As in OpenTofu, `x.tofu`
+/// replaces `x.tf` and `x.tofu.json` replaces `x.tf.json` (only the same syntax: `x.tofu` beside
+/// `x.tf.json` loads both).
+fn config_files(entries: &[std::path::PathBuf]) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let name = |p: &std::path::PathBuf| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let names: std::collections::HashSet<String> = entries.iter().map(name).collect();
+    let pick = |tf_ext: &str, tofu_ext: &str| {
+        let mut files: Vec<std::path::PathBuf> = entries
+            .iter()
+            .filter(|p| {
+                let n = name(p);
+                match n.strip_suffix(tf_ext) {
+                    Some(stem) => !names.contains(&format!("{stem}{tofu_ext}")),
+                    None => n.ends_with(tofu_ext),
+                }
+            })
+            .cloned()
+            .collect();
+        files.sort();
+        files
+    };
+    (pick(".tf", ".tofu"), pick(".tf.json", ".tofu.json"))
 }
 
 /// The variable files Terraform loads automatically, in precedence order (lowest first).

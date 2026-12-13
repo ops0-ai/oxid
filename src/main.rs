@@ -41,7 +41,7 @@ use state::sqlite::SqliteBackend;
 #[derive(Parser)]
 #[command(name = "oxid", version, about, long_about = None)]
 struct Cli {
-    /// Configuration directory, or a single .tf, .tf.json or oxid .yaml file
+    /// Configuration directory, or a single .tf, .tf.json, .tofu, .tofu.json or oxid .yaml file
     #[arg(short, long, default_value = ".", global = true)]
     config: String,
 

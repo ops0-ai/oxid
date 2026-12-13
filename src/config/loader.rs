@@ -11,7 +11,7 @@ pub enum ConfigMode {
     Yaml,
 }
 
-/// HCL when the path has .tf or .tf.json files (other files, such as a stray .yaml, are not
+/// HCL when the path has .tf, .tf.json, .tofu or .tofu.json files (other files, such as a stray .yaml, are not
 /// read, as in Terraform); otherwise YAML.
 pub fn detect_mode(path: &Path) -> ConfigMode {
     match has_tf_files(path) {
@@ -92,17 +92,17 @@ fn load_any(path: &Path) -> Result<WorkspaceConfig> {
 }
 
 fn has_tf_files(path: &Path) -> bool {
+    let is_config = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::hcl::is_config_file)
+    };
     if path.is_file() {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        return path.extension().map(|e| e == "tf").unwrap_or(false) || name.ends_with(".tf.json");
+        return is_config(path);
     }
     if path.is_dir() {
         if let Ok(entries) = std::fs::read_dir(path) {
-            return entries.filter_map(|e| e.ok()).any(|e| {
-                let p = e.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                p.extension().map(|ext| ext == "tf").unwrap_or(false) || name.ends_with(".tf.json")
-            });
+            return entries.filter_map(|e| e.ok()).any(|e| is_config(&e.path()));
         }
     }
     false

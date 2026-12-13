@@ -611,3 +611,43 @@ fn module_blocks_fail_at_load() {
         "{e:#}"
     );
 }
+
+// ─── .tofu files (OpenTofu 1.8+) ──────────────────────────────────────────────
+
+/// `x.tofu` replaces `x.tf` and `x.tofu.json` replaces `x.tf.json`; a `.tofu` file alone is
+/// loaded; a `.tofu` beside a `.tf.json` of the same stem does not replace it (OpenTofu 1.11.5).
+#[test]
+fn test_tofu_files_loaded_and_override_tf() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |n: &str, s: &str| std::fs::write(dir.path().join(n), s).unwrap();
+    write("x.tf", r#"output "a" { value = "tf" }"#);
+    write("x.tofu", r#"output "a" { value = "tofu" }"#);
+    write("y.tf.json", r#"{"output":{"b":{"value":"tfjson"}}}"#);
+    write("y.tofu.json", r#"{"output":{"b":{"value":"tofujson"}}}"#);
+    write("main.tofu", r#"resource "null_resource" "only_tofu" {}"#);
+    write("z.tf.json", r#"{"output":{"c":{"value":"zjson"}}}"#);
+    write("z.tofu", r#"output "d" { value = "ztofu" }"#);
+
+    assert_eq!(detect_mode(dir.path()), ConfigMode::Hcl);
+    let ws = load_workspace(dir.path()).unwrap();
+    let mut outs: Vec<(String, String)> = ws
+        .outputs
+        .iter()
+        .map(|o| (o.name.clone(), format!("{:?}", o.value)))
+        .collect();
+    outs.sort();
+    let names: Vec<&str> = outs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c", "d"], "{outs:?}");
+    assert!(outs[0].1.contains("\"tofu\""), "{outs:?}");
+    assert!(outs[1].1.contains("\"tofujson\""), "{outs:?}");
+    assert_eq!(ws.resources.len(), 1);
+    assert_eq!(ws.resources[0].name, "only_tofu");
+
+    // A directory with only .tofu files is a config directory; a single .tofu file loads.
+    let only = tempfile::tempdir().unwrap();
+    std::fs::write(only.path().join("main.tofu"), r#"output "o" { value = 1 }"#).unwrap();
+    assert_eq!(detect_mode(only.path()), ConfigMode::Hcl);
+    assert_eq!(load_workspace(only.path()).unwrap().outputs.len(), 1);
+    let single = load_workspace(&only.path().join("main.tofu")).unwrap();
+    assert_eq!(single.outputs.len(), 1);
+}
