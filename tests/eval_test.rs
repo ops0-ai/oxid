@@ -856,6 +856,14 @@ fn terraform_functions_used_in_validations() {
         (r#"var.x != null && length(var.x) > 0"#, json!(false)),
         (r#"false && tonumber("x") == 1"#, json!(false)),
         (r#"true || tonumber("x") == 1"#, json!(true)),
+        // null operands and bool sets, as `tofu console` 1.11.5 gives them
+        (r#"toset([true, false, true])"#, json!([false, true])),
+        (r#"alltrue([null])"#, json!(false)),
+        (r#"anytrue([true, null])"#, json!(true)),
+        (r#"null || true"#, json!(true)),
+        (r#"true || null"#, json!(true)),
+        (r#"null && true"#, json!(false)),
+        (r#"true && null"#, json!(false)),
     ] {
         assert_eq!(eval_one(expr).unwrap(), want, "{expr}");
     }
@@ -866,6 +874,11 @@ fn terraform_functions_used_in_validations() {
         (r#"min()"#, "at least one"),
         (r#"sum([])"#, "empty"),
         (r#"true && tonumber("x") == 1"#, "cannot convert"),
+        // a short-circuited right side must still be a bool
+        (r#"true || 1"#, "expected a bool"),
+        (r#"false && "x""#, "expected a bool"),
+        (r#"null || false"#, "must not be null"),
+        (r#"alltrue([1])"#, "expected a bool"),
         // can() catches runtime errors only, not mistakes in the configuration
         (r#"can(regexx("a", "b"))"#, "regexx()"),
     ] {
