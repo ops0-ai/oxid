@@ -59,7 +59,7 @@ Oxid 0.5 makes state a real database, checks everything it downloads, refuses to
 - Provider aliases: each `(source, alias)` gets its own provider process and configuration.
 - Unknown values ("known after apply") are kept distinct from null through evaluation, plan output and provider calls.
 - Functions `regex`, `regexall`, `contains`, `alltrue`, `anytrue`, `startswith`, `endswith`, `strcontains`, `min`, `max`, `substr`, `one` and `sum`, with Terraform's results, so validations such as `can(regex(...))` and `contains([...], var.x)` work.
-- `||` and `&&` short-circuit, as in Terraform 1.12+ and OpenTofu 1.11: `var.x == null || length(var.x) > 0` no longer fails when `var.x` is null. A skipped right operand must still be a bool (`true || 1` is an error); `null || true` is true and `x && null` false; `alltrue` and `anytrue` take null as false; `toset` sorts bools (`[false, true]`) and puts null last (`[false, true, null]`).
+- `||` and `&&` short-circuit, as in Terraform 1.12+ and OpenTofu 1.11: `var.x == null || length(var.x) > 0` no longer fails when `var.x` is null. A skipped right operand must still be a bool (`true || 1` is an error); `null || true` is true and `x && null` false; `alltrue` and `anytrue` take null as false; `toset` sorts bools (`[false, true]`) and puts null last (`[false, true, null]`); `toset` and `tolist` convert mixed strings, numbers and bools to strings (`toset(["b", 1, null])` is `["1", "b", null]`).
 - `locals` are evaluated; indexed, keyed and splat references (`x[0].id`, `x["k"].id`, `x[*].id`) work.
 - Plans send Terraform's proposed new state, which removes perpetual diffs on computed attributes and empty blocks.
 - Config values are converted to the provider schema's types.

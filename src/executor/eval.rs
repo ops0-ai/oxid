@@ -1150,6 +1150,33 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
     out
 }
 
+/// Elements of a list or set have one type: mixed strings, numbers and bools become
+/// strings, as in OpenTofu (`toset(["b", 1])` is `["1", "b"]`).
+fn unify(items: &[Json]) -> Result<Vec<Json>> {
+    let kinds: HashSet<&str> = items
+        .iter()
+        .filter(|v| !v.is_null())
+        .map(type_name)
+        .collect();
+    let scalar = kinds
+        .iter()
+        .all(|k| matches!(*k, "string" | "number" | "bool"));
+    if kinds.len() < 2 || !scalar {
+        return Ok(items.to_vec());
+    }
+    if !kinds.contains("string") {
+        bail!("cannot convert a tuple of numbers and bools to a list or set of any single type");
+    }
+    Ok(items
+        .iter()
+        .map(|v| match v {
+            Json::Number(n) => Json::String(n.to_string()),
+            Json::Bool(b) => Json::String(b.to_string()),
+            other => other.clone(),
+        })
+        .collect())
+}
+
 /// A set's elements in Terraform's order: duplicates dropped, strings and numbers sorted.
 // shortcut: sets of other element types keep their given order (Terraform orders them by
 // hash); sort them too if a provider or plan diff ever depends on it.
@@ -1220,8 +1247,8 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null => Json::Null,
-                Json::Array(items) if name == "toset" => Json::Array(set_elements(items)),
-                Json::Array(items) => Json::Array(items.clone()),
+                Json::Array(items) if name == "toset" => Json::Array(set_elements(&unify(items)?)),
+                Json::Array(items) => Json::Array(unify(items)?),
                 other => bail!("cannot convert {} to a list or set", type_name(other)),
             }
         }
