@@ -828,6 +828,7 @@ fn redacted_plan(
         if out.sensitive {
             if let Some(o) = v["outputs"][i].as_object_mut() {
                 o.remove("value");
+                o.remove("prior");
             }
         }
     }
@@ -920,7 +921,14 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     output::formatter::print_resource_plan(&plan, &[]);
 
     if !plan.has_changes() {
-        println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
+        // Output changes alone are saved below (the plan listed them).
+        if plan
+            .outputs
+            .iter()
+            .all(|o| o.action == executor::engine::ResourceAction::NoOp)
+        {
+            println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
+        }
         engine.shutdown().await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 

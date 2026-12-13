@@ -1642,3 +1642,214 @@ resource "null_resource" "s" {{ triggers = {{ v = var.secret, w = "plain" }} }}
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
 }
+
+/// An untyped secret, as `jsondecode` and `flatten` see it.
+const UNTYPED_SECRET: &str = r#"
+variable "secret" {
+  sensitive = true
+  default   = "s3cr3tz"
+}
+locals {
+  parts = ["{\"", var.secret, "\": \"v\"}"]
+  m     = jsondecode(join("", local.parts))
+  lst   = [var.secret, "plain"]
+  obj   = { pw = var.secret, name = "n" }
+  users = [{ name = "alice", pw = var.secret }, { name = "bob", pw = "x" }]
+  umap  = { a = { name = "alice", pw = var.secret }, b = { name = "bob", pw = "x" } }
+}
+"#;
+
+/// A function given a value holding a secret marks its whole result unless it keeps
+/// elements apart (`concat`, `flatten`, `values`, `lookup`, `element`), as in OpenTofu: keys,
+/// lengths and `for_each` over such a result are refused, while plain elements stay plain.
+#[test]
+fn functions_over_secrets_mark_their_result() {
+    let dir = project(NULL_ONLY);
+    ok(oxid(dir.path(), &["init"]));
+    let write = |body: &str| {
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!("{NULL_ONLY}{UNTYPED_SECRET}{body}\n"),
+        )
+        .unwrap();
+    };
+    for (body, error) in [
+        (
+            r#"output "o" { value = [for k, v in local.m : upper(k)] }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"output "o" { value = length(join("", local.lst)) }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"output "o" { value = keys(local.m) }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"output "o" { value = element(local.lst, 0) }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"output "o" { value = lookup(local.obj, "pw") }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"output "o" { value = flatten([local.lst])[0] }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"output "o" { value = values(local.obj)[1] }"#,
+            "Output refers to sensitive values",
+        ),
+        (
+            r#"resource "null_resource" "x" { for_each = local.m }"#,
+            "Invalid for_each argument",
+        ),
+    ] {
+        write(body);
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(!o.status.success() && t.contains(error), "{body}: {t}");
+        assert!(!t.to_lowercase().contains("s3cr3tz"), "{body}: {t}");
+    }
+    for (body, shown) in [
+        (
+            r#"output "o" { value = element(local.lst, 1) }"#,
+            "\"plain\"",
+        ),
+        (
+            r#"output "o" { value = lookup(local.obj, "name") }"#,
+            "\"n\"",
+        ),
+        (
+            r#"output "o" { value = flatten([local.lst])[1] }"#,
+            "\"plain\"",
+        ),
+        (
+            r#"output "o" { value = concat(local.lst, ["a"])[2] }"#,
+            "\"a\"",
+        ),
+        (r#"output "o" { value = length(local.lst) }"#, "2"),
+    ] {
+        write(body);
+        let plan = ok(oxid(dir.path(), &["plan"]));
+        assert!(plan.contains(&format!("+ o = {shown}")), "{body}: {plan}");
+    }
+    for collection in [
+        "flatten([local.users])",
+        "concat(local.users, [])",
+        "values(local.umap)",
+        "tolist(local.users)",
+    ] {
+        write(&format!(
+            r#"resource "null_resource" "x" {{ for_each = {{ for u in {collection} : u.name => u.pw }} }}"#
+        ));
+        let plan = ok(oxid(dir.path(), &["plan"]));
+        assert!(plan.contains("Plan: 2 to add"), "{collection}: {plan}");
+        assert!(!plan.contains("s3cr3tz"), "{collection}: {plan}");
+    }
+}
+
+/// A refused `for_each` key is never shown, not even in the debug log.
+#[test]
+fn refused_for_each_keys_are_not_logged() {
+    let dir = project(NULL_ONLY);
+    ok(oxid(dir.path(), &["init"]));
+    for for_each in ["toset([var.secret])", "var.secret"] {
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!(
+                "{NULL_ONLY}{UNTYPED_SECRET}resource \"null_resource\" \"x\" {{ for_each = {for_each} }}\n"
+            ),
+        )
+        .unwrap();
+        let o = oxid(dir.path(), &["-v", "plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Invalid for_each argument"),
+            "{for_each}: {t}"
+        );
+        assert!(!t.contains("s3cr3tz"), "{for_each}: {t}");
+    }
+}
+
+/// Plans list only outputs that change, as OpenTofu does: `+` added, `~` changed, `-`
+/// removed, sensitive ones masked. A plan right after apply has no changes.
+#[test]
+fn plans_show_only_changed_outputs() {
+    let config = |outputs: &str| {
+        format!(
+            r#"{NULL_ONLY}{SECRET_VAR}
+resource "null_resource" "r" {{}}
+{outputs}
+"#
+        )
+    };
+    let dir = project(&config(
+        r#"output "a" { value = "one" }
+output "b" { value = "keep" }
+output "c" { value = "gone" }
+output "s" {
+  value     = var.secret
+  sensitive = true
+}"#,
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes."), "{plan}");
+    assert!(!plan.contains("Changes to Outputs"), "{plan}");
+
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config(
+            r#"resource "null_resource" "n" {}
+output "a" { value = "two" }
+output "b" { value = "keep" }
+output "d" { value = "new" }
+output "u" { value = null_resource.n.id }
+output "s" {
+  value     = "${var.secret}x"
+  sensitive = true
+}"#,
+        ),
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    for line in [
+        "~ a = \"one\" -> \"two\"",
+        "- c = \"gone\" -> null",
+        "+ d = \"new\"",
+        "~ s = (sensitive value)",
+        "+ u = (known after apply)",
+    ] {
+        assert!(plan.contains(line), "{line}: {plan}");
+    }
+    assert!(!plan.contains(" b ") && !plan.contains("hunter2"), "{plan}");
+
+    // Output changes alone: no resource changes, a note that apply saves them.
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config(
+            r#"output "a" { value = "two" }
+output "b" { value = "keep" }
+output "c" { value = "gone" }
+output "s" {
+  value     = var.secret
+  sensitive = true
+}"#,
+        ),
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("~ a = \"one\" -> \"two\""), "{plan}");
+    assert!(!plan.contains("No changes"), "{plan}");
+    assert!(plan.contains("save these new output values"), "{plan}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("No changes.") && !plan.contains("Changes to Outputs"),
+        "{plan}"
+    );
+}
