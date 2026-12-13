@@ -66,6 +66,7 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
         &tfstate
             .replace("eyJhIjoxfQ==", "eyJhIjoyfQ==")
             .replace("\"schema_version\":1", "\"schema_version\":2"),
+        None,
     )
     .await
     .unwrap();
@@ -116,7 +117,7 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
         .unwrap();
     assert_eq!(a.index_key.as_deref(), Some("a"));
     // Syncing the same state finds every row where it is: nothing removed or added.
-    let synced = b.sync_tfstate(&ws, tfstate).await.unwrap();
+    let synced = b.sync_tfstate(&ws, tfstate, None).await.unwrap();
     assert_eq!((synced.added, synced.removed), (0, 0));
     assert_eq!(addresses(b, &ws).await, want);
 }
@@ -441,6 +442,10 @@ async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
     assert!(csv.starts_with("resource_type,address\n"), "{csv}");
     let table = execute_query(b, sql, QueryFormat::Table).await.unwrap();
     assert!(table.starts_with("RESOURCE_TYPE | ADDRESS"), "{table}");
+    // Columns sharing a name are all kept, the later ones renamed.
+    let sql = "SELECT 1 AS b, 2 AS b_2, 3 AS b";
+    let csv = execute_query(b, sql, QueryFormat::Csv).await.unwrap();
+    assert_eq!(csv, "b,b_2,b_3\n1,2,3\n");
     let none = "SELECT address FROM resources WHERE address = 'none'";
     assert_eq!(
         execute_query(b, none, QueryFormat::Json).await.unwrap(),
@@ -573,7 +578,7 @@ async fn sqlite_upgrades_v044_in_place() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 4);
+    assert_eq!(rows[0]["v"], 5);
 }
 
 /// A database at migration 2 (v0.5 before provider private data).
@@ -655,8 +660,17 @@ VALUES ('r1', 'w1', 'null_resource', 'x', 'managed', 'a', 'null_resource.x[a]', 
 INSERT INTO resource_history (id, workspace_id, address, action, captured_at)
     VALUES ('h1', 'w1', 'null_resource.x[a]', 'import', 't');
 INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id, operation)
-    VALUES ('null_resource.x[a]', 'w1', 't', 'me', 'l1', 'apply')
+    VALUES ('null_resource.x[a]', 'w1', 't', 'me', 'l1', 'apply');
+INSERT INTO runs (id, workspace_id, started_at, status, operation)
+    VALUES ('run1', 'w1', 't', 'succeeded', 'apply');
+INSERT INTO run_resources (run_id, resource_address, action, status)
+VALUES ('run1', 'a', '+', 'succeeded'), ('run1', 'b', '~', 'succeeded'),
+       ('run1', 'c', '-', 'succeeded'), ('run1', 'd', '-/+', 'succeeded'),
+       ('run1', 'e', '<=', 'succeeded'), ('run1', 'f', 'create', 'succeeded')
 ";
+
+/// `run_resources.action` of `PRE_V4_ROWS` after migration 5 (symbols become words).
+const V5_RUN_ACTIONS: &str = "create,update,delete,replace,read,create";
 
 const V4_ADDRESSES: [&str; 4] = [
     "data.null_data_source.d",
@@ -704,10 +718,16 @@ async fn sqlite_v4_rewrites_imported_addresses() {
         "null_resource.x[\"a\"]"
     );
     assert_eq!(
+        row("SELECT group_concat(action) AS a FROM (SELECT action FROM run_resources ORDER BY resource_address)")
+            .await
+            .unwrap()[0]["a"],
+        V5_RUN_ACTIONS
+    );
+    assert_eq!(
         row("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap()[0]["v"],
-        4
+        5
     );
 }
 
@@ -884,7 +904,7 @@ mod pg {
             .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap();
-        assert_eq!(rows[0]["v"], 4);
+        assert_eq!(rows[0]["v"], 5);
         pool.close().await;
         t.drop().await;
     }
@@ -944,8 +964,13 @@ mod pg {
             "null_resource.x[\"a\"]"
         );
         assert_eq!(
+            one("SELECT string_agg(action, ',' ORDER BY resource_address) FROM run_resources")
+                .await,
+            V5_RUN_ACTIONS
+        );
+        assert_eq!(
             one("SELECT MAX(version)::text FROM schema_migrations").await,
-            "4"
+            "5"
         );
         pool.close().await;
         t.drop().await;

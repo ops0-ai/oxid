@@ -42,7 +42,7 @@ use state::sqlite::SqliteBackend;
 #[command(name = "oxid", version, about, long_about = None)]
 struct Cli {
     /// Configuration directory, or a single .tf, .tf.json or oxid .yaml file
-    #[arg(short, long, default_value = ".")]
+    #[arg(short, long, default_value = ".", global = true)]
     config: String,
 
     /// Enable verbose logging
@@ -54,11 +54,11 @@ struct Cli {
     log_file: Option<String>,
 
     /// Working directory for .oxid state and cache
-    #[arg(short, long, default_value = ".oxid")]
+    #[arg(short, long, default_value = ".oxid", global = true)]
     working_dir: String,
 
     /// Maximum parallelism for resource operations
-    #[arg(short, long, default_value = "10")]
+    #[arg(short, long, default_value = "10", global = true)]
     parallelism: usize,
 
     #[command(subcommand)]
@@ -318,6 +318,10 @@ enum WorkspaceCommands {
     Delete {
         /// Workspace name
         name: String,
+
+        /// Delete it even if it still tracks resources (they are forgotten, not destroyed)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -334,6 +338,7 @@ async fn main() -> Result<()> {
         "auto-approve",
         "destroy",
         "detailed-exitcode",
+        "force",
         "json",
         "out",
         "parallelism",
@@ -342,7 +347,13 @@ async fn main() -> Result<()> {
         "target",
         "upgrade",
     ];
+    // Arguments after `--` are values, left as they are.
+    let mut after_dashes = false;
     let cli = Cli::parse_from(std::env::args_os().map(|a| {
+        after_dashes |= a == "--";
+        if after_dashes {
+            return a;
+        }
         let s = a.to_string_lossy();
         let name = s.strip_prefix('-').filter(|r| !r.starts_with('-'));
         match name.and_then(|n| n.split('=').next()) {
@@ -549,9 +560,28 @@ async fn selected_workspace(
     }
 }
 
+/// The sensitive values of every resource in the workspace: any attribute showing one is
+/// masked wherever state or history is shown.
+async fn state_secrets(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+) -> Result<executor::engine::Secrets> {
+    let mut hidden = Vec::new();
+    for r in backend
+        .list_resources(workspace_id, &ResourceFilter::default())
+        .await?
+    {
+        if let Ok(state) = serde_json::from_str(&r.attributes_json) {
+            executor::engine::masked_strings(&r.sensitive_attrs, &state, &mut hidden);
+        }
+    }
+    executor::engine::Secrets::new(&hidden)
+}
+
 /// Providers the configuration needs, by local name: (source, version constraint), merging
 /// `provider` blocks (source defaults to hashicorp/<name>) with `required_providers`, which
-/// takes precedence (the correct source for non-hashicorp providers).
+/// takes precedence (the correct source for non-hashicorp providers), and, as in OpenTofu,
+/// those only implied by resource and data source types (`null_resource`: hashicorp/null).
 fn configured_providers(
     workspace: &config::types::WorkspaceConfig,
 ) -> std::collections::BTreeMap<String, (String, Option<String>)> {
@@ -569,6 +599,13 @@ fn configured_providers(
                 name.clone(),
                 (req.source.clone(), req.version.clone().or(existing_version)),
             );
+        }
+    }
+    for r in workspace.resources.iter().chain(&workspace.data_sources) {
+        let name = dag::resource_graph::provider_local_name(r);
+        // `terraform` is built in (terraform_data), not a registry provider.
+        if name != "terraform" && !providers.contains_key(name) {
+            providers.insert(name.to_string(), (format!("hashicorp/{name}"), None));
         }
     }
     providers
@@ -1013,7 +1050,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .all(|o| o.action == executor::engine::ResourceAction::NoOp)
         {
             println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
-        } else if !auto_approve && !confirm_apply()? {
+        } else if !auto_approve && !confirm_apply(&ws.name)? {
             engine.shutdown().await?;
             bail!("Apply cancelled.");
         }
@@ -1034,7 +1071,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         return Ok(());
     }
 
-    if !auto_approve && !confirm_apply()? {
+    if !auto_approve && !confirm_apply(&ws.name)? {
         engine.shutdown().await?;
         bail!("Apply cancelled.");
     }
@@ -1139,10 +1176,19 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     Ok(())
 }
 
+/// ` in workspace "<name>"` for prompts, unless it is the default workspace (as in OpenTofu).
+fn in_workspace(name: &str) -> String {
+    match name {
+        DEFAULT_WORKSPACE => String::new(),
+        _ => format!(" in workspace \"{name}\""),
+    }
+}
+
 /// Asks to apply the plan shown; only `yes` is accepted.
-fn confirm_apply() -> Result<bool> {
+fn confirm_apply(workspace: &str) -> Result<bool> {
     println!(
-        "\nDo you want to perform these actions? Only '{}' will be accepted.",
+        "\nDo you want to perform these actions{}? Only '{}' will be accepted.",
+        in_workspace(workspace),
         "yes".bold()
     );
     print!("  Enter a value: ");
@@ -1297,9 +1343,10 @@ async fn store_outputs(
     // Every output is attempted; failures to store are reported together.
     let mut unstored = Vec::new();
     for output in outputs {
+        // Preconditions first, as in OpenTofu: they guard the value.
+        executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
         let value = executor::engine::eval_expression(&output.value, &eval_ctx)
             .with_context(|| format!("output \"{}\"", output.name))?;
-        executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
         if executor::unknown::contains_unknown(&value) {
             bail!(
                 "output \"{}\" is still unknown after apply (it references something that was not created or read)",
@@ -1403,7 +1450,20 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
         }
     };
 
-    let result = backend.sync_tfstate(&ws.id, &state_json).await?;
+    // A run, as apply records, so the history rows of this sync share its id.
+    let run_id = backend.start_run(&ws.id, "sync", 0).await?;
+    let synced = backend
+        .sync_tfstate(&ws.id, &state_json, Some(&run_id))
+        .await;
+    let (status, succeeded) = match &synced {
+        Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
+        Err(_) => ("failed", 0),
+    };
+    let completed = backend
+        .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()))
+        .await;
+    let result = synced?;
+    completed?;
 
     tracing::info!(
         event = "sync.complete",
@@ -1471,12 +1531,13 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
 
     if !auto_approve {
         println!(
-            "\nDo you really want to destroy {}? Only '{}' will be accepted.",
+            "\nDo you really want to destroy {}{}? Only '{}' will be accepted.",
             if targets.is_empty() {
                 "all resources"
             } else {
                 "these resources"
             },
+            in_workspace(&ws.name),
             "yes".bold()
         );
         print!("  Enter a value: ");
@@ -1484,9 +1545,9 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
         std::io::stdout().flush()?;
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
+        // Anything else fails the command, exit 1 as in OpenTofu (and as apply does).
         if input.trim() != "yes" {
-            println!("\n{}", "Destroy cancelled.".yellow());
-            return Ok(());
+            bail!("Destroy cancelled.");
         }
     }
 
@@ -1600,16 +1661,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 .await?
                 .context(format!("Resource '{}' not found in state.", address))?;
             // Attributes showing a sensitive value of any resource are masked too, as in plans.
-            let mut hidden = Vec::new();
-            for r in backend
-                .list_resources(&ws.id, &ResourceFilter::default())
-                .await?
-            {
-                if let Ok(state) = serde_json::from_str(&r.attributes_json) {
-                    executor::engine::masked_strings(&r.sensitive_attrs, &state, &mut hidden);
-                }
-            }
-            let hidden = executor::engine::Secrets::new(&hidden)?;
+            let hidden = state_secrets(&*backend, &ws.id).await?;
             if let Ok(serde_json::Value::Object(attrs)) =
                 serde_json::from_str(&resource.attributes_json)
             {
@@ -1961,7 +2013,10 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                 bail!("Workspace '{}' already exists.", name);
             }
             backend.create_workspace(name).await?;
-            output::formatter::print_success(&format!("Created workspace '{}'.", name));
+            std::fs::write(format!("{}/.workspace", cli.working_dir), name)?;
+            output::formatter::print_success(&format!(
+                "Created and switched to workspace \"{name}\"!"
+            ));
         }
 
         WorkspaceCommands::Select { name } => {
@@ -1975,7 +2030,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             output::formatter::print_success(&format!("Switched to workspace '{}'.", name));
         }
 
-        WorkspaceCommands::Delete { name } => {
+        WorkspaceCommands::Delete { name, force } => {
             if name == DEFAULT_WORKSPACE {
                 bail!("Cannot delete the default workspace.");
             }
@@ -1985,10 +2040,26 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                     name
                 );
             }
-            backend
+            let ws = backend
                 .get_workspace(name)
                 .await?
                 .context(format!("Workspace '{}' not found.", name))?;
+            // As in OpenTofu: deleting would forget these objects, leaving them unmanaged.
+            let rows = backend
+                .list_resources(&ws.id, &ResourceFilter::default())
+                .await?;
+            if !rows.is_empty() && !force {
+                let listed: Vec<String> =
+                    rows.iter().map(|r| format!("  - {}", r.address)).collect();
+                bail!(
+                    "Workspace is not empty\n\n\
+                     Workspace \"{name}\" is currently tracking the following resource instances:\n{}\n\n\
+                     Deleting this workspace would make oxid lose track of these objects, which \
+                     would then have to be deleted manually. Destroy them with oxid first, or use \
+                     -force to delete the workspace anyway and forget them.",
+                    listed.join("\n")
+                );
+            }
             backend.delete_workspace(name).await?;
             output::formatter::print_success(&format!("Deleted workspace '{}'.", name));
         }
@@ -2363,6 +2434,26 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
         .await?;
     let more = entries.len() > limit;
     entries.truncate(limit);
+
+    // Sensitive values are masked as `state show` masks them: by the resource's marks, and
+    // wherever a value of any resource's sensitive attribute shows. (Rows written from 0.5.0
+    // on are stored masked, so this also covers resources no longer in state.)
+    let marks = backend
+        .get_resource(&ws.id, address)
+        .await?
+        .map(|r| r.sensitive_attrs)
+        .unwrap_or_default();
+    let secrets = state_secrets(&*backend, &ws.id).await?;
+    for entry in &mut entries {
+        if let Some(attrs) = entry
+            .attributes_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+        {
+            let shown = executor::engine::history_masked(&attrs, &marks, &secrets);
+            entry.attributes_json = Some(serde_json::to_string(&shown)?);
+        }
+    }
 
     if entries.is_empty() {
         println!("\nNo history found for {}.", address.bold());
@@ -3068,11 +3159,26 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .await;
 
         let mut refreshed = 0;
+        let secrets = state_secrets(&*backend, &ws.id).await?;
         for (resource, read) in reads {
             match read {
                 Ok((stored_state, Some(cloud_state))) => {
                     // Compare stored state vs cloud state — read-only, don't update DB
-                    let changed_attrs = diff_attributes(&stored_state, &cloud_state);
+                    let mut changed_attrs = diff_attributes(&stored_state, &cloud_state);
+                    // Sensitive values are shown masked, as in `state show`.
+                    let marks = &resource.sensitive_attrs;
+                    for (attr, stored_val, cloud_val) in &mut changed_attrs {
+                        let masked = |state| {
+                            executor::engine::masked_at(state, attr, marks, &secrets)
+                                .map(|v| format_drift_value(&v))
+                        };
+                        if let Some(shown) = masked(&stored_state) {
+                            *stored_val = shown;
+                        }
+                        if let Some(shown) = masked(&cloud_state) {
+                            *cloud_val = shown;
+                        }
+                    }
                     if !changed_attrs.is_empty() {
                         attribute_drifts.push((resource.address.clone(), changed_attrs));
                     }

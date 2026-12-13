@@ -225,6 +225,7 @@ pub mod action {
     pub const CREATE: &str = "create";
     pub const UPDATE: &str = "update";
     pub const DELETE: &str = "delete";
+    pub const REPLACE: &str = "replace";
     pub const READ: &str = "read";
     pub const NOOP: &str = "no-op";
     pub const IMPORT: &str = "import";
