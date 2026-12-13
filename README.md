@@ -198,8 +198,9 @@ changes.
 
 Every change Oxid makes to a resource is recorded. Creates and updates keep the attributes
 after the change. A replace is recorded as two entries: a `replace-destroy` (shown as
-`-/+ replace`) and an `update` with the new object. Deletes and imports are recorded too, and
-`state mv` carries a resource's history to its new address.
+`-/+ replace`) and a `replace-create` with the new object (shown as `+  replace`). Deletes,
+imports and syncs are recorded too, and `state mv` carries a resource's history to its new
+address. Sensitive values are stored and shown as `(sensitive value)`, as in `state show`.
 
 ```bash
 $ oxid history time_sleep.wait
@@ -224,7 +225,8 @@ $ oxid history time_sleep.wait
 
 For resources that have them, it also prints `tags` and common sizing attributes
 (`instance_type`, `cidr_block`, `desired_size`, ...) and the tag and size changes between
-entries. `-n` sets how many entries to show and `--json` prints the full records.
+entries. `-n` sets how many entries to show and `--json` prints the full records (sensitive
+values masked).
 
 Query history with SQL:
 
@@ -311,7 +313,7 @@ oxid state unlock <address>            # release a lock left by a crashed run
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import resource <address> <id>    # import one existing resource by its provider ID
-oxid query "SQL"                       # query state with SQL (--format table|json|csv)
+oxid query "SQL"                       # query state with SQL (--format table|json|csv; raw values)
 oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
@@ -323,10 +325,16 @@ oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
 oxid providers                         # required providers, source and locked version
 oxid workspace new|select|list|delete  # workspaces; the selected one applies to other commands
+                                       # (`new` switches to it; `delete -force` if it has resources)
 oxid validate                          # validate configuration
 ```
 
 Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`.
+The global options `-c`, `-w` and `-p`/`-parallelism=N` go before or after the subcommand.
+
+`oxid query` returns what is stored, unmasked: `resources.attributes_json` holds sensitive
+values in plain text, as Terraform state does. Columns sharing a name are kept, the later ones
+renamed `name_2`, `name_3`, ... in every format.
 
 Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
 `workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
