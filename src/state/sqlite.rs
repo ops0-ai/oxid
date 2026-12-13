@@ -581,6 +581,54 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
+    async fn move_resource(
+        &self,
+        workspace_id: &str,
+        from: &str,
+        to: &str,
+        resource_name: &str,
+        index_key: Option<&str>,
+        expected_version: i64,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(actual) = resource_version(&tx, workspace_id, to)? {
+            return Err(StateError::StaleResource {
+                address: to.to_string(),
+                expected: None,
+                actual: Some(actual),
+            }
+            .into());
+        }
+        // A new version above the serial: versions never repeat for an address.
+        let version: Option<i64> = tx
+            .query_row(
+                "UPDATE resources SET address = ?1, resource_name = ?2, index_key = ?3, updated_at = ?4,
+                    version = COALESCE((SELECT serial FROM workspaces WHERE id = ?5), 0) + 1
+                 WHERE workspace_id = ?5 AND address = ?6 AND version = ?7
+                 RETURNING version",
+                params![to, resource_name, index_key, Self::now(), workspace_id, from, expected_version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(version) = version else {
+            let actual = resource_version(&tx, workspace_id, from)?;
+            return Err(StateError::StaleResource {
+                address: from.to_string(),
+                expected: Some(expected_version),
+                actual,
+            }
+            .into());
+        };
+        tx.execute(
+            "UPDATE resource_history SET address = ?1 WHERE workspace_id = ?2 AND address = ?3",
+            params![to, workspace_id, from],
+        )?;
+        bump_serial(&tx, workspace_id)?;
+        tx.commit()?;
+        Ok(version)
+    }
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     async fn set_output(

@@ -319,7 +319,7 @@ fn print_resource_change(change: &PlannedChange) {
                 let display_val = if change.sensitive_attrs.iter().any(|k| k == key) {
                     "(sensitive value)".to_string()
                 } else {
-                    format_value_short(&obj[key.as_str()])
+                    format_value(&obj[key.as_str()], '-')
                 };
                 let line = format!(
                     "      - {:<width$} = {} -> null",
@@ -373,6 +373,11 @@ fn format_change(old: &serde_json::Value, new: &serde_json::Value) -> String {
 
 /// Format a JSON value for short inline display.
 fn format_value_short(value: &serde_json::Value) -> String {
+    format_value(value, '+')
+}
+
+/// [`format_value_short`], with `sign` before the entries of a map (`-` for what is destroyed).
+fn format_value(value: &serde_json::Value, sign: char) -> String {
     if is_unknown(value) {
         return "(known after apply)".dimmed().to_string();
     }
@@ -405,9 +410,9 @@ fn format_value_short(value: &serde_json::Value) -> String {
                 lines.push("{".to_string());
                 for (k, v) in obj {
                     lines.push(format!(
-                        "          + {:<width$} = {}",
+                        "          {sign} {:<width$} = {}",
                         format!("\"{}\"", k),
-                        format_value_short(v),
+                        format_value(v, sign),
                         width = max_key_len + 2,
                     ));
                 }

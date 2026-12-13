@@ -135,3 +135,23 @@ fn test_extract_errors_none() {
     let errors = extract_errors(&lines);
     assert!(errors.is_empty());
 }
+
+/// A value shows a secret when it equals it or, for secrets of 4+ characters, contains it,
+/// at any depth; matched against thousands of secrets at once.
+#[test]
+fn secrets_match_exactly_or_contained() {
+    use oxid::executor::engine::{reveals, Secrets};
+    use serde_json::json;
+    let mut list: Vec<String> = (0..5000).map(|i| format!("pw-{i:05}-x")).collect();
+    list.push("abc".into());
+    let secrets = Secrets::new(&list).unwrap();
+    assert!(reveals(&json!("abc"), &secrets));
+    assert!(
+        !reveals(&json!("xabcx"), &secrets),
+        "short secrets match whole values only"
+    );
+    assert!(reveals(&json!("user:pw-04999-x@host"), &secrets));
+    assert!(reveals(&json!({"a": [1, {"b": "pw-00000-x"}]}), &secrets));
+    assert!(!reveals(&json!({"a": ["pw-0000", 4, null]}), &secrets));
+    assert!(!reveals(&json!("abc"), &Secrets::new(&[]).unwrap()));
+}

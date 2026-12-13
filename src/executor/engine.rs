@@ -211,6 +211,7 @@ fn format_elapsed(secs: u64) -> String {
 pub struct ResourceEngine {
     provider_manager: Arc<ProviderManager>,
     parallelism: usize,
+    mask_unchanged: bool,
 }
 
 impl ResourceEngine {
@@ -218,7 +219,15 @@ impl ResourceEngine {
         Self {
             provider_manager,
             parallelism,
+            mask_unchanged: true,
         }
+    }
+
+    /// Whether plans work out the masked attributes of unchanged resources (default: yes).
+    /// Turn off when only the changes are shown: masking is the costly part of a large plan.
+    pub fn mask_unchanged(mut self, yes: bool) -> Self {
+        self.mask_unchanged = yes;
+        self
     }
 
     /// Get a reference to the provider manager.
@@ -366,6 +375,7 @@ impl ResourceEngine {
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
         let secrets = sensitive_values(workspace, &var_defaults);
+        let secret_set = Secrets::new(&secrets)?;
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
                 changes.push(change);
@@ -392,7 +402,7 @@ impl ResourceEngine {
                         .with_scope(Arc::clone(&planner.scope));
                         let v = eval_expression(&out.value, &ctx)
                             .with_context(|| format!("in output \"{name}\""))?;
-                        sensitive |= reveals(&v, &secrets);
+                        sensitive |= reveals(&v, &secret_set);
                         value = Some(v).filter(|v| !contains_unknown(v));
                     }
                 }
@@ -474,8 +484,42 @@ impl ResourceEngine {
                 masked_strings(&c.schema_sensitive, state, &mut hidden);
             }
         }
+        // A removed resource's stored marks stand in for its configuration (the sensitive
+        // variable it showed may be gone too): its masked values are secrets.
+        for row in &orphans {
+            let stored = &planner.prior_states[&row.address];
+            masked_strings(&stored.sensitive_attrs, &stored.state, &mut hidden);
+        }
+        let hidden = Secrets::new(&hidden)?;
         for change in &mut changes {
-            change.sensitive_attrs = sensitive_attrs(change, &hidden);
+            // Unchanged resources are only shown (so masked) in plan files and JSON plans.
+            if change.action == ResourceAction::NoOp
+                && change.moved_from.is_none()
+                && !self.mask_unchanged
+            {
+                continue;
+            }
+            let mut keys = sensitive_attrs(change, &hidden);
+            // Stored marks mask the stored value wherever it still shows (it is unchanged
+            // only when the configuration supplies it again, and then decides).
+            if let Some(stored) = planner.prior_states.get(&change.address) {
+                keys.extend(
+                    stored
+                        .sensitive_attrs
+                        .iter()
+                        .filter(|k| {
+                            change
+                                .planned_state
+                                .as_ref()
+                                .and_then(|p| p.get(k.as_str()))
+                                != stored.state.get(k.as_str())
+                        })
+                        .cloned(),
+                );
+                keys.sort();
+                keys.dedup();
+            }
+            change.sensitive_attrs = keys;
         }
         for o in &mut outputs {
             if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
@@ -607,13 +651,21 @@ impl ResourceEngine {
                 continue;
             };
             let mut moved = row.clone();
-            moved.id = uuid::Uuid::new_v4().to_string();
             moved.address = c.address.clone();
-            moved.index_key = c.index.as_ref().map(|i| i.to_string());
-            moved.updated_at = chrono::Utc::now().to_rfc3339();
-            moved.version = backend.upsert_resource_checked(&moved, None).await?;
-            backend
-                .delete_resource_checked(workspace_id, from, row.version)
+            moved.index_key = c.index.as_ref().map(|i| match i {
+                serde_json::Value::String(k) => k.clone(),
+                i => i.to_string(),
+            });
+            // One write: an interrupted move must not leave the object at both addresses.
+            moved.version = backend
+                .move_resource(
+                    workspace_id,
+                    from,
+                    &moved.address,
+                    &moved.resource_name,
+                    moved.index_key.as_deref(),
+                    row.version,
+                )
                 .await?;
             let _ = backend
                 .record_resource_history(workspace_id, &c.address, "move", None, None)
@@ -637,6 +689,14 @@ impl ResourceEngine {
 
         // Clone for the walker (closure captures the original)
         let changed_for_walker = Arc::clone(&changed_addresses);
+        // Attributes the plan masks, saved with each new state (`state show` and later plans
+        // mask them, also once their configuration is gone).
+        let plan_sensitive: Arc<HashMap<String, Vec<String>>> = Arc::new(
+            plan.changes
+                .iter()
+                .map(|c| (c.address.clone(), c.sensitive_attrs.clone()))
+                .collect(),
+        );
 
         // Orphans this plan deletes, walked with the configured resources (see `add_orphans`
         // for their order).
@@ -683,6 +743,7 @@ impl ResourceEngine {
             let scope = Arc::clone(&scope);
             let changed_addresses = Arc::clone(&changed_addresses);
             let stored_states = Arc::clone(&stored_states);
+            let plan_sensitive = Arc::clone(&plan_sensitive);
 
             Box::pin(async move {
                 match node {
@@ -923,11 +984,15 @@ impl ResourceEngine {
                             resource_state.private = apply_result.private_data.clone();
                             resource_state.schema_version =
                                 schema.as_deref().and_then(schema_version_of);
-                            // `oxid state show` masks these.
-                            resource_state.sensitive_attrs = schema
+                            // `oxid state show` and later plans mask these.
+                            let mut keys = schema
                                 .as_deref()
                                 .map(schema_sensitive_keys)
                                 .unwrap_or_default();
+                            keys.extend(plan_sensitive.get(address).into_iter().flatten().cloned());
+                            keys.sort();
+                            keys.dedup();
+                            resource_state.sensitive_attrs = keys;
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -2175,16 +2240,38 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
     }
 }
 
-/// Whether `value` shows one of `secrets`: equal to it or, for secrets of 4+ characters,
-/// containing it.
+/// Secret strings to mask, matched in one pass however many there are: a value shows one
+/// when it equals it or, for secrets of 4+ characters, contains it.
+pub struct Secrets {
+    exact: std::collections::HashSet<String>,
+    contained: Option<aho_corasick::AhoCorasick>,
+}
+
+impl Secrets {
+    pub fn new(secrets: &[String]) -> Result<Self> {
+        let long: Vec<&String> = secrets.iter().filter(|s| s.len() >= 4).collect();
+        Ok(Self {
+            exact: secrets.iter().cloned().collect(),
+            contained: match long.is_empty() {
+                true => None,
+                false => Some(
+                    aho_corasick::AhoCorasick::new(long)
+                        .context("too many sensitive values to mask")?,
+                ),
+            },
+        })
+    }
+}
+
+/// Whether `value` shows one of `secrets`.
 // shortcut: sensitivity is matched by string value, so a secret changed by a function on the
 // way (e.g. base64encode(var.secret)) or a sensitive number or bool is not masked; track
 // sensitive marks through evaluation (as Terraform does) if that is needed.
-pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
+pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
     match value {
-        serde_json::Value::String(s) => secrets
-            .iter()
-            .any(|x| s == x || (x.len() >= 4 && s.contains(x.as_str()))),
+        serde_json::Value::String(s) => {
+            secrets.exact.contains(s) || secrets.contained.as_ref().is_some_and(|a| a.is_match(s))
+        }
         serde_json::Value::Array(items) => items.iter().any(|v| reveals(v, secrets)),
         serde_json::Value::Object(m) => m.values().any(|v| reveals(v, secrets)),
         _ => false,
@@ -2193,7 +2280,7 @@ pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
 
 /// Top-level attributes of a change to mask: those the schema marks sensitive (a block or
 /// nested attribute with any sensitive part counts whole) and those showing a secret.
-fn sensitive_attrs(change: &PlannedChange, secrets: &[String]) -> Vec<String> {
+fn sensitive_attrs(change: &PlannedChange, secrets: &Secrets) -> Vec<String> {
     let mut keys = change.schema_sensitive.clone();
     for state in [
         &change.user_config,
@@ -2796,12 +2883,14 @@ fn stored_provider_instance(
 
 /// Terraform's implied moves (1.1+): an instance stored as `x[0]` of a resource now declared
 /// without `count`/`for_each` is `x`, and one stored as `x` of a resource now using `count`
-/// is `x[0]`, when nothing is stored at the new address. Moves `rows` to their new addresses
+/// is `x[0]`, when nothing is stored at the new address. Also `x[1]` -> `x["1"]` for a
+/// numeric `for_each` key (rows imported by earlier versions). Moves `rows` to their new addresses
 /// (in memory) and returns the moves, new address -> stored address.
 fn implied_moves(
     graph: &resource_graph::ResourceGraph,
     rows: &mut [crate::state::models::ResourceState],
 ) -> HashMap<String, String> {
+    use crate::config::types::ResourceIndex;
     let at: HashMap<String, usize> = rows
         .iter()
         .enumerate()
@@ -2818,9 +2907,16 @@ fn implied_moves(
         else {
             continue;
         };
-        let from = match index {
-            None => format!("{base_address}[0]"),
-            Some(crate::config::types::ResourceIndex::Count(0)) => base_address.clone(),
+        let (from, key) = match index {
+            None => (format!("{base_address}[0]"), None),
+            Some(ResourceIndex::Count(0)) => (base_address.clone(), Some("0".to_string())),
+            // Migration 4 cannot tell `for_each` key "1" from count index 1, so imported rows
+            // may still be stored as `x[1]`.
+            Some(ResourceIndex::ForEach(k, _))
+                if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (format!("{base_address}[{k}]"), Some(k.clone()))
+            }
             _ => continue,
         };
         if at.contains_key(address) {
@@ -2828,7 +2924,7 @@ fn implied_moves(
         }
         if let Some(&i) = at.get(&from).filter(|&&i| rows[i].resource_mode != "data") {
             rows[i].address = address.clone();
-            rows[i].index_key = index.as_ref().map(|_| "0".to_string());
+            rows[i].index_key = key;
             moves.insert(address.clone(), from);
         }
     }
@@ -3261,6 +3357,8 @@ pub struct StoredInstance {
     pub version: i64,
     /// Hash of the stored object (attributes and private data), to tell two objects apart.
     pub fingerprint: u64,
+    /// Top-level attributes masked when the object was saved.
+    pub sensitive_attrs: Vec<String>,
 }
 
 impl StoredInstance {
@@ -3275,6 +3373,7 @@ impl StoredInstance {
             schema_version: row.schema_version,
             version: row.version,
             fingerprint: h.finish(),
+            sensitive_attrs: row.sensitive_attrs.clone(),
         })
     }
 }

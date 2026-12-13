@@ -135,6 +135,20 @@ pub trait StateBackend: Send + Sync {
         expected_version: i64,
     ) -> Result<()>;
 
+    /// Move the resource at `from`, only if it currently has `expected_version`, to `to`
+    /// (with its new name and index key) in one transaction; its history moves with it.
+    /// Locks stay where they are (the caller holds both addresses). Fails with
+    /// `StateError::StaleResource` if `from` changed or `to` is taken. Returns the new version.
+    async fn move_resource(
+        &self,
+        workspace_id: &str,
+        from: &str,
+        to: &str,
+        resource_name: &str,
+        index_key: Option<&str>,
+        expected_version: i64,
+    ) -> Result<i64>;
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     /// Set an output value.

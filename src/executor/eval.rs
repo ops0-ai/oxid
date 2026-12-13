@@ -243,7 +243,13 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             // evaluated when the left one decides (`var.x == null || length(var.x) > 0`).
             if matches!(op, BinOp::Or | BinOp::And) && !contains_unknown(&l) {
                 let is_or = *op == BinOp::Or;
-                if to_bool(&l).context("left operand")? == is_or {
+                if logic_operand(&l).context("left operand")? == Some(is_or) {
+                    // Errors on the right are ignored, but a known value must be a bool.
+                    if let Ok(r) = eval_expression(right, ctx) {
+                        if !contains_unknown(&r) {
+                            logic_operand(&r).context("right operand")?;
+                        }
+                    }
                     return Ok(Json::Bool(is_or));
                 }
             }
@@ -792,6 +798,14 @@ fn to_bool(v: &Json) -> Result<bool> {
     }
 }
 
+/// An operand of `||` / `&&`: a bool, or `None` for null.
+fn logic_operand(v: &Json) -> Result<Option<bool>> {
+    match v {
+        Json::Null => Ok(None),
+        v => to_bool(v).map(Some),
+    }
+}
+
 fn number_json(f: f64) -> Result<Json> {
     if !f.is_finite() {
         bail!("arithmetic result is not a finite number");
@@ -826,12 +840,6 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
         Ok((
             to_number(l).context("left operand")?,
             to_number(r).context("right operand")?,
-        ))
-    };
-    let bools = || -> Result<(bool, bool)> {
-        Ok((
-            to_bool(l).context("left operand")?,
-            to_bool(r).context("right operand")?,
         ))
     };
     Ok(match op {
@@ -879,14 +887,21 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
             let (a, b) = nums()?;
             Json::Bool(a >= b)
         }
+        // A null operand: `null || true` is true, `x && null` false, `null || false` an
+        // error, as in Terraform.
         BinOp::And => {
-            let (a, b) = bools()?;
-            Json::Bool(a && b)
+            let a = logic_operand(l).context("left operand")?;
+            let b = logic_operand(r).context("right operand")?;
+            Json::Bool(a == Some(true) && b == Some(true))
         }
-        BinOp::Or => {
-            let (a, b) = bools()?;
-            Json::Bool(a || b)
-        }
+        BinOp::Or => match (
+            logic_operand(l).context("left operand")?,
+            logic_operand(r).context("right operand")?,
+        ) {
+            (Some(true), _) | (_, Some(true)) => Json::Bool(true),
+            (Some(false), Some(false)) => Json::Bool(false),
+            _ => bail!("an operand of `||` must not be null"),
+        },
     })
 }
 
@@ -1140,6 +1155,8 @@ fn set_elements(items: &[Json]) -> Vec<Json> {
     let mut out = dedupe(items);
     if out.iter().all(Json::is_string) {
         out.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    } else if out.iter().all(Json::is_boolean) {
+        out.sort_by_key(Json::as_bool);
     } else if out.iter().all(Json::is_number) {
         out.sort_by(|a, b| {
             a.as_f64()
@@ -1427,7 +1444,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             let bools = expect_array(&a[0], "argument")?
                 .iter()
-                .map(to_bool)
+                .map(|v| Ok(logic_operand(v)? == Some(true)))
                 .collect::<Result<Vec<_>>>()?;
             Json::Bool(match name {
                 "alltrue" => bools.iter().all(|b| *b),
