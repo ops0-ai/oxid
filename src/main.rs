@@ -773,7 +773,8 @@ async fn cmd_plan(
         .context("No default workspace. Run 'oxid init' first.")?;
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
-    let engine = ResourceEngine::new(pm, cli.parallelism);
+    let engine =
+        ResourceEngine::new(pm, cli.parallelism).mask_unchanged(json || out_file.is_some());
 
     let plan = engine
         .plan(&workspace, &*backend, &ws.id, refresh, targets, destroy)
@@ -895,7 +896,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         .context("No default workspace. Run 'oxid init' first.")?;
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
-    let engine = ResourceEngine::new(pm, cli.parallelism);
+    let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
 
     // Plan first
     let plan = engine
@@ -1152,6 +1153,7 @@ async fn store_outputs(
             executor::engine::masked_strings(&c.schema_sensitive, &state, &mut secrets);
         }
     }
+    let secrets = executor::engine::Secrets::new(&secrets);
     let (graph, _) = dag::resource_graph::build_resource_dag(
         workspace,
         &executor::engine::build_provider_map(workspace),
@@ -1499,6 +1501,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     executor::engine::masked_strings(&r.sensitive_attrs, &state, &mut hidden);
                 }
             }
+            let hidden = executor::engine::Secrets::new(&hidden);
             if let Ok(serde_json::Value::Object(attrs)) =
                 serde_json::from_str(&resource.attributes_json)
             {

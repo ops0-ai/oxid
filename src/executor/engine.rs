@@ -211,6 +211,7 @@ fn format_elapsed(secs: u64) -> String {
 pub struct ResourceEngine {
     provider_manager: Arc<ProviderManager>,
     parallelism: usize,
+    mask_unchanged: bool,
 }
 
 impl ResourceEngine {
@@ -218,7 +219,15 @@ impl ResourceEngine {
         Self {
             provider_manager,
             parallelism,
+            mask_unchanged: true,
         }
+    }
+
+    /// Whether plans work out the masked attributes of unchanged resources (default: yes).
+    /// Turn off when only the changes are shown: masking is the costly part of a large plan.
+    pub fn mask_unchanged(mut self, yes: bool) -> Self {
+        self.mask_unchanged = yes;
+        self
     }
 
     /// Get a reference to the provider manager.
@@ -366,6 +375,7 @@ impl ResourceEngine {
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
         let secrets = sensitive_values(workspace, &var_defaults);
+        let secret_set = Secrets::new(&secrets);
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
                 changes.push(change);
@@ -392,7 +402,7 @@ impl ResourceEngine {
                         .with_scope(Arc::clone(&planner.scope));
                         let v = eval_expression(&out.value, &ctx)
                             .with_context(|| format!("in output \"{name}\""))?;
-                        sensitive |= reveals(&v, &secrets);
+                        sensitive |= reveals(&v, &secret_set);
                         value = Some(v).filter(|v| !contains_unknown(v));
                     }
                 }
@@ -480,7 +490,15 @@ impl ResourceEngine {
             let stored = &planner.prior_states[&row.address];
             masked_strings(&stored.sensitive_attrs, &stored.state, &mut hidden);
         }
+        let hidden = Secrets::new(&hidden);
         for change in &mut changes {
+            // Unchanged resources are only shown (so masked) in plan files and JSON plans.
+            if change.action == ResourceAction::NoOp
+                && change.moved_from.is_none()
+                && !self.mask_unchanged
+            {
+                continue;
+            }
             let mut keys = sensitive_attrs(change, &hidden);
             // Stored marks mask the stored value wherever it still shows (it is unchanged
             // only when the configuration supplies it again, and then decides).
@@ -2222,16 +2240,34 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
     }
 }
 
-/// Whether `value` shows one of `secrets`: equal to it or, for secrets of 4+ characters,
-/// containing it.
+/// Secret strings to mask, matched in one pass however many there are: a value shows one
+/// when it equals it or, for secrets of 4+ characters, contains it.
+pub struct Secrets {
+    exact: std::collections::HashSet<String>,
+    contained: Option<aho_corasick::AhoCorasick>,
+}
+
+impl Secrets {
+    pub fn new(secrets: &[String]) -> Self {
+        let long: Vec<&String> = secrets.iter().filter(|s| s.len() >= 4).collect();
+        Self {
+            exact: secrets.iter().cloned().collect(),
+            contained: (!long.is_empty())
+                .then(|| aho_corasick::AhoCorasick::new(long).ok())
+                .flatten(),
+        }
+    }
+}
+
+/// Whether `value` shows one of `secrets`.
 // shortcut: sensitivity is matched by string value, so a secret changed by a function on the
 // way (e.g. base64encode(var.secret)) or a sensitive number or bool is not masked; track
 // sensitive marks through evaluation (as Terraform does) if that is needed.
-pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
+pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
     match value {
-        serde_json::Value::String(s) => secrets
-            .iter()
-            .any(|x| s == x || (x.len() >= 4 && s.contains(x.as_str()))),
+        serde_json::Value::String(s) => {
+            secrets.exact.contains(s) || secrets.contained.as_ref().is_some_and(|a| a.is_match(s))
+        }
         serde_json::Value::Array(items) => items.iter().any(|v| reveals(v, secrets)),
         serde_json::Value::Object(m) => m.values().any(|v| reveals(v, secrets)),
         _ => false,
@@ -2240,7 +2276,7 @@ pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
 
 /// Top-level attributes of a change to mask: those the schema marks sensitive (a block or
 /// nested attribute with any sensitive part counts whole) and those showing a secret.
-fn sensitive_attrs(change: &PlannedChange, secrets: &[String]) -> Vec<String> {
+fn sensitive_attrs(change: &PlannedChange, secrets: &Secrets) -> Vec<String> {
     let mut keys = change.schema_sensitive.clone();
     for state in [
         &change.user_config,
