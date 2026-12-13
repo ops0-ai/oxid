@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -627,6 +626,7 @@ impl StateBackend for SqliteBackend {
                     output_name: row.get(3)?,
                     output_value: row.get(4)?,
                     sensitive: row.get::<_, i32>(5)? != 0,
+                    decrypt_error: None,
                 })
             })
             .ok();
@@ -668,6 +668,7 @@ impl StateBackend for SqliteBackend {
                     output_name: row.get(3)?,
                     output_value: row.get(4)?,
                     sensitive: row.get::<_, i32>(5)? != 0,
+                    decrypt_error: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -906,19 +907,16 @@ impl StateBackend for SqliteBackend {
 
             for tf_resource in &state.resources {
                 for (idx, instance) in tf_resource.instances.iter().enumerate() {
-                    let address = if let Some(ref key) = instance.index_key {
-                        format!(
-                            "{}.{}[{}]",
-                            tf_resource.resource_type, tf_resource.name, key
-                        )
-                    } else if tf_resource.instances.len() > 1 {
-                        format!(
-                            "{}.{}[{}]",
-                            tf_resource.resource_type, tf_resource.name, idx
-                        )
-                    } else {
-                        format!("{}.{}", tf_resource.resource_type, tf_resource.name)
-                    };
+                    let key = instance
+                        .index_key
+                        .clone()
+                        .or_else(|| (tf_resource.instances.len() > 1).then(|| idx.into()));
+                    let address = super::models::tfstate_address(
+                        &tf_resource.mode,
+                        &tf_resource.resource_type,
+                        &tf_resource.name,
+                        key.as_ref(),
+                    );
 
                     let id = uuid::Uuid::new_v4().to_string();
                     let attrs_json = serde_json::to_string(&instance.attributes)
@@ -940,7 +938,7 @@ impl StateBackend for SqliteBackend {
                             tf_resource.name,
                             tf_resource.mode,
                             tf_resource.provider,
-                            instance.index_key,
+                            super::models::tfstate_index_key(instance.index_key.as_ref()),
                             address,
                             "created",
                             attrs_json,
@@ -1018,19 +1016,16 @@ impl StateBackend for SqliteBackend {
 
             for tf_resource in &state.resources {
                 for (idx, instance) in tf_resource.instances.iter().enumerate() {
-                    let address = if let Some(ref key) = instance.index_key {
-                        format!(
-                            "{}.{}[{}]",
-                            tf_resource.resource_type, tf_resource.name, key
-                        )
-                    } else if tf_resource.instances.len() > 1 {
-                        format!(
-                            "{}.{}[{}]",
-                            tf_resource.resource_type, tf_resource.name, idx
-                        )
-                    } else {
-                        format!("{}.{}", tf_resource.resource_type, tf_resource.name)
-                    };
+                    let key = instance
+                        .index_key
+                        .clone()
+                        .or_else(|| (tf_resource.instances.len() > 1).then(|| idx.into()));
+                    let address = super::models::tfstate_address(
+                        &tf_resource.mode,
+                        &tf_resource.resource_type,
+                        &tf_resource.name,
+                        key.as_ref(),
+                    );
                     seen_addresses.push(address.clone());
 
                     let attrs_json = serde_json::to_string(&instance.attributes)
@@ -1077,7 +1072,7 @@ impl StateBackend for SqliteBackend {
                         tf_resource.name,
                         tf_resource.mode,
                         tf_resource.provider,
-                        instance.index_key,
+                        super::models::tfstate_index_key(instance.index_key.as_ref()),
                         address,
                         "created",
                         attrs_json,
@@ -1296,18 +1291,6 @@ fn resource_version(conn: &Connection, workspace_id: &str, address: &str) -> Res
 
 // ─── Terraform state file types for import ──────────────────────────────────
 
-fn deserialize_index_key<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    Ok(v.map(|val| match val {
-        serde_json::Value::String(s) => s,
-        serde_json::Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }))
-}
-
 #[derive(Debug, serde::Deserialize)]
 struct TfState {
     #[serde(default)]
@@ -1335,8 +1318,8 @@ fn default_mode() -> String {
 
 #[derive(Debug, serde::Deserialize)]
 struct TfInstance {
-    #[serde(default, deserialize_with = "deserialize_index_key")]
-    index_key: Option<String>,
+    #[serde(default)]
+    index_key: Option<serde_json::Value>,
     #[serde(default)]
     schema_version: Option<i32>,
     /// Base64 provider private data, as Terraform writes it.

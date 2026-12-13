@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Column, PgPool, Row};
@@ -296,12 +295,19 @@ impl PostgresBackend {
         )
     }
 
-    /// Stored outputs as read, with sensitive values decrypted.
-    async fn decrypt_outputs(&self, mut outputs: Vec<OutputValue>) -> Result<Vec<OutputValue>> {
+    /// Stored outputs as read, with sensitive values decrypted. One that cannot be decrypted
+    /// keeps an empty value and the reason in `decrypt_error`, so the others stay readable.
+    async fn decrypt_outputs(&self, mut outputs: Vec<OutputValue>) -> Vec<OutputValue> {
         for o in outputs.iter_mut().filter(|o| o.sensitive) {
-            o.output_value = self.decrypt_output(&o.output_name, &o.output_value).await?;
+            match self.decrypt_output(&o.output_name, &o.output_value).await {
+                Ok(plain) => o.output_value = plain,
+                Err(e) => {
+                    o.output_value = String::new();
+                    o.decrypt_error = Some(format!("{e:#}"));
+                }
+            }
         }
-        Ok(outputs)
+        outputs
     }
 
     fn now() -> String {
@@ -600,18 +606,13 @@ impl StateBackend for PostgresBackend {
             }
         }
 
-        // pgcrypto encrypts sensitive outputs. One install per database, in `public` rather than
-        // whichever oxid schema initializes first; calls are qualified with its schema (see
-        // `pgcrypto()`). May lack permission: only sensitive outputs need it.
+        // pgcrypto encrypts sensitive outputs. One install per database: when absent, in
+        // `public` rather than whichever oxid schema initializes first. Wherever it is, it
+        // stays there (other applications may use it); calls are qualified with its schema
+        // (see `pgcrypto()`). May lack permission: only sensitive outputs need it.
         let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
             .execute(&self.pool)
             .await;
-        // Installed in another schema (dropping that schema would drop it): move it to public.
-        if self.pgcrypto().await.is_ok_and(|p| p != "\"public\".") {
-            let _ = sqlx::query("ALTER EXTENSION pgcrypto SET SCHEMA public")
-                .execute(&self.pool)
-                .await;
-        }
 
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent migrators (key is arbitrary but fixed).
@@ -1149,10 +1150,17 @@ impl StateBackend for PostgresBackend {
         .bind(name)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(self
+        match self
             .decrypt_outputs(row.as_ref().map(output_from_row).into_iter().collect())
-            .await?
-            .pop())
+            .await
+            .pop()
+        {
+            Some(OutputValue {
+                decrypt_error: Some(e),
+                ..
+            }) => Err(anyhow::anyhow!(e)),
+            o => Ok(o),
+        }
     }
 
     async fn list_outputs(
@@ -1169,8 +1177,9 @@ impl StateBackend for PostgresBackend {
         .bind(module_path)
         .fetch_all(&self.pool)
         .await?;
-        self.decrypt_outputs(rows.iter().map(output_from_row).collect())
-            .await
+        Ok(self
+            .decrypt_outputs(rows.iter().map(output_from_row).collect())
+            .await)
     }
 
     async fn retain_outputs(
@@ -1482,19 +1491,16 @@ impl StateBackend for PostgresBackend {
 
         for tf_resource in &state.resources {
             for (idx, instance) in tf_resource.instances.iter().enumerate() {
-                let address = if let Some(ref key) = instance.index_key {
-                    format!(
-                        "{}.{}[{}]",
-                        tf_resource.resource_type, tf_resource.name, key
-                    )
-                } else if tf_resource.instances.len() > 1 {
-                    format!(
-                        "{}.{}[{}]",
-                        tf_resource.resource_type, tf_resource.name, idx
-                    )
-                } else {
-                    format!("{}.{}", tf_resource.resource_type, tf_resource.name)
-                };
+                let key = instance
+                    .index_key
+                    .clone()
+                    .or_else(|| (tf_resource.instances.len() > 1).then(|| idx.into()));
+                let address = super::models::tfstate_address(
+                    &tf_resource.mode,
+                    &tf_resource.resource_type,
+                    &tf_resource.name,
+                    key.as_ref(),
+                );
 
                 let id = uuid::Uuid::new_v4().to_string();
                 // Bind as serde_json::Value for JSONB columns
@@ -1517,7 +1523,7 @@ impl StateBackend for PostgresBackend {
                 .bind(&tf_resource.name)
                 .bind(&tf_resource.mode)
                 .bind(&tf_resource.provider)
-                .bind(&instance.index_key)
+                .bind(super::models::tfstate_index_key(instance.index_key.as_ref()))
                 .bind(&address)
                 .bind("created")
                 .bind(attrs)
@@ -1588,19 +1594,16 @@ impl StateBackend for PostgresBackend {
 
         for tf_resource in &state.resources {
             for (idx, instance) in tf_resource.instances.iter().enumerate() {
-                let address = if let Some(ref key) = instance.index_key {
-                    format!(
-                        "{}.{}[{}]",
-                        tf_resource.resource_type, tf_resource.name, key
-                    )
-                } else if tf_resource.instances.len() > 1 {
-                    format!(
-                        "{}.{}[{}]",
-                        tf_resource.resource_type, tf_resource.name, idx
-                    )
-                } else {
-                    format!("{}.{}", tf_resource.resource_type, tf_resource.name)
-                };
+                let key = instance
+                    .index_key
+                    .clone()
+                    .or_else(|| (tf_resource.instances.len() > 1).then(|| idx.into()));
+                let address = super::models::tfstate_address(
+                    &tf_resource.mode,
+                    &tf_resource.resource_type,
+                    &tf_resource.name,
+                    key.as_ref(),
+                );
                 seen_addresses.push(address.clone());
 
                 // Check existing state to determine action
@@ -1651,7 +1654,7 @@ impl StateBackend for PostgresBackend {
                 .bind(&tf_resource.name)
                 .bind(&tf_resource.mode)
                 .bind(&tf_resource.provider)
-                .bind(&instance.index_key)
+                .bind(super::models::tfstate_index_key(instance.index_key.as_ref()))
                 .bind(&address)
                 .bind("created")
                 .bind(attrs)
@@ -1791,6 +1794,7 @@ fn output_from_row(r: &sqlx::postgres::PgRow) -> OutputValue {
         output_name: r.get("output_name"),
         output_value: r.get("output_value"),
         sensitive: r.get::<bool, _>("sensitive"),
+        decrypt_error: None,
     }
 }
 
@@ -1886,18 +1890,6 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
 
 // ─── Terraform state file types for import ──────────────────────────────────
 
-fn deserialize_index_key<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    Ok(v.map(|val| match val {
-        serde_json::Value::String(s) => s,
-        serde_json::Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }))
-}
-
 #[derive(Debug, serde::Deserialize)]
 struct TfState {
     #[serde(default)]
@@ -1925,8 +1917,8 @@ fn default_mode() -> String {
 
 #[derive(Debug, serde::Deserialize)]
 struct TfInstance {
-    #[serde(default, deserialize_with = "deserialize_index_key")]
-    index_key: Option<String>,
+    #[serde(default)]
+    index_key: Option<serde_json::Value>,
     #[serde(default)]
     schema_version: Option<i32>,
     /// Base64 provider private data, as Terraform writes it.

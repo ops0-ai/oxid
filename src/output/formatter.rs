@@ -28,7 +28,7 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     let actionable: Vec<&PlannedChange> = plan
         .changes
         .iter()
-        .filter(|c| c.action != ResourceAction::NoOp)
+        .filter(|c| c.action != ResourceAction::NoOp || c.moved_from.is_some())
         .filter(|c| !(c.action == ResourceAction::Read && c.planned_state.is_some()))
         .collect();
 
@@ -121,6 +121,19 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
 
 /// Print a single resource change with its attributes.
 fn print_resource_change(change: &PlannedChange) {
+    if let Some(ref from) = change.moved_from {
+        // As Terraform shows an implied move; a change at the new address follows.
+        println!(
+            "  {} {} has moved to {}",
+            "#".dimmed(),
+            from.bold(),
+            change.address.bold()
+        );
+        if change.action == ResourceAction::NoOp {
+            println!();
+            return;
+        }
+    }
     let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match change.action {
         ResourceAction::Create => ("+", |s: &str| s.green()),
         ResourceAction::Update => ("~", |s: &str| s.yellow()),
@@ -293,6 +306,28 @@ fn print_resource_change(change: &PlannedChange) {
                     );
                     println!("{}", color_fn(&line));
                 }
+            }
+        }
+    } else if change.action == ResourceAction::Delete {
+        // What is destroyed: the prior attributes
+        if let Some(obj) = change.prior_state.as_ref().and_then(|v| v.as_object()) {
+            let mut keys: Vec<&String> =
+                obj.keys().filter(|k| !obj[k.as_str()].is_null()).collect();
+            keys.sort();
+            let max_key_len = keys.iter().map(|k| k.len()).max().unwrap_or(0).min(50);
+            for key in keys {
+                let display_val = if change.sensitive_attrs.iter().any(|k| k == key) {
+                    "(sensitive value)".to_string()
+                } else {
+                    format_value_short(&obj[key.as_str()])
+                };
+                let line = format!(
+                    "      - {:<width$} = {} -> null",
+                    key,
+                    display_val,
+                    width = max_key_len
+                );
+                println!("{}", color_fn(&line));
             }
         }
     }
@@ -550,6 +585,9 @@ pub fn print_plan_json(plan: &PlanSummary) {
             });
             if let Some(ref idx) = c.index {
                 entry["index"] = idx.clone();
+            }
+            if let Some(ref from) = c.moved_from {
+                entry["previous_address"] = serde_json::json!(from);
             }
             entry
         })

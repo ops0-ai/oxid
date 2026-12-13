@@ -174,10 +174,34 @@ ALTER TABLE resources ADD COLUMN IF NOT EXISTS private BYTEA;
 UPDATE resources SET schema_version = NULL WHERE schema_version = 0
 ";
 
+/// Migration 4: imported rows move to the addresses the configuration uses (see
+/// `migration::SQLITE_V4`), with their history and locks.
+pub const PG_V4_SQL: &str = "
+CREATE TEMP TABLE oxid_v4_moves ON COMMIT DROP AS
+SELECT workspace_id, address AS old, new FROM (
+    SELECT workspace_id, address,
+        CASE WHEN resource_mode = 'data' AND substr(address, 1, 5) <> 'data.' THEN 'data.' ELSE '' END ||
+        CASE WHEN index_key IS NOT NULL AND index_key !~ '^[0-9]+$'
+                  AND address = resource_type || '.' || resource_name || '[' || index_key || ']'
+             THEN resource_type || '.' || resource_name || '[\"' || index_key || '\"]'
+             ELSE address END AS new
+    FROM resources
+) m
+WHERE new <> address
+  AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.workspace_id = m.workspace_id AND r.address = m.new);
+UPDATE resource_history h SET address = f.new FROM oxid_v4_moves f
+    WHERE f.workspace_id = h.workspace_id AND f.old = h.address;
+UPDATE resource_locks l SET resource_address = f.new FROM oxid_v4_moves f
+    WHERE f.workspace_id = l.workspace_id AND f.old = l.resource_address;
+UPDATE resources r SET address = f.new FROM oxid_v4_moves f
+    WHERE f.workspace_id = r.workspace_id AND f.old = r.address
+";
+
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
 pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (1, &[PG_CREATE_TABLES_SQL, PG_CREATE_INDEXES_SQL]),
     (2, &[PG_V2_SQL]),
     (3, &[PG_V3_SQL]),
+    (4, &[PG_V4_SQL]),
 ];

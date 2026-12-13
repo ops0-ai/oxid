@@ -904,14 +904,18 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     // Resource versions the plan is based on (read with the states it planned from);
     // re-checked after locking so a concurrent apply between plan and lock cannot be
     // silently overwritten.
+    // A moved instance's version is that of its row at the old address.
     let planned_versions: std::collections::HashMap<String, i64> = plan
         .changes
         .iter()
-        .filter_map(|c| Some((c.address.clone(), c.prior_version?)))
+        .filter_map(|c| {
+            let address = c.moved_from.as_ref().unwrap_or(&c.address);
+            Some((address.clone(), c.prior_version?))
+        })
         .collect();
     output::formatter::print_resource_plan(&plan, &[]);
 
-    if plan.creates == 0 && plan.updates == 0 && plan.deletes == 0 && plan.replaces == 0 {
+    if !plan.has_changes() {
         println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
         engine.shutdown().await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -948,18 +952,20 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         }
     }
 
-    // Lock only what this run changes, so applies on disjoint resources can
-    // run concurrently against the same state.
+    // Lock only what this run changes (a move: both addresses), so applies on disjoint
+    // resources can run concurrently against the same state.
     let changed: Vec<String> = plan
         .changes
         .iter()
         .filter(|c| {
-            !matches!(
-                c.action,
-                executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
-            )
+            c.moved_from.is_some()
+                || !matches!(
+                    c.action,
+                    executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
+                )
         })
-        .map(|c| c.address.clone())
+        .flat_map(|c| [Some(c.address.clone()), c.moved_from.clone()])
+        .flatten()
         .collect();
     let locks = acquire_run_locks(&*backend, &ws.id, &changed).await?;
 
@@ -1325,13 +1331,12 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
         .context("No default workspace. Run 'oxid init' first.")?;
 
     // What this destroy removes, and the versions it is based on (re-checked under the locks)
-    let planned_versions: std::collections::HashMap<String, i64> = backend
+    let rows = backend
         .list_resources(&ws.id, &ResourceFilter::default())
-        .await?
-        .into_iter()
-        .map(|r| (r.address, r.version))
-        .collect();
-    let in_state = planned_versions.keys().cloned().collect();
+        .await?;
+    let in_state = executor::engine::managed_addresses(&rows);
+    let planned_versions: std::collections::HashMap<String, i64> =
+        rows.into_iter().map(|r| (r.address, r.version)).collect();
     let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
     if to_destroy.is_empty() {
         if targets.is_empty() {
@@ -1391,17 +1396,16 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
     };
     let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses).await?;
     let destroyed = hold_run_locks(&*backend, &locks, async {
-        let current: std::collections::HashMap<String, i64> = backend
+        let rows = backend
             .list_resources(&ws.id, &ResourceFilter::default())
-            .await?
-            .into_iter()
-            .map(|r| (r.address, r.version))
-            .collect();
+            .await?;
         let now = executor::engine::destroy_addresses(
             &workspace,
             targets,
-            &current.keys().cloned().collect(),
+            &executor::engine::managed_addresses(&rows),
         )?;
+        let current: std::collections::HashMap<String, i64> =
+            rows.into_iter().map(|r| (r.address, r.version)).collect();
         if now != to_destroy
             || to_destroy
                 .iter()
@@ -1481,10 +1485,29 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Show { address } => {
-            let resource = backend
+            let mut resource = backend
                 .get_resource(&ws.id, address)
                 .await?
                 .context(format!("Resource '{}' not found in state.", address))?;
+            // Attributes showing a sensitive value of any resource are masked too, as in plans.
+            let mut hidden = Vec::new();
+            for r in backend
+                .list_resources(&ws.id, &ResourceFilter::default())
+                .await?
+            {
+                if let Ok(state) = serde_json::from_str(&r.attributes_json) {
+                    executor::engine::masked_strings(&r.sensitive_attrs, &state, &mut hidden);
+                }
+            }
+            if let Ok(serde_json::Value::Object(attrs)) =
+                serde_json::from_str(&resource.attributes_json)
+            {
+                for (key, value) in attrs {
+                    if executor::engine::reveals(&value, &hidden) {
+                        resource.sensitive_attrs.push(key);
+                    }
+                }
+            }
             output::formatter::print_resource_detail(&resource);
         }
 
@@ -3302,6 +3325,19 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool) -> Result<()> {
         .context("No default workspace. Run 'oxid init' first.")?;
 
     let outputs = backend.list_outputs(&ws.id, None).await?;
+    // A sensitive value that cannot be decrypted (wrong key) fails only where it would be
+    // shown in plain form (`--json`); elsewhere it shows as <sensitive>, with a warning.
+    for o in outputs
+        .iter()
+        .filter(|o| name.is_none_or(|n| n == o.output_name))
+    {
+        if let Some(ref e) = o.decrypt_error {
+            if json {
+                bail!("{e}");
+            }
+            eprintln!("{} {e}", "warning:".yellow().bold());
+        }
+    }
 
     // If a specific output name is requested
     if let Some(output_name) = name {

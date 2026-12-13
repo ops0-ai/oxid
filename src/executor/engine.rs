@@ -82,6 +82,10 @@ pub struct PlannedChange {
     /// [`StoredInstance::fingerprint`]).
     #[serde(skip)]
     pub prior_fingerprint: Option<u64>,
+    /// Stored address this instance moves from (Terraform's implied move between `x` and
+    /// `x[0]` when `count` is added or removed); apply rewrites it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
 }
 
 /// A planned output change.
@@ -116,9 +120,24 @@ pub struct PlanSummary {
     pub configuration: serde_json::Value,
 }
 
+impl PlanSummary {
+    /// Instances this plan moves to another address.
+    pub fn moves(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.moved_from.is_some())
+            .count()
+    }
+
+    /// Whether applying this plan changes anything (resources or addresses in state).
+    pub fn has_changes(&self) -> bool {
+        self.creates + self.updates + self.deletes + self.replaces + self.moves() > 0
+    }
+}
+
 impl std::fmt::Display for PlanSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.creates == 0 && self.updates == 0 && self.deletes == 0 && self.replaces == 0 {
+        if !self.has_changes() {
             write!(f, "No changes.")
         } else {
             // A replacement both adds and destroys, as Terraform counts it.
@@ -272,7 +291,9 @@ impl ResourceEngine {
         // map so cross-resource references resolve.
         let resource_states = Arc::new(DashMap::new());
         let mut prior_states = HashMap::new();
-        let rows = rows?;
+        let mut rows = rows?;
+        // `x` <-> `x[0]` when `count` was added or removed: planned at the new address.
+        let moves = implied_moves(&graph, &mut rows);
         for res in &rows {
             let stored = StoredInstance::from_row(res)?;
             resource_states.insert(res.address.clone(), stored.state.clone());
@@ -421,10 +442,12 @@ impl ResourceEngine {
                 schema_sensitive: Vec::new(),
                 prior_version: Some(stored.version),
                 prior_fingerprint: Some(stored.fingerprint),
+                moved_from: None,
             });
         }
 
         for change in &mut changes {
+            change.moved_from = moves.get(&change.address).cloned();
             let schema = if change.address.starts_with("data.") {
                 self.provider_manager
                     .get_data_source_schema(&change.provider_source, &change.resource_type)
@@ -434,21 +457,25 @@ impl ResourceEngine {
                     .get_resource_schema(&change.provider_source, &change.resource_type)
                     .await
             };
-            let schema = schema.ok().flatten();
             change.schema_sensitive = schema
+                .ok()
+                .flatten()
                 .as_deref()
                 .map(schema_sensitive_keys)
                 .unwrap_or_default();
-            change.sensitive_attrs = sensitive_attrs(change, schema.as_deref(), &secrets);
         }
-        // An output showing a value of a provider-sensitive attribute is masked too. Attributes
-        // masked only because they show a sensitive variable add nothing: their other values
-        // (e.g. a random_pet name next to a password) are not secret.
+        // Values to mask wherever they show (any resource's attributes, outputs): sensitive
+        // variables and provider-sensitive attributes. Attributes masked only because they
+        // show a sensitive variable add nothing: their other values (e.g. a random_pet name
+        // next to a password) are not secret.
         let mut hidden = secrets.clone();
         for c in &changes {
             for state in [&c.planned_state, &c.prior_state].into_iter().flatten() {
                 masked_strings(&c.schema_sensitive, state, &mut hidden);
             }
+        }
+        for change in &mut changes {
+            change.sensitive_attrs = sensitive_attrs(change, &hidden);
         }
         for o in &mut outputs {
             if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
@@ -524,7 +551,7 @@ impl ResourceEngine {
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (graph, _node_map) =
+        let (mut graph, _node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
@@ -536,26 +563,26 @@ impl ResourceEngine {
         // resolve references like `aws_s3_bucket.public_scripts.id`.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
         // Stored states, read once (the run holds locks on everything it changes).
-        let rows = backend
+        let mut rows = backend
             .list_resources(
                 workspace_id,
                 &crate::state::models::ResourceFilter::default(),
             )
             .await?;
-        let stored_states: Arc<HashMap<String, StoredInstance>> = Arc::new(
-            rows.iter()
-                .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
-                .collect::<Result<_>>()?,
-        );
+        let mut stored_states: HashMap<String, StoredInstance> = rows
+            .iter()
+            .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
+            .collect::<Result<_>>()?;
 
         // The approved plan must be applied to the objects it was made from: refuse if any
-        // changed address now holds another object (or none), e.g. replaced by another run.
-        for c in plan
-            .changes
-            .iter()
-            .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
-        {
-            let now = stored_states.get(&c.address);
+        // changed (or moved) address now holds another object (or none), e.g. replaced by
+        // another run.
+        for c in plan.changes.iter().filter(|c| {
+            c.moved_from.is_some()
+                || !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
+        }) {
+            let address = c.moved_from.as_ref().unwrap_or(&c.address);
+            let now = stored_states.get(address);
             let same = match (now, c.prior_version) {
                 (None, None) => true,
                 (Some(s), Some(v)) => {
@@ -566,9 +593,37 @@ impl ResourceEngine {
             if !same {
                 anyhow::bail!(
                     "{} changed in state after this plan was made (another run?). Re-run apply.",
-                    c.address
+                    address
                 );
             }
+        }
+
+        // Implied moves first (`x` <-> `x[0]`): the stored object, at its new address.
+        for c in &plan.changes {
+            let Some(ref from) = c.moved_from else {
+                continue;
+            };
+            let Some(row) = rows.iter_mut().find(|r| r.address == *from) else {
+                continue;
+            };
+            let mut moved = row.clone();
+            moved.id = uuid::Uuid::new_v4().to_string();
+            moved.address = c.address.clone();
+            moved.index_key = c.index.as_ref().map(|i| i.to_string());
+            moved.updated_at = chrono::Utc::now().to_rfc3339();
+            moved.version = backend.upsert_resource_checked(&moved, None).await?;
+            backend
+                .delete_resource_checked(workspace_id, from, row.version)
+                .await?;
+            let _ = backend
+                .record_resource_history(workspace_id, &c.address, "move", None, None)
+                .await;
+            info!(from = %from, to = %c.address, "Moved resource instance");
+            if let Some(mut stored) = stored_states.remove(from) {
+                stored.version = moved.version;
+                stored_states.insert(c.address.clone(), stored);
+            }
+            *row = moved;
         }
 
         // Build a map of addresses that have actual changes (non-NoOp) with their action
@@ -583,8 +638,8 @@ impl ResourceEngine {
         // Clone for the walker (closure captures the original)
         let changed_for_walker = Arc::clone(&changed_addresses);
 
-        // Orphans this plan deletes: destroyed after the configured resources are applied
-        // (something configured may still use one until it is updated).
+        // Orphans this plan deletes, walked with the configured resources (see `add_orphans`
+        // for their order).
         let orphan_set: Arc<std::collections::HashSet<String>> = Arc::new(
             plan.changes
                 .iter()
@@ -596,7 +651,14 @@ impl ResourceEngine {
             .into_iter()
             .filter(|r| orphan_set.contains(&r.address))
             .collect();
-        let orphan_graph = orphan_graph(&orphans, &provider_map);
+        add_orphans(
+            &mut graph,
+            &orphans,
+            &provider_map,
+            &stored_states,
+            &changed_addresses,
+        );
+        let stored_states = Arc::new(stored_states);
         let orphan_executor = destroy_executor(
             Arc::clone(&self.provider_manager),
             Arc::clone(&backend),
@@ -609,7 +671,10 @@ impl ResourceEngine {
         );
 
         // Create the node executor closure
-        let executor: NodeExecutor = Box::new(move |_idx: NodeIndex, node: DagNode| {
+        let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
+            if orphan_set.contains(node.address()) {
+                return orphan_executor(idx, node);
+            }
             let pm = Arc::clone(&pm);
             let ws_id = ws_id.clone();
             let backend = Arc::clone(&backend_clone);
@@ -1001,29 +1066,14 @@ impl ResourceEngine {
 
         let walker = DagWalker::new(self.parallelism);
         let start = std::time::Instant::now();
-        let mut results = walker
+        let results = walker
             .walk_with_filter(
                 &graph,
                 Arc::new(executor),
                 crate::dag::walker::WalkMode::Apply,
-                Some(Arc::clone(&changed_for_walker)),
+                Some(changed_for_walker),
             )
             .await?;
-        // Only after everything configured succeeded: a failed update may still use an orphan.
-        if orphan_graph.node_count() > 0
-            && results.iter().all(|r| r.status == NodeStatus::Succeeded)
-        {
-            results.extend(
-                walker
-                    .walk_with_filter(
-                        &orphan_graph,
-                        Arc::new(orphan_executor),
-                        crate::dag::walker::WalkMode::Destroy,
-                        Some(changed_for_walker),
-                    )
-                    .await?,
-            );
-        }
         let elapsed_secs = start.elapsed().as_secs();
 
         let failed = results
@@ -1110,7 +1160,7 @@ impl ResourceEngine {
             stored_states.insert(res.address.clone(), stored);
         }
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
-            destroy_addresses(workspace, targets, &stored_states.keys().cloned().collect())?
+            destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
                 .collect(),
         );
@@ -1619,6 +1669,7 @@ impl NodePlanner {
                     schema_sensitive: Vec::new(),
                     prior_version: stored.map(|s| s.version),
                     prior_fingerprint: stored.map(|s| s.fingerprint),
+                    moved_from: None,
                 }))
             }
             DagNode::DataSource {
@@ -1646,6 +1697,7 @@ impl NodePlanner {
                     schema_sensitive: Vec::new(),
                     prior_version: None,
                     prior_fingerprint: None,
+                    moved_from: None,
                 };
 
                 // --refresh=false: skip data source cloud reads, use cached state
@@ -2141,12 +2193,8 @@ pub fn reveals(value: &serde_json::Value, secrets: &[String]) -> bool {
 
 /// Top-level attributes of a change to mask: those the schema marks sensitive (a block or
 /// nested attribute with any sensitive part counts whole) and those showing a secret.
-fn sensitive_attrs(
-    change: &PlannedChange,
-    schema: Option<&serde_json::Value>,
-    secrets: &[String],
-) -> Vec<String> {
-    let mut keys = schema.map(schema_sensitive_keys).unwrap_or_default();
+fn sensitive_attrs(change: &PlannedChange, secrets: &[String]) -> Vec<String> {
+    let mut keys = change.schema_sensitive.clone();
     for state in [
         &change.user_config,
         &change.planned_state,
@@ -2746,14 +2794,93 @@ fn stored_provider_instance(
         .unwrap_or_else(|| format!("hashicorp/{prefix}"))
 }
 
-/// Graph of orphaned instances to destroy, as nodes with an empty configuration and their
-/// stored provider. Edges give the destroy order: `a -> b` (a first) when a's attributes
-/// hold b's `id`, e.g. a subnet and its VPC. State keeps no dependencies, so this is inferred.
+/// Terraform's implied moves (1.1+): an instance stored as `x[0]` of a resource now declared
+/// without `count`/`for_each` is `x`, and one stored as `x` of a resource now using `count`
+/// is `x[0]`, when nothing is stored at the new address. Moves `rows` to their new addresses
+/// (in memory) and returns the moves, new address -> stored address.
+fn implied_moves(
+    graph: &resource_graph::ResourceGraph,
+    rows: &mut [crate::state::models::ResourceState],
+) -> HashMap<String, String> {
+    let at: HashMap<String, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.address.clone(), i))
+        .collect();
+    let mut moves = HashMap::new();
+    for node in graph.node_weights() {
+        let DagNode::Resource {
+            address,
+            base_address,
+            index,
+            ..
+        } = node
+        else {
+            continue;
+        };
+        let from = match index {
+            None => format!("{base_address}[0]"),
+            Some(crate::config::types::ResourceIndex::Count(0)) => base_address.clone(),
+            _ => continue,
+        };
+        if at.contains_key(address) {
+            continue;
+        }
+        if let Some(&i) = at.get(&from).filter(|&&i| rows[i].resource_mode != "data") {
+            rows[i].address = address.clone();
+            rows[i].index_key = index.as_ref().map(|_| "0".to_string());
+            moves.insert(address.clone(), from);
+        }
+    }
+    moves
+}
+
+/// Graph of orphaned instances to destroy (see [`add_orphans`]).
 fn orphan_graph(
     orphans: &[&crate::state::models::ResourceState],
     provider_map: &HashMap<String, String>,
 ) -> resource_graph::ResourceGraph {
     let mut graph = resource_graph::ResourceGraph::new();
+    add_orphans(
+        &mut graph,
+        orphans,
+        provider_map,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    graph
+}
+
+/// Add orphaned instances to `graph` to be destroyed, as nodes with an empty configuration
+/// and their stored provider. State keeps no dependencies, so their order is inferred from
+/// the `id`s their stored attributes hold (`stored`: the configured resources' states):
+/// - before another orphan whose id it holds (a subnet before its VPC);
+/// - before the replacement or deletion of a configured resource whose id it holds
+///   (`changed` action `-/+` or `-`): a removed subnet goes before its VPC is replaced;
+/// - after a changed configured resource that holds its id (it may use it until updated),
+///   unless that would make a cycle.
+fn add_orphans(
+    graph: &mut resource_graph::ResourceGraph,
+    orphans: &[&crate::state::models::ResourceState],
+    provider_map: &HashMap<String, String>,
+    stored: &HashMap<String, StoredInstance>,
+    changed: &HashMap<String, String>,
+) {
+    use crate::dag::resource_graph::DependencyEdge::Implicit;
+    let id_of = |state: &serde_json::Value| {
+        state
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+    };
+    let held_by = |state: &serde_json::Value| {
+        let mut held = Vec::new();
+        strings(state, &mut held);
+        held.into_iter()
+            .collect::<std::collections::HashSet<String>>()
+    };
+    let configured: Vec<NodeIndex> = graph.node_indices().collect();
     let mut nodes = Vec::new();
     for row in orphans {
         let config = crate::config::types::ResourceConfig {
@@ -2770,10 +2897,6 @@ fn orphan_graph(
         };
         let state: serde_json::Value =
             serde_json::from_str(&row.attributes_json).unwrap_or_default();
-        let mut held = Vec::new();
-        strings(&state, &mut held);
-        let held: std::collections::HashSet<String> = held.into_iter().collect();
-        let id = state.get("id").and_then(|v| v.as_str()).map(String::from);
         let idx = graph.add_node(DagNode::Resource {
             address: row.address.clone(),
             base_address: row
@@ -2788,24 +2911,57 @@ fn orphan_graph(
             config,
             index: None,
         });
-        nodes.push((idx, id, held));
+        nodes.push((idx, id_of(&state), held_by(&state)));
     }
+    let Some(&(first, _, _)) = nodes.first() else {
+        return;
+    };
     for (a, _, held) in &nodes {
         for (b, id, _) in &nodes {
-            if a != b
-                && id
-                    .as_ref()
-                    .is_some_and(|id| !id.is_empty() && held.contains(id))
-            {
-                graph.add_edge(*a, *b, crate::dag::resource_graph::DependencyEdge::Implicit);
+            if a != b && id.as_ref().is_some_and(|id| held.contains(id)) {
+                graph.add_edge(*a, *b, Implicit);
             }
         }
     }
-    if petgraph::algo::is_cyclic_directed(&graph) {
+    // The configuration is acyclic: a cycle here is among the orphans.
+    if petgraph::algo::is_cyclic_directed(&*graph) {
         debug!("orphan ordering is cyclic; destroying orphans without an order");
-        graph.clear_edges();
+        graph.retain_edges(|g, e| g.edge_endpoints(e).is_none_or(|(a, _)| a < first));
     }
-    graph
+    let mut after = Vec::new();
+    for c in configured {
+        let address = graph[c].address();
+        let (Some(action), Some(s)) = (changed.get(address), stored.get(address)) else {
+            continue;
+        };
+        let (id, held) = (id_of(&s.state), held_by(&s.state));
+        for (o, o_id, o_held) in &nodes {
+            if matches!(action.as_str(), "-/+" | "-")
+                && id.as_ref().is_some_and(|id| o_held.contains(id))
+            {
+                graph.add_edge(*o, c, Implicit);
+            }
+            if o_id.as_ref().is_some_and(|id| held.contains(id)) {
+                after.push((c, *o));
+            }
+        }
+    }
+    for (c, o) in after {
+        if !petgraph::algo::has_path_connecting(&*graph, o, c, None) {
+            graph.add_edge(c, o, Implicit);
+        }
+    }
+}
+
+/// Addresses of the managed resources (not data sources) among stored rows: what
+/// [`destroy_addresses`] may remove.
+pub fn managed_addresses(
+    rows: &[crate::state::models::ResourceState],
+) -> std::collections::HashSet<String> {
+    rows.iter()
+        .filter(|r| r.resource_mode != "data")
+        .map(|r| r.address.clone())
+        .collect()
 }
 
 /// The resource instances `destroy` removes, sorted: everything in state, or with `targets`

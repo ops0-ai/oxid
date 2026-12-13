@@ -820,3 +820,193 @@ output "derived" { value = "x-${var.secret}" }
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(!plan.contains("s3cr3t-value-123"), "{plan}");
 }
+
+/// The `attributes_json` of the row at `address`.
+fn attributes(dir: &Path, address: &str) -> serde_json::Value {
+    let rows = query(
+        dir,
+        &format!("SELECT attributes_json FROM resources WHERE address = '{address}'"),
+    );
+    match &rows[0]["attributes_json"] {
+        serde_json::Value::String(s) => serde_json::from_str(s).unwrap(),
+        v => v.clone(),
+    }
+}
+
+/// Terraform state with `for_each` instances is imported at the addresses the configuration
+/// expands to (`x["a"]`), so a matching configuration plans no changes; an imported data
+/// source is stored as `data.…` and is not something destroy removes.
+#[test]
+fn imported_for_each_instances_match_the_configuration() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{\n  for_each = toset([\"a\", \"b\"])\n}}\n"
+    ));
+    let instance = |key: &str, id: &str| {
+        format!(
+            r#"{{"index_key":"{key}","schema_version":0,"attributes":{{"id":"{id}","triggers":null}}}}"#
+        )
+    };
+    let provider = r#""provider":"provider[\"registry.terraform.io/hashicorp/null\"]""#;
+    let tfstate = format!(
+        r#"{{"version":4,"terraform_version":"1.5.7","serial":1,"lineage":"l","outputs":{{}},"resources":[
+  {{"mode":"managed","type":"null_resource","name":"x",{provider},"instances":[{},{}]}},
+  {{"mode":"data","type":"null_data_source","name":"d",{provider},"instances":[{{"schema_version":0,"attributes":{{"id":"static"}}}}]}}]}}"#,
+        instance("a", "111"),
+        instance("b", "222"),
+    );
+    std::fs::write(dir.path().join("imported.tfstate"), tfstate).unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["import", "tfstate", "imported.tfstate"]));
+    assert_eq!(
+        state_addresses(dir.path()),
+        [
+            "data.null_data_source.d",
+            "null_resource.x[\"a\"]",
+            "null_resource.x[\"b\"]"
+        ]
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+
+    let out = ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(out.contains("destroy 2 resource(s)"), "{out}");
+    assert!(out.contains("2 destroyed"), "{out}");
+    assert_eq!(state_addresses(dir.path()), ["data.null_data_source.d"]);
+}
+
+/// Adding `count` to a resource moves `x` to `x[0]`, and removing it moves it back, as
+/// Terraform's implied moves do: the object is kept, not destroyed and recreated.
+#[test]
+fn adding_or_removing_count_moves_the_instance() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    let write = |body: &str| {
+        std::fs::write(dir.path().join("main.tf"), format!("{NULL_ONLY}\n{body}\n")).unwrap()
+    };
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let id = attributes(dir.path(), "null_resource.a")["id"].clone();
+
+    for (body, from, to) in [
+        (
+            "resource \"null_resource\" \"a\" { count = 1 }",
+            "null_resource.a",
+            "null_resource.a[0]",
+        ),
+        (
+            "resource \"null_resource\" \"a\" {}",
+            "null_resource.a[0]",
+            "null_resource.a",
+        ),
+    ] {
+        write(body);
+        let plan = ok(oxid(dir.path(), &["plan"]));
+        assert!(
+            plan.contains(&format!("{from} has moved to {to}")),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("0 to add, 0 to change, 0 to destroy"),
+            "{plan}"
+        );
+        let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+        assert!(apply.contains("0 added, 0 changed, 0 destroyed"), "{apply}");
+        assert_eq!(state_addresses(dir.path()), [to]);
+        assert_eq!(attributes(dir.path(), to)["id"], id, "the same object");
+        let plan = ok(oxid(dir.path(), &["plan"]));
+        assert!(plan.contains("No changes"), "{plan}");
+    }
+}
+
+/// A removed resource holding the id of one that is replaced is destroyed before that
+/// replacement (a subnet before its VPC is replaced), and the plan shows what is destroyed.
+#[test]
+fn orphans_are_destroyed_before_what_they_hold_is_replaced() {
+    let config = |subnet: bool| {
+        format!(
+            r#"{NULL_ONLY}
+variable "v" {{
+  type    = string
+  default = "one"
+}}
+resource "null_resource" "vpc" {{
+  triggers = {{ v = var.v }}
+}}
+{}
+"#,
+            if subnet {
+                "resource \"null_resource\" \"subnet\" {\n  triggers = { vpc = null_resource.vpc.id }\n}"
+            } else {
+                ""
+            }
+        )
+    };
+    let dir = project(&config(true));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let subnet_id = attributes(dir.path(), "null_resource.subnet")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::write(dir.path().join("main.tf"), config(false)).unwrap();
+    let env = [("TF_VAR_v", "two")];
+    let plan = ok(oxid_env(dir.path(), &["plan"], &env));
+    assert!(
+        plan.contains("null_resource.subnet will be destroyed"),
+        "{plan}"
+    );
+    assert!(plan.contains(&subnet_id), "the orphan's attributes: {plan}");
+    let apply = ok(oxid_env(dir.path(), &["apply", "--auto-approve"], &env));
+    assert!(apply.contains("1 added, 0 changed, 2 destroyed"), "{apply}");
+    let order: Vec<String> = query(
+        dir.path(),
+        "SELECT address || ' ' || action AS e FROM resource_history
+         WHERE action IN ('delete', 'replace-destroy') ORDER BY rowid",
+    )
+    .iter()
+    .map(|r| r["e"].as_str().unwrap().to_string())
+    .collect();
+    assert_eq!(
+        order,
+        [
+            "null_resource.subnet delete",
+            "null_resource.vpc replace-destroy"
+        ]
+    );
+}
+
+/// A value of another resource's sensitive attribute is masked wherever it shows: in the
+/// plan, the saved plan file and `state show`.
+#[cfg(unix)]
+#[test]
+fn values_of_sensitive_attributes_are_masked_in_other_resources() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" { length = 16 }
+resource "null_resource" "b" {
+  triggers = { x = random_password.p.result }
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plan = ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
+    assert!(!plan.contains(&password), "{plan}");
+    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
+    assert!(!saved.contains(&password), "{saved}");
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.b"]));
+    assert!(!shown.contains(&password), "{shown}");
+    assert!(shown.contains("(sensitive)"), "{shown}");
+}

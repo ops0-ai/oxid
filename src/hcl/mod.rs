@@ -135,6 +135,12 @@ fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
 fn apply_tfvars(workspace: &mut WorkspaceConfig, tfvars: &HashMap<String, Expression>) {
     for var in &mut workspace.variables {
         if let Some(value) = tfvars.get(&var.name) {
+            // As in Terraform, null for a `nullable = false` variable means its default
+            // (none: the null is refused when variables are evaluated).
+            if !var.nullable && var.default.is_some() && *value == Expression::Literal(Value::Null)
+            {
+                continue;
+            }
             var.default = Some(value.clone());
         }
     }
