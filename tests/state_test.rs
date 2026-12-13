@@ -154,3 +154,43 @@ fn test_module_status_no_last_apply_on_failure() {
     let vpc = modules.iter().find(|m| m.name == "vpc").unwrap();
     assert!(vpc.last_apply_at.is_none());
 }
+
+/// Terraform state `sensitive_attributes` (cty paths, as OpenTofu 1.11.5 writes them) as
+/// saved marks; what is not understood masks more, never less.
+#[test]
+fn tfstate_sensitive_paths_become_marks() {
+    use oxid::state::models::stored_marks;
+    use serde_json::json;
+    let attrs = json!({"id": "1", "a": "x", "input": ["s", "x"], "tags": ["s"]});
+    let marks = |v| stored_marks(&v, &attrs);
+    let attr = |n: &str| json!({"type": "get_attr", "value": n});
+    let index = |v, t: &str| json!({"type": "index", "value": {"value": v, "type": t}});
+    assert_eq!(
+        marks(json!([
+            [attr("result")],
+            [attr("triggers"), index(json!("k\"]"), "string")],
+            [attr("input"), index(json!(0), "number")],
+            [attr("block"), index(json!(1), "number"), attr("password")],
+            // A set element: the set is marked.
+            [attr("tags"), index(json!(["s"]), "set")],
+        ])),
+        [
+            "block[1][\"password\"]",
+            "input[0]",
+            "result",
+            "tags",
+            "triggers[\"k\\\"]\"]",
+        ]
+    );
+    // oxid's own marks, and none.
+    assert_eq!(marks(json!(["a", "b[0]"])), ["a", "b[0]"]);
+    assert!(marks(json!([])).is_empty());
+    assert!(marks(json!(null)).is_empty());
+    // Not understood: every attribute but `id`.
+    for v in [json!([[{"type": "index"}]]), json!([42]), json!({"x": 1})] {
+        assert_eq!(marks(v), ["a", "input", "tags"]);
+    }
+    // The mark of a key with `"]` in it finds its value.
+    let (top, steps) = oxid::executor::marks::path_steps("triggers[\"k\\\"]\"]");
+    assert_eq!((top, steps.unwrap()), ("triggers", vec![json!("k\"]")]));
+}

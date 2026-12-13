@@ -578,7 +578,7 @@ async fn sqlite_upgrades_v044_in_place() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 5);
+    assert_eq!(rows[0]["v"], 6);
 }
 
 /// A database at migration 2 (v0.5 before provider private data).
@@ -727,8 +727,111 @@ async fn sqlite_v4_rewrites_imported_addresses() {
         row("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap()[0]["v"],
-        5
+        6
     );
+}
+
+/// Rows `import tfstate`, `init` and `sync` wrote before migration 6: Terraform's cty paths
+/// as marks, and history unmasked.
+const PRE_V6_ROWS: &str = r#"
+INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
+    VALUES ('w1', 'default', 't', 't', 'l', 5);
+INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+    attributes_json, sensitive_attrs, created_at, updated_at, version)
+VALUES ('r1', 'w1', 'random_password', 'p', 'random_password.p', 'created',
+        '{"id":"none","result":"s3cr3t-pw","bcrypt_hash":"$2a$h4sh","length":16}',
+        '[[{"type":"get_attr","value":"bcrypt_hash"}],[{"type":"get_attr","value":"result"}]]', 't', 't', 3),
+       ('r2', 'w1', 'null_resource', 'n', 'null_resource.n', 'created',
+        '{"id":"1","triggers":{"s":"s3cr3t-pw","t":"plain"}}',
+        '[[{"type":"get_attr","value":"triggers"},{"type":"index","value":{"value":"s","type":"string"}}]]', 't', 't', 3),
+       ('r3', 'w1', 'null_resource', 'u', 'null_resource.u', 'created',
+        '{"id":"2","a":"s3cr3t-pw","b":"plain"}', '[{"unreadable":true}]', 't', 't', 3),
+       ('r4', 'w1', 'null_resource', 'o', 'null_resource.o', 'created',
+        '{"id":"3","triggers":{"s":"s3cr3t-pw"}}', '["triggers[\"s\"]"]', 't', 't', 3);
+INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, captured_at)
+VALUES ('h1', 'w1', 'random_password.p', 'import',
+        '{"id":"none","result":"s3cr3t-pw","bcrypt_hash":"$2a$h4sh","length":16}', 't'),
+       ('h2', 'w1', 'null_resource.n', 'import', '{"id":"1","triggers":{"s":"s3cr3t-pw","t":"plain"}}', 't'),
+       ('h3', 'w1', 'null_resource.u', 'create', '{"id":"2","a":"s3cr3t-pw","b":"plain"}', 't')
+"#;
+
+/// After migration 6: the marks of `PRE_V6_ROWS` are oxid's (an unreadable one masks every
+/// attribute but `id`) and their history is masked.
+async fn check_v6_marks(b: &dyn StateBackend) {
+    let marks = |address: &'static str| async move {
+        b.get_resource("w1", address)
+            .await
+            .unwrap()
+            .unwrap()
+            .sensitive_attrs
+    };
+    assert_eq!(
+        marks("random_password.p").await,
+        s(&["bcrypt_hash", "result"])
+    );
+    assert_eq!(marks("null_resource.n").await, s(&["triggers[\"s\"]"]));
+    assert_eq!(marks("null_resource.u").await, s(&["a", "b"]));
+    assert_eq!(marks("null_resource.o").await, s(&["triggers[\"s\"]"]));
+    let history = |address: &'static str| async move {
+        let rows = b.get_resource_history("w1", address, 10).await.unwrap();
+        let attrs = rows[0].attributes_json.as_deref().unwrap();
+        serde_json::from_str::<serde_json::Value>(attrs).unwrap()
+    };
+    let masked = "(sensitive value)";
+    assert_eq!(
+        history("random_password.p").await,
+        serde_json::json!({"id": "none", "result": masked, "bcrypt_hash": masked, "length": 16})
+    );
+    assert_eq!(
+        history("null_resource.n").await,
+        serde_json::json!({"id": "1", "triggers": {"s": masked, "t": "plain"}})
+    );
+    assert_eq!(
+        history("null_resource.u").await,
+        serde_json::json!({"id": "2", "a": masked, "b": masked})
+    );
+}
+
+/// Migration 6 rewrites marks imported as cty paths, and masks their history.
+#[tokio::test]
+async fn sqlite_v6_rewrites_imported_marks() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    )
+    .unwrap();
+    for (version, stmts) in &oxid::state::migration::SQLITE_MIGRATIONS[..5] {
+        for sql in *stmts {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 'now')",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(PRE_V6_ROWS).unwrap();
+
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    check_v6_marks(&b).await;
+    let rows = b
+        .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["v"], 6);
+
+    // A cty path left in a row (written by another tool) is still read as a mark.
+    conn.execute(
+        "UPDATE resources SET sensitive_attrs = '[[{\"type\":\"get_attr\",\"value\":\"result\"}]]'
+         WHERE address = 'random_password.p'",
+        [],
+    )
+    .unwrap();
+    let r = b.get_resource("w1", "random_password.p").await.unwrap();
+    assert_eq!(r.unwrap().sensitive_attrs, s(&["result"]));
 }
 
 #[tokio::test]
@@ -904,7 +1007,7 @@ mod pg {
             .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap();
-        assert_eq!(rows[0]["v"], 5);
+        assert_eq!(rows[0]["v"], 6);
         pool.close().await;
         t.drop().await;
     }
@@ -970,8 +1073,61 @@ mod pg {
         );
         assert_eq!(
             one("SELECT MAX(version)::text FROM schema_migrations").await,
-            "5"
+            "6"
         );
+        pool.close().await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_v6_rewrites_imported_marks() {
+        let t = pg_or_skip!();
+        drop(PostgresBackend::connect(&t.url, &t.name).await.unwrap());
+        let pool = t.raw().await;
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // In one transaction, as oxid runs them (migration 4's temp table drops on commit).
+        let mut tx = pool.begin().await.unwrap();
+        for (version, stmts) in &postgres_schema::PG_MIGRATIONS[..5] {
+            for sql in *stmts {
+                for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    sqlx::query(stmt).execute(&mut *tx).await.unwrap();
+                }
+            }
+            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, now())")
+                .bind(version)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        sqlx::raw_sql(&PRE_V6_ROWS.replace("'t'", "now()"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let b = t.backend().await;
+        check_v6_marks(&b).await;
+        let v: String = sqlx::query_scalar("SELECT MAX(version)::text FROM schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(v, "6");
+
+        // A cty path left in a row (written by another tool) is still read as a mark.
+        sqlx::query(
+            "UPDATE resources SET sensitive_attrs = '[[{\"type\":\"get_attr\",\"value\":\"result\"}]]'
+             WHERE address = 'random_password.p'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r = b.get_resource("w1", "random_password.p").await.unwrap();
+        assert_eq!(r.unwrap().sensitive_attrs, s(&["result"]));
         pool.close().await;
         t.drop().await;
     }
@@ -1561,6 +1717,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         sensitive_attrs: vec![],
         new_sensitive: vec![],
         schema_sensitive: vec![],
+        missing_marks: vec![],
         prior_version: Some(1),
         prior_fingerprint: None,
         moved_from: None,

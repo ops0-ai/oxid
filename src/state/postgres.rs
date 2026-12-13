@@ -645,6 +645,11 @@ impl StateBackend for PostgresBackend {
                         .with_context(|| format!("Postgres migration {version} failed"))?;
                 }
             }
+            if *version == 6 {
+                v6_marks(&mut tx)
+                    .await
+                    .context("Postgres migration 6 failed")?;
+            }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
                 .bind(version)
                 .bind(Self::now_dt())
@@ -1565,9 +1570,8 @@ impl StateBackend for PostgresBackend {
                 let id = uuid::Uuid::new_v4().to_string();
                 // Bind as serde_json::Value for JSONB columns
                 let attrs: serde_json::Value = instance.attributes.clone();
-                let sensitive: serde_json::Value =
-                    serde_json::to_value(&instance.sensitive_attributes)
-                        .unwrap_or(serde_json::json!([]));
+                let marks = instance.marks();
+                let sensitive = serde_json::to_value(&marks)?;
 
                 let result = sqlx::query(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
@@ -1598,14 +1602,12 @@ impl StateBackend for PostgresBackend {
                 match result {
                     Ok(r) if r.rows_affected() > 0 => {
                         imported += 1;
-                        let attrs_str =
-                            serde_json::to_string(&instance.attributes).unwrap_or_default();
                         let _ = self
                             .record_resource_history(
                                 workspace_id,
                                 &address,
                                 "import",
-                                Some(&attrs_str),
+                                Some(&instance.history(&marks)?),
                                 None,
                             )
                             .await;
@@ -1693,9 +1695,13 @@ impl StateBackend for PostgresBackend {
 
                 let id = uuid::Uuid::new_v4().to_string();
                 let attrs: serde_json::Value = new_attrs;
-                let sensitive: serde_json::Value =
-                    serde_json::to_value(&instance.sensitive_attributes)
-                        .unwrap_or(serde_json::json!([]));
+                // State without `sensitive_attributes` (before Terraform 0.15) keeps the marks
+                // saved.
+                let marks = match existing {
+                    Some(r) if instance.sensitive_attributes.is_null() => r.sensitive_attrs,
+                    _ => instance.marks(),
+                };
+                let sensitive = serde_json::to_value(&marks)?;
 
                 let result = sqlx::query(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
@@ -1754,7 +1760,7 @@ impl StateBackend for PostgresBackend {
                                     workspace_id,
                                     &address,
                                     act,
-                                    Some(&new_attrs_str),
+                                    Some(&instance.history(&marks)?),
                                     run_id,
                                 )
                                 .await;
@@ -1863,15 +1869,65 @@ fn output_from_row(r: &sqlx::postgres::PgRow) -> OutputValue {
     }
 }
 
+/// Migration 6: marks saved as cty paths become oxid's, and their history is masked (see
+/// `migration::sqlite_v6_marks`).
+async fn v6_marks(tx: &mut sqlx::PgConnection) -> Result<()> {
+    let rows = sqlx::query(
+        "SELECT workspace_id, address, attributes_json, sensitive_attrs FROM resources WHERE sensitive_attrs <> '[]'::jsonb",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in rows {
+        let stored: serde_json::Value = row.try_get("sensitive_attrs")?;
+        if serde_json::from_value::<Vec<String>>(stored.clone()).is_ok() {
+            continue;
+        }
+        let ws: String = row.try_get("workspace_id")?;
+        let address: String = row.try_get("address")?;
+        let attributes: serde_json::Value = row.try_get("attributes_json").unwrap_or_default();
+        let marks = super::models::stored_marks(&stored, &attributes);
+        sqlx::query(
+            "UPDATE resources SET sensitive_attrs = $1 WHERE workspace_id = $2 AND address = $3",
+        )
+        .bind(serde_json::to_value(&marks)?)
+        .bind(&ws)
+        .bind(&address)
+        .execute(&mut *tx)
+        .await?;
+        let history = sqlx::query(
+            "SELECT id, attributes_json FROM resource_history
+             WHERE workspace_id = $1 AND address = $2 AND attributes_json IS NOT NULL",
+        )
+        .bind(&ws)
+        .bind(&address)
+        .fetch_all(&mut *tx)
+        .await?;
+        for h in history {
+            let id: String = h.try_get("id")?;
+            let state: serde_json::Value = h.try_get("attributes_json")?;
+            let masked = crate::executor::engine::history_attributes(&state, &marks)?;
+            sqlx::query("UPDATE resource_history SET attributes_json = $1 WHERE id = $2")
+                .bind(parse_json(&masked))
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 fn resource_from_row(row: &sqlx::postgres::PgRow) -> ResourceState {
     // JSONB → serde_json::Value → String for model compatibility
     let attributes_json = read_jsonb_as_string(row, "attributes_json", "{}");
 
-    // JSONB → serde_json::Value → Vec<String>
+    // JSONB → serde_json::Value → Vec<String> (a column not read masks every attribute)
     let sensitive_val: serde_json::Value = row
         .try_get("sensitive_attrs")
-        .unwrap_or(serde_json::json!([]));
-    let sensitive_attrs: Vec<String> = serde_json::from_value(sensitive_val).unwrap_or_default();
+        .unwrap_or(serde_json::Value::Bool(false));
+    let sensitive_attrs = serde_json::from_value(sensitive_val.clone()).unwrap_or_else(|_| {
+        let attributes = serde_json::from_str(&attributes_json).unwrap_or_default();
+        super::models::stored_marks(&sensitive_val, &attributes)
+    });
 
     ResourceState {
         id: row.try_get("id").unwrap_or_default(),
@@ -2001,6 +2057,16 @@ struct TfInstance {
 impl TfInstance {
     fn private_bytes(&self) -> Option<Vec<u8>> {
         super::models::decode_tfstate_private(self.private.as_deref())
+    }
+
+    /// The saved marks of `sensitive_attributes`.
+    fn marks(&self) -> Vec<String> {
+        super::models::stored_marks(&self.sensitive_attributes, &self.attributes)
+    }
+
+    /// The attributes as `resource_history` stores them: masked by `marks`, as apply does.
+    fn history(&self, marks: &[String]) -> Result<String> {
+        crate::executor::engine::history_attributes(&self.attributes, marks)
     }
 }
 
