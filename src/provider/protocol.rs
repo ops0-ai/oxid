@@ -2,8 +2,9 @@ use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{bail, Context, Result};
+use hyper_util::rt::TokioIo;
 use tokio::io::AsyncBufReadExt;
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tonic::transport::Channel;
 use tracing::{debug, info, warn};
@@ -289,76 +290,32 @@ impl ProviderConnection {
             );
         };
 
-        // Connect via gRPC (supports both TCP and Unix socket)
-        // For unix sockets, we spin up a local TCP proxy because tonic's connect_with_connector
-        // doesn't properly apply h2 connection-level flow control window sizes, causing large
-        // responses (like the AWS provider's ~20MB schema) to hang indefinitely.
-        let endpoint_addr = if handshake.network_type == "unix" {
-            let socket_path = handshake.address.clone();
-            info!(
-                "Connecting to provider gRPC via unix socket: {}",
-                socket_path
-            );
-
-            // Bind a TCP listener on an ephemeral port
-            let tcp_listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .context("Failed to bind TCP proxy listener")?;
-            let proxy_addr = tcp_listener
-                .local_addr()
-                .context("Failed to get proxy address")?;
-            info!("TCP proxy for unix socket listening on {}", proxy_addr);
-
-            // Spawn the proxy task in the background
-            tokio::spawn(async move {
-                loop {
-                    match tcp_listener.accept().await {
-                        Ok((tcp_stream, _)) => {
-                            let path = socket_path.clone();
-                            tokio::spawn(async move {
-                                match UnixStream::connect(&path).await {
-                                    Ok(mut unix_stream) => {
-                                        let mut tcp_stream = tcp_stream;
-                                        // Propagates EOF both ways, so a provider that dies closes
-                                        // the gRPC connection and fails its pending RPCs.
-                                        let _ = tokio::io::copy_bidirectional(
-                                            &mut tcp_stream,
-                                            &mut unix_stream,
-                                        )
-                                        .await;
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to connect to unix socket {}: {}",
-                                            path,
-                                            e
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!("TCP proxy accept error: {}", e);
-                            break;
-                        }
-                    }
-                }
-            });
-
-            format!("http://{}", proxy_addr)
+        // Dial the provider's own socket, as OpenTofu does. go-plugin creates it in the user's
+        // temp dir, not writable by other users, so no one else can call the provider; a
+        // loopback proxy would let any local user in.
+        let endpoint = if handshake.network_type == "unix" {
+            // The URI is unused: the connector dials the socket.
+            "http://[::]:0".to_string()
         } else {
-            let endpoint = format!("http://{}", handshake.address);
-            info!("Connecting to provider gRPC at {}", endpoint);
-            endpoint
+            format!("http://{}", handshake.address)
         };
-
-        let channel = Channel::from_shared(endpoint_addr.clone())
+        info!("Connecting to provider gRPC at {}", handshake.address);
+        let endpoint = Channel::from_shared(endpoint)
             .context("Invalid provider endpoint")?
             .initial_stream_window_size((1 << 31) - 1)
-            .initial_connection_window_size((1 << 31) - 1)
-            .connect()
-            .await
-            .context("Failed to connect to provider gRPC")?;
+            .initial_connection_window_size((1 << 31) - 1);
+        let channel = if handshake.network_type == "unix" {
+            let path = handshake.address.clone();
+            endpoint
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let path = path.clone();
+                    async move { UnixStream::connect(path).await.map(TokioIo::new) }
+                }))
+                .await
+        } else {
+            endpoint.connect().await
+        }
+        .context("Failed to connect to provider gRPC")?;
 
         // AWS provider schema is ~256MB, so we need large message limits
         const MAX_MSG_SIZE: usize = 256 * 1024 * 1024;

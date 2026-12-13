@@ -2220,6 +2220,8 @@ output "n" {{ value = null_resource.noop.id }}
     ));
     assert!(apply.contains("n = \""), "{apply}");
     assert!(!apply.contains("c = "), "{apply}");
+    // The skipped data source is not read, so no "Reading..." for it.
+    assert!(!apply.contains("data.local_file.d"), "{apply}");
     assert_eq!(state_addresses(dir.path()), ["null_resource.noop"]);
 }
 
@@ -2314,4 +2316,58 @@ output "big" {{ value = 1e20 }}
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("      - w = null\n"), "{plan}");
     assert!(!plan.contains("null -> null"), "{plan}");
+}
+
+/// Nothing else on the machine can reach a running provider (which holds cloud
+/// credentials) through oxid: oxid listens on no TCP port during a run.
+#[test]
+fn provider_is_not_reachable_through_a_tcp_listener() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+resource "time_sleep" "s" { create_duration = "3s" }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply", "--auto-approve"])
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    // Keep reading to the end: a closed pipe would kill oxid with SIGPIPE.
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if line.unwrap().contains("time_sleep.s: Creating") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("apply never started time_sleep.s");
+    let lsof = Command::new("lsof")
+        .args(["-a", "-n", "-P", "-iTCP", "-sTCP:LISTEN", "-p"])
+        .arg(child.id().to_string())
+        .output()
+        .expect("lsof");
+    let listening = String::from_utf8_lossy(&lsof.stdout).to_string();
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(
+        listening.trim().is_empty(),
+        "oxid listens on TCP:\n{listening}"
+    );
+    assert!(status.success());
 }
