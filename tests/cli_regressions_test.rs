@@ -204,7 +204,10 @@ resource "random_password" "p" {
   keepers = { v = var.v }
 }
 output "greeting" { value = "hello-${var.v}" }
-output "pw" { value = random_password.p.result }
+output "pw" {
+  value     = random_password.p.result
+  sensitive = true
+}
 "#,
     );
     ok(oxid(dir.path(), &["init"]));
@@ -245,7 +248,8 @@ output "pw" { value = random_password.p.result }
     ));
     assert!(apply.contains("2 added, 0 changed, 2 destroyed"), "{apply}");
     assert!(!apply.contains(&password), "{apply}");
-    // An output showing a schema-sensitive attribute is masked, at apply and in later plans.
+    // An output of a schema-sensitive attribute (declared sensitive) is masked, at apply and
+    // in later plans.
     assert!(
         apply.contains("pw") && apply.contains("<sensitive>"),
         "{apply}"
@@ -765,8 +769,9 @@ fn aliased_null_provider_resolves() {
     assert!(plan.contains("1 to add"), "{plan}");
 }
 
-/// Outputs are masked when they show something sensitive, not when they share a value with
-/// an attribute that was masked only because it also shows a sensitive variable.
+/// Outputs are masked when they are sensitive (as OpenTofu requires of outputs referencing
+/// a secret), not when they share a value with an attribute that was masked only because it
+/// also shows a sensitive variable.
 #[test]
 fn output_masking_follows_sensitivity() {
     let dir = project(
@@ -788,8 +793,14 @@ resource "null_resource" "a" {
   triggers = { s = var.secret, pet = random_pet.p.id }
 }
 output "pet" { value = random_pet.p.id }
-output "pw" { value = random_password.pw.result }
-output "derived" { value = "x-${var.secret}" }
+output "pw" {
+  value     = random_password.pw.result
+  sensitive = true
+}
+output "derived" {
+  value     = "x-${var.secret}"
+  sensitive = true
+}
 "#,
     );
     ok(oxid(dir.path(), &["init"]));
@@ -1238,4 +1249,171 @@ resource "null_resource" "n" {
     ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
     let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
     assert!(saved.contains("none-of-these"), "{saved}");
+}
+
+const NULL_RANDOM_LOCAL: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+    local  = { source = "hashicorp/local", version = "2.5.2" }
+  }
+}
+"#;
+
+/// Marks follow references, as in OpenTofu: `prefix` (set from a sensitive variable) is
+/// marked, the computed `id` is not, so what uses the id is not either, and the plan right
+/// after apply has no changes.
+#[test]
+fn computed_values_of_marked_resources_plan_no_changes() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+variable "pw" {{
+  default   = "HuntEr2Secret"
+  sensitive = true
+}}
+resource "random_pet" "q" {{ prefix = var.pw }}
+resource "null_resource" "n" {{ triggers = {{ p = random_pet.q.id }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(saved_marks(dir.path(), "random_pet.q"), ["prefix"]);
+    assert!(saved_marks(dir.path(), "null_resource.n").is_empty());
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+}
+
+/// Only the attributes whose expression references a secret are marked, not every value
+/// unknown next to it; a value derived from a secret (`upper(...)`) keeps its mark for good.
+#[test]
+fn only_attributes_referencing_secrets_are_marked() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "random_pet" "x" {{}}
+resource "random_password" "p" {{ length = 16 }}
+resource "local_file" "f" {{
+  filename = "${{path.module}}/out-${{random_pet.x.id}}.txt"
+  content  = random_password.p.result
+}}
+resource "null_resource" "a" {{ triggers = {{ x = upper(random_password.p.result) }} }}
+resource "null_resource" "b" {{ triggers = {{ aid = null_resource.a.id }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(
+        saved_marks(dir.path(), "local_file.f"),
+        ["content", "sensitive_content"]
+    );
+    assert_eq!(saved_marks(dir.path(), "null_resource.a"), ["triggers"]);
+    assert!(saved_marks(dir.path(), "null_resource.b").is_empty());
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(saved_marks(dir.path(), "null_resource.a"), ["triggers"]);
+
+    let upper = attributes(dir.path(), "null_resource.a")["triggers"]["x"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
+    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
+    assert!(!saved.contains(&upper), "{saved}");
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.a"]));
+    assert!(!shown.contains(&upper), "{shown}");
+}
+
+/// A removed resource's secret values only mask what shows them: the resource that no longer
+/// uses a sensitive variable is updated to drop its mark in the same plan, as in OpenTofu.
+#[test]
+fn removed_resources_do_not_keep_marks_on_others() {
+    let config = |sensitive: bool, both: bool| {
+        let x = r#"resource "null_resource" "x" { triggers = { p = var.pw } }"#;
+        format!(
+            r#"{NULL_ONLY}
+variable "pw" {{
+  default   = "HuntEr2Secret"
+  sensitive = {sensitive}
+}}
+resource "null_resource" "y" {{ triggers = {{ p = var.pw }} }}
+{}
+"#,
+            if both { x } else { "" }
+        )
+    };
+    let dir = project(&config(true, true));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), config(false, false)).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("Plan: 0 to add, 1 to change, 1 to destroy."),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("null_resource.y will be updated in-place"),
+        "{plan}"
+    );
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(saved_marks(dir.path(), "null_resource.y").is_empty());
+}
+
+/// An output referencing a sensitive value must be declared sensitive (OpenTofu's "Output
+/// refers to sensitive values"), unless `nonsensitive()` lifts the mark. Sensitive outputs
+/// are masked in plans, apply and the `oxid output` listing, and shown when asked for with
+/// `-raw` or `--json`.
+#[test]
+fn outputs_referencing_secrets_must_be_sensitive() {
+    let body = r#"
+resource "random_password" "p" { length = 16 }
+output "plain" { value = nonsensitive(upper(random_password.p.result)) }
+"#;
+    let dir = project(&format!(
+        "{NULL_RANDOM_LOCAL}{body}output \"u\" {{ value = length(random_password.p.result) }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    for args in [&["plan"][..], &["apply", "--auto-approve"]] {
+        let o = oxid(dir.path(), args);
+        assert!(!o.status.success(), "{}", text(&o));
+        let t = text(&o);
+        assert!(
+            t.contains("output \"u\": Output refers to sensitive values"),
+            "{t}"
+        );
+        assert!(t.contains("sensitive = true"), "{t}");
+    }
+    assert!(state_addresses(dir.path()).is_empty());
+
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{NULL_RANDOM_LOCAL}{body}output \"u\" {{\n  value     = random_password.p.result\n  sensitive = true\n}}\n"
+        ),
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("+ u     = (sensitive value)"), "{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!apply.contains(&password), "{apply}");
+    assert!(apply.contains("u     = <sensitive>"), "{apply}");
+    assert!(apply.contains(&password.to_uppercase()), "{apply}");
+    let listed = ok(oxid(dir.path(), &["output"]));
+    assert!(
+        listed.contains("u = <sensitive>") && !listed.contains(&password),
+        "{listed}"
+    );
+    let raw = oxid(dir.path(), &["output", "-raw", "u"]);
+    assert_eq!(String::from_utf8_lossy(&raw.stdout), password);
+    let json = ok(oxid(dir.path(), &["output", "--json", "u"]));
+    assert!(json.contains(&password), "{json}");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("No changes") && !plan.contains(&password),
+        "{plan}"
+    );
 }

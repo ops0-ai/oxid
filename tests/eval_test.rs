@@ -861,6 +861,10 @@ fn terraform_functions_used_in_validations() {
         (r#"toset([true, false, null])"#, json!([false, true, null])),
         (r#"toset(["b", null, "a"])"#, json!(["a", "b", null])),
         (r#"toset([2, null, 1])"#, json!([1, 2, null])),
+        // mixed element types become strings
+        (r#"toset(["b", 1, null])"#, json!(["1", "b", null])),
+        (r#"toset(["a", true, 2, "2"])"#, json!(["2", "a", "true"])),
+        (r#"tolist(["b", 1])"#, json!(["b", "1"])),
         (r#"alltrue([null])"#, json!(false)),
         (r#"anytrue([true, null])"#, json!(true)),
         (r#"null || true"#, json!(true)),
@@ -876,6 +880,7 @@ fn terraform_functions_used_in_validations() {
         (r#"one(null)"#, "must be a list"),
         (r#"min()"#, "at least one"),
         (r#"sum([])"#, "empty"),
+        (r#"toset([1, true])"#, "any single type"),
         (r#"true && tonumber("x") == 1"#, "cannot convert"),
         // a short-circuited right side must still be a bool
         (r#"true || 1"#, "expected a bool"),
