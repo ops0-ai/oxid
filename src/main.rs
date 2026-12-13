@@ -191,6 +191,10 @@ enum Commands {
         /// Output as JSON (Terraform-compatible format)
         #[arg(long)]
         json: bool,
+
+        /// Print one string, number or bool output as is (no quotes), for scripts
+        #[arg(long, requires = "name", conflicts_with = "json")]
+        raw: bool,
     },
 
     /// Validate configuration without running anything
@@ -317,10 +321,10 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     reset_sigpipe();
 
-    // Terraform spells it `-upgrade`; clap only knows `--upgrade`.
+    // Terraform spells them `-upgrade` and `-raw`; clap only knows `--upgrade` and `--raw`.
     let cli = Cli::parse_from(std::env::args_os().map(|a| {
-        if a == "-upgrade" {
-            "--upgrade".into()
+        if a == "-upgrade" || a == "-raw" {
+            format!("-{}", a.to_string_lossy()).into()
         } else {
             a
         }
@@ -403,7 +407,11 @@ async fn main() -> Result<()> {
         Commands::Graph { ref graph_type } => cmd_graph(&cli, graph_type).await,
         Commands::Providers => cmd_providers(&cli).await,
         Commands::Drift { no_refresh } => cmd_drift(&cli, !no_refresh).await,
-        Commands::Output { ref name, json } => cmd_output(&cli, name.as_deref(), json).await,
+        Commands::Output {
+            ref name,
+            json,
+            raw,
+        } => cmd_output(&cli, name.as_deref(), json, raw).await,
         Commands::Validate => cmd_validate(&cli).await,
         Commands::BlastRadius {
             ref resource,
@@ -3317,7 +3325,7 @@ fn json_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     }
 }
 
-async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool) -> Result<()> {
+async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -3334,7 +3342,7 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool) -> Result<()> {
         .filter(|o| name.is_none_or(|n| n == o.output_name))
     {
         if let Some(ref e) = o.decrypt_error {
-            if json {
+            if json || raw {
                 bail!("{e}");
             }
             eprintln!("{} {e}", "warning:".yellow().bold());
@@ -3357,7 +3365,21 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool) -> Result<()> {
                         "value": value,
                     });
                     println!("{}", serde_json::to_string_pretty(&entry)?);
-                } else if o.sensitive {
+                } else if raw {
+                    // As `tofu output -raw`: sensitive values too, no newline after.
+                    let value: serde_json::Value = serde_json::from_str(&o.output_value)
+                        .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
+                    match value {
+                        serde_json::Value::String(s) => print!("{s}"),
+                        serde_json::Value::Number(n) => print!("{n}"),
+                        serde_json::Value::Bool(b) => print!("{b}"),
+                        _ => bail!(
+                            "Unsupported value for raw output: output \"{}\" is not a string, \
+                             number or bool (use --json)",
+                            o.output_name
+                        ),
+                    }
+                } else if o.sensitive && o.decrypt_error.is_some() {
                     println!("{} = <sensitive>", o.output_name);
                 } else {
                     // Try to parse as JSON for pretty display, else raw string

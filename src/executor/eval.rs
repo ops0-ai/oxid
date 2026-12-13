@@ -1068,6 +1068,8 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
 }
 
 const BUILTINS: &[&str] = &[
+    "sensitive",
+    "nonsensitive",
     "tolist",
     "toset",
     "tomap",
@@ -1229,6 +1231,11 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
                 Json::Null | Json::Object(_) => a[0].clone(),
                 other => bail!("cannot convert {} to a map", type_name(other)),
             }
+        }
+        // Marks are worked out from references (`marks.rs`): the value passes through.
+        "sensitive" | "nonsensitive" => {
+            arity(1)?;
+            a[0].clone()
         }
         "tostring" => {
             arity(1)?;
