@@ -1037,7 +1037,12 @@ resource "null_resource" "b" {
 "#,
     );
     ok(oxid(dir.path(), &["init"]));
-    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    // Not known when planned, but still marked (through the reference) and saved.
+    assert!(apply.contains("triggers = (sensitive value)"), "{apply}");
+    assert_eq!(saved_marks(dir.path(), "null_resource.b"), ["triggers"]);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
     let password = attributes(dir.path(), "random_password.p")["result"]
         .as_str()
         .unwrap()
@@ -1095,4 +1100,142 @@ fn destroyed_maps_show_minus_lines() {
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("- \"q\" = \"plain\""), "{plan}");
     assert!(!plan.contains("+ \"q\""), "{plan}");
+}
+
+/// The `sensitive_attrs` saved with the row at `address`.
+fn saved_marks(dir: &Path, address: &str) -> Vec<String> {
+    let rows = query(
+        dir,
+        &format!("SELECT sensitive_attrs FROM resources WHERE address = '{address}'"),
+    );
+    match &rows[0]["sensitive_attrs"] {
+        serde_json::Value::String(s) => serde_json::from_str(s).unwrap(),
+        v => serde_json::from_value(v.clone()).unwrap(),
+    }
+}
+
+fn pw_config(value: &str, sensitive: bool) -> String {
+    format!(
+        r#"{NULL_ONLY}
+variable "pw" {{
+  default   = "{value}"
+  sensitive = {sensitive}
+}}
+resource "null_resource" "n" {{
+  triggers = {{ p = var.pw }}
+}}
+"#
+    )
+}
+
+/// A value that becomes sensitive after its resource exists is an in-place update saving
+/// the mark (as in OpenTofu), so it stays masked once the variable and resource are gone.
+#[test]
+fn values_that_become_sensitive_keep_their_mark() {
+    let dir = project(&pw_config("HuntEr2Secret", false));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), pw_config("HuntEr2Secret", true)).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("will be updated in-place"), "{plan}");
+    assert!(!plan.contains("HuntEr2Secret"), "{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("1 changed"), "{apply}");
+    assert_eq!(saved_marks(dir.path(), "null_resource.n"), ["triggers"]);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+
+    std::fs::write(dir.path().join("main.tf"), NULL_ONLY).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
+    assert!(!plan.contains("HuntEr2Secret"), "{plan}");
+    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
+    assert!(!saved.contains("HuntEr2Secret"), "{saved}");
+    let state = ok(oxid(dir.path(), &["state", "show", "null_resource.n"]));
+    assert!(!state.contains("HuntEr2Secret"), "{state}");
+}
+
+/// Marks are saved from the new configuration only: once a value is no longer sensitive,
+/// its later changes show.
+#[test]
+fn marks_go_away_with_the_sensitivity() {
+    let dir = project(&pw_config("HuntEr2Secret", true));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), pw_config("plainvalue1", false)).unwrap();
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(!apply.contains("HuntEr2Secret"), "{apply}");
+    assert!(saved_marks(dir.path(), "null_resource.n").is_empty());
+    std::fs::write(dir.path().join("main.tf"), pw_config("plainvalue2", false)).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("plainvalue2"), "{plan}");
+}
+
+/// A value copied into another resource's sensitive attribute after apply (here an id) does
+/// not plan an update of the resource it came from: matching values cannot tell which way
+/// the value flowed.
+#[test]
+fn values_copied_into_sensitive_attributes_plan_no_changes() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null  = { source = "hashicorp/null", version = "3.2.4" }
+    local = { source = "hashicorp/local", version = "2.5.2" }
+  }
+}
+resource "null_resource" "a" {}
+resource "local_sensitive_file" "f" {
+  content  = null_resource.a.id
+  filename = "${path.module}/f.txt"
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+}
+
+/// A sensitive value not known until apply (a new random_password) does not mask the other
+/// unknown values, and a stored mark on an `id` does not hide values containing that id.
+#[test]
+fn unknown_and_id_values_are_not_secrets() {
+    let config = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" { length = 16 }
+resource "null_resource" "n" {
+  triggers = { x = "none-of-these" }
+}
+"#;
+    let dir = project(config);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    for address in ["null_resource.n", "random_password.p"] {
+        let marks = saved_marks(dir.path(), address);
+        assert!(!marks.contains(&"id".to_string()), "{address}: {marks:?}");
+    }
+
+    // As saved before this was fixed: random_password's id ("none") marked.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET sensitive_attrs = '[\"bcrypt_hash\",\"id\",\"result\"]'
+         WHERE address = 'random_password.p'",
+        [],
+    )
+    .unwrap();
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.n"]));
+    assert!(shown.contains("none-of-these"), "{shown}");
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config.replace(r#"resource "random_password" "p" { length = 16 }"#, ""),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
+    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
+    assert!(saved.contains("none-of-these"), "{saved}");
 }
