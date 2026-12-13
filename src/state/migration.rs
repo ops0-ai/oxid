@@ -59,6 +59,15 @@ UPDATE resources SET address = f.new FROM oxid_v4_moves f
 DROP TABLE oxid_v4_moves;
 ";
 
+/// Migration 5 (both backends): `run_resources.action` written by earlier versions as plan
+/// symbols becomes the words `resource_history.action` uses.
+pub const V5_RUN_ACTION_WORDS: &str = "
+UPDATE run_resources SET action = CASE action
+    WHEN '+' THEN 'create' WHEN '~' THEN 'update' WHEN '-' THEN 'delete'
+    WHEN '-/+' THEN 'replace' WHEN '<=' THEN 'read' END
+WHERE action IN ('+', '~', '-', '-/+', '<=')
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -66,10 +75,11 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (2, &[SQLITE_V2]),
     (3, &[SQLITE_V3]),
     (4, &[SQLITE_V4]),
+    (5, &[V5_RUN_ACTION_WORDS]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 4;
+pub const LATEST_VERSION: i64 = 5;
 
 /// Fail if the database was written by a newer oxid.
 pub fn ensure_not_newer(found: i64) -> Result<()> {

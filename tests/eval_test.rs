@@ -1087,3 +1087,42 @@ fn nullable_false_null_value_takes_the_default() {
     let e = err_of(build_variable_defaults(&ws));
     assert!(e.contains("must not be null"), "{e}");
 }
+
+/// History and drift show a sensitive value masked: where the resource's marks point, and
+/// wherever a value of a sensitive attribute shows; `id` is kept.
+#[test]
+fn history_and_drift_mask_sensitive_values() {
+    use oxid::executor::engine::{history_masked, masked_at, Secrets};
+    let state = json!({
+        "id": "none",
+        "result": "pw-123456",
+        "tags": { "copy": "pw-123456", "plain": "x" },
+    });
+    let marks = vec!["result".to_string(), "id".to_string()];
+    let secrets = Secrets::new(&["pw-123456".to_string()]).unwrap();
+    assert_eq!(
+        history_masked(&state, &marks, &secrets),
+        json!({
+            "id": "none",
+            "result": "(sensitive value)",
+            "tags": { "copy": "(sensitive value)", "plain": "x" },
+        })
+    );
+    let none = Secrets::new(&[]).unwrap();
+    assert_eq!(
+        masked_at(&state, "result", &marks, &none),
+        Some(json!("(sensitive value)"))
+    );
+    assert_eq!(
+        masked_at(&state, "tags.copy", &marks, &secrets),
+        Some(json!("(sensitive value)"))
+    );
+    assert_eq!(masked_at(&state, "tags.plain", &marks, &secrets), None);
+    assert_eq!(masked_at(&state, "id", &marks, &secrets), None);
+    // A map marked whole hides each of its keys.
+    let marks = vec!["tags".to_string()];
+    assert_eq!(
+        masked_at(&state, "tags.plain", &marks, &none),
+        Some(json!("(sensitive value)"))
+    );
+}

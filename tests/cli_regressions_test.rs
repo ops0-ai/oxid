@@ -2902,3 +2902,289 @@ fn graph_labels_data_sources_once() {
     );
     assert!(!dot.contains("data.data."), "{dot}");
 }
+
+// ─── v0.5.0 release fixes ──────────────────────────────────────────────────────
+
+/// `oxid` with `input` on stdin (for confirmation prompts).
+fn oxid_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+const RANDOM_PW: &str = r#"
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" { length = 16 }
+"#;
+
+/// As in OpenTofu: `workspace new` switches to the new workspace, prompts name a workspace
+/// other than `default`, and a declined destroy fails.
+#[test]
+fn workspace_new_switches_and_prompts_name_the_workspace() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"n\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let created = ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    assert!(
+        created.contains("Created and switched to workspace \"dev\"!"),
+        "{created}"
+    );
+    let list = ok(oxid(dir.path(), &["workspace", "list"]));
+    assert!(list.contains("* dev"), "{list}");
+
+    let declined = oxid_stdin(dir.path(), &["apply"], "no\n");
+    let t = text(&declined);
+    assert!(!declined.status.success(), "{t}");
+    assert!(
+        t.contains("Do you want to perform these actions in workspace \"dev\"?"),
+        "{t}"
+    );
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+
+    let declined = oxid_stdin(dir.path(), &["destroy"], "no\n");
+    let t = text(&declined);
+    assert_eq!(declined.status.code(), Some(1), "{t}");
+    assert!(t.contains("Destroy cancelled."), "{t}");
+    assert!(
+        t.contains("Do you really want to destroy all resources in workspace \"dev\"?"),
+        "{t}"
+    );
+    assert_eq!(state_addresses(dir.path()), ["null_resource.n"]);
+}
+
+/// As in OpenTofu, a workspace still tracking resources is deleted only with `-force`.
+#[test]
+fn workspace_delete_refuses_a_workspace_tracking_resources() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"n\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    ok(oxid(dir.path(), &["workspace", "select", "dev"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    ok(oxid(dir.path(), &["workspace", "select", "default"]));
+    let refused = oxid(dir.path(), &["workspace", "delete", "dev"]);
+    let t = text(&refused);
+    assert!(!refused.status.success(), "{t}");
+    assert!(t.contains("Workspace is not empty"), "{t}");
+    assert!(t.contains("null_resource.n"), "{t}");
+    ok(oxid(dir.path(), &["workspace", "delete", "-force", "dev"]));
+    let list = ok(oxid(dir.path(), &["workspace", "list"]));
+    assert!(!list.contains("dev"), "{list}");
+}
+
+/// A declined destroy fails; the default workspace's prompt does not name it (as in
+/// OpenTofu).
+#[test]
+fn declined_destroy_in_default_workspace_exits_1() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"n\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let declined = oxid_stdin(dir.path(), &["destroy"], "no\n");
+    let t = text(&declined);
+    assert_eq!(declined.status.code(), Some(1), "{t}");
+    assert!(
+        t.contains("Do you really want to destroy all resources?"),
+        "{t}"
+    );
+    assert!(t.contains("Destroy cancelled."), "{t}");
+    assert_eq!(state_addresses(dir.path()), ["null_resource.n"]);
+}
+
+/// Sensitive attributes are masked in `history`, text and JSON, also once the resource is
+/// gone from state; `state show` masks them too.
+#[test]
+fn history_masks_sensitive_attributes() {
+    let dir = project(RANDOM_PW);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let secret = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let check = |dir: &Path| {
+        for args in [
+            &["history", "random_password.p", "--json"][..],
+            &["history", "random_password.p"],
+        ] {
+            let shown = ok(oxid(dir, args));
+            assert!(!shown.contains(&secret), "{args:?}: {shown}");
+        }
+    };
+    check(dir.path());
+    let json = ok(oxid(
+        dir.path(),
+        &["history", "random_password.p", "--json"],
+    ));
+    assert!(json.contains("(sensitive value)"), "{json}");
+    let state = ok(oxid(dir.path(), &["state", "show", "random_password.p"]));
+    assert!(!state.contains(&secret), "{state}");
+
+    // Removed from the configuration: destroyed, its history stays masked.
+    std::fs::write(
+        dir.path().join("main.tf"),
+        RANDOM_PW.replace("resource \"random_password\" \"p\" { length = 16 }", ""),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert!(state_addresses(dir.path()).is_empty());
+    check(dir.path());
+}
+
+/// Global options work before or after the subcommand, `-name` spelling included.
+#[test]
+fn global_options_work_after_the_subcommand() {
+    let dir = project("variable \"v\" { default = \"x\" }\n");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_oxid"))
+            .current_dir(dir.path())
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("OXID_DATABASE_URL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    ok(run(&["init", "-w", ".state"]));
+    assert!(dir.path().join(".state").exists());
+    for args in [
+        &["plan", "-parallelism=5", "-w", ".state"][..],
+        &["plan", "-c", ".", "-w", ".state"],
+        &[
+            "plan",
+            "--parallelism",
+            "3",
+            "--config",
+            ".",
+            "--working-dir",
+            ".state",
+        ],
+        &["-p", "2", "plan", "-w", ".state"],
+    ] {
+        let out = ok(run(args));
+        assert!(out.contains("No changes"), "{args:?}: {out}");
+    }
+}
+
+/// An output's precondition is checked before its value is evaluated, so the custom error
+/// shows rather than the value's own error.
+#[test]
+fn output_precondition_is_checked_before_its_value() {
+    let dir = project(
+        r#"
+variable "l" { default = [] }
+output "first" {
+  value = var.l[0]
+  precondition {
+    condition     = length(var.l) > 0
+    error_message = "l must not be empty."
+  }
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("l must not be empty."), "{t}");
+}
+
+/// `oxid providers` lists providers only implied by resource and data source types.
+#[test]
+fn providers_lists_implied_providers() {
+    let dir = project(
+        "resource \"null_resource\" \"n\" {}\ndata \"random_id\" \"r\" { byte_length = 2 }\n",
+    );
+    let out = ok(oxid(dir.path(), &["providers"]));
+    assert!(!out.contains("No providers required"), "{out}");
+    assert!(out.contains("hashicorp/null"), "{out}");
+    assert!(out.contains("hashicorp/random"), "{out}");
+}
+
+/// `run_resources.action` holds words, as `resource_history.action` does.
+#[test]
+fn run_results_store_action_words() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"n\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let rows = query(dir.path(), "SELECT action FROM run_resources");
+    assert_eq!(rows, [serde_json::json!({"action": "create"})]);
+}
+
+/// Arguments after `--` are left as they are (not taken for `-flag` spellings).
+#[test]
+fn arguments_after_double_dash_are_not_rewritten() {
+    let dir = project("");
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["history", "--", "-json"]));
+    assert!(out.contains("No history found for -json."), "{out}");
+}
+
+/// Columns sharing a name are all shown, the later ones as `name_2`, `name_3`, in every
+/// format.
+#[test]
+fn query_keeps_columns_sharing_a_name() {
+    let dir = project("");
+    ok(oxid(dir.path(), &["init"]));
+    let sql = "SELECT 1 AS b, 2 AS a, 3 AS b, 4 AS b";
+    let rows = query(dir.path(), sql);
+    assert_eq!(
+        rows,
+        [serde_json::json!({"b": 1, "a": 2, "b_2": 3, "b_3": 4})]
+    );
+    let csv = ok(oxid(dir.path(), &["query", sql, "-f", "csv"]));
+    assert!(csv.contains("b,a,b_2,b_3\n1,2,3,4"), "{csv}");
+    let table = ok(oxid(dir.path(), &["query", sql]));
+    assert!(table.contains("B | A | B_2 | B_3"), "{table}");
+    assert!(table.contains("1 | 2 | 3   | 4"), "{table}");
+}
+
+/// `oxid sync` records a run, and its history rows carry the run id.
+#[test]
+fn sync_history_rows_have_a_run_id() {
+    let dir = project("");
+    ok(oxid(dir.path(), &["init"]));
+    std::fs::write(
+        dir.path().join("s.tfstate"),
+        r#"{"version":4,"serial":1,"lineage":"x","outputs":{},"resources":[
+  {"mode":"managed","type":"null_resource","name":"n",
+   "provider":"provider[\"registry.terraform.io/hashicorp/null\"]",
+   "instances":[{"schema_version":0,"attributes":{"id":"1","triggers":null}}]}]}"#,
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["sync", "--state-file", "s.tfstate"]));
+    let rows = query(
+        dir.path(),
+        "SELECT h.action AS action, r.operation AS op, r.status AS status
+         FROM resource_history h JOIN runs r ON r.id = h.run_id",
+    );
+    assert_eq!(
+        rows,
+        [serde_json::json!({"action": "create", "op": "sync", "status": "succeeded"})]
+    );
+}

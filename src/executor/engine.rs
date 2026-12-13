@@ -43,6 +43,21 @@ impl std::fmt::Display for ResourceAction {
     }
 }
 
+impl ResourceAction {
+    /// The action as stored in state (`run_resources.action`, like `resource_history.action`).
+    pub fn word(&self) -> &'static str {
+        use crate::state::models::action;
+        match self {
+            ResourceAction::Create => action::CREATE,
+            ResourceAction::Update => action::UPDATE,
+            ResourceAction::Delete => action::DELETE,
+            ResourceAction::Replace => action::REPLACE,
+            ResourceAction::Read => action::READ,
+            ResourceAction::NoOp => action::NOOP,
+        }
+    }
+}
+
 /// A planned change for a single resource.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlannedChange {
@@ -463,9 +478,10 @@ impl ResourceEngine {
                         Arc::clone(&planner.resource_states),
                     )
                     .with_scope(Arc::clone(&planner.scope));
+                    // Preconditions first, as in OpenTofu: they guard the value.
+                    check_output_preconditions(out, &ctx, false)?;
                     let v = eval_expression(&out.value, &ctx)
                         .with_context(|| format!("in output \"{name}\""))?;
-                    check_output_preconditions(out, &ctx, false)?;
                     value = Some(v).filter(|v| !contains_unknown(v));
                 }
                 outputs.push(PlannedOutput {
@@ -1128,7 +1144,7 @@ impl ResourceEngine {
                             resource_state.private = apply_result.private_data.clone();
                             resource_state.schema_version =
                                 schema.as_deref().and_then(schema_version_of);
-                            resource_state.sensitive_attrs = marks;
+                            resource_state.sensitive_attrs = marks.clone();
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -1159,7 +1175,7 @@ impl ResourceEngine {
                                     &ws_id,
                                     address,
                                     action,
-                                    Some(&resource_state.attributes_json),
+                                    Some(&history_attributes(new_state, &marks)?),
                                     run_id.as_deref(),
                                 )
                                 .await;
@@ -1196,7 +1212,7 @@ impl ResourceEngine {
                                         &ws_id,
                                         address,
                                         "deposed",
-                                        Some(&serde_json::to_string(&old)?),
+                                        Some(&history_attributes(&old, &marks)?),
                                         run_id.as_deref(),
                                     )
                                     .await;
@@ -1329,7 +1345,7 @@ impl ResourceEngine {
             .changes
             .iter()
             .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
-            .map(|c| (c.address.as_str(), c.action.to_string()));
+            .map(|c| (c.address.as_str(), c.action.word()));
         record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
         Ok(ApplySummary {
@@ -1483,7 +1499,7 @@ impl ResourceEngine {
             .count();
         let actions = to_destroy
             .iter()
-            .map(|a| (a.as_str(), ResourceAction::Delete.to_string()));
+            .map(|a| (a.as_str(), ResourceAction::Delete.word()));
         record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
         Ok(ApplySummary {
@@ -2438,6 +2454,59 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
     }
 }
 
+/// What history shows (and, from 0.5.0, stores) for a sensitive value.
+pub const SENSITIVE_VALUE: &str = "(sensitive value)";
+
+/// `state` as history shows it: what `marks` point to, and strings showing one of `secrets`,
+/// replaced by [`SENSITIVE_VALUE`]. `id` is kept: the object's identifier, needed to find a
+/// deposed object (see [`masked_strings`] for why it is not a secret).
+pub fn history_masked(
+    state: &serde_json::Value,
+    marks: &[String],
+    secrets: &Secrets,
+) -> serde_json::Value {
+    let mut keys: Vec<String> = marks.iter().filter(|k| *k != "id").cloned().collect();
+    for (k, v) in state.as_object().into_iter().flatten() {
+        if k != "id" {
+            revealing(v, k, secrets, &mut keys);
+        }
+    }
+    let mut shown = state.clone();
+    super::marks::mask(&mut shown, &keys, &serde_json::Value::from(SENSITIVE_VALUE));
+    shown
+}
+
+/// For drift output: the value at `attr` (`key`, or `key.sub` inside a map) of `state` as
+/// history shows it, when masking changes it (it shows a sensitive value).
+pub fn masked_at(
+    state: &serde_json::Value,
+    attr: &str,
+    marks: &[String],
+    secrets: &Secrets,
+) -> Option<serde_json::Value> {
+    let at = |v: &serde_json::Value| -> Option<serde_json::Value> {
+        let (key, sub) = match attr.split_once('.') {
+            Some((key, sub)) => (key, Some(sub)),
+            None => (attr, None),
+        };
+        let v = v.get(key)?;
+        match sub {
+            // A map masked whole is a string: shown for each of its keys.
+            Some(sub) if v.is_object() => v.get(sub).cloned(),
+            _ => Some(v.clone()),
+        }
+    };
+    let shown = at(&history_masked(state, marks, secrets))?;
+    (Some(&shown) != at(state).as_ref()).then_some(shown)
+}
+
+/// `state` as stored in `resource_history`: masked by `marks`, so history holds no secret
+/// even once the resource and its marks are gone from state.
+fn history_attributes(state: &serde_json::Value, marks: &[String]) -> Result<String> {
+    let none = Secrets::new(&[])?;
+    Ok(serde_json::to_string(&history_masked(state, marks, &none))?)
+}
+
 /// Secret strings to mask, matched in one pass however many there are: a value shows one
 /// when it equals it or, for secrets of 4+ characters, contains it.
 pub struct Secrets {
@@ -2925,7 +2994,7 @@ async fn record_run_resources(
     backend: &dyn StateBackend,
     run_id: Option<&str>,
     results: &[NodeResult],
-    actions: HashMap<&str, String>,
+    actions: HashMap<&str, &str>,
 ) {
     let Some(run_id) = run_id else {
         return;
@@ -2942,7 +3011,7 @@ async fn record_run_resources(
         };
         let result = crate::state::models::ResourceResult {
             address: r.address.clone(),
-            action: action.clone(),
+            action: action.to_string(),
             status: status.to_string(),
             started_at: None,
             completed_at: None,

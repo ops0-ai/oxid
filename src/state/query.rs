@@ -20,6 +20,28 @@ impl QueryFormat {
     }
 }
 
+/// Result column names made unique, so each column keeps its own key in a row (and its own
+/// column in table, JSON and CSV output): a repeated name gets `_2`, `_3`, ... in SELECT
+/// order, skipping names the query already uses (`SELECT b, a, b` gives `b, a, b_2`).
+pub fn unique_column_names(names: Vec<String>) -> Vec<String> {
+    let mut taken: std::collections::HashSet<String> = names.iter().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(|name| {
+            if seen.insert(name.clone()) {
+                return name;
+            }
+            let renamed = (2..)
+                .map(|i| format!("{name}_{i}"))
+                .find(|n| !taken.contains(n))
+                .expect("an unused name");
+            taken.insert(renamed.clone());
+            renamed
+        })
+        .collect()
+}
+
 /// Execute a user query and format the results.
 pub async fn execute_query(
     backend: &dyn StateBackend,
@@ -33,10 +55,7 @@ pub async fn execute_query(
         bail!("Only SELECT queries are allowed. Use oxid commands for mutations.");
     }
 
-    let (mut columns, rows) = backend.query_with_columns(sql).await?;
-    // A repeated name is one key in a row; show it once.
-    let mut seen = std::collections::HashSet::new();
-    columns.retain(|c| seen.insert(c.clone()));
+    let (columns, rows) = backend.query_with_columns(sql).await?;
 
     if rows.is_empty() {
         // JSON output stays JSON for scripts.

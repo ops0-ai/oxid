@@ -1515,22 +1515,22 @@ impl StateBackend for PostgresBackend {
         };
         let _ = sqlx::Connection::close(conn).await;
 
-        let columns = match rows.first() {
+        let columns = super::query::unique_column_names(match rows.first() {
             Some(row) => row.columns().iter().map(|c| c.name().to_string()).collect(),
             None => Vec::new(),
-        };
+        });
         let mut result = Vec::new();
         for row in &rows {
             let mut map = serde_json::Map::new();
-            for col in row.columns() {
-                let name = col.name().to_string();
+            for (col, key) in row.columns().iter().zip(&columns) {
+                let name = col.name();
                 let value = pg_value_to_json(row, col.ordinal()).with_context(|| {
                     format!(
                         "column \"{name}\" ({}): cannot be shown; cast it, e.g. `{name}::text`",
                         col.type_info()
                     )
                 })?;
-                map.insert(name, value);
+                map.insert(key.clone(), value);
             }
             result.push(serde_json::Value::Object(map));
         }
@@ -1643,7 +1643,12 @@ impl StateBackend for PostgresBackend {
         })
     }
 
-    async fn sync_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<SyncResult> {
+    async fn sync_tfstate(
+        &self,
+        workspace_id: &str,
+        state_json: &str,
+        run_id: Option<&str>,
+    ) -> Result<SyncResult> {
         let state: TfState =
             serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
 
@@ -1750,7 +1755,7 @@ impl StateBackend for PostgresBackend {
                                     &address,
                                     act,
                                     Some(&new_attrs_str),
-                                    None,
+                                    run_id,
                                 )
                                 .await;
                         }
@@ -1791,7 +1796,7 @@ impl StateBackend for PostgresBackend {
             if !seen_addresses.contains(&res.address) {
                 let _ = self.delete_resource(workspace_id, &res.address).await;
                 let _ = self
-                    .record_resource_history(workspace_id, &res.address, "delete", None, None)
+                    .record_resource_history(workspace_id, &res.address, "delete", None, run_id)
                     .await;
                 removed += 1;
             }

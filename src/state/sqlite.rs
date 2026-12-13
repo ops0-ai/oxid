@@ -1047,7 +1047,12 @@ impl StateBackend for SqliteBackend {
         })
     }
 
-    async fn sync_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<SyncResult> {
+    async fn sync_tfstate(
+        &self,
+        workspace_id: &str,
+        state_json: &str,
+        run_id: Option<&str>,
+    ) -> Result<SyncResult> {
         let state: TfState =
             serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
 
@@ -1170,7 +1175,7 @@ impl StateBackend for SqliteBackend {
         // Record history entries (after conn is dropped)
         for (address, attrs_str, action) in &history_entries {
             let _ = self
-                .record_resource_history(workspace_id, address, action, Some(attrs_str), None)
+                .record_resource_history(workspace_id, address, action, Some(attrs_str), run_id)
                 .await;
         }
 
@@ -1186,7 +1191,7 @@ impl StateBackend for SqliteBackend {
             if !seen_addresses.contains(&res.address) {
                 let _ = self.delete_resource(workspace_id, &res.address).await;
                 let _ = self
-                    .record_resource_history(workspace_id, &res.address, "delete", None, None)
+                    .record_resource_history(workspace_id, &res.address, "delete", None, run_id)
                     .await;
                 removed += 1;
             }
@@ -1245,7 +1250,9 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<ser
     if !stmt.readonly() {
         anyhow::bail!("Only read-only queries are allowed");
     }
-    let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let column_names = super::query::unique_column_names(
+        stmt.column_names().iter().map(|s| s.to_string()).collect(),
+    );
 
     let rows = stmt.query_map([], |row| {
         let mut map = serde_json::Map::new();

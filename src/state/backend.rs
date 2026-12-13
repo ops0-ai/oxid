@@ -254,8 +254,13 @@ pub trait StateBackend: Send + Sync {
 
     /// Sync resources from a terraform .tfstate JSON string.
     /// Unlike import, this upserts (overwrites existing) and removes resources
-    /// that are no longer present in the state file.
-    async fn sync_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<SyncResult>;
+    /// that are no longer present in the state file. History rows carry `run_id`.
+    async fn sync_tfstate(
+        &self,
+        workspace_id: &str,
+        state_json: &str,
+        run_id: Option<&str>,
+    ) -> Result<SyncResult>;
 
     // ─── Providers ──────────────────────────────────────────────────────────
 
