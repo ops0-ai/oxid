@@ -2157,3 +2157,161 @@ output "c" {{ value = data.local_file.r.content }}
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes."), "{plan}");
 }
+
+/// A data source whose only pending dependency is a data source read during apply is read
+/// during the plan, as in OpenTofu 1.11 (`b`); unknown arguments still defer it (`e`).
+#[test]
+fn data_sources_depending_only_on_deferred_data_sources_are_read_during_plan() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "local_file" "f" {{
+  filename = "${{path.module}}/f.txt"
+  content  = "static.txt"
+}}
+data "local_file" "a" {{
+  filename = local_file.f.filename
+}}
+data "local_file" "b" {{
+  filename   = "${{path.module}}/static.txt"
+  depends_on = [data.local_file.a]
+}}
+data "local_file" "e" {{
+  filename = "${{path.module}}/${{data.local_file.a.content}}"
+}}
+"#
+    ));
+    std::fs::write(dir.path().join("static.txt"), "s").unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("data.local_file.b: Read complete"), "{plan}");
+    assert!(!plan.contains("data.local_file.b will be read"), "{plan}");
+    assert!(
+        plan.contains("data.local_file.a will be read during apply"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("data.local_file.e will be read during apply"),
+        "{plan}"
+    );
+}
+
+/// A targeted apply skips outputs that depend on something untargeted, as the plan does
+/// and as OpenTofu does, instead of failing on them.
+#[test]
+fn targeted_apply_skips_outputs_depending_on_untargeted_data_sources() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "null_resource" "noop" {{}}
+resource "local_file" "f" {{
+  filename = "${{path.module}}/f.txt"
+  content  = "x"
+}}
+data "local_file" "d" {{
+  filename = local_file.f.filename
+}}
+output "c" {{ value = data.local_file.d.content }}
+output "n" {{ value = null_resource.noop.id }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = ok(oxid(
+        dir.path(),
+        &["apply", "--auto-approve", "-t", "null_resource.noop"],
+    ));
+    assert!(apply.contains("n = \""), "{apply}");
+    assert!(!apply.contains("c = "), "{apply}");
+    assert_eq!(state_addresses(dir.path()), ["null_resource.noop"]);
+}
+
+/// `drift` knows a `count = 0` resource has no values, as plan does: a `for_each` over a
+/// splat of its sensitive attribute is empty, not refused.
+#[test]
+fn drift_allows_for_each_over_a_resource_without_instances() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}{SECRET_VAR}
+resource "null_resource" "z" {{
+  count    = 0
+  triggers = {{ s = var.secret }}
+}}
+resource "null_resource" "ok" {{
+  for_each = toset(null_resource.z[*].triggers.s)
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["drift"]));
+}
+
+/// A provider that crashes mid-call fails the apply (OpenTofu: "Plugin did not respond")
+/// instead of waiting forever; random 3.7.2 panics with "invalid argument to Intn".
+#[test]
+fn provider_crash_fails_the_apply_instead_of_hanging() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_integer" "r" {
+  min = -9223372036854775807
+  max = 9223372036854775807
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply", "--auto-approve"])
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("apply still running 60s after the provider crashed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(!status.success());
+}
+
+/// Output display as in OpenTofu 1.11.5: a removed null map entry is `- w = null`, numbers
+/// show all digits, and `oxid output` quotes and escapes strings.
+#[test]
+fn output_values_display_as_opentofu() {
+    let config = |v: &str| {
+        format!(
+            r#"variable "v" {{
+  default = {v}
+}}
+output "m" {{
+  value = var.v == 1 ? tomap({{ w = null, x = "1" }}) : tomap({{ x = "2" }})
+}}
+output "q" {{ value = "say \"hi\"" }}
+output "big" {{ value = 1e20 }}
+"#
+        )
+    };
+    let dir = project(&config("1"));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("big = 100000000000000000000\n"), "{apply}");
+    let listed = ok(oxid(dir.path(), &["output"]));
+    assert!(listed.contains("q = \"say \\\"hi\\\"\"\n"), "{listed}");
+    assert!(listed.contains("big = 100000000000000000000\n"), "{listed}");
+    let q = ok(oxid(dir.path(), &["output", "q"]));
+    assert!(q.contains("\"say \\\"hi\\\"\"\n"), "{q}");
+    std::fs::write(dir.path().join("main.tf"), config("2")).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("      - w = null\n"), "{plan}");
+    assert!(!plan.contains("null -> null"), "{plan}");
+}

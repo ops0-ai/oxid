@@ -379,7 +379,7 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
                 }
                 match v {
                     Json::String(s) => out.push_str(&s),
-                    Json::Number(n) => out.push_str(&n.to_string()),
+                    Json::Number(n) => out.push_str(&number_string(&n)),
                     Json::Bool(b) => out.push_str(&b.to_string()),
                     Json::Null => bail!("cannot include a null value in a string template"),
                     other => bail!(
@@ -820,19 +820,49 @@ fn number_json(f: f64) -> Result<Json> {
     if !f.is_finite() {
         bail!("arithmetic result is not a finite number");
     }
-    if f.fract() == 0.0 && f.abs() < 9.0e15 {
-        Ok(Json::from(f as i64))
-    } else {
-        Ok(serde_json::Number::from_f64(f)
-            .map(Json::Number)
-            .expect("finite"))
+    // Whole numbers in the i64/u64 range are exact integers.
+    if f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&f)
+    {
+        if let Some(n) = serde_json::Number::from_i128(f as i128) {
+            return Ok(Json::Number(n));
+        }
+    }
+    Ok(serde_json::Number::from_f64(f)
+        .map(Json::Number)
+        .expect("finite"))
+}
+
+/// Whole-number floats of decoded JSON as integers (`1.0` is `1`, `2e3` is `2000`).
+fn normalize_numbers(v: Json) -> Result<Json> {
+    Ok(match v {
+        Json::Number(n) if n.is_f64() => number_json(n.as_f64().expect("f64"))?,
+        Json::Array(a) => Json::Array(
+            a.into_iter()
+                .map(normalize_numbers)
+                .collect::<Result<_>>()?,
+        ),
+        Json::Object(m) => Json::Object(
+            m.into_iter()
+                .map(|(k, v)| Ok((k, normalize_numbers(v)?)))
+                .collect::<Result<_>>()?,
+        ),
+        v => v,
+    })
+}
+
+/// A number as OpenTofu writes it as a string: all digits, never an exponent (`1e20` is
+/// `100000000000000000000`).
+pub fn number_string(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(f) if n.is_f64() => f.to_string(),
+        _ => n.to_string(),
     }
 }
 
 fn scalar_to_string(v: &Json) -> Result<String> {
     match v {
         Json::String(s) => Ok(s.clone()),
-        Json::Number(n) => Ok(n.to_string()),
+        Json::Number(n) => Ok(number_string(n)),
         Json::Bool(b) => Ok(b.to_string()),
         other => bail!("expected a string, got {}", type_name(other)),
     }
@@ -914,21 +944,21 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
         }
         BinOp::Eq => Json::Bool(values_equal(l, r)),
         BinOp::NotEq => Json::Bool(!values_equal(l, r)),
-        BinOp::Lt => {
-            let (a, b) = nums()?;
-            Json::Bool(a < b)
-        }
-        BinOp::Lte => {
-            let (a, b) = nums()?;
-            Json::Bool(a <= b)
-        }
-        BinOp::Gt => {
-            let (a, b) = nums()?;
-            Json::Bool(a > b)
-        }
-        BinOp::Gte => {
-            let (a, b) = nums()?;
-            Json::Bool(a >= b)
+        BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
+            // Integers compare exactly; f64 cannot tell 2^63-1 from 2^63-2.
+            let ord = match (int(l), int(r)) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => {
+                    let (a, b) = nums()?;
+                    a.partial_cmp(&b).context("numbers are not comparable")?
+                }
+            };
+            Json::Bool(match op {
+                BinOp::Lt => ord.is_lt(),
+                BinOp::Lte => ord.is_le(),
+                BinOp::Gt => ord.is_gt(),
+                _ => ord.is_ge(),
+            })
         }
         // A null operand: `null || true` is true, `x && null` false, `null || false` an
         // error, as in Terraform.
@@ -1216,7 +1246,7 @@ fn unify(items: &[Json]) -> Result<Vec<Json>> {
     Ok(items
         .iter()
         .map(|v| match v {
-            Json::Number(n) => Json::String(n.to_string()),
+            Json::Number(n) => Json::String(number_string(n)),
             Json::Bool(b) => Json::String(b.to_string()),
             other => other.clone(),
         })
@@ -1314,7 +1344,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null | Json::String(_) => a[0].clone(),
-                Json::Number(n) => Json::String(n.to_string()),
+                Json::Number(n) => Json::String(number_string(n)),
                 Json::Bool(b) => Json::String(b.to_string()),
                 other => bail!("cannot convert {} to a string", type_name(other)),
             }
@@ -1342,7 +1372,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         "jsondecode" => {
             arity(1)?;
             let s = expect_str(&a[0], "argument")?;
-            serde_json::from_str(s).context("invalid JSON")?
+            normalize_numbers(serde_json::from_str(s).context("invalid JSON")?)?
         }
         "length" => {
             arity(1)?;
@@ -1675,7 +1705,10 @@ fn format_impl(fmt: &str, args: &[Json]) -> Result<String> {
                 if n.fract() != 0.0 {
                     bail!("%d needs an integer, got {}", arg);
                 }
-                out.push_str(&(n as i64).to_string());
+                match arg.as_number().and_then(serde_json::Number::as_i128) {
+                    Some(i) => out.push_str(&i.to_string()),
+                    None => out.push_str(&n.to_string()),
+                }
             }
             'f' => out.push_str(&format!("{:.6}", to_number(arg)?)),
             other => bail!("unsupported format verb %{}", other),
@@ -1838,7 +1871,7 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
             "any" => Ok(v),
             "string" => match v {
                 Json::String(_) => Ok(v),
-                Json::Number(n) => Ok(Json::String(n.to_string())),
+                Json::Number(n) => Ok(Json::String(number_string(&n))),
                 Json::Bool(b) => Ok(Json::String(b.to_string())),
                 _ => Err(at("a string")),
             },

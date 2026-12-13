@@ -943,7 +943,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 .filter(|c| c.address.starts_with("data."))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan.changes).await?;
+            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan).await?;
         }
 
         return Ok(());
@@ -1039,7 +1039,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .filter(|r| r.address.starts_with("data."))
             .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
             .collect();
-        store_outputs(&workspace, &backend, &ws.id, &data_states, &plan.changes).await?;
+        store_outputs(&workspace, &backend, &ws.id, &data_states, &plan).await?;
     }
 
     if summary.failed > 0 {
@@ -1143,9 +1143,11 @@ async fn store_outputs(
     workspace_id: &str,
     // Data sources are not persisted; their states from this run
     data_states: &[(String, serde_json::Value)],
-    // The plan, for which attributes are shown masked
-    changes: &[executor::engine::PlannedChange],
+    // The plan: which attributes are shown masked, and which outputs it covers (a targeted
+    // plan leaves out those depending on something untargeted, as in OpenTofu)
+    plan: &executor::engine::PlanSummary,
 ) -> Result<()> {
+    let changes = &plan.changes;
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());
     let resources = backend
@@ -1190,23 +1192,23 @@ async fn store_outputs(
         .retain_outputs(workspace_id, "", &configured)
         .await
         .context("Failed to remove outputs no longer in the configuration")?;
-    if workspace.outputs.is_empty() {
+    let outputs: Vec<_> = workspace
+        .outputs
+        .iter()
+        .filter(|o| plan.outputs.iter().any(|p| p.name == o.name))
+        .collect();
+    if outputs.is_empty() {
         return Ok(());
     }
 
     println!();
     println!("{}:", "Outputs".bold());
     println!();
-    let name_width = workspace
-        .outputs
-        .iter()
-        .map(|o| o.name.len())
-        .max()
-        .unwrap_or(10);
+    let name_width = outputs.iter().map(|o| o.name.len()).max().unwrap_or(10);
 
     // Every output is attempted; failures to store are reported together.
     let mut unstored = Vec::new();
-    for output in &workspace.outputs {
+    for output in outputs {
         let value = executor::engine::eval_expression(&output.value, &eval_ctx)
             .with_context(|| format!("output \"{}\"", output.name))?;
         if executor::unknown::contains_unknown(&value) {
@@ -3018,7 +3020,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         &workspace,
         Default::default(),
         &var_defaults,
-        &Default::default(),
+        &dag::resource_graph::statically_empty(&workspace, &var_defaults),
     )
     .refuse_sensitive_for_each()?;
     let mut config_addresses: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3389,7 +3391,9 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
                         .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
                     match value {
                         serde_json::Value::String(s) => print!("{s}"),
-                        serde_json::Value::Number(n) => print!("{n}"),
+                        serde_json::Value::Number(n) => {
+                            print!("{}", executor::eval::number_string(&n))
+                        }
                         serde_json::Value::Bool(b) => print!("{b}"),
                         _ => bail!(
                             "Unsupported value for raw output: output \"{}\" is not a string, \
@@ -3403,10 +3407,7 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
                     // Try to parse as JSON for pretty display, else raw string
                     let value: serde_json::Value = serde_json::from_str(&o.output_value)
                         .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
-                    match value {
-                        serde_json::Value::String(s) => println!("{}", s),
-                        _ => println!("{}", serde_json::to_string_pretty(&value)?),
-                    }
+                    println!("{}", output::formatter::format_output_value(&value, 0));
                 }
             }
             None => bail!("Output \"{}\" not found.", output_name),
@@ -3450,18 +3451,11 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
             } else {
                 let value: serde_json::Value = serde_json::from_str(&o.output_value)
                     .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
-                match value {
-                    serde_json::Value::String(s) => {
-                        println!("{} = \"{}\"", o.output_name, s);
-                    }
-                    _ => {
-                        println!(
-                            "{} = {}",
-                            o.output_name,
-                            serde_json::to_string_pretty(&value)?
-                        );
-                    }
-                }
+                println!(
+                    "{} = {}",
+                    o.output_name,
+                    output::formatter::format_output_value(&value, 0)
+                );
             }
         }
     }

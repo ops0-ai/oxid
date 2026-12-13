@@ -197,6 +197,84 @@ fn list_functions_and_big_integers_match_opentofu() {
     }
 }
 
+/// As `tofu plan` shows them (OpenTofu 1.11.5): whole numbers beyond i64 are not clamped,
+/// integers format and compare exactly, decoded JSON numbers are normalized, and numbers
+/// turned into strings never use an exponent.
+#[test]
+fn big_numbers_match_opentofu() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  n19 = 1e19
+  a   = "n${1e20}"
+  g   = "n${-1e19}"
+  neg = "n${-10000000000000000000}"
+  d   = format("%d", 12345678901234567890)
+  d2  = format("%d", 1e19)
+  lt  = 9223372036854775807 < 9223372036854775806
+  gt  = 18446744073709551615 > 18446744073709551614
+  le  = 9007199254740993 <= 9007199254740992
+  ge  = 9007199254740992 >= 9007199254740993
+  j1  = jsonencode(jsondecode("1.0"))
+  j3  = jsonencode(jsondecode("[1.0, 2e3, 1.5]"))
+  dv  = "n${18014398509481984 / 2}"
+  mx  = "n${max(1e16, 2)}"
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["n19"], json!(10000000000000000000u64));
+    assert_eq!(v["a"], json!("n100000000000000000000"));
+    assert_eq!(v["g"], json!("n-10000000000000000000"));
+    assert_eq!(v["neg"], json!("n-10000000000000000000"));
+    assert_eq!(v["d"], json!("12345678901234567890"));
+    assert_eq!(v["d2"], json!("10000000000000000000"));
+    assert_eq!(v["lt"], json!(false));
+    assert_eq!(v["gt"], json!(true));
+    assert_eq!(v["le"], json!(false));
+    assert_eq!(v["ge"], json!(false));
+    assert_eq!(v["j1"], json!("1"));
+    assert_eq!(v["j3"], json!("[1,2000,1.5]"));
+    assert_eq!(v["dv"], json!("n9007199254740992"));
+    assert_eq!(v["mx"], json!("n10000000000000000"));
+
+    // .tf.json numbers too
+    let ws = oxid::hcl::json_parser::parse_tf_json(
+        r#"{"resource": {"a_b": {"x": {"big": 1e20, "neg": -12345678901234567890}}}}"#,
+        Path::new("test.tf.json"),
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["big"].as_f64(), Some(1e20));
+    assert_eq!(v["neg"].as_f64(), Some(-12345678901234567890.0));
+}
+
+/// A sensitive `for_each` fails what expands it, but not a destroy, which needs no keys
+/// from it (they are in state).
+#[test]
+fn sensitive_for_each_does_not_block_destroy() {
+    let ws = parse(
+        r#"variable "s" {
+  type      = map(string)
+  sensitive = true
+  default   = { a = "1" }
+}
+resource "null_resource" "x" {
+  for_each = var.s
+}"#,
+    )
+    .unwrap();
+    let vd = build_variable_defaults(&ws).unwrap();
+    let pm = oxid::executor::engine::build_provider_map(&ws);
+    let e = err_of(build_resource_dag(&ws, &pm, &vd));
+    assert!(e.contains("Invalid for_each argument"), "{e}");
+    oxid::dag::resource_graph::build_destroy_dag(&ws, &pm, &vd).unwrap();
+    let in_state = ["null_resource.x[\"a\"]".to_string()].into();
+    assert_eq!(
+        oxid::executor::engine::destroy_addresses(&ws, &[], &in_state).unwrap(),
+        vec!["null_resource.x[\"a\"]".to_string()]
+    );
+}
+
 // ─── References ────────────────────────────────────────────────────────────
 
 #[test]

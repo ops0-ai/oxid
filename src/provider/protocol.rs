@@ -317,16 +317,15 @@ impl ProviderConnection {
                             let path = socket_path.clone();
                             tokio::spawn(async move {
                                 match UnixStream::connect(&path).await {
-                                    Ok(unix_stream) => {
-                                        let (mut tcp_read, mut tcp_write) =
-                                            tokio::io::split(tcp_stream);
-                                        let (mut unix_read, mut unix_write) =
-                                            tokio::io::split(unix_stream);
-
-                                        let t2u = tokio::io::copy(&mut tcp_read, &mut unix_write);
-                                        let u2t = tokio::io::copy(&mut unix_read, &mut tcp_write);
-
-                                        let _ = tokio::try_join!(t2u, u2t);
+                                    Ok(mut unix_stream) => {
+                                        let mut tcp_stream = tcp_stream;
+                                        // Propagates EOF both ways, so a provider that dies closes
+                                        // the gRPC connection and fails its pending RPCs.
+                                        let _ = tokio::io::copy_bidirectional(
+                                            &mut tcp_stream,
+                                            &mut unix_stream,
+                                        )
+                                        .await;
                                     }
                                     Err(e) => {
                                         tracing::error!(
