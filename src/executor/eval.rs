@@ -256,6 +256,7 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
 /// quote the values they fail on (`cannot convert "..." to a number`). Secrets under 4
 /// characters are masked only where quoted, so that they do not mangle the message.
 pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
+    use super::engine::SENSITIVE_VALUE;
     let mut text = format!("{e:#}");
     let mut masked = false;
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
@@ -277,8 +278,6 @@ pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
         false => e,
     }
 }
-
-const SENSITIVE_VALUE: &str = "(sensitive value)";
 
 /// Evaluate an expression to a JSON value (errors not masked: see [`eval_expression`]).
 fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {

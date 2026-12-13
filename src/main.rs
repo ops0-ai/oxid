@@ -923,7 +923,7 @@ async fn existing_tfstate(
             };
             println!();
             println!("  {} Fetching Terraform state from {}", "→".blue(), source);
-            state::remote::fetch_remote_state_opt(remote)
+            state::remote::fetch_remote_state(remote)
                 .await
                 .with_context(|| format!("Could not read the Terraform state in {source}"))?
                 .map(|json| (source, json))

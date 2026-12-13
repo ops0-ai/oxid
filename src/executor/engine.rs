@@ -4007,7 +4007,6 @@ pub async fn upgrade_stored(
     Ok((upgraded, Some(current)))
 }
 
-/// Determine what action to take based on prior and planned state.
 /// Refuse an apply-time provider plan that differs from the approved one: another action, or
 /// a planned value that was known when the plan was approved and is now different (values
 /// unknown then may be anything now). Nothing new starts after a refusal.
@@ -4018,11 +4017,10 @@ fn check_approved(
     planned: Option<&serde_json::Value>,
 ) -> Result<()> {
     use super::unknown::known_values_match;
+    // An update can turn out to change nothing: one of values unknown at plan time, or one
+    // that only saves marks. The planned values below still have to agree.
     let action_ok = *action == approved.action
-        // An update of values unknown at plan time can turn out to change nothing.
-        || (approved.action == ResourceAction::Update
-            && *action == ResourceAction::NoOp
-            && approved.planned_state.as_ref().is_some_and(contains_unknown));
+        || (approved.action == ResourceAction::Update && *action == ResourceAction::NoOp);
     let differing: Vec<String> = match (approved.planned_state.as_ref(), planned) {
         (Some(serde_json::Value::Object(a)), Some(serde_json::Value::Object(b))) => a
             .iter()
@@ -4049,6 +4047,7 @@ fn check_approved(
     )
 }
 
+/// Determine what action to take based on prior and planned state.
 pub fn determine_action(
     prior: Option<&serde_json::Value>,
     planned: Option<&serde_json::Value>,

@@ -2,16 +2,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::types::BackendConfig;
 
-/// Fetch Terraform state JSON from a remote backend; an error when it holds no state.
-pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<String> {
-    fetch_remote_state_opt(backend)
-        .await?
-        .context("The backend holds no state yet")
-}
-
 /// Fetch Terraform state JSON from a remote backend: `None` when it holds no state yet (a new
 /// configuration), an error when it cannot be read.
-pub async fn fetch_remote_state_opt(backend: &BackendConfig) -> Result<Option<String>> {
+pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String>> {
     match backend {
         BackendConfig::S3 {
             bucket,

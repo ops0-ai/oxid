@@ -465,7 +465,7 @@ fn test_parse_empty_directory_errors() {
     let result = parse_directory(dir.path());
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
-    assert!(err.contains("No .tf or .tf.json files found"));
+    assert!(err.contains("No .tf, .tf.json, .tofu or .tofu.json files found"));
 }
 
 // ─── oxid-p4r: Error handling tests ─────────────────────────────────────────
@@ -506,14 +506,14 @@ fn test_error_invalid_block_structure() {
 }
 
 #[test]
-fn test_unknown_top_level_keys_ignored() {
-    // Unknown top-level keys should be silently ignored (like Terraform)
+fn test_unknown_top_level_keys_refused() {
+    // OpenTofu refuses them ("Extraneous JSON object property"): not silently ignored.
     let content = r#"{
         "resource": {"null_resource": {"test": {}}},
         "unknown_block_type": {"foo": "bar"}
     }"#;
-    let ws = parse_tf_json(content, Path::new("test.tf.json")).unwrap();
-    assert_eq!(ws.resources.len(), 1);
+    let err = parse_tf_json(content, Path::new("test.tf.json")).unwrap_err();
+    assert!(err.to_string().contains("unknown_block_type"), "{err}");
 }
 
 #[test]

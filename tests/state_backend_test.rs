@@ -1082,7 +1082,8 @@ mod pg {
                 .execute(&pool)
                 .await
                 .unwrap();
-            for role in self.roles.lock().unwrap().drain(..) {
+            let roles = std::mem::take(&mut *self.roles.lock().unwrap());
+            for role in roles {
                 for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
                     sqlx::query(&sql).execute(&pool).await.unwrap();
                 }
@@ -1646,10 +1647,7 @@ mod pg {
         let who = |rows: Vec<serde_json::Value>| rows[0]["u"].as_str().unwrap().to_string();
         // Without the role, queries are refused: oxid's own user reads other schemas and
         // the server catalogs.
-        let e = b
-            .query_raw("SELECT current_user AS u")
-            .await
-            .unwrap_err();
+        let e = b.query_raw("SELECT current_user AS u").await.unwrap_err();
         assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
 
         b.setup_query_role(None).await.unwrap();
