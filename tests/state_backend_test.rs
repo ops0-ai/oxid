@@ -78,6 +78,49 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(q.schema_version, Some(2));
 }
 
+async fn addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
+    let mut v: Vec<String> = b
+        .list_resources(ws, &Default::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.address)
+        .collect();
+    v.sort();
+    v
+}
+
+/// Imported and synced Terraform state is stored at the addresses the configuration expands
+/// to: `for_each` keys quoted, `count` indexes bare, data sources prefixed with `data.`.
+async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let tfstate = r#"{"resources":[
+        {"mode":"managed","type":"null_resource","name":"x","instances":[
+            {"index_key":"a","attributes":{"id":"1"}},{"index_key":"b","attributes":{"id":"2"}}]},
+        {"mode":"managed","type":"null_resource","name":"n","instances":[
+            {"index_key":0,"attributes":{"id":"3"}}]},
+        {"mode":"data","type":"null_data_source","name":"d","instances":[
+            {"attributes":{"id":"4"}}]}]}"#;
+    let want = [
+        "data.null_data_source.d",
+        "null_resource.n[0]",
+        "null_resource.x[\"a\"]",
+        "null_resource.x[\"b\"]",
+    ];
+    b.import_tfstate(&ws, tfstate).await.unwrap();
+    assert_eq!(addresses(b, &ws).await, want);
+    let a = b
+        .get_resource(&ws, "null_resource.x[\"a\"]")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.index_key.as_deref(), Some("a"));
+    // Syncing the same state finds every row where it is: nothing removed or added.
+    let synced = b.sync_tfstate(&ws, tfstate).await.unwrap();
+    assert_eq!((synced.added, synced.removed), (0, 0));
+    assert_eq!(addresses(b, &ws).await, want);
+}
+
 async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
@@ -436,7 +479,7 @@ async fn sqlite_upgrades_v044_in_place() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 3);
+    assert_eq!(rows[0]["v"], 4);
 }
 
 /// A database at migration 2 (v0.5 before provider private data).
@@ -497,6 +540,80 @@ async fn sqlite_upgrades_v2_to_v3() {
     assert_eq!(
         (a.private.as_slice(), a.schema_version),
         (&b"p"[..], Some(0))
+    );
+}
+
+#[tokio::test]
+async fn sqlite_tfstate_addresses() {
+    check_tfstate_addresses(&sqlite().await, "ws").await;
+}
+
+/// Rows imported before migration 4, at the addresses those versions wrote.
+const PRE_V4_ROWS: &str = "
+INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
+    VALUES ('w1', 'default', 't', 't', 'l', 5);
+INSERT INTO resources (id, workspace_id, resource_type, resource_name, resource_mode, index_key,
+    address, status, attributes_json, created_at, updated_at, version)
+VALUES ('r1', 'w1', 'null_resource', 'x', 'managed', 'a', 'null_resource.x[a]', 'created', '{}', 't', 't', 3),
+       ('r2', 'w1', 'null_resource', 'n', 'managed', '0', 'null_resource.n[0]', 'created', '{}', 't', 't', 3),
+       ('r3', 'w1', 'null_data_source', 'd', 'data', NULL, 'null_data_source.d', 'created', '{}', 't', 't', 3),
+       ('r4', 'w1', 'null_resource', 'y', 'managed', 'k', 'null_resource.y[\"k\"]', 'created', '{}', 't', 't', 3);
+INSERT INTO resource_history (id, workspace_id, address, action, captured_at)
+    VALUES ('h1', 'w1', 'null_resource.x[a]', 'import', 't');
+INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id, operation)
+    VALUES ('null_resource.x[a]', 'w1', 't', 'me', 'l1', 'apply')
+";
+
+const V4_ADDRESSES: [&str; 4] = [
+    "data.null_data_source.d",
+    "null_resource.n[0]",
+    "null_resource.x[\"a\"]",
+    "null_resource.y[\"k\"]",
+];
+
+/// Migration 4 moves imported rows to the addresses the configuration uses, with their
+/// history and locks.
+#[tokio::test]
+async fn sqlite_v4_rewrites_imported_addresses() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    )
+    .unwrap();
+    for (version, stmts) in &oxid::state::migration::SQLITE_MIGRATIONS[..3] {
+        for sql in *stmts {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 'now')",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(PRE_V4_ROWS).unwrap();
+    drop(conn);
+
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    assert_eq!(addresses(&b, "w1").await, V4_ADDRESSES);
+    let row = |sql: &'static str| b.query_raw(sql);
+    assert_eq!(
+        row("SELECT address FROM resource_history").await.unwrap()[0]["address"],
+        "null_resource.x[\"a\"]"
+    );
+    assert_eq!(
+        row("SELECT resource_address AS a FROM resource_locks")
+            .await
+            .unwrap()[0]["a"],
+        "null_resource.x[\"a\"]"
+    );
+    assert_eq!(
+        row("SELECT MAX(version) AS v FROM schema_migrations")
+            .await
+            .unwrap()[0]["v"],
+        4
     );
 }
 
@@ -666,7 +783,69 @@ mod pg {
             .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap();
-        assert_eq!(rows[0]["v"], 3);
+        assert_eq!(rows[0]["v"], 4);
+        pool.close().await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_tfstate_addresses() {
+        let t = pg_or_skip!();
+        check_tfstate_addresses(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_v4_rewrites_imported_addresses() {
+        let t = pg_or_skip!();
+        drop(PostgresBackend::connect(&t.url, &t.name).await.unwrap());
+        let pool = t.raw().await;
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (version, stmts) in &postgres_schema::PG_MIGRATIONS[..3] {
+            for sql in *stmts {
+                for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    sqlx::query(stmt).execute(&pool).await.unwrap();
+                }
+            }
+            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, now())")
+                .bind(version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(&PRE_V4_ROWS.replace("'t'", "now()"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let b = t.backend().await;
+        assert_eq!(addresses(&b, "w1").await, V4_ADDRESSES);
+        let one = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            one("SELECT address FROM resource_history").await,
+            "null_resource.x[\"a\"]"
+        );
+        assert_eq!(
+            one("SELECT resource_address FROM resource_locks").await,
+            "null_resource.x[\"a\"]"
+        );
+        assert_eq!(
+            one("SELECT MAX(version)::text FROM schema_migrations").await,
+            "4"
+        );
         pool.close().await;
         t.drop().await;
     }
@@ -859,6 +1038,7 @@ mod pg {
 
     /// Without pgcrypto a sensitive value is an error, never its ciphertext.
     #[tokio::test]
+    #[ignore = "drops the database-wide pgcrypto extension: run only against a disposable database"]
     async fn pg_sensitive_outputs_without_pgcrypto_fail() {
         let t = pg_or_skip!();
         let _one = SENSITIVE.lock().await;
@@ -881,42 +1061,63 @@ mod pg {
             .unwrap();
         set_key(None);
         assert!(got.is_err(), "{got:?}");
-        assert!(listed.is_err(), "{listed:?}");
+        // Listed without its value; `oxid output` fails if it is asked for.
+        let listed = listed.unwrap();
+        assert!(listed[0].decrypt_error.is_some() && listed[0].output_value.is_empty());
         admin.close().await;
         t.drop().await;
     }
 
-    /// pgcrypto installed in a schema that is later dropped (e.g. a test schema) is moved to
-    /// `public` on initialize, so it survives.
+    /// initialize leaves pgcrypto where it is: it is shared by the whole database.
+    // shortcut: only checks the schema it is in now; proving that one installed elsewhere is
+    // not moved needs moving the database-wide extension, which these tests never do.
     #[tokio::test]
-    async fn pg_pgcrypto_lives_in_public() {
+    async fn pg_pgcrypto_stays_where_it_is() {
         let t = pg_or_skip!();
         let _one = SENSITIVE.lock().await;
         let admin = sqlx::PgPool::connect(&t.url).await.unwrap();
-        let elsewhere = TestSchema::new().unwrap();
-        sqlx::raw_sql(&format!(
-            "DROP EXTENSION IF EXISTS pgcrypto; CREATE SCHEMA {0}; CREATE EXTENSION pgcrypto WITH SCHEMA {0}",
-            elsewhere.name
-        ))
-        .execute(&admin)
-        .await
-        .unwrap();
+        let schema = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT n.nspname::text FROM pg_extension e
+                 JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'",
+            )
+            .fetch_optional(&admin)
+        };
+        let before = schema().await.unwrap();
         t.backend().await;
-        elsewhere.drop().await;
-        let schema: Option<String> = sqlx::query_scalar(
-            "SELECT n.nspname::text FROM pg_extension e
-             JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'",
-        )
-        .fetch_optional(&admin)
-        .await
-        .unwrap();
-        // Leave it in public whatever happened.
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
-            .execute(&admin)
+        assert_eq!(schema().await.unwrap(), before.or(Some("public".into())));
+        admin.close().await;
+        t.drop().await;
+    }
+
+    /// A wrong key fails only the sensitive values it cannot decrypt: the other outputs
+    /// still list.
+    #[tokio::test]
+    async fn pg_wrong_key_keeps_plain_outputs_readable() {
+        let t = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        set_key(Some("right-key"));
+        let be = t.backend().await;
+        let ws = be.create_workspace("w").await.unwrap();
+        be.set_output(&ws, "", "pw", "\"hunter2\"", true)
             .await
             .unwrap();
-        assert_eq!(schema.as_deref(), Some("public"));
-        admin.close().await;
+        be.set_output(&ws, "", "plain", "1", false).await.unwrap();
+        set_key(Some("wrong-key"));
+        let be = t.backend().await;
+        let listed = be.list_outputs(&ws, None).await;
+        let got = be.get_output(&ws, "", "pw").await;
+        set_key(None);
+        let listed = listed.unwrap();
+        let value = |name: &str| {
+            listed
+                .iter()
+                .find(|o| o.output_name == name)
+                .map(|o| o.output_value.clone())
+        };
+        assert_eq!(value("plain").as_deref(), Some("1"));
+        assert_ne!(value("pw").as_deref(), Some("\"hunter2\""));
+        assert!(format!("{:#}", got.unwrap_err()).contains("cannot decrypt"));
         t.drop().await;
     }
 
@@ -1235,6 +1436,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         schema_sensitive: vec![],
         prior_version: Some(1),
         prior_fingerprint: None,
+        moved_from: None,
     };
     let plan = PlanSummary {
         changes: vec![change("t.a"), change("t.b"), change("t.c")],

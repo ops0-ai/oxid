@@ -239,6 +239,14 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
         }
         Expression::BinaryOp { op, left, right } => {
             let l = eval_expression(left, ctx)?;
+            // `||` and `&&` short-circuit, as in Terraform 1.12+: the right side is not
+            // evaluated when the left one decides (`var.x == null || length(var.x) > 0`).
+            if matches!(op, BinOp::Or | BinOp::And) && !contains_unknown(&l) {
+                let is_or = *op == BinOp::Or;
+                if to_bool(&l).context("left operand")? == is_or {
+                    return Ok(Json::Bool(is_or));
+                }
+            }
             let r = eval_expression(right, ctx)?;
             if contains_unknown(&l) || contains_unknown(&r) {
                 return Ok(unknown());
@@ -1075,6 +1083,19 @@ const BUILTINS: &[&str] = &[
     "cidrsubnet",
     "cidrhost",
     "cidrnetmask",
+    "regex",
+    "regexall",
+    "contains",
+    "alltrue",
+    "anytrue",
+    "startswith",
+    "endswith",
+    "strcontains",
+    "min",
+    "max",
+    "substr",
+    "one",
+    "sum",
 ];
 
 fn is_builtin(name: &str) -> bool {
@@ -1112,6 +1133,50 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
     out
 }
 
+/// A set's elements in Terraform's order: duplicates dropped, strings and numbers sorted.
+// shortcut: sets of other element types keep their given order (Terraform orders them by
+// hash); sort them too if a provider or plan diff ever depends on it.
+fn set_elements(items: &[Json]) -> Vec<Json> {
+    let mut out = dedupe(items);
+    if out.iter().all(Json::is_string) {
+        out.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    } else if out.iter().all(Json::is_number) {
+        out.sort_by(|a, b| {
+            a.as_f64()
+                .partial_cmp(&b.as_f64())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    out
+}
+
+/// One `regex()` match as Terraform returns it: the matched text when the pattern has no
+/// capture groups, else a list of the groups or an object of the named groups (null for a
+/// group that did not participate).
+fn regex_match(re: &regex::Regex, caps: &regex::Captures) -> Result<Json> {
+    let names: Vec<Option<&str>> = re.capture_names().skip(1).collect();
+    let group = |i: usize| {
+        caps.get(i)
+            .map_or(Json::Null, |m| Json::String(m.as_str().to_string()))
+    };
+    if names.is_empty() {
+        return Ok(group(0));
+    }
+    if names.iter().all(Option::is_some) {
+        return Ok(Json::Object(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.unwrap_or_default().to_string(), group(i + 1)))
+                .collect(),
+        ));
+    }
+    if names.iter().any(Option::is_some) {
+        bail!("invalid regexp pattern: cannot mix both named and unnamed capture groups");
+    }
+    Ok(Json::Array((1..=names.len()).map(group).collect()))
+}
+
 fn flatten_into(items: &[Json], out: &mut Vec<Json>) {
     for item in items {
         match item {
@@ -1133,7 +1198,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null => Json::Null,
-                Json::Array(items) if name == "toset" => Json::Array(dedupe(items)),
+                Json::Array(items) if name == "toset" => Json::Array(set_elements(items)),
                 Json::Array(items) => Json::Array(items.clone()),
                 other => bail!("cannot convert {} to a list or set", type_name(other)),
             }
@@ -1334,6 +1399,89 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             let (_, mask) = parse_cidr(expect_str(&a[0], "prefix")?)?;
             Json::String(std::net::Ipv4Addr::from(mask_bits(mask)).to_string())
+        }
+        "regex" | "regexall" => {
+            arity(2)?;
+            let re = regex::Regex::new(expect_str(&a[0], "pattern")?)
+                .context("invalid regexp pattern")?;
+            let s = expect_str(&a[1], "string")?;
+            if name == "regexall" {
+                Json::Array(
+                    re.captures_iter(s)
+                        .map(|c| regex_match(&re, &c))
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                let caps = re
+                    .captures(s)
+                    .context("pattern did not match any part of the given string")?;
+                regex_match(&re, &caps)?
+            }
+        }
+        "contains" => {
+            arity(2)?;
+            let list = expect_array(&a[0], "first argument")?;
+            Json::Bool(list.iter().any(|v| values_equal(v, &a[1])))
+        }
+        "alltrue" | "anytrue" => {
+            arity(1)?;
+            let bools = expect_array(&a[0], "argument")?
+                .iter()
+                .map(to_bool)
+                .collect::<Result<Vec<_>>>()?;
+            Json::Bool(match name {
+                "alltrue" => bools.iter().all(|b| *b),
+                _ => bools.iter().any(|b| *b),
+            })
+        }
+        "startswith" | "endswith" | "strcontains" => {
+            arity(2)?;
+            let s = expect_str(&a[0], "first argument")?;
+            let x = expect_str(&a[1], "second argument")?;
+            Json::Bool(match name {
+                "startswith" => s.starts_with(x),
+                "endswith" => s.ends_with(x),
+                _ => s.contains(x),
+            })
+        }
+        "min" | "max" => {
+            if a.is_empty() {
+                bail!("{}() needs at least one argument", name);
+            }
+            let nums = a.iter().map(to_number).collect::<Result<Vec<_>>>()?;
+            let pick = if name == "min" { f64::min } else { f64::max };
+            number_json(nums.into_iter().reduce(pick).unwrap_or_default())?
+        }
+        "substr" => {
+            arity(3)?;
+            let chars: Vec<char> = expect_str(&a[0], "first argument")?.chars().collect();
+            let len = chars.len() as i64;
+            let offset = to_number(&a[1]).context("offset")? as i64;
+            let length = to_number(&a[2]).context("length")? as i64;
+            // A negative offset counts from the end; a negative length means "to the end".
+            let start = if offset < 0 { len + offset } else { offset }.clamp(0, len);
+            let end = if length < 0 { len } else { start + length }.min(len);
+            Json::String(chars[start as usize..end as usize].iter().collect())
+        }
+        "one" => {
+            arity(1)?;
+            match expect_array(&a[0], "argument")?.as_slice() {
+                [] => Json::Null,
+                [x] => x.clone(),
+                _ => bail!("must be a list, set or tuple value with at most one element"),
+            }
+        }
+        "sum" => {
+            arity(1)?;
+            let items = expect_array(&a[0], "argument")?;
+            if items.is_empty() {
+                bail!("cannot sum an empty list");
+            }
+            let mut total = 0.0;
+            for v in items {
+                total += to_number(v)?;
+            }
+            number_json(total)?
         }
         other => bail!(
             "call to unknown function `{}()` (not supported by oxid)",
@@ -1593,7 +1741,11 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
                 .enumerate()
                 .map(|(i, x)| convert_to_type(x, arg, &item(&i)))
                 .collect::<Result<Vec<_>>>()?;
-            Json::Array(if kind == "set" { dedupe(&items) } else { items })
+            Json::Array(if kind == "set" {
+                set_elements(&items)
+            } else {
+                items
+            })
         }
         ("list" | "set", _) => return Err(at(&format!("a {kind}"))),
         ("map", Json::Object(m)) => Json::Object(

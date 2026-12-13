@@ -62,6 +62,30 @@ impl ResourceState {
     }
 }
 
+/// The address of a Terraform state instance as the configuration expands it: `type.name`,
+/// `type.name[0]` (count) or `type.name["key"]` (for_each), with `data.` for data sources.
+pub fn tfstate_address(
+    mode: &str,
+    resource_type: &str,
+    name: &str,
+    key: Option<&serde_json::Value>,
+) -> String {
+    let prefix = if mode == "data" { "data." } else { "" };
+    match key {
+        Some(serde_json::Value::String(k)) => format!("{prefix}{resource_type}.{name}[\"{k}\"]"),
+        Some(k) => format!("{prefix}{resource_type}.{name}[{k}]"),
+        None => format!("{prefix}{resource_type}.{name}"),
+    }
+}
+
+/// A Terraform state `index_key` as stored in the `index_key` column (unquoted).
+pub fn tfstate_index_key(key: Option<&serde_json::Value>) -> Option<String> {
+    key.map(|k| match k {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    })
+}
+
 /// Decode a Terraform state instance's base64 `private` field (invalid or empty: none).
 pub fn decode_tfstate_private(private: Option<&str>) -> Option<Vec<u8>> {
     use base64::Engine;
@@ -123,6 +147,9 @@ pub struct OutputValue {
     pub output_name: String,
     pub output_value: String,
     pub sensitive: bool,
+    /// Why a sensitive value could not be decrypted (PostgreSQL); `output_value` is then empty.
+    #[serde(default, skip)]
+    pub decrypt_error: Option<String>,
 }
 
 // ─── Locking ────────────────────────────────────────────────────────────────

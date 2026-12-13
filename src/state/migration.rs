@@ -33,16 +33,43 @@ ALTER TABLE resources ADD COLUMN private BLOB;
 UPDATE resources SET schema_version = NULL WHERE schema_version = 0;
 ";
 
+/// SQLite migration 4: rows imported from Terraform state by earlier versions move to the
+/// addresses the configuration uses: `for_each` keys quoted (`x["a"]`, was `x[a]`) and data
+/// sources prefixed with `data.`. Their history and locks move with them; a row whose new
+/// address is already taken is left as it is.
+const SQLITE_V4: &str = "
+CREATE TEMP TABLE oxid_v4_moves AS
+SELECT workspace_id, address AS old, new FROM (
+    SELECT workspace_id, address,
+        CASE WHEN resource_mode = 'data' AND substr(address, 1, 5) <> 'data.' THEN 'data.' ELSE '' END ||
+        CASE WHEN index_key IS NOT NULL AND (index_key = '' OR index_key GLOB '*[^0-9]*')
+                  AND address = resource_type || '.' || resource_name || '[' || index_key || ']'
+             THEN resource_type || '.' || resource_name || '[\"' || index_key || '\"]'
+             ELSE address END AS new
+    FROM resources
+) m
+WHERE new <> address
+  AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.workspace_id = m.workspace_id AND r.address = m.new);
+UPDATE resource_history SET address = f.new FROM oxid_v4_moves f
+    WHERE f.workspace_id = resource_history.workspace_id AND f.old = resource_history.address;
+UPDATE resource_locks SET resource_address = f.new FROM oxid_v4_moves f
+    WHERE f.workspace_id = resource_locks.workspace_id AND f.old = resource_locks.resource_address;
+UPDATE resources SET address = f.new FROM oxid_v4_moves f
+    WHERE f.workspace_id = resources.workspace_id AND f.old = resources.address;
+DROP TABLE oxid_v4_moves;
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (1, &[schema::CREATE_TABLES_SQL, schema::CREATE_INDEXES_SQL]),
     (2, &[SQLITE_V2]),
     (3, &[SQLITE_V3]),
+    (4, &[SQLITE_V4]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 3;
+pub const LATEST_VERSION: i64 = 4;
 
 /// Fail if the database was written by a newer oxid.
 pub fn ensure_not_newer(found: i64) -> Result<()> {

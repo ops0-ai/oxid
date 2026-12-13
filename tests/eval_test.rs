@@ -659,7 +659,7 @@ variable "unset" {
     assert_eq!(v["s"], json!("7"));
     assert_eq!(v["b"], json!(true));
     assert_eq!(v["l"], json!([1, 2]));
-    assert_eq!(v["st"], json!(["a", "1"]));
+    assert_eq!(v["st"], json!(["1", "a"]));
     assert_eq!(v["m"], json!({"a": "1"}));
     assert_eq!(v["o"], json!({"name": "x", "port": 80, "tag": null}));
     assert_eq!(v["t"], json!(["1", 2]));
@@ -805,4 +805,126 @@ resource "null_resource" "a" {
         oxid::dag::resource_graph::resolve_provider_source(&ws.resources[0], &HashMap::new()),
         "hashicorp/null.west"
     );
+}
+
+fn eval_one(expr: &str) -> anyhow::Result<Value> {
+    let ws = parse(&format!(
+        "variable \"x\" {{\n  default = null\n}}\nresource \"a_b\" \"x\" {{\n  v = {expr}\n}}\n"
+    ))?;
+    Ok(eval_attrs(&ws, &[])?["v"].clone())
+}
+
+/// String, collection and logic functions, with Terraform's results (checked with
+/// `tofu console` 1.11).
+#[test]
+fn terraform_functions_used_in_validations() {
+    for (expr, want) in [
+        (r#"regex("^[a-z]+", "abc1")"#, json!("abc")),
+        (r#"regex("a(b)", "ab")"#, json!(["b"])),
+        (
+            r#"regex("(?P<x>a)(?P<y>b)", "ab")"#,
+            json!({"x": "a", "y": "b"}),
+        ),
+        (r#"regexall("a(b)?", "aab")"#, json!([[null], ["b"]])),
+        (r#"regexall("[0-9]", "a1b2")"#, json!(["1", "2"])),
+        (r#"can(regex("^a", "bcd"))"#, json!(false)),
+        (r#"can(regex("^b", "bcd"))"#, json!(true)),
+        (r#"contains(["a", "b"], "b")"#, json!(true)),
+        (r#"contains(["1"], 1)"#, json!(false)),
+        (r#"alltrue([true, "true"])"#, json!(true)),
+        (r#"alltrue([])"#, json!(true)),
+        (r#"anytrue([false])"#, json!(false)),
+        (r#"anytrue([])"#, json!(false)),
+        (r#"startswith("abc", "ab")"#, json!(true)),
+        (r#"endswith("abc", "ab")"#, json!(false)),
+        (r#"strcontains("abc", "bc")"#, json!(true)),
+        (r#"min(3, 1.5, 2)"#, json!(1.5)),
+        (r#"max(3, 1, 2)"#, json!(3)),
+        (r#"substr("hello", 1, 3)"#, json!("ell")),
+        (r#"substr("hello", -3, -1)"#, json!("llo")),
+        (r#"substr("hello", 1, 10)"#, json!("ello")),
+        (r#"substr("hello", -10, 2)"#, json!("he")),
+        (r#"substr("hello", 7, 2)"#, json!("")),
+        (r#"min("2", 1)"#, json!(1)),
+        (r#"regexall("x", "abc")"#, json!([])),
+        (r#"toset(["b", "1", "a"])"#, json!(["1", "a", "b"])),
+        (r#"one([])"#, Value::Null),
+        (r#"one(["x"])"#, json!("x")),
+        (r#"sum([1, 2.5])"#, json!(3.5)),
+        // `||` and `&&` short-circuit (Terraform 1.12+, OpenTofu 1.11)
+        (r#"var.x == null || length(var.x) > 0"#, json!(true)),
+        (r#"var.x != null && length(var.x) > 0"#, json!(false)),
+        (r#"false && tonumber("x") == 1"#, json!(false)),
+        (r#"true || tonumber("x") == 1"#, json!(true)),
+    ] {
+        assert_eq!(eval_one(expr).unwrap(), want, "{expr}");
+    }
+    for (expr, needle) in [
+        (r#"regex("^b", "abc")"#, "did not match"),
+        (r#"one([1, 2])"#, "at most one"),
+        (r#"one(null)"#, "must be a list"),
+        (r#"min()"#, "at least one"),
+        (r#"sum([])"#, "empty"),
+        (r#"true && tonumber("x") == 1"#, "cannot convert"),
+        // can() catches runtime errors only, not mistakes in the configuration
+        (r#"can(regexx("a", "b"))"#, "regexx()"),
+    ] {
+        let e = err_of(eval_one(expr));
+        assert!(e.contains(needle), "{expr}: {e}");
+    }
+}
+
+/// Validation conditions written the common way work.
+#[test]
+fn common_variable_validations_pass() {
+    let src = |name: &str| {
+        format!(
+            r#"variable "env" {{
+  type    = string
+  default = "{name}"
+  validation {{
+    condition     = can(regex("^[a-z]+$", var.env)) && contains(["dev", "prod"], var.env)
+    error_message = "bad env"
+  }}
+}}"#
+        )
+    };
+    assert_eq!(var_values(&src("dev")).unwrap()["env"], json!("dev"));
+    let e = err_of(var_values(&src("Dev")));
+    assert!(e.contains("bad env"), "{e}");
+}
+
+/// `set(string)` values are ordered as Terraform orders them: sorted.
+#[test]
+fn string_sets_are_sorted() {
+    let v = var_values(
+        "variable \"s\" {\n  type    = set(string)\n  default = [\"b\", \"c\", \"a\", \"b\"]\n}\n",
+    )
+    .unwrap();
+    assert_eq!(v["s"], json!(["a", "b", "c"]));
+    assert_eq!(eval_one(r#"toset(["b", "a"])"#).unwrap(), json!(["a", "b"]));
+}
+
+/// An explicit null for a `nullable = false` variable takes its default, as in Terraform;
+/// without a default it is an error.
+#[test]
+fn nullable_false_null_value_takes_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "variable \"v\" {\n  type     = string\n  nullable = false\n  default  = \"d\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("terraform.tfvars"), "v = null\n").unwrap();
+    let ws = oxid::hcl::parse_directory(dir.path()).unwrap();
+    assert_eq!(build_variable_defaults(&ws).unwrap()["v"], json!("d"));
+
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "variable \"v\" {\n  type     = string\n  nullable = false\n}\n",
+    )
+    .unwrap();
+    let ws = oxid::hcl::parse_directory(dir.path()).unwrap();
+    let e = err_of(build_variable_defaults(&ws));
+    assert!(e.contains("must not be null"), "{e}");
 }
