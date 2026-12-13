@@ -454,14 +454,14 @@ async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
 }
 
 async fn pending_addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
-    let ops = b.list_pending_ops(ws).await.unwrap();
+    let ops = b.list_pending_ops(ws, "me").await.unwrap();
     ops.into_iter().map(|p| p.address).collect()
 }
 
 /// The intent journal and `commit_change` (row, history and journal in one transaction),
 /// and releasing a dead holder's locks and runs.
 async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
-    use oxid::state::models::{ChangeCommit, PendingOp, RowWrite};
+    use oxid::state::models::{ChangeCommit, JournalClear, PendingOp, RowWrite};
     let ws = b.create_workspace(ws_name).await.unwrap();
     let op = |address: &str| PendingOp {
         id: uuid::Uuid::new_v4().to_string(),
@@ -475,12 +475,18 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     b.add_pending_op(&op("a")).await.unwrap();
     b.add_pending_op(&op("b")).await.unwrap();
     assert_eq!(pending_addresses(b, &ws).await, ["a", "b"]);
-    let got = &b.list_pending_ops(&ws).await.unwrap()[0];
+    let got = &b.list_pending_ops(&ws, "me").await.unwrap()[0];
     assert_eq!(got.planned_json.as_deref(), Some(r#"{"id":null}"#));
     assert_eq!(got.run_id.as_deref(), Some("run1"));
-    // A locked address is a run at work on it: not left behind.
+    // An address another holder locks is a run at work on it: not left behind. One the
+    // caller locks itself is.
     let held = b.acquire_locks(&ws, &s(&["b"]), "h", 60).await.unwrap();
     assert_eq!(pending_addresses(b, &ws).await, ["a"]);
+    let mine = b.acquire_locks(&ws, &s(&["a"]), "me", 60).await.unwrap();
+    assert_eq!(pending_addresses(b, &ws).await, ["a"]);
+    b.release_locks(&mine.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
+        .await
+        .unwrap();
 
     // The row, its history and the end of its journal commit together.
     let r = ResourceState::new(&ws, "t", "a", "a");
@@ -491,6 +497,8 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
         write,
         history_action: action,
         history_attributes: Some(r#"{"id":"x"}"#),
+        clears: JournalClear::Address,
+        journal: None,
     };
     let v = b
         .commit_change(&commit(RowWrite::Upsert(&r, None), "create"))
@@ -531,6 +539,42 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
         .await
         .unwrap();
     assert_eq!(b.get_resource_history(&ws, "a", 10).await.unwrap().len(), 3);
+
+    // Clearing one operation leaves another run's at the address; a commit can journal the
+    // next one (a replacement's old object) with it; an operation is removed by id.
+    let (first, second, next) = (op("c"), op("c"), op("c"));
+    b.add_pending_op(&first).await.unwrap();
+    b.add_pending_op(&second).await.unwrap();
+    b.commit_change(&ChangeCommit {
+        address: "c",
+        clears: JournalClear::Op(&first.id),
+        journal: Some(&next),
+        ..commit(RowWrite::Keep, "create")
+    })
+    .await
+    .unwrap();
+    let ids = |ops: Vec<PendingOp>| {
+        let mut v: Vec<String> = ops.into_iter().map(|p| p.id).collect();
+        v.sort();
+        v
+    };
+    let mut want = vec![second.id.clone(), next.id.clone()];
+    want.sort();
+    assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
+    b.commit_change(&ChangeCommit {
+        address: "c",
+        clears: JournalClear::Nothing,
+        ..commit(RowWrite::Keep, "update")
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
+    b.remove_pending_op(&second.id).await.unwrap();
+    assert_eq!(
+        ids(b.list_pending_ops(&ws, "me").await.unwrap()),
+        std::slice::from_ref(&next.id)
+    );
+    b.clear_pending_ops(&ws, "c").await.unwrap();
 
     b.release_locks(&held.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
         .await

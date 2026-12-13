@@ -1139,7 +1139,7 @@ impl ResourceEngine {
                                         None => RowWrite::Keep,
                                     };
                                     writer
-                                        .commit(address, write, "replace-destroy", None)
+                                        .commit(address, write, "replace-destroy", None, None)
                                         .await?;
                                 }
                                 let created = create_instance(
@@ -1198,6 +1198,8 @@ impl ResourceEngine {
                                 if let Some((state, private)) = failed
                                     .and_then(|f| Some((f.new_state.as_ref()?, &f.private_data)))
                                 {
+                                    // Unknowns in a partial result are saved as null, as OpenTofu.
+                                    let state = &super::unknown::strip_unknowns(state);
                                     let attrs = history_attributes(state, &marks)?;
                                     if let Some(ref old) = destroy_after {
                                         // create_before_destroy: as in OpenTofu the partial
@@ -1224,14 +1226,15 @@ impl ResourceEngine {
                                             RowWrite::Upsert(&row, expected_version),
                                             action,
                                             Some(&attrs),
+                                            destroy_after.as_ref(),
                                         )
                                         .await
                                         .map_err(|se| anyhow::anyhow!("{e:#}\n{se:#}"))?;
                                     if destroy_after.is_some() {
                                         return Err(e.context(format!(
                                             "{address}: the replacement was created in part and saved (tainted); \
-                                             the old object still exists and must be removed manually (its \
-                                             attributes are in resource history as `deposed`)"
+                                             the old object still exists and must be removed manually (the next \
+                                             plan lists it as a pending replace-destroy with its id)"
                                         )));
                                     }
                                 }
@@ -1255,6 +1258,7 @@ impl ResourceEngine {
                                     RowWrite::Upsert(&resource_state, expected_version),
                                     action,
                                     Some(&history_attributes(new_state, &marks)?),
+                                    destroy_after.as_ref(),
                                 )
                                 .await?;
 
@@ -1270,6 +1274,9 @@ impl ResourceEngine {
                                 workspace = %ws_id,
                                 "Resource applied successfully"
                             );
+                        } else {
+                            // Nothing to save (no object): nothing may exist either.
+                            writer.forget(address).await;
                         }
 
                         // create_before_destroy: the replacement is saved; now remove the old object
@@ -1300,13 +1307,13 @@ impl ResourceEngine {
                             }
                             destroyed.with_context(|| {
                                     format!(
-                                        "{}: replacement was created and saved, but destroying the old object failed; it must be removed manually (its attributes are in resource history as `deposed`)",
+                                        "{}: replacement was created and saved, but destroying the old object failed; it must be removed manually (its attributes are in resource history as `deposed`, and the next plan lists it as a pending replace-destroy)",
                                         address
                                     )
                                 })?;
                             info!(address = %address, "Old resource destroyed");
                             writer
-                                .commit(address, RowWrite::Keep, "replace-destroy", None)
+                                .commit(address, RowWrite::Keep, "replace-destroy", None, None)
                                 .await?;
                         }
 
@@ -3222,7 +3229,13 @@ fn destroy_executor(
 
             // Remove from state (unless another run wrote it meanwhile), with its history
             writer
-                .commit(address, RowWrite::Delete(stored.version), "delete", None)
+                .commit(
+                    address,
+                    RowWrite::Delete(stored.version),
+                    "delete",
+                    None,
+                    None,
+                )
                 .await?;
 
             let resource_id = current_state

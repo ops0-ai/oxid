@@ -312,10 +312,17 @@ pub async fn hold_locks<T>(
     loop {
         tokio::select! {
             out = &mut work => {
+                let lost_err = lost.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if interrupted || lost_err.is_some() {
+                    // Its own error may name a file of unsaved objects: shown, not dropped.
+                    if let Err(e) = &out {
+                        eprintln!("Error: {e:#}");
+                    }
+                }
                 if interrupted {
                     return Err(Interrupted.into());
                 }
-                if let Some(e) = lost.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                if let Some(e) = lost_err {
                     return Err(e);
                 }
                 return out;

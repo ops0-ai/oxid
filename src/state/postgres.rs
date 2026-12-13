@@ -1126,34 +1126,30 @@ impl StateBackend for PostgresBackend {
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(&op.id)
-        .bind(&op.workspace_id)
-        .bind(&op.run_id)
-        .bind(&op.address)
-        .bind(&op.action)
-        .bind(op.planned_json.as_deref().map(parse_json))
-        .bind(parse_ts(&op.created_at))
-        .execute(&self.pool)
-        .await?;
+        insert_pending_op(&mut *self.pool.acquire().await?, op).await
+    }
+
+    async fn remove_pending_op(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pending_ops WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
-    async fn list_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+    async fn list_pending_ops(&self, workspace_id: &str, holder: &str) -> Result<Vec<PendingOp>> {
         let rows = sqlx::query(
             "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
              FROM pending_ops p WHERE workspace_id = $1 AND NOT EXISTS (
                 SELECT 1 FROM resource_locks l WHERE l.workspace_id = p.workspace_id
-                  AND l.resource_address IN (p.address, $2)
+                  AND l.resource_address IN (p.address, $2) AND l.locked_by <> $4
                   AND (l.expires_at IS NULL OR l.expires_at >= $3))
              ORDER BY address, created_at",
         )
         .bind(workspace_id)
         .bind(WORKSPACE_LOCK_ADDRESS)
         .bind(Self::now_dt())
+        .bind(holder)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(pending_op_from_row).collect())
@@ -1193,11 +1189,25 @@ impl StateBackend for PostgresBackend {
         .bind(Self::now_dt())
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
-            .bind(c.workspace_id)
-            .bind(c.address)
-            .execute(&mut *tx)
-            .await?;
+        match c.clears {
+            JournalClear::Op(id) => {
+                sqlx::query("DELETE FROM pending_ops WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            JournalClear::Address => {
+                sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
+                    .bind(c.workspace_id)
+                    .bind(c.address)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            JournalClear::Nothing => {}
+        }
+        if let Some(op) = c.journal {
+            insert_pending_op(&mut tx, op).await?;
+        }
         tx.commit().await?;
         Ok(version)
     }
@@ -2127,6 +2137,23 @@ async fn delete_checked(
         }
         .into());
     }
+    Ok(())
+}
+
+async fn insert_pending_op(conn: &mut sqlx::PgConnection, op: &PendingOp) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&op.id)
+    .bind(&op.workspace_id)
+    .bind(&op.run_id)
+    .bind(&op.address)
+    .bind(&op.action)
+    .bind(op.planned_json.as_deref().map(parse_json))
+    .bind(parse_ts(&op.created_at))
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

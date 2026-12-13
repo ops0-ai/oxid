@@ -358,7 +358,9 @@ again until you `oxid import resource <address> <id>` it or run `oxid state pend
 
 If saving state fails mid-apply, the run starts nothing new, lets what is running finish, writes
 the objects it could not save to `.oxid/errored-<run_id>.json` (mode 0600), releases its locks and
-exits 1. Fix the cause and run `oxid state recover .oxid/errored-<run_id>.json`. The file is JSON:
+exits 1 (after Ctrl-C or lost locks it exits as those do, still printing the error). Fix the
+cause and run `oxid state recover .oxid/errored-<run_id>.json`, which writes over a row only if
+it is still at `expected_version`. The file is JSON:
 
 ```jsonc
 {
@@ -373,7 +375,10 @@ exits 1. Fix the cause and run `oxid state recover .oxid/errored-<run_id>.json`.
     "resource_type": "aws_s3_bucket", "resource_name": "logs", "provider_source": "hashicorp/aws",
     "index_key": null, "status": "created",   // or "tainted"
     "attributes": { "id": "…" }, "sensitive_attrs": [], "schema_version": 0,
-    "private": "<base64>", "error": "why it was not saved"
+    "private": "<base64>",
+    "expected_version": 12,       // the row version the write was checked against (null: no row)
+    "old_object": null,           // a create_before_destroy's old object, still to destroy
+    "error": "why it was not saved"
   }]
 }
 ```

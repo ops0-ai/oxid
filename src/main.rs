@@ -644,9 +644,14 @@ async fn selected_workspace(
     match backend.get_workspace(&name).await? {
         Some(ws) => Ok(ws),
         None if name == DEFAULT_WORKSPACE => bail!("No default workspace. Run 'oxid init' first."),
-        None => bail!(
-            "The selected workspace '{name}' does not exist. Run `oxid workspace select default` or `oxid workspace new {name}`."
-        ),
+        None => match workspace_override()? {
+            Some((var, _)) => bail!(
+                "The workspace '{name}' set by {var} does not exist. Unset or change {var}, or run `{var}={name} oxid workspace new {name}`."
+            ),
+            None => bail!(
+                "The selected workspace '{name}' does not exist. Run `oxid workspace select default` or `oxid workspace new {name}`."
+            ),
+        },
     }
 }
 
@@ -1262,6 +1267,10 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     })
     .await;
     release_run_locks(&*backend, &locks).await;
+    if applied.is_err() {
+        // Stop the providers on every path.
+        let _ = engine.shutdown().await;
+    }
     let summary = applied?;
 
     engine.shutdown().await?;
@@ -1334,7 +1343,9 @@ async fn check_pending(
     // false: only refuse (already reported)
     report: bool,
 ) -> Result<()> {
-    let pending = backend.list_pending_ops(workspace_id).await?;
+    let pending = backend
+        .list_pending_ops(workspace_id, state::lock::process_holder())
+        .await?;
     if report {
         report_pending(cli, &pending);
     }
@@ -1360,8 +1371,8 @@ async fn check_pending(
         .collect();
     if !blocked.is_empty() {
         bail!(
-            "Refusing to create {}: an earlier run may already have created it (see `oxid plan`). \
-             Import it with `oxid import resource <address> <id>`, or if it does not exist run \
+            "Refusing to create {}: an earlier run may already have created it (see `oxid plan` \
+             for what to do). Once it is imported or removed, or if it does not exist, run \
              `oxid state pending clear <address>`.",
             blocked.join(", ")
         );
@@ -1960,6 +1971,10 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
     })
     .await;
     release_run_locks(&*backend, &locks).await;
+    if destroyed.is_err() {
+        // Stop the providers on every path.
+        let _ = engine.shutdown().await;
+    }
     let summary = destroyed?;
 
     engine.shutdown().await?;
@@ -2127,7 +2142,17 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         StateCommands::Pending {
             command: PendingCommands::Clear { address },
         } => {
-            let cleared = backend.clear_pending_ops(&ws.id, address).await?;
+            // Under the address's lock: a live run's journal row is not ours to remove.
+            let locks = acquire_run_locks(
+                &*backend,
+                &ws.id,
+                std::slice::from_ref(address),
+                cli.lock_timeout,
+            )
+            .await?;
+            let cleared = backend.clear_pending_ops(&ws.id, address).await;
+            release_run_locks(&*backend, &locks).await;
+            let cleared = cleared?;
             if cleared == 0 {
                 println!("No pending operation for {address}; nothing to clear.");
             } else {
@@ -2203,8 +2228,31 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
         let (mut saved, mut conflicts) = (0, Vec::new());
         for o in &data.objects {
             let current = backend.get_resource(ws_id, &o.address).await?;
+            // A replacement's old object, still to be destroyed: journaled with it.
+            let old_op = o.old_object.as_ref().map(|old| state::models::PendingOp {
+                id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: ws_id.clone(),
+                run_id: data.run_id.clone(),
+                address: o.address.clone(),
+                action: "replace-destroy".into(),
+                planned_json: Some(old.to_string()),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            });
+            let found = current.as_ref().map(|c| c.version);
             match (o.resource(ws_id)?, current) {
-                (Some(row), None) => {
+                (Some(row), cur) => {
+                    let attrs = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
+                    if cur.is_some_and(|c| attrs(&c.attributes_json) == attrs(&row.attributes_json))
+                    {
+                        // Already saved (recovered before, or imported).
+                        continue;
+                    }
+                    // Only over the row the failed write was checked against (none: an empty
+                    // address), as that write would have.
+                    if found != o.expected_version {
+                        conflicts.push(o.address.clone());
+                        continue;
+                    }
                     let state = serde_json::from_str(&row.attributes_json)?;
                     let attrs = executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
                     backend
@@ -2212,44 +2260,20 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                             workspace_id: ws_id,
                             address: &o.address,
                             run_id: data.run_id.as_deref(),
-                            write: RowWrite::Upsert(&row, None),
+                            write: RowWrite::Upsert(&row, found),
                             history_action: "recover",
                             history_attributes: Some(&attrs),
+                            clears: state::models::JournalClear::Address,
+                            journal: old_op.as_ref(),
                         })
                         .await?;
                     saved += 1;
                 }
-                (Some(row), Some(cur)) => {
-                    let attrs = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
-                    if attrs(&cur.attributes_json) == attrs(&row.attributes_json) {
-                        backend.clear_pending_ops(ws_id, &o.address).await?;
-                    } else if o.expected_version == Some(cur.version) {
-                        // The row the failed write was meant to replace (an update, a
-                        // replacement): unchanged since, so it is replaced now.
-                        let state = serde_json::from_str(&row.attributes_json)?;
-                        let attrs =
-                            executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
-                        backend
-                            .commit_change(&state::models::ChangeCommit {
-                                workspace_id: ws_id,
-                                address: &o.address,
-                                run_id: data.run_id.as_deref(),
-                                write: RowWrite::Upsert(&row, Some(cur.version)),
-                                history_action: "recover",
-                                history_attributes: Some(&attrs),
-                            })
-                            .await?;
-                        saved += 1;
-                    } else {
-                        conflicts.push(o.address.clone());
-                    }
-                }
-                (None, Some(cur))
-                    if o.write == "delete" && o.expected_version != Some(cur.version) =>
-                {
-                    conflicts.push(o.address.clone());
-                }
                 (None, Some(cur)) if o.write == "delete" => {
+                    if Some(cur.version) != o.expected_version {
+                        conflicts.push(o.address.clone());
+                        continue;
+                    }
                     backend
                         .commit_change(&state::models::ChangeCommit {
                             workspace_id: ws_id,
@@ -2258,6 +2282,8 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                             write: RowWrite::Delete(cur.version),
                             history_action: "recover",
                             history_attributes: None,
+                            clears: state::models::JournalClear::Address,
+                            journal: None,
                         })
                         .await?;
                     saved += 1;
@@ -2476,6 +2502,8 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                     write: state::models::RowWrite::Upsert(&resource, None),
                     history_action: "import",
                     history_attributes: Some(&resource.attributes_json),
+                    clears: state::models::JournalClear::Address,
+                    journal: None,
                 })
                 .await?;
 
@@ -2587,7 +2615,9 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             let rows = backend
                 .list_resources(&ws.id, &ResourceFilter::default())
                 .await?;
-            let pending = backend.list_pending_ops(&ws.id).await?;
+            let pending = backend
+                .list_pending_ops(&ws.id, state::lock::process_holder())
+                .await?;
             if (!rows.is_empty() || !pending.is_empty()) && !force {
                 let listed: Vec<String> =
                     rows.iter()

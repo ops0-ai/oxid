@@ -163,11 +163,15 @@ pub trait StateBackend: Send + Sync {
     async fn add_pending_op(&self, op: &PendingOp) -> Result<()>;
 
     /// The workspace's pending operations left behind: those whose address (or the
-    /// workspace) no unexpired lock covers, i.e. no run is working on it.
-    async fn list_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>>;
+    /// workspace) no unexpired lock of another holder than `holder` covers, i.e. no other
+    /// run is working on it.
+    async fn list_pending_ops(&self, workspace_id: &str, holder: &str) -> Result<Vec<PendingOp>>;
 
     /// Remove the pending operations of an address. Returns how many were removed.
     async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize>;
+
+    /// Remove one pending operation (its outcome is known: the provider answered).
+    async fn remove_pending_op(&self, id: &str) -> Result<()>;
 
     /// Save the outcome of a provider operation in one transaction (see [`ChangeCommit`]):
     /// the row write is checked as `upsert_resource_checked` / `delete_resource_checked`

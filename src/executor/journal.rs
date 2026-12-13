@@ -3,6 +3,7 @@
 //! and history in one transaction that clears the journal. A save that fails stops the run
 //! (no new operations start) and keeps the object for `.oxid/errored-<run_id>.json`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::protocol::{ApplyFailed, ApplyResult};
 use crate::state::backend::StateBackend;
-use crate::state::models::{ChangeCommit, PendingOp, ResourceState, RowWrite};
+use crate::state::models::{ChangeCommit, JournalClear, PendingOp, ResourceState, RowWrite};
 
 /// Version of the errored-objects file format ([`ErroredFile`]).
 pub const ERRORED_FORMAT_VERSION: u32 = 1;
@@ -62,6 +63,10 @@ pub struct UnsavedObject {
     /// `oxid state recover` writes only over that version.
     #[serde(default)]
     pub expected_version: Option<i64>,
+    /// A create_before_destroy replacement's old object, still to be destroyed: recover
+    /// journals it (`replace-destroy`) so the next run reports it.
+    #[serde(default)]
+    pub old_object: Option<serde_json::Value>,
     /// Why it was not saved.
     pub error: String,
 }
@@ -139,6 +144,8 @@ pub struct StateWriter {
     ws_id: String,
     run_id: Option<String>,
     failure: Arc<Mutex<StateFailure>>,
+    /// This run's open journal row per address: (id, action).
+    ops: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 impl StateWriter {
@@ -148,11 +155,8 @@ impl StateWriter {
             ws_id: ws_id.to_string(),
             run_id: run_id.map(str::to_string),
             failure: Arc::default(),
+            ops: Arc::default(),
         }
-    }
-
-    pub fn backend(&self) -> &dyn StateBackend {
-        &*self.backend
     }
 
     /// The failure so far (empty if every write succeeded).
@@ -168,48 +172,17 @@ impl StateWriter {
         f.unsaved.extend(unsaved);
     }
 
-    /// Save an operation's outcome (see [`ChangeCommit`]). On failure the run stops and the
-    /// object is kept for the errored file.
-    pub async fn commit(
-        &self,
-        address: &str,
-        write: RowWrite<'_>,
-        history_action: &str,
-        history_attributes: Option<&str>,
-    ) -> Result<Option<i64>> {
-        let change = ChangeCommit {
-            workspace_id: &self.ws_id,
-            address,
-            run_id: self.run_id.as_deref(),
-            write,
-            history_action,
-            history_attributes,
-        };
-        let saved = if super::test_fault("fail-save", address) {
-            Err(anyhow::anyhow!("injected state write failure"))
-        } else {
-            self.backend.commit_change(&change).await
-        };
-        saved.map_err(|e| {
-            self.failed(&e, Some(UnsavedObject::new(&change, &e)));
-            e.context(format!(
-                "{address}: saving the new state failed; no new operations start"
-            ))
-        })
+    fn ops(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, String)>> {
+        self.ops.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Run the provider apply `op` (a `create`, `replace-create`, `delete`, or `replace-destroy`
-    /// of a create_before_destroy replacement's old object, `object`),
-    /// journaled first. When the provider answers with an error and no object to save (or
-    /// to a delete), the journal row goes: the outcome is known.
-    pub async fn provider_apply(
+    fn pending_op(
         &self,
         address: &str,
         action: &str,
         object: Option<&serde_json::Value>,
-        op: impl std::future::Future<Output = Result<ApplyResult>>,
-    ) -> Result<ApplyResult> {
-        let pending = PendingOp {
+    ) -> PendingOp {
+        PendingOp {
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: self.ws_id.clone(),
             run_id: self.run_id.clone(),
@@ -217,12 +190,94 @@ impl StateWriter {
             action: action.to_string(),
             planned_json: object.map(|o| o.to_string()),
             created_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// Save an operation's outcome (see [`ChangeCommit`]), ending this run's journal row for
+    /// the address. With `then_destroy`, the old object of a create_before_destroy
+    /// replacement is journaled (`replace-destroy`) in the same transaction, so it is never
+    /// unrecorded. On failure the run stops and the object is kept for the errored file.
+    pub async fn commit(
+        &self,
+        address: &str,
+        write: RowWrite<'_>,
+        history_action: &str,
+        history_attributes: Option<&str>,
+        then_destroy: Option<&serde_json::Value>,
+    ) -> Result<Option<i64>> {
+        let open = self.ops().get(address).cloned();
+        let next = then_destroy.map(|old| self.pending_op(address, "replace-destroy", Some(old)));
+        let change = ChangeCommit {
+            workspace_id: &self.ws_id,
+            address,
+            run_id: self.run_id.as_deref(),
+            write,
+            history_action,
+            history_attributes,
+            clears: match open {
+                Some((ref id, _)) => JournalClear::Op(id),
+                None => JournalClear::Nothing,
+            },
+            journal: next.as_ref(),
         };
-        if let Err(e) = self.backend.add_pending_op(&pending).await {
-            self.failed(&e, None);
-            return Err(e.context(format!(
-                "{address}: saving the intent journal failed (nothing was sent to the provider); no new operations start"
-            )));
+        let saved = if super::test_fault("fail-save", address) {
+            Err(anyhow::anyhow!("injected state write failure"))
+        } else {
+            self.backend.commit_change(&change).await
+        };
+        match saved {
+            Ok(v) => {
+                let mut ops = self.ops();
+                match next {
+                    Some(op) => ops.insert(address.to_string(), (op.id, op.action)),
+                    None => ops.remove(address),
+                };
+                Ok(v)
+            }
+            Err(e) => {
+                let mut unsaved = UnsavedObject::new(&change, &e);
+                unsaved.old_object = then_destroy.cloned();
+                self.failed(&e, Some(unsaved));
+                Err(e.context(format!(
+                    "{address}: saving the new state failed; no new operations start"
+                )))
+            }
+        }
+    }
+
+    /// The provider answered and nothing is left to record: end this run's journal row.
+    pub async fn forget(&self, address: &str) {
+        let Some((id, _)) = self.ops().remove(address) else {
+            return;
+        };
+        if let Err(e) = self.backend.remove_pending_op(&id).await {
+            tracing::warn!(address, error = %format!("{e:#}"), "Failed to clear the intent journal");
+        }
+    }
+
+    /// Run the provider apply `op` (a `create`, `replace-create`, `delete`, or `replace-destroy`
+    /// of a create_before_destroy replacement's old object, `object`), journaled first (a
+    /// `replace-destroy` already is, by the replacement's commit). When the provider answers
+    /// with an error that leaves nothing to record (a create with no object, a delete whose
+    /// object stays in state), the journal row goes.
+    pub async fn provider_apply(
+        &self,
+        address: &str,
+        action: &str,
+        object: Option<&serde_json::Value>,
+        op: impl std::future::Future<Output = Result<ApplyResult>>,
+    ) -> Result<ApplyResult> {
+        let journaled = self.ops().get(address).is_some_and(|(_, a)| a == action);
+        if !journaled {
+            let pending = self.pending_op(address, action, object);
+            if let Err(e) = self.backend.add_pending_op(&pending).await {
+                self.failed(&e, None);
+                return Err(e.context(format!(
+                    "{address}: saving the intent journal failed (nothing was sent to the provider); no new operations start"
+                )));
+            }
+            self.ops()
+                .insert(address.to_string(), (pending.id, pending.action));
         }
         let result = op.await;
         #[cfg(all(debug_assertions, unix))]
@@ -231,13 +286,13 @@ impl StateWriter {
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
         }
         if let Err(e) = &result {
+            // A failed replace-destroy keeps its row: the old object still exists and is in
+            // no state row.
             let answered = e.downcast_ref::<ApplyFailed>().is_some_and(|f| {
-                f.new_state.is_none() || action.ends_with("destroy") || action == "delete"
+                (f.new_state.is_none() && action != "replace-destroy") || action == "delete"
             });
             if answered {
-                if let Err(e) = self.backend.clear_pending_ops(&self.ws_id, address).await {
-                    tracing::warn!(address, error = %format!("{e:#}"), "Failed to clear the intent journal");
-                }
+                self.forget(address).await;
             }
         }
         result

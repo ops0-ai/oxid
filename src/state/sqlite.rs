@@ -592,36 +592,22 @@ impl StateBackend for SqliteBackend {
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                op.id,
-                op.workspace_id,
-                op.run_id,
-                op.address,
-                op.action,
-                op.planned_json,
-                op.created_at
-            ],
-        )?;
-        Ok(())
+        insert_pending_op(&self.conn.lock().unwrap(), op)
     }
 
-    async fn list_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+    async fn list_pending_ops(&self, workspace_id: &str, holder: &str) -> Result<Vec<PendingOp>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
              FROM pending_ops p WHERE workspace_id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM resource_locks l WHERE l.workspace_id = p.workspace_id
-                  AND l.resource_address IN (p.address, ?2)
+                  AND l.resource_address IN (p.address, ?2) AND l.locked_by <> ?4
                   AND (l.expires_at IS NULL OR l.expires_at >= ?3))
              ORDER BY address, created_at",
         )?;
         let rows = stmt
             .query_map(
-                params![workspace_id, WORKSPACE_LOCK_ADDRESS, Self::now()],
+                params![workspace_id, WORKSPACE_LOCK_ADDRESS, Self::now(), holder],
                 pending_op_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -634,6 +620,12 @@ impl StateBackend for SqliteBackend {
             "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
             params![workspace_id, address],
         )?)
+    }
+
+    async fn remove_pending_op(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
@@ -660,10 +652,21 @@ impl StateBackend for SqliteBackend {
                 Self::now()
             ],
         )?;
-        tx.execute(
-            "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
-            params![c.workspace_id, c.address],
-        )?;
+        match c.clears {
+            JournalClear::Op(id) => {
+                tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
+            }
+            JournalClear::Address => {
+                tx.execute(
+                    "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
+                    params![c.workspace_id, c.address],
+                )?;
+            }
+            JournalClear::Nothing => {}
+        }
+        if let Some(op) = c.journal {
+            insert_pending_op(&tx, op)?;
+        }
         tx.commit()?;
         Ok(version)
     }
@@ -1436,6 +1439,23 @@ fn delete_checked(
         .into());
     }
     bump_serial(tx, workspace_id)?;
+    Ok(())
+}
+
+fn insert_pending_op(conn: &Connection, op: &PendingOp) -> Result<()> {
+    conn.execute(
+        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            op.id,
+            op.workspace_id,
+            op.run_id,
+            op.address,
+            op.action,
+            op.planned_json,
+            op.created_at
+        ],
+    )?;
     Ok(())
 }
 

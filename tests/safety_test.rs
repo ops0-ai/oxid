@@ -486,3 +486,56 @@ resource "null_resource" "a" {{
         "the replacement is in state"
     );
 }
+
+/// A journaled create hidden behind another run's lock when apply planned is still caught
+/// once apply holds the lock itself (the other run died and its lock was released).
+#[test]
+fn pending_creates_are_rechecked_under_the_locks() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let db = dir.path().join(".oxid/oxid.db");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (backend, held) = rt.block_on(async {
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        b.add_pending_op(&oxid::state::models::PendingOp {
+            id: "op1".into(),
+            workspace_id: ws.clone(),
+            run_id: Some("other".into()),
+            address: "null_resource.a".into(),
+            action: "create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        let held = b
+            .acquire_locks(
+                &ws,
+                &["null_resource.a".into()],
+                "carol@elsewhere pid=1",
+                600,
+            )
+            .await
+            .unwrap();
+        (b, held)
+    });
+    let waiter = std::thread::spawn({
+        let dir = dir.path().to_path_buf();
+        move || oxid(&dir, &["apply", "--auto-approve", "--lock-timeout", "30s"])
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    rt.block_on(async {
+        use oxid::state::backend::StateBackend;
+        let ids: Vec<String> = held.iter().map(|l| l.lock_id.clone()).collect();
+        backend.release_locks(&ids).await.unwrap();
+    });
+    let out = fails(waiter.join().unwrap());
+    assert!(out.contains("Refusing to create null_resource.a"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+}

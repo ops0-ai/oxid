@@ -340,8 +340,20 @@ pub enum RowWrite<'a> {
     Keep,
 }
 
+/// Which `pending_ops` rows a [`ChangeCommit`] removes.
+#[derive(Debug, Clone, Copy)]
+pub enum JournalClear<'a> {
+    /// The operation whose outcome this saves (others at the address are other runs').
+    Op(&'a str),
+    /// Every row of the address (import, recover: the address is resolved).
+    Address,
+    /// None (a change that was not journaled, e.g. an in-place update).
+    Nothing,
+}
+
 /// The outcome of one provider operation, saved in one transaction: the resource row, a
-/// history row, and the removal of the address's `pending_ops` rows.
+/// history row, the end of its journal row(s), and optionally a new journal row (the old
+/// object of a create_before_destroy replacement, still to be destroyed).
 #[derive(Debug, Clone, Copy)]
 pub struct ChangeCommit<'a> {
     pub workspace_id: &'a str,
@@ -350,6 +362,8 @@ pub struct ChangeCommit<'a> {
     pub write: RowWrite<'a>,
     pub history_action: &'a str,
     pub history_attributes: Option<&'a str>,
+    pub clears: JournalClear<'a>,
+    pub journal: Option<&'a PendingOp>,
 }
 
 // ─── Query Results ──────────────────────────────────────────────────────────
