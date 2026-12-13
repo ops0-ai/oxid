@@ -370,13 +370,13 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
-    async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<()> {
+    async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let removed = conn.execute(
             "DELETE FROM resource_locks WHERE resource_address = ?1 AND workspace_id = ?2",
             params![address, workspace_id],
         )?;
-        Ok(())
+        Ok(removed > 0)
     }
 
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>> {
@@ -919,7 +919,7 @@ impl StateBackend for SqliteBackend {
 
     // ─── Query ──────────────────────────────────────────────────────────────
 
-    async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+    async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
         let conn = self.conn.lock().unwrap();
         // Deny everything but reads at prepare time (blocks ATTACH, BEGIN, PRAGMA,
         // DML, DDL); always removed before returning.
@@ -1234,7 +1234,7 @@ impl StateBackend for SqliteBackend {
 
 // ─── Helper functions ───────────────────────────────────────────────────────
 
-fn query_read_only(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value>> {
+fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
     let mut batch = rusqlite::Batch::new(conn, sql);
     let Some(mut stmt) = batch.next()? else {
         anyhow::bail!("Empty query");
@@ -1272,7 +1272,8 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value
     })?;
 
     // A row that fails to step (e.g. a function error) fails the query, not drops the row.
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((column_names, rows))
 }
 
 fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {

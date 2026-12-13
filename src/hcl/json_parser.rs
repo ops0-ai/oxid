@@ -59,6 +59,12 @@ fn json_to_body(root: &serde_json::Map<String, JsonValue>, file_path: &Path) -> 
                     body_builder = body_builder.add_block(block);
                 }
             }
+        } else if matches!(key.as_str(), "moved" | "removed" | "import" | "check") {
+            anyhow::bail!(
+                "{}: `{}` blocks are not supported yet",
+                file_path.display(),
+                key
+            );
         } else {
             tracing::debug!(
                 "Ignoring unknown top-level key '{}' in {}",
@@ -231,6 +237,7 @@ fn is_nested_block(parent_block_type: &str, key: &str, _value: &JsonValue) -> bo
     let is_known_nested = match parent_block_type {
         "resource" | "data" => matches!(key, "lifecycle" | "provisioner" | "connection"),
         "terraform" => matches!(key, "backend" | "required_providers" | "cloud"),
+        "output" => key == "precondition",
         _ => false,
     };
 

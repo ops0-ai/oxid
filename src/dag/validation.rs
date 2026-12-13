@@ -340,6 +340,7 @@ mod tests {
                 description: None,
                 sensitive: false,
                 depends_on: vec![],
+                preconditions: vec![],
             }],
             ..Default::default()
         }
@@ -424,6 +425,7 @@ mod tests {
                 description: None,
                 sensitive: false,
                 depends_on: vec![],
+                preconditions: vec![],
             }],
             ..Default::default()
         };
@@ -452,6 +454,7 @@ mod tests {
                 description: None,
                 sensitive: false,
                 depends_on: vec![],
+                preconditions: vec![],
             }],
             ..Default::default()
         };

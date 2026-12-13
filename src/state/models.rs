@@ -62,6 +62,22 @@ impl ResourceState {
     }
 }
 
+/// A stored provider as an instance source: oxid's `hashicorp/aws[.alias]` as is, imported
+/// Terraform/OpenTofu state's `provider["<host>/hashicorp/aws"][.alias]` unwrapped to
+/// `<host>/hashicorp/aws[.alias]`.
+pub fn provider_instance(stored: &str) -> String {
+    let p = stored.trim();
+    match p
+        .strip_prefix("provider[\"")
+        .and_then(|rest| rest.split_once("\"]"))
+    {
+        Some((source, after)) => {
+            crate::provider::manager::instance_source(source, after.strip_prefix('.'))
+        }
+        None => p.to_string(),
+    }
+}
+
 /// The address of a Terraform state instance as the configuration expands it: `type.name`,
 /// `type.name[0]` (count) or `type.name["key"]` (for_each), with `data.` for data sources.
 pub fn tfstate_address(

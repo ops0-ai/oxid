@@ -41,7 +41,7 @@ use state::sqlite::SqliteBackend;
 #[derive(Parser)]
 #[command(name = "oxid", version, about, long_about = None)]
 struct Cli {
-    /// Path to config directory or file (auto-detects .tf and .yaml)
+    /// Configuration directory, or a single .tf, .tf.json or oxid .yaml file
     #[arg(short, long, default_value = ".")]
     config: String,
 
@@ -97,6 +97,10 @@ enum Commands {
         /// and cannot apply a saved one). Sensitive values are left out of the file.
         #[arg(long = "out")]
         out_file: Option<String>,
+
+        /// Exit status 0: no changes, 1: error, 2: changes (resources or outputs)
+        #[arg(long)]
+        detailed_exitcode: bool,
     },
 
     /// Show a saved plan file (from `oxid plan -out=<file>`)
@@ -177,6 +181,8 @@ enum Commands {
     Providers,
 
     /// Detect drift between state and real infrastructure
+    ///
+    /// Exit status: 0 no drift, 1 error, 2 drift found.
     Drift {
         /// Skip provider refresh (only compare config vs state addresses)
         #[arg(long)]
@@ -241,7 +247,8 @@ enum Commands {
 enum StateCommands {
     /// List all resources in state
     List {
-        /// Filter by resource type (e.g. aws_vpc)
+        /// Filter by resource type (`aws_vpc` or `type=aws_vpc`), `status=` or `module=`;
+        /// comma-separated filters must all match
         #[arg(long)]
         filter: Option<String>,
     },
@@ -321,12 +328,26 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     reset_sigpipe();
 
-    // Terraform spells them `-upgrade` and `-raw`; clap only knows `--upgrade` and `--raw`.
+    // Terraform spells long flags with one dash (`-refresh=false`); clap wants two, and would
+    // read `-target=x` as `-t` with the value `arget=x`.
+    const TF_STYLE_FLAGS: &[&str] = &[
+        "auto-approve",
+        "destroy",
+        "detailed-exitcode",
+        "json",
+        "out",
+        "parallelism",
+        "raw",
+        "refresh",
+        "target",
+        "upgrade",
+    ];
     let cli = Cli::parse_from(std::env::args_os().map(|a| {
-        if a == "-upgrade" || a == "-raw" {
-            format!("-{}", a.to_string_lossy()).into()
-        } else {
-            a
+        let s = a.to_string_lossy();
+        let name = s.strip_prefix('-').filter(|r| !r.starts_with('-'));
+        match name.and_then(|n| n.split('=').next()) {
+            Some(n) if TF_STYLE_FLAGS.contains(&n) => format!("-{s}").into(),
+            _ => a,
         }
     }));
 
@@ -359,7 +380,9 @@ async fn main() -> Result<()> {
             .with_line_number(false)
             .with_writer(file_appender);
 
-        let console_layer = tracing_subscriber::fmt::layer().with_target(false);
+        let console_layer = tracing_subscriber::fmt::layer()
+            .with_target(false)
+            .with_writer(std::io::stderr);
 
         let file_filter = EnvFilter::new("info");
 
@@ -372,6 +395,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(console_filter)
             .with_target(false)
+            .with_writer(std::io::stderr)
             .init();
     };
 
@@ -383,7 +407,15 @@ async fn main() -> Result<()> {
             refresh,
             destroy,
             ref out_file,
-        } => cmd_plan(&cli, target, json, refresh, destroy, out_file.as_deref()).await,
+            detailed_exitcode,
+        } => match cmd_plan(&cli, target, json, refresh, destroy, out_file.as_deref()).await {
+            Ok(true) if detailed_exitcode => {
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                std::process::exit(2);
+            }
+            r => r.map(|_| ()),
+        },
         Commands::Show {
             ref plan_file,
             json,
@@ -494,6 +526,54 @@ async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
     }
 }
 
+/// The workspace chosen by `oxid workspace select` (`<working dir>/.workspace`), or `default`.
+fn selected_workspace_name(cli: &Cli) -> String {
+    std::fs::read_to_string(format!("{}/.workspace", cli.working_dir))
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_WORKSPACE.to_string())
+}
+
+async fn selected_workspace(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+) -> Result<state::models::Workspace> {
+    let name = selected_workspace_name(cli);
+    match backend.get_workspace(&name).await? {
+        Some(ws) => Ok(ws),
+        None if name == DEFAULT_WORKSPACE => bail!("No default workspace. Run 'oxid init' first."),
+        None => bail!(
+            "The selected workspace '{name}' does not exist. Run `oxid workspace select default` or `oxid workspace new {name}`."
+        ),
+    }
+}
+
+/// Providers the configuration needs, by local name: (source, version constraint), merging
+/// `provider` blocks (source defaults to hashicorp/<name>) with `required_providers`, which
+/// takes precedence (the correct source for non-hashicorp providers).
+fn configured_providers(
+    workspace: &config::types::WorkspaceConfig,
+) -> std::collections::BTreeMap<String, (String, Option<String>)> {
+    let mut providers = std::collections::BTreeMap::new();
+    for provider in &workspace.providers {
+        providers.insert(
+            provider.name.clone(),
+            (provider.source.clone(), provider.version_constraint.clone()),
+        );
+    }
+    if let Some(ref tf) = workspace.terraform_settings {
+        for (name, req) in &tf.required_providers {
+            let existing_version = providers.get(name).and_then(|(_, v)| v.clone());
+            providers.insert(
+                name.clone(),
+                (req.source.clone(), req.version.clone().or(existing_version)),
+            );
+        }
+    }
+    providers
+}
+
 fn provider_manager(working_dir: &str) -> ProviderManager {
     let cache_dir = std::path::PathBuf::from(format!("{}/providers", working_dir));
     ProviderManager::new(cache_dir)
@@ -530,34 +610,7 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
                 let pm = provider_manager(working_dir).with_upgrade(upgrade);
                 let (mut downloaded, mut cached) = (0, 0);
 
-                // Build the final provider download list, merging:
-                //   1. terraform.required_providers (authoritative source for non-hashicorp providers)
-                //   2. provider "name" {} blocks
-                // required_providers takes precedence for source resolution.
-                let mut providers_to_download: std::collections::HashMap<
-                    String,
-                    (String, Option<String>),
-                > = std::collections::HashMap::new();
-
-                // Start with provider blocks (source defaults to hashicorp/<name>)
-                for provider in &workspace.providers {
-                    providers_to_download.insert(
-                        provider.name.clone(),
-                        (provider.source.clone(), provider.version_constraint.clone()),
-                    );
-                }
-
-                // Override with required_providers (correct source for non-hashicorp providers)
-                if let Some(ref tf) = workspace.terraform_settings {
-                    for (name, req) in &tf.required_providers {
-                        let existing_version =
-                            providers_to_download.get(name).and_then(|(_, v)| v.clone());
-                        providers_to_download.insert(
-                            name.clone(),
-                            (req.source.clone(), req.version.clone().or(existing_version)),
-                        );
-                    }
-                }
+                let providers_to_download = configured_providers(&workspace);
 
                 let mut failed: Vec<String> = Vec::new();
                 // Installed or re-verified concurrently; reported in a stable order.
@@ -762,7 +815,7 @@ async fn cmd_plan(
     refresh: bool,
     destroy: bool,
     out_file: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
     let workspace = loader::load_workspace(Path::new(&cli.config))?;
 
     // Validate count/for_each references before planning
@@ -775,11 +828,10 @@ async fn cmd_plan(
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
+    // With --json, stdout carries only the JSON plan: progress goes to stderr.
+    let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine =
         ResourceEngine::new(pm, cli.parallelism).mask_unchanged(json || out_file.is_some());
@@ -803,12 +855,48 @@ async fn cmd_plan(
         );
     }
 
+    drop(progress_to_stderr);
     if json {
         output::formatter::print_plan_json(&plan);
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
-    Ok(())
+    Ok(plan.has_changes()
+        || plan
+            .outputs
+            .iter()
+            .any(|o| o.action != executor::engine::ResourceAction::NoOp))
+}
+
+/// Sends stdout to stderr until dropped: every print, including the engine's progress lines.
+struct StdoutToStderr(libc::c_int);
+
+impl StdoutToStderr {
+    fn new() -> Result<Self> {
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        // SAFETY: dup/dup2 on the process's own standard descriptors.
+        let saved = unsafe { libc::dup(1) };
+        if saved < 0 || unsafe { libc::dup2(2, 1) } < 0 {
+            bail!(
+                "cannot redirect stdout: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self(saved))
+    }
+}
+
+impl Drop for StdoutToStderr {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: restores the descriptor saved in `new`.
+        unsafe {
+            libc::dup2(self.0, 1);
+            libc::close(self.0);
+        }
+    }
 }
 
 /// The plan as saved by `plan -out`: sensitive attribute values (`sensitive_attrs`),
@@ -894,10 +982,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
@@ -930,7 +1015,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
         } else if !auto_approve && !confirm_apply()? {
             engine.shutdown().await?;
-            return Ok(());
+            bail!("Apply cancelled.");
         }
         engine.shutdown().await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -951,7 +1036,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
 
     if !auto_approve && !confirm_apply()? {
         engine.shutdown().await?;
-        return Ok(());
+        bail!("Apply cancelled.");
     }
 
     // Lock only what this run changes (a move: both addresses), so applies on disjoint
@@ -991,7 +1076,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .await?;
 
         let summary = engine
-            .apply(&workspace, Arc::clone(&backend), &ws.id, &plan)
+            .apply(
+                &workspace,
+                Arc::clone(&backend),
+                &ws.id,
+                &plan,
+                Some(&run_id),
+            )
             .await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
@@ -1059,11 +1150,8 @@ fn confirm_apply() -> Result<bool> {
     std::io::stdout().flush()?;
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
-    let yes = input.trim() == "yes";
-    if !yes {
-        println!("\n{}", "Apply cancelled.".yellow());
-    }
-    Ok(yes)
+    // Anything else fails the command ("Apply cancelled."), exit 1 as in OpenTofu.
+    Ok(input.trim() == "yes")
 }
 
 /// Best effort: a failed save only means the next run upgrades the state again.
@@ -1211,6 +1299,7 @@ async fn store_outputs(
     for output in outputs {
         let value = executor::engine::eval_expression(&output.value, &eval_ctx)
             .with_context(|| format!("output \"{}\"", output.name))?;
+        executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
         if executor::unknown::contains_unknown(&value) {
             bail!(
                 "output \"{}\" is still unknown after apply (it references something that was not created or read)",
@@ -1246,10 +1335,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     let state_json = if let Some(path) = state_file {
         // User provided a local file
@@ -1348,10 +1434,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
     let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     // What this destroy removes, and the versions it is based on (re-checked under the locks)
     let rows = backend
@@ -1440,7 +1523,13 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
             .start_run(&ws.id, "destroy", to_destroy.len() as i32)
             .await?;
         let summary = engine
-            .destroy(&workspace, Arc::clone(&backend), &ws.id, targets)
+            .destroy(
+                &workspace,
+                Arc::clone(&backend),
+                &ws.id,
+                targets,
+                Some(&run_id),
+            )
             .await?;
         let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
@@ -1477,25 +1566,23 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     match command {
         StateCommands::List { filter } => {
             let resource_filter = if let Some(f) = filter {
-                // Parse filter like "type=aws_vpc" or "status=created"
+                // "aws_vpc" (a type), or "type=aws_vpc,status=created"
                 let mut rf = ResourceFilter::default();
                 for part in f.split(',') {
-                    let kv: Vec<&str> = part.splitn(2, '=').collect();
-                    if kv.len() == 2 {
-                        match kv[0].trim() {
-                            "type" => rf.resource_type = Some(kv[1].trim().to_string()),
-                            "module" => rf.module_path = Some(kv[1].trim().to_string()),
-                            "status" => rf.status = Some(kv[1].trim().to_string()),
-                            _ => {}
-                        }
+                    let (key, value) = part.split_once('=').unwrap_or(("type", part));
+                    let value = Some(value.trim().to_string());
+                    match key.trim() {
+                        "type" => rf.resource_type = value,
+                        "module" => rf.module_path = value,
+                        "status" => rf.status = value,
+                        other => bail!(
+                            "unknown filter `{other}` in --filter (use TYPE, type=TYPE, status=STATUS or module=PATH)"
+                        ),
                     }
                 }
                 rf
@@ -1595,8 +1682,11 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Unlock { address } => {
-            backend.force_unlock(address, &ws.id).await?;
-            output::formatter::print_success(&format!("Released lock on {}", address));
+            if backend.force_unlock(address, &ws.id).await? {
+                output::formatter::print_success(&format!("Released lock on {}", address));
+            } else {
+                println!("No lock on {}; nothing to release.", address);
+            }
         }
 
         StateCommands::SetupQueryRole => match resolve_backend_config() {
@@ -1659,10 +1749,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     match command {
         ImportCommands::Tfstate { path } => {
@@ -1847,6 +1934,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
+    let selected = selected_workspace_name(cli);
     match command {
         WorkspaceCommands::List => {
             let workspaces = backend.list_workspaces().await?;
@@ -1858,7 +1946,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             println!("{}", "Workspaces".bold().cyan());
             println!("{}", "─".repeat(40));
             for ws in &workspaces {
-                let marker = if ws.name == DEFAULT_WORKSPACE {
+                let marker = if ws.name == selected {
                     "*".green().to_string()
                 } else {
                     " ".to_string()
@@ -1890,6 +1978,12 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         WorkspaceCommands::Delete { name } => {
             if name == DEFAULT_WORKSPACE {
                 bail!("Cannot delete the default workspace.");
+            }
+            if *name == selected {
+                bail!(
+                    "Workspace '{}' is your active workspace. Select another workspace first.",
+                    name
+                );
             }
             backend
                 .get_workspace(name)
@@ -2001,7 +2095,7 @@ async fn cmd_watch() -> Result<()> {
         let id_value = hook.get("id_value").and_then(|v| v.as_str()).unwrap_or("");
         let id_key = hook.get("id_key").and_then(|v| v.as_str()).unwrap_or("id");
         let elapsed = hook
-            .get("elapsed_secs")
+            .get("elapsed_seconds")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
 
@@ -2259,10 +2353,7 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     let entries = backend.get_resource_history(&ws.id, address, limit).await?;
 
@@ -2519,10 +2610,7 @@ async fn cmd_blast_radius(
     // Collect deployed addresses for --state filtering
     let deployed_addresses: Option<std::collections::HashSet<String>> = if state_filter {
         let b = backend.as_ref().unwrap();
-        let ws = b
-            .get_workspace(DEFAULT_WORKSPACE)
-            .await?
-            .context("No default workspace. Run 'oxid init' first.")?;
+        let ws = selected_workspace(cli, &**b).await?;
         let resources = b
             .list_resources(&ws.id, &crate::state::models::ResourceFilter::default())
             .await?;
@@ -2534,10 +2622,7 @@ async fn cmd_blast_radius(
     // Determine target resources
     let target_addresses: Vec<String> = if plan_mode {
         let b = backend.as_ref().unwrap();
-        let ws = b
-            .get_workspace(DEFAULT_WORKSPACE)
-            .await?
-            .context("No default workspace. Run 'oxid init' first.")?;
+        let ws = selected_workspace(cli, &**b).await?;
         let pm = Arc::new(provider_manager(&cli.working_dir));
         let engine = ResourceEngine::new(pm, cli.parallelism);
         let plan = engine
@@ -2821,55 +2906,47 @@ async fn cmd_blast_radius(
 }
 
 async fn cmd_providers(cli: &Cli) -> Result<()> {
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
-
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
-
-    let providers = backend.list_providers(&ws.id).await?;
-
+    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let providers = configured_providers(&workspace);
     if providers.is_empty() {
-        // Try loading from config
-        match loader::load_workspace(Path::new(&cli.config)) {
-            Ok(workspace) if !workspace.providers.is_empty() => {
-                println!();
-                println!("{}", "Configured Providers".bold().cyan());
-                println!("{}", "─".repeat(50));
-                for p in &workspace.providers {
-                    let version = p.version_constraint.as_deref().unwrap_or("any");
-                    println!(
-                        "  {} {} {}",
-                        "→".blue(),
-                        p.source.bold(),
-                        format!("({})", version).dimmed()
-                    );
-                }
-                println!();
-                println!("{}", "Run 'oxid init' to download providers.".dimmed());
-            }
-            _ => {
-                println!("{}", "No providers configured.".dimmed());
-            }
-        }
+        println!("{}", "No providers required by the configuration.".dimmed());
         return Ok(());
     }
-
+    let pm = provider_manager(&cli.working_dir);
+    let lock = provider::lockfile::LockFile::load(Path::new(provider::lockfile::LOCK_FILE_NAME))?;
     println!();
-    println!("{}", "Installed Providers".bold().cyan());
+    println!("{}", "Providers required by configuration".bold().cyan());
     println!("{}", "─".repeat(50));
-    for (_id, source, version) in &providers {
-        println!(
-            "  {} {} {}",
-            "✓".green(),
-            source.bold(),
-            format!("v{}", version).dimmed()
-        );
+    let mut unlocked = false;
+    for (source, constraint) in providers.values() {
+        let address = pm.instance_key(source)?;
+        let constraint = constraint.as_deref().unwrap_or("any version");
+        match lock.providers.get(&address) {
+            Some(locked) => println!(
+                "  {} {} {} locked {}",
+                "✓".green(),
+                address.bold(),
+                format!("({constraint})").dimmed(),
+                locked.version
+            ),
+            None => {
+                unlocked = true;
+                println!(
+                    "  {} {} {} not installed",
+                    "-".yellow(),
+                    address.bold(),
+                    format!("({constraint})").dimmed()
+                );
+            }
+        }
     }
     println!();
-
+    if unlocked {
+        println!(
+            "{}",
+            "Run 'oxid init' to install the missing providers.".dimmed()
+        );
+    }
     Ok(())
 }
 
@@ -2878,10 +2955,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     // Collect attribute-level drift: (address, vec of (attr_name, stored_val, cloud_val))
     type AttrDrift = (String, String, String);
@@ -2933,10 +3007,14 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         use futures::StreamExt;
         let pm = engine.provider_manager();
         let reads: Vec<_> = futures::stream::iter(resources.iter().filter_map(|r| {
-            let source = config_sources.get(&r.address).unwrap_or(&r.provider_source);
+            let source = config_sources
+                .get(&r.address)
+                .cloned()
+                .unwrap_or_else(|| state::models::provider_instance(&r.provider_source));
             (!source.is_empty()).then_some((r, source))
         }))
         .map(|(resource, source)| async move {
+            let source = &source;
             let read = async {
                 let stored = executor::engine::StoredInstance::from_row(resource)?;
                 let schema = pm
@@ -3086,21 +3164,15 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         ));
     }
 
-    // In state, not in config (or deleted from cloud)
+    // In state, not in config (resources deleted from cloud are listed below, once)
     for addr in state_addresses.difference(&config_addresses) {
+        if deleted_resources.contains(addr) {
+            continue;
+        }
         drifts.push((
             "-".to_string(),
             addr.clone(),
             "in state but not in config".to_string(),
-        ));
-    }
-
-    // Resources deleted from cloud
-    for addr in &deleted_resources {
-        drifts.push((
-            "-".to_string(),
-            addr.clone(),
-            "deleted outside of oxid".to_string(),
         ));
     }
 
@@ -3161,6 +3233,10 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
 
         println!("{}", "─".repeat(70));
         println!();
+        // Exit status 2 means drift, as `plan -detailed-exitcode` signals changes.
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        std::process::exit(2);
     }
 
     Ok(())
@@ -3349,10 +3425,7 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
-    let ws = backend
-        .get_workspace(DEFAULT_WORKSPACE)
-        .await?
-        .context("No default workspace. Run 'oxid init' first.")?;
+    let ws = selected_workspace(cli, &*backend).await?;
 
     let outputs = backend.list_outputs(&ws.id, None).await?;
     // A sensitive value that cannot be decrypted (wrong key) fails only where it would be

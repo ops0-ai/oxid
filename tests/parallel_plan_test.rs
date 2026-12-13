@@ -135,8 +135,15 @@ async fn plan_is_identical_at_any_parallelism() {
         .plan(&workspace(), &*backend, &ws_id, true, &[], false)
         .await
         .unwrap();
+    let apply_run = backend.start_run(&ws_id, "apply", 20).await.unwrap();
     let applied = engine
-        .apply(&workspace(), Arc::clone(&backend), &ws_id, &to_apply)
+        .apply(
+            &workspace(),
+            Arc::clone(&backend),
+            &ws_id,
+            &to_apply,
+            Some(&apply_run),
+        )
         .await
         .unwrap();
     assert_eq!((applied.added, applied.failed), (20, 0));
@@ -155,12 +162,38 @@ async fn plan_is_identical_at_any_parallelism() {
         }
     }
 
+    let destroy_run = backend.start_run(&ws_id, "destroy", 20).await.unwrap();
     let destroyed = engine
-        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[])
+        .destroy(
+            &workspace(),
+            Arc::clone(&backend),
+            &ws_id,
+            &[],
+            Some(&destroy_run),
+        )
         .await
         .unwrap();
     assert_eq!((destroyed.destroyed, destroyed.failed), (20, 0));
     pm.stop_all().await.unwrap();
+
+    // History rows and per-resource results link to their run.
+    let rows = backend
+        .query_raw(
+            "SELECT h.action AS action, h.run_id AS run, COUNT(*) AS n,
+                    SUM(r.status = 'succeeded') AS ok
+             FROM resource_history h
+             LEFT JOIN run_resources r ON r.run_id = h.run_id AND r.resource_address = h.address
+             GROUP BY h.action, h.run_id ORDER BY h.action",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            serde_json::json!({"action": "create", "run": apply_run, "n": 20, "ok": 20}),
+            serde_json::json!({"action": "delete", "run": destroy_run, "n": 20, "ok": 20}),
+        ]
+    );
 
     // Both framework providers allow a cached schema: one cache file each
     let caches = schema_cache_files(&dir.path().join("providers"));
@@ -267,7 +300,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
         .await
         .unwrap();
     engine
-        .apply(&workspace(), Arc::clone(&backend), &ws_id, &to_apply)
+        .apply(&workspace(), Arc::clone(&backend), &ws_id, &to_apply, None)
         .await
         .unwrap();
 
@@ -279,6 +312,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             Arc::clone(&backend),
             &ws_id,
             &["random_id.cnt[1]".to_string()],
+            None,
         )
         .await
         .unwrap();
@@ -291,6 +325,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             Arc::clone(&backend),
             &ws_id,
             &["null_resource.c1".to_string()],
+            None,
         )
         .await
         .unwrap();
@@ -332,6 +367,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             Arc::clone(&backend),
             &ws_id,
             &["random_pet.aliased".to_string()],
+            None,
         )
         .await
         .unwrap();
@@ -342,13 +378,14 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             Arc::clone(&backend),
             &ws_id,
             &["random_pet.root".to_string()],
+            None,
         )
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("prevent_destroy"), "{err:#}");
 
     engine
-        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[])
+        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[], None)
         .await
         .unwrap();
     assert_eq!(backend.count_resources(&ws_id).await.unwrap(), 0);

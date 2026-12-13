@@ -912,13 +912,15 @@ impl StateBackend for PostgresBackend {
         Ok(())
     }
 
-    async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM resource_locks WHERE resource_address = $1 AND workspace_id = $2")
-            .bind(address)
-            .bind(workspace_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "DELETE FROM resource_locks WHERE resource_address = $1 AND workspace_id = $2",
+        )
+        .bind(address)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>> {
@@ -1438,7 +1440,7 @@ impl StateBackend for PostgresBackend {
 
     // ─── Query ──────────────────────────────────────────────────────────────
 
-    async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+    async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
         check_query_functions(sql)?;
         // Read-only transaction; sqlx prepares the statement, so multiple
         // statements are rejected by the server. The connection is detached
@@ -1513,6 +1515,10 @@ impl StateBackend for PostgresBackend {
         };
         let _ = sqlx::Connection::close(conn).await;
 
+        let columns = match rows.first() {
+            Some(row) => row.columns().iter().map(|c| c.name().to_string()).collect(),
+            None => Vec::new(),
+        };
         let mut result = Vec::new();
         for row in &rows {
             let mut map = serde_json::Map::new();
@@ -1529,7 +1535,7 @@ impl StateBackend for PostgresBackend {
             result.push(serde_json::Value::Object(map));
         }
 
-        Ok(result)
+        Ok((columns, result))
     }
 
     // ─── Import ─────────────────────────────────────────────────────────────

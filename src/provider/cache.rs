@@ -73,6 +73,10 @@ impl ProviderCache {
             .any(|k| k.eq_ignore_ascii_case(address)))
     }
 
+    pub fn lock_file(&self) -> &Path {
+        &self.lock_file
+    }
+
     /// Use a lock file other than `./.terraform.lock.hcl`.
     pub fn with_lock_file(mut self, path: PathBuf) -> Self {
         self.lock_file = path;

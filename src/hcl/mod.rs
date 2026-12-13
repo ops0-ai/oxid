@@ -9,13 +9,26 @@ use anyhow::{Context, Result};
 use crate::config::types::{Expression, Value, WorkspaceConfig};
 
 /// Parse all .tf and .tf.json files in a directory into a unified WorkspaceConfig.
-pub fn parse_directory(dir: &Path) -> Result<WorkspaceConfig> {
+/// A single `.tf`/`.tf.json` file is loaded alone, with the `.tfvars` of its directory.
+pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
     let mut workspace = WorkspaceConfig::default();
 
-    let all_entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
+    let (dir, all_entries): (&Path, Vec<std::path::PathBuf>) = match path.is_file() {
+        true => (
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+            vec![path.to_path_buf()],
+        ),
+        false => (
+            path,
+            std::fs::read_dir(path)
+                .with_context(|| format!("Failed to read directory: {}", path.display()))?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .collect(),
+        ),
+    };
 
     // Collect .tf files (native HCL)
     let mut tf_files: Vec<std::path::PathBuf> = all_entries

@@ -14,8 +14,8 @@ use crate::provider::manager::ProviderManager;
 use crate::state::backend::StateBackend;
 
 pub use super::eval::{
-    attributes_to_json, build_variable_defaults, eval_expression, validate_locals, EvalContext,
-    EvalScope,
+    attributes_to_json, build_variable_defaults, check_output_preconditions, eval_expression,
+    validate_locals, EvalContext, EvalScope,
 };
 use super::unknown::{contains_unknown, unknown_paths, UNKNOWN_SENTINEL};
 
@@ -465,6 +465,7 @@ impl ResourceEngine {
                     .with_scope(Arc::clone(&planner.scope));
                     let v = eval_expression(&out.value, &ctx)
                         .with_context(|| format!("in output \"{name}\""))?;
+                    check_output_preconditions(out, &ctx, false)?;
                     value = Some(v).filter(|v| !contains_unknown(v));
                 }
                 outputs.push(PlannedOutput {
@@ -715,7 +716,10 @@ impl ResourceEngine {
         backend: Arc<dyn StateBackend>,
         workspace_id: &str,
         plan: &PlanSummary,
+        // The run its history rows belong to
+        run_id: Option<&str>,
     ) -> Result<ApplySummary> {
+        let owned_run_id = run_id.map(str::to_string);
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         let (mut graph, _node_map) =
@@ -791,7 +795,7 @@ impl ResourceEngine {
                 )
                 .await?;
             let _ = backend
-                .record_resource_history(workspace_id, &c.address, "move", None, None)
+                .record_resource_history(workspace_id, &c.address, "move", None, run_id)
                 .await;
             info!(from = %from, to = %c.address, "Moved resource instance");
             if let Some(mut stored) = stored_states.remove(from) {
@@ -851,6 +855,7 @@ impl ResourceEngine {
             Arc::new(DashMap::new()),
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
+            owned_run_id.clone(),
         );
 
         // Create the node executor closure
@@ -867,6 +872,7 @@ impl ResourceEngine {
             let changed_addresses = Arc::clone(&changed_addresses);
             let stored_states = Arc::clone(&stored_states);
             let plan_sensitive = Arc::clone(&plan_sensitive);
+            let run_id = owned_run_id.clone();
 
             Box::pin(async move {
                 match node {
@@ -1071,7 +1077,7 @@ impl ResourceEngine {
                                             address,
                                             "replace-destroy",
                                             None,
-                                            None,
+                                            run_id.as_deref(),
                                         )
                                         .await;
                                     // The old object is gone: so is its row (checked).
@@ -1149,7 +1155,7 @@ impl ResourceEngine {
                                     address,
                                     action,
                                     Some(&resource_state.attributes_json),
-                                    None,
+                                    run_id.as_deref(),
                                 )
                                 .await;
 
@@ -1186,7 +1192,7 @@ impl ResourceEngine {
                                         address,
                                         "deposed",
                                         Some(&serde_json::to_string(&old)?),
-                                        None,
+                                        run_id.as_deref(),
                                     )
                                     .await;
                             }
@@ -1203,7 +1209,7 @@ impl ResourceEngine {
                                     address,
                                     "replace-destroy",
                                     None,
-                                    None,
+                                    run_id.as_deref(),
                                 )
                                 .await;
                         }
@@ -1314,6 +1320,12 @@ impl ResourceEngine {
             elapsed_secs = elapsed_secs,
             "Apply complete"
         );
+        let actions = plan
+            .changes
+            .iter()
+            .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
+            .map(|c| (c.address.as_str(), c.action.to_string()));
+        record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
         Ok(ApplySummary {
             results,
@@ -1336,6 +1348,8 @@ impl ResourceEngine {
         backend: Arc<dyn StateBackend>,
         workspace_id: &str,
         targets: &[String],
+        // The run its history rows belong to
+        run_id: Option<&str>,
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
@@ -1414,6 +1428,7 @@ impl ResourceEngine {
             resource_states,
             stored_states,
             Arc::clone(&to_destroy),
+            run_id.map(str::to_string),
         ));
 
         // Progress is shown only for what is destroyed.
@@ -1461,6 +1476,10 @@ impl ResourceEngine {
             .iter()
             .filter(|r| matches!(r.status, NodeStatus::Skipped(_)))
             .count();
+        let actions = to_destroy
+            .iter()
+            .map(|a| (a.as_str(), ResourceAction::Delete.to_string()));
+        record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
         Ok(ApplySummary {
             results,
@@ -2886,6 +2905,41 @@ fn collect_reachable(
     }
 }
 
+/// Record each changed resource's outcome in `run_resources` (best effort, like history).
+async fn record_run_resources(
+    backend: &dyn StateBackend,
+    run_id: Option<&str>,
+    results: &[NodeResult],
+    actions: HashMap<&str, String>,
+) {
+    let Some(run_id) = run_id else {
+        return;
+    };
+    for r in results {
+        let Some(action) = actions.get(r.address.as_str()) else {
+            continue;
+        };
+        let (status, error_message) = match &r.status {
+            NodeStatus::Succeeded => ("succeeded", None),
+            NodeStatus::Failed(e) => ("failed", Some(e.clone())),
+            NodeStatus::Skipped(e) => ("skipped", Some(e.clone())),
+            NodeStatus::Pending | NodeStatus::Running => ("pending", None),
+        };
+        let result = crate::state::models::ResourceResult {
+            address: r.address.clone(),
+            action: action.clone(),
+            status: status.to_string(),
+            started_at: None,
+            completed_at: None,
+            error_message,
+            diff_json: None,
+        };
+        if let Err(e) = backend.record_resource_result(run_id, &result).await {
+            tracing::warn!(address = %r.address, error = %format!("{e:#}"), "Failed to record run result");
+        }
+    }
+}
+
 /// Executor that destroys the selected (`to_destroy`) resource nodes it is given, from their
 /// stored states. Used for `destroy` and for orphaned instances during apply.
 #[allow(clippy::too_many_arguments)]
@@ -2898,8 +2952,10 @@ fn destroy_executor(
     resource_states: Arc<DashMap<String, serde_json::Value>>,
     stored_states: Arc<HashMap<String, StoredInstance>>,
     to_destroy: Arc<std::collections::HashSet<String>>,
+    run_id: Option<String>,
 ) -> NodeExecutor {
     Box::new(move |_idx: NodeIndex, node: DagNode| {
+        let run_id = run_id.clone();
         let pm = Arc::clone(&pm);
         let ws_id = ws_id.clone();
         let backend = Arc::clone(&backend);
@@ -2996,7 +3052,7 @@ fn destroy_executor(
 
             // Record deletion in history
             let _ = backend
-                .record_resource_history(&ws_id, address, "delete", None, None)
+                .record_resource_history(&ws_id, address, "delete", None, run_id.as_deref())
                 .await;
 
             let resource_id = current_state
@@ -3052,14 +3108,9 @@ fn stored_provider_instance(
     row: &crate::state::models::ResourceState,
     provider_map: &HashMap<String, String>,
 ) -> String {
-    let p = row.provider_source.trim();
-    if let Some(rest) = p.strip_prefix("provider[\"") {
-        if let Some((source, after)) = rest.split_once("\"]") {
-            return crate::provider::manager::instance_source(source, after.strip_prefix('.'));
-        }
-    }
+    let p = crate::state::models::provider_instance(&row.provider_source);
     if !p.is_empty() {
-        return p.to_string();
+        return p;
     }
     let prefix = row.resource_type.split('_').next().unwrap_or_default();
     provider_map

@@ -222,6 +222,8 @@ pub struct OutputConfig {
     pub description: Option<String>,
     pub sensitive: bool,
     pub depends_on: Vec<String>,
+    /// `precondition` blocks: checked when the output is planned (or at apply if unknown).
+    pub preconditions: Vec<ValidationRule>,
 }
 
 // ─── Expression (the core value type) ───────────────────────────────────────
