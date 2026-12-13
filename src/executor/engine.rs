@@ -331,25 +331,17 @@ impl ResourceEngine {
         };
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
-        // Build target filter: targeted resources + all transitive dependencies
+        // Target filter: the targets plus their transitive dependencies, or for destroy their
+        // transitive dependents (what `destroy -target` removes, see `destroy_addresses`).
         let target_indices: Option<std::collections::HashSet<petgraph::graph::NodeIndex>> =
             if targets.is_empty() {
                 None // No filter — plan everything
             } else {
-                let mut included = std::collections::HashSet::new();
-                // Find target nodes
-                for idx in graph.node_indices() {
-                    let addr = graph[idx].address();
-                    let base = graph[idx].base_address();
-                    if targets.iter().any(|t| addr == t || base == t) {
-                        collect_reachable(
-                            &graph,
-                            idx,
-                            petgraph::Direction::Incoming,
-                            &mut included,
-                        );
-                    }
-                }
+                let direction = match destroy {
+                    true => petgraph::Direction::Outgoing,
+                    false => petgraph::Direction::Incoming,
+                };
+                let included = targeted_nodes(&graph, targets, direction);
                 if included.is_empty() {
                     println!(
                         "{}",
@@ -3068,6 +3060,26 @@ pub fn populate_object_from_cty(
     value
 }
 
+/// The nodes `targets` name (by address or base address) and everything reachable from them in
+/// `direction`: plan's `-target` set (dependencies) and destroy's (dependents), from one place.
+fn targeted_nodes(
+    graph: &petgraph::graph::DiGraph<DagNode, crate::dag::resource_graph::DependencyEdge>,
+    targets: &[String],
+    direction: petgraph::Direction,
+) -> std::collections::HashSet<NodeIndex> {
+    let mut included = std::collections::HashSet::new();
+    for idx in graph.node_indices() {
+        let node = &graph[idx];
+        if targets
+            .iter()
+            .any(|t| node.address() == t || node.base_address() == t)
+        {
+            collect_reachable(graph, idx, direction, &mut included);
+        }
+    }
+    included
+}
+
 /// Collect a node and everything reachable from it in `direction` into a set. Edges go from
 /// dependency → dependent: `Incoming` collects dependencies, `Outgoing` dependents.
 fn collect_reachable(
@@ -3493,17 +3505,10 @@ pub fn destroy_addresses(
         &build_provider_map(workspace),
         &var_defaults,
     )?;
-    let mut reached = std::collections::HashSet::new();
-    for idx in graph.node_indices() {
-        let node = &graph[idx];
-        if targets.is_empty()
-            || targets
-                .iter()
-                .any(|t| node.address() == t || node.base_address() == t)
-        {
-            collect_reachable(&graph, idx, petgraph::Direction::Outgoing, &mut reached);
-        }
-    }
+    let reached: std::collections::HashSet<NodeIndex> = match targets.is_empty() {
+        true => graph.node_indices().collect(),
+        false => targeted_nodes(&graph, targets, petgraph::Direction::Outgoing),
+    };
     let mut addresses: Vec<String> = reached
         .into_iter()
         .filter_map(|idx| match &graph[idx] {

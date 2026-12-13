@@ -3439,3 +3439,75 @@ output "o" { value = 1 }
     ok(oxid(fresh.path(), &["init"]));
     ok(oxid(fresh.path(), &["plan"]));
 }
+
+/// `plan --destroy --target X` previews exactly what `destroy --target X` removes: the targets
+/// and everything depending on them (it listed the targets' dependencies instead: 1 of 13).
+#[test]
+fn destroy_preview_matches_targeted_destroy() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+resource "null_resource" "a" {{}}
+resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
+resource "null_resource" "c" {{ triggers = {{ b = null_resource.b.id }} }}
+resource "null_resource" "d" {{}}
+resource "null_resource" "e" {{
+  count    = 2
+  triggers = {{ d = null_resource.d.id }}
+}}
+resource "null_resource" "f" {{ triggers = {{ a = null_resource.a.id, d = null_resource.d.id }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let all = state_addresses(dir.path());
+    assert_eq!(all.len(), 7);
+
+    for (target, expected) in [
+        (
+            "null_resource.a",
+            &[
+                "null_resource.a",
+                "null_resource.b",
+                "null_resource.c",
+                "null_resource.f",
+            ][..],
+        ),
+        ("null_resource.e[1]", &["null_resource.e[1]"][..]),
+        ("null_resource.e", &["null_resource.e[0]", "null_resource.e[1]"][..]),
+    ] {
+        let plan = stdout_json(&oxid(
+            dir.path(),
+            &["plan", "--destroy", "--target", target, "--json"],
+        ));
+        let mut preview: Vec<String> = plan["resource_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["change"]["actions"] == serde_json::json!(["delete"]))
+            .map(|c| c["address"].as_str().unwrap().to_string())
+            .collect();
+        preview.sort();
+        assert_eq!(preview, expected, "{target}");
+
+        // What destroy removes is the preview, in a fresh copy of the state.
+        let copy = tempfile::tempdir().unwrap();
+        for f in ["main.tf", ".terraform.lock.hcl"] {
+            std::fs::copy(dir.path().join(f), copy.path().join(f)).unwrap();
+        }
+        let status = Command::new("cp")
+            .args(["-R"])
+            .arg(dir.path().join(".oxid"))
+            .arg(copy.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        ok(oxid(
+            copy.path(),
+            &["destroy", "--target", target, "--auto-approve"],
+        ));
+        let left = state_addresses(copy.path());
+        let mut removed: Vec<String> = all.iter().filter(|a| !left.contains(a)).cloned().collect();
+        removed.sort();
+        assert_eq!(removed, preview, "{target}");
+    }
+}
