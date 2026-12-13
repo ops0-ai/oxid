@@ -197,6 +197,34 @@ fn list_functions_and_big_integers_match_opentofu() {
     }
 }
 
+/// Exact as in OpenTofu 1.11.5: negation, numeric strings in comparisons and `%d`, and
+/// whole numbers past u64 (`18446744073709551615 + 1`), while `1e23` keeps its digits.
+#[test]
+fn big_integers_stay_exact_as_in_opentofu() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  neg   = -(9223372036854775807)
+  neg3  = -("9223372036854775807")
+  cmp   = "9223372036854775807" > "9223372036854775806"
+  cmp2  = "9223372036854775807" >= 9223372036854775806
+  fmt   = format("%d", "9223372036854775807")
+  fmt2  = format("%d", 18446744073709551615 + 1)
+  arith = "n${18446744073709551615 + 1}"
+  e23   = "n${1e23}"
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["neg"], json!(-9223372036854775807i64));
+    assert_eq!(v["neg3"], json!(-9223372036854775807i64));
+    assert_eq!(v["cmp"], json!(true));
+    assert_eq!(v["cmp2"], json!(true));
+    assert_eq!(v["fmt"], json!("9223372036854775807"));
+    assert_eq!(v["fmt2"], json!("18446744073709551616"));
+    assert_eq!(v["arith"], json!("n18446744073709551616"));
+    assert_eq!(v["e23"], json!("n100000000000000000000000"));
+}
+
 /// As `tofu plan` shows them (OpenTofu 1.11.5): whole numbers beyond i64 are not clamped,
 /// integers format and compare exactly, decoded JSON numbers are normalized, and numbers
 /// turned into strings never use an exponent.

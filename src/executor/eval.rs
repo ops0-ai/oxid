@@ -276,7 +276,13 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             }
             match op {
                 UnaryOp::Not => Ok(Json::Bool(!to_bool(&v).context("operand of `!`")?)),
-                UnaryOp::Neg => number_json(-to_number(&v).context("operand of unary `-`")?),
+                UnaryOp::Neg => match int_value(&v)
+                    .and_then(i128::checked_neg)
+                    .and_then(serde_json::Number::from_i128)
+                {
+                    Some(n) => Ok(Json::Number(n)),
+                    None => number_json(-to_number(&v).context("operand of unary `-`")?),
+                },
             }
         }
         Expression::Splat { .. } => bail!("splat expressions are not supported here yet"),
@@ -854,7 +860,18 @@ fn normalize_numbers(v: Json) -> Result<Json> {
 /// `100000000000000000000`).
 pub fn number_string(n: &serde_json::Number) -> String {
     match n.as_f64() {
-        Some(f) if n.is_f64() => f.to_string(),
+        Some(f) if n.is_f64() => {
+            let shortest = f.to_string();
+            // Whole numbers print their exact value (2^64 is 18446744073709551616, not
+            // ...552000). Up to 15 significant digits a float is that decimal exactly as
+            // written (1e23), which OpenTofu keeps, so it prints those digits instead.
+            let digits = shortest.trim_start_matches('-').trim_end_matches('0').len();
+            if f.fract() == 0.0 && digits > 15 {
+                format!("{f:.0}")
+            } else {
+                shortest
+            }
+        }
         _ => n.to_string(),
     }
 }
@@ -875,6 +892,15 @@ fn values_equal(l: &Json, r: &Json) -> bool {
             _ => a.as_f64() == b.as_f64(),
         },
         _ => l == r,
+    }
+}
+
+/// An integer number, or a string holding one, exactly.
+fn int_value(v: &Json) -> Option<i128> {
+    match v {
+        Json::Number(n) => n.as_i128(),
+        Json::String(s) => s.trim().parse().ok(),
+        _ => None,
     }
 }
 
@@ -903,8 +929,7 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
         ))
     };
     // Integer sums, differences and products stay exact while they fit in i64 or u64.
-    let int = |v: &Json| v.as_number().and_then(serde_json::Number::as_i128);
-    if let (Some(a), Some(b)) = (int(l), int(r)) {
+    if let (Some(a), Some(b)) = (int_value(l), int_value(r)) {
         let exact = match op {
             BinOp::Add => a.checked_add(b),
             BinOp::Sub => a.checked_sub(b),
@@ -946,7 +971,7 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
         BinOp::NotEq => Json::Bool(!values_equal(l, r)),
         BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
             // Integers compare exactly; f64 cannot tell 2^63-1 from 2^63-2.
-            let ord = match (int(l), int(r)) {
+            let ord = match (int_value(l), int_value(r)) {
                 (Some(a), Some(b)) => a.cmp(&b),
                 _ => {
                     let (a, b) = nums()?;
@@ -1700,16 +1725,18 @@ fn format_impl(fmt: &str, args: &[Json]) -> Result<String> {
             },
             'q' => out.push_str(&Json::String(scalar_to_string(arg)?).to_string()),
             't' => out.push_str(&to_bool(arg)?.to_string()),
-            'd' => {
-                let n = to_number(arg)?;
-                if n.fract() != 0.0 {
-                    bail!("%d needs an integer, got {}", arg);
+            'd' => match int_value(arg) {
+                Some(i) => out.push_str(&i.to_string()),
+                None => {
+                    let n = to_number(arg)?;
+                    if n.fract() != 0.0 {
+                        bail!("%d needs an integer, got {}", arg);
+                    }
+                    out.push_str(&number_string(
+                        &serde_json::Number::from_f64(n).context("%d needs a finite number")?,
+                    ));
                 }
-                match arg.as_number().and_then(serde_json::Number::as_i128) {
-                    Some(i) => out.push_str(&i.to_string()),
-                    None => out.push_str(&n.to_string()),
-                }
-            }
+            },
             'f' => out.push_str(&format!("{:.6}", to_number(arg)?)),
             other => bail!("unsupported format verb %{}", other),
         }
