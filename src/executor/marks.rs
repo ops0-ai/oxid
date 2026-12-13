@@ -155,16 +155,19 @@ pub struct Marks<'a> {
 
 impl<'a> Marks<'a> {
     /// `schema`: the schema-sensitive top-level keys of each base address; `vars`: the
-    /// variable values.
+    /// variable values; `empty`: resources with no instances (no values, so nothing marked,
+    /// as OpenTofu marks values).
     pub fn new(
         workspace: &'a WorkspaceConfig,
         schema: HashMap<String, Vec<String>>,
         vars: &'a HashMap<String, serde_json::Value>,
+        empty: &HashSet<String>,
     ) -> Self {
         let resources = workspace
             .resources
             .iter()
-            .map(|r| (format!("{}.{}", r.resource_type, r.name), r));
+            .map(|r| (format!("{}.{}", r.resource_type, r.name), r))
+            .filter(|(base, _)| !empty.contains(base));
         let data = workspace
             .data_sources
             .iter()
@@ -206,13 +209,25 @@ impl<'a> Marks<'a> {
         self.mark(expr).deep()
     }
 
-    /// Whether the `for_each` value of `base` is itself sensitive (sensitive parts inside it
-    /// are allowed, as in OpenTofu).
-    pub fn for_each_sensitive(&mut self, base: &str) -> bool {
-        let Some(e) = self.configs.get(base).and_then(|c| c.for_each.as_ref()) else {
-            return false;
-        };
-        self.scoped(M::Clean, |s| s.mark(e)) == M::Whole
+    /// Fails with OpenTofu's "Invalid for_each argument" when the `for_each` value of a
+    /// resource is itself sensitive (sensitive parts inside it are allowed, as in OpenTofu).
+    /// Run before `for_each` is expanded, so a refused key shows nowhere.
+    pub fn refuse_sensitive_for_each(&mut self) -> anyhow::Result<()> {
+        for r in &self.workspace.resources {
+            let base = format!("{}.{}", r.resource_type, r.name);
+            let Some(e) = self.configs.get(&base).and_then(|c| c.for_each.as_ref()) else {
+                continue;
+            };
+            if self.scoped(M::Clean, |s| s.mark(e)) == M::Whole {
+                anyhow::bail!(
+                    "{base}: Invalid for_each argument\n\n\
+                     Sensitive values, or values derived from sensitive values, cannot be \
+                     used as for_each arguments. If used, the sensitive value could be \
+                     exposed as a resource instance key."
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Runs `f` outside any `for` and with `each.value` marked `each`.
@@ -269,7 +284,9 @@ impl<'a> Marks<'a> {
                 let args: Vec<M> = exprs.iter().map(|a| self.mark(a)).collect();
                 let arg = |i: usize| args.get(i).cloned().unwrap_or(M::Clean);
                 match name.as_str() {
-                    "nonsensitive" => M::Clean,
+                    // Whether the argument evaluates is not secret (`issensitive` is not
+                    // supported, so it fails as an unknown function rather than as marked).
+                    "nonsensitive" | "can" | "issensitive" => M::Clean,
                     "sensitive" => M::Whole,
                     // A marked argument marks the result, as OpenTofu unmarks it for the call.
                     _ if args.contains(&M::Whole) => M::Whole,
@@ -280,13 +297,55 @@ impl<'a> Marks<'a> {
                     }
                     // Counted or listed without the element values.
                     "length" | "keys" => M::Clean,
-                    "values" => M::elems(arg(0).any()),
+                    // In key order, where the configuration shows the keys.
+                    "values" => match exprs.first().and_then(|e| self.entries(e)) {
+                        Some(entries) => M::list(entries.into_values().collect()),
+                        None => M::elems(arg(0).any()),
+                    },
                     "lookup" | "element" => {
-                        let picked = match exprs.get(1).and_then(constant) {
-                            Some(Const::Str(k) | Const::Num(k)) => arg(0).get(&k),
-                            _ => arg(0).any(),
+                        let picked = match (exprs.get(1).and_then(constant), arg(0)) {
+                            // `element` wraps the index around the list's length.
+                            (Some(Const::Num(k)), M::List(v)) if name == "element" => {
+                                match k.parse::<usize>() {
+                                    Ok(i) if !v.is_empty() => v[i % v.len()].clone(),
+                                    _ => M::List(v).any(),
+                                }
+                            }
+                            (Some(Const::Str(k) | Const::Num(k)), m) => m.get(&k),
+                            (_, m) => m.any(),
                         };
                         picked.join(&arg(2))
+                    }
+                    "one" => arg(0).get("0"),
+                    "reverse" => match arg(0) {
+                        M::List(mut v) => {
+                            v.reverse();
+                            M::List(v)
+                        }
+                        m => M::elems(m.any()),
+                    },
+                    "slice" => {
+                        let at = |i: usize| match exprs.get(i).and_then(constant) {
+                            Some(Const::Num(n)) => n.parse::<usize>().ok(),
+                            _ => None,
+                        };
+                        match (arg(0), at(1), at(2)) {
+                            (M::List(v), Some(s), Some(e)) if s <= e && e <= v.len() => {
+                                M::list(v[s..e].to_vec())
+                            }
+                            (m, ..) => M::elems(m.any()),
+                        }
+                    }
+                    // Values by key where the configuration shows the keys (a marked key marks
+                    // the whole result, below).
+                    "zipmap" if !arg(0).deep() => {
+                        match (exprs.first().and_then(|e| self.keys(e)), arg(1)) {
+                            // A repeated key takes its last value, as in OpenTofu.
+                            (Some(keys), M::List(v)) if keys.len() == v.len() => {
+                                M::obj(keys.into_iter().zip(v).collect())
+                            }
+                            (_, m) => M::elems(m.any()),
+                        }
                     }
                     "concat" => match exprs
                         .iter()
@@ -409,6 +468,30 @@ impl<'a> Marks<'a> {
                 self.flat(&args[0])
             }
             e => self.local(e, |s, e| s.items(e))?,
+        }
+    }
+
+    /// The marks of map-valued `e` by key, when the configuration shows its keys.
+    fn entries(&mut self, e: &Expression) -> Option<BTreeMap<String, M>> {
+        match e {
+            Expression::Literal(Value::Map(entries)) => entries
+                .iter()
+                .map(|(k, v)| match k.contains("${") || k.contains("%{") {
+                    true => None,
+                    false => Some((k.clone(), self.value(v))),
+                })
+                .collect(),
+            e => self.local(e, |s, e| s.entries(e))?,
+        }
+    }
+
+    /// The keys list-valued `e` holds, when the configuration shows them as strings.
+    fn keys(&mut self, e: &Expression) -> Option<Vec<String>> {
+        match e {
+            Expression::Literal(Value::List(items)) => {
+                items.iter().map(|i| i.as_str().map(String::from)).collect()
+            }
+            e => self.local(e, |s, e| s.keys(e))?,
         }
     }
 

@@ -165,6 +165,38 @@ fn operators_evaluate_or_error() {
     }
 }
 
+/// As `tofu console` evaluates them (OpenTofu 1.11).
+#[test]
+fn list_functions_and_big_integers_match_opentofu() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  rev = reverse([1, "x"])
+  sl  = slice(["a", "b", "c"], 1, 3)
+  zm  = zipmap(["a", "a", "b"], [1, 2, 3])
+  big = 12345678901234567890 + 1
+  eq  = 12345678901234567890 == 12345678901234567891
+  num = tonumber("12345678901234567890")
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["rev"], json!(["x", 1]));
+    assert_eq!(v["sl"], json!(["b", "c"]));
+    assert_eq!(v["zm"], json!({"a": 2, "b": 3}));
+    assert_eq!(v["big"], json!(12345678901234567891u64));
+    assert_eq!(v["eq"], json!(false));
+    assert_eq!(v["num"], json!(12345678901234567890u64));
+    for (src, needle) in [
+        (r#"v = slice(["a"], 1, 0)"#, "start_index"),
+        (r#"v = slice(["a"], 0, 2)"#, "end_index"),
+        (r#"v = zipmap(["a"], [])"#, "does not match"),
+    ] {
+        let ws = parse(&format!("resource \"a_b\" \"x\" {{ {} }}", src)).unwrap();
+        let e = err_of(eval_attrs(&ws, &[]));
+        assert!(e.contains(needle), "{}: {}", src, e);
+    }
+}
+
 // ─── References ────────────────────────────────────────────────────────────
 
 #[test]

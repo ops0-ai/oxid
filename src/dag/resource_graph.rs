@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Context, Result};
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -90,8 +90,14 @@ pub fn build_resource_dag(
     let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
     // Maps base_address -> Vec<NodeIndex> for expanded resources
     let mut base_to_indices: HashMap<String, Vec<NodeIndex>> = HashMap::new();
-    let eval_ctx = EvalContext::plan_only(var_defaults.clone())
-        .with_scope(std::sync::Arc::new(EvalScope::from_workspace(workspace)));
+    // Splats over resources without instances are known (empty), as in OpenTofu.
+    let empty = statically_empty(workspace, var_defaults);
+    // Before expanding, so a key made from a secret shows nowhere (`graph`, `import`, ...).
+    crate::executor::marks::Marks::new(workspace, HashMap::new(), var_defaults, &empty)
+        .refuse_sensitive_for_each()?;
+    let eval_ctx = EvalContext::plan_only(var_defaults.clone()).with_scope(std::sync::Arc::new(
+        EvalScope::from_workspace(workspace).with_empty(&empty),
+    ));
 
     // Add all resources as nodes (expanding count/for_each)
     for resource in &workspace.resources {
@@ -322,6 +328,39 @@ fn resolve_dep_indices(
         return indices.clone();
     }
     vec![]
+}
+
+/// Resources whose `count` or `for_each` is known to be empty before anything is planned:
+/// `count = 0`, `for_each = {}`, or one over a splat of such a resource (worked out in
+/// passes until nothing changes).
+pub fn statically_empty(
+    workspace: &WorkspaceConfig,
+    var_defaults: &HashMap<String, serde_json::Value>,
+) -> HashSet<String> {
+    let mut empty = HashSet::new();
+    loop {
+        let ctx = EvalContext::plan_only(var_defaults.clone()).with_scope(std::sync::Arc::new(
+            EvalScope::from_workspace(workspace).with_empty(&empty),
+        ));
+        let before = empty.len();
+        for r in &workspace.resources {
+            let base = format!("{}.{}", r.resource_type, r.name);
+            let is_empty = match (&r.count, &r.for_each) {
+                _ if empty.contains(&base) => continue,
+                (Some(_), _) => matches!(evaluate_count(r, &ctx), Ok(Some(0))),
+                (_, Some(_)) => {
+                    evaluate_for_each(r, &ctx).is_ok_and(|k| k.is_some_and(|k| k.is_empty()))
+                }
+                _ => false,
+            };
+            if is_empty {
+                empty.insert(base);
+            }
+        }
+        if empty.len() == before {
+            return empty;
+        }
+    }
 }
 
 /// Evaluate the count expression and return the count, or None if no count is set.

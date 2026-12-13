@@ -710,7 +710,11 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
 }
 
 fn number_to_value(n: &hcl::Number) -> Result<Value> {
-    if let Some(i) = n.as_i64() {
+    if let Some(i) = n
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+    {
         Ok(Value::Int(i))
     } else if let Some(f) = n.as_f64() {
         Ok(Value::Float(f))
@@ -751,7 +755,7 @@ fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expressio
             },
             Op::LegacyIndex(n) => Expression::Index {
                 collection: Box::new(current),
-                key: Box::new(Expression::Literal(Value::Int(*n as i64))),
+                key: Box::new(Expression::Literal(Value::Int(*n as i128))),
             },
             Op::AttrSplat | Op::FullSplat => bail!(
                 "splat on a non-reference expression is not supported yet: `{}`",

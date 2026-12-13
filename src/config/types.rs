@@ -297,7 +297,8 @@ pub enum Expression {
 pub enum Value {
     Null,
     Bool(bool),
-    Int(i64),
+    /// i64 and u64 values (`12345678901234567890` stays exact).
+    Int(i128),
     Float(f64),
     String(String),
     List(Vec<Value>),
@@ -323,7 +324,7 @@ impl Value {
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Value::Int(i) => Some(*i),
+            Value::Int(i) => i64::try_from(*i).ok(),
             _ => None,
         }
     }
@@ -332,7 +333,8 @@ impl Value {
         match self {
             Value::Null => serde_json::Value::Null,
             Value::Bool(b) => serde_json::Value::Bool(*b),
-            Value::Int(i) => serde_json::json!(*i),
+            Value::Int(i) => serde_json::Number::from_i128(*i)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
             Value::Float(f) => serde_json::json!(*f),
             Value::String(s) => serde_json::Value::String(s.clone()),
             Value::List(items) => {

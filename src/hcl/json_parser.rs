@@ -379,7 +379,9 @@ fn json_value_to_expression(value: &JsonValue) -> hcl::Expression {
         JsonValue::Null => hcl::Expression::Null,
         JsonValue::Bool(b) => hcl::Expression::Bool(*b),
         JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
+            if let Some(i) = n.as_u64() {
+                hcl::Expression::Number(hcl::Number::from(i))
+            } else if let Some(i) = n.as_i64() {
                 hcl::Expression::Number(hcl::Number::from(i))
             } else if let Some(f) = n.as_f64() {
                 hcl::Number::from_f64(f)
