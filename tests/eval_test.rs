@@ -858,6 +858,9 @@ fn terraform_functions_used_in_validations() {
         (r#"true || tonumber("x") == 1"#, json!(true)),
         // null operands and bool sets, as `tofu console` 1.11.5 gives them
         (r#"toset([true, false, true])"#, json!([false, true])),
+        (r#"toset([true, false, null])"#, json!([false, true, null])),
+        (r#"toset(["b", null, "a"])"#, json!(["a", "b", null])),
+        (r#"toset([2, null, 1])"#, json!([1, 2, null])),
         (r#"alltrue([null])"#, json!(false)),
         (r#"anytrue([true, null])"#, json!(true)),
         (r#"null || true"#, json!(true)),

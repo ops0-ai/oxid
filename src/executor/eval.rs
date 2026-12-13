@@ -1152,7 +1152,9 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
 // shortcut: sets of other element types keep their given order (Terraform orders them by
 // hash); sort them too if a provider or plan diff ever depends on it.
 fn set_elements(items: &[Json]) -> Vec<Json> {
-    let mut out = dedupe(items);
+    // A null element sorts last, after the others in their order.
+    let (mut out, nulls): (Vec<Json>, Vec<Json>) =
+        dedupe(items).into_iter().partition(|v| !v.is_null());
     if out.iter().all(Json::is_string) {
         out.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     } else if out.iter().all(Json::is_boolean) {
@@ -1164,6 +1166,7 @@ fn set_elements(items: &[Json]) -> Vec<Json> {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
+    out.extend(nulls);
     out
 }
 

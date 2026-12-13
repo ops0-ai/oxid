@@ -17,7 +17,7 @@ pub use super::eval::{
     attributes_to_json, build_variable_defaults, eval_expression, validate_locals, EvalContext,
     EvalScope,
 };
-use super::unknown::{contains_unknown, unknown_paths};
+use super::unknown::{contains_unknown, unknown_paths, UNKNOWN_SENTINEL};
 
 /// The action to take for a resource.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -70,6 +70,11 @@ pub struct PlannedChange {
     /// schema, or showing the value of a `sensitive` variable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sensitive_attrs: Vec<String>,
+    /// The marks apply saves with the new state: those of `sensitive_attrs` that come from
+    /// the schema, the configuration or the planned state (stored marks only mask the old
+    /// value).
+    #[serde(skip)]
+    pub new_sensitive: Vec<String>,
     /// The subset of `sensitive_attrs` the provider schema marks sensitive: values found
     /// inside these mask outputs that show them.
     #[serde(skip)]
@@ -254,7 +259,7 @@ impl ResourceEngine {
     ) -> Result<PlanSummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (graph, _node_map) =
+        let (graph, node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
@@ -449,6 +454,7 @@ impl ResourceEngine {
                     Err(_) => serde_json::Value::String(k.trim_matches('"').to_string()),
                 }),
                 sensitive_attrs: Vec::new(),
+                new_sensitive: Vec::new(),
                 schema_sensitive: Vec::new(),
                 prior_version: Some(stored.version),
                 prior_fingerprint: Some(stored.fingerprint),
@@ -491,7 +497,66 @@ impl ResourceEngine {
             masked_strings(&stored.sensitive_attrs, &stored.state, &mut hidden);
         }
         let hidden = Secrets::new(&hidden)?;
+        // Resources with a sensitive value not known until apply (no string to match yet).
+        let mut unknown_secrets: std::collections::HashSet<String> = Default::default();
         for change in &mut changes {
+            let stored = planner.prior_states.get(&change.address);
+            // An unknown configuration value of a resource using one of those is marked, as
+            // Terraform marks it through the reference.
+            let mut marks = change.schema_sensitive.clone();
+            let uses_unknown_secret = !unknown_secrets.is_empty()
+                && node_map.get(&change.address).is_some_and(|&i| {
+                    graph
+                        .neighbors_directed(i, petgraph::Direction::Incoming)
+                        .any(|d| unknown_secrets.contains(graph[d].address()))
+                });
+            if uses_unknown_secret {
+                let config = change.user_config.as_ref().and_then(|c| c.as_object());
+                marks.extend(
+                    config
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, v)| contains_unknown(v))
+                        .map(|(k, _)| k.clone()),
+                );
+            }
+            // The marks apply saves: from the new configuration and planned state only.
+            change.new_sensitive = sensitive_attrs(
+                &marks,
+                &[&change.user_config, &change.planned_state],
+                &hidden,
+            );
+            let planned = change.planned_state.as_ref();
+            if change.new_sensitive.iter().any(|k| {
+                planned
+                    .and_then(|p| p.get(k.as_str()))
+                    .is_some_and(contains_unknown)
+            }) {
+                unknown_secrets.insert(change.address.clone());
+            }
+            // An unchanged resource is updated in place to save its marks, as in Terraform,
+            // when it shows a sensitive variable it has no mark for, or has a mark nothing
+            // supports any more. Showing another resource's sensitive value is no reason:
+            // matching values cannot tell which way the value flowed (a queue URL copied into
+            // a sensitive parameter value would mark the queue). Schema marks are left out:
+            // apply always saves them, and rows imported without them must not plan updates.
+            let extra = |marks: &[String]| -> std::collections::HashSet<String> {
+                marks
+                    .iter()
+                    .filter(|k| !change.schema_sensitive.contains(k))
+                    .cloned()
+                    .collect()
+            };
+            if let Some(s) = stored.filter(|_| change.action == ResourceAction::NoOp) {
+                let saved = extra(&s.sensitive_attrs);
+                let states = [&change.user_config, &change.planned_state];
+                let from_variables = extra(&sensitive_attrs(&marks, &states, &secret_set));
+                if !from_variables.is_subset(&saved)
+                    || !saved.is_subset(&extra(&change.new_sensitive))
+                {
+                    change.action = ResourceAction::Update;
+                }
+            }
             // Unchanged resources are only shown (so masked) in plan files and JSON plans.
             if change.action == ResourceAction::NoOp
                 && change.moved_from.is_none()
@@ -499,26 +564,11 @@ impl ResourceEngine {
             {
                 continue;
             }
-            let mut keys = sensitive_attrs(change, &hidden);
-            // Stored marks mask the stored value wherever it still shows (it is unchanged
-            // only when the configuration supplies it again, and then decides).
-            if let Some(stored) = planner.prior_states.get(&change.address) {
-                keys.extend(
-                    stored
-                        .sensitive_attrs
-                        .iter()
-                        .filter(|k| {
-                            change
-                                .planned_state
-                                .as_ref()
-                                .and_then(|p| p.get(k.as_str()))
-                                != stored.state.get(k.as_str())
-                        })
-                        .cloned(),
-                );
-                keys.sort();
-                keys.dedup();
-            }
+            // The old value is masked by its stored marks too, and when it shows a secret.
+            let mut keys = sensitive_attrs(&change.new_sensitive, &[&change.prior_state], &hidden);
+            keys.extend(stored.into_iter().flat_map(|s| s.sensitive_attrs.clone()));
+            keys.sort();
+            keys.dedup();
             change.sensitive_attrs = keys;
         }
         for o in &mut outputs {
@@ -689,12 +739,12 @@ impl ResourceEngine {
 
         // Clone for the walker (closure captures the original)
         let changed_for_walker = Arc::clone(&changed_addresses);
-        // Attributes the plan masks, saved with each new state (`state show` and later plans
-        // mask them, also once their configuration is gone).
+        // Attributes the plan masks in the new state, saved with it (`state show` and later
+        // plans mask them, also once their configuration is gone).
         let plan_sensitive: Arc<HashMap<String, Vec<String>>> = Arc::new(
             plan.changes
                 .iter()
-                .map(|c| (c.address.clone(), c.sensitive_attrs.clone()))
+                .map(|c| (c.address.clone(), c.new_sensitive.clone()))
                 .collect(),
         );
 
@@ -856,20 +906,35 @@ impl ResourceEngine {
                                 format!("{}: provider failed to plan the change", address)
                             })?;
 
+                        // `oxid state show` and later plans mask these.
+                        let mut marks = schema
+                            .as_deref()
+                            .map(schema_sensitive_keys)
+                            .unwrap_or_default();
+                        marks.extend(plan_sensitive.get(address).into_iter().flatten().cloned());
+                        marks.sort();
+                        marks.dedup();
+
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
                         if let Some(ref prior) = prior_state {
                             if plan_result.planned_state.as_ref() == Some(prior)
                                 && plan_result.requires_replace.is_empty()
                             {
-                                // Still save an upgraded (or newly versioned) state; this run
-                                // holds the lock on the address.
-                                if let (Some(version), Some(mut row)) =
-                                    (record_version, backend.get_resource(&ws_id, address).await?)
-                                {
-                                    row.attributes_json = serde_json::to_string(prior)?;
-                                    row.private = prior_private.to_vec();
-                                    row.schema_version = Some(version);
+                                // Still save an upgraded (or newly versioned) state, or new
+                                // marks (no provider call, as in Terraform); this run holds
+                                // the lock on the address.
+                                let row =
+                                    backend.get_resource(&ws_id, address).await?.filter(|r| {
+                                        record_version.is_some() || r.sensitive_attrs != marks
+                                    });
+                                if let Some(mut row) = row {
+                                    if let Some(version) = record_version {
+                                        row.attributes_json = serde_json::to_string(prior)?;
+                                        row.private = prior_private.to_vec();
+                                        row.schema_version = Some(version);
+                                    }
+                                    row.sensitive_attrs = marks;
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
                                     backend
                                         .upsert_resource_checked(&row, expected_version)
@@ -984,15 +1049,7 @@ impl ResourceEngine {
                             resource_state.private = apply_result.private_data.clone();
                             resource_state.schema_version =
                                 schema.as_deref().and_then(schema_version_of);
-                            // `oxid state show` and later plans mask these.
-                            let mut keys = schema
-                                .as_deref()
-                                .map(schema_sensitive_keys)
-                                .unwrap_or_default();
-                            keys.extend(plan_sensitive.get(address).into_iter().flatten().cloned());
-                            keys.sort();
-                            keys.dedup();
-                            resource_state.sensitive_attrs = keys;
+                            resource_state.sensitive_attrs = marks;
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -1731,6 +1788,7 @@ impl NodePlanner {
                     upgraded_schema_version,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
+                    new_sensitive: Vec::new(),
                     schema_sensitive: Vec::new(),
                     prior_version: stored.map(|s| s.version),
                     prior_fingerprint: stored.map(|s| s.fingerprint),
@@ -1759,6 +1817,7 @@ impl NodePlanner {
                     upgraded_schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
+                    new_sensitive: Vec::new(),
                     schema_sensitive: Vec::new(),
                     prior_version: None,
                     prior_fingerprint: None,
@@ -2221,19 +2280,26 @@ pub fn sensitive_values(
     out
 }
 
-/// The string leaves of `v` (empty ones skipped).
+/// The string leaves of `v` (empty and not yet known ones skipped).
 fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
-        serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        serde_json::Value::String(s) if !s.is_empty() && s != UNKNOWN_SENTINEL => {
+            out.push(s.clone())
+        }
         serde_json::Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
         serde_json::Value::Object(m) => m.values().for_each(|i| strings(i, out)),
         _ => {}
     }
 }
 
-/// Add to `out` the values `state` holds under the masked top-level `keys`.
+/// Add to `out` the values `state` holds under the masked top-level `keys`, but `id`.
+// The provider's identifier is not a secret of the configuration: 0.5.0 pre-releases saved a
+// mark on it while it was unknown, and its value (random_password's is "none") would mask
+// every value containing it.
+// shortcut: an `id` the provider schema marks sensitive does not mask other values showing
+// it; take `id` back if a provider ever marks it sensitive.
 pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<String>) {
-    for k in keys {
+    for k in keys.iter().filter(|k| *k != "id") {
         if let Some(v) = state.get(k) {
             strings(v, out);
         }
@@ -2261,6 +2327,10 @@ impl Secrets {
             },
         })
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
 }
 
 /// Whether `value` shows one of `secrets`.
@@ -2278,21 +2348,22 @@ pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
     }
 }
 
-/// Top-level attributes of a change to mask: those the schema marks sensitive (a block or
-/// nested attribute with any sensitive part counts whole) and those showing a secret.
-fn sensitive_attrs(change: &PlannedChange, secrets: &Secrets) -> Vec<String> {
-    let mut keys = change.schema_sensitive.clone();
-    for state in [
-        &change.user_config,
-        &change.planned_state,
-        &change.prior_state,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for (k, v) in state.as_object().into_iter().flatten() {
-            if reveals(v, secrets) {
-                keys.push(k.clone());
+/// Top-level attributes to mask: `marks` (e.g. those the schema marks sensitive, where a
+/// block or nested attribute with any sensitive part counts whole) and those of `states`
+/// showing a secret.
+fn sensitive_attrs(
+    marks: &[String],
+    states: &[&Option<serde_json::Value>],
+    secrets: &Secrets,
+) -> Vec<String> {
+    let mut keys = marks.to_vec();
+    // Without secrets there is nothing to look for (no-op plans of many resources).
+    if !secrets.is_empty() {
+        for state in states.iter().copied().flatten() {
+            for (k, v) in state.as_object().into_iter().flatten() {
+                if reveals(v, secrets) {
+                    keys.push(k.clone());
+                }
             }
         }
     }

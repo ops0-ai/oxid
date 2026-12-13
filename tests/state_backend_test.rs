@@ -1517,6 +1517,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         upgraded_schema_version: Some(2),
         index: None,
         sensitive_attrs: vec![],
+        new_sensitive: vec![],
         schema_sensitive: vec![],
         prior_version: Some(1),
         prior_fingerprint: None,
