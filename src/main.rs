@@ -131,7 +131,7 @@ enum Commands {
         auto_approve: bool,
     },
 
-    /// Sync state from Terraform remote backend (S3/GCS/Azure) or local tfstate
+    /// Sync state from Terraform remote backend (S3) or local tfstate
     Sync {
         /// Path to a local .tfstate file (overrides remote backend detection)
         #[arg(long)]
