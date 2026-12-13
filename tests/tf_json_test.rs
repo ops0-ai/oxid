@@ -651,3 +651,103 @@ fn test_tofu_files_loaded_and_override_tf() {
     let single = load_workspace(&only.path().join("main.tofu")).unwrap();
     assert_eq!(single.outputs.len(), 1);
 }
+
+// ─── Unsupported settings are errors, not silently ignored ───────────────────
+
+/// `terraform { encryption {} }` or `cloud {}` change where state lives: ignoring them planned
+/// every resource as a duplicate create. Each unsupported setting must fail and name itself.
+#[test]
+fn test_unsupported_settings_are_errors() {
+    use oxid::hcl::parser::parse_hcl;
+    let cases = [
+        (
+            r#"terraform {
+  encryption {
+    key_provider "pbkdf2" "k" { passphrase = "correct-horse-battery-staple" }
+  }
+}"#,
+            "encryption",
+        ),
+        (
+            r#"terraform {
+  cloud {
+    organization = "o"
+  }
+}"#,
+            "cloud",
+        ),
+        (
+            r#"terraform {
+  provider_meta "aws" {}
+}"#,
+            "provider_meta",
+        ),
+        (r#"terraform { experiments = [x] }"#, "experiments"),
+        (
+            r#"terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", verison = "1" }
+  }
+}"#,
+            "verison",
+        ),
+        (r#"variable "pw" { ephemeral = true }"#, "ephemeral"),
+        (
+            r#"variable "v" {
+  validation {
+    condition = true
+    error_mesage = "x"
+  }
+}"#,
+            "error_mesage",
+        ),
+        (r#"output "o" { ephemeral = true }"#, "ephemeral"),
+    ];
+    for (src, name) in cases {
+        let err = parse_hcl(src, Path::new("main.tf")).expect_err(src);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(name), "{src}: {msg}");
+    }
+
+    // The same in JSON syntax, plus an unknown top-level key.
+    for (src, name) in [
+        (r#"{"terraform":{"encryption":{"method":{}}}}"#, "encryption"),
+        (r#"{"terraform":{"cloud":{"organization":"o"}}}"#, "cloud"),
+        (r#"{"resorce":{}}"#, "resorce"),
+    ] {
+        let err = parse_tf_json(src, Path::new("main.tf.json")).expect_err(src);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(name), "{src}: {msg}");
+    }
+
+    // Still accepted: the supported settings, `deprecated`, and JSON variable validations.
+    let ok = parse_hcl(
+        r#"terraform {
+  required_version = ">= 1.0"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0", configuration_aliases = [] }
+  }
+  backend "local" {}
+}
+variable "v" {
+  deprecated = "use w"
+  validation {
+    condition     = true
+    error_message = "x"
+  }
+}
+output "o" {
+  value      = 1
+  deprecated = "gone"
+}"#,
+        Path::new("main.tf"),
+    )
+    .unwrap();
+    assert_eq!(ok.variables[0].validation.len(), 1);
+    let json = parse_tf_json(
+        r#"{"variable":{"v":{"validation":{"condition":"${true}","error_message":"x"}}}}"#,
+        Path::new("main.tf.json"),
+    )
+    .unwrap();
+    assert_eq!(json.variables[0].validation.len(), 1);
+}
