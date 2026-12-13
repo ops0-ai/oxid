@@ -1050,8 +1050,11 @@ resource "null_resource" "b" {
     ok(oxid(dir.path(), &["init"]));
     let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     // Not known when planned, but still marked (through the reference) and saved.
-    assert!(apply.contains("triggers = (sensitive value)"), "{apply}");
-    assert_eq!(saved_marks(dir.path(), "null_resource.b"), ["triggers"]);
+    assert!(apply.contains("\"x\" = (sensitive value)"), "{apply}");
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.b"),
+        [r#"triggers["x"]"#]
+    );
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
     let password = attributes(dir.path(), "random_password.p")["result"]
@@ -1064,7 +1067,7 @@ resource "null_resource" "b" {
     assert!(!saved.contains(&password), "{saved}");
     let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.b"]));
     assert!(!shown.contains(&password), "{shown}");
-    assert!(shown.contains("(sensitive)"), "{shown}");
+    assert!(shown.contains("\"x\" = (sensitive value)"), "{shown}");
 }
 
 /// A removed resource whose attributes showed a sensitive variable stays masked after the
@@ -1152,7 +1155,10 @@ fn values_that_become_sensitive_keep_their_mark() {
     assert!(!plan.contains("HuntEr2Secret"), "{plan}");
     let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     assert!(apply.contains("1 changed"), "{apply}");
-    assert_eq!(saved_marks(dir.path(), "null_resource.n"), ["triggers"]);
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.n"),
+        [r#"triggers["p"]"#]
+    );
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
 
@@ -1306,12 +1312,18 @@ resource "null_resource" "b" {{ triggers = {{ aid = null_resource.a.id }} }}
         saved_marks(dir.path(), "local_file.f"),
         ["content", "sensitive_content"]
     );
-    assert_eq!(saved_marks(dir.path(), "null_resource.a"), ["triggers"]);
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.a"),
+        [r#"triggers["x"]"#]
+    );
     assert!(saved_marks(dir.path(), "null_resource.b").is_empty());
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
-    assert_eq!(saved_marks(dir.path(), "null_resource.a"), ["triggers"]);
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.a"),
+        [r#"triggers["x"]"#]
+    );
 
     let upper = attributes(dir.path(), "null_resource.a")["triggers"]["x"]
         .as_str()
@@ -1416,4 +1428,217 @@ output "plain" { value = nonsensitive(upper(random_password.p.result)) }
         plan.contains("No changes") && !plan.contains(&password),
         "{plan}"
     );
+}
+
+const SECRET_VAR: &str = r#"
+variable "secret" {
+  type      = string
+  sensitive = true
+  default   = "hunter2"
+}
+"#;
+
+/// Marks follow paths into objects, tuples, `for` loops and resource collections, as in
+/// OpenTofu: plain parts of a value holding a secret are not secret. Saved marks are as
+/// precise, and a plan right after apply has no changes.
+#[test]
+fn plain_parts_of_values_holding_secrets_are_not_marked() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}{SECRET_VAR}
+locals {{
+  obj = {{ pw = var.secret, name = "n" }}
+  lst = [var.secret, "plain"]
+}}
+resource "null_resource" "s" {{ triggers = {{ v = var.secret, w = "plain" }} }}
+resource "null_resource" "a" {{ triggers = {{ pw = var.secret, host = "h" }} }}
+resource "null_resource" "b" {{ triggers = {{ h = null_resource.a.triggers.host }} }}
+resource "random_password" "pc" {{
+  count  = 2
+  length = 8
+}}
+output "o1" {{ value = local.obj.name }}
+output "o2" {{ value = local.obj["name"] }}
+output "o3" {{ value = local.lst[1] }}
+output "o4" {{ value = try(local.obj.name, "z") }}
+output "o5" {{ value = {{ for k, v in local.obj : k => v if k == "name" }} }}
+output "o6" {{ value = null_resource.s.triggers.w }}
+output "o7" {{ value = [for r in random_password.pc : r.id] }}
+output "o8" {{ value = null_resource.b.triggers }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("o6 = \"plain\""), "{apply}");
+    assert!(!apply.contains("hunter2"), "{apply}");
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.s"),
+        [r#"triggers["v"]"#]
+    );
+    assert!(saved_marks(dir.path(), "null_resource.b").is_empty());
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.s"]));
+    assert!(
+        shown.contains("\"plain\"") && !shown.contains("hunter2"),
+        "{shown}"
+    );
+}
+
+/// What OpenTofu rejects stays rejected: a secret in either branch of a conditional, through
+/// functions and templates, splats and indexes of a sensitive attribute, whole objects.
+#[test]
+fn outputs_deriving_from_secrets_are_still_refused() {
+    let dir = project(NULL_RANDOM_LOCAL);
+    ok(oxid(dir.path(), &["init"]));
+    for value in [
+        "var.c ? local.obj.name : var.secret",
+        "var.c ? var.secret : \"x\"",
+        "coalesce(local.obj.pw, \"x\")",
+        "\"a${local.obj.pw}\"",
+        "jsonencode(local.obj)",
+        "length(var.secret)",
+        "keys(var.smap)",
+        "random_password.pc[*].result",
+        "random_password.pc[0].result",
+        "[for r in random_password.pc : r.result]",
+        "merge(local.obj, {})",
+        "random_password.pc[0]",
+        "null_resource.s",
+        "null_resource.s.triggers",
+        "local.obj",
+        "local.lst[0]",
+        "{ for k, v in local.obj : k => v if k != \"name\" }",
+    ] {
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!(
+                r#"{NULL_RANDOM_LOCAL}{SECRET_VAR}
+variable "c" {{ default = true }}
+variable "smap" {{
+  type      = map(string)
+  sensitive = true
+  default   = {{ a = "x" }}
+}}
+locals {{
+  obj = {{ pw = var.secret, name = "n" }}
+  lst = [var.secret, "plain"]
+}}
+resource "null_resource" "s" {{ triggers = {{ v = var.secret, w = "plain" }} }}
+resource "random_password" "pc" {{
+  count  = 2
+  length = 8
+}}
+output "o" {{ value = {value} }}
+"#
+            ),
+        )
+        .unwrap();
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Output refers to sensitive values"),
+            "{value}: {t}"
+        );
+    }
+}
+
+/// `each.value` carries the marks of its element of `for_each`, per instance as in OpenTofu;
+/// a sensitive `for_each` value itself is refused.
+#[test]
+fn each_value_is_marked_per_instance() {
+    let config = |for_each: &str, output: &str| {
+        format!(
+            r#"{NULL_ONLY}{SECRET_VAR}
+variable "smap" {{
+  type      = map(string)
+  sensitive = true
+  default   = {{ a = "x" }}
+}}
+locals {{
+  m = {{ a = var.secret, b = "plain" }}
+}}
+resource "null_resource" "fe" {{
+  for_each = {for_each}
+  triggers = {{ v = upper(each.value) }}
+}}
+output "o" {{ value = {output} }}
+"#
+        )
+    };
+    let dir = project(&config("local.m", "null_resource.fe[\"a\"].triggers.v"));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(
+        !o.status.success() && t.contains("Output refers to sensitive values"),
+        "{t}"
+    );
+    assert!(!t.contains("HUNTER2"), "{t}");
+
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config("local.m", "null_resource.fe[\"b\"].triggers.v"),
+    )
+    .unwrap();
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(!apply.contains("HUNTER2"), "{apply}");
+    assert!(apply.contains("o = \"PLAIN\""), "{apply}");
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.fe[\"a\"]"),
+        [r#"triggers["v"]"#]
+    );
+    assert!(saved_marks(dir.path(), "null_resource.fe[\"b\"]").is_empty());
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+
+    for for_each in [
+        "var.smap",
+        "sensitive(local.m)",
+        "tomap(var.smap)",
+        "toset([var.secret, \"x\"])",
+        "{ for k, v in local.m : v => k }",
+    ] {
+        std::fs::write(dir.path().join("main.tf"), config(for_each, "1")).unwrap();
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Invalid for_each argument"),
+            "{for_each}: {t}"
+        );
+    }
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config("merge(local.m, {})", "1"),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["plan"]));
+}
+
+/// State saved by 0.5.0 pre-releases marks whole attributes: read as such, it plans one
+/// update saving the precise marks, then no changes.
+#[test]
+fn whole_attribute_marks_from_earlier_builds_update_once() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}{SECRET_VAR}
+resource "null_resource" "s" {{ triggers = {{ v = var.secret, w = "plain" }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET sensitive_attrs = '[\"triggers\"]'",
+        [],
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("1 to change"), "{plan}");
+    assert!(plan.contains("triggers = (sensitive value)"), "{plan}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.s"),
+        [r#"triggers["v"]"#]
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
 }

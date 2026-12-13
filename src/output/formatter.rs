@@ -4,6 +4,10 @@ use colored::Colorize;
 use crate::executor::engine::{PlanSummary, PlannedChange, ResourceAction};
 use crate::state::models::ResourceState;
 
+/// Stand for a masked part of a value being shown, unchanged or changed.
+const MASKED: &str = "\u{1}(sensitive value)";
+const MASKED_NEW: &str = "\u{2}(sensitive value)";
+
 /// Print a success message.
 pub fn print_success(msg: &str) {
     println!("{} {}", "✓".green().bold(), msg.green());
@@ -151,6 +155,25 @@ fn print_resource_change(change: &PlannedChange) {
         ResourceAction::Read => "will be read during apply",
         ResourceAction::NoOp => return,
     };
+    // Marked parts of an attribute show as "(sensitive value)", one that changes as another
+    // marker so the change shows (marked attributes are masked whole below).
+    let mut shown = change.clone();
+    for part in change.sensitive_attrs.iter().filter(|k| k.contains('[')) {
+        use crate::executor::marks::{marked_value, mask};
+        let at = |s: Option<&serde_json::Value>| s.and_then(|s| marked_value(s, part).cloned());
+        let changed = at(change.prior_state.as_ref()) != at(change.planned_state.as_ref());
+        let marker = serde_json::Value::from(MASKED);
+        let part = std::slice::from_ref(part);
+        for state in [&mut shown.prior_state, &mut shown.user_config] {
+            state.iter_mut().for_each(|s| mask(s, part, &marker));
+        }
+        let marker = serde_json::Value::from(if changed { MASKED_NEW } else { MASKED });
+        shown
+            .planned_state
+            .iter_mut()
+            .for_each(|s| mask(s, part, &marker));
+    }
+    let change = &shown;
 
     // Header: # aws_vpc.main will be created
     println!(
@@ -382,6 +405,9 @@ fn format_value(value: &serde_json::Value, sign: char) -> String {
         return "(known after apply)".dimmed().to_string();
     }
     match value {
+        serde_json::Value::String(s) if s == MASKED || s == MASKED_NEW => {
+            "(sensitive value)".to_string()
+        }
         serde_json::Value::String(s) => format!("\"{}\"", s),
         serde_json::Value::Null => "null".dimmed().to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
@@ -564,8 +590,10 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 None => serde_json::json!(false),
                 Some(_) => {
                     let mut marks = build_sensitive_values(state);
+                    // A marked part marks its whole top-level attribute here.
                     for k in &c.sensitive_attrs {
-                        marks[k.as_str()] = serde_json::json!(true);
+                        let (top, _) = crate::executor::marks::path_steps(k);
+                        marks[top] = serde_json::json!(true);
                     }
                     marks
                 }
@@ -807,7 +835,10 @@ pub fn print_resource_detail(resource: &ResourceState) {
         println!();
         println!("  {}:", "Attributes".bold());
 
-        if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&resource.attributes_json) {
+        if let Ok(mut attrs) = serde_json::from_str::<serde_json::Value>(&resource.attributes_json)
+        {
+            let marker = serde_json::Value::from(MASKED);
+            crate::executor::marks::mask(&mut attrs, &resource.sensitive_attrs, &marker);
             if let Some(obj) = attrs.as_object() {
                 let sensitive: std::collections::HashSet<&str> = resource
                     .sensitive_attrs

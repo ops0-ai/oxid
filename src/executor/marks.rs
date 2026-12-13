@@ -1,25 +1,157 @@
 //! Sensitivity marks from references, as OpenTofu propagates them.
 //!
-//! A top-level attribute of a resource or data source is marked when the provider schema
-//! marks it sensitive, or when its configuration expression (through functions, templates,
-//! locals, ...) references something sensitive: a `sensitive` variable, or a marked
-//! attribute of another resource or data source. Marks come from the configuration and the
-//! schemas alone, never from values, so they are the same whether values are known or not.
+//! A value is marked when the provider schema marks it sensitive, or when its configuration
+//! expression (through functions, templates, locals, ...) references something sensitive: a
+//! `sensitive` variable, `sensitive()`, or a marked part of another resource or data source.
+//! Marks are path-precise where the configuration shows the structure: an element of an
+//! object or tuple literal, `each.value` of one instance, or one attribute of the loop
+//! variable over a resource collection. Where a path cannot be followed exactly the whole
+//! value counts as marked. Marks come from the configuration and the schemas alone, never
+//! from values, so they are the same whether values are known or not.
+//!
+//! Saved marks are paths: a top-level attribute name (the whole attribute, as saved by
+//! earlier versions) followed by `["key"]` / `[0]` steps into it (see [`path_steps`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::config::types::{Expression, ResourceConfig, TemplatePart, Value, WorkspaceConfig};
+use crate::config::types::{
+    BinOp, Expression, ResourceConfig, TemplatePart, UnaryOp, Value, WorkspaceConfig,
+};
 
-/// Marks of the configured resources and data sources, by base address.
+/// Where a value is marked.
+#[derive(Clone, Debug, PartialEq)]
+enum M {
+    Clean,
+    /// The value itself (so all of it).
+    Whole,
+    /// Something inside, where is not known.
+    Some,
+    /// Elements by key (object or map); a missing name is unmarked.
+    Obj(BTreeMap<String, M>),
+    /// Elements by position (tuple or list).
+    List(Vec<M>),
+    /// Every element (of a collection whose keys are not known).
+    Elems(Box<M>),
+}
+
+impl M {
+    fn deep(&self) -> bool {
+        *self != M::Clean
+    }
+
+    fn obj(m: BTreeMap<String, M>) -> M {
+        match m.values().any(M::deep) {
+            true => M::Obj(m),
+            false => M::Clean,
+        }
+    }
+
+    fn list(v: Vec<M>) -> M {
+        match v.iter().any(M::deep) {
+            true => M::List(v),
+            false => M::Clean,
+        }
+    }
+
+    fn elems(m: M) -> M {
+        match m {
+            M::Clean => M::Clean,
+            m => M::Elems(Box::new(m)),
+        }
+    }
+
+    /// Any element.
+    fn any(&self) -> M {
+        match self {
+            M::Obj(m) => m.values().fold(M::Clean, |a, b| a.join(b)),
+            M::List(v) => v.iter().fold(M::Clean, |a, b| a.join(b)),
+            M::Elems(m) => (**m).clone(),
+            m => m.clone(),
+        }
+    }
+
+    /// The element `key` (a name, a map key or a position).
+    fn get(&self, key: &str) -> M {
+        match self {
+            M::Obj(m) => match m.get(key) {
+                Some(v) => v.clone(),
+                // `[0]` of a block written once (a map in the configuration).
+                None if key.parse::<usize>().is_ok() => self.any(),
+                None => M::Clean,
+            },
+            M::List(v) => match key.parse::<usize>().ok().and_then(|i| v.get(i)) {
+                Some(v) => v.clone(),
+                None => self.any(),
+            },
+            m => m.any(),
+        }
+    }
+
+    /// Marks of a value that is either `self` or `other`.
+    fn join(&self, other: &M) -> M {
+        match (self, other) {
+            (M::Clean, m) | (m, M::Clean) => m.clone(),
+            (M::Whole, _) | (_, M::Whole) => M::Whole,
+            (M::Some, _) | (_, M::Some) => M::Some,
+            (M::Obj(a), M::Obj(b)) => {
+                let mut m = a.clone();
+                for (k, v) in b {
+                    let j = m.get(k).map_or(v.clone(), |a| a.join(v));
+                    m.insert(k.clone(), j);
+                }
+                M::Obj(m)
+            }
+            (M::List(a), M::List(b)) if a.len() == b.len() => {
+                M::List(a.iter().zip(b).map(|(a, b)| a.join(b)).collect())
+            }
+            (a, b) => M::elems(a.any().join(&b.any())),
+        }
+    }
+
+    /// Saved marks: the paths below `path` that are marked.
+    fn paths(&self, path: &str, out: &mut Vec<String>) {
+        match self {
+            M::Clean => {}
+            M::Obj(m) => {
+                for (k, v) in m {
+                    v.paths(
+                        &format!("{path}[{}]", serde_json::Value::from(k.as_str())),
+                        out,
+                    );
+                }
+            }
+            M::List(v) => {
+                for (i, v) in v.iter().enumerate() {
+                    v.paths(&format!("{path}[{i}]"), out);
+                }
+            }
+            _ => out.push(path.to_string()),
+        }
+    }
+}
+
+/// A constant (for folding `for` conditions on the key).
+#[derive(Clone, PartialEq)]
+enum Const {
+    Str(String),
+    Num(String),
+    Bool(bool),
+}
+
+/// Marks of the configured resources and data sources.
 pub struct Marks<'a> {
     workspace: &'a WorkspaceConfig,
     sensitive_vars: HashSet<&'a str>,
     configs: HashMap<String, &'a ResourceConfig>,
     schema: HashMap<String, Vec<String>>,
-    memo: HashMap<String, Vec<String>>,
-    locals: HashMap<String, bool>,
+    /// Instance marks by base address and instance key (`None`: any instance).
+    memo: HashMap<(String, Option<String>), M>,
+    locals: HashMap<String, M>,
     /// Bases and locals being worked out (cycles are reported elsewhere; here they are cut).
     visiting: HashSet<String>,
+    /// `for` variables in scope, innermost last, and `each.value` of the instance.
+    bound: Vec<(String, M)>,
+    each: M,
 }
 
 impl<'a> Marks<'a> {
@@ -46,138 +178,465 @@ impl<'a> Marks<'a> {
             memo: HashMap::new(),
             locals: HashMap::new(),
             visiting: HashSet::new(),
+            bound: Vec::new(),
+            each: M::Clean,
         }
     }
 
-    /// The marked top-level attributes of a configured resource or data source (sorted):
-    /// schema-sensitive ones and those whose expression references something sensitive.
-    pub fn of(&mut self, base: &str) -> Vec<String> {
-        if let Some(m) = self.memo.get(base) {
+    /// The saved marks of an instance (`key`: its `for_each` key), sorted: schema-sensitive
+    /// attributes and the parts of others whose expression references something sensitive.
+    pub fn of(&mut self, base: &str, key: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        if let M::Obj(attrs) = self.instance(base, key) {
+            for (k, m) in attrs {
+                m.paths(&k, &mut out);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Whether `expr` references something sensitive (anywhere in its value).
+    pub fn expr(&mut self, expr: &Expression) -> bool {
+        self.mark(expr).deep()
+    }
+
+    /// Whether the `for_each` value of `base` is itself sensitive (sensitive parts inside it
+    /// are allowed, as in OpenTofu).
+    pub fn for_each_sensitive(&mut self, base: &str) -> bool {
+        let Some(e) = self.configs.get(base).and_then(|c| c.for_each.as_ref()) else {
+            return false;
+        };
+        self.scoped(M::Clean, |s| s.mark(e)) == M::Whole
+    }
+
+    /// Runs `f` outside any `for` and with `each.value` marked `each`.
+    fn scoped(&mut self, each: M, f: impl FnOnce(&mut Self) -> M) -> M {
+        let bound = std::mem::take(&mut self.bound);
+        let each = std::mem::replace(&mut self.each, each);
+        let m = f(self);
+        self.bound = bound;
+        self.each = each;
+        m
+    }
+
+    fn instance(&mut self, base: &str, key: Option<&str>) -> M {
+        let memo_key = (base.to_string(), key.map(String::from));
+        if let Some(m) = self.memo.get(&memo_key) {
             return m.clone();
         }
         let Some(config) = self.configs.get(base).copied() else {
-            return Vec::new();
+            return M::Clean;
         };
         if !self.visiting.insert(base.to_string()) {
-            return Vec::new();
+            return M::Clean;
         }
-        let mut marks = self.schema.get(base).cloned().unwrap_or_default();
-        for (key, expr) in &config.attributes {
-            if self.expr(expr) {
-                marks.push(key.clone());
+        let each = match &config.for_each {
+            Some(e) => {
+                let all = self.scoped(M::Clean, |s| s.mark(e));
+                match key {
+                    Some(k) => all.get(k),
+                    None => all.any(),
+                }
             }
-        }
-        marks.sort();
-        marks.dedup();
+            None => M::Clean,
+        };
+        let m = self.scoped(each, |s| {
+            let mut attrs = BTreeMap::new();
+            for (k, e) in &config.attributes {
+                attrs.insert(k.clone(), s.mark(e));
+            }
+            for k in s.schema.get(base).into_iter().flatten() {
+                attrs.insert(k.clone(), M::Whole);
+            }
+            M::obj(attrs)
+        });
         self.visiting.remove(base);
-        self.memo.insert(base.to_string(), marks.clone());
-        marks
+        self.memo.insert(memo_key, m.clone());
+        m
     }
 
-    /// Whether `expr` references something sensitive.
-    pub fn expr(&mut self, expr: &Expression) -> bool {
+    fn mark(&mut self, expr: &Expression) -> M {
         match expr {
             Expression::Reference(parts) => self.reference(parts),
             Expression::Literal(v) => self.value(v),
-            Expression::FunctionCall { name, args } => match name.as_str() {
-                "nonsensitive" => false,
-                "sensitive" => true,
-                _ => args.iter().any(|a| self.expr(a)),
-            },
+            Expression::FunctionCall { name, args } => {
+                let args: Vec<M> = args.iter().map(|a| self.mark(a)).collect();
+                let whole = || args.contains(&M::Whole);
+                match name.as_str() {
+                    "nonsensitive" => M::Clean,
+                    "sensitive" => M::Whole,
+                    // The result is one of the arguments, or made of their elements.
+                    "try" | "merge" | "tomap" => args.iter().fold(M::Clean, |a, b| a.join(b)),
+                    // Counted or listed without the element values.
+                    "length" | "keys" if !whole() => M::Clean,
+                    // Set elements cannot hold marks: they mark the set.
+                    "toset" if args.iter().any(M::deep) => M::Whole,
+                    _ if whole() => M::Whole,
+                    _ if args.iter().any(M::deep) => M::Some,
+                    _ => M::Clean,
+                }
+            }
             // Either branch marks the result, whatever the condition picks (as in OpenTofu).
             Expression::Conditional {
                 condition,
                 true_val,
                 false_val,
-            } => self.expr(condition) || self.expr(true_val) || self.expr(false_val),
+            } => match self.mark(condition).deep() {
+                true => M::Whole,
+                false => self.mark(true_val).join(&self.mark(false_val)),
+            },
             Expression::ForExpr {
                 collection,
+                key_var,
+                val_var,
                 key_expr,
                 value_expr,
                 condition,
                 ..
             } => {
-                self.expr(collection)
-                    || key_expr.as_deref().is_some_and(|e| self.expr(e))
-                    || self.expr(value_expr)
-                    || condition.as_deref().is_some_and(|e| self.expr(e))
+                let entries: Vec<(Option<Const>, M)> = match self.mark(collection) {
+                    M::Whole => return M::Whole,
+                    M::Obj(m) => m
+                        .into_iter()
+                        .map(|(k, v)| (Some(Const::Str(k)), v))
+                        .collect(),
+                    M::List(v) => v
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| (Some(Const::Num(i.to_string())), v))
+                        .collect(),
+                    m => vec![(None, m.any())],
+                };
+                let (mut result, mut keyed) = (M::Clean, false);
+                for (key, val) in entries {
+                    // Keys of a collection that is not itself marked are not marked.
+                    if let Some(k) = key_var {
+                        self.bound.push((k.clone(), M::Clean));
+                    }
+                    self.bound.push((val_var.clone(), val));
+                    let skip = match (key_var, &key, condition) {
+                        (Some(k), Some(v), Some(c)) => fold(c, k, v) == Some(Const::Bool(false)),
+                        _ => false,
+                    };
+                    if !skip {
+                        // A marked condition or key marks the whole result.
+                        keyed |= condition
+                            .iter()
+                            .chain(key_expr)
+                            .any(|e| self.mark(e).deep());
+                        result = result.join(&self.mark(value_expr));
+                    }
+                    self.bound
+                        .truncate(self.bound.len() - 1 - key_var.is_some() as usize);
+                }
+                match keyed {
+                    true => M::Whole,
+                    false => M::elems(result),
+                }
             }
-            Expression::Template(parts) => parts.iter().any(|p| match p {
+            Expression::Template(parts) => whole(parts.iter().any(|p| match p {
                 TemplatePart::Literal(_) => false,
-                TemplatePart::Interpolation(e) | TemplatePart::Directive(e) => self.expr(e),
-            }),
-            Expression::Index { collection, key } => self.expr(collection) || self.expr(key),
-            Expression::GetAttr { object, .. } => self.expr(object),
-            Expression::BinaryOp { left, right, .. } => self.expr(left) || self.expr(right),
-            Expression::UnaryOp { operand, .. } => self.expr(operand),
-            Expression::Splat { source, each } => self.expr(source) || self.expr(each),
+                TemplatePart::Interpolation(e) | TemplatePart::Directive(e) => self.mark(e).deep(),
+            })),
+            Expression::Index { collection, key } => {
+                if self.mark(key).deep() {
+                    return M::Whole;
+                }
+                let c = self.mark(collection);
+                match constant(key) {
+                    Some(Const::Str(k) | Const::Num(k)) => c.get(&k),
+                    _ => c.any(),
+                }
+            }
+            Expression::GetAttr { object, name } => self.mark(object).get(name),
+            Expression::BinaryOp { left, right, .. } => {
+                whole(self.mark(left).deep() || self.mark(right).deep())
+            }
+            Expression::UnaryOp { operand, .. } => whole(self.mark(operand).deep()),
+            Expression::Splat { source, each } => {
+                M::elems(self.mark(source).any().join(&self.mark(each)))
+            }
         }
     }
 
-    fn value(&mut self, v: &Value) -> bool {
+    fn value(&mut self, v: &Value) -> M {
         match v {
-            Value::Expr(e) => self.expr(e),
-            Value::List(items) => items.iter().any(|i| self.value(i)),
-            // Map keys may be templates (`"${var.k}" = ...`).
-            Value::Map(entries) => entries.iter().any(|(k, v)| {
-                ((k.contains("${") || k.contains("%{"))
-                    && crate::hcl::parser::parse_template(k).is_ok_and(|e| self.expr(&e)))
-                    || self.value(v)
-            }),
-            _ => false,
+            Value::Expr(e) => self.mark(e),
+            Value::List(items) => M::list(items.iter().map(|i| self.value(i)).collect()),
+            Value::Map(entries) => {
+                let mut m = BTreeMap::new();
+                let mut dynamic = false;
+                for (k, v) in entries {
+                    // Map keys may be templates (`"${var.k}" = ...`).
+                    if k.contains("${") || k.contains("%{") {
+                        dynamic = true;
+                        if crate::hcl::parser::parse_template(k).is_ok_and(|e| self.mark(&e).deep())
+                        {
+                            return M::Whole;
+                        }
+                    }
+                    m.insert(k.clone(), self.value(v));
+                }
+                match dynamic {
+                    true => M::elems(M::obj(m).any()),
+                    false => M::obj(m),
+                }
+            }
+            _ => M::Clean,
         }
     }
 
-    fn reference(&mut self, parts: &[String]) -> bool {
+    fn reference(&mut self, parts: &[String]) -> M {
         // Index expressions inside the path: var.m[var.key]
         let index_marked = parts
             .iter()
             .filter(|p| p.starts_with('[') && p.len() > 2 && *p != "[*]")
             .any(|p| {
                 crate::hcl::parser::parse_expression_str(&p[1..p.len() - 1])
-                    .is_ok_and(|e| self.expr(&e))
+                    .is_ok_and(|e| self.mark(&e).deep())
             });
         if index_marked {
-            return true;
+            return M::Whole;
         }
         let name = |i: usize| parts.get(i).filter(|p| !p.starts_with('['));
-        let (base, rest) = match parts[0].as_str() {
-            "var" => return name(1).is_some_and(|n| self.sensitive_vars.contains(n.as_str())),
+        if let Some((_, m)) = self.bound.iter().rev().find(|(n, _)| *n == parts[0]) {
+            return steps(m.clone(), &parts[1..]);
+        }
+        match parts[0].as_str() {
+            "var" => {
+                let marked = name(1).is_some_and(|n| self.sensitive_vars.contains(n.as_str()));
+                whole(marked)
+            }
+            "each" => match name(1).map(String::as_str) {
+                Some("value") => steps(self.each.clone(), &parts[2..]),
+                _ => M::Clean,
+            },
             "local" => {
-                let Some(n) = name(1) else { return false };
-                if let Some(&marked) = self.locals.get(n.as_str()) {
-                    return marked;
-                }
-                let Some(e) = self.workspace.locals.get(n.as_str()) else {
-                    return false;
+                let Some(n) = name(1) else { return M::Clean };
+                let m = match self.locals.get(n.as_str()) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let Some(e) = self.workspace.locals.get(n.as_str()) else {
+                            return M::Clean;
+                        };
+                        let key = format!("local.{n}");
+                        if !self.visiting.insert(key.clone()) {
+                            return M::Clean;
+                        }
+                        let m = self.scoped(M::Clean, |s| s.mark(e));
+                        self.visiting.remove(&key);
+                        self.locals.insert(n.clone(), m.clone());
+                        m
+                    }
                 };
-                let key = format!("local.{n}");
-                if !self.visiting.insert(key.clone()) {
-                    return false;
-                }
-                let marked = self.expr(e);
-                self.visiting.remove(&key);
-                self.locals.insert(n.clone(), marked);
-                return marked;
+                steps(m, &parts[2..])
             }
             "data" => match (name(1), name(2)) {
-                (Some(t), Some(n)) => (format!("data.{t}.{n}"), &parts[3..]),
-                _ => return false,
+                (Some(t), Some(n)) => self.resource(&format!("data.{t}.{n}"), &parts[3..]),
+                _ => M::Clean,
             },
             head => match name(1) {
-                Some(n) => (format!("{head}.{n}"), &parts[2..]),
-                None => return false,
+                Some(n) => self.resource(&format!("{head}.{n}"), &parts[2..]),
+                None => M::Clean,
             },
+        }
+    }
+
+    fn resource(&mut self, base: &str, rest: &[String]) -> M {
+        let Some(config) = self.configs.get(base).copied() else {
+            return M::Clean;
         };
-        if !self.configs.contains_key(&base) {
-            return false;
+        if config.count.is_none() && config.for_each.is_none() {
+            return steps(self.instance(base, None), rest);
         }
-        let marks = self.of(&base);
-        // The attribute is the first name after the instance key; the whole object is marked
-        // when any of its attributes is.
-        match rest.iter().find(|p| !p.starts_with('[')) {
-            Some(attr) => marks.contains(attr),
-            None => !marks.is_empty(),
+        // The instance key first; without one, the collection of instances.
+        match rest.first().map(String::as_str) {
+            Some("[*]") | None => steps(M::elems(self.instance(base, None)), rest),
+            Some(p) if p.starts_with('[') => {
+                let key = crate::hcl::parser::parse_expression_str(&p[1..p.len() - 1])
+                    .ok()
+                    .and_then(|e| constant(&e));
+                let m = match key {
+                    Some(Const::Str(k) | Const::Num(k)) if config.for_each.is_some() => {
+                        self.instance(base, Some(&k))
+                    }
+                    _ => self.instance(base, None),
+                };
+                steps(m, &rest[1..])
+            }
+            Some(_) => steps(M::elems(self.instance(base, None)), rest),
         }
+    }
+}
+
+fn whole(marked: bool) -> M {
+    match marked {
+        true => M::Whole,
+        false => M::Clean,
+    }
+}
+
+/// Follows reference parts (names and `[...]` indexes) into `m`.
+fn steps(mut m: M, parts: &[String]) -> M {
+    for (i, p) in parts.iter().enumerate() {
+        if m == M::Clean || m == M::Whole {
+            break;
+        }
+        if p == "[*]" {
+            return M::elems(steps(m.any(), &parts[i + 1..]));
+        }
+        m = match p.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+            Some(index) => match crate::hcl::parser::parse_expression_str(index)
+                .ok()
+                .and_then(|e| constant(&e))
+            {
+                Some(Const::Str(k) | Const::Num(k)) => m.get(&k),
+                _ => m.any(),
+            },
+            None => m.get(p),
+        };
+    }
+    m
+}
+
+fn constant(e: &Expression) -> Option<Const> {
+    match e {
+        Expression::Literal(Value::String(s)) => Some(Const::Str(s.clone())),
+        Expression::Literal(Value::Int(n)) => Some(Const::Num(n.to_string())),
+        Expression::Literal(Value::Bool(b)) => Some(Const::Bool(*b)),
+        _ => None,
+    }
+}
+
+/// The constant value of a `for` condition when the key variable `k` is `key`, if it only
+/// compares the key with constants.
+fn fold(e: &Expression, k: &str, key: &Const) -> Option<Const> {
+    let value = |e: &Expression| match e {
+        Expression::Reference(p) if p.len() == 1 && p[0] == k => Some(key.clone()),
+        e => fold(e, k, key),
+    };
+    match e {
+        Expression::BinaryOp { op, left, right } => {
+            let (l, r) = (value(left)?, value(right)?);
+            match (op, l, r) {
+                // Values of different types are never equal; leave those unfolded.
+                (BinOp::Eq, Const::Str(a), Const::Str(b)) => Some(Const::Bool(a == b)),
+                (BinOp::Eq, Const::Num(a), Const::Num(b)) => Some(Const::Bool(a == b)),
+                (BinOp::NotEq, Const::Str(a), Const::Str(b)) => Some(Const::Bool(a != b)),
+                (BinOp::NotEq, Const::Num(a), Const::Num(b)) => Some(Const::Bool(a != b)),
+                (BinOp::And, Const::Bool(a), Const::Bool(b)) => Some(Const::Bool(a && b)),
+                (BinOp::Or, Const::Bool(a), Const::Bool(b)) => Some(Const::Bool(a || b)),
+                _ => None,
+            }
+        }
+        Expression::UnaryOp {
+            op: UnaryOp::Not,
+            operand,
+        } => match value(operand)? {
+            Const::Bool(b) => Some(Const::Bool(!b)),
+            _ => None,
+        },
+        e => constant(e),
+    }
+}
+
+/// The top-level attribute of a saved mark and the `["key"]` / `[0]` steps into it (`None`
+/// steps: not a path this version writes; it then counts as the whole attribute).
+pub fn path_steps(mark: &str) -> (&str, Option<Vec<serde_json::Value>>) {
+    let (top, mut rest) = mark.split_at(mark.find('[').unwrap_or(mark.len()));
+    let mut steps = Vec::new();
+    while let Some(r) = rest.strip_prefix('[') {
+        let mut it = serde_json::Deserializer::from_str(r).into_iter::<serde_json::Value>();
+        let Some(Ok(step)) = it.next() else {
+            return (top, None);
+        };
+        let Some(r) = r[it.byte_offset()..].strip_prefix(']') else {
+            return (top, None);
+        };
+        steps.push(step);
+        rest = r;
+    }
+    (top, Some(steps))
+}
+
+/// The value a saved mark points to in `state`, or its whole top-level attribute when the
+/// path is not found there.
+pub fn marked_value<'v>(state: &'v serde_json::Value, mark: &str) -> Option<&'v serde_json::Value> {
+    let (top, steps) = path_steps(mark);
+    let attr = state.get(top)?;
+    let mut v = attr;
+    for s in steps.iter().flatten() {
+        let next = match s {
+            serde_json::Value::String(k) => v.get(k.as_str()),
+            n => n.as_u64().and_then(|i| v.get(i as usize)),
+        };
+        match next {
+            Some(n) => v = n,
+            None => return Some(attr),
+        }
+    }
+    Some(v)
+}
+
+/// Replaces what each saved mark points to in `state` by `with` (its whole top-level
+/// attribute when the path is not found there).
+pub fn mask(state: &mut serde_json::Value, marks: &[String], with: &serde_json::Value) {
+    for mark in marks {
+        let (top, steps) = path_steps(mark);
+        let Some(attr) = state.get_mut(top) else {
+            continue;
+        };
+        let found = steps.is_some_and(|steps| {
+            let mut v = &mut *attr;
+            for s in &steps {
+                let next = match s {
+                    serde_json::Value::String(k) => v.get_mut(k.as_str()),
+                    n => n.as_u64().and_then(|i| v.get_mut(i as usize)),
+                };
+                match next {
+                    Some(n) => v = n,
+                    None => return false,
+                }
+            }
+            *v = with.clone();
+            true
+        });
+        if !found {
+            *attr = with.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_round_trip() {
+        let mut out = Vec::new();
+        let mut inner = BTreeMap::new();
+        inner.insert("a\"]b".to_string(), M::Whole);
+        M::List(vec![M::Clean, M::Obj(inner)]).paths("t", &mut out);
+        assert_eq!(out, [r#"t[1]["a\"]b"]"#]);
+        let (top, steps) = path_steps(&out[0]);
+        assert_eq!(top, "t");
+        assert_eq!(
+            steps.unwrap(),
+            [serde_json::json!(1), serde_json::json!("a\"]b")]
+        );
+        let mut state = serde_json::json!({"t": [0, {"a\"]b": "s", "c": "p"}], "u": "x"});
+        mask(&mut state, &out, &serde_json::Value::Null);
+        assert_eq!(
+            state,
+            serde_json::json!({"t": [0, {"a\"]b": null, "c": "p"}], "u": "x"})
+        );
+        // Old top-level marks and paths not found count as the whole attribute.
+        mask(
+            &mut state,
+            &["u".into(), "t[\"zz\"]".into()],
+            &serde_json::Value::Null,
+        );
+        assert_eq!(state, serde_json::json!({"t": null, "u": null}));
     }
 }

@@ -820,13 +820,8 @@ fn redacted_plan(
     let mut v = serde_json::to_value(plan)?;
     for (i, change) in plan.changes.iter().enumerate() {
         for key in ["planned_state", "prior_state", "user_config"] {
-            if let Some(obj) = v["changes"][i][key].as_object_mut() {
-                for attr in &change.sensitive_attrs {
-                    if let Some(x) = obj.get_mut(attr) {
-                        *x = serde_json::Value::Null;
-                    }
-                }
-            }
+            let state = &mut v["changes"][i][key];
+            executor::marks::mask(state, &change.sensitive_attrs, &serde_json::Value::Null);
         }
     }
     for (i, out) in plan.outputs.iter().enumerate() {
@@ -1514,9 +1509,8 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 serde_json::from_str(&resource.attributes_json)
             {
                 for (key, value) in attrs {
-                    if executor::engine::reveals(&value, &hidden) {
-                        resource.sensitive_attrs.push(key);
-                    }
+                    let marks = &mut resource.sensitive_attrs;
+                    executor::engine::revealing(&value, &key, &hidden, marks);
                 }
             }
             output::formatter::print_resource_detail(&resource);
