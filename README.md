@@ -32,12 +32,10 @@ Oxid runs the same `.tf` files and the same providers as Terraform and OpenTofu.
 ```console
 $ oxid apply -t aws_instance.api        # agent A
 $ oxid apply -t aws_s3_bucket.logs      # agent B, same state, same time
-✓ both run: they lock different rows
+# both run: they lock different rows
 
-$ oxid apply                             # agent C, plan made 10 minutes ago
+$ oxid apply                             # agent C, answered "yes" after A changed it
 Error: aws_instance.api changed in state after this plan was made (another run?). Re-run apply.
-
-$ oxid query "SELECT address, version FROM resources WHERE resource_type = 'aws_instance'"
 ```
 
 ## Speed
@@ -77,7 +75,7 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 | Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). | Locks are renewed while a run is alive and expire after 2 hours. `oxid state unlock <address>` frees one resource. Ctrl-C finishes in-flight work, saves it and releases the locks. |
 | Asking questions | `terraform show` and `jq`. | `oxid query` runs SQL in a read-only transaction. On PostgreSQL it can run as its own reader role. |
 | Upgrades | State format versions inside the file. | Versioned, additive migrations. 0.4 databases upgrade in place; an older Oxid refuses a newer schema instead of damaging it. |
-| History | Only what your backend keeps. | Every change is a row with the attribute diff, plus a workspace lineage and serial. |
+| History | Only what your backend keeps. | Every change adds a history row with the attributes after it, plus a workspace lineage and serial. |
 
 ## Guardrails
 
@@ -91,7 +89,7 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
   ```
 - **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, saved plan files, `state show` and logs, and an output that exposes one must say `sensitive = true`.
 - **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. Adding or removing `count` moves the resource instead of recreating it.
-- **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Large integers like `1e20` reach providers exactly.
+- **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Integers up to 64 bits reach providers exactly.
 
 ## What stays the same
 
