@@ -25,6 +25,9 @@ pub struct PostgresBackend {
     query_role: String,
     /// `OXID_QUERY_DATABASE_URL`: `oxid query` logs in as the query role itself.
     query_url: Option<String>,
+    /// `OXID_STATE_ENCRYPTION_KEY`: the passphrase sensitive outputs are encrypted with.
+    /// Without it sensitive outputs are not stored (writing one fails).
+    encryption_key: Option<String>,
 }
 
 /// The `oxid query` role for a database and schema: `oxid_query_<database>_<schema>`, lowercase
@@ -116,6 +119,9 @@ impl PostgresBackend {
             schema: schema.to_lowercase(),
             query_role: query_role_name(&database, schema),
             query_url: None,
+            encryption_key: std::env::var(ENCRYPTION_KEY_ENV)
+                .ok()
+                .filter(|k| !k.is_empty()),
         })
     }
 
@@ -219,13 +225,15 @@ impl PostgresBackend {
         value: &str,
         sensitive: bool,
     ) -> Result<()> {
-        // Non-sensitive outputs must not need pgcrypto.
+        // Non-sensitive outputs must not need pgcrypto or a key.
         let crypto = match sensitive {
-            true => Some(self.pgcrypto().await?),
+            true => Some((self.pgcrypto().await?, self.require_key(name)?)),
             false => None,
         };
         let value_sql = match &crypto {
-            Some(p) => format!("encode({p}pgp_sym_encrypt($5::text, $7::text), 'base64')"),
+            Some((p, _)) => format!(
+                "encode({p}pgp_sym_encrypt($5::text, $7::text, 'cipher-algo=aes256'), 'base64')"
+            ),
             None => "$5".to_string(),
         };
         let sql = format!(
@@ -241,27 +249,59 @@ impl PostgresBackend {
             .bind(name)
             .bind(value)
             .bind(sensitive);
-        if crypto.is_some() {
-            query = query.bind(derive_encryption_key());
+        if let Some((_, key)) = crypto {
+            query = query.bind(key);
         }
         query.execute(executor).await?;
         Ok(())
     }
 
-    /// SQL for a stored output's value, decrypting sensitive ones with key parameter `$n`.
-    /// The bool says whether the key must be bound. Without pgcrypto nothing sensitive can
-    /// have been written, so the raw column is read.
-    async fn output_value_sql(&self, n: usize) -> (String, bool) {
-        match self.pgcrypto().await {
-            Ok(p) => (
-                format!(
-                    "CASE WHEN sensitive THEN {p}pgp_sym_decrypt(decode(output_value, 'base64'), ${n}::text)
-                     ELSE output_value END"
-                ),
-                true,
-            ),
-            Err(_) => ("output_value".to_string(), false),
+    fn require_key(&self, output: &str) -> Result<String> {
+        self.encryption_key.clone().with_context(|| {
+            format!(
+                "sensitive output \"{output}\" was not stored: PostgreSQL state stores sensitive \
+                 outputs encrypted, and {ENCRYPTION_KEY_ENV} is not set. Set it to a long random \
+                 secret (e.g. `openssl rand -hex 32`), the same for everyone sharing this state."
+            )
+        })
+    }
+
+    /// Decrypt a stored sensitive output value: with `OXID_STATE_ENCRYPTION_KEY`, then with
+    /// the key earlier versions derived from `OXID_DATABASE_URL` (such rows are re-encrypted with the
+    /// new key when the output is next written).
+    async fn decrypt_output(&self, output: &str, ciphertext: &str) -> Result<String> {
+        let p = self
+            .pgcrypto()
+            .await
+            .with_context(|| format!("cannot decrypt sensitive output \"{output}\""))?;
+        let sql = format!("SELECT {p}pgp_sym_decrypt(decode($1, 'base64'), $2::text)");
+        for key in self
+            .encryption_key
+            .iter()
+            .cloned()
+            .chain([legacy_url_key()])
+        {
+            let plain: Result<String, _> = sqlx::query_scalar(&sql)
+                .bind(ciphertext)
+                .bind(key)
+                .fetch_one(&self.pool)
+                .await;
+            if let Ok(plain) = plain {
+                return Ok(plain);
+            }
         }
+        anyhow::bail!(
+            "cannot decrypt sensitive output \"{output}\": {ENCRYPTION_KEY_ENV} is {} the key it was stored with",
+            if self.encryption_key.is_some() { "not" } else { "unset, and is needed as" }
+        )
+    }
+
+    /// Stored outputs as read, with sensitive values decrypted.
+    async fn decrypt_outputs(&self, mut outputs: Vec<OutputValue>) -> Result<Vec<OutputValue>> {
+        for o in outputs.iter_mut().filter(|o| o.sensitive) {
+            o.output_value = self.decrypt_output(&o.output_name, &o.output_value).await?;
+        }
+        Ok(outputs)
     }
 
     fn now() -> String {
@@ -410,12 +450,115 @@ fn check_query_functions(sql: &str) -> Result<()> {
 
 // ─── Encryption helpers ─────────────────────────────────────────────────────
 
-/// Derive a deterministic encryption key from the database URL.
-/// Each database/project gets its own unique AES-256 key automatically.
-fn derive_encryption_key() -> String {
+/// Environment variable holding the passphrase sensitive outputs are encrypted with.
+pub const ENCRYPTION_KEY_ENV: &str = "OXID_STATE_ENCRYPTION_KEY";
+
+/// The key earlier versions used: SHA-256 of `OXID_DATABASE_URL`. Only read, as a fallback, so values
+/// it encrypted still decrypt; never used to write.
+fn legacy_url_key() -> String {
     let url = std::env::var("OXID_DATABASE_URL").unwrap_or_default();
     let hash = Sha256::digest(url.as_bytes());
     hex::encode(hash)
+}
+
+// ─── Query results ───────────────────────────────────────────────────────────
+
+/// One column of an `oxid query` row as JSON. Numbers (NUMERIC as the nearest f64 unless
+/// integral), `bytea` as lowercase hex, timestamps as RFC 3339; non-finite floats as strings.
+/// Any other type that does not decode as text is an error, never a silent `null`.
+fn pg_value_to_json(row: &sqlx::postgres::PgRow, i: usize) -> Result<serde_json::Value> {
+    use serde_json::Value as J;
+    use sqlx::ValueRef;
+    let raw = row.try_get_raw(i)?;
+    if raw.is_null() {
+        return Ok(J::Null);
+    }
+    let type_name = raw.type_info().to_string();
+    let float = |f: f64| {
+        serde_json::Number::from_f64(f)
+            .map(J::Number)
+            .unwrap_or_else(|| J::String(f.to_string()))
+    };
+    Ok(match type_name.as_str() {
+        "JSONB" | "JSON" => row.try_get::<J, _>(i)?,
+        "TIMESTAMPTZ" => J::String(row.try_get::<DateTime<Utc>, _>(i)?.to_rfc3339()),
+        "TIMESTAMP" => J::String(row.try_get::<chrono::NaiveDateTime, _>(i)?.to_string()),
+        "DATE" => J::String(row.try_get::<chrono::NaiveDate, _>(i)?.to_string()),
+        "TIME" => J::String(row.try_get::<chrono::NaiveTime, _>(i)?.to_string()),
+        "BOOL" => J::Bool(row.try_get(i)?),
+        "INT2" => J::from(row.try_get::<i16, _>(i)?),
+        "INT4" => J::from(row.try_get::<i32, _>(i)?),
+        "INT8" => J::from(row.try_get::<i64, _>(i)?),
+        "OID" => J::from(row.try_get::<sqlx::postgres::types::Oid, _>(i)?.0),
+        "FLOAT4" => float(f64::from(row.try_get::<f32, _>(i)?)),
+        "FLOAT8" => float(row.try_get::<f64, _>(i)?),
+        "NUMERIC" => {
+            let text = pg_numeric_text(raw.as_bytes().map_err(|e| anyhow::anyhow!(e))?)?;
+            match (text.parse::<i64>(), text.parse::<f64>()) {
+                (Ok(n), _) => J::from(n),
+                (_, Ok(f)) if f.is_finite() => float(f),
+                _ => J::String(text),
+            }
+        }
+        "BYTEA" => J::String(hex::encode(row.try_get::<Vec<u8>, _>(i)?)),
+        "UUID" => J::String(row.try_get::<uuid::Uuid, _>(i)?.to_string()),
+        // Functions returning nothing (`pg_advisory_lock`, ...)
+        "VOID" => J::Null,
+        _ => J::String(row.try_get::<String, _>(i)?),
+    })
+}
+
+/// PostgreSQL's binary NUMERIC (`ndigits, weight, sign, dscale`, then base-10000 digits) as
+/// decimal text.
+fn pg_numeric_text(b: &[u8]) -> Result<String> {
+    let word = |k: usize| -> Result<i16> {
+        let s = b.get(2 * k..2 * k + 2).context("truncated NUMERIC value")?;
+        Ok(i16::from_be_bytes([s[0], s[1]]))
+    };
+    let (ndigits, weight, sign, dscale) = (word(0)?, word(1)?, word(2)? as u16, word(3)?);
+    match sign {
+        0xC000 => return Ok("NaN".into()),
+        0xD000 => return Ok("Infinity".into()),
+        0xF000 => return Ok("-Infinity".into()),
+        _ => {}
+    }
+    let digits = (0..ndigits.max(0) as usize)
+        .map(|k| word(4 + k))
+        .collect::<Result<Vec<i16>>>()?;
+    let digit = |pos: i32| -> i16 {
+        usize::try_from(pos)
+            .ok()
+            .and_then(|p| digits.get(p))
+            .copied()
+            .unwrap_or(0)
+    };
+    // Base-10000 digit k has weight `weight - k`.
+    let mut int = String::new();
+    for k in 0..=i32::from(weight) {
+        let d = digit(k);
+        if int.is_empty() {
+            if d != 0 {
+                int = d.to_string();
+            }
+        } else {
+            int.push_str(&format!("{d:04}"));
+        }
+    }
+    if int.is_empty() {
+        int.push('0');
+    }
+    let mut frac = String::new();
+    let mut k = i32::from(weight) + 1;
+    while (frac.len() as i32) < i32::from(dscale) {
+        frac.push_str(&format!("{:04}", digit(k)));
+        k += 1;
+    }
+    frac.truncate(dscale.max(0) as usize);
+    let sign = if sign == 0x4000 { "-" } else { "" };
+    Ok(match frac.is_empty() {
+        true => format!("{sign}{int}"),
+        false => format!("{sign}{int}.{frac}"),
+    })
 }
 
 // ─── JSONB helpers ───────────────────────────────────────────────────────────
@@ -463,6 +606,12 @@ impl StateBackend for PostgresBackend {
         let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
             .execute(&self.pool)
             .await;
+        // Installed in another schema (dropping that schema would drop it): move it to public.
+        if self.pgcrypto().await.is_ok_and(|p| p != "\"public\".") {
+            let _ = sqlx::query("ALTER EXTENSION pgcrypto SET SCHEMA public")
+                .execute(&self.pool)
+                .await;
+        }
 
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent migrators (key is arbitrary but fixed).
@@ -587,7 +736,7 @@ impl StateBackend for PostgresBackend {
                 INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
                 ON CONFLICT(workspace_id, address) DO UPDATE SET
                     status = EXCLUDED.status,
                     attributes_json = EXCLUDED.attributes_json,
@@ -876,7 +1025,7 @@ impl StateBackend for PostgresBackend {
                         INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                             resource_mode, provider_source, index_key, address, status,
                             attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
                         ON CONFLICT(workspace_id, address) DO NOTHING
                         RETURNING workspace_id, version),
                      s AS (UPDATE workspaces SET serial = serial + 1
@@ -991,20 +1140,19 @@ impl StateBackend for PostgresBackend {
         module_path: &str,
         name: &str,
     ) -> Result<Option<OutputValue>> {
-        let (value_sql, needs_key) = self.output_value_sql(4).await;
-        let sql = format!(
-            "SELECT id, workspace_id, module_path, output_name, {value_sql} AS output_value, sensitive
-             FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2 AND output_name = $3"
-        );
-        let mut query = sqlx::query(&sql)
-            .bind(workspace_id)
-            .bind(module_path)
-            .bind(name);
-        if needs_key {
-            query = query.bind(derive_encryption_key());
-        }
-        let row = query.fetch_optional(&self.pool).await?;
-        Ok(row.as_ref().map(output_from_row))
+        let row = sqlx::query(
+            "SELECT id, workspace_id, module_path, output_name, output_value, sensitive
+             FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2 AND output_name = $3",
+        )
+        .bind(workspace_id)
+        .bind(module_path)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(self
+            .decrypt_outputs(row.as_ref().map(output_from_row).into_iter().collect())
+            .await?
+            .pop())
     }
 
     async fn list_outputs(
@@ -1012,18 +1160,39 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         module_path: Option<&str>,
     ) -> Result<Vec<OutputValue>> {
-        let (value_sql, needs_key) = self.output_value_sql(3).await;
-        let sql = format!(
-            "SELECT id, workspace_id, module_path, output_name, {value_sql} AS output_value, sensitive
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, module_path, output_name, output_value, sensitive
              FROM resource_outputs WHERE workspace_id = $1 AND ($2::text IS NULL OR module_path = $2)
-             ORDER BY module_path, output_name"
-        );
-        let mut query = sqlx::query(&sql).bind(workspace_id).bind(module_path);
-        if needs_key {
-            query = query.bind(derive_encryption_key());
-        }
-        let rows = query.fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(output_from_row).collect())
+             ORDER BY module_path, output_name",
+        )
+        .bind(workspace_id)
+        .bind(module_path)
+        .fetch_all(&self.pool)
+        .await?;
+        self.decrypt_outputs(rows.iter().map(output_from_row).collect())
+            .await
+    }
+
+    async fn retain_outputs(
+        &self,
+        workspace_id: &str,
+        module_path: &str,
+        keep: &[String],
+    ) -> Result<()> {
+        sqlx::query(
+            "WITH d AS (DELETE FROM resource_outputs
+                        WHERE workspace_id = $1 AND module_path = $2
+                          AND NOT (output_name = ANY($3))
+                        RETURNING workspace_id)
+             UPDATE workspaces SET serial = serial + 1
+             WHERE id IN (SELECT DISTINCT workspace_id FROM d)",
+        )
+        .bind(workspace_id)
+        .bind(module_path)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
@@ -1286,35 +1455,12 @@ impl StateBackend for PostgresBackend {
             let mut map = serde_json::Map::new();
             for col in row.columns() {
                 let name = col.name().to_string();
-                let type_info = col.type_info().to_string();
-
-                let value = match type_info.as_str() {
-                    "JSONB" | "JSON" => row
-                        .try_get::<serde_json::Value, _>(col.ordinal())
-                        .unwrap_or(serde_json::Value::Null),
-                    "TIMESTAMPTZ" | "TIMESTAMP" => {
-                        match row.try_get::<DateTime<Utc>, _>(col.ordinal()) {
-                            Ok(dt) => serde_json::Value::String(dt.to_rfc3339()),
-                            Err(_) => serde_json::Value::Null,
-                        }
-                    }
-                    "BOOL" => match row.try_get::<bool, _>(col.ordinal()) {
-                        Ok(b) => serde_json::Value::Bool(b),
-                        Err(_) => serde_json::Value::Null,
-                    },
-                    "INT4" | "INT8" | "INT2" => row
-                        .try_get::<i64, _>(col.ordinal())
-                        .map(|v| serde_json::json!(v))
-                        .or_else(|_| {
-                            row.try_get::<i32, _>(col.ordinal())
-                                .map(|v| serde_json::json!(v))
-                        })
-                        .unwrap_or(serde_json::Value::Null),
-                    _ => row
-                        .try_get::<String, _>(col.ordinal())
-                        .map(serde_json::Value::String)
-                        .unwrap_or(serde_json::Value::Null),
-                };
+                let value = pg_value_to_json(row, col.ordinal()).with_context(|| {
+                    format!(
+                        "column \"{name}\" ({}): cannot be shown; cast it, e.g. `{name}::text`",
+                        col.type_info()
+                    )
+                })?;
                 map.insert(name, value);
             }
             result.push(serde_json::Value::Object(map));
@@ -1361,7 +1507,7 @@ impl StateBackend for PostgresBackend {
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
                         attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
                      ON CONFLICT(workspace_id, address) DO NOTHING",
                 )
                 .bind(&id)
@@ -1487,7 +1633,7 @@ impl StateBackend for PostgresBackend {
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
                         attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
                      ON CONFLICT(workspace_id, address) DO UPDATE SET
                         attributes_json = EXCLUDED.attributes_json,
                         sensitive_attrs = EXCLUDED.sensitive_attrs,

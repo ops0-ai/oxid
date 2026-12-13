@@ -22,7 +22,8 @@ pub struct ResourceState {
     pub schema_version: Option<i32>,
     pub created_at: String,
     pub updated_at: String,
-    /// Optimistic-concurrency version: 1 on insert, +1 on every write.
+    /// Optimistic-concurrency version: +1 on every write. An insert starts above every version
+    /// the address could have had before (the workspace serial + 1), so versions never repeat.
     #[serde(default)]
     pub version: i64,
     /// Opaque provider data stored with the instance (`private` in the provider protocol),

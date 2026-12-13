@@ -193,7 +193,7 @@ impl StateBackend for SqliteBackend {
             "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                 resource_mode, provider_source, index_key, address, status,
                 attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
              ON CONFLICT(workspace_id, address) DO UPDATE SET
                 status = excluded.status,
                 attributes_json = excluded.attributes_json,
@@ -497,7 +497,7 @@ impl StateBackend for SqliteBackend {
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
                         attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
                      ON CONFLICT(workspace_id, address) DO NOTHING
                      RETURNING version",
                     params![
@@ -672,6 +672,27 @@ impl StateBackend for SqliteBackend {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    async fn retain_outputs(
+        &self,
+        workspace_id: &str,
+        module_path: &str,
+        keep: &[String],
+    ) -> Result<()> {
+        let keep = serde_json::to_string(keep)?;
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = conn.execute(
+            "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2
+               AND output_name NOT IN (SELECT value FROM json_each(?3))",
+            params![workspace_id, module_path, keep],
+        )?;
+        if n > 0 {
+            bump_serial(&conn, workspace_id)?;
+        }
+        conn.commit()?;
+        Ok(())
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
@@ -909,7 +930,7 @@ impl StateBackend for SqliteBackend {
                         "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                             resource_mode, provider_source, index_key, address, status,
                             attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
                          ON CONFLICT(workspace_id, address) DO NOTHING",
                         params![
                             id,
@@ -1038,7 +1059,7 @@ impl StateBackend for SqliteBackend {
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
                         attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
                      ON CONFLICT(workspace_id, address) DO UPDATE SET
                         attributes_json = excluded.attributes_json,
                         sensitive_attrs = excluded.sensitive_attrs,
@@ -1186,29 +1207,23 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value
     let rows = stmt.query_map([], |row| {
         let mut map = serde_json::Map::new();
         for (i, col_name) in column_names.iter().enumerate() {
-            let value: rusqlite::Result<String> = row.get(i);
-            match value {
-                Ok(v) => {
-                    // Try to parse as JSON first (for attributes_json etc.)
-                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&v) {
-                        map.insert(col_name.clone(), json_val);
-                    } else {
-                        map.insert(col_name.clone(), serde_json::Value::String(v));
-                    }
+            use rusqlite::types::ValueRef;
+            let value = match row.get_ref(i)? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(n) => serde_json::json!(n),
+                ValueRef::Real(f) => serde_json::Number::from_f64(f)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or_else(|| serde_json::Value::String(f.to_string())),
+                ValueRef::Text(t) => {
+                    let v = String::from_utf8_lossy(t);
+                    // JSON text (attributes_json etc.) is shown as JSON
+                    serde_json::from_str::<serde_json::Value>(&v)
+                        .unwrap_or_else(|_| serde_json::Value::String(v.into_owned()))
                 }
-                Err(_) => {
-                    // Try as integer
-                    let int_val: rusqlite::Result<i64> = row.get(i);
-                    match int_val {
-                        Ok(i) => {
-                            map.insert(col_name.clone(), serde_json::json!(i));
-                        }
-                        Err(_) => {
-                            map.insert(col_name.clone(), serde_json::Value::Null);
-                        }
-                    }
-                }
-            }
+                // Blobs (e.g. `private`) as lowercase hex
+                ValueRef::Blob(b) => serde_json::Value::String(hex::encode(b)),
+            };
+            map.insert(col_name.clone(), value);
         }
         Ok(serde_json::Value::Object(map))
     })?;

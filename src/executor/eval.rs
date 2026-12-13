@@ -35,6 +35,8 @@ pub struct EvalScope {
     pub instances: HashMap<String, (bool, Vec<Json>)>,
     /// count / for_each resources (base address → is `count`).
     multi_instance: HashMap<String, bool>,
+    /// `path.root` / `path.module` (see `WorkspaceConfig::root_dir`).
+    pub root_dir: String,
 }
 
 impl EvalScope {
@@ -60,6 +62,7 @@ impl EvalScope {
                 .filter(|r| r.count.is_some() || r.for_each.is_some())
                 .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
                 .collect(),
+            root_dir: workspace.root_dir.clone(),
         }
     }
 
@@ -425,7 +428,10 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
             traverse(&v, &parts[2..], ctx)
         }
         "path" => match name()? {
-            "module" | "root" => Ok(Json::String(".".to_string())),
+            "module" | "root" => Ok(Json::String(match ctx.scope.root_dir.as_str() {
+                "" => ".".to_string(),
+                dir => dir.to_string(),
+            })),
             "cwd" => Ok(Json::String(
                 std::env::current_dir()?.to_string_lossy().to_string(),
             )),
@@ -880,7 +886,14 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
 
 fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<Json> {
     match name {
-        // try/can catch evaluation errors, so they take unevaluated arguments
+        // try/can catch evaluation errors, so they take unevaluated arguments. Mistakes in
+        // the configuration itself (undeclared names, unknown functions) are not caught.
+        "try" | "can" if args.iter().any(|a| check_static(a, ctx).is_err()) => {
+            for arg in args {
+                check_static(arg, ctx)?;
+            }
+            unreachable!("one argument failed the static check")
+        }
         "try" => {
             let mut last_err = None;
             for arg in args {
@@ -920,6 +933,115 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             builtin(name, &values)
         }
     }
+}
+
+/// Errors in `expr` that do not depend on values: references to undeclared variables, locals,
+/// resources and data sources, and calls to unknown functions.
+fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
+    fn walk(e: &Expression, ctx: &EvalContext, bound: &mut Vec<String>) -> Result<()> {
+        match e {
+            Expression::Reference(parts) => {
+                let head = parts[0].as_str();
+                let name = parts.get(1).filter(|n| !n.starts_with('['));
+                if bound.iter().any(|b| b == head) || ctx.bindings.contains_key(head) {
+                    return Ok(());
+                }
+                match (head, name) {
+                    ("var", Some(n)) => {
+                        if !ctx.var_defaults.contains_key(n) && !ctx.scope.variables.contains(n) {
+                            bail!("reference to undeclared variable `var.{}`", n);
+                        }
+                    }
+                    ("local", Some(n)) => {
+                        if !ctx.scope.locals.contains_key(n) {
+                            bail!("reference to undeclared local value `local.{}`", n);
+                        }
+                    }
+                    ("count" | "each" | "path" | "self" | "terraform" | "module", _) => {}
+                    ("data", _) if ctx.scope.strict => {
+                        let base = parts.get(1..3).map(|p| format!("data.{}", p.join(".")));
+                        if !base.is_some_and(|b| ctx.scope.data_sources.contains(&b)) {
+                            bail!("reference to undeclared data source `{}`", join_ref(parts));
+                        }
+                    }
+                    (_, Some(n))
+                        if ctx.scope.strict
+                            && !ctx.scope.resources.contains(&format!("{}.{}", head, n)) =>
+                    {
+                        bail!("reference to undeclared resource `{}.{}`", head, n);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Expression::FunctionCall { name, args } => {
+                if !is_builtin(name) && name != "try" && name != "can" {
+                    bail!(
+                        "call to unknown function `{}()` (not supported by oxid)",
+                        name
+                    );
+                }
+                args.iter().try_for_each(|a| walk(a, ctx, bound))
+            }
+            Expression::Literal(v) => walk_value(v, ctx, bound),
+            Expression::Template(parts) => parts.iter().try_for_each(|p| match p {
+                TemplatePart::Interpolation(e) => walk(e, ctx, bound),
+                _ => Ok(()),
+            }),
+            Expression::Conditional {
+                condition,
+                true_val,
+                false_val,
+            } => [condition, true_val, false_val]
+                .into_iter()
+                .try_for_each(|e| walk(e, ctx, bound)),
+            Expression::Index { collection, key } => {
+                walk(collection, ctx, bound)?;
+                walk(key, ctx, bound)
+            }
+            Expression::GetAttr { object, .. } => walk(object, ctx, bound),
+            Expression::BinaryOp { left, right, .. } => {
+                walk(left, ctx, bound)?;
+                walk(right, ctx, bound)
+            }
+            Expression::UnaryOp { operand, .. } => walk(operand, ctx, bound),
+            Expression::Splat { source, .. } => walk(source, ctx, bound),
+            Expression::ForExpr {
+                collection,
+                key_var,
+                val_var,
+                key_expr,
+                value_expr,
+                condition,
+                ..
+            } => {
+                walk(collection, ctx, bound)?;
+                let depth = bound.len();
+                bound.extend(key_var.iter().cloned());
+                bound.push(val_var.clone());
+                let result = [Some(value_expr), key_expr.as_ref(), condition.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(|e| walk(e, ctx, bound));
+                bound.truncate(depth);
+                result
+            }
+        }
+    }
+    fn walk_value(v: &Value, ctx: &EvalContext, bound: &mut Vec<String>) -> Result<()> {
+        match v {
+            Value::Expr(e) => walk(e, ctx, bound),
+            Value::List(items) => items.iter().try_for_each(|i| walk_value(i, ctx, bound)),
+            Value::Map(entries) => entries.iter().try_for_each(|(k, i)| {
+                if is_template(k) {
+                    walk(&crate::hcl::parser::parse_template(k)?, ctx, bound)?;
+                }
+                walk_value(i, ctx, bound)
+            }),
+            _ => Ok(()),
+        }
+    }
+    walk(expr, ctx, &mut Vec::new())
 }
 
 const BUILTINS: &[&str] = &[
@@ -1337,18 +1459,214 @@ fn cidrhost_impl(prefix: &str, hostnum: u32) -> Result<Json> {
 }
 
 /// Build a map of variable name -> value from workspace variables (defaults, after
-/// .tfvars and TF_VAR_* overrides). Variables without a value are absent.
+/// .tfvars and TF_VAR_* overrides), converted to their `type` and checked against
+/// `nullable` and their `validation` rules. Variables without a value are absent.
 pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<String, Json>> {
     let empty_ctx = EvalContext::plan_only(HashMap::new());
     let mut defaults = HashMap::new();
     for var in &workspace.variables {
         if let Some(ref default) = var.default {
-            let value = eval_expression(default, &empty_ctx)
+            let mut value = eval_expression(default, &empty_ctx)
                 .with_context(|| format!("in value of variable `{}`", var.name))?;
+            if let Some(ref ty) = var.var_type {
+                value = convert_to_type(value, &parse_type(ty)?, "").with_context(|| {
+                    format!("Invalid value for variable `{}` (type {})", var.name, ty)
+                })?;
+            }
+            if value.is_null() && !var.nullable {
+                bail!(
+                    "Invalid value for variable `{}`: it must not be null (nullable = false)",
+                    var.name
+                );
+            }
             defaults.insert(var.name.clone(), value);
         }
     }
+    // Validation rules, once every value is known
+    let ctx = EvalContext::for_workspace(workspace, defaults.clone(), Arc::new(DashMap::new()));
+    for var in workspace
+        .variables
+        .iter()
+        .filter(|v| defaults.contains_key(&v.name))
+    {
+        for rule in &var.validation {
+            let ok = eval_expression(&rule.condition, &ctx)
+                .with_context(|| format!("in validation condition of variable `{}`", var.name))?;
+            if contains_unknown(&ok) {
+                bail!(
+                    "validation condition of variable `{}` depends on values not known until apply",
+                    var.name
+                );
+            }
+            if !to_bool(&ok)
+                .with_context(|| format!("validation condition of variable `{}`", var.name))?
+            {
+                bail!(
+                    "Invalid value for variable `{}`: {}",
+                    var.name,
+                    rule.error_message
+                );
+            }
+        }
+    }
     Ok(defaults)
+}
+
+/// A variable's `type` (as written, e.g. `list(object({ a = string }))`) as an HCL expression.
+fn parse_type(ty: &str) -> Result<hcl::Expression> {
+    let body: hcl::Body =
+        hcl::from_str(&format!("t = {ty}")).with_context(|| format!("invalid type `{ty}`"))?;
+    Ok(body
+        .attributes()
+        .next()
+        .with_context(|| format!("invalid type `{ty}`"))?
+        .expr()
+        .clone())
+}
+
+/// Convert a variable value to its type constraint, as Terraform does: strings, numbers and
+/// bools convert to each other where the value allows, collections convert their elements,
+/// objects take the declared attributes (missing `optional(...)` ones get their default or
+/// null). Anything else is an error naming the path (`[0].port`).
+fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
+    use hcl::Expression as E;
+    if v.is_null() {
+        return Ok(v);
+    }
+    let at = |what: &str| match path {
+        "" => anyhow!("{what} is required"),
+        p => anyhow!("{p}: {what} is required"),
+    };
+    let simple = match ty {
+        E::Variable(name) => Some(name.as_str()),
+        E::String(name) => Some(name.as_str()),
+        _ => None,
+    };
+    if let Some(name) = simple {
+        return match name {
+            "any" => Ok(v),
+            "string" => match v {
+                Json::String(_) => Ok(v),
+                Json::Number(n) => Ok(Json::String(n.to_string())),
+                Json::Bool(b) => Ok(Json::String(b.to_string())),
+                _ => Err(at("a string")),
+            },
+            "number" => match &v {
+                Json::Number(_) => Ok(v),
+                Json::String(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map_or_else(|| Err(at("a number")), number_json),
+                _ => Err(at("a number")),
+            },
+            "bool" => match v.as_str() {
+                Some("true") => Ok(Json::Bool(true)),
+                Some("false") => Ok(Json::Bool(false)),
+                _ if v.is_boolean() => Ok(v),
+                _ => Err(at("a bool")),
+            },
+            // Legacy bare collection types: of any element type
+            "list" | "set" | "map" => {
+                convert_to_type(v, &parse_type(&format!("{name}(any)"))?, path)
+            }
+            other => bail!("unknown type `{other}`"),
+        };
+    }
+    let E::FuncCall(f) = ty else {
+        bail!("invalid type constraint `{ty}`");
+    };
+    let kind = f.name.name.as_str();
+    let arg = match f.args.as_slice() {
+        [a] => a,
+        _ => bail!("invalid type constraint `{ty}`"),
+    };
+    let item = |i: &dyn std::fmt::Display| match path {
+        "" => format!("[{i}]"),
+        p => format!("{p}[{i}]"),
+    };
+    Ok(match (kind, v) {
+        ("list" | "set", Json::Array(items)) => {
+            let items = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| convert_to_type(x, arg, &item(&i)))
+                .collect::<Result<Vec<_>>>()?;
+            Json::Array(if kind == "set" { dedupe(&items) } else { items })
+        }
+        ("list" | "set", _) => return Err(at(&format!("a {kind}"))),
+        ("map", Json::Object(m)) => Json::Object(
+            m.into_iter()
+                .map(|(k, x)| {
+                    let p = item(&format!("\"{k}\""));
+                    Ok((k, convert_to_type(x, arg, &p)?))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        ("map", _) => return Err(at("a map")),
+        ("tuple", Json::Array(items)) => {
+            let E::Array(types) = arg else {
+                bail!("invalid type constraint `{ty}`");
+            };
+            if items.len() != types.len() {
+                return Err(at(&format!("a tuple of {} elements", types.len())));
+            }
+            Json::Array(
+                items
+                    .into_iter()
+                    .zip(types)
+                    .enumerate()
+                    .map(|(i, (x, t))| convert_to_type(x, t, &item(&i)))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        ("tuple", _) => return Err(at("a tuple")),
+        ("object", Json::Object(mut m)) => {
+            let E::Object(attrs) = arg else {
+                bail!("invalid type constraint `{ty}`");
+            };
+            let mut out = serde_json::Map::new();
+            for (key, attr_ty) in attrs.iter() {
+                let name = match key {
+                    hcl::ObjectKey::Identifier(id) => id.to_string(),
+                    hcl::ObjectKey::Expression(E::String(s)) => s.clone(),
+                    hcl::ObjectKey::Expression(E::Variable(v)) => v.to_string(),
+                    other => bail!("invalid attribute name `{other:?}` in type `{ty}`"),
+                };
+                let p = match path {
+                    "" => name.clone(),
+                    p => format!("{p}.{name}"),
+                };
+                // optional(type) / optional(type, default)
+                let (attr_ty, default, optional) = match attr_ty {
+                    E::FuncCall(o) if o.name.name.as_str() == "optional" => match o.args.as_slice()
+                    {
+                        [t] => (t, None, true),
+                        [t, d] => (t, Some(d), true),
+                        _ => bail!("invalid `optional` in type `{ty}`"),
+                    },
+                    t => (t, None, false),
+                };
+                let value = match m.remove(&name) {
+                    Some(x) if !x.is_null() => x,
+                    _ if optional => match default {
+                        Some(d) => {
+                            let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
+                            eval_expression(&d, &EvalContext::plan_only(HashMap::new()))?
+                        }
+                        None => Json::Null,
+                    },
+                    Some(x) => x,
+                    None => bail!("{p}: attribute is required"),
+                };
+                out.insert(name, convert_to_type(value, attr_ty, &p)?);
+            }
+            Json::Object(out)
+        }
+        ("object", _) => return Err(at("an object")),
+        _ => bail!("unsupported type constraint `{ty}`"),
+    })
 }
 
 /// Evaluate every local once (unknowns allowed) so cycles and bad references

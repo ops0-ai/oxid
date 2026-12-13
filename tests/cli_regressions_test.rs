@@ -346,3 +346,477 @@ resource "time_sleep" "second" {
         "an interrupted run is not a success"
     );
 }
+
+/// Resources in state that the configuration no longer declares are destroyed: a lowered
+/// `count`, a removed block (whose `prevent_destroy` went with it, as in Terraform) and a
+/// resource whose provider nothing configured uses any more (started from the provider in state).
+#[test]
+fn orphaned_resources_are_planned_and_destroyed() {
+    let config = |body: &str| {
+        format!(
+            r#"
+terraform {{
+  required_providers {{
+    null   = {{ source = "hashicorp/null", version = "3.2.4" }}
+    random = {{ source = "hashicorp/random", version = "3.7.2" }}
+  }}
+}}
+{body}
+"#
+        )
+    };
+    let dir = project(&config(
+        r#"
+resource "null_resource" "n" { count = 3 }
+resource "null_resource" "kept" {}
+resource "null_resource" "gone" {
+  lifecycle { prevent_destroy = true }
+}
+resource "random_pet" "p" {}
+"#,
+    ));
+    let write = |body: &str| std::fs::write(dir.path().join("main.tf"), config(body)).unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(state_addresses(dir.path()).len(), 6);
+
+    // count 3 -> 1
+    write(
+        r#"
+resource "null_resource" "n" { count = 1 }
+resource "null_resource" "kept" {}
+resource "null_resource" "gone" {
+  lifecycle { prevent_destroy = true }
+}
+resource "random_pet" "p" {}
+"#,
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("0 to add, 0 to change, 2 to destroy"),
+        "{plan}"
+    );
+    assert!(plan.contains("null_resource.n[2]"), "{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("0 added, 0 changed, 2 destroyed"), "{apply}");
+    assert_eq!(
+        state_addresses(dir.path()),
+        [
+            "null_resource.gone",
+            "null_resource.kept",
+            "null_resource.n[0]",
+            "random_pet.p"
+        ]
+    );
+
+    // Blocks removed; the random provider is not even required any more (it is still in
+    // the lock file, so the one recorded in state may run).
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{NULL_ONLY}\nresource \"null_resource\" \"n\" {{ count = 1 }}\nresource \"null_resource\" \"kept\" {{}}\n"),
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("2 to destroy"), "{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("2 destroyed"), "{apply}");
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.kept", "null_resource.n[0]"]
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+
+    // A state row naming a provider nothing trusts is refused, not downloaded and run.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+             provider_source, attributes_json, created_at, updated_at, version)
+         SELECT 'x', id, 'evil_thing', 'x', 'evil_thing.x', 'created', 'evil.example.com/e/evil',
+             '{\"id\":\"1\"}', '', '', 1000 FROM workspaces",
+        [],
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["plan"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("neither in `required_providers`"),
+        "{}",
+        text(&o)
+    );
+    conn.execute("DELETE FROM resources WHERE address = 'evil_thing.x'", [])
+        .unwrap();
+
+    // A full destroy includes what is only in state.
+    write("resource \"null_resource\" \"kept\" {}\n");
+    let out = ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(out.contains("2 destroyed"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+}
+
+/// An apply waiting at its prompt must not go on once another run has replaced a resource it
+/// is about to change, even when the new row ends up with the same version number.
+fn stale_plan_after_concurrent_replace(force_same_version: bool) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{
+  type    = string
+  default = "one"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ v = var.v }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let object = || {
+        query(dir.path(), "SELECT attributes_json FROM resources")[0]["attributes_json"].to_string()
+    };
+    let planned_version = query(dir.path(), "SELECT version FROM resources")[0]["version"]
+        .as_i64()
+        .unwrap();
+
+    let mut r1 = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply"])
+        .env("NO_COLOR", "1")
+        .env("TF_VAR_v", "two")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = r1.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("Do you want to perform these actions") {
+                tx.send(()).unwrap();
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("first apply never prompted");
+
+    // R2 replaces the resource (destroy, then create) while R1 waits at its prompt.
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_v", "three")],
+    ));
+    let replaced = object();
+    if force_same_version {
+        let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+        conn.execute("UPDATE resources SET version = ?1", [planned_version])
+            .unwrap();
+    }
+
+    r1.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let status = r1.wait().unwrap();
+    let mut err = String::new();
+    r1.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let out = reader.join().unwrap() + &err;
+    assert!(!status.success(), "the stale plan was applied:\n{out}");
+    assert!(
+        out.contains("changed in state after this plan was made"),
+        "{out}"
+    );
+    assert_eq!(object(), replaced, "R2's object must be left alone");
+}
+
+#[test]
+fn stale_plan_is_refused_after_a_concurrent_replace() {
+    stale_plan_after_concurrent_replace(false);
+}
+
+#[test]
+fn stale_plan_is_refused_when_the_replaced_object_reuses_the_version() {
+    stale_plan_after_concurrent_replace(true);
+}
+
+/// A run that lost its locks (another run wrote the resource meanwhile) must not overwrite
+/// that write when its in-flight operation finishes.
+#[test]
+fn apply_does_not_overwrite_a_row_written_after_it_started() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+resource "time_sleep" "a" { create_duration = "4s" }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply", "--auto-approve"])
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("time_sleep.a: Creating") {
+                tx.send(()).unwrap();
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("apply never started time_sleep.a");
+    // Another run, after this one's locks were lost, saved its own object at the address.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+             attributes_json, created_at, updated_at, version)
+         SELECT 'other', id, 'time_sleep', 'a', 'time_sleep.a', 'created', '{\"id\":\"other\"}',
+             '', '', 1000 FROM workspaces",
+        [],
+    )
+    .unwrap();
+    let status = child.wait().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let out = reader.join().unwrap() + &err;
+    assert!(!status.success(), "{out}");
+    assert!(out.contains("changed concurrently"), "{out}");
+    let rows = query(dir.path(), "SELECT attributes_json FROM resources");
+    assert_eq!(
+        rows[0]["attributes_json"],
+        serde_json::json!({"id": "other"})
+    );
+}
+
+/// Outputs removed from the configuration are removed from state.
+#[test]
+fn removed_outputs_are_removed_from_state() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\noutput \"keep\" {{ value = 1 }}\noutput \"gone\" {{ value = 2 }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let names = |dir: &Path| -> Vec<String> {
+        query(
+            dir,
+            "SELECT output_name FROM resource_outputs ORDER BY output_name",
+        )
+        .iter()
+        .map(|r| r["output_name"].as_str().unwrap().to_string())
+        .collect()
+    };
+    assert_eq!(names(dir.path()), ["gone", "keep"]);
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\noutput \"keep\" {{ value = 1 }}\n"
+        ),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(names(dir.path()), ["keep"]);
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(names(dir.path()).is_empty());
+}
+
+/// `lifecycle.ignore_changes` naming an attribute the resource does not have is an error.
+#[test]
+fn ignore_changes_must_name_schema_attributes() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{\n  lifecycle {{ ignore_changes = [trigers] }}\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("ignore_changes refers to `trigers`"),
+        "{}",
+        text(&o)
+    );
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{NULL_ONLY}\nresource \"null_resource\" \"a\" {{\n  lifecycle {{ ignore_changes = [triggers] }}\n}}\n"),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["plan"]));
+}
+
+/// `state mv` updates the name and index of the moved row and refuses another type.
+#[test]
+fn state_mv_updates_name_and_index() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\nresource \"null_resource\" \"c\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    ok(oxid(
+        dir.path(),
+        &["state", "mv", "null_resource.a", "null_resource.b[\"k\"]"],
+    ));
+    let rows = query(
+        dir.path(),
+        "SELECT address, resource_type, resource_name, index_key FROM resources ORDER BY address",
+    );
+    assert_eq!(
+        rows[0],
+        serde_json::json!({"address": "null_resource.b[\"k\"]", "resource_type": "null_resource",
+            "resource_name": "b", "index_key": "k"})
+    );
+    let o = oxid(
+        dir.path(),
+        &["state", "mv", "null_resource.c", "random_pet.c"],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("resource types differ"), "{}", text(&o));
+    assert_eq!(rows.len(), 2);
+}
+
+/// `plan -out` writes an owner-only file without sensitive values, and the help text does not
+/// promise that apply can use it.
+#[cfg(unix)]
+#[test]
+fn saved_plans_are_private_and_hold_no_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "secret" {{
+  type      = string
+  sensitive = true
+  default   = "s3cr3t-value-123"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ s = var.secret }}
+}}
+output "o" {{
+  value     = var.secret
+  sensitive = true
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
+    let file = dir.path().join("p.json");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("s3cr3t-value-123"), "{saved}");
+    let shown = ok(oxid(dir.path(), &["show", "p.json"]));
+    assert!(shown.contains("null_resource.a"), "{shown}");
+
+    let help = ok(oxid(dir.path(), &["plan", "--help"]));
+    assert!(!help.contains("or `oxid apply`"), "{help}");
+}
+
+/// `TF_VAR_*` values of a collection type are parsed as HCL, then converted to the type.
+#[test]
+fn tf_var_values_follow_the_variable_type() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nvariable \"ids\" {{ type = list(number) }}\nresource \"null_resource\" \"a\" {{}}\noutput \"o\" {{ value = var.ids }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid_env(
+        dir.path(),
+        &["plan"],
+        &[("TF_VAR_ids", "[\"1\", 2]")],
+    ));
+    assert!(plan.contains("+ o = [\n    1,\n    2,\n  ]"), "{plan}");
+    let o = oxid_env(dir.path(), &["plan"], &[("TF_VAR_ids", "[\"x\"]")]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("a number is required"), "{}", text(&o));
+}
+
+/// A provider named `null` keeps its alias: `provider = null.west` is `hashicorp/null`.
+#[test]
+fn aliased_null_provider_resolves() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nprovider \"null\" {{\n  alias = \"west\"\n}}\nresource \"null_resource\" \"a\" {{\n  provider = null.west\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("1 to add"), "{plan}");
+}
+
+/// Outputs are masked when they show something sensitive, not when they share a value with
+/// an attribute that was masked only because it also shows a sensitive variable.
+#[test]
+fn output_masking_follows_sensitivity() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "secret" {
+  type      = string
+  sensitive = true
+  default   = "s3cr3t-value-123"
+}
+resource "random_pet" "p" {}
+resource "random_password" "pw" { length = 12 }
+resource "null_resource" "a" {
+  triggers = { s = var.secret, pet = random_pet.p.id }
+}
+output "pet" { value = random_pet.p.id }
+output "pw" { value = random_password.pw.result }
+output "derived" { value = "x-${var.secret}" }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let rows = query(
+        dir.path(),
+        "SELECT output_name, sensitive FROM resource_outputs ORDER BY output_name",
+    );
+    let sensitive: Vec<(String, bool)> = rows
+        .iter()
+        .map(|r| {
+            let s = &r["sensitive"];
+            (
+                r["output_name"].as_str().unwrap().to_string(),
+                s.as_bool().unwrap_or(s.as_i64() == Some(1)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sensitive,
+        [
+            ("derived".to_string(), true),
+            ("pet".to_string(), false),
+            ("pw".to_string(), true)
+        ],
+        "{apply}"
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(!plan.contains("s3cr3t-value-123"), "{plan}");
+}

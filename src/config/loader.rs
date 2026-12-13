@@ -31,7 +31,15 @@ pub fn detect_mode(path: &Path) -> ConfigMode {
 /// - If .yaml/.yml files exist → YAML mode (parse YAML into WorkspaceConfig)
 /// - If both exist → merge both (HCL resources + YAML orchestration)
 pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
-    let workspace = load_any(path)?;
+    let mut workspace = load_any(path)?;
+    let dir = match path.is_file() {
+        true => path.parent().unwrap_or(Path::new(".")),
+        false => path,
+    };
+    workspace.root_dir = match dir.as_os_str().is_empty() {
+        true => ".".to_string(),
+        false => dir.to_string_lossy().into_owned(),
+    };
     // Nothing runs module contents yet: refuse instead of silently planning without them.
     if let Some(m) = workspace.modules.first() {
         anyhow::bail!(

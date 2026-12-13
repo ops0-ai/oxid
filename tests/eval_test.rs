@@ -437,15 +437,20 @@ fn determine_action_cases() {
 #[test]
 fn try_and_can_catch_errors() {
     let ws = parse(
-        r#"resource "a_b" "x" {
-  t = try(var.nope, "fallback")
-  c = can(var.nope)
+        r#"variable "m" {
+  default = { a = 1 }
+}
+resource "a_b" "x" {
+  t = try(var.m["nope"], "fallback")
+  c = can(var.m.nope)
+  f = try([for k, v in var.m : v + 1], 0)
 }"#,
     )
     .unwrap();
     let v = eval_attrs(&ws, &[]).unwrap();
     assert_eq!(v["t"], json!("fallback"));
     assert_eq!(v["c"], json!(false));
+    assert_eq!(v["f"], json!([2]));
     // eval_expression is usable directly too
     let ws2 = parse(r#"output "o" { value = format("%s-%d", "a", 3) }"#).unwrap();
     assert_eq!(
@@ -580,4 +585,224 @@ fn template_escapes_and_heredocs() {
     assert_eq!(v["q"], json!("a\"b\nv"));
     assert_eq!(v["h"], json!("line v\n"));
     assert_eq!(v["o"], json!({"k": "p\"v"}));
+}
+
+#[test]
+fn try_and_can_do_not_hide_configuration_mistakes() {
+    for (expr, needle) in [
+        ("try(var.nope, 1)", "undeclared variable `var.nope`"),
+        ("can(var.nope)", "undeclared variable `var.nope`"),
+        ("can(local.nope)", "undeclared local value `local.nope`"),
+        ("try(nofunc(1), 1)", "unknown function `nofunc()`"),
+        ("can(c_d.nope.id)", "undeclared resource `c_d.nope`"),
+        ("try(data.c_d.nope.id, 1)", "undeclared data source"),
+        ("try([for v in [1] : v + var.nope], 1)", "var.nope"),
+        ("try(\"${var.nope}-x\", 1)", "var.nope"),
+    ] {
+        let ws = parse(&format!("resource \"a_b\" \"x\" {{\n  v = {expr}\n}}\n")).unwrap();
+        let e = err_of(eval_attrs(&ws, &[]));
+        assert!(e.contains(needle), "{expr}: {e}");
+    }
+}
+
+fn var_values(src: &str) -> anyhow::Result<HashMap<String, Value>> {
+    build_variable_defaults(&parse(src)?)
+}
+
+#[test]
+fn variable_types_are_enforced_and_converted() {
+    let v = var_values(
+        r#"
+variable "n" {
+  type    = number
+  default = "5"
+}
+variable "s" {
+  type    = string
+  default = 7
+}
+variable "b" {
+  type    = bool
+  default = "true"
+}
+variable "l" {
+  type    = list(number)
+  default = ["1", 2]
+}
+variable "st" {
+  type    = set(string)
+  default = ["a", "a", 1]
+}
+variable "m" {
+  type    = map(string)
+  default = { a = 1 }
+}
+variable "o" {
+  type    = object({ name = string, port = optional(number, 80), tag = optional(string) })
+  default = { name = "x", extra = 1 }
+}
+variable "t" {
+  type    = tuple([string, number])
+  default = [1, "2"]
+}
+variable "a" {
+  type    = any
+  default = { k = [1] }
+}
+variable "unset" {
+  type = number
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(v["n"], json!(5));
+    assert_eq!(v["s"], json!("7"));
+    assert_eq!(v["b"], json!(true));
+    assert_eq!(v["l"], json!([1, 2]));
+    assert_eq!(v["st"], json!(["a", "1"]));
+    assert_eq!(v["m"], json!({"a": "1"}));
+    assert_eq!(v["o"], json!({"name": "x", "port": 80, "tag": null}));
+    assert_eq!(v["t"], json!(["1", 2]));
+    assert_eq!(v["a"], json!({"k": [1]}));
+    assert!(!v.contains_key("unset"));
+
+    for (ty, value, needle) in [
+        ("number", "\"abc\"", "a number is required"),
+        ("bool", "1", "a bool is required"),
+        ("string", "[1]", "a string is required"),
+        ("list(string)", "{ a = 1 }", "a list is required"),
+        (
+            "map(number)",
+            "{ a = \"x\" }",
+            "[\"a\"]: a number is required",
+        ),
+        (
+            "object({ name = string })",
+            "{ other = 1 }",
+            "name: attribute is required",
+        ),
+        (
+            "list(object({ port = number }))",
+            "[{ port = \"x\" }]",
+            "[0].port: a number is required",
+        ),
+        (
+            "tuple([string])",
+            "[\"a\", \"b\"]",
+            "a tuple of 1 elements is required",
+        ),
+    ] {
+        let e = err_of(var_values(&format!(
+            "variable \"v\" {{\n  type    = {ty}\n  default = {value}\n}}\n"
+        )));
+        assert!(e.contains("Invalid value for variable `v`"), "{ty}: {e}");
+        assert!(e.contains(needle), "{ty}: {e}");
+    }
+}
+
+#[test]
+fn nullable_false_refuses_null() {
+    let src = |nullable: &str| {
+        format!("variable \"v\" {{\n  type     = string\n  nullable = {nullable}\n  default  = null\n}}\n")
+    };
+    assert_eq!(var_values(&src("true")).unwrap()["v"], Value::Null);
+    let e = err_of(var_values(&src("false")));
+    assert!(e.contains("must not be null"), "{e}");
+}
+
+#[test]
+fn variable_validation_rules_are_enforced() {
+    let src = |n: i32| {
+        format!(
+            r#"variable "n" {{
+  type    = number
+  default = {n}
+  validation {{
+    condition     = var.n > 3
+    error_message = "n must be greater than 3."
+  }}
+  validation {{
+    condition     = var.n < 10
+    error_message = "n must be less than 10."
+  }}
+}}"#
+        )
+    };
+    assert_eq!(var_values(&src(5)).unwrap()["n"], json!(5));
+    let e = err_of(var_values(&src(2)));
+    assert!(e.contains("n must be greater than 3."), "{e}");
+    let e = err_of(var_values(&src(12)));
+    assert!(e.contains("n must be less than 10."), "{e}");
+    // A condition that is not a bool, or names something undeclared, is an error too.
+    let e = err_of(var_values(
+        "variable \"n\" {\n  default = 1\n  validation {\n    condition = var.other\n    error_message = \"x\"\n  }\n}\n",
+    ));
+    assert!(e.contains("var.other"), "{e}");
+}
+
+#[test]
+fn depends_on_must_name_declared_resources() {
+    let dag = |src: &str| {
+        let ws = parse(src).unwrap();
+        build_resource_dag(&ws, &HashMap::new(), &build_variable_defaults(&ws).unwrap()).map(|_| ())
+    };
+    let e = err_of(dag(
+        "resource \"a_b\" \"x\" {\n  depends_on = [a_b.missing]\n}\n",
+    ));
+    assert!(e.contains("depends_on refers to `a_b.missing`"), "{e}");
+    let e = err_of(dag(
+        "resource \"a_b\" \"x\" {}\noutput \"o\" {\n  value = 1\n  depends_on = [data.c_d.nope]\n}\n",
+    ));
+    assert!(e.contains("data.c_d.nope"), "{e}");
+    // Declared ones are fine, also with no instances (count = 0) or an index.
+    dag(r#"resource "a_b" "zero" {
+  count = 0
+}
+data "c_d" "y" {}
+resource "a_b" "x" {
+  depends_on = [a_b.zero, a_b.zero[0], data.c_d.y]
+}"#)
+    .unwrap();
+}
+
+#[test]
+fn path_module_and_root_are_the_config_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("infra");
+    std::fs::create_dir(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("main.tf"),
+        "output \"m\" { value = path.module }\noutput \"r\" { value = \"${path.root}/x\" }\n",
+    )
+    .unwrap();
+    let ws = oxid::config::loader::load_workspace(&cfg).unwrap();
+    let c = ctx(&ws, &[]);
+    let want = cfg.to_string_lossy().to_string();
+    assert_eq!(
+        eval_expression(&ws.outputs[0].value, &c).unwrap(),
+        json!(want)
+    );
+    assert_eq!(
+        eval_expression(&ws.outputs[1].value, &c).unwrap(),
+        json!(format!("{want}/x"))
+    );
+}
+
+#[test]
+fn provider_named_null_keeps_its_alias() {
+    let ws = parse(
+        r#"provider "null" {
+  alias = "west"
+}
+resource "null_resource" "a" {
+  provider   = null.west
+  depends_on = []
+}"#,
+    )
+    .unwrap();
+    assert_eq!(ws.resources[0].provider_ref.as_deref(), Some("null.west"));
+    assert_eq!(
+        oxid::dag::resource_graph::resolve_provider_source(&ws.resources[0], &HashMap::new()),
+        "hashicorp/null.west"
+    );
 }
