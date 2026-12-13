@@ -105,3 +105,8 @@ tokio-test = "0.4"
 assert_cmd = "2"
 predicates = "3"
 rand = "0.8"
+
+# hcl-primitives 0.1.11 clamps whole-number floats beyond i64 (1e20) to i64::MAX; see the
+# "oxid patch" comment in vendor/hcl-primitives/src/number.rs.
+[patch.crates-io]
+hcl-primitives = { path = "vendor/hcl-primitives" }

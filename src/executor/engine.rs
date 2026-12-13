@@ -298,8 +298,10 @@ impl ResourceEngine {
                 .refuse_sensitive_for_each()?;
         }
 
-        let (graph, node_map) =
-            resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+        let (graph, node_map) = match destroy {
+            true => resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?,
+            false => resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?,
+        };
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Build target filter: targeted resources + all transitive dependencies
@@ -1218,6 +1220,10 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
+                        // Not in the plan: left out by `-target`
+                        if !changed_addresses.contains_key(address) {
+                            return Ok(None);
+                        }
                         let eval_ctx = EvalContext::with_states(
                             var_defaults.clone(),
                             Arc::clone(&resource_states),
@@ -1331,7 +1337,7 @@ impl ResourceEngine {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
-            resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+            resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Current state, for prevent_destroy and for evaluating configs that
@@ -1666,16 +1672,13 @@ impl NodePlanner {
             return Ok(None);
         }
         // A data source depending on pending changes is read during apply, as in OpenTofu
-        // (dependencies plan first, so their changes are in).
+        // (dependencies plan first, so their changes are in). A data source read during
+        // apply is not one: what depends on it waits only for values it needs (unknown).
         let pending = self.data_deps.get(&idx).is_some_and(|deps| {
             let changes = lock(&self.changes);
             deps.iter()
                 .filter_map(|d| changes.get(d))
-                .any(|c| match c.action {
-                    ResourceAction::NoOp => false,
-                    ResourceAction::Read => c.planned_state.is_none(),
-                    _ => true,
-                })
+                .any(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
         });
         match self.plan_node(&node, pending).await {
             Ok(change) => {
@@ -2790,7 +2793,9 @@ pub fn coerce_value_to_cty_type(
         // Scalar types: "string", "number", "bool"
         serde_json::Value::String(expected) => match expected.as_str() {
             "string" => match &value {
-                serde_json::Value::Number(n) => serde_json::Value::String(n.to_string()),
+                serde_json::Value::Number(n) => {
+                    serde_json::Value::String(crate::executor::eval::number_string(n))
+                }
                 serde_json::Value::Bool(b) => serde_json::Value::String(b.to_string()),
                 _ => value,
             },
@@ -3249,7 +3254,7 @@ pub fn destroy_addresses(
     in_state: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>> {
     let var_defaults = build_variable_defaults(workspace)?;
-    let (graph, _) = resource_graph::build_resource_dag(
+    let (graph, _) = resource_graph::build_destroy_dag(
         workspace,
         &build_provider_map(workspace),
         &var_defaults,

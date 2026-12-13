@@ -86,6 +86,24 @@ pub fn build_resource_dag(
     provider_map: &HashMap<String, String>,
     var_defaults: &HashMap<String, serde_json::Value>,
 ) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
+    build_dag(workspace, provider_map, var_defaults, false)
+}
+
+/// [`build_resource_dag`] for a destroy, which a sensitive `for_each` does not block.
+pub fn build_destroy_dag(
+    workspace: &WorkspaceConfig,
+    provider_map: &HashMap<String, String>,
+    var_defaults: &HashMap<String, serde_json::Value>,
+) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
+    build_dag(workspace, provider_map, var_defaults, true)
+}
+
+fn build_dag(
+    workspace: &WorkspaceConfig,
+    provider_map: &HashMap<String, String>,
+    var_defaults: &HashMap<String, serde_json::Value>,
+    destroy: bool,
+) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
     let mut graph = DiGraph::new();
     let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
     // Maps base_address -> Vec<NodeIndex> for expanded resources
@@ -93,8 +111,10 @@ pub fn build_resource_dag(
     // Splats over resources without instances are known (empty), as in OpenTofu.
     let empty = statically_empty(workspace, var_defaults);
     // Before expanding, so a key made from a secret shows nowhere (`graph`, `import`, ...).
-    crate::executor::marks::Marks::new(workspace, HashMap::new(), var_defaults, &empty)
-        .refuse_sensitive_for_each()?;
+    if !destroy {
+        crate::executor::marks::Marks::new(workspace, HashMap::new(), var_defaults, &empty)
+            .refuse_sensitive_for_each()?;
+    }
     let eval_ctx = EvalContext::plan_only(var_defaults.clone()).with_scope(std::sync::Arc::new(
         EvalScope::from_workspace(workspace).with_empty(&empty),
     ));

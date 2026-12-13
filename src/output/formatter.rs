@@ -431,7 +431,7 @@ fn format_value(value: &serde_json::Value, sign: char) -> String {
         serde_json::Value::String(s) => quote(s),
         serde_json::Value::Null => "null".dimmed().to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Number(n) => crate::executor::eval::number_string(n),
         serde_json::Value::Array(arr) => {
             if arr.is_empty() {
                 "[]".to_string()
@@ -587,6 +587,7 @@ fn render(v: &serde_json::Value, sign: char, depth: usize) -> String {
                 .collect();
             format!("{{\n{items}{close}}}")
         }
+        Json::Number(n) => crate::executor::eval::number_string(n),
         v => v.to_string(),
     }
 }
@@ -616,6 +617,7 @@ fn diff(old: &serde_json::Value, new: &serde_json::Value, depth: usize) -> Strin
                     (Some(a), Some(b)) if a == b => {}
                     (Some(a), Some(b)) => lines.push(('~', key(k), diff(a, b, depth + 1))),
                     (None, Some(b)) => lines.push(('+', key(k), render(b, '+', depth + 1))),
+                    (Some(Json::Null), None) => lines.push(('-', key(k), "null".to_string())),
                     (Some(a), None) => {
                         let a = render(a, '-', depth + 1);
                         lines.push(('-', key(k), format!("{a} -> null")));
@@ -686,7 +688,7 @@ pub fn format_output_value(value: &serde_json::Value, indent: usize) -> String {
         serde_json::Value::String(s) => quote(s),
         serde_json::Value::Null => "null".to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Number(n) => crate::executor::eval::number_string(n),
         serde_json::Value::Array(arr) => {
             if arr.is_empty() {
                 return "[]".to_string();
