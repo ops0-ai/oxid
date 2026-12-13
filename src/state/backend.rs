@@ -84,7 +84,8 @@ pub trait StateBackend: Send + Sync {
     async fn release_lock(&self, lock_id: &str) -> Result<()>;
 
     /// Force-unlock a resource address (admin operation).
-    async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<()>;
+    /// Whether there was a lock to remove.
+    async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<bool>;
 
     /// Check if a resource is locked.
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>>;
@@ -239,7 +240,12 @@ pub trait StateBackend: Send + Sync {
 
     /// Execute a single read-only SQL statement against the state database.
     /// Writes and multiple statements are rejected. Returns rows as JSON values.
-    async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>>;
+    async fn query_raw(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        Ok(self.query_with_columns(sql).await?.1)
+    }
+
+    /// `query_raw`, plus the column names in SELECT order (JSON objects sort their keys).
+    async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)>;
 
     // ─── Import ─────────────────────────────────────────────────────────────
 

@@ -26,29 +26,35 @@ pub async fn execute_query(
     sql: &str,
     format: QueryFormat,
 ) -> Result<String> {
-    // Basic safety: only allow SELECT queries
+    // Basic safety: only SELECT queries (`WITH ... SELECT` too). The backends enforce
+    // read-only execution, so a data-modifying CTE still fails there.
     let trimmed = sql.trim().to_uppercase();
-    if !trimmed.starts_with("SELECT") {
+    if !trimmed.starts_with("SELECT") && !trimmed.starts_with("WITH") {
         bail!("Only SELECT queries are allowed. Use oxid commands for mutations.");
     }
 
-    let rows = backend.query_raw(sql).await?;
+    let (mut columns, rows) = backend.query_with_columns(sql).await?;
+    // A repeated name is one key in a row; show it once.
+    let mut seen = std::collections::HashSet::new();
+    columns.retain(|c| seen.insert(c.clone()));
 
     if rows.is_empty() {
-        return Ok("No results.".to_string());
+        // JSON output stays JSON for scripts.
+        return Ok(match format {
+            QueryFormat::Json => "[]",
+            _ => "No results.",
+        }
+        .to_string());
     }
 
     match format {
-        QueryFormat::Table => format_table(&rows),
-        QueryFormat::Json => format_json(&rows),
-        QueryFormat::Csv => format_csv(&rows),
+        QueryFormat::Table => format_table(&columns, &rows),
+        QueryFormat::Json => format_json(&columns, &rows),
+        QueryFormat::Csv => format_csv(&columns, &rows),
     }
 }
 
-fn format_table(rows: &[serde_json::Value]) -> Result<String> {
-    let first = rows[0].as_object().unwrap();
-    let columns: Vec<String> = first.keys().cloned().collect();
-
+fn format_table(columns: &[String], rows: &[serde_json::Value]) -> Result<String> {
     // Calculate column widths
     let mut widths: Vec<usize> = columns.iter().map(|c| c.len()).collect();
     for row in rows {
@@ -96,14 +102,24 @@ fn format_table(rows: &[serde_json::Value]) -> Result<String> {
     Ok(output)
 }
 
-fn format_json(rows: &[serde_json::Value]) -> Result<String> {
-    Ok(serde_json::to_string_pretty(rows)?)
+fn format_json(columns: &[String], rows: &[serde_json::Value]) -> Result<String> {
+    /// A row with its keys in SELECT order.
+    struct Ordered<'a>(&'a [String], &'a serde_json::Value);
+    impl serde::Serialize for Ordered<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = s.serialize_map(Some(self.0.len()))?;
+            for col in self.0 {
+                map.serialize_entry(col, self.1.get(col).unwrap_or(&serde_json::Value::Null))?;
+            }
+            map.end()
+        }
+    }
+    let ordered: Vec<_> = rows.iter().map(|r| Ordered(columns, r)).collect();
+    Ok(serde_json::to_string_pretty(&ordered)?)
 }
 
-fn format_csv(rows: &[serde_json::Value]) -> Result<String> {
-    let first = rows[0].as_object().unwrap();
-    let columns: Vec<String> = first.keys().cloned().collect();
-
+fn format_csv(columns: &[String], rows: &[serde_json::Value]) -> Result<String> {
     let mut output = String::new();
 
     // Header

@@ -312,8 +312,12 @@ fn build_dag(
                 }
             }
 
+            // Preconditions are checked with the value, so what they reference comes first.
             let refs = resolve_through_locals(
-                extract_references_from_expression(&output.value),
+                std::iter::once(&output.value)
+                    .chain(output.preconditions.iter().map(|p| &p.condition))
+                    .flat_map(extract_references_from_expression)
+                    .collect(),
                 &workspace.locals,
             );
             for ref_address in &refs {

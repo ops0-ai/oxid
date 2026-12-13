@@ -1863,6 +1863,33 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
     Ok(defaults)
 }
 
+/// Check an output's `precondition` blocks, as OpenTofu does. A condition not known yet is
+/// skipped during plan and checked at apply (`at_apply`), where it must be known.
+pub fn check_output_preconditions(
+    output: &crate::config::types::OutputConfig,
+    ctx: &EvalContext,
+    at_apply: bool,
+) -> Result<()> {
+    for rule in &output.preconditions {
+        let what = || format!("in precondition of output \"{}\"", output.name);
+        let ok = eval_expression(&rule.condition, ctx).with_context(what)?;
+        if contains_unknown(&ok) {
+            if at_apply {
+                bail!("{}: the condition is still unknown after apply", what());
+            }
+            continue;
+        }
+        if !to_bool(&ok).with_context(what)? {
+            bail!(
+                "output \"{}\": Module output value precondition failed: {}",
+                output.name,
+                rule.error_message
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A variable's `type` (as written, e.g. `list(object({ a = string }))`) as an HCL expression.
 fn parse_type(ty: &str) -> Result<hcl::Expression> {
     let body: hcl::Body =

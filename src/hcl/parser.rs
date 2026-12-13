@@ -493,17 +493,46 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
     let mut description = None;
     let mut sensitive = false;
     let mut depends_on = Vec::new();
+    let mut preconditions = Vec::new();
 
     for structure in block.body().iter() {
-        if let hcl::Structure::Attribute(attr) = structure {
-            let key: &str = &attr.key;
-            match key {
-                "value" => value = hcl_expr_to_expression(&attr.expr)?,
-                "description" => description = Some(expr_to_string(&attr.expr)),
-                "sensitive" => sensitive = expr_to_bool(&attr.expr),
-                "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
-                _ => {}
+        match structure {
+            hcl::Structure::Attribute(attr) => {
+                let key: &str = &attr.key;
+                match key {
+                    "value" => value = hcl_expr_to_expression(&attr.expr)?,
+                    "description" => description = Some(expr_to_string(&attr.expr)),
+                    "sensitive" => sensitive = expr_to_bool(&attr.expr),
+                    "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
+                    _ => {}
+                }
             }
+            hcl::Structure::Block(inner) if inner.identifier() == "precondition" => {
+                let mut condition = None;
+                let mut error_message = String::new();
+                for attr in inner.body().attributes() {
+                    match attr.key() {
+                        "condition" => condition = Some(hcl_expr_to_expression(attr.expr())?),
+                        "error_message" => error_message = expr_to_string(attr.expr()),
+                        other => bail!(
+                            "output \"{}\": unknown precondition argument `{}`",
+                            name,
+                            other
+                        ),
+                    }
+                }
+                preconditions.push(ValidationRule {
+                    condition: condition.with_context(|| {
+                        format!("output \"{}\": precondition needs a `condition`", name)
+                    })?,
+                    error_message,
+                });
+            }
+            hcl::Structure::Block(inner) => bail!(
+                "output \"{}\": `{}` blocks are not supported",
+                name,
+                inner.identifier()
+            ),
         }
     }
 
@@ -513,6 +542,7 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
         description,
         sensitive,
         depends_on,
+        preconditions,
     }))
 }
 

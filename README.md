@@ -116,7 +116,8 @@ Oxid is built for runs nobody is watching. An agent can:
 
 - install it with `curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash`
 - apply without a prompt: `oxid apply --auto-approve`
-- read machine output: `oxid plan --json`, `oxid output --json`, `oxid query --format json "SELECT ..."`
+- read machine output: `oxid plan --json`, `oxid output --json`, `oxid query --format json "SELECT ..."` (stdout holds only the JSON; progress goes to stderr)
+- branch on exit codes: `oxid plan --detailed-exitcode` and `oxid drift` exit 0 for no changes or drift, 1 for an error, 2 when there are changes or drift; a declined apply prompt exits 1
 - name itself in lock messages: set `OXID_AGENT_ID=<name>`, and a blocked run reports which agent holds the lock
 - work alongside other agents on one state: runs lock only the resources they change, and an apply whose plan went stale is refused instead of overwriting newer work
 
@@ -249,7 +250,7 @@ oxid query "SELECT address FROM resources WHERE attributes_json->'tags' = '{}'"
 oxid query "SELECT resource_type, COUNT(*) FROM resources GROUP BY resource_type"
 ```
 
-Results are JSON values: numbers (PostgreSQL `numeric` as the nearest floating-point number
+Columns keep their `SELECT` order, and `WITH ... SELECT` works. Results are JSON values: numbers (PostgreSQL `numeric` as the nearest floating-point number
 unless it is an integer), binary columns (`bytea`, SQLite blobs) as lowercase hex, timestamps as
 text. A PostgreSQL column of a type oxid cannot show is an error; cast it (`col::text`).
 
@@ -272,9 +273,11 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 oxid init                              # initialize providers and state
 oxid init -upgrade                     # allow provider versions other than the locked ones
 oxid plan                              # preview changes
+oxid plan --detailed-exitcode          # exit 2 when there are changes, 0 when none
 oxid apply                             # apply changes
 oxid destroy                           # tear down infrastructure
 oxid state list                        # list managed resources
+oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
 oxid state unlock <address>            # release a lock left by a crashed run
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
@@ -283,11 +286,13 @@ oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --why     # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
 oxid history <resource>                # resource change audit trail
-oxid drift                             # detect configuration drift
+oxid drift                             # detect drift (exit 2 when found)
 oxid sync                              # sync from Terraform remote backend
 oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
+oxid providers                         # required providers, source and locked version
+oxid workspace new|select|list|delete  # workspaces; the selected one applies to every command
 oxid validate                          # validate configuration
 ```
 

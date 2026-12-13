@@ -2081,7 +2081,7 @@ output "ml2" { value = "a\nb" }
 }
 
 /// Output changes alone are saved only once confirmed, as in OpenTofu: anything but `yes`
-/// (here: no input) writes nothing.
+/// (here: no input) writes nothing and fails with "Apply cancelled." (exit 1).
 #[test]
 fn apply_asks_before_saving_output_changes() {
     let dir = project(r#"output "v" { value = "one" }"#);
@@ -2092,7 +2092,9 @@ fn apply_asks_before_saving_output_changes() {
         r#"output "v" { value = "two" }"#,
     )
     .unwrap();
-    let apply = ok(oxid(dir.path(), &["apply"]));
+    let o = oxid(dir.path(), &["apply"]);
+    let apply = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{apply}");
     assert!(apply.contains("Apply cancelled."), "{apply}");
     assert_eq!(stored_output(dir.path(), "v"), "\"one\"");
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
@@ -2241,7 +2243,9 @@ resource "null_resource" "ok" {{
 "#
     ));
     ok(oxid(dir.path(), &["init"]));
-    ok(oxid(dir.path(), &["drift"]));
+    // Exit 2: nothing is applied yet, so drift reports the configured resource as new.
+    let o = oxid(dir.path(), &["drift"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
 }
 
 /// A provider that crashes mid-call fails the apply (OpenTofu: "Plugin did not respond")
@@ -2370,4 +2374,283 @@ resource "time_sleep" "s" { create_duration = "3s" }
         "oxid listens on TCP:\n{listening}"
     );
     assert!(status.success());
+}
+
+// ─── Docs audit regressions ─────────────────────────────────────────────────
+
+/// `oxid` with `input` on stdin.
+fn oxid_input(dir: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[track_caller]
+fn stdout_json(o: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "command failed:\n{}", text(o));
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("stdout is not JSON ({e}):\n{stdout}"))
+}
+
+/// With `--json` (`-f json`), stdout holds only the JSON document; progress goes to stderr.
+#[test]
+fn json_commands_print_only_json_on_stdout() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+resource "null_resource" "a" {{}}
+output "id" {{ value = null_resource.a.id }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let plan = oxid(dir.path(), &["plan", "--json", "--out", "p.json"]);
+    stdout_json(&plan);
+    let stderr = String::from_utf8_lossy(&plan.stderr);
+    assert!(stderr.contains("Refreshing state"), "{stderr}");
+    stdout_json(&oxid(dir.path(), &["show", "--json", "p.json"]));
+    stdout_json(&oxid(dir.path(), &["output", "--json"]));
+    stdout_json(&oxid(
+        dir.path(),
+        &["query", "SELECT address FROM resources", "-f", "json"],
+    ));
+    stdout_json(&oxid(dir.path(), &["history", "null_resource.a", "--json"]));
+}
+
+/// Output `precondition` blocks are checked, as in OpenTofu: a false one fails the plan with
+/// its error_message; one not known until apply is checked by apply.
+#[test]
+fn output_preconditions_are_checked() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{ default = 1 }}
+resource "null_resource" "a" {{}}
+output "id" {{
+  value = null_resource.a.id
+  precondition {{
+    condition     = null_resource.a.id != ""
+    error_message = "id is empty"
+  }}
+}}
+output "p" {{
+  value = var.v
+  precondition {{
+    condition     = var.v > 5
+    error_message = "v must exceed 5"
+  }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("precondition failed: v must exceed 5"), "{t}");
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_v", "6")],
+    ));
+
+    // The same in .tf.json, where top-level blocks oxid cannot run are refused.
+    let json = tempfile::tempdir().unwrap();
+    std::fs::write(
+        json.path().join("main.tf.json"),
+        r#"{"variable": {"v": {"default": 1}},
+            "output": {"p": {"value": "${var.v}",
+              "precondition": [{"condition": "${var.v > 5}", "error_message": "v must exceed 5"}]}}}"#,
+    )
+    .unwrap();
+    ok(oxid(json.path(), &["init"]));
+    let o = oxid(json.path(), &["plan"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("precondition failed: v must exceed 5"), "{t}");
+    std::fs::write(
+        json.path().join("check.tf.json"),
+        r#"{"check": {"c": {"assert": [{"condition": "${true}", "error_message": "x"}]}}}"#,
+    )
+    .unwrap();
+    let t = text(&oxid(json.path(), &["validate"]));
+    assert!(t.contains("`check` blocks are not supported yet"), "{t}");
+}
+
+/// `required_version` names Terraform/OpenTofu versions; oxid warns when it excludes the
+/// OpenTofu release it follows instead of ignoring it.
+#[test]
+fn required_version_is_reported() {
+    let dir = project("terraform {\n  required_version = \">= 99.0\"\n}\n");
+    let t = ok(oxid(dir.path(), &["validate"]));
+    assert!(t.contains("warning: required_version = \">= 99.0\""), "{t}");
+    let dir = project("terraform {\n  required_version = \">= 1.5, < 2.0\"\n}\n");
+    let t = ok(oxid(dir.path(), &["validate"]));
+    assert!(!t.contains("required_version"), "{t}");
+}
+
+/// `workspace select` applies to the commands that follow.
+#[test]
+fn selected_workspace_is_used() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    ok(oxid(dir.path(), &["workspace", "select", "dev"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let list = ok(oxid(dir.path(), &["workspace", "list"]));
+    assert!(list.contains("* dev"), "{list}");
+    assert!(ok(oxid(dir.path(), &["state", "list"])).contains("null_resource.a"));
+    let t = text(&oxid(dir.path(), &["workspace", "delete", "dev"]));
+    assert!(t.contains("active workspace"), "{t}");
+    ok(oxid(dir.path(), &["workspace", "select", "default"]));
+    assert!(!ok(oxid(dir.path(), &["state", "list"])).contains("null_resource.a"));
+    let rows = query(
+        dir.path(),
+        "SELECT w.name FROM resources r JOIN workspaces w ON w.id = r.workspace_id",
+    );
+    assert_eq!(rows, vec![serde_json::json!({"name": "dev"})]);
+}
+
+/// `drift` lists a resource deleted outside oxid once and exits 2 when it finds drift.
+#[test]
+fn drift_lists_deleted_resource_once_and_exits_2() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "2.5.2" }
+  }
+}
+resource "local_file" "f" {
+  filename = "${path.module}/f.txt"
+  content  = "x"
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let o = oxid(dir.path(), &["drift"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+    let o = oxid(dir.path(), &["drift"]);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{t}");
+    assert_eq!(t.matches("local_file.f").count(), 1, "{t}");
+    assert!(t.contains("(1 issue)"), "{t}");
+}
+
+/// `watch` reads `elapsed_seconds`, as Terraform and OpenTofu write it.
+#[test]
+fn watch_reads_elapsed_seconds() {
+    let fixture = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/watch/tofu-1.11.5-apply.jsonl"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = ok(oxid_input(dir.path(), &["watch"], &fixture));
+    assert!(t.contains("time_sleep.wait: Complete after 2.0s"), "{t}");
+}
+
+/// `-c` takes a single file as well as a directory, and a stray .yaml next to .tf files is
+/// not read.
+#[test]
+fn config_file_and_stray_yaml() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    std::fs::write(dir.path().join("docker-compose.yaml"), "services: {}\n").unwrap();
+    ok(oxid(dir.path(), &["validate"]));
+    let o = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", "main.tf", "validate"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    ok(o);
+}
+
+/// `state unlock` says when there was no lock; `state list --filter` takes a bare type and
+/// refuses filters it does not know.
+#[test]
+fn state_unlock_and_list_filter() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let t = ok(oxid(dir.path(), &["state", "unlock", "null_resource.a"]));
+    assert!(t.contains("No lock on null_resource.a"), "{t}");
+    assert!(!t.contains("Released"), "{t}");
+    for f in ["null_resource", "type=null_resource"] {
+        let t = ok(oxid(dir.path(), &["state", "list", "--filter", f]));
+        assert!(t.contains("null_resource.a"), "{f}: {t}");
+    }
+    let t = ok(oxid(
+        dir.path(),
+        &["state", "list", "--filter", "random_pet"],
+    ));
+    assert!(!t.contains("null_resource.a"), "{t}");
+    let o = oxid(dir.path(), &["state", "list", "--filter", "kind=null"]);
+    assert!(!o.status.success(), "{}", text(&o));
+}
+
+/// `providers` lists the required providers with their source and locked version.
+#[test]
+fn providers_lists_required_with_locked_versions() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    let t = ok(oxid(dir.path(), &["providers"]));
+    assert!(t.contains("registry.terraform.io/hashicorp/null"), "{t}");
+    assert!(t.contains("not installed"), "{t}");
+    ok(oxid(dir.path(), &["init"]));
+    let t = ok(oxid(dir.path(), &["providers"]));
+    assert!(
+        t.contains("registry.terraform.io/hashicorp/null (3.2.4) locked 3.2.4"),
+        "{t}"
+    );
+}
+
+/// Declining the apply prompt fails with "Apply cancelled." (exit 1), as in OpenTofu;
+/// `plan --detailed-exitcode` exits 2 on changes; Terraform's single-dash flags work.
+#[test]
+fn apply_cancel_detailed_exitcode_and_single_dash_flags() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\nresource \"null_resource\" \"b\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid_input(dir.path(), &["apply"], "no\n");
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("Apply cancelled."), "{t}");
+    let o = oxid(dir.path(), &["plan", "--detailed-exitcode"]);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{t}");
+    assert!(t.contains("2 to add"), "{t}");
+    ok(oxid(
+        dir.path(),
+        &["apply", "-auto-approve", "-target=null_resource.a"],
+    ));
+    assert_eq!(state_addresses(dir.path()), vec!["null_resource.a"]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let o = oxid(
+        dir.path(),
+        &["plan", "-refresh=false", "-detailed-exitcode"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 }

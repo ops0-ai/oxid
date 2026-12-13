@@ -9,27 +9,21 @@ use crate::config::types::WorkspaceConfig;
 pub enum ConfigMode {
     Hcl,
     Yaml,
-    Both,
 }
 
-/// Detect whether the given path contains HCL, YAML, or both config formats.
+/// HCL when the path has .tf or .tf.json files (other files, such as a stray .yaml, are not
+/// read, as in Terraform); otherwise YAML.
 pub fn detect_mode(path: &Path) -> ConfigMode {
-    let has_tf = has_tf_files(path);
-    let has_yaml = has_yaml_files(path);
-
-    match (has_tf, has_yaml) {
-        (true, true) => ConfigMode::Both,
-        (true, false) => ConfigMode::Hcl,
-        (false, true) => ConfigMode::Yaml,
-        (false, false) => ConfigMode::Yaml, // Default to YAML mode for error handling
+    match has_tf_files(path) {
+        true => ConfigMode::Hcl,
+        false => ConfigMode::Yaml,
     }
 }
 
 /// Load configuration from a path, auto-detecting the format.
 ///
 /// - If .tf files exist → HCL mode (parse .tf files into WorkspaceConfig)
-/// - If .yaml/.yml files exist → YAML mode (parse YAML into WorkspaceConfig)
-/// - If both exist → merge both (HCL resources + YAML orchestration)
+/// - Otherwise → YAML mode (parse .yaml/.yml into WorkspaceConfig)
 pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
     let mut workspace = load_any(path)?;
     let dir = match path.is_file() {
@@ -48,7 +42,32 @@ pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
             workspace.modules.len()
         );
     }
+    warn_required_version(&workspace);
     Ok(workspace)
+}
+
+/// The OpenTofu release whose language and behaviour oxid follows.
+pub const OPENTOFU_LANGUAGE_VERSION: &str = "1.11.5";
+
+/// `required_version` constrains the Terraform/OpenTofu CLI, which oxid is not, so it is not
+/// enforced (that would refuse configs needing Terraform 1.12+); a constraint that OpenTofu
+/// 1.11.5 does not meet is reported, since the config may use language oxid lacks.
+fn warn_required_version(workspace: &WorkspaceConfig) {
+    let Some(req) = workspace
+        .terraform_settings
+        .as_ref()
+        .and_then(|t| t.required_version.as_deref())
+    else {
+        return;
+    };
+    let versions = [OPENTOFU_LANGUAGE_VERSION.to_string()];
+    if crate::provider::registry::select_version(&versions, req, None).is_err() {
+        eprintln!(
+            "warning: required_version = \"{req}\" does not allow OpenTofu {OPENTOFU_LANGUAGE_VERSION}, \
+             whose language oxid follows; oxid does not enforce it, so check that the \
+             configuration needs nothing oxid lacks"
+        );
+    }
 }
 
 /// Whether `path` holds any configuration oxid would load.
@@ -68,20 +87,6 @@ fn load_any(path: &Path) -> Result<WorkspaceConfig> {
             tracing::info!("Detected YAML mode (.yaml files)");
             let yaml_config = crate::config::parser::load_config(&path.to_string_lossy())?;
             crate::config::yaml_converter::yaml_to_workspace(&yaml_config)
-        }
-        ConfigMode::Both => {
-            tracing::info!("Detected mixed mode (both .tf and .yaml files)");
-            // Parse HCL first (resources, providers), then overlay YAML (orchestration)
-            let mut workspace = crate::hcl::parse_directory(path)?;
-
-            let yaml_config = crate::config::parser::load_config(&path.to_string_lossy())?;
-            let yaml_workspace = crate::config::yaml_converter::yaml_to_workspace(&yaml_config)?;
-
-            // Merge YAML modules and variables into the HCL workspace
-            workspace.modules.extend(yaml_workspace.modules);
-            workspace.variables.extend(yaml_workspace.variables);
-
-            Ok(workspace)
         }
     }
 }

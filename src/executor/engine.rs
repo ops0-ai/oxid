@@ -14,8 +14,8 @@ use crate::provider::manager::ProviderManager;
 use crate::state::backend::StateBackend;
 
 pub use super::eval::{
-    attributes_to_json, build_variable_defaults, eval_expression, validate_locals, EvalContext,
-    EvalScope,
+    attributes_to_json, build_variable_defaults, check_output_preconditions, eval_expression,
+    validate_locals, EvalContext, EvalScope,
 };
 use super::unknown::{contains_unknown, unknown_paths, UNKNOWN_SENTINEL};
 
@@ -465,6 +465,7 @@ impl ResourceEngine {
                     .with_scope(Arc::clone(&planner.scope));
                     let v = eval_expression(&out.value, &ctx)
                         .with_context(|| format!("in output \"{name}\""))?;
+                    check_output_preconditions(out, &ctx, false)?;
                     value = Some(v).filter(|v| !contains_unknown(v));
                 }
                 outputs.push(PlannedOutput {

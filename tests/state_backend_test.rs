@@ -423,12 +423,29 @@ async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
             "should reject: {sql}"
         );
     }
+    // A data-modifying CTE is refused by the backend; a read-only one runs.
+    let cte = "WITH d AS (DELETE FROM resources RETURNING address) SELECT * FROM d";
+    assert!(execute_query(b, cte, QueryFormat::Json).await.is_err());
     assert_eq!(b.count_resources(&ws).await.unwrap(), 1);
     let rows = b
         .query_raw("SELECT address FROM resources WHERE address = 't.n'; ")
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
+    // Columns keep their SELECT order in every format.
+    let sql = "WITH r AS (SELECT address, resource_type FROM resources) \
+               SELECT resource_type, address FROM r";
+    let json = execute_query(b, sql, QueryFormat::Json).await.unwrap();
+    assert!(json.find("resource_type") < json.find("address"), "{json}");
+    let csv = execute_query(b, sql, QueryFormat::Csv).await.unwrap();
+    assert!(csv.starts_with("resource_type,address\n"), "{csv}");
+    let table = execute_query(b, sql, QueryFormat::Table).await.unwrap();
+    assert!(table.starts_with("RESOURCE_TYPE | ADDRESS"), "{table}");
+    let none = "SELECT address FROM resources WHERE address = 'none'";
+    assert_eq!(
+        execute_query(b, none, QueryFormat::Json).await.unwrap(),
+        "[]"
+    );
 }
 
 // ─── SQLite ─────────────────────────────────────────────────────────────────
