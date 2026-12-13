@@ -426,7 +426,10 @@ impl ResourceEngine {
             if let Some(change) = planned.remove(&idx) {
                 changes.push(change);
             }
-            // Outputs are listed when all their dependencies are targeted.
+            // Under -target an output is planned only when it has dependencies and all of them
+            // are in the target set (targets plus what they depend on). Stricter than OpenTofu,
+            // which plans it when any is and so can save a wrong value (`tostring(null)` for
+            // an untargeted dependency not yet in state); oxid leaves the output as it was.
             if let DagNode::Output { ref name, .. } = graph[idx] {
                 // Destroy removes every output (below).
                 if destroy {
