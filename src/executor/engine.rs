@@ -375,7 +375,7 @@ impl ResourceEngine {
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
         let secrets = sensitive_values(workspace, &var_defaults);
-        let secret_set = Secrets::new(&secrets);
+        let secret_set = Secrets::new(&secrets)?;
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
                 changes.push(change);
@@ -490,7 +490,7 @@ impl ResourceEngine {
             let stored = &planner.prior_states[&row.address];
             masked_strings(&stored.sensitive_attrs, &stored.state, &mut hidden);
         }
-        let hidden = Secrets::new(&hidden);
+        let hidden = Secrets::new(&hidden)?;
         for change in &mut changes {
             // Unchanged resources are only shown (so masked) in plan files and JSON plans.
             if change.action == ResourceAction::NoOp
@@ -2248,14 +2248,18 @@ pub struct Secrets {
 }
 
 impl Secrets {
-    pub fn new(secrets: &[String]) -> Self {
+    pub fn new(secrets: &[String]) -> Result<Self> {
         let long: Vec<&String> = secrets.iter().filter(|s| s.len() >= 4).collect();
-        Self {
+        Ok(Self {
             exact: secrets.iter().cloned().collect(),
-            contained: (!long.is_empty())
-                .then(|| aho_corasick::AhoCorasick::new(long).ok())
-                .flatten(),
-        }
+            contained: match long.is_empty() {
+                true => None,
+                false => Some(
+                    aho_corasick::AhoCorasick::new(long)
+                        .context("too many sensitive values to mask")?,
+                ),
+            },
+        })
     }
 }
 
@@ -2886,12 +2890,12 @@ fn implied_moves(
     graph: &resource_graph::ResourceGraph,
     rows: &mut [crate::state::models::ResourceState],
 ) -> HashMap<String, String> {
+    use crate::config::types::ResourceIndex;
     let at: HashMap<String, usize> = rows
         .iter()
         .enumerate()
         .map(|(i, r)| (r.address.clone(), i))
         .collect();
-    use crate::config::types::ResourceIndex;
     let mut moves = HashMap::new();
     for node in graph.node_weights() {
         let DagNode::Resource {

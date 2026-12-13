@@ -1153,7 +1153,7 @@ async fn store_outputs(
             executor::engine::masked_strings(&c.schema_sensitive, &state, &mut secrets);
         }
     }
-    let secrets = executor::engine::Secrets::new(&secrets);
+    let secrets = executor::engine::Secrets::new(&secrets)?;
     let (graph, _) = dag::resource_graph::build_resource_dag(
         workspace,
         &executor::engine::build_provider_map(workspace),
@@ -1501,7 +1501,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     executor::engine::masked_strings(&r.sensitive_attrs, &state, &mut hidden);
                 }
             }
-            let hidden = executor::engine::Secrets::new(&hidden);
+            let hidden = executor::engine::Secrets::new(&hidden)?;
             if let Ok(serde_json::Value::Object(attrs)) =
                 serde_json::from_str(&resource.attributes_json)
             {
