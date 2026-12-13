@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -155,6 +155,9 @@ pub struct ResourceConfig {
     pub depends_on: Vec<String>,
     pub lifecycle: LifecycleConfig,
     pub attributes: HashMap<String, Expression>,
+    /// Dotted paths of the `attributes` keys written as nested blocks (`a { b {} }` gives
+    /// `a` and `a.b`), not as `a = { ... }`; an unknown key's error names which it is.
+    pub block_paths: HashSet<String>,
     pub provisioners: Vec<ProvisionerConfig>,
     pub source_location: Option<SourceLocation>,
 }

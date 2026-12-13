@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -266,6 +266,7 @@ fn parse_resource_body(
     let mut depends_on = Vec::new();
     let mut lifecycle = LifecycleConfig::default();
     let mut attributes = HashMap::new();
+    let mut block_paths = HashSet::new();
 
     for structure in block.body().iter() {
         match structure {
@@ -293,7 +294,10 @@ fn parse_resource_body(
                 "lifecycle" => lifecycle = parse_lifecycle_block(inner_block)?,
                 "provisioner" => bail!("provisioner blocks are not supported yet"),
                 "connection" => bail!("connection blocks are not supported yet"),
-                _ => add_nested_block(&mut attributes, inner_block)?,
+                _ => {
+                    add_nested_block(&mut attributes, inner_block)?;
+                    collect_block_paths(inner_block, "", &mut block_paths);
+                }
             },
         }
     }
@@ -307,6 +311,7 @@ fn parse_resource_body(
         depends_on,
         lifecycle,
         attributes,
+        block_paths,
         provisioners: Vec::new(),
         source_location: Some(SourceLocation {
             file: file.to_string(),
@@ -315,6 +320,15 @@ fn parse_resource_body(
             config_type: ConfigType::Hcl,
         }),
     }))
+}
+
+/// Record the dotted path of `block` and of the blocks nested in it.
+fn collect_block_paths(block: &hcl::Block, prefix: &str, out: &mut HashSet<String>) {
+    let path = format!("{prefix}{}", block.identifier());
+    for inner in block.body().blocks() {
+        collect_block_paths(inner, &format!("{path}."), out);
+    }
+    out.insert(path);
 }
 
 /// Add a nested block to an attribute map. Repeated blocks of the same name are

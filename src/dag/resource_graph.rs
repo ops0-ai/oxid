@@ -400,14 +400,24 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
             addr
         );
     }
-    match val {
-        serde_json::Value::Number(n) => {
+    match count_number(&val) {
+        Some(n) => {
             let count = n.as_u64().ok_or_else(|| {
                 anyhow::anyhow!("{}: count must be a non-negative integer, got {}", addr, n)
             })?;
             Ok(Some(count as usize))
         }
-        _ => bail!("{}: count must evaluate to a number, got {}", addr, val),
+        None => bail!("{}: count must evaluate to a number, got {}", addr, val),
+    }
+}
+
+/// A `count` value as a number. As in Terraform, a numeric string converts (an untyped
+/// variable set by `TF_VAR_n=2` is the string "2").
+pub fn count_number(val: &serde_json::Value) -> Option<serde_json::Number> {
+    match val {
+        serde_json::Value::Number(n) => Some(n.clone()),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
     }
 }
 
@@ -755,7 +765,7 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
                 address,
                 resource_type,
                 ..
-            } => (format!("data.{}\\n{}", address, resource_type), "#a8c8d8"),
+            } => (format!("{}\\n{}", address, resource_type), "#a8c8d8"),
             DagNode::Output { name, .. } => (format!("output.{}", name), "#d8d8a8"),
         };
         dot.push_str(&format!(
