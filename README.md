@@ -73,7 +73,7 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 |---|---|---|
 | Stale plans | One lock covers the whole run, so other runs wait while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. |
 | Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). | Locks are renewed while a run is alive and expire after 2 hours. `oxid state unlock <address>` frees one resource. Ctrl-C finishes in-flight work, saves it and releases the locks. |
-| Asking questions | `terraform show` and `jq`. | `oxid query` runs SQL in a read-only transaction. On PostgreSQL it can run as its own reader role. |
+| Asking questions | `terraform show` and `jq`. | `oxid query` runs read-only SQL: SELECT and WITH only, inside a read-only transaction on PostgreSQL, where it can also run as its own reader role. |
 | Upgrades | State format versions inside the file. | Versioned, additive migrations. 0.4 databases upgrade in place; an older Oxid refuses a newer schema instead of damaging it. |
 | History | Only what your backend keeps. | Every change adds a history row with the attributes after it, plus a workspace lineage and serial. |
 
@@ -101,10 +101,13 @@ Where Oxid stops with an error today:
 
 - Modules, `dynamic` blocks and provisioners
 - `moved`, `import`, `removed` and `check` blocks
-- Implied moves for `for_each` changes (only `count` today)
 - Some outputs OpenTofu accepts, where Oxid can't tell exactly which part holds a secret
-- Registry service discovery and private registry auth
+
+Other limits:
+
+- No registry service discovery or private registry auth
 - Integers past 64 bits are approximated
+- macOS and Linux only
 
 PostgreSQL users with sensitive outputs must set `OXID_STATE_ENCRYPTION_KEY` before their first 0.5 apply.
 
