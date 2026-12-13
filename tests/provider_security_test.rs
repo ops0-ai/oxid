@@ -399,6 +399,28 @@ fn locked_version_wins_when_it_satisfies_constraint() {
     assert!(select_version(&versions, "~>", None).is_err());
 }
 
+#[test]
+fn pre_releases_are_selected_only_when_pinned() {
+    let versions: Vec<String> = ["4.0.0-beta1", "3.7.0", "3.8.0-rc.1", "3.6.0+build.5"]
+        .map(String::from)
+        .to_vec();
+    for constraint in [">= 0.0.0", "~> 3.0", ">= 3.7, < 5.0", "!= 3.7.0"] {
+        let got = select_version(&versions, constraint, None).unwrap();
+        assert!(!got.contains('-'), "{constraint} selected {got}");
+    }
+    assert_eq!(select_version(&versions, "~> 3.0", None).unwrap(), "3.7.0");
+    assert_eq!(
+        select_version(&versions, "4.0.0-beta1", None).unwrap(),
+        "4.0.0-beta1"
+    );
+    assert_eq!(
+        select_version(&versions, "= 3.8.0-rc.1", None).unwrap(),
+        "3.8.0-rc.1"
+    );
+    // A locked pre-release no longer satisfies a range.
+    assert!(select_version(&versions, ">= 3.0", Some("4.0.0-beta1")).is_err());
+}
+
 // ── network ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
