@@ -919,6 +919,46 @@ fn adding_or_removing_count_moves_the_instance() {
     }
 }
 
+/// A `for_each` instance stored with an unquoted numeric key (`x[1]`, as migration 4 leaves
+/// rows imported by earlier versions) moves to `x["1"]` instead of being replaced.
+#[test]
+fn numeric_for_each_keys_stored_unquoted_move() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ count = 2 }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let id = attributes(dir.path(), "null_resource.x[1]")["id"].clone();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ for_each = toset([\"1\", \"0\"]) }}\n"),
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("null_resource.x[1] has moved to null_resource.x[\"1\"]"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("0 to add, 0 to change, 0 to destroy"),
+        "{plan}"
+    );
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(apply.contains("0 added, 0 changed, 0 destroyed"), "{apply}");
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.x[\"0\"]", "null_resource.x[\"1\"]"]
+    );
+    assert_eq!(attributes(dir.path(), "null_resource.x[\"1\"]")["id"], id);
+    let rows = query(
+        dir.path(),
+        "SELECT COUNT(*) AS n FROM resources WHERE address = 'null_resource.x[\"1\"]' AND index_key = '1'",
+    );
+    assert_eq!(rows[0]["n"], 1);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+}
+
 /// A removed resource holding the id of one that is replaced is destroyed before that
 /// replacement (a subnet before its VPC is replaced), and the plan shows what is destroyed.
 #[test]

@@ -2843,7 +2843,8 @@ fn stored_provider_instance(
 
 /// Terraform's implied moves (1.1+): an instance stored as `x[0]` of a resource now declared
 /// without `count`/`for_each` is `x`, and one stored as `x` of a resource now using `count`
-/// is `x[0]`, when nothing is stored at the new address. Moves `rows` to their new addresses
+/// is `x[0]`, when nothing is stored at the new address. Also `x[1]` -> `x["1"]` for a
+/// numeric `for_each` key (rows imported by earlier versions). Moves `rows` to their new addresses
 /// (in memory) and returns the moves, new address -> stored address.
 fn implied_moves(
     graph: &resource_graph::ResourceGraph,
@@ -2854,6 +2855,7 @@ fn implied_moves(
         .enumerate()
         .map(|(i, r)| (r.address.clone(), i))
         .collect();
+    use crate::config::types::ResourceIndex;
     let mut moves = HashMap::new();
     for node in graph.node_weights() {
         let DagNode::Resource {
@@ -2865,9 +2867,16 @@ fn implied_moves(
         else {
             continue;
         };
-        let from = match index {
-            None => format!("{base_address}[0]"),
-            Some(crate::config::types::ResourceIndex::Count(0)) => base_address.clone(),
+        let (from, key) = match index {
+            None => (format!("{base_address}[0]"), None),
+            Some(ResourceIndex::Count(0)) => (base_address.clone(), Some("0".to_string())),
+            // Migration 4 cannot tell `for_each` key "1" from count index 1, so imported rows
+            // may still be stored as `x[1]`.
+            Some(ResourceIndex::ForEach(k, _))
+                if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (format!("{base_address}[{k}]"), Some(k.clone()))
+            }
             _ => continue,
         };
         if at.contains_key(address) {
@@ -2875,7 +2884,7 @@ fn implied_moves(
         }
         if let Some(&i) = at.get(&from).filter(|&&i| rows[i].resource_mode != "data") {
             rows[i].address = address.clone();
-            rows[i].index_key = index.as_ref().map(|_| "0".to_string());
+            rows[i].index_key = key;
             moves.insert(address.clone(), from);
         }
     }
