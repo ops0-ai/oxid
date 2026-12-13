@@ -1010,3 +1010,49 @@ resource "null_resource" "b" {
     assert!(!shown.contains(&password), "{shown}");
     assert!(shown.contains("(sensitive)"), "{shown}");
 }
+
+/// A removed resource whose attributes showed a sensitive variable stays masked after the
+/// variable is gone too: in the plan (with `-` lines for what is destroyed), the saved plan
+/// file, `oxid show` and `state show`.
+#[cfg(unix)]
+#[test]
+fn removed_resources_keep_their_values_masked() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "pw" {{
+  default   = "SuperSecret123"
+  sensitive = true
+}}
+resource "null_resource" "n" {{
+  triggers = {{ p = var.pw, q = "plain" }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), NULL_ONLY).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
+    assert!(plan.contains("will be destroyed"), "{plan}");
+    assert!(!plan.contains("SuperSecret123"), "{plan}");
+    assert!(plan.contains("(sensitive value)"), "{plan}");
+    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
+    assert!(!saved.contains("SuperSecret123"), "{saved}");
+    let shown = ok(oxid(dir.path(), &["show", "p.json"]));
+    assert!(!shown.contains("SuperSecret123"), "{shown}");
+    let state = ok(oxid(dir.path(), &["state", "show", "null_resource.n"]));
+    assert!(!state.contains("SuperSecret123"), "{state}");
+}
+
+/// The attributes of a destroyed object, maps included, show as `-` lines.
+#[test]
+fn destroyed_maps_show_minus_lines() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"n\" {{\n  triggers = {{ q = \"plain\" }}\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), NULL_ONLY).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("- \"q\" = \"plain\""), "{plan}");
+    assert!(!plan.contains("+ \"q\""), "{plan}");
+}

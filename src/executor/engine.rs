@@ -474,8 +474,34 @@ impl ResourceEngine {
                 masked_strings(&c.schema_sensitive, state, &mut hidden);
             }
         }
+        // A removed resource's stored marks stand in for its configuration (the sensitive
+        // variable it showed may be gone too): its masked values are secrets.
+        for row in &orphans {
+            let stored = &planner.prior_states[&row.address];
+            masked_strings(&stored.sensitive_attrs, &stored.state, &mut hidden);
+        }
         for change in &mut changes {
-            change.sensitive_attrs = sensitive_attrs(change, &hidden);
+            let mut keys = sensitive_attrs(change, &hidden);
+            // Stored marks mask the stored value wherever it still shows (it is unchanged
+            // only when the configuration supplies it again, and then decides).
+            if let Some(stored) = planner.prior_states.get(&change.address) {
+                keys.extend(
+                    stored
+                        .sensitive_attrs
+                        .iter()
+                        .filter(|k| {
+                            change
+                                .planned_state
+                                .as_ref()
+                                .and_then(|p| p.get(k.as_str()))
+                                != stored.state.get(k.as_str())
+                        })
+                        .cloned(),
+                );
+                keys.sort();
+                keys.dedup();
+            }
+            change.sensitive_attrs = keys;
         }
         for o in &mut outputs {
             if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
@@ -637,6 +663,14 @@ impl ResourceEngine {
 
         // Clone for the walker (closure captures the original)
         let changed_for_walker = Arc::clone(&changed_addresses);
+        // Attributes the plan masks, saved with each new state (`state show` and later plans
+        // mask them, also once their configuration is gone).
+        let plan_sensitive: Arc<HashMap<String, Vec<String>>> = Arc::new(
+            plan.changes
+                .iter()
+                .map(|c| (c.address.clone(), c.sensitive_attrs.clone()))
+                .collect(),
+        );
 
         // Orphans this plan deletes, walked with the configured resources (see `add_orphans`
         // for their order).
@@ -683,6 +717,7 @@ impl ResourceEngine {
             let scope = Arc::clone(&scope);
             let changed_addresses = Arc::clone(&changed_addresses);
             let stored_states = Arc::clone(&stored_states);
+            let plan_sensitive = Arc::clone(&plan_sensitive);
 
             Box::pin(async move {
                 match node {
@@ -923,11 +958,15 @@ impl ResourceEngine {
                             resource_state.private = apply_result.private_data.clone();
                             resource_state.schema_version =
                                 schema.as_deref().and_then(schema_version_of);
-                            // `oxid state show` masks these.
-                            resource_state.sensitive_attrs = schema
+                            // `oxid state show` and later plans mask these.
+                            let mut keys = schema
                                 .as_deref()
                                 .map(schema_sensitive_keys)
                                 .unwrap_or_default();
+                            keys.extend(plan_sensitive.get(address).into_iter().flatten().cloned());
+                            keys.sort();
+                            keys.dedup();
+                            resource_state.sensitive_attrs = keys;
                             resource_state.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -3261,6 +3300,8 @@ pub struct StoredInstance {
     pub version: i64,
     /// Hash of the stored object (attributes and private data), to tell two objects apart.
     pub fingerprint: u64,
+    /// Top-level attributes masked when the object was saved.
+    pub sensitive_attrs: Vec<String>,
 }
 
 impl StoredInstance {
@@ -3275,6 +3316,7 @@ impl StoredInstance {
             schema_version: row.schema_version,
             version: row.version,
             fingerprint: h.finish(),
+            sensitive_attrs: row.sensitive_attrs.clone(),
         })
     }
 }
