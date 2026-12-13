@@ -3637,3 +3637,71 @@ fn known_values_match_ignores_values_unknown_at_plan_time() {
     ));
     assert!(!known_values_match(&json!([1, 2]), &json!([1])));
 }
+
+/// Evaluation errors quote the value they fail on; a sensitive one (a variable's, or a stored
+/// sensitive attribute's) shows as "(sensitive value)".
+#[test]
+fn evaluation_errors_mask_sensitive_values() {
+    const PW: &str = "SuperSecret-pw-123";
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "db_pw" {
+  type      = string
+  sensitive = true
+}
+resource "random_password" "p" {
+  length  = 20
+  special = false
+}
+"#,
+    );
+    let pw = [("TF_VAR_db_pw", PW)];
+    ok(oxid_env(dir.path(), &["init"], &pw));
+    ok(oxid_env(dir.path(), &["apply", "--auto-approve"], &pw));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let main = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
+    for (extra, secret) in [
+        (
+            r#"resource "null_resource" "a" { triggers = { n = tonumber(var.db_pw) } }"#,
+            PW,
+        ),
+        (
+            r#"resource "null_resource" "a" { count = tonumber(var.db_pw) }"#,
+            PW,
+        ),
+        (r#"resource "null_resource" "a" { count = var.db_pw }"#, PW),
+        (r#"locals { n = tonumber(var.db_pw) }"#, PW),
+        (
+            r#"resource "null_resource" "a" { triggers = { n = tonumber(random_password.p.result) } }"#,
+            password.as_str(),
+        ),
+    ] {
+        std::fs::write(dir.path().join("main.tf"), format!("{main}\n{extra}\n")).unwrap();
+        let o = oxid_env(dir.path(), &["plan"], &pw);
+        let t = text(&o);
+        assert!(!o.status.success(), "{extra}:\n{t}");
+        assert!(!t.contains(secret), "{extra}: secret shown:\n{t}");
+        assert!(t.contains("(sensitive value)"), "{extra}:\n{t}");
+    }
+
+    // A sensitive variable's value that does not convert to its type.
+    std::fs::write(
+        dir.path().join("main.tf"),
+        main.replace("type      = string", "type      = number"),
+    )
+    .unwrap();
+    let o = oxid_env(dir.path(), &["plan"], &pw);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(!t.contains(PW), "secret shown:\n{t}");
+}

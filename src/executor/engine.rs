@@ -329,7 +329,6 @@ impl ResourceEngine {
             true => resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?,
             false => resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?,
         };
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Target filter: the targets plus their transitive dependencies, or for destroy their
         // transitive dependents (what `destroy -target` removes, see `destroy_addresses`).
@@ -365,6 +364,11 @@ impl ResourceEngine {
             resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address.clone(), stored);
         }
+        let scope = Arc::new(
+            EvalScope::from_workspace(workspace)
+                .with_graph(&graph)
+                .with_secrets(stored_secrets(&prior_states)),
+        );
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
         let orphan_graph = orphan_graph(&orphans, &provider_map);
@@ -748,7 +752,6 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let (mut graph, node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         let pm = Arc::clone(&self.provider_manager);
         let ws_id = workspace_id.to_string();
@@ -768,6 +771,11 @@ impl ResourceEngine {
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
+        let scope = Arc::new(
+            EvalScope::from_workspace(workspace)
+                .with_graph(&graph)
+                .with_secrets(stored_secrets(&stored_states)),
+        );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
         // changed (or moved) address now holds another object (or none), e.g. replaced by
@@ -1542,7 +1550,6 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
@@ -1559,6 +1566,11 @@ impl ResourceEngine {
             resource_states.insert(res.address.clone(), stored.state.clone());
             stored_states.insert(res.address.clone(), stored);
         }
+        let scope = Arc::new(
+            EvalScope::from_workspace(workspace)
+                .with_graph(&graph)
+                .with_secrets(stored_secrets(&stored_states)),
+        );
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
@@ -2632,6 +2644,15 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
             strings(v, out);
         }
     }
+}
+
+/// The values of stored sensitive attributes: evaluation errors must not show them.
+fn stored_secrets(stored: &HashMap<String, StoredInstance>) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stored.values() {
+        masked_strings(&s.sensitive_attrs, &s.state, &mut out);
+    }
+    out
 }
 
 /// What history shows (and, from 0.5.0, stores) for a sensitive value.
