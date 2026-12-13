@@ -156,6 +156,9 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
             endpoint: attrs.remove("endpoint"),
             profile: attrs.remove("profile"),
         },
+        "local" => BackendConfig::Local {
+            path: attrs.remove("path"),
+        },
         _ => BackendConfig::Unsupported { backend_type },
     }
 }
@@ -478,9 +481,9 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                         match k {
                             "condition" => condition = hcl_expr_to_expression(&a.expr)?,
                             "error_message" => error_message = expr_to_string(&a.expr),
-                            other => bail!(
-                                "variable \"{name}\": unknown validation argument `{other}`"
-                            ),
+                            other => {
+                                bail!("variable \"{name}\": unknown validation argument `{other}`")
+                            }
                         }
                     }
                 }

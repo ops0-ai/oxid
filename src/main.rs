@@ -70,6 +70,11 @@ struct Cli {
     #[arg(long, global = true, default_value = "true", action = clap::ArgAction::Set)]
     input: bool,
 
+    /// Plan or apply an empty workspace even though the configuration has Terraform state
+    /// (a backend or a state file) that was never imported
+    #[arg(long, global = true)]
+    allow_empty_state: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -821,122 +826,170 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
     let existing_count = backend.count_resources(&ws.id).await?;
 
     if existing_count == 0 {
-        // 1. Check for local terraform.tfstate
-        let local_tfstate = config_path.join("terraform.tfstate");
-        let local_tfstate = if local_tfstate.exists() {
-            Some(local_tfstate)
-        } else if Path::new("terraform.tfstate").exists() {
-            Some(Path::new("terraform.tfstate").to_path_buf())
-        } else {
-            None
-        };
-
-        if let Some(tfstate_path) = local_tfstate {
+        // Importing nothing from state that exists would plan every resource as new: any
+        // failure to read it fails init.
+        let backend_config = configured_backend(config_path)?;
+        if let Some((source, state_json)) =
+            existing_tfstate(config_path, backend_config.as_ref()).await?
+        {
             println!();
             println!(
                 "  {} Found existing Terraform state: {}",
                 "→".blue(),
-                tfstate_path.display()
+                source
             );
-            match std::fs::read_to_string(&tfstate_path) {
-                Ok(state_json) => {
-                    let result = backend.import_tfstate(&ws.id, &state_json).await?;
-                    println!(
-                        "  {} Imported {} resource(s) from local tfstate",
-                        "✓".green().bold(),
-                        result.imported
-                    );
-                    if result.skipped > 0 {
-                        println!(
-                            "  {} Skipped {} (already exist)",
-                            "!".yellow(),
-                            result.skipped
-                        );
-                    }
-                }
-                Err(e) => {
-                    println!(
-                        "  {} Could not read {}: {}",
-                        "!".yellow(),
-                        tfstate_path.display(),
-                        e
-                    );
-                }
+            let result = backend.import_tfstate(&ws.id, &state_json).await?;
+            record_import(&*backend, &ws.id, result.imported).await?;
+            println!(
+                "  {} Imported {} resource(s) from {}",
+                "✓".green().bold(),
+                result.imported,
+                source
+            );
+            if result.skipped > 0 {
+                println!(
+                    "  {} Skipped {} (already exist)",
+                    "!".yellow(),
+                    result.skipped
+                );
             }
-        } else {
-            // 2. Try to detect remote backend from .tf files and fetch state
-            if let Ok(workspace_config) = crate::hcl::parse_directory(config_path) {
-                if let Some(remote_backend) = workspace_config
-                    .terraform_settings
-                    .as_ref()
-                    .and_then(|ts| ts.backend.as_ref())
-                {
-                    println!();
-                    match remote_backend {
-                        crate::config::types::BackendConfig::S3 {
-                            bucket,
-                            key,
-                            region,
-                            ..
-                        } => {
-                            println!(
-                                "  {} Detected Terraform S3 backend: s3://{}/{}",
-                                "→".blue(),
-                                bucket,
-                                key
-                            );
-                            println!("{}", "  Fetching remote state...".dimmed());
-                            match crate::state::remote::fetch_remote_state(remote_backend).await {
-                                Ok(state_json) => {
-                                    let result =
-                                        backend.import_tfstate(&ws.id, &state_json).await?;
-                                    println!(
-                                        "  {} Imported {} resource(s) from S3 backend (region: {})",
-                                        "✓".green().bold(),
-                                        result.imported,
-                                        region.as_deref().unwrap_or("default")
-                                    );
-                                    if result.skipped > 0 {
-                                        println!(
-                                            "  {} Skipped {} (already exist)",
-                                            "!".yellow(),
-                                            result.skipped
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    println!(
-                                        "  {} Could not fetch remote state: {}",
-                                        "!".yellow(),
-                                        e
-                                    );
-                                    println!(
-                                        "  {}",
-                                        "You can import manually later: oxid import tfstate"
-                                            .dimmed()
-                                    );
-                                }
-                            }
-                        }
-                        crate::config::types::BackendConfig::Unsupported { backend_type } => {
-                            println!(
-                                "  {} Detected Terraform {} backend (auto-import not supported yet)",
-                                "!".yellow(),
-                                backend_type
-                            );
-                            println!(
-                                "  {}",
-                                "Export manually: terraform state pull > terraform.tfstate && oxid import tfstate terraform.tfstate"
-                                    .dimmed()
-                            );
-                        }
-                    }
-                }
-            }
+        } else if backend_config.is_some() {
+            // The backend holds no state yet: a new configuration, safe to plan.
+            record_import(&*backend, &ws.id, 0).await?;
         }
     }
 
     output::formatter::print_success("Project initialized successfully.");
+    Ok(())
+}
+
+/// The `terraform { backend }` of the configuration at `config_path`, if any.
+fn configured_backend(config_path: &Path) -> Result<Option<config::types::BackendConfig>> {
+    Ok(match loader::detect_mode(config_path) {
+        loader::ConfigMode::Hcl => crate::hcl::parse_directory(config_path)?
+            .terraform_settings
+            .and_then(|t| t.backend),
+        loader::ConfigMode::Yaml => None,
+    })
+}
+
+/// The directory holding the configuration at `config_path` (a directory or a single file).
+fn config_dir(config_path: &Path) -> &Path {
+    match config_path.is_file() {
+        true => config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+        false => config_path,
+    }
+}
+
+/// The local state file of a configuration with no backend or `backend "local"`.
+fn local_tfstate_path(
+    dir: &Path,
+    backend: Option<&config::types::BackendConfig>,
+) -> std::path::PathBuf {
+    match backend {
+        Some(config::types::BackendConfig::Local { path: Some(p) }) => dir.join(p),
+        _ => dir.join("terraform.tfstate"),
+    }
+}
+
+/// The Terraform state the configuration already has, as `(where, JSON)`: the local state file
+/// (no backend, or `backend "local"`), or the backend's remote state. `None` when there is none
+/// yet; an error when it cannot be read (an unsupported backend, a failed fetch, encryption).
+async fn existing_tfstate(
+    config_path: &Path,
+    backend: Option<&config::types::BackendConfig>,
+) -> Result<Option<(String, String)>> {
+    use config::types::BackendConfig;
+    let found = match backend {
+        None | Some(BackendConfig::Local { .. }) => {
+            let path = local_tfstate_path(config_dir(config_path), backend);
+            match path.is_file() {
+                true => Some((
+                    path.display().to_string(),
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("Failed to read {}", path.display()))?,
+                )),
+                false => None,
+            }
+        }
+        Some(remote) => {
+            let source = match remote {
+                BackendConfig::S3 { bucket, key, .. } => format!("s3://{bucket}/{key}"),
+                BackendConfig::Unsupported { backend_type } => format!("{backend_type} backend"),
+                BackendConfig::Local { .. } => unreachable!("matched above"),
+            };
+            println!();
+            println!("  {} Fetching Terraform state from {}", "→".blue(), source);
+            state::remote::fetch_remote_state_opt(remote)
+                .await
+                .with_context(|| format!("Could not read the Terraform state in {source}"))?
+                .map(|json| (source, json))
+        }
+    };
+    if let Some((source, json)) = &found {
+        state::remote::check_importable_tfstate(json).with_context(|| source.clone())?;
+    }
+    Ok(found)
+}
+
+/// Record that the workspace's state was imported (`imported` resources, possibly none), so
+/// plan knows an empty workspace is really empty.
+async fn record_import(backend: &dyn StateBackend, ws_id: &str, imported: usize) -> Result<()> {
+    let run_id = backend
+        .start_run(
+            ws_id,
+            "import",
+            imported as i32,
+            state::lock::process_holder(),
+        )
+        .await?;
+    backend
+        .complete_run(&run_id, "succeeded", imported as i32, 0)
+        .await
+}
+
+/// Refuse to plan an empty workspace whose configuration has Terraform state that was never
+/// imported (no run ever recorded): every resource would be planned as a duplicate create.
+async fn check_state_imported(
+    cli: &Cli,
+    workspace: &config::types::WorkspaceConfig,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+) -> Result<()> {
+    use config::types::BackendConfig;
+    if cli.allow_empty_state
+        || backend.count_resources(&ws.id).await? > 0
+        || !backend.list_runs(&ws.id, 1).await?.is_empty()
+    {
+        return Ok(());
+    }
+    let configured = workspace
+        .terraform_settings
+        .as_ref()
+        .and_then(|t| t.backend.as_ref());
+    let source = match configured {
+        None | Some(BackendConfig::Local { .. }) => {
+            let path = local_tfstate_path(Path::new(&workspace.root_dir), configured);
+            path.is_file().then(|| path.display().to_string())
+        }
+        Some(BackendConfig::S3 { bucket, key, .. }) => Some(format!("s3://{bucket}/{key}")),
+        Some(BackendConfig::Unsupported { backend_type }) => {
+            Some(format!("the {backend_type} backend"))
+        }
+    };
+    if let Some(source) = source {
+        bail!(
+            "Workspace \"{}\" is empty, but the configuration has Terraform state ({}) that \
+             was never imported, so every resource would be planned as new.\n  \
+             Run `oxid init` (or `oxid import tfstate`) first, or pass --allow-empty-state if \
+             that state really is empty.",
+            ws.name,
+            source
+        );
+    }
     Ok(())
 }
 
@@ -963,6 +1016,7 @@ async fn cmd_plan(
     let ws = selected_workspace(cli, &*backend).await?;
     reap_dead_runs(&*backend, &ws.id).await?;
     check_pending(cli, &*backend, &ws.id, None, true).await?;
+    check_state_imported(cli, &workspace, &*backend, &ws).await?;
 
     // With --json, stdout carries only the JSON plan: progress goes to stderr.
     let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
@@ -1122,6 +1176,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     backend.initialize().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
+    check_state_imported(cli, &workspace, &*backend, &ws).await?;
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
@@ -1732,66 +1787,17 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
         println!("  {} Reading state from: {}", "→".blue(), path);
         std::fs::read_to_string(path).context(format!("Failed to read state file: {}", path))?
     } else {
-        // Try local terraform.tfstate first
-        let local_tfstate = config_path.join("terraform.tfstate");
-        let local_path = if local_tfstate.exists() {
-            Some(local_tfstate)
-        } else if Path::new("terraform.tfstate").exists() {
-            Some(Path::new("terraform.tfstate").to_path_buf())
-        } else {
-            None
-        };
-
-        if let Some(ref path) = local_path {
-            println!(
-                "  {} Syncing from local state: {}",
-                "→".blue(),
-                path.display()
-            );
-            std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?
-        } else {
-            // Try remote backend
-            let workspace_config = crate::hcl::parse_directory(config_path)
-                .context("No .tf files found. Run from a Terraform directory.")?;
-            let remote_backend = workspace_config
-                .terraform_settings
-                .as_ref()
-                .and_then(|ts| ts.backend.as_ref())
+        let (source, state_json) =
+            existing_tfstate(config_path, configured_backend(config_path)?.as_ref())
+                .await?
                 .context(
-                    "No local terraform.tfstate and no remote backend configured.\n  \
+                    "No Terraform state found: no terraform.tfstate and no remote state.\n  \
                      Use --state-file to specify a state file path.",
                 )?;
-
-            match remote_backend {
-                crate::config::types::BackendConfig::S3 {
-                    bucket,
-                    key,
-                    region,
-                    ..
-                } => {
-                    println!("  {} Syncing from S3: s3://{}/{}", "→".blue(), bucket, key);
-                    println!(
-                        "  {} Region: {}",
-                        "→".blue(),
-                        region.as_deref().unwrap_or("default")
-                    );
-                }
-                crate::config::types::BackendConfig::Unsupported { backend_type } => {
-                    bail!(
-                        "Backend '{}' is not yet supported for remote sync.\n  \
-                         Supported: s3\n  \
-                         Workaround: download the state file and use --state-file",
-                        backend_type
-                    );
-                }
-            }
-
-            println!("{}", "  Fetching remote state...".dimmed());
-            crate::state::remote::fetch_remote_state(remote_backend)
-                .await
-                .context("Failed to fetch remote state")?
-        }
+        println!("  {} Syncing from {}", "→".blue(), source);
+        state_json
     };
+    state::remote::check_importable_tfstate(&state_json)?;
 
     // A run, as apply records, so the history rows of this sync share its id.
     let run_id = backend
@@ -2363,51 +2369,20 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 Some(file_path) => std::fs::read_to_string(file_path)
                     .context(format!("Failed to read tfstate file: {}", file_path))?,
                 None => {
-                    println!(
-                        "{}",
-                        "Auto-detecting Terraform backend from .tf files...".dimmed()
-                    );
-
-                    let config_path = std::path::Path::new(&cli.config);
-                    let workspace_config = crate::hcl::parse_directory(config_path)
-                        .context("Failed to load .tf configuration for backend detection")?;
-
-                    let remote_backend = workspace_config
-                        .terraform_settings
-                        .as_ref()
-                        .and_then(|ts| ts.backend.as_ref())
+                    let config_path = Path::new(&cli.config);
+                    existing_tfstate(config_path, configured_backend(config_path)?.as_ref())
+                        .await?
                         .context(
-                            "No backend configuration found in .tf files.\n\
-                             Expected: terraform { backend \"s3\" { ... } }\n\
-                             Alternatively, specify a local file: oxid import tfstate <path>",
-                        )?;
-
-                    match remote_backend {
-                        crate::config::types::BackendConfig::S3 {
-                            bucket,
-                            key,
-                            region,
-                            ..
-                        } => {
-                            println!(
-                                "  {} Detected S3 backend: s3://{}/{}  (region: {})",
-                                "->".blue(),
-                                bucket,
-                                key,
-                                region.as_deref().unwrap_or("default")
-                            );
-                        }
-                        crate::config::types::BackendConfig::Unsupported { backend_type } => {
-                            println!("  {} Detected backend: {}", "->".blue(), backend_type);
-                        }
-                    }
-
-                    println!("{}", "Fetching remote state...".dimmed());
-                    crate::state::remote::fetch_remote_state(remote_backend).await?
+                            "No Terraform state found: no terraform.tfstate and no remote \
+                             state.\n  Specify a state file: oxid import tfstate <path>",
+                        )?
+                        .1
                 }
             };
+            state::remote::check_importable_tfstate(&state_json)?;
 
             let result = backend.import_tfstate(&ws.id, &state_json).await?;
+            record_import(&*backend, &ws.id, result.imported).await?;
 
             println!();
             println!("{}", "Import Results".bold().cyan());

@@ -711,7 +711,10 @@ fn test_unsupported_settings_are_errors() {
 
     // The same in JSON syntax, plus an unknown top-level key.
     for (src, name) in [
-        (r#"{"terraform":{"encryption":{"method":{}}}}"#, "encryption"),
+        (
+            r#"{"terraform":{"encryption":{"method":{}}}}"#,
+            "encryption",
+        ),
         (r#"{"terraform":{"cloud":{"organization":"o"}}}"#, "cloud"),
         (r#"{"resorce":{}}"#, "resorce"),
     ] {

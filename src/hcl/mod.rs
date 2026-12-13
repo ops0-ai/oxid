@@ -79,7 +79,9 @@ pub fn is_config_file(name: &str) -> bool {
 /// The native-syntax and JSON config files among `entries`, each sorted. As in OpenTofu, `x.tofu`
 /// replaces `x.tf` and `x.tofu.json` replaces `x.tf.json` (only the same syntax: `x.tofu` beside
 /// `x.tf.json` loads both).
-fn config_files(entries: &[std::path::PathBuf]) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+fn config_files(
+    entries: &[std::path::PathBuf],
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let name = |p: &std::path::PathBuf| {
         p.file_name()
             .and_then(|n| n.to_str())

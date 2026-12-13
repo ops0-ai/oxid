@@ -3361,3 +3361,81 @@ fn workspace_names_must_be_url_safe() {
     ok(oxid(dir.path(), &["workspace", "select", "dev"]));
     ok(oxid(dir.path(), &["plan"]));
 }
+
+#[track_caller]
+fn fails(o: Output, expect: &str) -> String {
+    let t = text(&o);
+    assert!(!o.status.success(), "command succeeded:\n{t}");
+    assert!(t.contains(expect), "expected {expect:?} in:\n{t}");
+    t
+}
+
+/// Init imports the state of the configured backend or fails: an unreadable S3 state, an
+/// unsupported backend and encrypted state each fail init (they imported 0 resources and
+/// exited 0, and the next plan created everything again). Until state is imported, plan and
+/// apply refuse an empty workspace whose configuration has state, unless --allow-empty-state.
+#[test]
+fn init_fails_when_existing_state_cannot_be_imported() {
+    let s3 = project(
+        r#"terraform {
+  backend "s3" {
+    bucket   = "b"
+    key      = "k.tfstate"
+    region   = "us-east-1"
+    endpoint = "http://127.0.0.1:1"
+  }
+}
+output "o" { value = 1 }
+"#,
+    );
+    let aws = [
+        ("AWS_ACCESS_KEY_ID", "x"),
+        ("AWS_SECRET_ACCESS_KEY", "y"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_MAX_ATTEMPTS", "1"),
+    ];
+    fails(oxid_env(s3.path(), &["init"], &aws), "s3://b/k.tfstate");
+    fails(oxid(s3.path(), &["plan"]), "never imported");
+    fails(
+        oxid(s3.path(), &["apply", "--auto-approve"]),
+        "never imported",
+    );
+    ok(oxid(s3.path(), &["plan", "--allow-empty-state"]));
+
+    let gcs = project("terraform {\n  backend \"gcs\" {\n    bucket = \"b\"\n  }\n}\n");
+    fails(oxid(gcs.path(), &["init"]), "gcs");
+    fails(oxid(gcs.path(), &["plan"]), "never imported");
+
+    // OpenTofu's encrypted state: JSON with `encrypted_data` instead of `resources`.
+    let enc = project("output \"o\" { value = 1 }\n");
+    std::fs::write(
+        enc.path().join("terraform.tfstate"),
+        r#"{"serial":1,"lineage":"l","meta":{"key_provider.pbkdf2.k":"e30="},"encrypted_data":"ysWT","encryption_version":"v0"}"#,
+    )
+    .unwrap();
+    fails(oxid(enc.path(), &["init"]), "encrypted");
+    fails(oxid(enc.path(), &["plan"]), "never imported");
+    fails(
+        oxid(enc.path(), &["import", "tfstate", "terraform.tfstate"]),
+        "encrypted",
+    );
+
+    // `backend "local"` with a path: its file is imported, and plan then runs.
+    let local = project(&format!(
+        "{NULL_ONLY}\nterraform {{\n  backend \"local\" {{\n    path = \"s/t.tfstate\"\n  }}\n}}\n"
+    ));
+    std::fs::create_dir(local.path().join("s")).unwrap();
+    std::fs::write(
+        local.path().join("s/t.tfstate"),
+        opentofu_state("registry.opentofu.org"),
+    )
+    .unwrap();
+    let init = ok(oxid(local.path(), &["init"]));
+    assert!(init.contains("Imported 1 resource(s)"), "{init}");
+    assert_eq!(state_addresses(local.path()), ["null_resource.a"]);
+
+    // A new configuration whose backend holds no state yet plans after init.
+    let fresh = project("terraform {\n  backend \"local\" {}\n}\noutput \"o\" { value = 1 }\n");
+    ok(oxid(fresh.path(), &["init"]));
+    ok(oxid(fresh.path(), &["plan"]));
+}
