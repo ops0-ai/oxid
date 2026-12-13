@@ -49,7 +49,12 @@ pub struct ProviderManager {
     /// One install or verification at a time per provider directory; different providers
     /// proceed concurrently.
     installs: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// `namespace/type` of providers the lock file pins only under registry.opentofu.org,
+    /// read once (see [`Self::qualify`]).
+    opentofu_locked: std::sync::OnceLock<std::collections::HashSet<String>>,
 }
+
+const OPENTOFU_REGISTRY: &str = "registry.opentofu.org";
 
 impl ProviderManager {
     pub fn new(cache_dir: PathBuf) -> Self {
@@ -60,6 +65,7 @@ impl ProviderManager {
             schemas: Default::default(),
             verified: Default::default(),
             installs: Default::default(),
+            opentofu_locked: Default::default(),
         }
     }
 
@@ -72,6 +78,7 @@ impl ProviderManager {
             schemas: Default::default(),
             verified: Default::default(),
             installs: Default::default(),
+            opentofu_locked: Default::default(),
         }
     }
 
@@ -93,6 +100,7 @@ impl ProviderManager {
     /// registries never shares a running binary and each alias gets its own instance.
     pub fn instance_key(&self, instance: &str) -> Result<String> {
         let (source, alias) = split_instance(instance);
+        let source = &*self.qualify(source);
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let host = match source.split('/').collect::<Vec<_>>()[..] {
             [host, _, _] => host,
@@ -101,6 +109,30 @@ impl ProviderManager {
         // Aliases are case-sensitive in Terraform; the registry address is not.
         let base = format!("{}/{}/{}", host, namespace, provider_type).to_ascii_lowercase();
         Ok(instance_source(&base, alias))
+    }
+
+    /// A source without a host (`hashicorp/null`) is from the default registry, unless the
+    /// lock file pins it only under registry.opentofu.org (a project OpenTofu initialized, as
+    /// OpenTofu reads hostless sources): then from there, so the lock file stays usable by
+    /// OpenTofu instead of gaining a second entry it has no package for.
+    fn qualify<'a>(&self, source: &'a str) -> std::borrow::Cow<'a, str> {
+        if source.split('/').count() != 2 {
+            return source.into();
+        }
+        let opentofu_only = self.opentofu_locked.get_or_init(|| {
+            let lock = super::lockfile::LockFile::load(self.cache.lock_file()).unwrap_or_default();
+            let default_prefix = format!("{}/", self.registry.host().to_ascii_lowercase());
+            lock.providers
+                .keys()
+                .filter_map(|a| a.strip_prefix(&format!("{OPENTOFU_REGISTRY}/")))
+                .filter(|s| !lock.providers.contains_key(&format!("{default_prefix}{s}")))
+                .map(str::to_string)
+                .collect()
+        });
+        match opentofu_only.contains(&source.to_ascii_lowercase()) {
+            true => format!("{OPENTOFU_REGISTRY}/{source}").into(),
+            false => source.into(),
+        }
     }
 
     /// Whether `.terraform.lock.hcl` records the provider of `instance` (installed and
@@ -120,6 +152,7 @@ impl ProviderManager {
         if let Some(v) = lock(&self.verified).get(&memo_key) {
             return Ok(v.clone());
         }
+        let source = &*self.qualify(source);
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let key = format!("{}/{}", namespace, provider_type);
         // `host/ns/type` sources are fetched from, cached under and locked by that host

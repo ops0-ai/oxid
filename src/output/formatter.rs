@@ -1003,11 +1003,8 @@ pub fn print_resource_list(resources: &[ResourceState]) {
             _ => resource.status.clone(),
         };
 
-        let provider_short = resource
-            .provider_source
-            .split('/')
-            .next_back()
-            .unwrap_or(&resource.provider_source);
+        let provider = crate::state::models::provider_instance(&resource.provider_source);
+        let provider_short = provider.split('/').next_back().unwrap_or(&provider);
 
         println!(
             "  {:<35} {:<20} {:<12} {}",

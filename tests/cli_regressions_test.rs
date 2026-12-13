@@ -2654,3 +2654,68 @@ fn apply_cancel_detailed_exitcode_and_single_dash_flags() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 }
+
+/// What `tofu init` 1.11.5 writes for `hashicorp/null` 3.2.4.
+const OPENTOFU_LOCK: &str = r#"# This file is maintained automatically by "tofu init".
+# Manual edits may be lost in future updates.
+
+provider "registry.opentofu.org/hashicorp/null" {
+  version     = "3.2.4"
+  constraints = "3.2.4"
+  hashes = [
+    "h1:i+WKhUHL2REY5EGmiHjfUljJB8UKZ9QdhdM5uTeUhC4=",
+    "zh:1769783386610bed8bb1e861a119fe25058be41895e3996d9216dd6bb8a7aee3",
+    "zh:32c62a9387ad0b861b5262b41c5e9ed6e940eda729c2a0e58100e6629af27ddb",
+    "zh:339bf8c2f9733fce068eb6d5612701144c752425cebeafab36563a16be460fb2",
+    "zh:36731f23343aee12a7e078067a98644c0126714c4fe9ac930eecb0f2361788c4",
+    "zh:3d106c7e32a929e2843f732625a582e562ff09120021e510a51a6f5d01175b8d",
+    "zh:74bcb3567708171ad83b234b92c9d63ab441ef882b770b0210c2b14fdbe3b1b6",
+    "zh:90b55bdbffa35df9204282251059e62c178b0ac7035958b93a647839643c0072",
+    "zh:ae24c0e5adc692b8f94cb23a000f91a316070fdc19418578dcf2134ff57cf447",
+    "zh:b5c10d4ad860c4c21273203d1de6d2f0286845edf1c64319fa2362df526b5f58",
+    "zh:e05bbd88e82e1d6234988c85db62fd66f11502645838fff594a2ec25352ecd80",
+  ]
+}
+"#;
+
+/// State OpenTofu 1.11.5 wrote for `null_resource.a`, with the provider under `host`.
+fn opentofu_state(host: &str) -> String {
+    format!(
+        r#"{{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"f99b44b1-87af-8139-451e-8ed2ccec4606","outputs":{{}},"resources":[{{"mode":"managed","type":"null_resource","name":"a","provider":"provider[\"{host}/hashicorp/null\"]","instances":[{{"schema_version":0,"attributes":{{"id":"7650260939235291581","triggers":null}},"sensitive_attributes":[]}}]}}],"check_results":null}}"#
+    )
+}
+
+/// `oxid init` on a project OpenTofu applied keeps using registry.opentofu.org for hostless
+/// sources, so the lock file gains no registry.terraform.io entry OpenTofu has no package for;
+/// imported rows show their provider's type.
+#[test]
+fn init_keeps_opentofu_lock_file_usable_and_shows_imported_providers() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    std::fs::write(dir.path().join(".terraform.lock.hcl"), OPENTOFU_LOCK).unwrap();
+    std::fs::write(
+        dir.path().join("terraform.tfstate"),
+        opentofu_state("registry.opentofu.org"),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let lock = std::fs::read_to_string(dir.path().join(".terraform.lock.hcl")).unwrap();
+    assert!(!lock.contains("registry.terraform.io"), "{lock}");
+    assert!(lock.contains("version     = \"3.2.4\""), "{lock}");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes."), "{plan}");
+
+    for host in ["registry.opentofu.org", "registry.terraform.io"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.tfstate"), opentofu_state(host)).unwrap();
+        ok(oxid(dir.path(), &["init"]));
+        ok(oxid(dir.path(), &["import", "tfstate", "t.tfstate"]));
+        let list = ok(oxid(dir.path(), &["state", "list"]));
+        let row = list
+            .lines()
+            .find(|l| l.contains("null_resource.a"))
+            .unwrap();
+        assert!(row.trim_end().ends_with(" null"), "{host}: {list}");
+    }
+}

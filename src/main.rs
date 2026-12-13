@@ -1076,7 +1076,13 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .await?;
 
         let summary = engine
-            .apply(&workspace, Arc::clone(&backend), &ws.id, &plan)
+            .apply(
+                &workspace,
+                Arc::clone(&backend),
+                &ws.id,
+                &plan,
+                Some(&run_id),
+            )
             .await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
@@ -1517,7 +1523,13 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
             .start_run(&ws.id, "destroy", to_destroy.len() as i32)
             .await?;
         let summary = engine
-            .destroy(&workspace, Arc::clone(&backend), &ws.id, targets)
+            .destroy(
+                &workspace,
+                Arc::clone(&backend),
+                &ws.id,
+                targets,
+                Some(&run_id),
+            )
             .await?;
         let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
@@ -2995,10 +3007,14 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         use futures::StreamExt;
         let pm = engine.provider_manager();
         let reads: Vec<_> = futures::stream::iter(resources.iter().filter_map(|r| {
-            let source = config_sources.get(&r.address).unwrap_or(&r.provider_source);
+            let source = config_sources
+                .get(&r.address)
+                .cloned()
+                .unwrap_or_else(|| state::models::provider_instance(&r.provider_source));
             (!source.is_empty()).then_some((r, source))
         }))
         .map(|(resource, source)| async move {
+            let source = &source;
             let read = async {
                 let stored = executor::engine::StoredInstance::from_row(resource)?;
                 let schema = pm
