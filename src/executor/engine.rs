@@ -44,7 +44,7 @@ impl std::fmt::Display for ResourceAction {
 }
 
 /// A planned change for a single resource.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlannedChange {
     pub address: String,
     pub action: ResourceAction,
@@ -417,6 +417,19 @@ impl ResourceEngine {
             schema_keys.insert(base.clone(), keys.unwrap_or_default());
         }
         let mut marks = super::marks::Marks::new(workspace, schema_keys);
+        if !destroy {
+            for r in &workspace.resources {
+                let base = format!("{}.{}", r.resource_type, r.name);
+                if marks.for_each_sensitive(&base) {
+                    anyhow::bail!(
+                        "{base}: Invalid for_each argument\n\n\
+                         Sensitive values, or values derived from sensitive values, cannot be \
+                         used as for_each arguments. If used, the sensitive value could be \
+                         exposed as a resource instance key."
+                    );
+                }
+            }
+        }
         let secrets = sensitive_values(workspace, &var_defaults);
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
@@ -545,7 +558,15 @@ impl ResourceEngine {
             let stored = planner.prior_states.get(&change.address);
             // The marks apply saves: from the configuration and schemas (orphans have none).
             change.new_sensitive = match node_map.get(&change.address) {
-                Some(&i) => marks.of(graph[i].base_address()),
+                Some(&i) => {
+                    let key = match graph[i].index() {
+                        Some(crate::config::types::ResourceIndex::ForEach(k, _)) => {
+                            Some(k.as_str())
+                        }
+                        _ => None,
+                    };
+                    marks.of(graph[i].base_address(), key)
+                }
                 None => Vec::new(),
             };
             // An unchanged resource whose marks differ from its stored ones is updated in
@@ -2303,7 +2324,7 @@ fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Add to `out` the values `state` holds under the masked top-level `keys`, but `id`.
+/// Add to `out` the values `state` holds under the saved marks `keys`, but `id`.
 // The provider's identifier is not a secret of the configuration: 0.5.0 pre-releases saved a
 // mark on it while it was unknown, and its value (random_password's is "none") would mask
 // every value containing it.
@@ -2311,7 +2332,7 @@ fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
 // it; take `id` back if a provider ever marks it sensitive.
 pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<String>) {
     for k in keys.iter().filter(|k| *k != "id") {
-        if let Some(v) = state.get(k) {
+        if let Some(v) = super::marks::marked_value(state, k) {
             strings(v, out);
         }
     }
@@ -2357,9 +2378,9 @@ pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
     }
 }
 
-/// Top-level attributes to mask: `marks` (e.g. those the schema marks sensitive, where a
-/// block or nested attribute with any sensitive part counts whole) and those of `states`
-/// showing a secret.
+/// Values to mask, as saved marks: `marks` (e.g. those the schema marks sensitive, where a
+/// block or nested attribute with any sensitive part counts whole) and the strings of
+/// `states` showing a secret.
 fn sensitive_attrs(
     marks: &[String],
     states: &[&Option<serde_json::Value>],
@@ -2370,15 +2391,32 @@ fn sensitive_attrs(
     if !secrets.is_empty() {
         for state in states.iter().copied().flatten() {
             for (k, v) in state.as_object().into_iter().flatten() {
-                if reveals(v, secrets) {
-                    keys.push(k.clone());
-                }
+                revealing(v, k, secrets, &mut keys);
             }
         }
     }
     keys.sort();
     keys.dedup();
     keys
+}
+
+/// Adds the paths (saved-mark form, from `path`) of the strings in `value` showing a secret.
+pub fn revealing(value: &serde_json::Value, path: &str, secrets: &Secrets, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                revealing(v, &format!("{path}[{i}]"), secrets, out);
+            }
+        }
+        serde_json::Value::Object(m) => {
+            for (k, v) in m {
+                let step = serde_json::Value::from(k.as_str());
+                revealing(v, &format!("{path}[{step}]"), secrets, out);
+            }
+        }
+        v if reveals(v, secrets) => out.push(path.to_string()),
+        _ => {}
+    }
 }
 
 /// Top-level attributes a resource schema marks sensitive; a block or nested attribute with
