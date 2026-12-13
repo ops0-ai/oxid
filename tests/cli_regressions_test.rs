@@ -114,8 +114,19 @@ resource "null_resource" "a" {{}}
 #[test]
 fn unknown_resource_arguments_and_blocks_are_refused() {
     for (body, needle) in [
-        ("bogus = 1", "Unsupported argument"),
-        ("foo {}", "Unsupported block type"),
+        (
+            "bogus = 1",
+            "null_resource.a[0]: Unsupported argument: An argument named \"bogus\" is not expected here.",
+        ),
+        // An object-valued typo is an argument, as in OpenTofu
+        (
+            "trigers = { a = \"1\" }",
+            "null_resource.a[0]: Unsupported argument: An argument named \"trigers\" is not expected here.",
+        ),
+        (
+            "foo {}",
+            "null_resource.a[0]: Unsupported block type: Blocks of type \"foo\" are not expected here.",
+        ),
         (
             "triggers = { a = \"1\" }\n  lifecycle { create_before_destroy = true }",
             "",
@@ -2564,6 +2575,8 @@ fn watch_reads_elapsed_seconds() {
     let dir = tempfile::tempdir().unwrap();
     let t = ok(oxid_input(dir.path(), &["watch"], &fixture));
     assert!(t.contains("time_sleep.wait: Complete after 2.0s"), "{t}");
+    // Planned, then applied: still one resource
+    assert!(t.contains("Watched 1 resource(s)"), "{t}");
 }
 
 /// `-c` takes a single file as well as a directory, and a stray .yaml next to .tf files is
@@ -2718,4 +2731,174 @@ fn init_keeps_opentofu_lock_file_usable_and_shows_imported_providers() {
             .unwrap();
         assert!(row.trim_end().ends_with(" null"), "{host}: {list}");
     }
+}
+
+/// An untyped variable set by `TF_VAR_n=2` is the string "2", which `count` converts to a
+/// number, as in OpenTofu; a string that is not a number is still refused.
+#[test]
+fn count_converts_a_numeric_string() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nvariable \"n\" {{}}\nresource \"null_resource\" \"a\" {{ count = var.n }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid_env(dir.path(), &["plan"], &[("TF_VAR_n", "2")]));
+    assert!(plan.contains("Plan: 2 to add"), "{plan}");
+    let o = oxid_env(dir.path(), &["plan"], &[("TF_VAR_n", "x")]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("count must evaluate to a number"),
+        "{}",
+        text(&o)
+    );
+}
+
+/// Variable values, lowest to highest precedence, as in Terraform and OpenTofu 1.11: defaults,
+/// `TF_VAR_*`, terraform.tfvars, terraform.tfvars.json, then *.auto.tfvars and
+/// *.auto.tfvars.json together in lexical order. Expected values were checked with `tofu plan`.
+#[test]
+fn variable_values_follow_terraform_precedence() {
+    let names = ["def", "env", "tfv", "json", "auto", "aj", "b"];
+    let mut config = String::new();
+    for n in names {
+        config += &format!("variable \"v_{n}\" {{ default = \"default\" }}\n");
+    }
+    config +=
+        "variable \"t\" {}\nvariable \"nn\" {\n  default  = \"decl\"\n  nullable = false\n}\n";
+    config += "output \"o\" { value = join(\",\", [var.v_def, var.v_env, var.v_tfv, var.v_json, var.v_auto, var.v_aj, var.v_b, var.t, var.nn]) }\n";
+    let dir = project(&config);
+    for (file, body) in [
+        (
+            "terraform.tfvars",
+            "v_tfv = \"tfvars\"\nv_json = \"tfvars\"\nv_auto = \"tfvars\"\n",
+        ),
+        // JSON strings are literals, not templates; null for a non-nullable variable is its
+        // declared default, even over TF_VAR_nn.
+        (
+            "terraform.tfvars.json",
+            r#"{"v_json": "tfvars.json", "v_auto": "tfvars.json", "v_aj": "tfvars.json", "t": "${x}", "nn": null}"#,
+        ),
+        (
+            "a.auto.tfvars",
+            "v_auto = \"a.auto.tfvars\"\nv_aj = \"a.auto.tfvars\"\nv_b = \"a.auto.tfvars\"\n",
+        ),
+        (
+            "a.auto.tfvars.json",
+            r#"{"v_aj": "a.auto.tfvars.json", "v_b": "a.auto.tfvars.json"}"#,
+        ),
+        ("b.auto.tfvars", "v_b = \"b.auto.tfvars\"\n"),
+    ] {
+        std::fs::write(dir.path().join(file), body).unwrap();
+    }
+    let env: Vec<String> = names[1..]
+        .iter()
+        .map(|n| format!("TF_VAR_v_{n}"))
+        .chain(["TF_VAR_nn".to_string()])
+        .collect();
+    let env: Vec<(&str, &str)> = env.iter().map(|k| (k.as_str(), "env")).collect();
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid_env(dir.path(), &["plan"], &env));
+    assert!(
+        plan.contains(
+            r#"+ o = "default,env,tfvars,tfvars.json,a.auto.tfvars,a.auto.tfvars.json,b.auto.tfvars,${x},decl""#
+        ),
+        "{plan}"
+    );
+}
+
+/// A replacement is logged as `replace-destroy` of the old object and `replace-create` of the
+/// new one (in the order they happen), never as an `update`.
+#[test]
+fn replacements_are_logged_as_replace_create() {
+    for (cbd, expected) in [
+        (false, ["create", "replace-destroy", "replace-create"]),
+        (true, ["create", "replace-create", "replace-destroy"]),
+    ] {
+        let dir = project(&format!(
+            "{NULL_ONLY}\nvariable \"v\" {{}}\nresource \"null_resource\" \"a\" {{\n  triggers = {{ v = var.v }}\n  lifecycle {{ create_before_destroy = {cbd} }}\n}}\n"
+        ));
+        ok(oxid(dir.path(), &["init"]));
+        for v in ["one", "two"] {
+            ok(oxid_env(
+                dir.path(),
+                &["apply", "--auto-approve"],
+                &[("TF_VAR_v", v)],
+            ));
+        }
+        let actions: Vec<String> = query(
+            dir.path(),
+            "SELECT action FROM resource_history ORDER BY rowid",
+        )
+        .iter()
+        .map(|r| r["action"].as_str().unwrap().to_string())
+        .collect();
+        assert_eq!(actions, expected, "create_before_destroy = {cbd}");
+        let history = ok(oxid(dir.path(), &["history", "null_resource.a"]));
+        assert!(history.contains("+  replace"), "{history}");
+    }
+}
+
+/// The `oxid history` footer offers more rows only when there are more.
+#[test]
+fn history_footer_offers_more_only_when_there_is_more() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nvariable \"v\" {{}}\nresource \"null_resource\" \"a\" {{ triggers = {{ v = var.v }} }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    for v in ["one", "two"] {
+        ok(oxid_env(
+            dir.path(),
+            &["apply", "--auto-approve"],
+            &[("TF_VAR_v", v)],
+        ));
+    }
+    // create, replace-destroy, replace-create
+    let all = ok(oxid(dir.path(), &["history", "null_resource.a"]));
+    assert!(all.contains("3 entries shown\n"), "{all}");
+    assert!(!all.contains("for more"), "{all}");
+    let two = ok(oxid(dir.path(), &["history", "null_resource.a", "-n", "2"]));
+    assert!(
+        two.contains("2 entries shown (use -n 50 for more)"),
+        "{two}"
+    );
+}
+
+/// Plan calls the provider's ValidateResourceConfig for resources that change, as Terraform
+/// does, so validators that PlanResourceChange does not run fail the plan with their error.
+#[test]
+fn plan_runs_provider_config_validation() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" { length = 0 }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(
+        t.contains("random_password.p: invalid configuration")
+            && t.contains(
+                "Invalid Attribute Value: Attribute length value must be at least 1, got: 0"
+            ),
+        "{t}"
+    );
+}
+
+/// `oxid graph` labels a data source by its address, `data.<type>.<name>`.
+#[test]
+fn graph_labels_data_sources_once() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\ndata \"null_data_source\" \"d\" {{}}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    let dot = ok(oxid(dir.path(), &["graph"]));
+    assert!(
+        dot.contains("label=\"data.null_data_source.d\\nnull_data_source\""),
+        "{dot}"
+    );
+    assert!(!dot.contains("data.data."), "{dot}");
 }

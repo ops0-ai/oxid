@@ -75,61 +75,53 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
 
     workspace.resolve_provider_sources();
 
-    // Load .tfvars files and apply them to variable defaults.
-    // Precedence (highest to lowest):
-    //   1. TF_VAR_xxx environment variables
-    //   2. terraform.tfvars (if present)
-    //   3. *.auto.tfvars (alphabetical)
-    //   4. Variable defaults from .tf files
-    let tfvars = load_tfvars(dir)?;
-    apply_tfvars(&mut workspace, &tfvars);
-
-    // Apply TF_VAR_xxx environment variables (highest precedence)
-    apply_env_vars(&mut workspace)?;
+    // Variable values, lowest to highest precedence (as in Terraform): defaults,
+    // TF_VAR_* environment variables, terraform.tfvars, terraform.tfvars.json, then
+    // *.auto.tfvars / *.auto.tfvars.json in lexical order. Oxid has no -var/-var-file.
+    let mut values = env_var_values(&workspace)?;
+    for file in tfvars_files(dir)? {
+        tracing::info!("Loading {}", file.display());
+        values.extend(parse_tfvars_file(&file)?);
+    }
+    apply_tfvars(&mut workspace, &values);
 
     Ok(workspace)
 }
 
-/// Load variable values from .tfvars files in the directory.
-fn load_tfvars(dir: &Path) -> Result<HashMap<String, Expression>> {
-    let mut values = HashMap::new();
-
-    // Load terraform.tfvars if present
-    let default_tfvars = dir.join("terraform.tfvars");
-    if default_tfvars.exists() {
-        tracing::info!("Loading {}", default_tfvars.display());
-        let parsed = parse_tfvars_file(&default_tfvars)?;
-        values.extend(parsed);
-    }
-
-    // Load *.auto.tfvars files (alphabetical order)
-    let entries = std::fs::read_dir(dir)?;
-    let mut auto_files: Vec<std::path::PathBuf> = entries
+/// The variable files Terraform loads automatically, in precedence order (lowest first).
+fn tfvars_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut files: Vec<std::path::PathBuf> = ["terraform.tfvars", "terraform.tfvars.json"]
+        .iter()
+        .map(|n| dir.join(n))
+        .filter(|p| p.is_file())
+        .collect();
+    let mut auto_files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".auto.tfvars"))
-                .unwrap_or(false)
+                .is_some_and(|n| n.ends_with(".auto.tfvars") || n.ends_with(".auto.tfvars.json"))
         })
         .collect();
     auto_files.sort();
-
-    for file in &auto_files {
-        tracing::info!("Loading {}", file.display());
-        let parsed = parse_tfvars_file(file)?;
-        values.extend(parsed);
-    }
-
-    Ok(values)
+    files.extend(auto_files);
+    Ok(files)
 }
 
-/// Parse a single .tfvars file into a map of variable name → Expression.
-/// .tfvars files are HCL-formatted key-value assignments.
+/// Parse a single .tfvars file (HCL assignments) or .tfvars.json file (a JSON object)
+/// into a map of variable name → Expression.
 fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
     let content =
         std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?;
+    if path.extension().is_some_and(|e| e == "json") {
+        let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&content)
+            .context(format!("Failed to parse {}", path.display()))?;
+        return Ok(obj
+            .into_iter()
+            .map(|(k, v)| (k, Expression::Literal(json_to_value(v))))
+            .collect());
+    }
     let body: hcl::Body =
         hcl::from_str(&content).context(format!("Failed to parse {}", path.display()))?;
 
@@ -144,7 +136,26 @@ fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
     Ok(values)
 }
 
-/// Apply tfvars values to workspace variables by overriding their defaults.
+/// A JSON value as a literal: strings in .tfvars.json are not templates, as in Terraform.
+fn json_to_value(v: serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => Value::Int(i.into()),
+            (_, Some(u)) => Value::Int(u.into()),
+            _ => Value::Float(n.as_f64().unwrap_or_default()),
+        },
+        serde_json::Value::String(s) => Value::String(s),
+        serde_json::Value::Array(a) => Value::List(a.into_iter().map(json_to_value).collect()),
+        serde_json::Value::Object(o) => {
+            Value::Map(o.into_iter().map(|(k, v)| (k, json_to_value(v))).collect())
+        }
+    }
+}
+
+/// Apply variable values (env and files, merged) to workspace variables by overriding their
+/// defaults.
 fn apply_tfvars(workspace: &mut WorkspaceConfig, tfvars: &HashMap<String, Expression>) {
     for var in &mut workspace.variables {
         if let Some(value) = tfvars.get(&var.name) {
@@ -159,11 +170,12 @@ fn apply_tfvars(workspace: &mut WorkspaceConfig, tfvars: &HashMap<String, Expres
     }
 }
 
-/// Apply TF_VAR_xxx environment variables to workspace variables. As in Terraform, the
-/// value is a raw string unless the variable has a collection, structural or `any` type,
-/// when it is parsed as an HCL expression (`TF_VAR_ids='["a","b"]'`).
-fn apply_env_vars(workspace: &mut WorkspaceConfig) -> Result<()> {
-    for var in &mut workspace.variables {
+/// Values of `TF_VAR_*` environment variables. As in Terraform, the value is a raw string
+/// unless the variable has a collection, structural or `any` type, when it is parsed as an
+/// HCL expression (`TF_VAR_ids='["a","b"]'`).
+fn env_var_values(workspace: &WorkspaceConfig) -> Result<HashMap<String, Expression>> {
+    let mut values = HashMap::new();
+    for var in &workspace.variables {
         let env_key = format!("TF_VAR_{}", var.name);
         if let Ok(env_val) = std::env::var(&env_key) {
             let structural = var.var_type.as_deref().is_some_and(|t| {
@@ -171,15 +183,16 @@ fn apply_env_vars(workspace: &mut WorkspaceConfig) -> Result<()> {
                     .iter()
                     .any(|k| t.trim_start().starts_with(k))
             });
-            var.default = Some(if structural {
+            let value = if structural {
                 parser::parse_expression_str(&env_val)
                     .with_context(|| format!("{}: invalid value", env_key))?
             } else {
                 Expression::Literal(Value::String(env_val))
-            });
+            };
+            values.insert(var.name.clone(), value);
         }
     }
-    Ok(())
+    Ok(values)
 }
 
 /// Merge a partial workspace config into the main one.

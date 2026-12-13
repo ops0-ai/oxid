@@ -2035,7 +2035,8 @@ async fn cmd_watch() -> Result<()> {
 
     let stdin = std::io::stdin();
     let reader = stdin.lock();
-    let mut resource_count = 0usize;
+    // Each address once: a resource is planned, then applied.
+    let mut resources: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut errors = 0usize;
     let mut detected_source = "terraform"; // default, auto-detected from @module
     let start = std::time::Instant::now();
@@ -2101,7 +2102,6 @@ async fn cmd_watch() -> Result<()> {
 
         match event_type {
             "planned_change" => {
-                resource_count += 1;
                 let change = event
                     .get("change")
                     .cloned()
@@ -2114,6 +2114,7 @@ async fn cmd_watch() -> Result<()> {
                     .get("addr")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                resources.insert(change_addr.to_string());
                 let change_type = change_resource
                     .get("resource_type")
                     .and_then(|v| v.as_str())
@@ -2180,7 +2181,7 @@ async fn cmd_watch() -> Result<()> {
                 );
             }
             "apply_start" => {
-                resource_count += 1;
+                resources.insert(address.to_string());
                 tracing::info!(
                     event = "tf.resource.apply.start",
                     source = %detected_source,
@@ -2319,6 +2320,7 @@ async fn cmd_watch() -> Result<()> {
     }
 
     let elapsed = start.elapsed().as_secs();
+    let resource_count = resources.len();
     tracing::info!(
         event = "tf.watch.complete",
         source = %detected_source,
@@ -2355,7 +2357,12 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
 
     let ws = selected_workspace(cli, &*backend).await?;
 
-    let entries = backend.get_resource_history(&ws.id, address, limit).await?;
+    // One row past the limit tells whether there are more.
+    let mut entries = backend
+        .get_resource_history(&ws.id, address, limit.saturating_add(1))
+        .await?;
+    let more = entries.len() > limit;
+    entries.truncate(limit);
 
     if entries.is_empty() {
         println!("\nNo history found for {}.", address.bold());
@@ -2397,6 +2404,7 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
             "update" => "~  update".yellow(),
             "delete" => "-  delete".red(),
             "replace-destroy" => "-/+ replace".magenta(),
+            "replace-create" => "+  replace".magenta(),
             other => other.normal(),
         };
 
@@ -2552,11 +2560,15 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     }
 
     println!();
-    println!(
-        "  {} entries shown (use {} for more)",
-        entries.len(),
-        "-n 50".cyan()
-    );
+    if more {
+        println!(
+            "  {} entries shown (use {} for more)",
+            entries.len(),
+            format!("-n {}", limit.max(25).saturating_mul(2)).cyan()
+        );
+    } else {
+        println!("  {} entries shown", entries.len());
+    }
     println!();
 
     Ok(())
@@ -3111,7 +3123,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                 Default::default(),
             );
             let val = executor::engine::eval_expression(count_expr, &ctx)?;
-            if let Some(n) = val.as_u64() {
+            if let Some(n) = dag::resource_graph::count_number(&val).and_then(|n| n.as_u64()) {
                 for i in 0..n as usize {
                     config_addresses.insert(format!("{}[{}]", base, i));
                 }

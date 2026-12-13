@@ -374,6 +374,7 @@ async fn unsafe_registry_host_is_rejected_before_any_download() {
 #[test]
 fn config_is_checked_against_the_schema() {
     use oxid::executor::engine::check_config_against_schema;
+    use std::collections::HashSet;
     let schema = json!({"block": {
         "attributes": [{"name": "name", "type": "string"}, {"name": "tags", "type": ["map", "string"]}],
         "block_types": [
@@ -389,22 +390,47 @@ fn config_is_checked_against_the_schema() {
         "named": {"x": {"v": "1"}, "y": {"v": "2"}},
         "timeouts": {"create": "5m"}
     });
-    check_config_against_schema("t.a", &ok, &schema).unwrap();
-    for (config, needle) in [
+    let blocks =
+        |paths: &[&str]| -> HashSet<String> { paths.iter().map(|p| p.to_string()).collect() };
+    check_config_against_schema("t.a", &ok, &blocks(&["rule", "timeouts"]), &schema).unwrap();
+    let arg = |name: &str| {
+        format!("t.a: Unsupported argument: An argument named \"{name}\" is not expected here.")
+    };
+    let block = |name: &str| {
+        format!("t.a: Unsupported block type: Blocks of type \"{name}\" are not expected here.")
+    };
+    for (config, paths, expected) in [
+        (json!({"bogus": 1}), blocks(&[]), arg("bogus")),
+        // `trigers = { a = "1" }`: an object-valued argument, not a block (as in OpenTofu)
+        (json!({"trigers": {"a": "1"}}), blocks(&[]), arg("trigers")),
+        (json!({"foo": {}}), blocks(&["foo"]), block("foo")),
         (
-            json!({"bogus": 1}),
-            "Unsupported argument: an argument named \"bogus\"",
+            json!({"rule": [{"port": 1, "nope": 2}]}),
+            blocks(&["rule"]),
+            arg("rule.nope"),
         ),
         (
-            json!({"foo": {}}),
-            "Unsupported block type: blocks of type \"foo\"",
+            json!({"rule": {"nope": 2}}),
+            blocks(&["rule"]),
+            arg("rule.nope"),
         ),
-        (json!({"rule": [{"port": 1, "nope": 2}]}), "\"rule.nope\""),
-        (json!({"rule": {"nope": 2}}), "\"rule.nope\""),
-        (json!({"named": {"x": {"nope": "1"}}}), "\"named.nope\""),
+        (
+            json!({"rule": {"nope": {}}}),
+            blocks(&["rule", "rule.nope"]),
+            block("rule.nope"),
+        ),
+        (
+            json!({"rule": {"nope": {}}}),
+            blocks(&["rule"]),
+            arg("rule.nope"),
+        ),
+        (
+            json!({"named": {"x": {"nope": "1"}}}),
+            blocks(&["named"]),
+            arg("named.nope"),
+        ),
     ] {
-        let e = check_config_against_schema("t.a", &config, &schema).unwrap_err();
-        let msg = format!("{e:#}");
-        assert!(msg.contains(needle) && msg.starts_with("t.a: "), "{msg}");
+        let e = check_config_against_schema("t.a", &config, &paths, &schema).unwrap_err();
+        assert_eq!(format!("{e:#}"), expected);
     }
 }

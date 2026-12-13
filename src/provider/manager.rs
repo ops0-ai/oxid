@@ -330,6 +330,21 @@ impl ProviderManager {
         Ok(schema)
     }
 
+    /// Validate a resource configuration (ValidateResourceConfig); provider errors fail it.
+    pub async fn validate_resource_config(
+        &self,
+        source: &str,
+        type_name: &str,
+        config: &serde_json::Value,
+    ) -> Result<()> {
+        let key = self.instance_key(source)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        conn.validate_resource_config(type_name, config).await
+    }
+
     /// Execute a plan for a single resource.
     /// Uses read lock — multiple plans can run concurrently.
     pub async fn plan_resource(

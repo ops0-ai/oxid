@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -1143,8 +1143,13 @@ impl ResourceEngine {
                                 .upsert_resource_checked(&resource_state, expected_version)
                                 .await?;
 
-                            // Record change in history
-                            let action = if prior_state.is_some() {
+                            // Record change in history: a replacement's new object is
+                            // `replace-create`, its old one `replace-destroy`.
+                            let action = if prior_state.is_some()
+                                && !plan_result.requires_replace.is_empty()
+                            {
+                                "replace-create"
+                            } else if prior_state.is_some() {
                                 "update"
                             } else {
                                 "create"
@@ -1749,7 +1754,7 @@ impl NodePlanner {
                     .ok()
                     .flatten();
                 if let Some(ref s) = schema {
-                    check_config_against_schema(address, &user_config, s)?;
+                    check_config_against_schema(address, &user_config, &config.block_paths, s)?;
                     check_ignore_changes(address, &config.lifecycle.ignore_changes, s)?;
                 }
                 let pad = |v: &serde_json::Value| match schema {
@@ -1854,6 +1859,17 @@ impl NodePlanner {
                         &plan_result.requires_replace,
                     )
                 };
+                // Provider validation (ValidateResourceConfig), as Terraform runs before
+                // planning, but only for resources that change: on an unchanged one it costs
+                // ~15% of a 1000-resource no-op plan, and that config was valid when applied.
+                if matches!(
+                    action,
+                    ResourceAction::Create | ResourceAction::Update | ResourceAction::Replace
+                ) {
+                    pm.validate_resource_config(provider_source, resource_type, &config_json)
+                        .await
+                        .with_context(|| format!("{}: invalid configuration", address))?;
+                }
                 check_prevent_destroy(address, &action, &config.lifecycle)?;
 
                 // A replacement is a new object: plan it as a create so computed
@@ -1960,7 +1976,7 @@ impl NodePlanner {
                     .ok()
                     .flatten();
                 if let Some(ref s) = schema {
-                    check_config_against_schema(address, &user_config, s)?;
+                    check_config_against_schema(address, &user_config, &config.block_paths, s)?;
                 }
 
                 // Config depends on values known only after apply, or on changes not made
@@ -2545,9 +2561,11 @@ pub fn schema_sensitive_keys(schema: &serde_json::Value) -> Vec<String> {
 /// Refuse arguments and nested blocks that the resource or data source schema does not define,
 /// as Terraform does ("Unsupported argument" / "Unsupported block type"). Meta-arguments
 /// (count, for_each, provider, depends_on, lifecycle) never reach the config map.
+/// `block_paths` names the keys written as blocks (see `ResourceConfig::block_paths`).
 pub fn check_config_against_schema(
     address: &str,
     config: &serde_json::Value,
+    block_paths: &HashSet<String>,
     schema: &serde_json::Value,
 ) -> Result<()> {
     fn names<'a>(
@@ -2565,6 +2583,7 @@ pub fn check_config_against_schema(
     }
     fn check(
         address: &str,
+        block_paths: &HashSet<String>,
         within: &str,
         config: &serde_json::Value,
         block: &serde_json::Value,
@@ -2588,35 +2607,31 @@ pub fn check_config_against_schema(
                 match value {
                     serde_json::Value::Array(items) => {
                         for item in items {
-                            check(address, &within, item, nested)?;
+                            check(address, block_paths, &within, item, nested)?;
                         }
                     }
                     serde_json::Value::Object(m) if is_map => {
                         for item in m.values() {
-                            check(address, &within, item, nested)?;
+                            check(address, block_paths, &within, item, nested)?;
                         }
                     }
-                    other => check(address, &within, other, nested)?,
+                    other => check(address, block_paths, &within, other, nested)?,
                 }
                 continue;
             }
-            let is_block = value.is_object()
-                || value
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.is_object()));
-            if is_block {
+            if block_paths.contains(&format!("{within}{key}")) {
                 anyhow::bail!(
-                    "{address}: Unsupported block type: blocks of type \"{within}{key}\" are not expected here"
+                    "{address}: Unsupported block type: Blocks of type \"{within}{key}\" are not expected here."
                 );
             }
             anyhow::bail!(
-                "{address}: Unsupported argument: an argument named \"{within}{key}\" is not expected here"
+                "{address}: Unsupported argument: An argument named \"{within}{key}\" is not expected here."
             );
         }
         Ok(())
     }
     match schema.get("block") {
-        Some(block) => check(address, "", config, block),
+        Some(block) => check(address, block_paths, "", config, block),
         None => Ok(()),
     }
 }
@@ -3226,6 +3241,7 @@ fn add_orphans(
             depends_on: vec![],
             lifecycle: Default::default(),
             attributes: HashMap::new(),
+            block_paths: Default::default(),
             provisioners: vec![],
             source_location: None,
         };
