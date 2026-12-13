@@ -61,6 +61,15 @@ struct Cli {
     #[arg(short, long, default_value = "10", global = true)]
     parallelism: usize,
 
+    /// How long to retry taking state locks another run holds, e.g. 30s or 5m (as
+    /// Terraform's `-lock-timeout`; default 0s: fail at once)
+    #[arg(long, global = true, default_value = "0s", value_parser = parse_lock_timeout)]
+    lock_timeout: std::time::Duration,
+
+    /// `--input=false`: never ask anything; apply and destroy then need `--auto-approve`
+    #[arg(long, global = true, default_value = "true", action = clap::ArgAction::Set)]
+    input: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -273,14 +282,42 @@ enum StateCommands {
         destination: String,
     },
 
-    /// Release a lock left behind by a crashed run (use `__workspace__` for the workspace lock)
+    /// Release a lock left behind by a crashed run (use `__workspace__` for the workspace lock),
+    /// or with `--run <id>` every lock of that run (marking it crashed if still running)
     Unlock {
         /// Locked resource address
-        address: String,
+        #[arg(required_unless_present = "run", conflicts_with = "run")]
+        address: Option<String>,
+
+        /// Release all the locks of this run (an id from `runs`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Save the objects a failed run could not, from its `.oxid/errored-<run_id>.json`
+    Recover {
+        /// The errored-objects file
+        file: String,
+    },
+
+    /// Operations started but never saved (oxid killed mid-apply): see `oxid plan`
+    Pending {
+        #[command(subcommand)]
+        command: PendingCommands,
     },
 
     /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<database>_<schema>)
     SetupQueryRole,
+}
+
+#[derive(Subcommand)]
+enum PendingCommands {
+    /// Forget the pending operations of an address (the object does not exist, or was
+    /// imported), so it can be created again
+    Clear {
+        /// Resource address
+        address: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -327,6 +364,10 @@ enum WorkspaceCommands {
 
 const DEFAULT_WORKSPACE: &str = "default";
 
+fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, String> {
+    state::lock::parse_duration(s).map_err(|e| e.to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     #[cfg(unix)]
@@ -339,7 +380,9 @@ async fn main() -> Result<()> {
         "destroy",
         "detailed-exitcode",
         "force",
+        "input",
         "json",
+        "lock-timeout",
         "out",
         "parallelism",
         "raw",
@@ -537,8 +580,32 @@ async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
     }
 }
 
-/// The workspace chosen by `oxid workspace select` (`<working dir>/.workspace`), or `default`.
+/// The workspace this process uses when set: `OXID_WORKSPACE`, else `TF_WORKSPACE` (as in
+/// OpenTofu), as (variable, name). An empty variable is unset. Checked as `workspace select`.
+fn workspace_override() -> Result<Option<(&'static str, String)>> {
+    for var in ["OXID_WORKSPACE", "TF_WORKSPACE"] {
+        match std::env::var(var) {
+            Ok(name) if name.is_empty() => {}
+            Ok(name) => {
+                check_workspace_name(&name)
+                    .with_context(|| format!("Invalid workspace name set using {var}"))?;
+                return Ok(Some((var, name)));
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("Invalid workspace name set using {var}: it is not valid UTF-8")
+            }
+            Err(std::env::VarError::NotPresent) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// The workspace in use: `OXID_WORKSPACE` or `TF_WORKSPACE` (see [`workspace_override`]), else
+/// the one chosen by `oxid workspace select` (`<working dir>/.workspace`), else `default`.
 fn selected_workspace_name(cli: &Cli) -> Result<String> {
+    if let Some((_, name)) = workspace_override()? {
+        return Ok(name);
+    }
     let path = format!("{}/.workspace", cli.working_dir);
     let Ok(file) = std::fs::read_to_string(&path) else {
         return Ok(DEFAULT_WORKSPACE.to_string());
@@ -889,6 +956,8 @@ async fn cmd_plan(
     backend.initialize().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
+    reap_dead_runs(&*backend, &ws.id).await?;
+    check_pending(cli, &*backend, &ws.id, None).await?;
 
     // With --json, stdout carries only the JSON plan: progress goes to stderr.
     let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
@@ -1030,6 +1099,9 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         targets = ?targets,
         "Starting apply"
     );
+    if !auto_approve {
+        require_input(cli)?;
+    }
     let workspace = loader::load_workspace(Path::new(&cli.config))?;
 
     // Validate count/for_each references before applying
@@ -1064,6 +1136,11 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         })
         .collect();
     output::formatter::print_resource_plan(&plan, &[]);
+    reap_dead_runs(&*backend, &ws.id).await?;
+    if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan)).await {
+        engine.shutdown().await?;
+        return Err(e);
+    }
 
     if !plan.has_changes() {
         // Output changes alone are saved below (the plan listed them), once confirmed.
@@ -1073,7 +1150,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
             .all(|o| o.action == executor::engine::ResourceAction::NoOp)
         {
             println!("\n{}", "No changes. Infrastructure is up-to-date.".green());
-        } else if !auto_approve && !confirm_apply(&ws.name)? {
+        } else if !auto_approve && !confirm_apply(cli, &ws.name)? {
             engine.shutdown().await?;
             bail!("Apply cancelled.");
         }
@@ -1094,7 +1171,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         return Ok(());
     }
 
-    if !auto_approve && !confirm_apply(&ws.name)? {
+    if !auto_approve && !confirm_apply(cli, &ws.name)? {
         engine.shutdown().await?;
         bail!("Apply cancelled.");
     }
@@ -1114,7 +1191,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         .flat_map(|c| [Some(c.address.clone()), c.moved_from.clone()])
         .flatten()
         .collect();
-    let locks = acquire_run_locks(&*backend, &ws.id, &changed).await?;
+    let locks = acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await?;
 
     let applied = hold_run_locks(&*backend, &locks, async {
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
@@ -1132,6 +1209,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 &ws.id,
                 "apply",
                 (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
+                state::lock::process_holder(),
             )
             .await?;
 
@@ -1144,6 +1222,12 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 Some(&run_id),
             )
             .await?;
+        if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {
+            let _ = backend
+                .complete_run(&run_id, "failed", 0, summary.failed as i32)
+                .await;
+            return Err(e);
+        }
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
         // Skipped nodes (after a failure or an interrupt) mean the run did not finish.
@@ -1207,8 +1291,20 @@ fn in_workspace(name: &str) -> String {
     }
 }
 
+/// With `-input=false` nothing may be asked: approval must come from `-auto-approve`.
+fn require_input(cli: &Cli) -> Result<()> {
+    if !cli.input {
+        bail!(
+            "No approval: oxid cannot ask for interactive approval when -input=false is set. \
+             Enable the -auto-approve option to apply without approval."
+        );
+    }
+    Ok(())
+}
+
 /// Asks to apply the plan shown; only `yes` is accepted.
-fn confirm_apply(workspace: &str) -> Result<bool> {
+fn confirm_apply(cli: &Cli, workspace: &str) -> Result<bool> {
+    require_input(cli)?;
     println!(
         "\nDo you want to perform these actions{}? Only '{}' will be accepted.",
         in_workspace(workspace),
@@ -1221,6 +1317,135 @@ fn confirm_apply(workspace: &str) -> Result<bool> {
     std::io::stdin().read_line(&mut input)?;
     // Anything else fails the command ("Apply cancelled."), exit 1 as in OpenTofu.
     Ok(input.trim() == "yes")
+}
+
+/// Report operations journaled by a run that died before saving their outcome (and errored
+/// files not yet recovered). With `plan`, refuse to create anything at their addresses: the
+/// object may already exist.
+async fn check_pending(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    plan: Option<&executor::engine::PlanSummary>,
+) -> Result<()> {
+    let errored: Vec<String> = glob::glob(&format!(
+        "{}/errored-*.json",
+        glob::Pattern::escape(&cli.working_dir)
+    ))
+    .into_iter()
+    .flatten()
+    .flatten()
+    .map(|p| p.display().to_string())
+    .collect();
+    for file in &errored {
+        eprintln!(
+            "{} {file} holds objects a failed run could not save to state; run `oxid state recover {file}` (then delete the file).",
+            "warning:".yellow().bold()
+        );
+    }
+    let pending = backend.list_pending_ops(workspace_id).await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "\n{} these operations were started but their outcome was never saved to state \
+         (oxid was killed, crashed, or could not write the state):",
+        "warning:".yellow().bold()
+    );
+    for p in &pending {
+        let run = p.run_id.as_deref().unwrap_or("?");
+        if p.action == "delete" {
+            eprintln!(
+                "  - {} (delete, run {run}, {}): it may already be destroyed while still in state; \
+                 the next refresh shows which. Then run `oxid state pending clear {}`.",
+                p.address, p.created_at, p.address
+            );
+        } else {
+            eprintln!(
+                "  - {} ({}, run {run}, {}): it may exist in reality but is not in state.\n      \
+                 If it exists: `oxid import resource {} <id>` (or `oxid state recover` the errored \
+                 file that has it). If not: `oxid state pending clear {}`.",
+                p.address, p.action, p.created_at, p.address, p.address
+            );
+        }
+    }
+    eprintln!();
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+    let blocked: Vec<&str> = plan
+        .changes
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.action,
+                executor::engine::ResourceAction::Create
+                    | executor::engine::ResourceAction::Replace
+            )
+        })
+        .filter(|c| {
+            pending
+                .iter()
+                .any(|p| p.address == c.address && p.action != "delete")
+        })
+        .map(|c| c.address.as_str())
+        .collect();
+    if !blocked.is_empty() {
+        bail!(
+            "Refusing to create {}: an earlier run may already have created it (see above). \
+             Import it with `oxid import resource <address> <id>`, or if it does not exist run \
+             `oxid state pending clear <address>`.",
+            blocked.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// After a run whose state writes failed: its unsaved objects are written to
+/// `<working dir>/errored-<run_id>.json` (owner-only), and the error to return names the file.
+fn state_write_failed(
+    cli: &Cli,
+    ws: &state::models::Workspace,
+    run_id: &str,
+    summary: &executor::engine::ApplySummary,
+) -> Option<anyhow::Error> {
+    let error = summary.state_error.as_ref()?;
+    if summary.unsaved.is_empty() {
+        return Some(anyhow::anyhow!(
+            "Failed to save state: {error}\nThe run stopped there; no object was left unsaved."
+        ));
+    }
+    let file = executor::journal::ErroredFile {
+        format_version: executor::journal::ERRORED_FORMAT_VERSION,
+        oxid_version: env!("CARGO_PKG_VERSION").to_string(),
+        run_id: Some(run_id.to_string()),
+        workspace: ws.name.clone(),
+        workspace_id: ws.id.clone(),
+        error: error.clone(),
+        objects: summary.unsaved.clone(),
+    };
+    let json = serde_json::to_vec_pretty(&file).unwrap_or_default();
+    let path = Path::new(&cli.working_dir).join(format!("errored-{run_id}.json"));
+    let n = summary.unsaved.len();
+    Some(match write_private_file(&path, &json) {
+        Ok(()) => anyhow::anyhow!(
+            "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in state; \
+             they were written to {}. Fix the cause (e.g. free disk space), then run \
+             `oxid state recover {}`.",
+            path.display(),
+            path.display()
+        ),
+        Err(e) => {
+            // Last resort, as OpenTofu prints the state it could not write.
+            eprintln!("{}", String::from_utf8_lossy(&json));
+            anyhow::anyhow!(
+                "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in \
+                 state, and writing them to {} failed too ({e:#}); they are printed above: save \
+                 them to a file and run `oxid state recover <file>`.",
+                path.display()
+            )
+        }
+    })
 }
 
 /// Best effort: a failed save only means the next run upgrades the state again.
@@ -1239,34 +1464,84 @@ async fn save_upgraded_states(
 
 use state::lock::RUN_LOCK_TTL_SECS;
 
-fn lock_holder() -> String {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".into());
-    let agent = std::env::var("OXID_AGENT_ID")
-        .map(|a| format!(" agent={a}"))
-        .unwrap_or_default();
-    format!("{user} pid={}{agent}", std::process::id())
+/// Locks and `running` runs of oxid processes of this host that died (killed, crashed):
+/// released and marked crashed, with a warning. Other hosts' locks wait for their TTL.
+async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Result<()> {
+    let mut holders = backend.lock_holders(workspace_id).await?;
+    let runs = backend.list_runs(workspace_id, 50).await?;
+    holders.extend(
+        runs.into_iter()
+            .filter(|r| r.status == state::models::run_status::RUNNING)
+            .filter_map(|r| r.holder),
+    );
+    holders.sort();
+    holders.dedup();
+    for holder in holders
+        .iter()
+        .filter(|h| state::lock::holder_is_dead_here(h))
+    {
+        let released = backend.release_holder(workspace_id, holder).await?;
+        eprintln!(
+            "{} the oxid process `{holder}` is gone (killed or crashed): released its {released} state lock(s) and marked its run crashed.",
+            "warning:".yellow().bold()
+        );
+    }
+    Ok(())
 }
 
-/// Take all-or-nothing locks on `addresses`, turning a held lock into an actionable error.
+/// Take all-or-nothing locks on `addresses`, retrying with backoff (1s doubling to 16s, as
+/// OpenTofu) for up to `timeout` while another run holds one; then an error naming the holder.
 async fn acquire_run_locks(
     backend: &dyn StateBackend,
     workspace_id: &str,
     addresses: &[String],
+    timeout: std::time::Duration,
 ) -> Result<Vec<state::models::Lock>> {
     if addresses.is_empty() {
         return Ok(Vec::new());
     }
-    backend
-        .acquire_locks(workspace_id, addresses, &lock_holder(), RUN_LOCK_TTL_SECS)
-        .await
-        .map_err(|e| match e.downcast_ref::<state::error::StateError>() {
-            Some(held @ state::error::StateError::LockHeld { address, .. }) => anyhow::anyhow!(
-                "{held}. Wait for that run to finish, or if it crashed run `oxid state unlock {address}`."
-            ),
-            _ => e,
-        })
+    reap_dead_runs(backend, workspace_id).await?;
+    let started = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_secs(1);
+    loop {
+        let e = match backend
+            .acquire_locks(
+                workspace_id,
+                addresses,
+                state::lock::process_holder(),
+                RUN_LOCK_TTL_SECS,
+            )
+            .await
+        {
+            Ok(locks) => return Ok(locks),
+            Err(e) => e,
+        };
+        let Some(
+            held @ state::error::StateError::LockHeld {
+                address, holder, ..
+            },
+        ) = e.downcast_ref::<state::error::StateError>()
+        else {
+            return Err(e);
+        };
+        if state::lock::holder_is_dead_here(holder) {
+            reap_dead_runs(backend, workspace_id).await?;
+            continue;
+        }
+        let waited = started.elapsed();
+        if waited >= timeout {
+            let after = match timeout.is_zero() {
+                true => String::new(),
+                false => format!(" (gave up after {:.0?})", waited),
+            };
+            bail!(
+                "Error acquiring the state lock{after}: {held}. Wait for that run to finish \
+                 (or retry with -lock-timeout=<duration>), or if it crashed run `oxid state unlock {address}`."
+            );
+        }
+        tokio::time::sleep(delay.min(timeout - waited)).await;
+        delay = (delay * 2).min(std::time::Duration::from_secs(16));
+    }
 }
 
 /// Run `work` holding `locks`: renewed while it runs, Ctrl-C interrupts it (exit 130).
@@ -1287,9 +1562,9 @@ async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::L
     let ids: Vec<String> = locks.iter().map(|l| l.lock_id.clone()).collect();
     if let Err(e) = backend.release_locks(&ids).await {
         eprintln!(
-            "{} failed to release state locks: {e:#}. They expire after {}h, or run `oxid state unlock <address>`.",
+            "{} failed to release state locks: {e:#}. They expire after {} minutes (at once for the next run on this host), or run `oxid state unlock --run <id>`.",
             "warning:".yellow().bold(),
-            RUN_LOCK_TTL_SECS / 3600
+            RUN_LOCK_TTL_SECS / 60
         );
     }
 }
@@ -1474,7 +1749,9 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     };
 
     // A run, as apply records, so the history rows of this sync share its id.
-    let run_id = backend.start_run(&ws.id, "sync", 0).await?;
+    let run_id = backend
+        .start_run(&ws.id, "sync", 0, state::lock::process_holder())
+        .await?;
     let synced = backend
         .sync_tfstate(&ws.id, &state_json, Some(&run_id))
         .await;
@@ -1513,11 +1790,16 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
         targets = ?targets,
         "Starting destroy"
     );
+    if !auto_approve {
+        require_input(cli)?;
+    }
     let workspace = loader::load_workspace(Path::new(&cli.config))?;
     let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
+    reap_dead_runs(&*backend, &ws.id).await?;
+    check_pending(cli, &*backend, &ws.id, None).await?;
 
     // What this destroy removes, and the versions it is based on (re-checked under the locks)
     let rows = backend
@@ -1553,6 +1835,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
     );
 
     if !auto_approve {
+        require_input(cli)?;
         println!(
             "\nDo you really want to destroy {}{}? Only '{}' will be accepted.",
             if targets.is_empty() {
@@ -1584,7 +1867,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
     } else {
         to_destroy.clone()
     };
-    let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses).await?;
+    let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await?;
     let destroyed = hold_run_locks(&*backend, &locks, async {
         let rows = backend
             .list_resources(&ws.id, &ResourceFilter::default())
@@ -1604,7 +1887,12 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
             bail!("State changed after this destroy plan was made (another run?). Re-run destroy.");
         }
         let run_id = backend
-            .start_run(&ws.id, "destroy", to_destroy.len() as i32)
+            .start_run(
+                &ws.id,
+                "destroy",
+                to_destroy.len() as i32,
+                state::lock::process_holder(),
+            )
             .await?;
         let summary = engine
             .destroy(
@@ -1615,6 +1903,12 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
                 Some(&run_id),
             )
             .await?;
+        if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {
+            let _ = backend
+                .complete_run(&run_id, "failed", 0, summary.failed as i32)
+                .await;
+            return Err(e);
+        }
         let status = if summary.failed == 0 && summary.skipped == 0 {
             "succeeded"
         } else {
@@ -1701,7 +1995,13 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             if resource.is_none() {
                 bail!("Resource '{}' not found in state.", address);
             }
-            let locks = acquire_run_locks(&*backend, &ws.id, std::slice::from_ref(address)).await?;
+            let locks = acquire_run_locks(
+                &*backend,
+                &ws.id,
+                std::slice::from_ref(address),
+                cli.lock_timeout,
+            )
+            .await?;
             let removed = backend.delete_resource(&ws.id, address).await;
             release_run_locks(&*backend, &locks).await;
             removed?;
@@ -1716,9 +2016,13 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             destination,
         } => {
             let (dest_type, dest_name, dest_index) = parse_instance_address(destination)?;
-            let locks =
-                acquire_run_locks(&*backend, &ws.id, &[source.clone(), destination.clone()])
-                    .await?;
+            let locks = acquire_run_locks(
+                &*backend,
+                &ws.id,
+                &[source.clone(), destination.clone()],
+                cli.lock_timeout,
+            )
+            .await?;
             // Read under the locks; both writes are version-checked.
             let moved_result = async {
                 let resource = backend
@@ -1756,11 +2060,46 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             output::formatter::print_success(&format!("Moved {} → {}", source, destination));
         }
 
-        StateCommands::Unlock { address } => {
-            if backend.force_unlock(address, &ws.id).await? {
-                output::formatter::print_success(&format!("Released lock on {}", address));
+        StateCommands::Unlock { address, run } => {
+            match (address, run) {
+                (_, Some(run)) => {
+                    let found = backend
+                        .list_runs(&ws.id, 10_000)
+                        .await?
+                        .into_iter()
+                        .find(|r| r.id == *run)
+                        .with_context(|| format!("No run {run} in workspace {}.", ws.name))?;
+                    let holder = found.holder.with_context(|| {
+                    format!("Run {run} was recorded by an older oxid; release its locks by address.")
+                })?;
+                    let released = backend.release_holder(&ws.id, &holder).await?;
+                    output::formatter::print_success(&format!(
+                        "Released {released} lock(s) of run {run}."
+                    ));
+                }
+                (Some(address), None) => {
+                    if backend.force_unlock(address, &ws.id).await? {
+                        output::formatter::print_success(&format!("Released lock on {}", address));
+                    } else {
+                        println!("No lock on {}; nothing to release.", address);
+                    }
+                }
+                (None, None) => unreachable!("clap requires an address or --run"),
+            }
+        }
+
+        StateCommands::Recover { file } => recover_unsaved(cli, &*backend, file).await?,
+
+        StateCommands::Pending {
+            command: PendingCommands::Clear { address },
+        } => {
+            let cleared = backend.clear_pending_ops(&ws.id, address).await?;
+            if cleared == 0 {
+                println!("No pending operation for {address}; nothing to clear.");
             } else {
-                println!("No lock on {}; nothing to release.", address);
+                output::formatter::print_success(&format!(
+                    "Cleared {cleared} pending operation(s) for {address}."
+                ));
             }
         }
 
@@ -1793,6 +2132,102 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         },
     }
 
+    Ok(())
+}
+
+/// `oxid state recover <file>`: save the objects of an errored-objects file (see
+/// [`executor::journal::ErroredFile`]) into its workspace, under locks. An address already
+/// holding the same object is left as it is; one holding another object is reported.
+async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> Result<()> {
+    use state::models::RowWrite;
+    let data: executor::journal::ErroredFile = serde_json::from_slice(
+        &std::fs::read(file).with_context(|| format!("Failed to read {file}"))?,
+    )
+    .with_context(|| format!("{file} is not an oxid errored-objects file"))?;
+    if data.format_version != executor::journal::ERRORED_FORMAT_VERSION {
+        bail!(
+            "{file} has format version {}; this oxid reads version {}",
+            data.format_version,
+            executor::journal::ERRORED_FORMAT_VERSION
+        );
+    }
+    let ws_id = &data.workspace_id;
+    if !backend
+        .list_workspaces()
+        .await?
+        .iter()
+        .any(|w| w.id == *ws_id)
+    {
+        bail!(
+            "The workspace {} the objects belong to is not in this state",
+            data.workspace
+        );
+    }
+    let addresses: Vec<String> = data.objects.iter().map(|o| o.address.clone()).collect();
+    let locks = acquire_run_locks(backend, ws_id, &addresses, cli.lock_timeout).await?;
+    let recovered = async {
+        let (mut saved, mut conflicts) = (0, Vec::new());
+        for o in &data.objects {
+            let current = backend.get_resource(ws_id, &o.address).await?;
+            match (o.resource(ws_id)?, current) {
+                (Some(row), None) => {
+                    let state = serde_json::from_str(&row.attributes_json)?;
+                    let attrs = executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
+                    backend
+                        .commit_change(&state::models::ChangeCommit {
+                            workspace_id: ws_id,
+                            address: &o.address,
+                            run_id: data.run_id.as_deref(),
+                            write: RowWrite::Upsert(&row, None),
+                            history_action: "recover",
+                            history_attributes: Some(&attrs),
+                        })
+                        .await?;
+                    saved += 1;
+                }
+                (Some(row), Some(cur)) => {
+                    let attrs = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
+                    if attrs(&cur.attributes_json) == attrs(&row.attributes_json) {
+                        backend.clear_pending_ops(ws_id, &o.address).await?;
+                    } else {
+                        conflicts.push(o.address.clone());
+                    }
+                }
+                (None, Some(cur)) if o.write == "delete" => {
+                    backend
+                        .commit_change(&state::models::ChangeCommit {
+                            workspace_id: ws_id,
+                            address: &o.address,
+                            run_id: data.run_id.as_deref(),
+                            write: RowWrite::Delete(cur.version),
+                            history_action: "recover",
+                            history_attributes: None,
+                        })
+                        .await?;
+                    saved += 1;
+                }
+                (None, _) => {
+                    backend.clear_pending_ops(ws_id, &o.address).await?;
+                }
+            }
+        }
+        anyhow::Ok((saved, conflicts))
+    }
+    .await;
+    release_run_locks(backend, &locks).await;
+    let (saved, conflicts) = recovered?;
+    output::formatter::print_success(&format!(
+        "Recovered {saved} object change(s) from {file} into workspace \"{}\".",
+        data.workspace
+    ));
+    if !conflicts.is_empty() {
+        bail!(
+            "These addresses now hold another object, left as it is: {}. To save the one from \
+             {file} instead, `oxid state rm` the address and recover again.",
+            conflicts.join(", ")
+        );
+    }
+    println!("You can delete {file} now.");
     Ok(())
 }
 
@@ -1976,17 +2411,17 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 Some(config::types::ResourceIndex::ForEach(k, _)) => Some(k.clone()),
                 None => None,
             };
-            // Fails if another run stored the address meanwhile
-            backend.upsert_resource_checked(&resource, None).await?;
-            let _ = backend
-                .record_resource_history(
-                    &ws.id,
+            // Fails if another run stored the address meanwhile; clears its pending operations.
+            backend
+                .commit_change(&state::models::ChangeCommit {
+                    workspace_id: &ws.id,
                     address,
-                    "import",
-                    Some(&resource.attributes_json),
-                    None,
-                )
-                .await;
+                    run_id: None,
+                    write: state::models::RowWrite::Upsert(&resource, None),
+                    history_action: "import",
+                    history_attributes: Some(&resource.attributes_json),
+                })
+                .await?;
 
             output::formatter::print_success(&format!("Imported {} (id: {}).", address, id));
         }
@@ -2012,6 +2447,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
     match command {
         WorkspaceCommands::List => {
             let selected = selected_workspace_name(cli)?;
+            let overridden = workspace_override()?;
             let workspaces = backend.list_workspaces().await?;
             if workspaces.is_empty() {
                 println!("{}", "No workspaces.".dimmed());
@@ -2029,10 +2465,23 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                 println!(" {} {}", marker, ws.name.bold());
             }
             println!();
+            if let Some((var, _)) = overridden {
+                println!("The active workspace is being overridden using the {var} environment variable.\n");
+            }
         }
 
         WorkspaceCommands::New { name } => {
             check_workspace_name(name)?;
+            if let Some((var, current)) = workspace_override()? {
+                if current != *name {
+                    bail!(
+                        "The workspace is currently overridden using the {var} environment variable. \
+                         You cannot create a new workspace when using this setting.\n\n\
+                         To create a new workspace, either unset this environment variable or update it \
+                         to match the workspace name you are trying to create, and then run this command again."
+                    );
+                }
+            }
             if backend.get_workspace(name).await?.is_some() {
                 bail!("Workspace '{}' already exists.", name);
             }
@@ -2045,6 +2494,13 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
 
         WorkspaceCommands::Select { name } => {
             check_workspace_name(name)?;
+            if let Some((var, _)) = workspace_override()? {
+                bail!(
+                    "The selected workspace is currently overridden using the {var} environment variable.\n\n\
+                     To select a new workspace, either update this environment variable or unset it \
+                     and then run this command again."
+                );
+            }
             backend
                 .get_workspace(name)
                 .await?

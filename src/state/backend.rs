@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::models::{
-    ImportResult, Lock, LockInfo, OutputValue, ResourceFilter, ResourceHistory, ResourceResult,
-    ResourceState, RunRecord, SyncResult, Workspace,
+    ChangeCommit, ImportResult, Lock, LockInfo, OutputValue, PendingOp, ResourceFilter,
+    ResourceHistory, ResourceResult, ResourceState, RunRecord, SyncResult, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -109,6 +109,13 @@ pub trait StateBackend: Send + Sync {
     /// heartbeat). Fails if any of them no longer exists (expired and reclaimed, or unlocked).
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()>;
 
+    /// The distinct holders of the workspace's unexpired locks.
+    async fn lock_holders(&self, workspace_id: &str) -> Result<Vec<String>>;
+
+    /// Release every lock `holder` has in the workspace and mark its runs still `running` as
+    /// `crashed`, in one transaction (its process is gone). Returns the locks released.
+    async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize>;
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     /// Current versions of the given addresses; missing resources are absent from the map.
@@ -150,6 +157,24 @@ pub trait StateBackend: Send + Sync {
         expected_version: i64,
     ) -> Result<i64>;
 
+    // ─── Intent journal ─────────────────────────────────────────────────────
+
+    /// Journal a provider operation before it is sent (see [`PendingOp`]).
+    async fn add_pending_op(&self, op: &PendingOp) -> Result<()>;
+
+    /// The workspace's pending operations left behind: those whose address (or the
+    /// workspace) no unexpired lock covers, i.e. no run is working on it.
+    async fn list_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>>;
+
+    /// Remove the pending operations of an address. Returns how many were removed.
+    async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize>;
+
+    /// Save the outcome of a provider operation in one transaction (see [`ChangeCommit`]):
+    /// the row write is checked as `upsert_resource_checked` / `delete_resource_checked`
+    /// (failing with `StateError::StaleResource` and writing nothing). Returns the new row
+    /// version of an upsert.
+    async fn commit_change(&self, change: &ChangeCommit<'_>) -> Result<Option<i64>>;
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     /// Set an output value.
@@ -190,12 +215,13 @@ pub trait StateBackend: Send + Sync {
 
     // ─── Runs ───────────────────────────────────────────────────────────────
 
-    /// Start a new execution run.
+    /// Start a new execution run, by `holder` (the process, as it holds locks).
     async fn start_run(
         &self,
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
+        holder: &str,
     ) -> Result<String>;
 
     /// Complete an execution run.

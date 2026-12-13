@@ -999,6 +999,41 @@ impl StateBackend for PostgresBackend {
         Ok(())
     }
 
+    async fn lock_holders(&self, workspace_id: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT locked_by FROM resource_locks
+             WHERE workspace_id = $1 AND (expires_at IS NULL OR expires_at >= $2)",
+        )
+        .bind(workspace_id)
+        .bind(Self::now_dt())
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let released =
+            sqlx::query("DELETE FROM resource_locks WHERE workspace_id = $1 AND locked_by = $2")
+                .bind(workspace_id)
+                .bind(holder)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as usize;
+        sqlx::query(
+            "UPDATE runs SET status = $3, completed_at = $4
+             WHERE workspace_id = $1 AND holder = $2 AND status = $5",
+        )
+        .bind(workspace_id)
+        .bind(holder)
+        .bind(run_status::CRASHED)
+        .bind(Self::now_dt())
+        .bind(run_status::RUNNING)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(released)
+    }
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     async fn get_resource_versions(
@@ -1021,77 +1056,7 @@ impl StateBackend for PostgresBackend {
         r: &ResourceState,
         expected_version: Option<i64>,
     ) -> Result<i64> {
-        let attrs = parse_json(&r.attributes_json);
-        let sensitive = serde_json::to_value(&r.sensitive_attrs)?;
-        let updated_at = parse_ts(&r.updated_at);
-        // One statement each: the row write and the workspace serial bump commit
-        // together, and concurrent writers re-check the version predicate.
-        let new_version: Option<i64> = match expected_version {
-            None => {
-                sqlx::query_scalar(
-                    "WITH up AS (
-                        INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                            resource_mode, provider_source, index_key, address, status,
-                            attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
-                        ON CONFLICT(workspace_id, address) DO NOTHING
-                        RETURNING workspace_id, version),
-                     s AS (UPDATE workspaces SET serial = serial + 1
-                           WHERE id IN (SELECT workspace_id FROM up))
-                     SELECT version FROM up",
-                )
-                .bind(&r.id)
-                .bind(&r.workspace_id)
-                .bind(&r.module_path)
-                .bind(&r.resource_type)
-                .bind(&r.resource_name)
-                .bind(&r.resource_mode)
-                .bind(&r.provider_source)
-                .bind(&r.index_key)
-                .bind(&r.address)
-                .bind(&r.status)
-                .bind(attrs)
-                .bind(sensitive)
-                .bind(r.schema_version)
-                .bind(parse_ts(&r.created_at))
-                .bind(updated_at)
-                .bind(private_param(&r.private))
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            Some(v) => {
-                sqlx::query_scalar(
-                    "WITH up AS (
-                        UPDATE resources SET status = $1, attributes_json = $2, sensitive_attrs = $3,
-                            schema_version = $4, updated_at = $5, version = version + 1, private = $9
-                        WHERE workspace_id = $6 AND address = $7 AND version = $8
-                        RETURNING workspace_id, version),
-                     s AS (UPDATE workspaces SET serial = serial + 1
-                           WHERE id IN (SELECT workspace_id FROM up))
-                     SELECT version FROM up",
-                )
-                .bind(&r.status)
-                .bind(attrs)
-                .bind(sensitive)
-                .bind(r.schema_version)
-                .bind(updated_at)
-                .bind(&r.workspace_id)
-                .bind(&r.address)
-                .bind(v)
-                .bind(private_param(&r.private))
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
-        match new_version {
-            Some(v) => Ok(v),
-            None => Err(StateError::StaleResource {
-                address: r.address.clone(),
-                expected: expected_version,
-                actual: resource_version(&self.pool, &r.workspace_id, &r.address).await?,
-            }
-            .into()),
-        }
+        upsert_checked(&mut *self.pool.acquire().await?, r, expected_version).await
     }
 
     async fn delete_resource_checked(
@@ -1100,28 +1065,8 @@ impl StateBackend for PostgresBackend {
         address: &str,
         expected_version: i64,
     ) -> Result<()> {
-        let deleted: Option<String> = sqlx::query_scalar(
-            "WITH d AS (DELETE FROM resources
-                        WHERE workspace_id = $1 AND address = $2 AND version = $3
-                        RETURNING workspace_id),
-             s AS (UPDATE workspaces SET serial = serial + 1
-                   WHERE id IN (SELECT workspace_id FROM d))
-             SELECT workspace_id FROM d",
-        )
-        .bind(workspace_id)
-        .bind(address)
-        .bind(expected_version)
-        .fetch_optional(&self.pool)
-        .await?;
-        if deleted.is_none() {
-            return Err(StateError::StaleResource {
-                address: address.to_string(),
-                expected: Some(expected_version),
-                actual: resource_version(&self.pool, workspace_id, address).await?,
-            }
-            .into());
-        }
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        delete_checked(&mut conn, workspace_id, address, expected_version).await
     }
 
     async fn move_resource(
@@ -1174,6 +1119,85 @@ impl StateBackend for PostgresBackend {
         .execute(&mut *tx)
         .await?;
         bump_serial(&mut *tx, workspace_id).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    // ─── Intent journal ─────────────────────────────────────────────────────
+
+    async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&op.id)
+        .bind(&op.workspace_id)
+        .bind(&op.run_id)
+        .bind(&op.address)
+        .bind(&op.action)
+        .bind(op.planned_json.as_deref().map(parse_json))
+        .bind(parse_ts(&op.created_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
+             FROM pending_ops p WHERE workspace_id = $1 AND NOT EXISTS (
+                SELECT 1 FROM resource_locks l WHERE l.workspace_id = p.workspace_id
+                  AND l.resource_address IN (p.address, $2)
+                  AND (l.expires_at IS NULL OR l.expires_at >= $3))
+             ORDER BY address, created_at",
+        )
+        .bind(workspace_id)
+        .bind(WORKSPACE_LOCK_ADDRESS)
+        .bind(Self::now_dt())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pending_op_from_row).collect())
+    }
+
+    async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize> {
+        Ok(
+            sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
+                .bind(workspace_id)
+                .bind(address)
+                .execute(&self.pool)
+                .await?
+                .rows_affected() as usize,
+        )
+    }
+
+    async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let version = match c.write {
+            RowWrite::Upsert(r, expected) => Some(upsert_checked(&mut tx, r, expected).await?),
+            RowWrite::Delete(expected) => {
+                delete_checked(&mut tx, c.workspace_id, c.address, expected).await?;
+                None
+            }
+            RowWrite::Keep => None,
+        };
+        sqlx::query(
+            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(c.workspace_id)
+        .bind(c.address)
+        .bind(c.history_action)
+        .bind(c.history_attributes.map(parse_json))
+        .bind(c.run_id)
+        .bind(Self::now_dt())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
+            .bind(c.workspace_id)
+            .bind(c.address)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(version)
     }
@@ -1284,18 +1308,20 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
+        holder: &str,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_dt();
         sqlx::query(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned)
-             VALUES ($1, $2, $3, 'running', $4, $5)",
+            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder)
+             VALUES ($1, $2, $3, 'running', $4, $5, $6)",
         )
         .bind(&id)
         .bind(workspace_id)
         .bind(now)
         .bind(operation)
         .bind(resources_planned)
+        .bind(holder)
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -1354,7 +1380,7 @@ impl StateBackend for PostgresBackend {
     async fn get_latest_run(&self, workspace_id: &str) -> Result<Option<RunRecord>> {
         let row = sqlx::query(
             "SELECT id, workspace_id, started_at, completed_at, status, operation,
-                    resources_planned, resources_succeeded, resources_failed, error_message
+                    resources_planned, resources_succeeded, resources_failed, error_message, holder
              FROM runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT 1",
         )
         .bind(workspace_id)
@@ -1367,7 +1393,7 @@ impl StateBackend for PostgresBackend {
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         let rows = sqlx::query(
             "SELECT id, workspace_id, started_at, completed_at, status, operation,
-                    resources_planned, resources_succeeded, resources_failed, error_message
+                    resources_planned, resources_succeeded, resources_failed, error_message, holder
              FROM runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT $2",
         )
         .bind(workspace_id)
@@ -1994,6 +2020,130 @@ async fn resource_version<'e, E: sqlx::PgExecutor<'e>>(
     )
 }
 
+/// The checked insert/update of `upsert_resource_checked` on `conn` (a transaction or not).
+async fn upsert_checked(
+    conn: &mut sqlx::PgConnection,
+    r: &ResourceState,
+    expected_version: Option<i64>,
+) -> Result<i64> {
+    let attrs = parse_json(&r.attributes_json);
+    let sensitive = serde_json::to_value(&r.sensitive_attrs)?;
+    let updated_at = parse_ts(&r.updated_at);
+    // One statement each: the row write and the workspace serial bump commit
+    // together, and concurrent writers re-check the version predicate.
+    let new_version: Option<i64> = match expected_version {
+        None => {
+            sqlx::query_scalar(
+                "WITH up AS (
+                    INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
+                        resource_mode, provider_source, index_key, address, status,
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
+                    ON CONFLICT(workspace_id, address) DO NOTHING
+                    RETURNING workspace_id, version),
+                 s AS (UPDATE workspaces SET serial = serial + 1
+                       WHERE id IN (SELECT workspace_id FROM up))
+                 SELECT version FROM up",
+            )
+            .bind(&r.id)
+            .bind(&r.workspace_id)
+            .bind(&r.module_path)
+            .bind(&r.resource_type)
+            .bind(&r.resource_name)
+            .bind(&r.resource_mode)
+            .bind(&r.provider_source)
+            .bind(&r.index_key)
+            .bind(&r.address)
+            .bind(&r.status)
+            .bind(attrs)
+            .bind(sensitive)
+            .bind(r.schema_version)
+            .bind(parse_ts(&r.created_at))
+            .bind(updated_at)
+            .bind(private_param(&r.private))
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        Some(v) => {
+            sqlx::query_scalar(
+                "WITH up AS (
+                    UPDATE resources SET status = $1, attributes_json = $2, sensitive_attrs = $3,
+                        schema_version = $4, updated_at = $5, version = version + 1, private = $9
+                    WHERE workspace_id = $6 AND address = $7 AND version = $8
+                    RETURNING workspace_id, version),
+                 s AS (UPDATE workspaces SET serial = serial + 1
+                       WHERE id IN (SELECT workspace_id FROM up))
+                 SELECT version FROM up",
+            )
+            .bind(&r.status)
+            .bind(attrs)
+            .bind(sensitive)
+            .bind(r.schema_version)
+            .bind(updated_at)
+            .bind(&r.workspace_id)
+            .bind(&r.address)
+            .bind(v)
+            .bind(private_param(&r.private))
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+    };
+    match new_version {
+        Some(v) => Ok(v),
+        None => Err(StateError::StaleResource {
+            address: r.address.clone(),
+            expected: expected_version,
+            actual: resource_version(&mut *conn, &r.workspace_id, &r.address).await?,
+        }
+        .into()),
+    }
+}
+
+/// The checked delete of `delete_resource_checked` on `conn` (a transaction or not).
+async fn delete_checked(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    address: &str,
+    expected_version: i64,
+) -> Result<()> {
+    let deleted: Option<String> = sqlx::query_scalar(
+        "WITH d AS (DELETE FROM resources
+                    WHERE workspace_id = $1 AND address = $2 AND version = $3
+                    RETURNING workspace_id),
+         s AS (UPDATE workspaces SET serial = serial + 1
+               WHERE id IN (SELECT workspace_id FROM d))
+         SELECT workspace_id FROM d",
+    )
+    .bind(workspace_id)
+    .bind(address)
+    .bind(expected_version)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if deleted.is_none() {
+        return Err(StateError::StaleResource {
+            address: address.to_string(),
+            expected: Some(expected_version),
+            actual: resource_version(&mut *conn, workspace_id, address).await?,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn pending_op_from_row(r: &sqlx::postgres::PgRow) -> PendingOp {
+    PendingOp {
+        id: r.get("id"),
+        workspace_id: r.get("workspace_id"),
+        run_id: r.get("run_id"),
+        address: r.get("address"),
+        action: r.get("action"),
+        planned_json: r
+            .get::<Option<serde_json::Value>, _>("planned_json")
+            .map(|v| v.to_string()),
+        created_at: read_ts(r, "created_at"),
+    }
+}
+
 fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
     RunRecord {
         id: row.try_get("id").unwrap_or_default(),
@@ -2006,6 +2156,7 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
         resources_succeeded: row.try_get("resources_succeeded").unwrap_or_default(),
         resources_failed: row.try_get("resources_failed").unwrap_or_default(),
         error_message: row.try_get("error_message").unwrap_or_default(),
+        holder: row.try_get("holder").unwrap_or_default(),
     }
 }
 

@@ -72,7 +72,7 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 | | Terraform / OpenTofu | Oxid |
 |---|---|---|
 | Stale plans | One lock covers the whole run, so other runs wait while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. |
-| Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). | Locks are renewed while a run is alive and expire after 2 hours. `oxid state unlock <address>` frees one resource. Ctrl-C finishes in-flight work, saves it and releases the locks. |
+| Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). Objects created just before a crash may never reach state. | A dead run's locks are taken back by the next command on the same host, with a warning; elsewhere they expire after 10 minutes (a live run renews them). `oxid state unlock --run <id>` frees all of a run's locks, `oxid state unlock <address>` one. Every create and delete is journaled first, so after `kill -9` the next run lists what may exist but is not in state and won't create it twice. A failed state write stops the run and saves what it could not write to `.oxid/errored-<run>.json` for `oxid state recover`. Ctrl-C finishes in-flight work, saves it and releases the locks. |
 | Asking questions | `terraform show` and `jq`. | `oxid query` runs read-only SQL: SELECT and WITH only, inside a read-only transaction on PostgreSQL, where it can also run as its own reader role. |
 | Upgrades | State format versions inside the file. | Versioned, additive migrations. 0.4 databases upgrade in place; an older Oxid refuses a newer schema instead of damaging it. |
 | History | Only what your backend keeps. | Every change adds a history row with the attributes after it, plus a workspace lineage and serial. |
@@ -310,6 +310,9 @@ oxid state show <address>              # show resource details
 oxid state rm <address>                # forget a resource without destroying it
 oxid state mv <from> <to>              # move a resource to a new address
 oxid state unlock <address>            # release a lock left by a crashed run
+oxid state unlock --run <id>           # release every lock of a run (`oxid query "SELECT id, status, holder FROM runs"`)
+oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
+oxid state pending clear <address>     # forget a journaled create that never happened
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import resource <address> <id>    # import one existing resource by its provider ID
@@ -329,8 +332,54 @@ oxid workspace new|select|list|delete  # workspaces; the selected one applies to
 oxid validate                          # validate configuration
 ```
 
-Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`.
-The global options `-c`, `-w` and `-p`/`-parallelism=N` go before or after the subcommand.
+Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`,
+`-lock-timeout=30s`, `-input=false`.
+The global options `-c`, `-w`, `-p`/`-parallelism=N`, `-lock-timeout=<duration>` (retry a held lock
+that long; default `0s`, fail at once) and `-input=false` (never prompt: `apply` and `destroy` then
+need `-auto-approve`) go before or after the subcommand.
+
+The workspace a command uses is, in order: `OXID_WORKSPACE`, `TF_WORKSPACE` (both for one process,
+checked like `workspace select`, which refuses while either is set), the one `oxid workspace
+select` wrote to `.oxid/.workspace`, then `default`.
+
+### Locks and crashes
+
+Runs lock the resources they change, held by `user@hostname pid=N host=<host id> id=<random>`
+(plus `agent=` with `OXID_AGENT_ID`) and renewed every 2.5 minutes. A lock whose holder is a dead
+process on the same host is released by the next command there, with a warning, and that run is
+marked `crashed`; locks held from other hosts expire 10 minutes after their last renewal.
+`oxid state unlock --run <id>` releases all of a run's locks.
+
+Before a create or delete is sent to a provider, a `pending_ops` row records it; saving the result
+removes it in the same transaction. If oxid is killed in between, the next `plan`/`apply`/`destroy`
+lists the address ("it may exist in reality but is not in state"), and `apply` will not create it
+again until you `oxid import resource <address> <id>` it or run `oxid state pending clear
+<address>`.
+
+If saving state fails mid-apply, the run starts nothing new, lets what is running finish, writes
+the objects it could not save to `.oxid/errored-<run_id>.json` (mode 0600), releases its locks and
+exits 1. Fix the cause and run `oxid state recover .oxid/errored-<run_id>.json`. The file is JSON:
+
+```jsonc
+{
+  "format_version": 1,
+  "oxid_version": "0.5.0",
+  "run_id": "…", "workspace": "default", "workspace_id": "…",
+  "error": "the first state write that failed",
+  "objects": [{
+    "address": "aws_s3_bucket.logs",
+    "write": "upsert",            // upsert: save as below; delete: remove the row; none: no row change
+    "action": "create",           // the history action
+    "resource_type": "aws_s3_bucket", "resource_name": "logs", "provider_source": "hashicorp/aws",
+    "index_key": null, "status": "created",   // or "tainted"
+    "attributes": { "id": "…" }, "sensitive_attrs": [], "schema_version": 0,
+    "private": "<base64>", "error": "why it was not saved"
+  }]
+}
+```
+
+A provider error that comes with a new object (a create that failed half way) keeps the object
+in state as `tainted`; the next plan replaces it.
 
 `oxid query` returns what is stored, unmasked: `resources.attributes_json` holds sensitive
 values in plain text, as Terraform state does. Columns sharing a name are kept, the later ones

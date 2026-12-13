@@ -273,6 +273,10 @@ pub struct RunRecord {
     pub resources_succeeded: i32,
     pub resources_failed: i32,
     pub error_message: Option<String>,
+    /// The process that ran it, as it holds locks (`lock::process_holder`); `None` for runs
+    /// recorded before oxid stored it.
+    #[serde(default)]
+    pub holder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +305,51 @@ pub mod run_status {
     pub const SUCCEEDED: &str = "succeeded";
     pub const FAILED: &str = "failed";
     pub const CANCELLED: &str = "cancelled";
+    /// Its process died without finishing it (found by a later run on the same host, or
+    /// released with `oxid state unlock --run`).
+    pub const CRASHED: &str = "crashed";
+}
+
+// ─── Intent journal ─────────────────────────────────────────────────────────
+
+/// A provider operation that may create or delete a real object, written (`pending_ops`)
+/// before the request is sent and removed in the transaction that saves its outcome. A row
+/// left behind means the process died in between: the object may exist without being in
+/// state (or be gone while still in it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOp {
+    pub id: String,
+    pub workspace_id: String,
+    pub run_id: Option<String>,
+    pub address: String,
+    /// `create`, `replace-create` or `delete`.
+    pub action: String,
+    /// The planned object (create) or the object being deleted, as JSON.
+    pub planned_json: Option<String>,
+    pub created_at: String,
+}
+
+/// How [`ChangeCommit`] writes the resource row.
+#[derive(Debug, Clone, Copy)]
+pub enum RowWrite<'a> {
+    /// `upsert_resource_checked(resource, expected_version)`.
+    Upsert(&'a ResourceState, Option<i64>),
+    /// `delete_resource_checked(.., expected_version)`.
+    Delete(i64),
+    /// The row stays as it is (e.g. the old object of a create_before_destroy replacement).
+    Keep,
+}
+
+/// The outcome of one provider operation, saved in one transaction: the resource row, a
+/// history row, and the removal of the address's `pending_ops` rows.
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeCommit<'a> {
+    pub workspace_id: &'a str,
+    pub address: &'a str,
+    pub run_id: Option<&'a str>,
+    pub write: RowWrite<'a>,
+    pub history_action: &'a str,
+    pub history_attributes: Option<&'a str>,
 }
 
 // ─── Query Results ──────────────────────────────────────────────────────────

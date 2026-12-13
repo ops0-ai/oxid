@@ -11,7 +11,11 @@ use crate::config::types::WorkspaceConfig;
 use crate::dag::resource_graph::{self, DagNode};
 use crate::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus};
 use crate::provider::manager::ProviderManager;
+use crate::provider::protocol::ApplyFailed;
 use crate::state::backend::StateBackend;
+use crate::state::models::RowWrite;
+
+use super::journal::StateWriter;
 
 pub use super::eval::{
     attributes_to_json, build_variable_defaults, check_output_preconditions, eval_expression,
@@ -189,6 +193,10 @@ pub struct ApplySummary {
     pub skipped: usize,
     pub elapsed_secs: u64,
     pub is_destroy: bool,
+    /// The first state write that failed (the run stopped starting new operations then).
+    pub state_error: Option<String>,
+    /// Objects changed but not saved, for `.oxid/errored-<run_id>.json`.
+    pub unsaved: Vec<super::journal::UnsavedObject>,
 }
 
 impl std::fmt::Display for ApplySummary {
@@ -871,18 +879,19 @@ impl ResourceEngine {
             &changed_addresses,
         );
         let stored_states = Arc::new(stored_states);
+        let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
         let orphan_executor = destroy_executor(
             Arc::clone(&self.provider_manager),
-            Arc::clone(&backend),
+            writer.clone(),
             workspace_id.to_string(),
             var_defaults.clone(),
             Arc::clone(&scope),
             Arc::new(DashMap::new()),
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
-            owned_run_id.clone(),
         );
 
+        let run_writer = writer.clone();
         // Create the node executor closure
         let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
             if orphan_set.contains(node.address()) {
@@ -898,6 +907,7 @@ impl ResourceEngine {
             let stored_states = Arc::clone(&stored_states);
             let plan_sensitive = Arc::clone(&plan_sensitive);
             let run_id = owned_run_id.clone();
+            let writer = writer.clone();
 
             Box::pin(async move {
                 match node {
@@ -1019,12 +1029,14 @@ impl ResourceEngine {
                         marks.sort();
                         marks.dedup();
 
+                        // A tainted object (a create that failed part way) is replaced.
+                        let replace = !plan_result.requires_replace.is_empty()
+                            || stored.is_some_and(|s| s.tainted);
+
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
                         if let Some(ref prior) = prior_state {
-                            if plan_result.planned_state.as_ref() == Some(prior)
-                                && plan_result.requires_replace.is_empty()
-                            {
+                            if plan_result.planned_state.as_ref() == Some(prior) && !replace {
                                 // Still save an upgraded (or newly versioned) state, or new
                                 // marks (no provider call, as in Terraform); this run holds
                                 // the lock on the address.
@@ -1040,21 +1052,53 @@ impl ResourceEngine {
                                     }
                                     row.sensitive_attrs = marks;
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
-                                    backend
+                                    if let Err(e) = backend
                                         .upsert_resource_checked(&row, expected_version)
-                                        .await?;
+                                        .await
+                                    {
+                                        writer.failed(&e, None);
+                                        return Err(e);
+                                    }
                                 }
                                 resource_states.insert(address.clone(), prior.clone());
                                 return Ok(Some(prior.clone()));
                             }
                         }
 
+                        // The row saved for the object the provider returns.
+                        let new_row = |state: &serde_json::Value, private: &[u8], status: &str| {
+                            let mut row = crate::state::models::ResourceState::new(
+                                &ws_id,
+                                resource_type,
+                                &config.name,
+                                address,
+                            );
+                            row.provider_source = provider_source.to_string();
+                            row.status = status.to_string();
+                            row.attributes_json = serde_json::to_string(state)?;
+                            row.private = private.to_vec();
+                            row.schema_version = schema.as_deref().and_then(schema_version_of);
+                            row.sensitive_attrs = marks.clone();
+                            row.index_key = match index {
+                                Some(crate::config::types::ResourceIndex::Count(i)) => {
+                                    Some(i.to_string())
+                                }
+                                Some(crate::config::types::ResourceIndex::ForEach(k, _)) => {
+                                    Some(k.clone())
+                                }
+                                None => None,
+                            };
+                            anyhow::Ok(row)
+                        };
+
                         // Old object to destroy after the replacement is saved
                         // (create_before_destroy).
                         let mut destroy_after: Option<serde_json::Value> = None;
 
-                        let apply_result = match prior_state {
-                            Some(ref prior) if !plan_result.requires_replace.is_empty() => {
+                        // History action: a replacement's new object is `replace-create`, its
+                        // old one `replace-destroy`.
+                        let (action, applied) = match prior_state {
+                            Some(ref prior) if replace => {
                                 check_prevent_destroy(
                                     address,
                                     &ResourceAction::Replace,
@@ -1067,16 +1111,6 @@ impl ResourceEngine {
                                         "Resource requires replacement — creating new, then destroying old"
                                     );
                                     destroy_after = Some(prior.clone());
-                                    create_instance(
-                                        &pm,
-                                        provider_source,
-                                        resource_type,
-                                        &config_json,
-                                    )
-                                    .await
-                                    .with_context(|| {
-                                        format!("{}: creating replacement failed", address)
-                                    })?
                                 } else {
                                     info!(
                                         address = %address,
@@ -1085,6 +1119,8 @@ impl ResourceEngine {
                                     );
                                     destroy_instance(
                                         &pm,
+                                        &writer,
+                                        address,
                                         provider_source,
                                         resource_type,
                                         prior,
@@ -1096,43 +1132,102 @@ impl ResourceEngine {
                                         format!("{}: destroying old object failed", address)
                                     })?;
                                     info!(address = %address, "Old resource destroyed");
-                                    let _ = backend
-                                        .record_resource_history(
-                                            &ws_id,
-                                            address,
-                                            "replace-destroy",
-                                            None,
-                                            run_id.as_deref(),
-                                        )
-                                        .await;
                                     // The old object is gone: so is its row (checked).
-                                    if let Some(v) = expected_version.take() {
-                                        backend.delete_resource_checked(&ws_id, address, v).await?;
-                                    }
-                                    create_instance(
-                                        &pm,
-                                        provider_source,
-                                        resource_type,
-                                        &config_json,
-                                    )
-                                    .await
-                                    .with_context(|| {
-                                        format!("{}: creating replacement failed", address)
-                                    })?
+                                    let write = match expected_version.take() {
+                                        Some(v) => RowWrite::Delete(v),
+                                        None => RowWrite::Keep,
+                                    };
+                                    writer
+                                        .commit(address, write, "replace-destroy", None)
+                                        .await?;
                                 }
+                                let created = create_instance(
+                                    &pm,
+                                    &writer,
+                                    address,
+                                    provider_source,
+                                    resource_type,
+                                    &config_json,
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!("{}: creating replacement failed", address)
+                                });
+                                ("replace-create", created)
                             }
                             _ => {
                                 // Normal apply (create or in-place update)
-                                pm.apply_resource(
+                                let apply = pm.apply_resource(
                                     provider_source,
                                     resource_type,
                                     prior_state.as_ref(),
                                     plan_result.planned_state.as_ref(),
                                     &config_json,
                                     &plan_result.planned_private,
+                                );
+                                let applied = match prior_state {
+                                    Some(_) => ("update", apply.await),
+                                    None => (
+                                        "create",
+                                        writer
+                                            .provider_apply(
+                                                address,
+                                                "create",
+                                                plan_result.planned_state.as_ref(),
+                                                apply,
+                                            )
+                                            .await,
+                                    ),
+                                };
+                                (
+                                    applied.0,
+                                    applied
+                                        .1
+                                        .with_context(|| format!("{}: apply failed", address)),
                                 )
-                                .await
-                                .with_context(|| format!("{}: apply failed", address))?
+                            }
+                        };
+
+                        let apply_result = match applied {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // An object the provider made or changed in part is kept, as
+                                // in OpenTofu: a new one tainted (replaced by the next apply).
+                                let failed = e.downcast_ref::<ApplyFailed>();
+                                if let Some((state, private)) = failed
+                                    .and_then(|f| Some((f.new_state.as_ref()?, &f.private_data)))
+                                {
+                                    let attrs = history_attributes(state, &marks)?;
+                                    if destroy_after.is_some() {
+                                        // The old object stays current; the partial replacement
+                                        // stays journaled (reported by the next run).
+                                        let _ = backend
+                                            .record_resource_history(
+                                                &ws_id,
+                                                address,
+                                                "tainted",
+                                                Some(&attrs),
+                                                run_id.as_deref(),
+                                            )
+                                            .await;
+                                    } else {
+                                        let status = match action {
+                                            "update" => crate::state::models::status::CREATED,
+                                            _ => crate::state::models::status::TAINTED,
+                                        };
+                                        let row = new_row(state, private, status)?;
+                                        writer
+                                            .commit(
+                                                address,
+                                                RowWrite::Upsert(&row, expected_version),
+                                                action,
+                                                Some(&attrs),
+                                            )
+                                            .await
+                                            .map_err(|se| anyhow::anyhow!("{e:#}\n{se:#}"))?;
+                                    }
+                                }
+                                return Err(e);
                             }
                         };
 
@@ -1141,53 +1236,19 @@ impl ResourceEngine {
                             // Insert into shared resource states for dependent resources
                             resource_states.insert(address.clone(), new_state.clone());
 
-                            let mut resource_state = crate::state::models::ResourceState::new(
-                                &ws_id,
-                                resource_type,
-                                &config.name,
-                                address,
-                            );
-                            resource_state.provider_source = provider_source.to_string();
-                            resource_state.status = "created".to_string();
-                            resource_state.attributes_json = serde_json::to_string(new_state)?;
-                            resource_state.private = apply_result.private_data.clone();
-                            resource_state.schema_version =
-                                schema.as_deref().and_then(schema_version_of);
-                            resource_state.sensitive_attrs = marks.clone();
-                            resource_state.index_key = match index {
-                                Some(crate::config::types::ResourceIndex::Count(i)) => {
-                                    Some(i.to_string())
-                                }
-                                Some(crate::config::types::ResourceIndex::ForEach(k, _)) => {
-                                    Some(k.clone())
-                                }
-                                None => None,
-                            };
-
-                            backend
-                                .upsert_resource_checked(&resource_state, expected_version)
-                                .await?;
-
-                            // Record change in history: a replacement's new object is
-                            // `replace-create`, its old one `replace-destroy`.
-                            let action = if prior_state.is_some()
-                                && !plan_result.requires_replace.is_empty()
-                            {
-                                "replace-create"
-                            } else if prior_state.is_some() {
-                                "update"
-                            } else {
-                                "create"
-                            };
-                            let _ = backend
-                                .record_resource_history(
-                                    &ws_id,
+                            let resource_state = new_row(
+                                new_state,
+                                &apply_result.private_data,
+                                crate::state::models::status::CREATED,
+                            )?;
+                            writer
+                                .commit(
                                     address,
+                                    RowWrite::Upsert(&resource_state, expected_version),
                                     action,
                                     Some(&history_attributes(new_state, &marks)?),
-                                    run_id.as_deref(),
                                 )
-                                .await;
+                                .await?;
 
                             let resource_id =
                                 new_state.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1207,6 +1268,8 @@ impl ResourceEngine {
                         if let Some(old) = destroy_after {
                             let destroyed = destroy_instance(
                                 &pm,
+                                &writer,
+                                address,
                                 provider_source,
                                 resource_type,
                                 &old,
@@ -1233,15 +1296,9 @@ impl ResourceEngine {
                                     )
                                 })?;
                             info!(address = %address, "Old resource destroyed");
-                            let _ = backend
-                                .record_resource_history(
-                                    &ws_id,
-                                    address,
-                                    "replace-destroy",
-                                    None,
-                                    run_id.as_deref(),
-                                )
-                                .await;
+                            writer
+                                .commit(address, RowWrite::Keep, "replace-destroy", None)
+                                .await?;
                         }
 
                         // Saved first so the object is tracked; an unknown here is a provider bug
@@ -1357,6 +1414,7 @@ impl ResourceEngine {
             .map(|c| (c.address.as_str(), c.action.word()));
         record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
+        let failure = run_writer.take_failure();
         Ok(ApplySummary {
             results,
             added,
@@ -1366,6 +1424,8 @@ impl ResourceEngine {
             skipped,
             elapsed_secs,
             is_destroy: false,
+            state_error: failure.error,
+            unsaved: failure.unsaved,
         })
     }
 
@@ -1449,16 +1509,16 @@ impl ResourceEngine {
         self.start_orphan_providers(workspace, &orphan_graph)
             .await?;
 
+        let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
         let executor = Arc::new(destroy_executor(
             Arc::clone(&self.provider_manager),
-            Arc::clone(&backend),
+            writer.clone(),
             workspace_id.to_string(),
             var_defaults,
             scope,
             resource_states,
             stored_states,
             Arc::clone(&to_destroy),
-            run_id.map(str::to_string),
         ));
 
         // Progress is shown only for what is destroyed.
@@ -1511,6 +1571,7 @@ impl ResourceEngine {
             .map(|a| (a.as_str(), ResourceAction::Delete.word()));
         record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
+        let failure = writer.take_failure();
         Ok(ApplySummary {
             results,
             added: 0,
@@ -1520,6 +1581,8 @@ impl ResourceEngine {
             skipped,
             elapsed_secs,
             is_destroy: true,
+            state_error: failure.error,
+            unsaved: failure.unsaved,
         })
     }
 
@@ -1883,6 +1946,15 @@ impl NodePlanner {
                         plan_result.planned_state.as_ref(),
                         &plan_result.requires_replace,
                     )
+                };
+                // A tainted object (a create that failed part way) is replaced, as in OpenTofu.
+                let action = match action {
+                    ResourceAction::NoOp | ResourceAction::Update
+                        if stored.is_some_and(|s| s.tainted) =>
+                    {
+                        ResourceAction::Replace
+                    }
+                    a => a,
                 };
                 // Provider validation (ValidateResourceConfig), as Terraform runs before
                 // planning, but only for resources that change: on an unchanged one it costs
@@ -3040,20 +3112,18 @@ async fn record_run_resources(
 #[allow(clippy::too_many_arguments)]
 fn destroy_executor(
     pm: Arc<ProviderManager>,
-    backend: Arc<dyn StateBackend>,
+    writer: StateWriter,
     ws_id: String,
     var_defaults: HashMap<String, serde_json::Value>,
     scope: Arc<EvalScope>,
     resource_states: Arc<DashMap<String, serde_json::Value>>,
     stored_states: Arc<HashMap<String, StoredInstance>>,
     to_destroy: Arc<std::collections::HashSet<String>>,
-    run_id: Option<String>,
 ) -> NodeExecutor {
     Box::new(move |_idx: NodeIndex, node: DagNode| {
-        let run_id = run_id.clone();
         let pm = Arc::clone(&pm);
         let ws_id = ws_id.clone();
-        let backend = Arc::clone(&backend);
+        let writer = writer.clone();
         let var_defaults = var_defaults.clone();
         let scope = Arc::clone(&scope);
         let resource_states = Arc::clone(&resource_states);
@@ -3129,26 +3199,22 @@ fn destroy_executor(
                 .await?;
 
             // Apply destroy
-            let _apply_result = pm
-                .apply_resource(
-                    provider_source,
-                    resource_type,
-                    current_state.as_ref(),
-                    None, // null planned state = destroy
-                    &config_json,
-                    &plan_result.planned_private,
-                )
+            let apply = pm.apply_resource(
+                provider_source,
+                resource_type,
+                current_state.as_ref(),
+                None, // null planned state = destroy
+                &config_json,
+                &plan_result.planned_private,
+            );
+            writer
+                .provider_apply(address, "delete", current_state.as_ref(), apply)
                 .await?;
 
-            // Remove from state, unless another run wrote it meanwhile
-            backend
-                .delete_resource_checked(&ws_id, address, stored.version)
+            // Remove from state (unless another run wrote it meanwhile), with its history
+            writer
+                .commit(address, RowWrite::Delete(stored.version), "delete", None)
                 .await?;
-
-            // Record deletion in history
-            let _ = backend
-                .record_resource_history(&ws_id, address, "delete", None, run_id.as_deref())
-                .await;
 
             let resource_id = current_state
                 .as_ref()
@@ -3566,9 +3632,11 @@ fn ensure_known(address: &str, what: &str, value: &serde_json::Value) -> Result<
     Ok(())
 }
 
-/// Create a new object (plan null -> config, then apply).
+/// Create a new object (plan null -> config, then apply, journaled as `replace-create`).
 async fn create_instance(
     pm: &ProviderManager,
+    writer: &StateWriter,
+    address: &str,
     provider_source: &str,
     resource_type: &str,
     config_json: &serde_json::Value,
@@ -3583,20 +3651,30 @@ async fn create_instance(
             &[],
         )
         .await?;
-    pm.apply_resource(
+    let apply = pm.apply_resource(
         provider_source,
         resource_type,
         None,
         create_plan.planned_state.as_ref(),
         config_json,
         &create_plan.planned_private,
-    )
-    .await
+    );
+    writer
+        .provider_apply(
+            address,
+            "replace-create",
+            create_plan.planned_state.as_ref(),
+            apply,
+        )
+        .await
 }
 
-/// Destroy an existing object (plan prior -> null, then apply).
+/// Destroy an existing object (plan prior -> null, then apply, journaled as `delete`).
+#[allow(clippy::too_many_arguments)]
 async fn destroy_instance(
     pm: &ProviderManager,
+    writer: &StateWriter,
+    address: &str,
     provider_source: &str,
     resource_type: &str,
     prior: &serde_json::Value,
@@ -3613,15 +3691,17 @@ async fn destroy_instance(
             prior_private,
         )
         .await?;
-    pm.apply_resource(
+    let apply = pm.apply_resource(
         provider_source,
         resource_type,
         Some(prior),
         None,
         config_json,
         &destroy_plan.planned_private,
-    )
-    .await?;
+    );
+    writer
+        .provider_apply(address, "delete", Some(prior), apply)
+        .await?;
     Ok(())
 }
 
@@ -3702,6 +3782,8 @@ pub struct StoredInstance {
     pub fingerprint: u64,
     /// Top-level attributes masked when the object was saved.
     pub sensitive_attrs: Vec<String>,
+    /// Saved from a create that failed part way: replaced by the next apply.
+    pub tainted: bool,
 }
 
 impl StoredInstance {
@@ -3717,6 +3799,7 @@ impl StoredInstance {
             version: row.version,
             fingerprint: h.finish(),
             sensitive_attrs: row.sensitive_attrs.clone(),
+            tainted: row.status == crate::state::models::status::TAINTED,
         })
     }
 }

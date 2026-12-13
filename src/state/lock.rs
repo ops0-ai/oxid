@@ -88,8 +88,160 @@ pub(crate) fn lock_expiry(
     now.checked_add_signed(chrono::Duration::try_seconds(secs)?)
 }
 
-/// How long a run lock survives a crashed oxid before another run may reclaim it.
-pub const RUN_LOCK_TTL_SECS: u64 = 2 * 60 * 60;
+/// How long a run lock survives a crashed oxid on another host before another run may
+/// reclaim it (on the same host a dead holder is reclaimed at once, see
+/// [`holder_is_dead_here`]). A live run renews its locks every quarter of this, so it loses
+/// them only after failing to reach the state for 7.5 minutes (or a machine sleep), and then
+/// stops by itself (`StateError::LocksLost`).
+pub const RUN_LOCK_TTL_SECS: u64 = 10 * 60;
+
+/// This process as a lock holder and run owner:
+/// `<user>@<hostname> pid=<pid> host=<host id> id=<random>[ agent=<OXID_AGENT_ID>]`. The host
+/// id tells machines (and PID namespaces) that share a hostname apart; the random id tells
+/// this process from an earlier one that had the same PID.
+pub fn process_holder() -> &'static str {
+    static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOLDER.get_or_init(|| {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "unknown".into());
+        let agent = std::env::var("OXID_AGENT_ID")
+            .map(|a| format!(" agent={a}"))
+            .unwrap_or_default();
+        let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        format!(
+            "{user}@{} pid={} host={} id={id}{agent}",
+            hostname(),
+            std::process::id(),
+            host_id()
+        )
+    })
+}
+
+fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer outlives the call and its length is passed.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into())
+}
+
+/// This machine's boot (and, on Linux, PID namespace) with its hostname, hashed: processes
+/// see each other's PIDs only when it is the same.
+fn host_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        #[cfg(target_os = "linux")]
+        let boot = format!(
+            "{}{:?}",
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default(),
+            std::fs::read_link("/proc/self/ns/pid").ok()
+        );
+        #[cfg(target_os = "macos")]
+        let boot = {
+            let mut tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            let mut len = std::mem::size_of::<libc::timeval>();
+            let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+            // SAFETY: `tv` and `len` describe a valid output buffer for KERN_BOOTTIME.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    2,
+                    (&mut tv as *mut libc::timeval).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                format!("{}.{}", tv.tv_sec, tv.tv_usec)
+            } else {
+                String::new()
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let boot = String::new();
+        if boot.is_empty() {
+            // Unknown: matches no other process, so no lock is ever taken over early.
+            return uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        }
+        hex::encode(&Sha256::digest(format!("{}\0{boot}", hostname()))[..6])
+    })
+}
+
+/// Whether `holder` (see [`process_holder`]) is a process of this host and boot that no
+/// longer exists, so its locks can be taken over at once. Holders on other hosts, written by
+/// older oxid versions, or alive are never dead.
+pub fn holder_is_dead_here(holder: &str) -> bool {
+    let field = |key: &str| {
+        holder
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+    };
+    let (Some(pid), Some(host)) = (field("pid"), field("host")) else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<i32>() else {
+        return false;
+    };
+    if host != host_id() || pid <= 0 || pid == std::process::id() as i32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks that the process exists.
+        let failed = unsafe { libc::kill(pid, 0) } != 0;
+        failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// A Go-style duration, as Terraform's `-lock-timeout=30s`: numbers (decimals allowed), each
+/// with a unit `ns`, `us`, `ms`, `s`, `m` or `h`, such as `1m30s` or `1.5h`; `0` alone is zero.
+pub fn parse_duration(s: &str) -> Result<std::time::Duration> {
+    let invalid =
+        || anyhow::anyhow!("invalid duration {s:?} (examples: 0s, 500ms, 30s, 5m, 1h30m)");
+    if s == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let mut rest = s;
+    let mut total = 0f64;
+    if rest.is_empty() {
+        return Err(invalid());
+    }
+    while !rest.is_empty() {
+        let n = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .ok_or_else(invalid)?;
+        let value: f64 = rest[..n].parse().map_err(|_| invalid())?;
+        rest = &rest[n..];
+        let u = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = match &rest[..u] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return Err(invalid()),
+        };
+        total += value * unit;
+        rest = &rest[u..];
+    }
+    std::time::Duration::try_from_secs_f64(total).map_err(|_| invalid())
+}
 
 /// The run was stopped with Ctrl-C or SIGTERM (exit status 130).
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +254,11 @@ static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Whether new resource operations must not start; the DAG walker checks it.
 pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Start no new resource operations (those in progress finish): state could not be saved.
+pub fn request_stop() {
+    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Run `work` while holding the locks `lock_ids` (taken with `ttl_secs`): every `ttl_secs / 4`

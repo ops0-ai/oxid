@@ -197,6 +197,21 @@ UPDATE resources r SET address = f.new FROM oxid_v4_moves f
     WHERE f.workspace_id = r.workspace_id AND f.old = r.address
 ";
 
+/// Migration 7: the intent journal and `runs.holder` (see `migration::SQLITE_V7`).
+pub const PG_V7_SQL: &str = "
+CREATE TABLE IF NOT EXISTS pending_ops (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    run_id TEXT,
+    address TEXT NOT NULL,
+    action TEXT NOT NULL,
+    planned_json JSONB,
+    created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_ops_address ON pending_ops(workspace_id, address);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS holder TEXT
+";
+
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
 pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -206,4 +221,5 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (4, &[PG_V4_SQL]),
     (5, &[super::migration::V5_RUN_ACTION_WORDS]),
     (6, &[]), // postgres::v6_marks
+    (7, &[PG_V7_SQL]),
 ];

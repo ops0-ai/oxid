@@ -444,7 +444,8 @@ fn spawn_node(
 
         // A panicking node fails like an error; otherwise its result never arrives and the
         // walk waits forever.
-        // After an interrupt (or lost locks) nothing new starts; running nodes finish.
+        // After an interrupt (or lost locks, or a failed state write) nothing new starts;
+        // running nodes finish.
         let stopped = crate::state::lock::stop_requested();
         let result = if stopped {
             Ok(None)
@@ -458,7 +459,7 @@ fn spawn_node(
             _ if stopped => NodeResult {
                 node_index: idx,
                 address,
-                status: NodeStatus::Skipped("run interrupted".into()),
+                status: NodeStatus::Skipped("not started: the run is stopping".into()),
                 outputs: None,
             },
             Ok(outputs) => NodeResult {
