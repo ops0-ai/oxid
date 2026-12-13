@@ -3473,7 +3473,10 @@ resource "null_resource" "f" {{ triggers = {{ a = null_resource.a.id, d = null_r
             ][..],
         ),
         ("null_resource.e[1]", &["null_resource.e[1]"][..]),
-        ("null_resource.e", &["null_resource.e[0]", "null_resource.e[1]"][..]),
+        (
+            "null_resource.e",
+            &["null_resource.e[0]", "null_resource.e[1]"][..],
+        ),
     ] {
         let plan = stdout_json(&oxid(
             dir.path(),
@@ -3510,4 +3513,127 @@ resource "null_resource" "f" {{ triggers = {{ a = null_resource.a.id, d = null_r
         removed.sort();
         assert_eq!(removed, preview, "{target}");
     }
+}
+
+/// An apply waiting at its prompt must not go on once another run has replaced a resource that
+/// its changes read: the dependency is not changed by this run, but its new id would be
+/// applied instead of the approved one (and apply exited 0).
+#[test]
+fn apply_is_refused_after_a_concurrent_replace_of_a_dependency() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{
+  type    = string
+  default = "one"
+}}
+variable "w" {{
+  type    = string
+  default = "x"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ v = var.v }}
+}}
+resource "null_resource" "b" {{
+  triggers = {{ a = null_resource.a.id, w = var.w }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let b_before = attributes(dir.path(), "null_resource.b");
+
+    let mut r1 = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply"])
+        .env("NO_COLOR", "1")
+        .env("TF_VAR_w", "y")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = r1.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("Do you want to perform these actions") {
+                tx.send(()).unwrap();
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("first apply never prompted");
+
+    // R2 replaces only the dependency while R1 waits at its prompt.
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve", "--target", "null_resource.a"],
+        &[("TF_VAR_v", "two")],
+    ));
+
+    r1.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let status = r1.wait().unwrap();
+    let mut err = String::new();
+    r1.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let out = reader.join().unwrap() + &err;
+    assert!(!status.success(), "the stale plan was applied:\n{out}");
+    assert!(
+        out.contains("null_resource.a (read by null_resource.b) changed in state"),
+        "{out}"
+    );
+    assert_eq!(attributes(dir.path(), "null_resource.b"), b_before);
+}
+
+/// Apply applies the values the approved plan showed: a data source read during plan is not
+/// read again (null_data_source's `random` differs on every read), as in OpenTofu.
+#[test]
+fn apply_uses_the_data_source_values_of_the_approved_plan() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+data "null_data_source" "d" {{
+  inputs = {{ k = "v" }}
+}}
+resource "null_resource" "b" {{
+  triggers = {{ r = data.null_data_source.d.random }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let applied = attributes(dir.path(), "null_resource.b")["triggers"]["r"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        out.contains(&format!("\"r\" = \"{applied}\"")),
+        "{applied}:\n{out}"
+    );
+}
+
+/// The comparison of an apply-time plan with the approved one ignores what was unknown.
+#[test]
+fn known_values_match_ignores_values_unknown_at_plan_time() {
+    use oxid::executor::unknown::{known_values_match, unknown};
+    use serde_json::json;
+    let approved = json!({"id": unknown(), "a": "x", "l": [unknown()], "m": {"k": unknown()}});
+    assert!(known_values_match(
+        &approved,
+        &json!({"id": "1", "a": "x", "l": [1, 2], "m": {"k": 3}})
+    ));
+    assert!(!known_values_match(
+        &approved,
+        &json!({"id": "1", "a": "y", "l": [1], "m": {"k": 3}})
+    ));
+    assert!(!known_values_match(
+        &json!({"a": "x"}),
+        &json!({"a": unknown()})
+    ));
+    assert!(!known_values_match(&json!([1, 2]), &json!([1])));
 }

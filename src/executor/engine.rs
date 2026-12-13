@@ -746,7 +746,7 @@ impl ResourceEngine {
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (mut graph, _node_map) =
+        let (mut graph, node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
         let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
@@ -772,26 +772,68 @@ impl ResourceEngine {
         // The approved plan must be applied to the objects it was made from: refuse if any
         // changed (or moved) address now holds another object (or none), e.g. replaced by
         // another run.
-        for c in plan.changes.iter().filter(|c| {
-            c.moved_from.is_some()
-                || !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
-        }) {
+        let unchanged_since_plan = |c: &PlannedChange| {
             let address = c.moved_from.as_ref().unwrap_or(&c.address);
-            let now = stored_states.get(address);
-            let same = match (now, c.prior_version) {
+            match (stored_states.get(address), c.prior_version) {
                 (None, None) => true,
                 (Some(s), Some(v)) => {
                     s.version == v && c.prior_fingerprint.is_none_or(|f| f == s.fingerprint)
                 }
                 _ => false,
-            };
-            if !same {
+            }
+        };
+        let changing: Vec<&PlannedChange> = plan
+            .changes
+            .iter()
+            .filter(|c| {
+                c.moved_from.is_some()
+                    || !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
+            })
+            .collect();
+        for c in &changing {
+            if !unchanged_since_plan(c) {
                 anyhow::bail!(
                     "{} changed in state after this plan was made (another run?). Re-run apply.",
-                    address
+                    c.moved_from.as_ref().unwrap_or(&c.address)
                 );
             }
         }
+        // ...and so must the resources those changes read (directly or through data sources):
+        // one replaced by another run since would change what is applied.
+        let planned: HashMap<&str, &PlannedChange> = plan
+            .changes
+            .iter()
+            .map(|c| (c.address.as_str(), c))
+            .collect();
+        for c in &changing {
+            let Some(&idx) = node_map.get(&c.address) else {
+                continue;
+            };
+            let mut deps = std::collections::HashSet::new();
+            for dep in graph.neighbors_directed(idx, petgraph::Direction::Incoming) {
+                collect_read_resources(&graph, dep, &mut deps);
+            }
+            for dep in deps {
+                if let Some(p) = planned.get(graph[dep].address()) {
+                    if !unchanged_since_plan(p) {
+                        anyhow::bail!(
+                            "{} (read by {}) changed in state after this plan was made \
+                             (another run?). Re-run apply.",
+                            p.address,
+                            c.address
+                        );
+                    }
+                }
+            }
+        }
+        // The approved changes, to compare each apply-time provider plan with.
+        let approved: Arc<HashMap<String, PlannedChange>> = Arc::new(
+            plan.changes
+                .iter()
+                .filter(|c| c.action != ResourceAction::NoOp)
+                .map(|c| (c.address.clone(), c.clone()))
+                .collect(),
+        );
 
         // Implied moves first (`x` <-> `x[0]`): the stored object, at its new address.
         for c in &plan.changes {
@@ -900,6 +942,7 @@ impl ResourceEngine {
             let stored_states = Arc::clone(&stored_states);
             let plan_sensitive = Arc::clone(&plan_sensitive);
             let writer = writer.clone();
+            let approved = Arc::clone(&approved);
 
             Box::pin(async move {
                 match node {
@@ -968,7 +1011,14 @@ impl ResourceEngine {
                         // A planned create ignores any stale row (the object vanished
                         // during refresh); the upsert below overwrites it.
                         let stored = stored.filter(|_| planned_action != "+");
-                        let prior_private = stored.map(|s| s.private.as_slice()).unwrap_or(&[]);
+                        // The prior state the approved plan was made from (refreshed, as in
+                        // Terraform); the stale check made sure it is this stored object.
+                        let approved = approved.get(address);
+                        let approved_prior = approved.filter(|c| c.prior_state.is_some());
+                        let prior_private = match approved_prior {
+                            Some(c) => c.prior_private.as_slice(),
+                            None => stored.map(|s| s.private.as_slice()).unwrap_or(&[]),
+                        };
                         let mut record_version = None;
                         let prior_state = match stored {
                             Some(stored) => {
@@ -982,7 +1032,10 @@ impl ResourceEngine {
                                 .await
                                 .with_context(|| format!("{}: upgrading state failed", address))?;
                                 record_version = version;
-                                Some(pad(&state))
+                                Some(match approved_prior.and_then(|c| c.prior_state.as_ref()) {
+                                    Some(prior) => prior.clone(),
+                                    None => pad(&state),
+                                })
                             }
                             None => None,
                         };
@@ -1011,6 +1064,38 @@ impl ResourceEngine {
                             .with_context(|| {
                                 format!("{}: provider failed to plan the change", address)
                             })?;
+
+                        // Apply only what was approved.
+                        if let Some(approved) = approved {
+                            let action = determine_action(
+                                prior_state.as_ref(),
+                                plan_result.planned_state.as_ref(),
+                                &plan_result.requires_replace,
+                            );
+                            // A replacement is planned as a create, as plan does.
+                            let planned = match action {
+                                ResourceAction::Replace => {
+                                    pm.plan_resource(
+                                        provider_source,
+                                        resource_type,
+                                        None,
+                                        Some(&config_json),
+                                        &config_json,
+                                        &[],
+                                    )
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "{}: provider failed to plan the replacement",
+                                            address
+                                        )
+                                    })?
+                                    .planned_state
+                                }
+                                _ => plan_result.planned_state.clone(),
+                            };
+                            check_approved(address, approved, &action, planned.as_ref())?;
+                        }
 
                         // `oxid state show` and later plans mask these.
                         let mut marks = schema
@@ -1323,6 +1408,14 @@ impl ResourceEngine {
                         // Not in the plan: left out by `-target`
                         if !changed_addresses.contains_key(address) {
                             return Ok(None);
+                        }
+                        // Read during plan: apply uses what the approved plan used, as
+                        // Terraform does (a new read can return something else).
+                        if let Some(state) =
+                            approved.get(address).and_then(|c| c.planned_state.clone())
+                        {
+                            resource_states.insert(address.clone(), state.clone());
+                            return Ok(Some(state));
                         }
                         let eval_ctx = EvalContext::with_states(
                             var_defaults.clone(),
@@ -3080,6 +3173,26 @@ fn targeted_nodes(
     included
 }
 
+/// The managed resources whose values `idx` passes on: itself if it is one, else (a data
+/// source) those it reads, transitively.
+fn collect_read_resources(
+    graph: &petgraph::graph::DiGraph<DagNode, crate::dag::resource_graph::DependencyEdge>,
+    idx: NodeIndex,
+    out: &mut std::collections::HashSet<NodeIndex>,
+) {
+    match graph[idx] {
+        DagNode::Resource { .. } => {
+            out.insert(idx);
+        }
+        DagNode::DataSource { .. } => {
+            for dep in graph.neighbors_directed(idx, petgraph::Direction::Incoming) {
+                collect_read_resources(graph, dep, out);
+            }
+        }
+        DagNode::Output { .. } => {}
+    }
+}
+
 /// Collect a node and everything reachable from it in `direction` into a set. Edges go from
 /// dependency → dependent: `Incoming` collects dependencies, `Outgoing` dependents.
 fn collect_reachable(
@@ -3874,6 +3987,47 @@ pub async fn upgrade_stored(
 }
 
 /// Determine what action to take based on prior and planned state.
+/// Refuse an apply-time provider plan that differs from the approved one: another action, or
+/// a planned value that was known when the plan was approved and is now different (values
+/// unknown then may be anything now). Nothing new starts after a refusal.
+fn check_approved(
+    address: &str,
+    approved: &PlannedChange,
+    action: &ResourceAction,
+    planned: Option<&serde_json::Value>,
+) -> Result<()> {
+    use super::unknown::known_values_match;
+    let action_ok = *action == approved.action
+        // An update of values unknown at plan time can turn out to change nothing.
+        || (approved.action == ResourceAction::Update
+            && *action == ResourceAction::NoOp
+            && approved.planned_state.as_ref().is_some_and(contains_unknown));
+    let differing: Vec<String> = match (approved.planned_state.as_ref(), planned) {
+        (Some(serde_json::Value::Object(a)), Some(serde_json::Value::Object(b))) => a
+            .iter()
+            .filter(|(k, v)| !b.get(*k).is_some_and(|w| known_values_match(v, w)))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        (Some(a), Some(b)) if known_values_match(a, b) => Vec::new(),
+        (None, None) => Vec::new(),
+        _ => vec!["(the whole object)".to_string()],
+    };
+    if action_ok && differing.is_empty() {
+        return Ok(());
+    }
+    crate::state::lock::request_stop();
+    let why = match action_ok {
+        // Names only: the values may be secrets.
+        true => format!("planned values of {} differ", differing.join(", ")),
+        false => format!("the action is now {:?}, not {:?}", action, approved.action),
+    };
+    anyhow::bail!(
+        "{address}: the change differs from the approved plan ({why}), so nothing more is \
+         applied; something changed since the plan (another run, or the infrastructure). \
+         Re-run apply to review the new plan."
+    )
+}
+
 pub fn determine_action(
     prior: Option<&serde_json::Value>,
     planned: Option<&serde_json::Value>,

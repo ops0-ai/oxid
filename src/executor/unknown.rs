@@ -29,6 +29,22 @@ pub fn contains_unknown(v: &Value) -> bool {
     }
 }
 
+/// Whether `now` agrees with `approved` wherever `approved` was known: an unknown in
+/// `approved` matches anything, and so does a list or set holding one (a set's unknown
+/// elements can merge, changing its length).
+pub fn known_values_match(approved: &Value, now: &Value) -> bool {
+    match (approved, now) {
+        _ if is_unknown(approved) => true,
+        (Value::Array(_), _) if contains_unknown(approved) => true,
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| known_values_match(v, w)))
+        }
+        _ => approved == now,
+    }
+}
+
 /// Replace every unknown with null (Terraform JSON plan format puts unknowns in `after_unknown`).
 pub fn strip_unknowns(v: &Value) -> Value {
     match v {
