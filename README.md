@@ -85,7 +85,7 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
 - **No open provider port.** Oxid connects to each provider over its own Unix socket, as OpenTofu does. Earlier versions relayed through a localhost TCP port that any user on the machine could reach.
 - **Fails closed.** Unknown functions, undeclared variables, unsupported blocks, unknown arguments, failed validation rules and wrong variable types stop the plan. `try()` and `can()` don't hide typos.
   ```
-  Error: null_resource.a: Unsupported argument "trigers"
+  Error: null_resource.a: Unsupported argument: An argument named "trigers" is not expected here.
   ```
 - **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, saved plan files, `state show` and logs, and an output that exposes one must say `sensitive = true`.
 - **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. Adding or removing `count` moves the resource instead of recreating it.
