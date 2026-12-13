@@ -162,6 +162,14 @@ pub trait StateBackend: Send + Sync {
         module_path: Option<&str>,
     ) -> Result<Vec<OutputValue>>;
 
+    /// Delete the outputs of a module path whose names are not in `keep`.
+    async fn retain_outputs(
+        &self,
+        workspace_id: &str,
+        module_path: &str,
+        keep: &[String],
+    ) -> Result<()>;
+
     /// Clear all outputs for a module path.
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()>;
 

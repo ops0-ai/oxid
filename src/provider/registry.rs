@@ -255,7 +255,8 @@ pub fn exact_version(constraint: &str) -> Option<&str> {
 /// Pick the version to install from the registry's `versions` for `constraint`.
 /// If `locked` (the lock file's version) is given it must satisfy the constraint, as in
 /// Terraform: changing the selected version needs `oxid init -upgrade` (which passes `None`).
-/// Otherwise the newest match is chosen.
+/// Otherwise the newest match is chosen. Pre-release versions are chosen only when the
+/// constraint is exactly that version.
 pub fn select_version(
     versions: &[String],
     constraint: &str,
@@ -287,6 +288,9 @@ pub fn select_version(
         versions
             .iter()
             .map(String::as_str)
+            // Pre-releases (`4.0.0-beta1`) only match a constraint naming them exactly, as in
+            // Terraform.
+            .filter(|v| !v.split('+').next().unwrap_or(v).contains('-'))
             .filter(|v| {
                 let have = parse(v);
                 parts.iter().all(|(op, want)| {

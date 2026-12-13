@@ -65,6 +65,14 @@ impl ProviderCache {
         }
     }
 
+    /// Whether the lock file records the provider at `address` (`host/namespace/type`).
+    pub fn is_locked(&self, address: &str) -> Result<bool> {
+        Ok(LockFile::load(&self.lock_file)?
+            .providers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(address)))
+    }
+
     /// Use a lock file other than `./.terraform.lock.hcl`.
     pub fn with_lock_file(mut self, path: PathBuf) -> Self {
         self.lock_file = path;

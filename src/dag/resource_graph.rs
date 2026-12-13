@@ -194,6 +194,29 @@ pub fn build_resource_dag(
         node_map.insert(format!("output.{}", output.name), idx);
     }
 
+    // `depends_on` must name declared resources or data sources (`count = 0` ones included)
+    let declared: std::collections::HashSet<String> = workspace
+        .resources
+        .iter()
+        .map(|r| format!("{}.{}", r.resource_type, r.name))
+        .chain(
+            workspace
+                .data_sources
+                .iter()
+                .map(|d| format!("data.{}.{}", d.resource_type, d.name)),
+        )
+        .collect();
+    let check_dep = |owner: &str, dep: &str| -> Result<()> {
+        if !declared.contains(dep.split('[').next().unwrap_or(dep)) {
+            bail!(
+                "{}: depends_on refers to `{}`, which is not declared in the configuration",
+                owner,
+                dep
+            );
+        }
+        Ok(())
+    };
+
     // Add explicit and implicit dependencies
     for resource in workspace
         .resources
@@ -222,6 +245,7 @@ pub fn build_resource_dag(
 
         // Explicit depends_on
         for dep in &resource.depends_on {
+            check_dep(&base_address, dep)?;
             let from_indices = resolve_dep_indices(dep, &node_map, &base_to_indices);
             for &from_idx in &from_indices {
                 for &to_idx in &to_indices {
@@ -255,6 +279,7 @@ pub fn build_resource_dag(
         let output_address = format!("output.{}", output.name);
         if let Some(&to_idx) = node_map.get(&output_address) {
             for dep in &output.depends_on {
+                check_dep(&output_address, dep)?;
                 let from_indices = resolve_dep_indices(dep, &node_map, &base_to_indices);
                 for &from_idx in &from_indices {
                     graph.add_edge(from_idx, to_idx, DependencyEdge::Explicit);

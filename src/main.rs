@@ -93,7 +93,8 @@ enum Commands {
         #[arg(long)]
         destroy: bool,
 
-        /// Save plan to a file for later use with `oxid show` or `oxid apply`
+        /// Save the plan to a file to inspect with `oxid show` (`oxid apply` makes a new plan
+        /// and cannot apply a saved one). Sensitive values are left out of the file.
         #[arg(long = "out")]
         out_file: Option<String>,
     },
@@ -779,10 +780,12 @@ async fn cmd_plan(
         .await?;
     engine.shutdown().await?;
 
-    // Save plan to file if -out is specified
+    // Save plan to file if -out is specified: owner-only, sensitive values left out
     if let Some(path) = out_file {
-        let plan_json = serde_json::to_vec(&plan).context("Failed to serialize plan")?;
-        std::fs::write(path, &plan_json).context(format!("Failed to write plan file: {}", path))?;
+        let plan_json = serde_json::to_vec(&redacted_plan(&plan, &workspace)?)
+            .context("Failed to serialize plan")?;
+        write_private_file(Path::new(path), &plan_json)
+            .context(format!("Failed to write plan file: {}", path))?;
         println!(
             "\nSaved plan to {}. To view: {} or {}",
             path.bold(),
@@ -796,6 +799,57 @@ async fn cmd_plan(
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
+    Ok(())
+}
+
+/// The plan as saved by `plan -out`: sensitive attribute values (`sensitive_attrs`),
+/// sensitive outputs and sensitive variables are replaced by null, and `redacted` is set.
+fn redacted_plan(
+    plan: &executor::engine::PlanSummary,
+    workspace: &config::types::WorkspaceConfig,
+) -> Result<serde_json::Value> {
+    let mut v = serde_json::to_value(plan)?;
+    for (i, change) in plan.changes.iter().enumerate() {
+        for key in ["planned_state", "prior_state", "user_config"] {
+            if let Some(obj) = v["changes"][i][key].as_object_mut() {
+                for attr in &change.sensitive_attrs {
+                    if let Some(x) = obj.get_mut(attr) {
+                        *x = serde_json::Value::Null;
+                    }
+                }
+            }
+        }
+    }
+    for (i, out) in plan.outputs.iter().enumerate() {
+        if out.sensitive {
+            if let Some(o) = v["outputs"][i].as_object_mut() {
+                o.remove("value");
+            }
+        }
+    }
+    for var in workspace.variables.iter().filter(|v| v.sensitive) {
+        if let Some(x) = v["variables"].get_mut(&var.name) {
+            *x = serde_json::json!({ "value": null });
+        }
+        if let Some(x) = v["configuration"]["root_module"]["variables"].get_mut(&var.name) {
+            if let Some(o) = x.as_object_mut() {
+                o.remove("default");
+            }
+        }
+    }
+    v["redacted"] = serde_json::Value::Bool(true);
+    Ok(v)
+}
+
+/// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
+fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)?.write_all(data)?;
     Ok(())
 }
 
@@ -843,19 +897,18 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism);
 
-    // Resource versions the plan is based on; re-checked after locking so a
-    // concurrent apply between plan and lock cannot be silently overwritten.
-    let planned_versions: std::collections::HashMap<String, i64> = backend
-        .list_resources(&ws.id, &ResourceFilter::default())
-        .await?
-        .into_iter()
-        .map(|r| (r.address, r.version))
-        .collect();
-
     // Plan first
     let plan = engine
         .plan(&workspace, &*backend, &ws.id, true, targets, false)
         .await?;
+    // Resource versions the plan is based on (read with the states it planned from);
+    // re-checked after locking so a concurrent apply between plan and lock cannot be
+    // silently overwritten.
+    let planned_versions: std::collections::HashMap<String, i64> = plan
+        .changes
+        .iter()
+        .filter_map(|c| Some((c.address.clone(), c.prior_version?)))
+        .collect();
     output::formatter::print_resource_plan(&plan, &[]);
 
     if plan.creates == 0 && plan.updates == 0 && plan.deletes == 0 && plan.replaces == 0 {
@@ -864,7 +917,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
         // Still store outputs even when no resource changes
-        if !workspace.outputs.is_empty() {
+        {
             let data_states: Vec<(String, serde_json::Value)> = plan
                 .changes
                 .iter()
@@ -970,8 +1023,8 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     println!();
     println!("{}", summary);
 
-    // Evaluate and print outputs
-    if !workspace.outputs.is_empty() && summary.failed == 0 {
+    // Evaluate and print outputs (and drop those no longer configured)
+    if summary.failed == 0 {
         let data_states: Vec<(String, serde_json::Value)> = summary
             .results
             .iter()
@@ -1085,11 +1138,12 @@ async fn store_outputs(
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    // Values no output may show: sensitive variables, and masked attributes as now in state.
+    // Values no output may show: sensitive variables, and provider-sensitive attributes as now
+    // in state.
     let mut secrets = executor::engine::sensitive_values(workspace, &var_defaults);
     for c in changes {
         if let Some(state) = resource_states.get(&c.address) {
-            executor::engine::masked_strings(&c.sensitive_attrs, &state, &mut secrets);
+            executor::engine::masked_strings(&c.schema_sensitive, &state, &mut secrets);
         }
     }
     let (graph, _) = dag::resource_graph::build_resource_dag(
@@ -1103,6 +1157,16 @@ async fn store_outputs(
                 executor::engine::EvalScope::from_workspace(workspace).with_graph(&graph),
             ));
 
+    // Outputs removed from the configuration are removed from state.
+    let configured: Vec<String> = workspace.outputs.iter().map(|o| o.name.clone()).collect();
+    backend
+        .retain_outputs(workspace_id, "", &configured)
+        .await
+        .context("Failed to remove outputs no longer in the configuration")?;
+    if workspace.outputs.is_empty() {
+        return Ok(());
+    }
+
     println!();
     println!("{}:", "Outputs".bold());
     println!();
@@ -1113,6 +1177,8 @@ async fn store_outputs(
         .max()
         .unwrap_or(10);
 
+    // Every output is attempted; failures to store are reported together.
+    let mut unstored = Vec::new();
     for output in &workspace.outputs {
         let value = executor::engine::eval_expression(&output.value, &eval_ctx)
             .with_context(|| format!("output \"{}\"", output.name))?;
@@ -1132,10 +1198,15 @@ async fn store_outputs(
         println!("{:<width$} = {}", output.name, display, width = name_width);
 
         let value_str = serde_json::to_string(&value)?;
-        backend
+        if let Err(e) = backend
             .set_output(workspace_id, "", &output.name, &value_str, sensitive)
             .await
-            .with_context(|| format!("Failed to store output \"{}\"", output.name))?;
+        {
+            unstored.push(format!("output \"{}\": {e:#}", output.name));
+        }
+    }
+    if !unstored.is_empty() {
+        bail!("Failed to store outputs:\n  {}", unstored.join("\n  "));
     }
     Ok(())
 }
@@ -1436,30 +1507,40 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             source,
             destination,
         } => {
-            let resource = backend
-                .get_resource(&ws.id, source)
-                .await?
-                .context(format!("Source resource '{}' not found in state.", source))?;
-
-            // Check destination doesn't exist
-            if backend.get_resource(&ws.id, destination).await?.is_some() {
-                bail!(
-                    "Destination resource '{}' already exists in state.",
-                    destination
-                );
-            }
-
-            // Create at new address, delete old
-            let mut moved = resource.clone();
-            moved.address = destination.clone();
-            moved.id = uuid::Uuid::new_v4().to_string();
-            moved.updated_at = chrono::Utc::now().to_rfc3339();
+            let (dest_type, dest_name, dest_index) = parse_instance_address(destination)?;
             let locks =
                 acquire_run_locks(&*backend, &ws.id, &[source.clone(), destination.clone()])
                     .await?;
+            // Read under the locks; both writes are version-checked.
             let moved_result = async {
-                backend.upsert_resource(&moved).await?;
-                backend.delete_resource(&ws.id, source).await
+                let resource = backend
+                    .get_resource(&ws.id, source)
+                    .await?
+                    .context(format!("Source resource '{}' not found in state.", source))?;
+                if backend.get_resource(&ws.id, destination).await?.is_some() {
+                    bail!(
+                        "Destination resource '{}' already exists in state.",
+                        destination
+                    );
+                }
+                if resource.resource_type != dest_type {
+                    bail!(
+                        "Cannot move {} to {}: the resource types differ",
+                        source,
+                        destination
+                    );
+                }
+                // Create at new address, delete old
+                let mut moved = resource.clone();
+                moved.address = destination.clone();
+                moved.resource_name = dest_name;
+                moved.index_key = dest_index;
+                moved.id = uuid::Uuid::new_v4().to_string();
+                moved.updated_at = chrono::Utc::now().to_rfc3339();
+                backend.upsert_resource_checked(&moved, None).await?;
+                backend
+                    .delete_resource_checked(&ws.id, source, resource.version)
+                    .await
             }
             .await;
             release_run_locks(&*backend, &locks).await;
@@ -1503,6 +1584,30 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// `type.name`, `type.name[0]`, `type.name["key"]` (or `data.`...) as (type, name, index key).
+fn parse_instance_address(address: &str) -> Result<(String, String, Option<String>)> {
+    let (base, index) = match address.split_once('[') {
+        Some((base, rest)) => {
+            let key = rest
+                .strip_suffix(']')
+                .with_context(|| format!("invalid resource address `{address}`"))?;
+            (base, Some(key.trim_matches('"').to_string()))
+        }
+        None => (address, None),
+    };
+    let parts: Vec<&str> = base
+        .strip_prefix("data.")
+        .unwrap_or(base)
+        .split('.')
+        .collect();
+    match parts[..] {
+        [t, n] if !t.is_empty() && !n.is_empty() => Ok((t.to_string(), n.to_string(), index)),
+        _ => bail!(
+            "invalid resource address `{address}` (expected TYPE.NAME, optionally with [index])"
+        ),
+    }
 }
 
 async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {

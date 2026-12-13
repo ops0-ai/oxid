@@ -420,6 +420,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
     let mut description = None;
     let mut sensitive = false;
     let mut validation = Vec::new();
+    let mut nullable = true;
 
     for structure in block.body().iter() {
         match structure {
@@ -430,6 +431,14 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                     "default" => default = Some(hcl_expr_to_expression(&attr.expr)?),
                     "description" => description = Some(expr_to_string(&attr.expr)),
                     "sensitive" => sensitive = expr_to_bool(&attr.expr),
+                    "nullable" => match attr.expr {
+                        hcl::Expression::Bool(b) => nullable = b,
+                        ref other => bail!(
+                            "variable \"{}\": `nullable` must be true or false, got `{}`",
+                            name,
+                            other
+                        ),
+                    },
                     _ => {}
                 }
             }
@@ -465,6 +474,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
         description,
         sensitive,
         validation,
+        nullable,
     }))
 }
 
@@ -800,22 +810,26 @@ fn expr_to_string(expr: &hcl::Expression) -> String {
         hcl::Expression::Bool(b) => b.to_string(),
         hcl::Expression::Null => "null".to_string(),
         hcl::Expression::Traversal(t) => {
-            let mut parts = Vec::new();
-            if let hcl::Expression::Variable(var) = &t.expr {
-                parts.push(var.to_string());
-            }
+            // The base is usually a name, but a provider called `null` (or `true`) parses as
+            // that literal: `provider = null.west`.
+            let mut out = expr_to_string(&t.expr);
             for op in &t.operators {
                 match op {
                     hcl::expr::TraversalOperator::GetAttr(ident) => {
-                        parts.push(ident.to_string());
+                        out.push('.');
+                        out.push_str(ident);
+                    }
+                    // Instance keys as in addresses: `a.b[0]`, `a.b["k"]`
+                    hcl::expr::TraversalOperator::Index(hcl::Expression::String(k)) => {
+                        out.push_str(&format!("[\"{k}\"]"));
                     }
                     hcl::expr::TraversalOperator::Index(idx) => {
-                        parts.push(format!("[{}]", expr_to_string(idx)));
+                        out.push_str(&format!("[{}]", expr_to_string(idx)));
                     }
                     _ => {}
                 }
             }
-            parts.join(".")
+            out
         }
         hcl::Expression::TemplateExpr(template) => template.to_string(),
         other => other.to_string(),

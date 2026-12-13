@@ -76,6 +76,9 @@ pub struct WorkspaceConfig {
     pub outputs: Vec<OutputConfig>,
     pub locals: HashMap<String, Expression>,
     pub terraform_settings: Option<TerraformSettings>,
+    /// The configuration directory (`-c`), the value of `path.root` and `path.module`.
+    /// Empty when not loaded from a directory (`.` is used).
+    pub root_dir: String,
 }
 
 impl WorkspaceConfig {
@@ -202,6 +205,8 @@ pub struct VariableConfig {
     pub description: Option<String>,
     pub sensitive: bool,
     pub validation: Vec<ValidationRule>,
+    /// `nullable = false` refuses a null value.
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone)]

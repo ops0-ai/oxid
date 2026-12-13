@@ -103,6 +103,13 @@ impl ProviderManager {
         Ok(instance_source(&base, alias))
     }
 
+    /// Whether `.terraform.lock.hcl` records the provider of `instance` (installed and
+    /// pinned by `oxid init`).
+    pub fn is_locked(&self, instance: &str) -> Result<bool> {
+        let key = self.instance_key(split_instance(instance).0)?;
+        self.cache.is_locked(&key)
+    }
+
     /// Ensure a provider is installed and verified (downloaded, or re-hashed from the cache).
     pub async fn ensure_provider(
         &self,

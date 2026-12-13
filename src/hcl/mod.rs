@@ -72,7 +72,7 @@ pub fn parse_directory(dir: &Path) -> Result<WorkspaceConfig> {
     apply_tfvars(&mut workspace, &tfvars);
 
     // Apply TF_VAR_xxx environment variables (highest precedence)
-    apply_env_vars(&mut workspace);
+    apply_env_vars(&mut workspace)?;
 
     Ok(workspace)
 }
@@ -140,14 +140,27 @@ fn apply_tfvars(workspace: &mut WorkspaceConfig, tfvars: &HashMap<String, Expres
     }
 }
 
-/// Apply TF_VAR_xxx environment variables to workspace variables.
-fn apply_env_vars(workspace: &mut WorkspaceConfig) {
+/// Apply TF_VAR_xxx environment variables to workspace variables. As in Terraform, the
+/// value is a raw string unless the variable has a collection, structural or `any` type,
+/// when it is parsed as an HCL expression (`TF_VAR_ids='["a","b"]'`).
+fn apply_env_vars(workspace: &mut WorkspaceConfig) -> Result<()> {
     for var in &mut workspace.variables {
         let env_key = format!("TF_VAR_{}", var.name);
         if let Ok(env_val) = std::env::var(&env_key) {
-            var.default = Some(Expression::Literal(Value::String(env_val)));
+            let structural = var.var_type.as_deref().is_some_and(|t| {
+                ["list", "set", "map", "object", "tuple", "any"]
+                    .iter()
+                    .any(|k| t.trim_start().starts_with(k))
+            });
+            var.default = Some(if structural {
+                parser::parse_expression_str(&env_val)
+                    .with_context(|| format!("{}: invalid value", env_key))?
+            } else {
+                Expression::Literal(Value::String(env_val))
+            });
         }
     }
+    Ok(())
 }
 
 /// Merge a partial workspace config into the main one.

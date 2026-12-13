@@ -154,6 +154,28 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     let w = b.get_workspace(ws_name).await.unwrap().unwrap();
     assert_eq!(w.serial, serial0 + 4);
     assert_eq!(w.lineage.len(), 36);
+
+    // Versions never repeat for an address: a row deleted and written again (a destroy-first
+    // replacement) must not get a version a plan made before the delete could hold.
+    for checked in [false, true] {
+        let before = b
+            .get_resource(&ws, "aws_s3_bucket.a")
+            .await
+            .unwrap()
+            .map_or(3, |r| r.version);
+        b.delete_resource(&ws, "aws_s3_bucket.a").await.unwrap();
+        if checked {
+            b.upsert_resource_checked(&r, None).await.unwrap();
+        } else {
+            b.upsert_resource(&r).await.unwrap();
+        }
+        let again = b
+            .get_resource(&ws, "aws_s3_bucket.a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(again.version > before, "{} after {before}", again.version);
+    }
 }
 
 async fn check_locks(b: &dyn StateBackend, ws_name: &str) {
@@ -320,6 +342,19 @@ async fn sqlite_locks() {
 #[tokio::test]
 async fn sqlite_lock_renewal() {
     check_lock_renewal(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_query_decodes_every_column_type() {
+    let b = sqlite().await;
+    let rows = b
+        .query_raw("SELECT 1.5 AS f, -2 AS i, x'00ff10' AS b, NULL AS n, 'txt' AS t")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0],
+        serde_json::json!({"f": 1.5, "i": -2, "b": "00ff10", "n": null, "t": "txt"})
+    );
 }
 
 #[tokio::test]
@@ -651,6 +686,36 @@ mod pg {
     }
 
     #[tokio::test]
+    async fn pg_query_decodes_every_column_type() {
+        let t = pg_or_skip!();
+        let b = t.backend().await;
+        let rows = b
+            .query_raw(
+                "SELECT 1.5::float8 AS f8, 2.25::float4 AS f4, 12345678.0125::numeric AS num,
+                        -0.05::numeric AS neg, 1000000::numeric AS whole, 0::numeric AS zero,
+                        'NaN'::numeric AS nan, '\\x00ff10'::bytea AS b, 7::int2 AS i2,
+                        '2024-01-02 03:04:05'::timestamp AS ts, NULL::numeric AS n, 'x'::text AS t",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0],
+            serde_json::json!({
+                "f8": 1.5, "f4": 2.25, "num": 12345678.0125, "neg": -0.05, "whole": 1000000,
+                "zero": 0, "nan": "NaN", "b": "00ff10", "i2": 7, "ts": "2024-01-02 03:04:05",
+                "n": null, "t": "x"
+            })
+        );
+        // A type oxid cannot show is an error naming the column, not a null.
+        let e = b
+            .query_raw("SELECT '1 day'::interval AS d")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("column \"d\""), "{e:#}");
+        t.drop().await;
+    }
+
+    #[tokio::test]
     async fn pg_query_read_only() {
         let t = pg_or_skip!();
         check_query_read_only(&t.backend().await, "ws").await;
@@ -663,10 +728,23 @@ mod pg {
         t.drop().await;
     }
 
+    /// Sensitive-output tests set `OXID_STATE_ENCRYPTION_KEY` (process-wide) and may drop
+    /// pgcrypto: one at a time.
+    static SENSITIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn set_key(key: Option<&str>) {
+        match key {
+            Some(k) => std::env::set_var("OXID_STATE_ENCRYPTION_KEY", k),
+            None => std::env::remove_var("OXID_STATE_ENCRYPTION_KEY"),
+        }
+    }
+
     /// pgcrypto must work whichever schema initialized first.
     #[tokio::test]
     async fn pg_sensitive_outputs_work_in_every_schema() {
         let a = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        set_key(Some("test-key-1"));
         let b = TestSchema::new().unwrap();
         for t in [&a, &b] {
             let be = t.backend().await;
@@ -688,6 +766,158 @@ mod pg {
         }
         a.drop().await;
         b.drop().await;
+    }
+
+    /// The key is `OXID_STATE_ENCRYPTION_KEY`, not derived from the database URL; values the
+    /// URL-derived key encrypted still read and are re-encrypted (AES-256) when next written;
+    /// without a key nothing sensitive is stored.
+    #[tokio::test]
+    async fn pg_sensitive_outputs_use_the_configured_key() {
+        use sha2::Digest;
+        let t = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        let raw = t.raw().await;
+        let stored = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT output_value FROM resource_outputs WHERE output_name = 'pw'",
+            )
+            .fetch_optional(&t.raw().await)
+            .await
+            .unwrap()
+        };
+
+        set_key(None);
+        let be = t.backend().await;
+        let ws = be.create_workspace("w").await.unwrap();
+        let e = be
+            .set_output(&ws, "", "pw", "\"hunter2\"", true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("OXID_STATE_ENCRYPTION_KEY"),
+            "{e:#}"
+        );
+        assert_eq!(stored().await, None, "nothing stored without a key");
+        be.set_output(&ws, "", "plain", "1", false).await.unwrap();
+
+        // Written by earlier versions: pgcrypto defaults, key = SHA-256 of OXID_DATABASE_URL.
+        let legacy = hex::encode(sha2::Sha256::digest(
+            std::env::var("OXID_DATABASE_URL").unwrap_or_default(),
+        ));
+        sqlx::query(
+            "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
+             VALUES ('o1', $1, '', 'pw', encode(public.pgp_sym_encrypt('\"old\"', $2), 'base64'), true)",
+        )
+        .bind(&ws)
+        .bind(&legacy)
+        .execute(&raw)
+        .await
+        .unwrap();
+
+        set_key(Some("the-real-key"));
+        let be = t.backend().await;
+        assert_eq!(
+            be.get_output(&ws, "", "pw")
+                .await
+                .unwrap()
+                .unwrap()
+                .output_value,
+            "\"old\""
+        );
+        be.set_output(&ws, "", "pw", "\"new\"", true).await.unwrap();
+        let ciphertext = stored().await.unwrap();
+        let with = |key: &str| {
+            sqlx::query_scalar::<_, String>(
+                "SELECT public.pgp_sym_decrypt(decode($1, 'base64'), $2)",
+            )
+            .bind(ciphertext.clone())
+            .bind(key.to_string())
+            .fetch_one(&raw)
+        };
+        assert_eq!(with("the-real-key").await.unwrap(), "\"new\"");
+        assert!(
+            with(&legacy).await.is_err(),
+            "still readable with the URL key"
+        );
+        // OpenPGP symmetric-key session packet: [tag, length, version 4, cipher]; 9 = AES-256
+        let bytes = sqlx::query_scalar::<_, Vec<u8>>("SELECT decode($1, 'base64')")
+            .bind(&ciphertext)
+            .fetch_one(&raw)
+            .await
+            .unwrap();
+        assert_eq!((bytes[2], bytes[3]), (4, 9), "{bytes:?}");
+
+        // A different key cannot read it.
+        set_key(Some("another-key"));
+        let be = t.backend().await;
+        let e = be.get_output(&ws, "", "pw").await.unwrap_err();
+        assert!(format!("{e:#}").contains("cannot decrypt"), "{e:#}");
+        set_key(None);
+        raw.close().await;
+        t.drop().await;
+    }
+
+    /// Without pgcrypto a sensitive value is an error, never its ciphertext.
+    #[tokio::test]
+    async fn pg_sensitive_outputs_without_pgcrypto_fail() {
+        let t = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        set_key(Some("k"));
+        let be = t.backend().await;
+        let ws = be.create_workspace("w").await.unwrap();
+        be.set_output(&ws, "", "pw", "\"hunter2\"", true)
+            .await
+            .unwrap();
+        let admin = sqlx::PgPool::connect(&t.url).await.unwrap();
+        sqlx::query("DROP EXTENSION pgcrypto")
+            .execute(&admin)
+            .await
+            .unwrap();
+        let got = be.get_output(&ws, "", "pw").await;
+        let listed = be.list_outputs(&ws, None).await;
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
+            .execute(&admin)
+            .await
+            .unwrap();
+        set_key(None);
+        assert!(got.is_err(), "{got:?}");
+        assert!(listed.is_err(), "{listed:?}");
+        admin.close().await;
+        t.drop().await;
+    }
+
+    /// pgcrypto installed in a schema that is later dropped (e.g. a test schema) is moved to
+    /// `public` on initialize, so it survives.
+    #[tokio::test]
+    async fn pg_pgcrypto_lives_in_public() {
+        let t = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        let admin = sqlx::PgPool::connect(&t.url).await.unwrap();
+        let elsewhere = TestSchema::new().unwrap();
+        sqlx::raw_sql(&format!(
+            "DROP EXTENSION IF EXISTS pgcrypto; CREATE SCHEMA {0}; CREATE EXTENSION pgcrypto WITH SCHEMA {0}",
+            elsewhere.name
+        ))
+        .execute(&admin)
+        .await
+        .unwrap();
+        t.backend().await;
+        elsewhere.drop().await;
+        let schema: Option<String> = sqlx::query_scalar(
+            "SELECT n.nspname::text FROM pg_extension e
+             JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'",
+        )
+        .fetch_optional(&admin)
+        .await
+        .unwrap();
+        // Leave it in public whatever happened.
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
+            .execute(&admin)
+            .await
+            .unwrap();
+        assert_eq!(schema.as_deref(), Some("public"));
+        admin.close().await;
+        t.drop().await;
     }
 
     /// Without the reader role, server-side admin functions are refused by name.
@@ -1002,6 +1232,9 @@ async fn upgraded_states_are_saved_only_when_safe() {
         upgraded_schema_version: Some(2),
         index: None,
         sensitive_attrs: vec![],
+        schema_sensitive: vec![],
+        prior_version: Some(1),
+        prior_fingerprint: None,
     };
     let plan = PlanSummary {
         changes: vec![change("t.a"), change("t.b"), change("t.c")],

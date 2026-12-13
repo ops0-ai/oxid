@@ -35,11 +35,11 @@ curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
 | Provider Protocol | Terraform core plus providers | Direct gRPC to the same providers (tfplugin5/6), no Terraform binary |
 | Provider supply chain | SHA-256, GPG, `.terraform.lock.hcl` | Same checks, compatible lock file |
 | Unsupported config | Error | Error (Oxid never guesses a value it cannot evaluate) |
-| Queryable State | `terraform show` | Read-only SQL queries |
+| Queryable State | `terraform show` | SQL queries in a read-only transaction |
 | Resource History | No built-in audit trail | Full change history with attribute diffs |
 | Blast Radius | No native support | Forward + reverse dependency analysis with depth levels |
 | Drift Detection | Manual plan comparison | Built-in `oxid drift` command |
-| Sensitive Output Encryption | Stored as plain text in state | AES-256 encrypted at rest (pgcrypto) |
+| Sensitive Outputs | Stored as plain text in state | PostgreSQL: encrypted with pgcrypto (AES-256) under your `OXID_STATE_ENCRYPTION_KEY`; SQLite: plain text, like Terraform. Resource attributes are not encrypted on either |
 | Structured Logging | `TF_LOG` env var, unstructured text | JSON log file with resource IDs, actions, timing (Datadog/Splunk/OTel ready) |
 | License | BSL / MPL | Apache-2.0 |
 
@@ -52,7 +52,7 @@ oxid plan       # preview changes
 oxid apply      # apply infrastructure
 ```
 
-Your existing `.tf` files, `.tfvars`, and `TF_VAR_*` environment variables work unchanged. Modules, `dynamic` blocks, `moved`/`import` blocks and provisioners are not supported yet; Oxid stops with a clear error when it meets one rather than planning something wrong.
+Oxid reads your existing `.tf` files, `.tfvars` and `TF_VAR_*` environment variables as they are. Not everything Terraform supports is implemented yet: modules, `dynamic` blocks, `moved`/`import`/`removed`/`check` blocks, provisioners, template directives, splat expressions outside references and many built-in functions. Oxid stops with an error naming what it cannot handle rather than planning something wrong, so try `oxid plan` on a configuration before relying on it.
 
 **[Full documentation at oxid.sh/docs](https://oxid.sh/docs)**
 
@@ -160,6 +160,10 @@ oxid query "SELECT address FROM resources WHERE attributes_json->'tags' = '{}'"
 oxid query "SELECT resource_type, COUNT(*) FROM resources GROUP BY resource_type"
 ```
 
+Results are JSON values: numbers (PostgreSQL `numeric` as the nearest floating-point number
+unless it is an integer), binary columns (`bytea`, SQLite blobs) as lowercase hex, timestamps as
+text. A PostgreSQL column of a type oxid cannot show is an error; cast it (`col::text`).
+
 ### Smart Apply
 
 Oxid only sends changed resources to providers. Unchanged resources are skipped entirely - no provider API calls, no noise in the output:
@@ -205,8 +209,21 @@ export OXID_DATABASE_URL="postgres://user:pass@host:5432/dbname"
 oxid init   # tables created automatically
 ```
 
-Sensitive outputs are AES-256 encrypted at rest via pgcrypto (installed once per database, in
-the `public` schema; `CREATE EXTENSION pgcrypto WITH SCHEMA public` if oxid's user may not).
+Sensitive outputs are stored encrypted with pgcrypto (`pgp_sym_encrypt`, AES-256) under the
+passphrase in `OXID_STATE_ENCRYPTION_KEY`. Set it to a long random secret (e.g.
+`openssl rand -hex 32`), the same for everyone who applies to this state, and keep it out of the
+database URL. Without it, an apply that has a sensitive output fails at the end (its resources
+are saved) and the output is not stored; oxid never stores one in clear text on PostgreSQL. The
+key is sent to the database server with each statement that encrypts or decrypts, so whoever can
+read the server's statement logs can see it. pgcrypto is installed once per database in the
+`public` schema (`CREATE EXTENSION pgcrypto WITH SCHEMA public` if oxid's user may not).
+Outputs that earlier versions encrypted with a key derived from `OXID_DATABASE_URL` still read, and are
+re-encrypted with the new key when next written.
+
+Only outputs are encrypted. Resource attributes (`attributes_json`, including values the provider
+marks sensitive such as passwords) are stored as plain JSON on both backends, as in Terraform
+state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensitive outputs are
+plain text too.
 
 `oxid query` runs inside a read-only transaction. On PostgreSQL, also give it its own role that
 can read oxid's tables and nothing else, once per schema. The strong setup gives the role a
@@ -229,7 +246,8 @@ is weaker: a query can switch back to oxid's user through functions that run SQL
 although oxid refuses the results when that happens, the query has already run. Without the
 role at all, queries run as oxid's own user and only a name-based denylist of server functions
 (`pg_terminate_backend`, `pg_read_file`, `set_config`, `ts_stat`, ...) stands in the way, which
-is easy to get around. For any database other people can query through oxid, use the login
+is easy to get around: `oxid query` is then not reliably read-only. For any database other
+people can query through oxid, use the login
 setup. The SQL, if you prefer to run it yourself:
 
 ```sql

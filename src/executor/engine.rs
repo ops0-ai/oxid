@@ -70,6 +70,18 @@ pub struct PlannedChange {
     /// schema, or showing the value of a `sensitive` variable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sensitive_attrs: Vec<String>,
+    /// The subset of `sensitive_attrs` the provider schema marks sensitive: values found
+    /// inside these mask outputs that show them.
+    #[serde(skip)]
+    pub schema_sensitive: Vec<String>,
+    /// Version of the stored row this change was planned from (`None`: not in state).
+    /// Apply refuses to run the change if the row has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_version: Option<i64>,
+    /// Fingerprint of the stored object this change was planned from (see
+    /// [`StoredInstance::fingerprint`]).
+    #[serde(skip)]
+    pub prior_fingerprint: Option<u64>,
 }
 
 /// A planned output change.
@@ -260,11 +272,17 @@ impl ResourceEngine {
         // map so cross-resource references resolve.
         let resource_states = Arc::new(DashMap::new());
         let mut prior_states = HashMap::new();
-        for res in rows? {
-            let stored = StoredInstance::from_row(&res)?;
+        let rows = rows?;
+        for res in &rows {
+            let stored = StoredInstance::from_row(res)?;
             resource_states.insert(res.address.clone(), stored.state.clone());
-            prior_states.insert(res.address, stored);
+            prior_states.insert(res.address.clone(), stored);
         }
+        // In state but no longer configured: planned for deletion, by their stored provider.
+        let orphans = orphan_rows(&graph, &rows, targets);
+        let orphan_graph = orphan_graph(&orphans, &provider_map);
+        self.start_orphan_providers(workspace, &orphan_graph)
+            .await?;
 
         // Fail on cycles or bad references in locals before planning anything
         validate_locals(
@@ -367,6 +385,45 @@ impl ResourceEngine {
             }
         }
 
+        for row in &orphans {
+            let stored = &planner.prior_states[&row.address];
+            let source = stored_provider_instance(row, &provider_map);
+            let pm = &self.provider_manager;
+            let schema = pm
+                .get_resource_schema(&source, &row.resource_type)
+                .await
+                .ok()
+                .flatten();
+            let (state, _) =
+                upgrade_stored(pm, &source, &row.resource_type, stored, schema.as_deref())
+                    .await
+                    .with_context(|| format!("{}: upgrading state failed", row.address))?;
+            changes.push(PlannedChange {
+                address: row.address.clone(),
+                action: ResourceAction::Delete,
+                resource_type: row.resource_type.clone(),
+                provider_source: source,
+                planned_state: None,
+                prior_state: Some(match schema {
+                    Some(ref s) => build_full_resource_config(&state, s),
+                    None => state,
+                }),
+                user_config: None,
+                requires_replace: vec![],
+                planned_private: vec![],
+                prior_private: stored.private.clone(),
+                upgraded_schema_version: None,
+                index: row.index_key.as_ref().map(|k| match k.parse::<u64>() {
+                    Ok(n) => serde_json::Value::from(n),
+                    Err(_) => serde_json::Value::String(k.trim_matches('"').to_string()),
+                }),
+                sensitive_attrs: Vec::new(),
+                schema_sensitive: Vec::new(),
+                prior_version: Some(stored.version),
+                prior_fingerprint: Some(stored.fingerprint),
+            });
+        }
+
         for change in &mut changes {
             let schema = if change.address.starts_with("data.") {
                 self.provider_manager
@@ -377,14 +434,20 @@ impl ResourceEngine {
                     .get_resource_schema(&change.provider_source, &change.resource_type)
                     .await
             };
-            change.sensitive_attrs =
-                sensitive_attrs(change, schema.ok().flatten().as_deref(), &secrets);
+            let schema = schema.ok().flatten();
+            change.schema_sensitive = schema
+                .as_deref()
+                .map(schema_sensitive_keys)
+                .unwrap_or_default();
+            change.sensitive_attrs = sensitive_attrs(change, schema.as_deref(), &secrets);
         }
-        // An output showing a masked attribute's value is masked too.
+        // An output showing a value of a provider-sensitive attribute is masked too. Attributes
+        // masked only because they show a sensitive variable add nothing: their other values
+        // (e.g. a random_pet name next to a password) are not secret.
         let mut hidden = secrets.clone();
         for c in &changes {
             for state in [&c.planned_state, &c.prior_state].into_iter().flatten() {
-                masked_strings(&c.sensitive_attrs, state, &mut hidden);
+                masked_strings(&c.schema_sensitive, state, &mut hidden);
             }
         }
         for o in &mut outputs {
@@ -473,17 +536,40 @@ impl ResourceEngine {
         // resolve references like `aws_s3_bucket.public_scripts.id`.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
         // Stored states, read once (the run holds locks on everything it changes).
+        let rows = backend
+            .list_resources(
+                workspace_id,
+                &crate::state::models::ResourceFilter::default(),
+            )
+            .await?;
         let stored_states: Arc<HashMap<String, StoredInstance>> = Arc::new(
-            backend
-                .list_resources(
-                    workspace_id,
-                    &crate::state::models::ResourceFilter::default(),
-                )
-                .await?
-                .iter()
+            rows.iter()
                 .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
                 .collect::<Result<_>>()?,
         );
+
+        // The approved plan must be applied to the objects it was made from: refuse if any
+        // changed address now holds another object (or none), e.g. replaced by another run.
+        for c in plan
+            .changes
+            .iter()
+            .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
+        {
+            let now = stored_states.get(&c.address);
+            let same = match (now, c.prior_version) {
+                (None, None) => true,
+                (Some(s), Some(v)) => {
+                    s.version == v && c.prior_fingerprint.is_none_or(|f| f == s.fingerprint)
+                }
+                _ => false,
+            };
+            if !same {
+                anyhow::bail!(
+                    "{} changed in state after this plan was made (another run?). Re-run apply.",
+                    c.address
+                );
+            }
+        }
 
         // Build a map of addresses that have actual changes (non-NoOp) with their action
         let changed_addresses: Arc<std::collections::HashMap<String, String>> = Arc::new(
@@ -496,6 +582,31 @@ impl ResourceEngine {
 
         // Clone for the walker (closure captures the original)
         let changed_for_walker = Arc::clone(&changed_addresses);
+
+        // Orphans this plan deletes: destroyed after the configured resources are applied
+        // (something configured may still use one until it is updated).
+        let orphan_set: Arc<std::collections::HashSet<String>> = Arc::new(
+            plan.changes
+                .iter()
+                .filter(|c| c.action == ResourceAction::Delete)
+                .map(|c| c.address.clone())
+                .collect(),
+        );
+        let orphans: Vec<&crate::state::models::ResourceState> = orphan_rows(&graph, &rows, &[])
+            .into_iter()
+            .filter(|r| orphan_set.contains(&r.address))
+            .collect();
+        let orphan_graph = orphan_graph(&orphans, &provider_map);
+        let orphan_executor = destroy_executor(
+            Arc::clone(&self.provider_manager),
+            Arc::clone(&backend),
+            workspace_id.to_string(),
+            var_defaults.clone(),
+            Arc::clone(&scope),
+            Arc::new(DashMap::new()),
+            Arc::clone(&stored_states),
+            Arc::clone(&orphan_set),
+        );
 
         // Create the node executor closure
         let executor: NodeExecutor = Box::new(move |_idx: NodeIndex, node: DagNode| {
@@ -530,6 +641,10 @@ impl ResourceEngine {
                             .ok()
                             .flatten();
                         let stored = stored_states.get(address);
+                        // Every write is checked against the row this run loaded under its
+                        // locks: a run that lost them (expired, `state unlock`) must not
+                        // overwrite what another run wrote since.
+                        let mut expected_version = stored.map(|s| s.version);
                         // Skip unchanged resources — just load their state for dependents
                         let Some(planned_action) = changed_addresses.get(address) else {
                             if let Some(stored) = stored {
@@ -630,7 +745,9 @@ impl ResourceEngine {
                                     row.private = prior_private.to_vec();
                                     row.schema_version = Some(version);
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
-                                    backend.upsert_resource(&row).await?;
+                                    backend
+                                        .upsert_resource_checked(&row, expected_version)
+                                        .await?;
                                 }
                                 resource_states.insert(address.clone(), prior.clone());
                                 return Ok(Some(prior.clone()));
@@ -693,7 +810,10 @@ impl ResourceEngine {
                                             None,
                                         )
                                         .await;
-                                    backend.delete_resource(&ws_id, address).await.ok();
+                                    // The old object is gone: so is its row (checked).
+                                    if let Some(v) = expected_version.take() {
+                                        backend.delete_resource_checked(&ws_id, address, v).await?;
+                                    }
                                     create_instance(
                                         &pm,
                                         provider_source,
@@ -753,7 +873,9 @@ impl ResourceEngine {
                                 None => None,
                             };
 
-                            backend.upsert_resource(&resource_state).await?;
+                            backend
+                                .upsert_resource_checked(&resource_state, expected_version)
+                                .await?;
 
                             // Record change in history
                             let action = if prior_state.is_some() {
@@ -879,14 +1001,29 @@ impl ResourceEngine {
 
         let walker = DagWalker::new(self.parallelism);
         let start = std::time::Instant::now();
-        let results = walker
+        let mut results = walker
             .walk_with_filter(
                 &graph,
                 Arc::new(executor),
                 crate::dag::walker::WalkMode::Apply,
-                Some(changed_for_walker),
+                Some(Arc::clone(&changed_for_walker)),
             )
             .await?;
+        // Only after everything configured succeeded: a failed update may still use an orphan.
+        if orphan_graph.node_count() > 0
+            && results.iter().all(|r| r.status == NodeStatus::Succeeded)
+        {
+            results.extend(
+                walker
+                    .walk_with_filter(
+                        &orphan_graph,
+                        Arc::new(orphan_executor),
+                        crate::dag::walker::WalkMode::Destroy,
+                        Some(changed_for_walker),
+                    )
+                    .await?,
+            );
+        }
         let elapsed_secs = start.elapsed().as_secs();
 
         let failed = results
@@ -942,7 +1079,8 @@ impl ResourceEngine {
     }
 
     /// Destroy resources in reverse dependency order: all of them, or with `targets` the
-    /// targets and their dependents (see [`destroy_addresses`]).
+    /// targets and their dependents (see [`destroy_addresses`]). Instances in state that the
+    /// configuration no longer declares are destroyed first.
     pub async fn destroy(
         &self,
         workspace: &WorkspaceConfig,
@@ -960,16 +1098,16 @@ impl ResourceEngine {
         // reference other resources.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
         let mut stored_states = HashMap::new();
-        for res in backend
+        let rows = backend
             .list_resources(
                 workspace_id,
                 &crate::state::models::ResourceFilter::default(),
             )
-            .await?
-        {
-            let stored = StoredInstance::from_row(&res)?;
+            .await?;
+        for res in &rows {
+            let stored = StoredInstance::from_row(res)?;
             resource_states.insert(res.address.clone(), stored.state.clone());
-            stored_states.insert(res.address, stored);
+            stored_states.insert(res.address.clone(), stored);
         }
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &stored_states.keys().cloned().collect())?
@@ -987,6 +1125,12 @@ impl ResourceEngine {
                 }
             }
         }
+        // Orphans: no config, so no prevent_destroy (as in Terraform).
+        let orphans: Vec<&crate::state::models::ResourceState> = orphan_rows(&graph, &rows, &[])
+            .into_iter()
+            .filter(|r| to_destroy.contains(&r.address))
+            .collect();
+        let orphan_graph = orphan_graph(&orphans, &provider_map);
 
         // For destroy, we reverse the graph edges so dependents are destroyed first
         let mut reverse_graph = petgraph::graph::DiGraph::new();
@@ -1008,139 +1152,20 @@ impl ResourceEngine {
             }
         }
 
-        let pm = Arc::clone(&self.provider_manager);
-        let ws_id = workspace_id.to_string();
-        let backend_clone = Arc::clone(&backend);
-
         self.initialize_providers(workspace).await?;
+        self.start_orphan_providers(workspace, &orphan_graph)
+            .await?;
 
-        let selected = Arc::clone(&to_destroy);
-        let executor: NodeExecutor = Box::new(move |_idx: NodeIndex, node: DagNode| {
-            let pm = Arc::clone(&pm);
-            let ws_id = ws_id.clone();
-            let backend = Arc::clone(&backend_clone);
-            let var_defaults = var_defaults.clone();
-            let scope = Arc::clone(&scope);
-            let resource_states = Arc::clone(&resource_states);
-            let stored_states = Arc::clone(&stored_states);
-            let to_destroy = Arc::clone(&selected);
-
-            Box::pin(async move {
-                match node {
-                    DagNode::Resource {
-                        ref address,
-                        ref resource_type,
-                        ref provider_source,
-                        ref config,
-                        ref index,
-                        ..
-                    } => {
-                        // Current state, as loaded under this run's locks
-                        let Some(stored) = stored_states
-                            .get(address)
-                            .filter(|_| to_destroy.contains(address))
-                        else {
-                            debug!(address = %address, "Not selected for destroy, skipping");
-                            return Ok(None);
-                        };
-                        let eval_ctx =
-                            EvalContext::with_states(var_defaults.clone(), resource_states)
-                                .with_scope(scope)
-                                .with_index(index.as_ref());
-
-                        let schema = pm
-                            .get_resource_schema(provider_source, resource_type)
-                            .await
-                            .ok()
-                            .flatten();
-                        let (upgraded, _) = upgrade_stored(
-                            &pm,
-                            provider_source,
-                            resource_type,
-                            stored,
-                            schema.as_deref(),
-                        )
-                        .await
-                        .with_context(|| format!("{}: upgrading state failed", address))?;
-                        // Pad current_state with all schema attributes (provider requires all keys)
-                        let current_state = Some(match schema {
-                            Some(ref schema) => build_full_resource_config(&upgraded, schema),
-                            None => upgraded,
-                        });
-
-                        // Values not in state (e.g. data sources) are sent as null for a delete
-                        let user_config = super::unknown::strip_unknowns(
-                            &attributes_to_json(&config.attributes, &eval_ctx)
-                                .with_context(|| format!("{}: invalid configuration", address))?,
-                        );
-
-                        // Build full config with all schema attributes for msgpack encoding
-                        let config_json = match schema {
-                            Some(ref schema) => build_full_resource_config(&user_config, schema),
-                            None => user_config,
-                        };
-
-                        // Plan destroy (proposed_new_state = null)
-                        let plan_result = pm
-                            .plan_resource(
-                                provider_source,
-                                resource_type,
-                                current_state.as_ref(),
-                                None, // null planned state = destroy
-                                &config_json,
-                                &stored.private,
-                            )
-                            .await?;
-
-                        // Apply destroy
-                        let _apply_result = pm
-                            .apply_resource(
-                                provider_source,
-                                resource_type,
-                                current_state.as_ref(),
-                                None, // null planned state = destroy
-                                &config_json,
-                                &plan_result.planned_private,
-                            )
-                            .await?;
-
-                        // Remove from state
-                        backend.delete_resource(&ws_id, address).await?;
-
-                        // Record deletion in history
-                        let _ = backend
-                            .record_resource_history(&ws_id, address, "delete", None, None)
-                            .await;
-
-                        // Return the prior state's ID so the walker can display it
-                        let resource_id = current_state
-                            .as_ref()
-                            .and_then(|s| s.get("id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-
-                        info!(
-                            event = "resource.destroy.complete",
-                            address = %address,
-                            resource_type = %resource_type,
-                            resource_id = %resource_id,
-                            provider = %provider_source,
-                            action = "delete",
-                            workspace = %ws_id,
-                            "Resource destroyed"
-                        );
-
-                        let resource_id = current_state
-                            .as_ref()
-                            .and_then(|s| s.get("id"))
-                            .and_then(|v| v.as_str())
-                            .map(|id| serde_json::json!({"id": id}));
-                        Ok(resource_id)
-                    }
-                    _ => Ok(None),
-                }
-            })
-        });
+        let executor = Arc::new(destroy_executor(
+            Arc::clone(&self.provider_manager),
+            Arc::clone(&backend),
+            workspace_id.to_string(),
+            var_defaults,
+            scope,
+            resource_states,
+            stored_states,
+            Arc::clone(&to_destroy),
+        ));
 
         // Progress is shown only for what is destroyed.
         let shown: Arc<HashMap<String, String>> = Arc::new(
@@ -1151,14 +1176,28 @@ impl ResourceEngine {
         );
         let walker = DagWalker::new(self.parallelism);
         let start = std::time::Instant::now();
-        let results = walker
+        let mut results = walker
             .walk_with_filter(
-                &reverse_graph,
-                Arc::new(executor),
+                &orphan_graph,
+                Arc::clone(&executor),
                 crate::dag::walker::WalkMode::Destroy,
-                Some(shown),
+                Some(Arc::clone(&shown)),
             )
             .await?;
+        // An orphan may live inside a configured resource (a removed subnet of a kept VPC):
+        // stop if one could not be destroyed.
+        if results.iter().all(|r| r.status == NodeStatus::Succeeded) {
+            results.extend(
+                walker
+                    .walk_with_filter(
+                        &reverse_graph,
+                        executor,
+                        crate::dag::walker::WalkMode::Destroy,
+                        Some(shown),
+                    )
+                    .await?,
+            );
+        }
         let elapsed_secs = start.elapsed().as_secs();
 
         let destroyed = results
@@ -1184,6 +1223,61 @@ impl ResourceEngine {
             elapsed_secs,
             is_destroy: true,
         })
+    }
+
+    /// Start the providers of orphaned instances that no configured resource uses, from the
+    /// provider recorded in state. An aliased provider still needs its `provider` block.
+    async fn start_orphan_providers(
+        &self,
+        workspace: &WorkspaceConfig,
+        orphans: &resource_graph::ResourceGraph,
+    ) -> Result<()> {
+        let pm = &self.provider_manager;
+        for node in orphans.node_weights() {
+            let DagNode::Resource {
+                address,
+                provider_source,
+                ..
+            } = node
+            else {
+                continue;
+            };
+            let running = pm.list_running().await;
+            if running.contains(&pm.instance_key(provider_source)?) {
+                continue;
+            }
+            let (source, alias) = crate::provider::manager::split_instance(provider_source);
+            if let Some(alias) = alias {
+                anyhow::bail!(
+                    "{address} is no longer in the configuration, and destroying it needs its provider configuration `{source}` with alias `{alias}`: keep that `provider` block until it is destroyed"
+                );
+            }
+            let key = pm.instance_key(source)?;
+            let required = workspace
+                .terraform_settings
+                .iter()
+                .flat_map(|tf| tf.required_providers.values())
+                .find(|r| pm.instance_key(&r.source).ok().as_deref() == Some(key.as_str()));
+            // State rows name the provider to run: only one the configuration or the lock
+            // file already trusts, so a tampered row cannot make oxid download another.
+            if required.is_none() && !pm.is_locked(source)? {
+                anyhow::bail!(
+                    "{address} is no longer in the configuration, and its provider `{source}` (recorded in state) is neither in `required_providers` nor in .terraform.lock.hcl: add it to `required_providers` to destroy it"
+                );
+            }
+            let version = required
+                .and_then(|r| r.version.clone())
+                .unwrap_or_else(|| ">= 0.0.0".to_string());
+            info!(provider = %source, version = %version, "Initializing provider for orphaned resources");
+            pm.start_provider(source, &version, |schema| {
+                build_full_provider_config(&serde_json::json!({}), schema)
+            })
+            .await
+            .with_context(|| {
+                format!("Failed to initialize provider {source} (to destroy {address})")
+            })?;
+        }
+        Ok(())
     }
 
     /// Start and configure every provider instance the workspace uses: one per `provider`
@@ -1376,6 +1470,7 @@ impl NodePlanner {
                     .flatten();
                 if let Some(ref s) = schema {
                     check_config_against_schema(address, &user_config, s)?;
+                    check_ignore_changes(address, &config.lifecycle.ignore_changes, s)?;
                 }
                 let pad = |v: &serde_json::Value| match schema {
                     Some(ref s) => build_full_resource_config(v, s),
@@ -1521,6 +1616,9 @@ impl NodePlanner {
                     upgraded_schema_version,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
+                    schema_sensitive: Vec::new(),
+                    prior_version: stored.map(|s| s.version),
+                    prior_fingerprint: stored.map(|s| s.fingerprint),
                 }))
             }
             DagNode::DataSource {
@@ -1545,6 +1643,9 @@ impl NodePlanner {
                     upgraded_schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
+                    schema_sensitive: Vec::new(),
+                    prior_version: None,
+                    prior_fingerprint: None,
                 };
 
                 // --refresh=false: skip data source cloud reads, use cached state
@@ -2463,9 +2564,254 @@ fn collect_reachable(
     }
 }
 
+/// Executor that destroys the selected (`to_destroy`) resource nodes it is given, from their
+/// stored states. Used for `destroy` and for orphaned instances during apply.
+#[allow(clippy::too_many_arguments)]
+fn destroy_executor(
+    pm: Arc<ProviderManager>,
+    backend: Arc<dyn StateBackend>,
+    ws_id: String,
+    var_defaults: HashMap<String, serde_json::Value>,
+    scope: Arc<EvalScope>,
+    resource_states: Arc<DashMap<String, serde_json::Value>>,
+    stored_states: Arc<HashMap<String, StoredInstance>>,
+    to_destroy: Arc<std::collections::HashSet<String>>,
+) -> NodeExecutor {
+    Box::new(move |_idx: NodeIndex, node: DagNode| {
+        let pm = Arc::clone(&pm);
+        let ws_id = ws_id.clone();
+        let backend = Arc::clone(&backend);
+        let var_defaults = var_defaults.clone();
+        let scope = Arc::clone(&scope);
+        let resource_states = Arc::clone(&resource_states);
+        let stored_states = Arc::clone(&stored_states);
+        let to_destroy = Arc::clone(&to_destroy);
+
+        Box::pin(async move {
+            let DagNode::Resource {
+                ref address,
+                ref resource_type,
+                ref provider_source,
+                ref config,
+                ref index,
+                ..
+            } = node
+            else {
+                return Ok(None);
+            };
+            // Current state, as loaded under this run's locks
+            let Some(stored) = stored_states
+                .get(address)
+                .filter(|_| to_destroy.contains(address))
+            else {
+                debug!(address = %address, "Not selected for destroy, skipping");
+                return Ok(None);
+            };
+            let eval_ctx = EvalContext::with_states(var_defaults, resource_states)
+                .with_scope(scope)
+                .with_index(index.as_ref());
+
+            let schema = pm
+                .get_resource_schema(provider_source, resource_type)
+                .await
+                .ok()
+                .flatten();
+            let (upgraded, _) = upgrade_stored(
+                &pm,
+                provider_source,
+                resource_type,
+                stored,
+                schema.as_deref(),
+            )
+            .await
+            .with_context(|| format!("{}: upgrading state failed", address))?;
+            // Pad current_state with all schema attributes (provider requires all keys)
+            let current_state = Some(match schema {
+                Some(ref schema) => build_full_resource_config(&upgraded, schema),
+                None => upgraded,
+            });
+
+            // Values not in state (e.g. data sources) are sent as null for a delete
+            let user_config = super::unknown::strip_unknowns(
+                &attributes_to_json(&config.attributes, &eval_ctx)
+                    .with_context(|| format!("{}: invalid configuration", address))?,
+            );
+
+            // Build full config with all schema attributes for msgpack encoding
+            let config_json = match schema {
+                Some(ref schema) => build_full_resource_config(&user_config, schema),
+                None => user_config,
+            };
+
+            // Plan destroy (proposed_new_state = null)
+            let plan_result = pm
+                .plan_resource(
+                    provider_source,
+                    resource_type,
+                    current_state.as_ref(),
+                    None, // null planned state = destroy
+                    &config_json,
+                    &stored.private,
+                )
+                .await?;
+
+            // Apply destroy
+            let _apply_result = pm
+                .apply_resource(
+                    provider_source,
+                    resource_type,
+                    current_state.as_ref(),
+                    None, // null planned state = destroy
+                    &config_json,
+                    &plan_result.planned_private,
+                )
+                .await?;
+
+            // Remove from state, unless another run wrote it meanwhile
+            backend
+                .delete_resource_checked(&ws_id, address, stored.version)
+                .await?;
+
+            // Record deletion in history
+            let _ = backend
+                .record_resource_history(&ws_id, address, "delete", None, None)
+                .await;
+
+            let resource_id = current_state
+                .as_ref()
+                .and_then(|s| s.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            info!(
+                event = "resource.destroy.complete",
+                address = %address,
+                resource_type = %resource_type,
+                resource_id = %resource_id,
+                provider = %provider_source,
+                action = "delete",
+                workspace = %ws_id,
+                "Resource destroyed"
+            );
+
+            // Return the prior state's ID so the walker can display it
+            Ok((!resource_id.is_empty()).then(|| serde_json::json!({ "id": resource_id })))
+        })
+    })
+}
+
+/// Resource instances in state that the configuration no longer declares (`count` lowered,
+/// a block removed): Terraform's orphans, planned for deletion. With `targets`, only the
+/// targeted ones.
+fn orphan_rows<'a>(
+    graph: &resource_graph::ResourceGraph,
+    rows: &'a [crate::state::models::ResourceState],
+    targets: &[String],
+) -> Vec<&'a crate::state::models::ResourceState> {
+    let declared: std::collections::HashSet<&str> = graph
+        .node_weights()
+        .filter(|n| matches!(n, DagNode::Resource { .. }))
+        .map(|n| n.address())
+        .collect();
+    rows.iter()
+        .filter(|r| r.resource_mode != "data" && !r.address.starts_with("data."))
+        .filter(|r| !declared.contains(r.address.as_str()))
+        .filter(|r| {
+            let base = r.address.split('[').next().unwrap_or(&r.address);
+            targets.is_empty() || targets.iter().any(|t| *t == r.address || t == base)
+        })
+        .collect()
+}
+
+/// The provider instance recorded for a stored resource: oxid's `hashicorp/aws[.alias]`, or
+/// imported Terraform state's `provider["registry.terraform.io/hashicorp/aws"][.alias]`.
+/// Rows without one use the provider their type prefix implies.
+fn stored_provider_instance(
+    row: &crate::state::models::ResourceState,
+    provider_map: &HashMap<String, String>,
+) -> String {
+    let p = row.provider_source.trim();
+    if let Some(rest) = p.strip_prefix("provider[\"") {
+        if let Some((source, after)) = rest.split_once("\"]") {
+            return crate::provider::manager::instance_source(source, after.strip_prefix('.'));
+        }
+    }
+    if !p.is_empty() {
+        return p.to_string();
+    }
+    let prefix = row.resource_type.split('_').next().unwrap_or_default();
+    provider_map
+        .get(prefix)
+        .cloned()
+        .unwrap_or_else(|| format!("hashicorp/{prefix}"))
+}
+
+/// Graph of orphaned instances to destroy, as nodes with an empty configuration and their
+/// stored provider. Edges give the destroy order: `a -> b` (a first) when a's attributes
+/// hold b's `id`, e.g. a subnet and its VPC. State keeps no dependencies, so this is inferred.
+fn orphan_graph(
+    orphans: &[&crate::state::models::ResourceState],
+    provider_map: &HashMap<String, String>,
+) -> resource_graph::ResourceGraph {
+    let mut graph = resource_graph::ResourceGraph::new();
+    let mut nodes = Vec::new();
+    for row in orphans {
+        let config = crate::config::types::ResourceConfig {
+            resource_type: row.resource_type.clone(),
+            name: row.resource_name.clone(),
+            provider_ref: None,
+            count: None,
+            for_each: None,
+            depends_on: vec![],
+            lifecycle: Default::default(),
+            attributes: HashMap::new(),
+            provisioners: vec![],
+            source_location: None,
+        };
+        let state: serde_json::Value =
+            serde_json::from_str(&row.attributes_json).unwrap_or_default();
+        let mut held = Vec::new();
+        strings(&state, &mut held);
+        let held: std::collections::HashSet<String> = held.into_iter().collect();
+        let id = state.get("id").and_then(|v| v.as_str()).map(String::from);
+        let idx = graph.add_node(DagNode::Resource {
+            address: row.address.clone(),
+            base_address: row
+                .address
+                .split('[')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            resource_type: row.resource_type.clone(),
+            name: row.resource_name.clone(),
+            provider_source: stored_provider_instance(row, provider_map),
+            config,
+            index: None,
+        });
+        nodes.push((idx, id, held));
+    }
+    for (a, _, held) in &nodes {
+        for (b, id, _) in &nodes {
+            if a != b
+                && id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && held.contains(id))
+            {
+                graph.add_edge(*a, *b, crate::dag::resource_graph::DependencyEdge::Implicit);
+            }
+        }
+    }
+    if petgraph::algo::is_cyclic_directed(&graph) {
+        debug!("orphan ordering is cyclic; destroying orphans without an order");
+        graph.clear_edges();
+    }
+    graph
+}
+
 /// The resource instances `destroy` removes, sorted: everything in state, or with `targets`
 /// the targeted instances plus everything that depends on them, transitively (Terraform's
-/// `destroy -target`). Only instances present in `in_state` are returned.
+/// `destroy -target`). Only instances present in `in_state` are returned; those the
+/// configuration no longer declares are included (all of them, or the targeted ones).
 pub fn destroy_addresses(
     workspace: &WorkspaceConfig,
     targets: &[String],
@@ -2497,6 +2843,22 @@ pub fn destroy_addresses(
             _ => None,
         })
         .collect();
+    // Instances in state that the configuration no longer declares (see `orphan_rows`)
+    let declared: std::collections::HashSet<&str> = graph
+        .node_weights()
+        .filter(|n| matches!(n, DagNode::Resource { .. }))
+        .map(|n| n.address())
+        .collect();
+    addresses.extend(
+        in_state
+            .iter()
+            .filter(|a| !a.starts_with("data.") && !declared.contains(a.as_str()))
+            .filter(|a| {
+                let base = a.split('[').next().unwrap_or(a);
+                targets.is_empty() || targets.iter().any(|t| t == *a || t == base)
+            })
+            .cloned(),
+    );
     addresses.sort();
     Ok(addresses)
 }
@@ -2550,6 +2912,36 @@ pub fn apply_ignore_changes(
         }
     }
     serde_json::Value::Object(out)
+}
+
+/// Refuse `lifecycle.ignore_changes` entries naming an attribute the resource schema does
+/// not have (Terraform: "Unsupported attribute"); only their first segment is checked.
+fn check_ignore_changes(
+    address: &str,
+    ignore: &[String],
+    schema: &serde_json::Value,
+) -> Result<()> {
+    let block = schema.get("block");
+    let names = |key: &str, field: &str| -> Vec<&str> {
+        block
+            .and_then(|b| b.get(key))
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.get(field)?.as_str())
+            .collect()
+    };
+    let mut known = names("attributes", "name");
+    known.extend(names("block_types", "type_name"));
+    for entry in ignore.iter().filter(|e| *e != "all") {
+        let root = entry.split(['.', '[']).next().unwrap_or(entry);
+        if !known.contains(&root) {
+            anyhow::bail!(
+                "{address}: lifecycle.ignore_changes refers to `{entry}`, but the resource has no attribute `{root}`"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Refuse to delete or replace a resource that sets `lifecycle.prevent_destroy`.
@@ -2709,15 +3101,24 @@ pub struct StoredInstance {
     pub private: Vec<u8>,
     /// `None`: written before oxid recorded it, taken as the provider's current version.
     pub schema_version: Option<i32>,
+    /// Row version (optimistic concurrency).
+    pub version: i64,
+    /// Hash of the stored object (attributes and private data), to tell two objects apart.
+    pub fingerprint: u64,
 }
 
 impl StoredInstance {
     pub fn from_row(row: &crate::state::models::ResourceState) -> Result<Self> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&row.attributes_json, &row.private).hash(&mut h);
         Ok(Self {
             state: serde_json::from_str(&row.attributes_json)
                 .with_context(|| format!("{}: corrupt state", row.address))?,
             private: row.private.clone(),
             schema_version: row.schema_version,
+            version: row.version,
+            fingerprint: h.finish(),
         })
     }
 }
