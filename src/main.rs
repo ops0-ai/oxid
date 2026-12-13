@@ -957,7 +957,7 @@ async fn cmd_plan(
 
     let ws = selected_workspace(cli, &*backend).await?;
     reap_dead_runs(&*backend, &ws.id).await?;
-    check_pending(cli, &*backend, &ws.id, None).await?;
+    check_pending(cli, &*backend, &ws.id, None, true).await?;
 
     // With --json, stdout carries only the JSON plan: progress goes to stderr.
     let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
@@ -1071,7 +1071,9 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(path)?.write_all(data)?;
+    let mut file = opts.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1137,7 +1139,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         .collect();
     output::formatter::print_resource_plan(&plan, &[]);
     reap_dead_runs(&*backend, &ws.id).await?;
-    if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan)).await {
+    if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), true).await {
         engine.shutdown().await?;
         return Err(e);
     }
@@ -1194,6 +1196,8 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     let locks = acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await?;
 
     let applied = hold_run_locks(&*backend, &locks, async {
+        // Again under the locks: a run that held them while we planned may have died since.
+        check_pending(cli, &*backend, &ws.id, Some(&plan), false).await?;
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
         for address in &changed {
             if planned_versions.get(address) != current.get(address) {
@@ -1327,7 +1331,45 @@ async fn check_pending(
     backend: &dyn StateBackend,
     workspace_id: &str,
     plan: Option<&executor::engine::PlanSummary>,
+    // false: only refuse (already reported)
+    report: bool,
 ) -> Result<()> {
+    let pending = backend.list_pending_ops(workspace_id).await?;
+    if report {
+        report_pending(cli, &pending);
+    }
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+    let blocked: Vec<&str> = plan
+        .changes
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.action,
+                executor::engine::ResourceAction::Create
+                    | executor::engine::ResourceAction::Replace
+            )
+        })
+        .filter(|c| {
+            pending.iter().any(|p| {
+                p.address == c.address && matches!(p.action.as_str(), "create" | "replace-create")
+            })
+        })
+        .map(|c| c.address.as_str())
+        .collect();
+    if !blocked.is_empty() {
+        bail!(
+            "Refusing to create {}: an earlier run may already have created it (see `oxid plan`). \
+             Import it with `oxid import resource <address> <id>`, or if it does not exist run \
+             `oxid state pending clear <address>`.",
+            blocked.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
     let errored: Vec<String> = glob::glob(&format!(
         "{}/errored-*.json",
         glob::Pattern::escape(&cli.working_dir)
@@ -1343,22 +1385,43 @@ async fn check_pending(
             "warning:".yellow().bold()
         );
     }
-    let pending = backend.list_pending_ops(workspace_id).await?;
     if pending.is_empty() {
-        return Ok(());
+        return;
     }
     eprintln!(
         "\n{} these operations were started but their outcome was never saved to state \
          (oxid was killed, crashed, or could not write the state):",
         "warning:".yellow().bold()
     );
-    for p in &pending {
+    for p in pending {
         let run = p.run_id.as_deref().unwrap_or("?");
+        let old_id = p
+            .planned_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "?".into());
         if p.action == "delete" {
             eprintln!(
                 "  - {} (delete, run {run}, {}): it may already be destroyed while still in state; \
                  the next refresh shows which. Then run `oxid state pending clear {}`.",
                 p.address, p.created_at, p.address
+            );
+        } else if p.action == "replace-destroy" {
+            eprintln!(
+                "  - {} (replace-destroy, run {run}, {}): the old object (id {old_id}) of a \
+                 create_before_destroy replacement may still exist; the object in state is its \
+                 replacement. Remove the old one if it exists, then run `oxid state pending clear {}`.",
+                p.address, p.created_at, p.address
+            );
+        } else if p.action == "replace-create" {
+            eprintln!(
+                "  - {} (replace-create, run {run}, {}): a replacement object may exist in reality \
+                 but is not in state. If the address is still in state (create_before_destroy), \
+                 remove the extra object by hand; otherwise `oxid import resource {} <id>` it (or \
+                 `oxid state recover` the errored file that has it). Then, or if it does not exist, \
+                 run `oxid state pending clear {}`.",
+                p.address, p.created_at, p.address, p.address
             );
         } else {
             eprintln!(
@@ -1370,35 +1433,6 @@ async fn check_pending(
         }
     }
     eprintln!();
-    let Some(plan) = plan else {
-        return Ok(());
-    };
-    let blocked: Vec<&str> = plan
-        .changes
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.action,
-                executor::engine::ResourceAction::Create
-                    | executor::engine::ResourceAction::Replace
-            )
-        })
-        .filter(|c| {
-            pending
-                .iter()
-                .any(|p| p.address == c.address && p.action != "delete")
-        })
-        .map(|c| c.address.as_str())
-        .collect();
-    if !blocked.is_empty() {
-        bail!(
-            "Refusing to create {}: an earlier run may already have created it (see above). \
-             Import it with `oxid import resource <address> <id>`, or if it does not exist run \
-             `oxid state pending clear <address>`.",
-            blocked.join(", ")
-        );
-    }
-    Ok(())
 }
 
 /// After a run whose state writes failed: its unsaved objects are written to
@@ -1799,7 +1833,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
 
     let ws = selected_workspace(cli, &*backend).await?;
     reap_dead_runs(&*backend, &ws.id).await?;
-    check_pending(cli, &*backend, &ws.id, None).await?;
+    check_pending(cli, &*backend, &ws.id, None, true).await?;
 
     // What this destroy removes, and the versions it is based on (re-checked under the locks)
     let rows = backend
@@ -2189,9 +2223,31 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                     let attrs = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
                     if attrs(&cur.attributes_json) == attrs(&row.attributes_json) {
                         backend.clear_pending_ops(ws_id, &o.address).await?;
+                    } else if o.expected_version == Some(cur.version) {
+                        // The row the failed write was meant to replace (an update, a
+                        // replacement): unchanged since, so it is replaced now.
+                        let state = serde_json::from_str(&row.attributes_json)?;
+                        let attrs =
+                            executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
+                        backend
+                            .commit_change(&state::models::ChangeCommit {
+                                workspace_id: ws_id,
+                                address: &o.address,
+                                run_id: data.run_id.as_deref(),
+                                write: RowWrite::Upsert(&row, Some(cur.version)),
+                                history_action: "recover",
+                                history_attributes: Some(&attrs),
+                            })
+                            .await?;
+                        saved += 1;
                     } else {
                         conflicts.push(o.address.clone());
                     }
+                }
+                (None, Some(cur))
+                    if o.write == "delete" && o.expected_version != Some(cur.version) =>
+                {
+                    conflicts.push(o.address.clone());
                 }
                 (None, Some(cur)) if o.write == "delete" => {
                     backend
@@ -2531,9 +2587,15 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             let rows = backend
                 .list_resources(&ws.id, &ResourceFilter::default())
                 .await?;
-            if !rows.is_empty() && !force {
+            let pending = backend.list_pending_ops(&ws.id).await?;
+            if (!rows.is_empty() || !pending.is_empty()) && !force {
                 let listed: Vec<String> =
-                    rows.iter().map(|r| format!("  - {}", r.address)).collect();
+                    rows.iter()
+                        .map(|r| format!("  - {}", r.address))
+                        .chain(pending.iter().map(|p| {
+                            format!("  - {} (pending {}: may exist)", p.address, p.action)
+                        }))
+                        .collect();
                 bail!(
                     "Workspace is not empty\n\n\
                      Workspace \"{name}\" is currently tracking the following resource instances:\n{}\n\n\

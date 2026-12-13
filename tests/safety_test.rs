@@ -436,4 +436,53 @@ fn only_dead_holders_of_this_host_are_reclaimable() {
     ));
     assert!(!holder_is_dead_here("u pid=999999999"));
     assert!(!holder_is_dead_here(&format!("u@h pid=1 {host} id=x")));
+    // An earlier process that had this process's PID is gone.
+    let pid = std::process::id();
+    assert!(holder_is_dead_here(&format!("u@h pid={pid} {host} id=old")));
+}
+
+/// Recover writes over the row the failed write was checked against: here the old object of
+/// a create_before_destroy replacement, still current when saving the replacement failed.
+#[test]
+fn recover_replaces_the_row_the_failed_write_expected() {
+    let config = |v: &str| {
+        format!(
+            r#"{PROVIDERS}
+resource "null_resource" "a" {{
+  triggers = {{ v = "{v}" }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+"#
+        )
+    };
+    let dir = project(&config("1"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let old = query(dir.path(), "SELECT attributes_json FROM resources")[0]["attributes_json"]
+        ["id"]
+        .clone();
+    std::fs::write(dir.path().join("main.tf"), config("2")).unwrap();
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "fail-save:null_resource.a")],
+    ));
+    let file = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("errored-"))
+        .unwrap_or_else(|| panic!("no errored file\n{out}"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let new = saved["objects"][0]["attributes"]["id"].clone();
+    assert_ne!(new, old);
+    ok(oxid(
+        dir.path(),
+        &["state", "recover", &file.to_string_lossy()],
+    ));
+    let rows = query(dir.path(), "SELECT attributes_json FROM resources");
+    assert_eq!(
+        rows[0]["attributes_json"]["id"], new,
+        "the replacement is in state"
+    );
 }

@@ -1121,6 +1121,7 @@ impl ResourceEngine {
                                         &pm,
                                         &writer,
                                         address,
+                                        "delete",
                                         provider_source,
                                         resource_type,
                                         prior,
@@ -1198,33 +1199,40 @@ impl ResourceEngine {
                                     .and_then(|f| Some((f.new_state.as_ref()?, &f.private_data)))
                                 {
                                     let attrs = history_attributes(state, &marks)?;
-                                    if destroy_after.is_some() {
-                                        // The old object stays current; the partial replacement
-                                        // stays journaled (reported by the next run).
+                                    if let Some(ref old) = destroy_after {
+                                        // create_before_destroy: as in OpenTofu the partial
+                                        // replacement becomes current; the old object, still
+                                        // existing, stays findable in history (no deposed state).
                                         let _ = backend
                                             .record_resource_history(
                                                 &ws_id,
                                                 address,
-                                                "tainted",
-                                                Some(&attrs),
+                                                "deposed",
+                                                Some(&history_attributes(old, &marks)?),
                                                 run_id.as_deref(),
                                             )
                                             .await;
-                                    } else {
-                                        let status = match action {
-                                            "update" => crate::state::models::status::CREATED,
-                                            _ => crate::state::models::status::TAINTED,
-                                        };
-                                        let row = new_row(state, private, status)?;
-                                        writer
-                                            .commit(
-                                                address,
-                                                RowWrite::Upsert(&row, expected_version),
-                                                action,
-                                                Some(&attrs),
-                                            )
-                                            .await
-                                            .map_err(|se| anyhow::anyhow!("{e:#}\n{se:#}"))?;
+                                    }
+                                    let status = match action {
+                                        "update" => crate::state::models::status::CREATED,
+                                        _ => crate::state::models::status::TAINTED,
+                                    };
+                                    let row = new_row(state, private, status)?;
+                                    writer
+                                        .commit(
+                                            address,
+                                            RowWrite::Upsert(&row, expected_version),
+                                            action,
+                                            Some(&attrs),
+                                        )
+                                        .await
+                                        .map_err(|se| anyhow::anyhow!("{e:#}\n{se:#}"))?;
+                                    if destroy_after.is_some() {
+                                        return Err(e.context(format!(
+                                            "{address}: the replacement was created in part and saved (tainted); \
+                                             the old object still exists and must be removed manually (its \
+                                             attributes are in resource history as `deposed`)"
+                                        )));
                                     }
                                 }
                                 return Err(e);
@@ -1270,6 +1278,7 @@ impl ResourceEngine {
                                 &pm,
                                 &writer,
                                 address,
+                                "replace-destroy",
                                 provider_source,
                                 resource_type,
                                 &old,
@@ -3675,6 +3684,8 @@ async fn destroy_instance(
     pm: &ProviderManager,
     writer: &StateWriter,
     address: &str,
+    // Journaled as: `delete`, or `replace-destroy` for a create_before_destroy's old object
+    action: &str,
     provider_source: &str,
     resource_type: &str,
     prior: &serde_json::Value,
@@ -3700,7 +3711,7 @@ async fn destroy_instance(
         &destroy_plan.planned_private,
     );
     writer
-        .provider_apply(address, "delete", Some(prior), apply)
+        .provider_apply(address, action, Some(prior), apply)
         .await?;
     Ok(())
 }

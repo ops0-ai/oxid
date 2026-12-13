@@ -137,12 +137,15 @@ fn host_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
         use sha2::{Digest, Sha256};
+        // Any part unreadable (restricted containers): unknown.
         #[cfg(target_os = "linux")]
-        let boot = format!(
-            "{}{:?}",
-            std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default(),
-            std::fs::read_link("/proc/self/ns/pid").ok()
-        );
+        let boot = match (
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            std::fs::read_link("/proc/self/ns/pid"),
+        ) {
+            (Ok(boot), Ok(ns)) if !boot.trim().is_empty() => format!("{boot}{ns:?}"),
+            _ => String::new(),
+        };
         #[cfg(target_os = "macos")]
         let boot = {
             let mut tv = libc::timeval {
@@ -193,8 +196,12 @@ pub fn holder_is_dead_here(holder: &str) -> bool {
     let Ok(pid) = pid.parse::<i32>() else {
         return false;
     };
-    if host != host_id() || pid <= 0 || pid == std::process::id() as i32 {
+    if host != host_id() || pid <= 0 {
         return false;
+    }
+    if pid == std::process::id() as i32 {
+        // This PID is ours now: an earlier process that had it (another id) is gone.
+        return holder != process_holder() && field("id").is_some();
     }
     #[cfg(unix)]
     {

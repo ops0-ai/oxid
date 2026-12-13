@@ -647,18 +647,17 @@ impl ProviderConnection {
                     }
                 }
                 // The new state first: with errors it is what the provider did in part.
-                let new_state = self.normalize_state(
-                    type_name,
-                    inner
-                        .new_state
-                        .map(|dv| dynamic_to_json_v5(&dv))
-                        .transpose()?,
-                );
-                apply_outcome(
-                    check_diagnostics_v5(&inner.diagnostics),
-                    new_state,
-                    inner.private,
-                )
+                let decoded = inner
+                    .new_state
+                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .transpose();
+                let diagnostics = check_diagnostics_v5(&inner.diagnostics);
+                let new_state = match decoded {
+                    Ok(state) => self.normalize_state(type_name, state),
+                    // The provider's own error first, if it reported one.
+                    Err(e) => return Err(diagnostics.err().unwrap_or(e)),
+                };
+                apply_outcome(diagnostics, new_state, inner.private)
             }
             ProtocolVersion::V6 => {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
@@ -696,18 +695,17 @@ impl ProviderConnection {
                     });
                 }
                 // The new state first: with errors it is what the provider did in part.
-                let new_state = self.normalize_state(
-                    type_name,
-                    inner
-                        .new_state
-                        .map(|dv| dynamic_to_json_v6(&dv))
-                        .transpose()?,
-                );
-                apply_outcome(
-                    check_diagnostics_v6(&inner.diagnostics),
-                    new_state,
-                    inner.private,
-                )
+                let decoded = inner
+                    .new_state
+                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .transpose();
+                let diagnostics = check_diagnostics_v6(&inner.diagnostics);
+                let new_state = match decoded {
+                    Ok(state) => self.normalize_state(type_name, state),
+                    // The provider's own error first, if it reported one.
+                    Err(e) => return Err(diagnostics.err().unwrap_or(e)),
+                };
+                apply_outcome(diagnostics, new_state, inner.private)
             }
         }
     }

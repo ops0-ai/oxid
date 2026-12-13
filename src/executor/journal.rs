@@ -58,6 +58,10 @@ pub struct UnsavedObject {
     /// Provider private data, base64.
     #[serde(default)]
     pub private: String,
+    /// The row version the write was checked against (`None`: the address had no row).
+    /// `oxid state recover` writes only over that version.
+    #[serde(default)]
+    pub expected_version: Option<i64>,
     /// Why it was not saved.
     pub error: String,
 }
@@ -72,8 +76,9 @@ impl UnsavedObject {
             ..Default::default()
         };
         match change.write {
-            RowWrite::Upsert(r, _) => {
+            RowWrite::Upsert(r, expected) => {
                 o.write = "upsert".into();
+                o.expected_version = expected;
                 o.resource_type = r.resource_type.clone();
                 o.resource_name = r.resource_name.clone();
                 o.provider_source = r.provider_source.clone();
@@ -84,7 +89,10 @@ impl UnsavedObject {
                 o.schema_version = r.schema_version;
                 o.private = base64::engine::general_purpose::STANDARD.encode(&r.private);
             }
-            RowWrite::Delete(_) => o.write = "delete".into(),
+            RowWrite::Delete(expected) => {
+                o.write = "delete".into();
+                o.expected_version = Some(expected);
+            }
             RowWrite::Keep => o.write = "none".into(),
         }
         o
@@ -190,7 +198,8 @@ impl StateWriter {
         })
     }
 
-    /// Run the provider apply `op` (a `create`, `replace-create` or `delete` of `object`),
+    /// Run the provider apply `op` (a `create`, `replace-create`, `delete`, or `replace-destroy`
+    /// of a create_before_destroy replacement's old object, `object`),
     /// journaled first. When the provider answers with an error and no object to save (or
     /// to a delete), the journal row goes: the outcome is known.
     pub async fn provider_apply(
@@ -216,15 +225,15 @@ impl StateWriter {
             )));
         }
         let result = op.await;
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, unix))]
         if result.is_ok() && super::test_fault("kill-after-apply", address) {
             // SAFETY: signals this process.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
         }
         if let Err(e) = &result {
-            let answered = e
-                .downcast_ref::<ApplyFailed>()
-                .is_some_and(|f| f.new_state.is_none() || action == "delete");
+            let answered = e.downcast_ref::<ApplyFailed>().is_some_and(|f| {
+                f.new_state.is_none() || action.ends_with("destroy") || action == "delete"
+            });
             if answered {
                 if let Err(e) = self.backend.clear_pending_ops(&self.ws_id, address).await {
                     tracing::warn!(address, error = %format!("{e:#}"), "Failed to clear the intent journal");
