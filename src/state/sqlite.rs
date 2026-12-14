@@ -516,6 +516,45 @@ impl StateBackend for SqliteBackend {
         Ok(out)
     }
 
+    async fn locked_by_others(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+        holder: &str,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Self::now();
+        let mut out = Vec::new();
+        // Chunked to stay under SQLite's bound-parameter limit.
+        for chunk in addresses.chunks(500) {
+            let placeholders: Vec<String> = (4..4 + chunk.len()).map(|i| format!("?{i}")).collect();
+            let placeholders = placeholders.join(",");
+            let sql = format!(
+                "SELECT resource_address FROM resource_locks
+                 WHERE workspace_id = ?1 AND locked_by <> ?2
+                   AND (expires_at IS NULL OR expires_at >= ?3)
+                   AND resource_address IN ({placeholders})
+                 UNION
+                 SELECT p.address FROM pending_ops p JOIN runs r ON r.id = p.run_id
+                 WHERE p.workspace_id = ?1 AND r.holder <> ?2 AND p.address IN ({placeholders})
+                   AND EXISTS (SELECT 1 FROM resource_locks l
+                     WHERE l.workspace_id = ?1 AND l.locked_by = r.holder
+                       AND (l.expires_at IS NULL OR l.expires_at >= ?3))"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = [workspace_id, holder, now.as_str()]
+                .into_iter()
+                .chain(chunk.iter().map(String::as_str));
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(0))?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     async fn upsert_resource_checked(
         &self,
         r: &ResourceState,

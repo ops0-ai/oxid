@@ -125,6 +125,17 @@ pub trait StateBackend: Send + Sync {
         addresses: &[String],
     ) -> Result<HashMap<String, i64>>;
 
+    /// Those of `addresses` another run may be changing right now, sorted: an unexpired lock
+    /// of another holder than `holder` is on them, or a run of another holder that still holds
+    /// an unexpired lock (it is alive) has an operation journaled there. Rows left by runs
+    /// that died or ended, whose locks are gone, do not count.
+    async fn locked_by_others(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+        holder: &str,
+    ) -> Result<Vec<String>>;
+
     /// Write a resource only if its version matches: `None` = must not exist,
     /// `Some(v)` = must currently be `v`. Returns the new version.
     /// Fails with `StateError::StaleResource` on mismatch.

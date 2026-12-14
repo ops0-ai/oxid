@@ -474,6 +474,11 @@ impl StateWriter {
             let pending = self.pending_op(address, action, object);
             if let Err(e) = self.save(Queued::Journal(pending.clone())).await {
                 self.failed(&e, None);
+                // Its COMMIT may have landed anyway (`CommitUnknown`): nothing was sent, so
+                // the row would only block the next apply. Best effort.
+                if let Err(clear) = self.backend.remove_pending_op(&pending.id).await {
+                    tracing::warn!(address, error = %format!("{clear:#}"), "Failed to clear the intent journal");
+                }
                 return Err(e.context(format!(
                     "{address}: saving the intent journal failed (nothing was sent to the provider); no new operations start"
                 )));

@@ -1084,6 +1084,32 @@ impl StateBackend for PostgresBackend {
         Ok(rows.into_iter().collect())
     }
 
+    async fn locked_by_others(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+        holder: &str,
+    ) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT resource_address FROM resource_locks
+             WHERE workspace_id = $1 AND locked_by <> $3 AND (expires_at IS NULL OR expires_at >= $4)
+               AND resource_address = ANY($2)
+             UNION
+             SELECT p.address FROM pending_ops p JOIN runs r ON r.id = p.run_id
+             WHERE p.workspace_id = $1 AND r.holder <> $3 AND p.address = ANY($2)
+               AND EXISTS (SELECT 1 FROM resource_locks l
+                 WHERE l.workspace_id = $1 AND l.locked_by = r.holder
+                   AND (l.expires_at IS NULL OR l.expires_at >= $4))
+             ORDER BY 1",
+        )
+        .bind(workspace_id)
+        .bind(addresses)
+        .bind(holder)
+        .bind(Self::now_dt())
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn upsert_resource_checked(
         &self,
         r: &ResourceState,
