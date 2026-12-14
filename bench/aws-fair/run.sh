@@ -369,7 +369,7 @@ PKG=$MIRROR/registry.terraform.io/hashicorp/aws
   echo "# Real-AWS benchmark: $SIZE ($EXPECT_TOTAL resources, $REGION), $(date +%Y-%m-%d)"
   echo
   echo "- Machine: $(sysctl -n hw.model 2>/dev/null || uname -m), $(sysctl -n hw.ncpu 2>/dev/null || nproc) CPUs, $(uname -sr)"
-  echo "- oxid: $("$OXID_BIN" --version 2>&1 | head -1) ($(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)$( [ -n "$(git -C "$REPO" status --porcelain -- src Cargo.toml Cargo.lock 2>/dev/null)" ] && echo ", src dirty"), sha256 $(shasum -a 256 "$OXID_BIN" | cut -c1-16)…); terraform: $("$TF_BIN" version 2>&1 | head -1); tofu: $("$TOFU_BIN" version 2>&1 | head -1)"
+  echo "- oxid: $("$OXID_BIN" --version 2>&1 | head -1) (repo HEAD at run time, not necessarily the binary's source: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)$( [ -n "$(git -C "$REPO" status --porcelain -- src Cargo.toml Cargo.lock 2>/dev/null)" ] && echo ", src dirty"), sha256 $(shasum -a 256 "$OXID_BIN" | cut -c1-16)…); terraform: $("$TF_BIN" version 2>&1 | head -1); tofu: $("$TOFU_BIN" version 2>&1 | head -1)"
   echo "- Providers (one binary for every engine, from the mirror): $(echo "$PROVIDERS" | tr '\n' ' ')$( [ -d "$PKG" ] && echo "; aws sha256 $(shasum -a 256 "$PKG"/*/"$PLATFORM"/terraform-provider-aws* | cut -c1-16)…")"
   echo "- Lock-file hashes: $(grep -o 'h1:[^"]*' "$WORK/src/.terraform.lock.hcl" | tr '\n' ' ')"
   echo "- Rounds: $ROUNDS; modes: $MODES; seed $SEED; cool-downs: ${COOL_STEP}s steps, ${COOL_ENGINE}s engines, ${COOL_ROUND}s rounds"
