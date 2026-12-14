@@ -434,3 +434,25 @@ fn config_is_checked_against_the_schema() {
         assert_eq!(format!("{e:#}"), expected);
     }
 }
+
+/// Provider stderr: the level of go-hclog lines is read without a JSON parse, so only
+/// warn/error/fatal lines are parsed.
+#[test]
+fn hclog_level_reads_the_level_key() {
+    use oxid::provider::protocol::hclog_level;
+    let line = r#"{"@caller":"/x/y.go:12","@level":"trace","@message":"say \"@level\":\"warn\"","@module":"sdk"}"#;
+    assert_eq!(hclog_level(line), Some("trace"));
+    assert_eq!(
+        hclog_level(r#"{"@level":"error","@message":"boom"}"#),
+        Some("error")
+    );
+    // Not hclog JSON: left to the full check
+    assert_eq!(hclog_level(r#"panic: "@level":"debug""#), None);
+    assert_eq!(hclog_level(r#"{"@message":"no level"}"#), None);
+    assert_eq!(hclog_level(r#"{"@level":"unterminated}"#), None);
+    assert_eq!(hclog_level(r#"{"@level":"debug" and then not JSON"#), None);
+    assert_eq!(
+        hclog_level(r#"{"0":{"@level":"debug"},"@level":"error"}"#),
+        None
+    );
+}

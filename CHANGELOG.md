@@ -75,6 +75,10 @@ Oxid 0.5 makes state a real database, checks everything it downloads, refuses to
 - Providers start and configure concurrently.
 - Provider schemas are cached on disk, keyed by the verified provider hash; only the resource types a config uses are converted.
 - State is read once per run instead of once per resource.
+- Instance-level dependencies: a reference whose index is known before planning (`x[count.index]`, `x[each.key]`, `x[each.value]`, `x[0]`, `x["a"]`) waits for that one instance instead of every instance of `x`, so dense `count`/`for_each` configs no longer build a quadratic graph, and `b[0]` starts as soon as `a[0]` is done. Any other index (`x[var.i]`, `x[count.index + 1]`), splats, whole-resource references and references from a resource to its own instances still wait for every instance; `destroy` (and so `destroy -target`, which still removes every instance of a dependent resource) keeps resource-level ordering. `-target` follows the same edges, so `-target=b[0]` plans `a[0]` but not the other instances of `a` (Terraform and OpenTofu include all of them).
+- `-target` plans walk only the targets and what they depend on (for `plan --destroy`, what depends on them), and the walker readies a node by counting down its dependencies instead of rescanning them.
+- State writes during `apply` and `destroy` are group-committed: journal rows and results queued at the same time are saved in one transaction, and each operation still continues only after its own write committed. If a batch fails, its writes are retried one at a time, so only the failing one is unsaved (errored file, run stops); if its COMMIT fails, so that whether it saved is unknown, none is retried and all of them go to the errored file. On PostgreSQL, run locks and per-resource run results are written in one statement per run instead of one per resource (on SQLite, run results in one transaction). A first apply on PostgreSQL went from 3.7s to 2.4s at 1000 resources and from 33.8s to 17.7s at 10,000.
+- Provider stderr lines below `warn` are classified from their `@level` without a JSON parse.
 
 ### Providers
 

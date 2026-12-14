@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::models::{
-    ChangeCommit, ImportResult, Lock, LockInfo, OutputValue, PendingOp, ResourceFilter,
+    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, OutputValue, PendingOp, ResourceFilter,
     ResourceHistory, ResourceResult, ResourceState, RunRecord, SyncResult, Workspace,
 };
 
@@ -179,6 +179,11 @@ pub trait StateBackend: Send + Sync {
     /// version of an upsert.
     async fn commit_change(&self, change: &ChangeCommit<'_>) -> Result<Option<i64>>;
 
+    /// Several writes in one transaction, all or none: each change as `commit_change` (a
+    /// stale one fails the batch), each journal row as `add_pending_op`. Returns each
+    /// write's result in order (a change's new row version, `None` for the rest).
+    async fn commit_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<Option<i64>>>;
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     /// Set an output value.
@@ -237,8 +242,11 @@ pub trait StateBackend: Send + Sync {
         resources_failed: i32,
     ) -> Result<()>;
 
-    /// Record a per-resource result within a run.
-    async fn record_resource_result(&self, run_id: &str, result: &ResourceResult) -> Result<()>;
+    /// Record per-resource results within a run, in one transaction, as upserts one after
+    /// another would (a repeated address keeps its first action and start, and its last
+    /// status, completion, error and diff).
+    async fn record_resource_results(&self, run_id: &str, results: &[ResourceResult])
+        -> Result<()>;
 
     /// Get the latest run for a workspace.
     async fn get_latest_run(&self, workspace_id: &str) -> Result<Option<RunRecord>>;

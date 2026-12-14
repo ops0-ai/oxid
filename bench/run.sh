@@ -8,6 +8,8 @@
 #        BENCH_GEN_FLAGS extra bench/gen.py flags (e.g. --no-indexed-refs)
 #        BENCH_TAG      suffix for the results file name
 #        BENCH_SKIP_DESTROY=1  leave out the destroy step (e.g. where policy forbids running it)
+#        BENCH_TARGET   also time a no-op `plan -target=<address>` (e.g. with --dense:
+#                       null_resource.b[0])
 #
 # Each engine gets its own fresh copy of the config. Providers are downloaded
 # once in an untimed warm-up dir per engine (tf/tofu via TF_PLUGIN_CACHE_DIR +
@@ -16,6 +18,7 @@
 # Steps are run once each (they are stateful); results go to
 # bench/results/<date>-<size>.md.
 set -u
+set -f # commands are built as words: a -target like x[0] must not glob
 
 [ $# -ge 1 ] || { echo "usage: $0 <size> [oxid] [terraform] [tofu]" >&2; exit 2; }
 SIZE=$1; shift
@@ -30,12 +33,14 @@ mkdir -p "$TF_PLUGIN_CACHE_DIR" "$WORK/res" "$REPO/bench/results"
 
 STEPS="init apply plan plan_norefresh destroy"
 [ "${BENCH_SKIP_DESTROY:-}" = 1 ] && STEPS="init apply plan plan_norefresh"
+[ -n "${BENCH_TARGET:-}" ] && STEPS=$(echo "$STEPS" | sed 's/plan_norefresh/plan_norefresh plan_target/')
 step_label() {
   case $1 in
     init) echo "init (providers cached)" ;;
     apply) echo "first apply" ;;
     plan) echo "no-op plan (refresh on)" ;;
     plan_norefresh) echo "no-op plan (refresh off)" ;;
+    plan_target) echo "no-op plan -target=$BENCH_TARGET" ;;
     destroy) echo "destroy" ;;
   esac
 }
@@ -53,6 +58,7 @@ cmd_for() {
       apply) echo "$b apply --auto-approve" ;;
       plan) echo "$b plan" ;;
       plan_norefresh) echo "$b plan --refresh=false" ;;
+      plan_target) echo "$b plan --target=$BENCH_TARGET" ;;
       destroy) echo "$b destroy --auto-approve" ;;
     esac
   else
@@ -61,6 +67,7 @@ cmd_for() {
       apply) echo "$b apply -auto-approve -input=false" ;;
       plan) echo "$b plan -input=false" ;;
       plan_norefresh) echo "$b plan -input=false -refresh=false" ;;
+      plan_target) echo "$b plan -input=false -target=$BENCH_TARGET" ;;
       destroy) echo "$b destroy -auto-approve -input=false" ;;
     esac
   fi

@@ -142,7 +142,7 @@ impl EvalScope {
     }
 }
 
-fn instance_address(base: &str, key: &Json) -> Result<String> {
+pub(crate) fn instance_address(base: &str, key: &Json) -> Result<String> {
     Ok(match key {
         Json::Number(n) if n.as_u64().is_some() => format!("{}[{}]", base, n),
         Json::String(s) => format!("{}[\"{}\"]", base, s),

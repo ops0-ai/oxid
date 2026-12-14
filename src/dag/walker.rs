@@ -65,6 +65,8 @@ struct RunningNode {
 /// Event-driven DAG walker that executes nodes as their dependencies are satisfied.
 pub struct DagWalker {
     max_parallelism: usize,
+    /// Walk only these nodes (`-target`); edges from other nodes are ignored.
+    only: Option<HashSet<NodeIndex>>,
 }
 
 impl DagWalker {
@@ -72,7 +74,15 @@ impl DagWalker {
         Self {
             // A zero-permit semaphore would never run anything
             max_parallelism: max_parallelism.max(1),
+            only: None,
         }
+    }
+
+    /// Walk only `nodes`. Each must have its dependencies in the set, or not need them
+    /// walked (a dependency outside it counts as done).
+    pub fn only(mut self, nodes: HashSet<NodeIndex>) -> Self {
+        self.only = Some(nodes);
+        self
     }
 
     /// Walk the DAG, executing nodes via the provided executor function.
@@ -94,7 +104,8 @@ impl DagWalker {
         mode: WalkMode,
         changed_addresses: Option<Arc<std::collections::HashMap<String, String>>>,
     ) -> Result<Vec<NodeResult>> {
-        let node_count = graph.node_count();
+        let walked = |idx: &NodeIndex| self.only.as_ref().is_none_or(|o| o.contains(idx));
+        let node_count = graph.node_indices().filter(walked).count();
         if node_count == 0 {
             return Ok(Vec::new());
         }
@@ -102,7 +113,7 @@ impl DagWalker {
         // Count only resource/data nodes for progress display (skip outputs)
         let resource_count = graph
             .node_indices()
-            .filter(|&idx| !matches!(graph[idx], DagNode::Output { .. }))
+            .filter(|idx| walked(idx) && !matches!(graph[*idx], DagNode::Output { .. }))
             .count();
 
         // Wall clock for the entire operation — shows parallelism in timestamps
@@ -146,23 +157,23 @@ impl DagWalker {
             }
         });
 
-        // Precompute dependency info
+        // Dependencies not yet succeeded per node (one per edge, so parallel edges count
+        // each time): a node is ready when its count reaches zero. O(edges) in total.
         let mut in_degree: HashMap<NodeIndex, usize> = HashMap::new();
         let mut dependents: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::new();
-        let mut dependencies: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::new();
 
-        for idx in graph.node_indices() {
+        for idx in graph.node_indices().filter(walked) {
             in_degree.insert(idx, 0);
             dependents.insert(idx, Vec::new());
-            dependencies.insert(idx, Vec::new());
             statuses.insert(idx, NodeStatus::Pending);
         }
 
         for edge in graph.edge_indices() {
             if let Some((from, to)) = graph.edge_endpoints(edge) {
-                *in_degree.entry(to).or_insert(0) += 1;
-                dependents.entry(from).or_default().push(to);
-                dependencies.entry(to).or_default().push(from);
+                if walked(&from) && walked(&to) {
+                    *in_degree.entry(to).or_insert(0) += 1;
+                    dependents.entry(from).or_default().push(to);
+                }
             }
         }
 
@@ -280,26 +291,17 @@ impl DagWalker {
                     if succeeded {
                         if let Some(deps) = dependents.get(&node_idx) {
                             for &dependent_idx in deps {
-                                // Parallel edges list a dependent more than once: spawn it once.
-                                if statuses
-                                    .get(&dependent_idx)
-                                    .is_some_and(|s| *s != NodeStatus::Pending)
-                                {
+                                // One per edge (parallel ones too): ready at zero, unless an
+                                // earlier failure skipped it.
+                                let Some(waiting) = in_degree.get_mut(&dependent_idx) else {
                                     continue;
-                                }
-                                let all_deps_met = dependencies
-                                    .get(&dependent_idx)
-                                    .map(|dep_list| {
-                                        dep_list.iter().all(|dep_idx| {
-                                            statuses
-                                                .get(dep_idx)
-                                                .map(|s| *s == NodeStatus::Succeeded)
-                                                .unwrap_or(false)
-                                        })
-                                    })
-                                    .unwrap_or(true);
-
-                                if all_deps_met {
+                                };
+                                *waiting -= 1;
+                                if *waiting == 0
+                                    && statuses
+                                        .get(&dependent_idx)
+                                        .is_some_and(|s| *s == NodeStatus::Pending)
+                                {
                                     spawn_node(
                                         dependent_idx,
                                         graph,

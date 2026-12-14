@@ -187,6 +187,23 @@ fn memo(
     Some(lock().entry(name.to_string()).or_insert(converted).clone())
 }
 
+/// The level of a go-hclog JSON log line (`{..."@level":"debug",...}`), read without parsing
+/// the line. `None` when the line is not one: it must be a `{...}` object whose top-level
+/// keys come first (hclog sorts them, so only `@caller` precedes `@level`).
+pub fn hclog_level(line: &str) -> Option<&str> {
+    const KEY: &str = "\"@level\":\"";
+    if !line.starts_with('{') || !line.ends_with('}') {
+        return None;
+    }
+    let at = line.find(KEY)?;
+    // A `{` before it would make it a nested object's key
+    if line[1..at].contains('{') {
+        return None;
+    }
+    let rest = &line[at + KEY.len()..];
+    rest.get(..rest.find('"')?)
+}
+
 impl ProviderConnection {
     /// Start a provider binary and establish a gRPC connection.
     pub async fn start(binary_path: &Path) -> Result<Self> {
@@ -224,7 +241,13 @@ impl ProviderConnection {
                             // Provider stderr is JSON-structured logs (go-hclog format).
                             // Only surface warn/error/fatal at warn level; everything else
                             // goes to debug to avoid flooding the terminal.
-                            let is_important = if let Ok(parsed) =
+                            // Most lines are debug/trace: settle those from the level alone
+                            // (a full parse of each was about half of plan CPU).
+                            let quiet = hclog_level(trimmed)
+                                .is_some_and(|l| !matches!(l, "warn" | "error" | "fatal"));
+                            let is_important = if quiet {
+                                false
+                            } else if let Ok(parsed) =
                                 serde_json::from_str::<serde_json::Value>(trimmed)
                             {
                                 matches!(

@@ -413,7 +413,13 @@ impl ResourceEngine {
             let planner = Arc::clone(&walker_planner);
             Box::pin(async move { planner.run(idx, node).await })
         });
-        let results = DagWalker::new(self.parallelism)
+        // Under -target only the target set is walked: what lies outside plans nothing, and
+        // the set holds what its nodes depend on (destroy: what plans before them is unused).
+        let mut walker = DagWalker::new(self.parallelism);
+        if let Some(ref t) = target_indices {
+            walker = walker.only(t.clone());
+        }
+        let results = walker
             .walk(
                 &graph,
                 Arc::new(executor),
@@ -3331,6 +3337,7 @@ async fn record_run_resources(
     let Some(run_id) = run_id else {
         return;
     };
+    let mut rows = Vec::new();
     for r in results {
         let Some(action) = actions.get(r.address.as_str()) else {
             continue;
@@ -3341,7 +3348,7 @@ async fn record_run_resources(
             NodeStatus::Skipped(e) => ("skipped", Some(e.clone())),
             NodeStatus::Pending | NodeStatus::Running => ("pending", None),
         };
-        let result = crate::state::models::ResourceResult {
+        rows.push(crate::state::models::ResourceResult {
             address: r.address.clone(),
             action: action.to_string(),
             status: status.to_string(),
@@ -3349,10 +3356,10 @@ async fn record_run_resources(
             completed_at: None,
             error_message,
             diff_json: None,
-        };
-        if let Err(e) = backend.record_resource_result(run_id, &result).await {
-            tracing::warn!(address = %r.address, error = %format!("{e:#}"), "Failed to record run result");
-        }
+        });
+    }
+    if let Err(e) = backend.record_resource_results(run_id, &rows).await {
+        tracing::warn!(error = %format!("{e:#}"), "Failed to record run results");
     }
 }
 

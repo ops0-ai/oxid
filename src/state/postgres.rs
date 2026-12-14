@@ -7,7 +7,7 @@ use sqlx::{Column, PgPool, Row};
 use std::collections::HashMap;
 
 use super::backend::StateBackend;
-use super::error::{redact_url, StateError};
+use super::error::{redact_url, CommitUnknown, StateError};
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
@@ -379,23 +379,27 @@ impl PostgresBackend {
             return Err(err.into());
         }
 
+        let ids: Vec<String> = addrs
+            .iter()
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        // One statement for all of them (a run locks every address it changes).
+        sqlx::query(
+            "INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info)
+             SELECT a, $2, $3, $4, id, $6, $7, $8 FROM UNNEST($1::text[], $5::text[]) AS t(a, id)",
+        )
+        .bind(&addrs)
+        .bind(workspace_id)
+        .bind(now)
+        .bind(locked_by)
+        .bind(&ids)
+        .bind(operation)
+        .bind(expires_at)
+        .bind(info)
+        .execute(&mut *tx)
+        .await?;
         let mut locks = Vec::with_capacity(addrs.len());
-        for address in addrs {
-            let lock_id = uuid::Uuid::new_v4().to_string();
-            sqlx::query(
-                "INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind(&address)
-            .bind(workspace_id)
-            .bind(now)
-            .bind(locked_by)
-            .bind(&lock_id)
-            .bind(operation)
-            .bind(expires_at)
-            .bind(info)
-            .execute(&mut *tx)
-            .await?;
+        for (address, lock_id) in addrs.into_iter().zip(ids) {
             locks.push(Lock {
                 resource_address: address,
                 workspace_id: workspace_id.to_string(),
@@ -585,6 +589,22 @@ fn pg_numeric_text(b: &[u8]) -> Result<String> {
 /// Parse a JSON string into serde_json::Value for binding to JSONB columns.
 fn parse_json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).unwrap_or(serde_json::json!({}))
+}
+
+/// A journal row's planned object for JSONB, which cannot hold NUL characters: those of its
+/// unknown values (`UNKNOWN_SENTINEL`) are dropped. The row is only shown to people.
+fn journal_json(s: &str) -> serde_json::Value {
+    fn strip_nul(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) => s.retain(|c| c != '\0'),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip_nul),
+            serde_json::Value::Object(m) => m.values_mut().for_each(strip_nul),
+            _ => {}
+        }
+    }
+    let mut v = parse_json(s);
+    strip_nul(&mut v);
+    v
 }
 
 /// Read a JSONB column as a String (for model compatibility).
@@ -1181,48 +1201,31 @@ impl StateBackend for PostgresBackend {
 
     async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
-        let version = match c.write {
-            RowWrite::Upsert(r, expected) => Some(upsert_checked(&mut tx, r, expected).await?),
-            RowWrite::Delete(expected) => {
-                delete_checked(&mut tx, c.workspace_id, c.address, expected).await?;
-                None
-            }
-            RowWrite::Keep => None,
-        };
-        sqlx::query(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(c.workspace_id)
-        .bind(c.address)
-        .bind(c.history_action)
-        .bind(c.history_attributes.map(parse_json))
-        .bind(c.run_id)
-        .bind(Self::now_dt())
-        .execute(&mut *tx)
-        .await?;
-        match c.clears {
-            JournalClear::Op(id) => {
-                sqlx::query("DELETE FROM pending_ops WHERE id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            JournalClear::Address => {
-                sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
-                    .bind(c.workspace_id)
-                    .bind(c.address)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            JournalClear::Nothing => {}
-        }
-        if let Some(op) = c.journal {
-            insert_pending_op(&mut tx, op).await?;
-        }
+        let version = write_change(&mut tx, c).await?;
         tx.commit().await?;
         Ok(version)
+    }
+
+    async fn commit_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<Option<i64>>> {
+        let mut tx = self.pool.begin().await?;
+        let out = match journal_order_free(writes) {
+            true => write_batch_by_set(&mut tx, writes).await?,
+            false => {
+                let mut out = Vec::with_capacity(writes.len());
+                for w in writes {
+                    out.push(match w {
+                        BatchWrite::Change(c) => write_change(&mut tx, c).await?,
+                        BatchWrite::Journal(op) => {
+                            insert_pending_op(&mut tx, op).await?;
+                            None
+                        }
+                    });
+                }
+                out
+            }
+        };
+        tx.commit().await.context(CommitUnknown)?;
+        Ok(out)
     }
 
     // ─── Outputs ────────────────────────────────────────────────────────────
@@ -1372,28 +1375,62 @@ impl StateBackend for PostgresBackend {
         Ok(())
     }
 
-    async fn record_resource_result(&self, run_id: &str, result: &ResourceResult) -> Result<()> {
-        let started_at = result.started_at.as_deref().map(parse_ts);
-        let completed_at = result.completed_at.as_deref().map(parse_ts);
-        let diff_json: Option<serde_json::Value> = result
-            .diff_json
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok());
+    async fn record_resource_results(
+        &self,
+        run_id: &str,
+        results: &[ResourceResult],
+    ) -> Result<()> {
+        // One statement, which may change a row only once. A repeated address ends as
+        // row-by-row upserts leave it: inserted from its first result, updated by its last.
+        let mut first: HashMap<&str, usize> = HashMap::new();
+        let mut last: HashMap<&str, usize> = HashMap::new();
+        for (i, r) in results.iter().enumerate() {
+            first.entry(r.address.as_str()).or_insert(i);
+            last.insert(r.address.as_str(), i);
+        }
+        let (mut inserted, mut rows): (Vec<&ResourceResult>, Vec<&ResourceResult>) =
+            (vec![], vec![]);
+        for (i, r) in results.iter().enumerate() {
+            if last[r.address.as_str()] == i {
+                inserted.push(&results[first[r.address.as_str()]]);
+                rows.push(r);
+            }
+        }
+        let col = |f: fn(&ResourceResult) -> Option<&String>| -> Vec<Option<String>> {
+            rows.iter().map(|r| f(r).cloned()).collect()
+        };
+        let ts = |f: fn(&ResourceResult) -> Option<&String>| -> Vec<Option<DateTime<Utc>>> {
+            rows.iter().map(|r| f(r).map(|s| parse_ts(s))).collect()
+        };
+        let diff_json: Vec<Option<serde_json::Value>> = rows
+            .iter()
+            .map(|r| {
+                r.diff_json
+                    .as_ref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+            })
+            .collect();
 
         sqlx::query(
             "INSERT INTO run_resources (run_id, resource_address, action, status, started_at, completed_at, error_message, diff_json)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::timestamptz[],
+                                      $6::timestamptz[], $7::text[], $8::jsonb[])
              ON CONFLICT(run_id, resource_address) DO UPDATE SET
                 status = EXCLUDED.status, completed_at = EXCLUDED.completed_at,
                 error_message = EXCLUDED.error_message, diff_json = EXCLUDED.diff_json",
         )
         .bind(run_id)
-        .bind(&result.address)
-        .bind(&result.action)
-        .bind(&result.status)
-        .bind(started_at)
-        .bind(completed_at)
-        .bind(&result.error_message)
+        .bind(col(|r| Some(&r.address)))
+        .bind(inserted.iter().map(|r| r.action.as_str()).collect::<Vec<_>>())
+        .bind(col(|r| Some(&r.status)))
+        .bind(
+            inserted
+                .iter()
+                .map(|r| r.started_at.as_deref().map(parse_ts))
+                .collect::<Vec<_>>(),
+        )
+        .bind(ts(|r| r.completed_at.as_ref()))
+        .bind(col(|r| r.error_message.as_ref()))
         .bind(diff_json)
         .execute(&self.pool)
         .await?;
@@ -2183,6 +2220,171 @@ async fn delete_checked(
     Ok(())
 }
 
+/// `commit_change`'s writes, in the caller's transaction `conn`.
+async fn write_change(conn: &mut sqlx::PgConnection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+    let version = write_row(&mut *conn, c).await?;
+    sqlx::query(
+        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(c.workspace_id)
+    .bind(c.address)
+    .bind(c.history_action)
+    .bind(c.history_attributes.map(parse_json))
+    .bind(c.run_id)
+    .bind(PostgresBackend::now_dt())
+    .execute(&mut *conn)
+    .await?;
+    match c.clears {
+        JournalClear::Op(id) => {
+            sqlx::query("DELETE FROM pending_ops WHERE id = $1")
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        JournalClear::Address => {
+            sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
+                .bind(c.workspace_id)
+                .bind(c.address)
+                .execute(&mut *conn)
+                .await?;
+        }
+        JournalClear::Nothing => {}
+    }
+    if let Some(op) = c.journal {
+        insert_pending_op(&mut *conn, op).await?;
+    }
+    Ok(version)
+}
+
+/// A change's checked row write (see `commit_change`).
+async fn write_row(conn: &mut sqlx::PgConnection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+    Ok(match c.write {
+        RowWrite::Upsert(r, expected) => Some(upsert_checked(&mut *conn, r, expected).await?),
+        RowWrite::Delete(expected) => {
+            delete_checked(&mut *conn, c.workspace_id, c.address, expected).await?;
+            None
+        }
+        RowWrite::Keep => None,
+    })
+}
+
+/// Whether a batch's journal writes may run in any order: none clears a whole address, and
+/// none clears a row the batch adds (so each clear and add touch different rows).
+fn journal_order_free(writes: &[BatchWrite<'_>]) -> bool {
+    let mut added = std::collections::HashSet::new();
+    let mut cleared = Vec::new();
+    for w in writes {
+        match w {
+            BatchWrite::Journal(op) => {
+                added.insert(op.id.as_str());
+            }
+            BatchWrite::Change(c) => {
+                match c.clears {
+                    JournalClear::Address => return false,
+                    JournalClear::Op(id) => cleared.push(id),
+                    JournalClear::Nothing => {}
+                }
+                if let Some(op) = c.journal {
+                    added.insert(op.id.as_str());
+                }
+            }
+        }
+    }
+    !cleared.iter().any(|id| added.contains(id))
+}
+
+/// `commit_batch` with few round trips: each change's checked row write, then every history
+/// row, journal row added and journal row cleared in one statement each. Only for batches
+/// whose journal writes may run in any order (see [`journal_order_free`]).
+async fn write_batch_by_set(
+    conn: &mut sqlx::PgConnection,
+    writes: &[BatchWrite<'_>],
+) -> Result<Vec<Option<i64>>> {
+    let mut out = Vec::with_capacity(writes.len());
+    let mut changes = Vec::new();
+    let mut added: Vec<&PendingOp> = Vec::new();
+    for w in writes {
+        match w {
+            BatchWrite::Change(c) => {
+                out.push(write_row(&mut *conn, c).await?);
+                changes.push(c);
+                added.extend(c.journal);
+            }
+            BatchWrite::Journal(op) => {
+                out.push(None);
+                added.push(op);
+            }
+        }
+    }
+    if !changes.is_empty() {
+        let now = PostgresBackend::now_dt();
+        sqlx::query(
+            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
+             SELECT *, $7 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[])",
+        )
+        .bind(
+            changes
+                .iter()
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .bind(changes.iter().map(|c| c.workspace_id).collect::<Vec<_>>())
+        .bind(changes.iter().map(|c| c.address).collect::<Vec<_>>())
+        .bind(changes.iter().map(|c| c.history_action).collect::<Vec<_>>())
+        .bind(
+            changes
+                .iter()
+                .map(|c| c.history_attributes.map(parse_json))
+                .collect::<Vec<_>>(),
+        )
+        .bind(changes.iter().map(|c| c.run_id).collect::<Vec<_>>())
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if !added.is_empty() {
+        sqlx::query(
+            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[], $7::timestamptz[])",
+        )
+        .bind(added.iter().map(|o| o.id.as_str()).collect::<Vec<_>>())
+        .bind(added.iter().map(|o| o.workspace_id.as_str()).collect::<Vec<_>>())
+        .bind(added.iter().map(|o| o.run_id.as_deref()).collect::<Vec<_>>())
+        .bind(added.iter().map(|o| o.address.as_str()).collect::<Vec<_>>())
+        .bind(added.iter().map(|o| o.action.as_str()).collect::<Vec<_>>())
+        .bind(
+            added
+                .iter()
+                .map(|o| o.planned_json.as_deref().map(journal_json))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            added
+                .iter()
+                .map(|o| parse_ts(&o.created_at))
+                .collect::<Vec<_>>(),
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    let cleared: Vec<&str> = changes
+        .iter()
+        .filter_map(|c| match c.clears {
+            JournalClear::Op(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if !cleared.is_empty() {
+        sqlx::query("DELETE FROM pending_ops WHERE id = ANY($1)")
+            .bind(&cleared)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(out)
+}
+
 async fn insert_pending_op(conn: &mut sqlx::PgConnection, op: &PendingOp) -> Result<()> {
     sqlx::query(
         "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
@@ -2193,7 +2395,7 @@ async fn insert_pending_op(conn: &mut sqlx::PgConnection, op: &PendingOp) -> Res
     .bind(&op.run_id)
     .bind(&op.address)
     .bind(&op.action)
-    .bind(op.planned_json.as_deref().map(parse_json))
+    .bind(op.planned_json.as_deref().map(journal_json))
     .bind(parse_ts(&op.created_at))
     .execute(conn)
     .await?;
