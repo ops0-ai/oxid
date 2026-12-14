@@ -465,7 +465,7 @@ fn test_parse_empty_directory_errors() {
     let result = parse_directory(dir.path());
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
-    assert!(err.contains("No .tf or .tf.json files found"));
+    assert!(err.contains("No .tf, .tf.json, .tofu or .tofu.json files found"));
 }
 
 // ─── oxid-p4r: Error handling tests ─────────────────────────────────────────
@@ -506,14 +506,14 @@ fn test_error_invalid_block_structure() {
 }
 
 #[test]
-fn test_unknown_top_level_keys_ignored() {
-    // Unknown top-level keys should be silently ignored (like Terraform)
+fn test_unknown_top_level_keys_refused() {
+    // OpenTofu refuses them ("Extraneous JSON object property"): not silently ignored.
     let content = r#"{
         "resource": {"null_resource": {"test": {}}},
         "unknown_block_type": {"foo": "bar"}
     }"#;
-    let ws = parse_tf_json(content, Path::new("test.tf.json")).unwrap();
-    assert_eq!(ws.resources.len(), 1);
+    let err = parse_tf_json(content, Path::new("test.tf.json")).unwrap_err();
+    assert!(err.to_string().contains("unknown_block_type"), "{err}");
 }
 
 #[test]
@@ -610,4 +610,147 @@ fn module_blocks_fail_at_load() {
         format!("{e:#}").contains("modules are not supported yet"),
         "{e:#}"
     );
+}
+
+// ─── .tofu files (OpenTofu 1.8+) ──────────────────────────────────────────────
+
+/// `x.tofu` replaces `x.tf` and `x.tofu.json` replaces `x.tf.json`; a `.tofu` file alone is
+/// loaded; a `.tofu` beside a `.tf.json` of the same stem does not replace it (OpenTofu 1.11.5).
+#[test]
+fn test_tofu_files_loaded_and_override_tf() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |n: &str, s: &str| std::fs::write(dir.path().join(n), s).unwrap();
+    write("x.tf", r#"output "a" { value = "tf" }"#);
+    write("x.tofu", r#"output "a" { value = "tofu" }"#);
+    write("y.tf.json", r#"{"output":{"b":{"value":"tfjson"}}}"#);
+    write("y.tofu.json", r#"{"output":{"b":{"value":"tofujson"}}}"#);
+    write("main.tofu", r#"resource "null_resource" "only_tofu" {}"#);
+    write("z.tf.json", r#"{"output":{"c":{"value":"zjson"}}}"#);
+    write("z.tofu", r#"output "d" { value = "ztofu" }"#);
+
+    assert_eq!(detect_mode(dir.path()), ConfigMode::Hcl);
+    let ws = load_workspace(dir.path()).unwrap();
+    let mut outs: Vec<(String, String)> = ws
+        .outputs
+        .iter()
+        .map(|o| (o.name.clone(), format!("{:?}", o.value)))
+        .collect();
+    outs.sort();
+    let names: Vec<&str> = outs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c", "d"], "{outs:?}");
+    assert!(outs[0].1.contains("\"tofu\""), "{outs:?}");
+    assert!(outs[1].1.contains("\"tofujson\""), "{outs:?}");
+    assert_eq!(ws.resources.len(), 1);
+    assert_eq!(ws.resources[0].name, "only_tofu");
+
+    // A directory with only .tofu files is a config directory; a single .tofu file loads.
+    let only = tempfile::tempdir().unwrap();
+    std::fs::write(only.path().join("main.tofu"), r#"output "o" { value = 1 }"#).unwrap();
+    assert_eq!(detect_mode(only.path()), ConfigMode::Hcl);
+    assert_eq!(load_workspace(only.path()).unwrap().outputs.len(), 1);
+    let single = load_workspace(&only.path().join("main.tofu")).unwrap();
+    assert_eq!(single.outputs.len(), 1);
+}
+
+// ─── Unsupported settings are errors, not silently ignored ───────────────────
+
+/// `terraform { encryption {} }` or `cloud {}` change where state lives: ignoring them planned
+/// every resource as a duplicate create. Each unsupported setting must fail and name itself.
+#[test]
+fn test_unsupported_settings_are_errors() {
+    use oxid::hcl::parser::parse_hcl;
+    let cases = [
+        (
+            r#"terraform {
+  encryption {
+    key_provider "pbkdf2" "k" { passphrase = "correct-horse-battery-staple" }
+  }
+}"#,
+            "encryption",
+        ),
+        (
+            r#"terraform {
+  cloud {
+    organization = "o"
+  }
+}"#,
+            "cloud",
+        ),
+        (
+            r#"terraform {
+  provider_meta "aws" {}
+}"#,
+            "provider_meta",
+        ),
+        (r#"terraform { experiments = [x] }"#, "experiments"),
+        (
+            r#"terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", verison = "1" }
+  }
+}"#,
+            "verison",
+        ),
+        (r#"variable "pw" { ephemeral = true }"#, "ephemeral"),
+        (
+            r#"variable "v" {
+  validation {
+    condition = true
+    error_mesage = "x"
+  }
+}"#,
+            "error_mesage",
+        ),
+        (r#"output "o" { ephemeral = true }"#, "ephemeral"),
+    ];
+    for (src, name) in cases {
+        let err = parse_hcl(src, Path::new("main.tf")).expect_err(src);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(name), "{src}: {msg}");
+    }
+
+    // The same in JSON syntax, plus an unknown top-level key.
+    for (src, name) in [
+        (
+            r#"{"terraform":{"encryption":{"method":{}}}}"#,
+            "encryption",
+        ),
+        (r#"{"terraform":{"cloud":{"organization":"o"}}}"#, "cloud"),
+        (r#"{"resorce":{}}"#, "resorce"),
+    ] {
+        let err = parse_tf_json(src, Path::new("main.tf.json")).expect_err(src);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(name), "{src}: {msg}");
+    }
+
+    // Still accepted: the supported settings, `deprecated`, and JSON variable validations.
+    let ok = parse_hcl(
+        r#"terraform {
+  required_version = ">= 1.0"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0", configuration_aliases = [] }
+  }
+  backend "local" {}
+}
+variable "v" {
+  deprecated = "use w"
+  validation {
+    condition     = true
+    error_message = "x"
+  }
+}
+output "o" {
+  value      = 1
+  deprecated = "gone"
+}"#,
+        Path::new("main.tf"),
+    )
+    .unwrap();
+    assert_eq!(ok.variables[0].validation.len(), 1);
+    let json = parse_tf_json(
+        r#"{"variable":{"v":{"validation":{"condition":"${true}","error_message":"x"}}}}"#,
+        Path::new("main.tf.json"),
+    )
+    .unwrap();
+    assert_eq!(json.variables[0].validation.len(), 1);
 }

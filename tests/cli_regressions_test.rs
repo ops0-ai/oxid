@@ -3361,3 +3361,347 @@ fn workspace_names_must_be_url_safe() {
     ok(oxid(dir.path(), &["workspace", "select", "dev"]));
     ok(oxid(dir.path(), &["plan"]));
 }
+
+#[track_caller]
+fn fails(o: Output, expect: &str) -> String {
+    let t = text(&o);
+    assert!(!o.status.success(), "command succeeded:\n{t}");
+    assert!(t.contains(expect), "expected {expect:?} in:\n{t}");
+    t
+}
+
+/// Init imports the state of the configured backend or fails: an unreadable S3 state, an
+/// unsupported backend and encrypted state each fail init (they imported 0 resources and
+/// exited 0, and the next plan created everything again). Until state is imported, plan and
+/// apply refuse an empty workspace whose configuration has state, unless --allow-empty-state.
+#[test]
+fn init_fails_when_existing_state_cannot_be_imported() {
+    let s3 = project(
+        r#"terraform {
+  backend "s3" {
+    bucket   = "b"
+    key      = "k.tfstate"
+    region   = "us-east-1"
+    endpoint = "http://127.0.0.1:1"
+  }
+}
+output "o" { value = 1 }
+"#,
+    );
+    let aws = [
+        ("AWS_ACCESS_KEY_ID", "x"),
+        ("AWS_SECRET_ACCESS_KEY", "y"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_MAX_ATTEMPTS", "1"),
+    ];
+    fails(oxid_env(s3.path(), &["init"], &aws), "s3://b/k.tfstate");
+    fails(oxid(s3.path(), &["plan"]), "never imported");
+    fails(
+        oxid(s3.path(), &["apply", "--auto-approve"]),
+        "never imported",
+    );
+    ok(oxid(s3.path(), &["plan", "--allow-empty-state"]));
+
+    let gcs = project("terraform {\n  backend \"gcs\" {\n    bucket = \"b\"\n  }\n}\n");
+    fails(oxid(gcs.path(), &["init"]), "gcs");
+    fails(oxid(gcs.path(), &["plan"]), "never imported");
+
+    // OpenTofu's encrypted state: JSON with `encrypted_data` instead of `resources`.
+    let enc = project("output \"o\" { value = 1 }\n");
+    std::fs::write(
+        enc.path().join("terraform.tfstate"),
+        r#"{"serial":1,"lineage":"l","meta":{"key_provider.pbkdf2.k":"e30="},"encrypted_data":"ysWT","encryption_version":"v0"}"#,
+    )
+    .unwrap();
+    fails(oxid(enc.path(), &["init"]), "encrypted");
+    fails(oxid(enc.path(), &["plan"]), "never imported");
+    fails(
+        oxid(enc.path(), &["import", "tfstate", "terraform.tfstate"]),
+        "encrypted",
+    );
+
+    // `backend "local"` with a path: its file is imported, and plan then runs.
+    let local = project(&format!(
+        "{NULL_ONLY}\nterraform {{\n  backend \"local\" {{\n    path = \"s/t.tfstate\"\n  }}\n}}\n"
+    ));
+    std::fs::create_dir(local.path().join("s")).unwrap();
+    std::fs::write(
+        local.path().join("s/t.tfstate"),
+        opentofu_state("registry.opentofu.org"),
+    )
+    .unwrap();
+    let init = ok(oxid(local.path(), &["init"]));
+    assert!(init.contains("Imported 1 resource(s)"), "{init}");
+    assert_eq!(state_addresses(local.path()), ["null_resource.a"]);
+
+    // A new configuration whose backend holds no state yet plans after init.
+    let fresh = project("terraform {\n  backend \"local\" {}\n}\noutput \"o\" { value = 1 }\n");
+    ok(oxid(fresh.path(), &["init"]));
+    ok(oxid(fresh.path(), &["plan"]));
+}
+
+/// `plan --destroy --target X` previews exactly what `destroy --target X` removes: the targets
+/// and everything depending on them (it listed the targets' dependencies instead: 1 of 13).
+#[test]
+fn destroy_preview_matches_targeted_destroy() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+resource "null_resource" "a" {{}}
+resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
+resource "null_resource" "c" {{ triggers = {{ b = null_resource.b.id }} }}
+resource "null_resource" "d" {{}}
+resource "null_resource" "e" {{
+  count    = 2
+  triggers = {{ d = null_resource.d.id }}
+}}
+resource "null_resource" "f" {{ triggers = {{ a = null_resource.a.id, d = null_resource.d.id }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let all = state_addresses(dir.path());
+    assert_eq!(all.len(), 7);
+
+    for (target, expected) in [
+        (
+            "null_resource.a",
+            &[
+                "null_resource.a",
+                "null_resource.b",
+                "null_resource.c",
+                "null_resource.f",
+            ][..],
+        ),
+        ("null_resource.e[1]", &["null_resource.e[1]"][..]),
+        (
+            "null_resource.e",
+            &["null_resource.e[0]", "null_resource.e[1]"][..],
+        ),
+    ] {
+        let plan = stdout_json(&oxid(
+            dir.path(),
+            &["plan", "--destroy", "--target", target, "--json"],
+        ));
+        let mut preview: Vec<String> = plan["resource_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["change"]["actions"] == serde_json::json!(["delete"]))
+            .map(|c| c["address"].as_str().unwrap().to_string())
+            .collect();
+        preview.sort();
+        assert_eq!(preview, expected, "{target}");
+
+        // What destroy removes is the preview, in a fresh copy of the state.
+        let copy = tempfile::tempdir().unwrap();
+        for f in ["main.tf", ".terraform.lock.hcl"] {
+            std::fs::copy(dir.path().join(f), copy.path().join(f)).unwrap();
+        }
+        let status = Command::new("cp")
+            .args(["-R"])
+            .arg(dir.path().join(".oxid"))
+            .arg(copy.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        ok(oxid(
+            copy.path(),
+            &["destroy", "--target", target, "--auto-approve"],
+        ));
+        let left = state_addresses(copy.path());
+        let mut removed: Vec<String> = all.iter().filter(|a| !left.contains(a)).cloned().collect();
+        removed.sort();
+        assert_eq!(removed, preview, "{target}");
+    }
+}
+
+/// An apply waiting at its prompt must not go on once another run has replaced a resource that
+/// its changes read: the dependency is not changed by this run, but its new id would be
+/// applied instead of the approved one (and apply exited 0).
+#[test]
+fn apply_is_refused_after_a_concurrent_replace_of_a_dependency() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{
+  type    = string
+  default = "one"
+}}
+variable "w" {{
+  type    = string
+  default = "x"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ v = var.v }}
+}}
+resource "null_resource" "b" {{
+  triggers = {{ a = null_resource.a.id, w = var.w }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let b_before = attributes(dir.path(), "null_resource.b");
+
+    let mut r1 = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply"])
+        .env("NO_COLOR", "1")
+        .env("TF_VAR_w", "y")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = r1.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("Do you want to perform these actions") {
+                tx.send(()).unwrap();
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("first apply never prompted");
+
+    // R2 replaces only the dependency while R1 waits at its prompt.
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve", "--target", "null_resource.a"],
+        &[("TF_VAR_v", "two")],
+    ));
+
+    r1.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let status = r1.wait().unwrap();
+    let mut err = String::new();
+    r1.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let out = reader.join().unwrap() + &err;
+    assert!(!status.success(), "the stale plan was applied:\n{out}");
+    assert!(
+        out.contains("null_resource.a (read by null_resource.b) changed in state"),
+        "{out}"
+    );
+    assert_eq!(attributes(dir.path(), "null_resource.b"), b_before);
+}
+
+/// Apply applies the values the approved plan showed: a data source read during plan is not
+/// read again (null_data_source's `random` differs on every read), as in OpenTofu.
+#[test]
+fn apply_uses_the_data_source_values_of_the_approved_plan() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+data "null_data_source" "d" {{
+  inputs = {{ k = "v" }}
+}}
+resource "null_resource" "b" {{
+  triggers = {{ r = data.null_data_source.d.random }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let applied = attributes(dir.path(), "null_resource.b")["triggers"]["r"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        out.contains(&format!("\"r\" = \"{applied}\"")),
+        "{applied}:\n{out}"
+    );
+}
+
+/// The comparison of an apply-time plan with the approved one ignores what was unknown.
+#[test]
+fn known_values_match_ignores_values_unknown_at_plan_time() {
+    use oxid::executor::unknown::{known_values_match, unknown};
+    use serde_json::json;
+    let approved = json!({"id": unknown(), "a": "x", "l": [unknown()], "m": {"k": unknown()}});
+    assert!(known_values_match(
+        &approved,
+        &json!({"id": "1", "a": "x", "l": [1, 2], "m": {"k": 3}})
+    ));
+    assert!(!known_values_match(
+        &approved,
+        &json!({"id": "1", "a": "y", "l": [1], "m": {"k": 3}})
+    ));
+    assert!(!known_values_match(
+        &json!({"a": "x"}),
+        &json!({"a": unknown()})
+    ));
+    assert!(!known_values_match(&json!([1, 2]), &json!([1])));
+}
+
+/// Evaluation errors quote the value they fail on; a sensitive one (a variable's, or a stored
+/// sensitive attribute's) shows as "(sensitive value)".
+#[test]
+fn evaluation_errors_mask_sensitive_values() {
+    const PW: &str = "SuperSecret-pw-123";
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "db_pw" {
+  type      = string
+  sensitive = true
+}
+resource "random_password" "p" {
+  length  = 20
+  special = false
+}
+"#,
+    );
+    let pw = [("TF_VAR_db_pw", PW)];
+    ok(oxid_env(dir.path(), &["init"], &pw));
+    ok(oxid_env(dir.path(), &["apply", "--auto-approve"], &pw));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let main = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
+    for (extra, secret) in [
+        (
+            r#"resource "null_resource" "a" { triggers = { n = tonumber(var.db_pw) } }"#,
+            PW,
+        ),
+        (
+            r#"resource "null_resource" "a" { count = tonumber(var.db_pw) }"#,
+            PW,
+        ),
+        (r#"resource "null_resource" "a" { count = var.db_pw }"#, PW),
+        (r#"locals { n = tonumber(var.db_pw) }"#, PW),
+        (
+            r#"resource "null_resource" "a" { triggers = { n = tonumber(random_password.p.result) } }"#,
+            password.as_str(),
+        ),
+    ] {
+        std::fs::write(dir.path().join("main.tf"), format!("{main}\n{extra}\n")).unwrap();
+        let o = oxid_env(dir.path(), &["plan"], &pw);
+        let t = text(&o);
+        assert!(!o.status.success(), "{extra}:\n{t}");
+        assert!(!t.contains(secret), "{extra}: secret shown:\n{t}");
+        assert!(t.contains("(sensitive value)"), "{extra}:\n{t}");
+    }
+
+    // A sensitive variable's value that does not convert to its type.
+    std::fs::write(
+        dir.path().join("main.tf"),
+        main.replace("type      = string", "type      = number"),
+    )
+    .unwrap();
+    let o = oxid_env(dir.path(), &["plan"], &pw);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(!t.contains(PW), "secret shown:\n{t}");
+}

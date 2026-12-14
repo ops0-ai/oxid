@@ -329,27 +329,18 @@ impl ResourceEngine {
             true => resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?,
             false => resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?,
         };
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
-        // Build target filter: targeted resources + all transitive dependencies
+        // Target filter: the targets plus their transitive dependencies, or for destroy their
+        // transitive dependents (what `destroy -target` removes, see `destroy_addresses`).
         let target_indices: Option<std::collections::HashSet<petgraph::graph::NodeIndex>> =
             if targets.is_empty() {
                 None // No filter — plan everything
             } else {
-                let mut included = std::collections::HashSet::new();
-                // Find target nodes
-                for idx in graph.node_indices() {
-                    let addr = graph[idx].address();
-                    let base = graph[idx].base_address();
-                    if targets.iter().any(|t| addr == t || base == t) {
-                        collect_reachable(
-                            &graph,
-                            idx,
-                            petgraph::Direction::Incoming,
-                            &mut included,
-                        );
-                    }
-                }
+                let direction = match destroy {
+                    true => petgraph::Direction::Outgoing,
+                    false => petgraph::Direction::Incoming,
+                };
+                let included = targeted_nodes(&graph, targets, direction);
                 if included.is_empty() {
                     println!(
                         "{}",
@@ -373,6 +364,11 @@ impl ResourceEngine {
             resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address.clone(), stored);
         }
+        let scope = Arc::new(
+            EvalScope::from_workspace(workspace)
+                .with_graph(&graph)
+                .with_secrets(stored_secrets(&prior_states)),
+        );
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
         let orphan_graph = orphan_graph(&orphans, &provider_map);
@@ -754,9 +750,8 @@ impl ResourceEngine {
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (mut graph, _node_map) =
+        let (mut graph, node_map) =
             resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         let pm = Arc::clone(&self.provider_manager);
         let ws_id = workspace_id.to_string();
@@ -776,30 +771,77 @@ impl ResourceEngine {
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
+        let scope = Arc::new(
+            EvalScope::from_workspace(workspace)
+                .with_graph(&graph)
+                .with_secrets(stored_secrets(&stored_states)),
+        );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
         // changed (or moved) address now holds another object (or none), e.g. replaced by
         // another run.
-        for c in plan.changes.iter().filter(|c| {
-            c.moved_from.is_some()
-                || !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
-        }) {
+        let unchanged_since_plan = |c: &PlannedChange| {
             let address = c.moved_from.as_ref().unwrap_or(&c.address);
-            let now = stored_states.get(address);
-            let same = match (now, c.prior_version) {
+            match (stored_states.get(address), c.prior_version) {
                 (None, None) => true,
                 (Some(s), Some(v)) => {
                     s.version == v && c.prior_fingerprint.is_none_or(|f| f == s.fingerprint)
                 }
                 _ => false,
-            };
-            if !same {
+            }
+        };
+        let changing: Vec<&PlannedChange> = plan
+            .changes
+            .iter()
+            .filter(|c| {
+                c.moved_from.is_some()
+                    || !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
+            })
+            .collect();
+        for c in &changing {
+            if !unchanged_since_plan(c) {
                 anyhow::bail!(
                     "{} changed in state after this plan was made (another run?). Re-run apply.",
-                    address
+                    c.moved_from.as_ref().unwrap_or(&c.address)
                 );
             }
         }
+        // ...and so must the resources those changes read (directly or through data sources):
+        // one replaced by another run since would change what is applied.
+        let planned: HashMap<&str, &PlannedChange> = plan
+            .changes
+            .iter()
+            .map(|c| (c.address.as_str(), c))
+            .collect();
+        for c in &changing {
+            let Some(&idx) = node_map.get(&c.address) else {
+                continue;
+            };
+            let mut deps = std::collections::HashSet::new();
+            for dep in graph.neighbors_directed(idx, petgraph::Direction::Incoming) {
+                collect_read_resources(&graph, dep, &mut deps);
+            }
+            for dep in deps {
+                if let Some(p) = planned.get(graph[dep].address()) {
+                    if !unchanged_since_plan(p) {
+                        anyhow::bail!(
+                            "{} (read by {}) changed in state after this plan was made \
+                             (another run?). Re-run apply.",
+                            p.address,
+                            c.address
+                        );
+                    }
+                }
+            }
+        }
+        // The approved changes, to compare each apply-time provider plan with.
+        let approved: Arc<HashMap<String, PlannedChange>> = Arc::new(
+            plan.changes
+                .iter()
+                .filter(|c| c.action != ResourceAction::NoOp)
+                .map(|c| (c.address.clone(), c.clone()))
+                .collect(),
+        );
 
         // Implied moves first (`x` <-> `x[0]`): the stored object, at its new address.
         for c in &plan.changes {
@@ -908,6 +950,7 @@ impl ResourceEngine {
             let stored_states = Arc::clone(&stored_states);
             let plan_sensitive = Arc::clone(&plan_sensitive);
             let writer = writer.clone();
+            let approved = Arc::clone(&approved);
 
             Box::pin(async move {
                 match node {
@@ -976,7 +1019,14 @@ impl ResourceEngine {
                         // A planned create ignores any stale row (the object vanished
                         // during refresh); the upsert below overwrites it.
                         let stored = stored.filter(|_| planned_action != "+");
-                        let prior_private = stored.map(|s| s.private.as_slice()).unwrap_or(&[]);
+                        // The prior state the approved plan was made from (refreshed, as in
+                        // Terraform); the stale check made sure it is this stored object.
+                        let approved = approved.get(address);
+                        let approved_prior = approved.filter(|c| c.prior_state.is_some());
+                        let prior_private = match approved_prior {
+                            Some(c) => c.prior_private.as_slice(),
+                            None => stored.map(|s| s.private.as_slice()).unwrap_or(&[]),
+                        };
                         let mut record_version = None;
                         let prior_state = match stored {
                             Some(stored) => {
@@ -990,7 +1040,10 @@ impl ResourceEngine {
                                 .await
                                 .with_context(|| format!("{}: upgrading state failed", address))?;
                                 record_version = version;
-                                Some(pad(&state))
+                                Some(match approved_prior.and_then(|c| c.prior_state.as_ref()) {
+                                    Some(prior) => prior.clone(),
+                                    None => pad(&state),
+                                })
                             }
                             None => None,
                         };
@@ -1019,6 +1072,46 @@ impl ResourceEngine {
                             .with_context(|| {
                                 format!("{}: provider failed to plan the change", address)
                             })?;
+
+                        // Apply only what was approved.
+                        if let Some(approved) = approved {
+                            let action = match determine_action(
+                                prior_state.as_ref(),
+                                plan_result.planned_state.as_ref(),
+                                &plan_result.requires_replace,
+                            ) {
+                                // A tainted object is replaced, as plan decided.
+                                ResourceAction::NoOp | ResourceAction::Update
+                                    if stored.is_some_and(|s| s.tainted) =>
+                                {
+                                    ResourceAction::Replace
+                                }
+                                a => a,
+                            };
+                            // A replacement is planned as a create, as plan does.
+                            let planned = match action {
+                                ResourceAction::Replace => {
+                                    pm.plan_resource(
+                                        provider_source,
+                                        resource_type,
+                                        None,
+                                        Some(&config_json),
+                                        &config_json,
+                                        &[],
+                                    )
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "{}: provider failed to plan the replacement",
+                                            address
+                                        )
+                                    })?
+                                    .planned_state
+                                }
+                                _ => plan_result.planned_state.clone(),
+                            };
+                            check_approved(address, approved, &action, planned.as_ref())?;
+                        }
 
                         // `oxid state show` and later plans mask these.
                         let mut marks = schema
@@ -1332,6 +1425,14 @@ impl ResourceEngine {
                         if !changed_addresses.contains_key(address) {
                             return Ok(None);
                         }
+                        // Read during plan: apply uses what the approved plan used, as
+                        // Terraform does (a new read can return something else).
+                        if let Some(state) =
+                            approved.get(address).and_then(|c| c.planned_state.clone())
+                        {
+                            resource_states.insert(address.clone(), state.clone());
+                            return Ok(Some(state));
+                        }
                         let eval_ctx = EvalContext::with_states(
                             var_defaults.clone(),
                             Arc::clone(&resource_states),
@@ -1457,7 +1558,6 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, _node_map) =
             resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
-        let scope = Arc::new(EvalScope::from_workspace(workspace).with_graph(&graph));
 
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
@@ -1474,6 +1574,11 @@ impl ResourceEngine {
             resource_states.insert(res.address.clone(), stored.state.clone());
             stored_states.insert(res.address.clone(), stored);
         }
+        let scope = Arc::new(
+            EvalScope::from_workspace(workspace)
+                .with_graph(&graph)
+                .with_secrets(stored_secrets(&stored_states)),
+        );
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
@@ -2549,6 +2654,15 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
     }
 }
 
+/// The values of stored sensitive attributes: evaluation errors must not show them.
+fn stored_secrets(stored: &HashMap<String, StoredInstance>) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stored.values() {
+        masked_strings(&s.sensitive_attrs, &s.state, &mut out);
+    }
+    out
+}
+
 /// What history shows (and, from 0.5.0, stores) for a sensitive value.
 pub const SENSITIVE_VALUE: &str = "(sensitive value)";
 
@@ -3068,6 +3182,46 @@ pub fn populate_object_from_cty(
     value
 }
 
+/// The nodes `targets` name (by address or base address) and everything reachable from them in
+/// `direction`: plan's `-target` set (dependencies) and destroy's (dependents), from one place.
+fn targeted_nodes(
+    graph: &petgraph::graph::DiGraph<DagNode, crate::dag::resource_graph::DependencyEdge>,
+    targets: &[String],
+    direction: petgraph::Direction,
+) -> std::collections::HashSet<NodeIndex> {
+    let mut included = std::collections::HashSet::new();
+    for idx in graph.node_indices() {
+        let node = &graph[idx];
+        if targets
+            .iter()
+            .any(|t| node.address() == t || node.base_address() == t)
+        {
+            collect_reachable(graph, idx, direction, &mut included);
+        }
+    }
+    included
+}
+
+/// The managed resources whose values `idx` passes on: itself if it is one, else (a data
+/// source) those it reads, transitively.
+fn collect_read_resources(
+    graph: &petgraph::graph::DiGraph<DagNode, crate::dag::resource_graph::DependencyEdge>,
+    idx: NodeIndex,
+    out: &mut std::collections::HashSet<NodeIndex>,
+) {
+    match graph[idx] {
+        DagNode::Resource { .. } => {
+            out.insert(idx);
+        }
+        DagNode::DataSource { .. } => {
+            for dep in graph.neighbors_directed(idx, petgraph::Direction::Incoming) {
+                collect_read_resources(graph, dep, out);
+            }
+        }
+        DagNode::Output { .. } => {}
+    }
+}
+
 /// Collect a node and everything reachable from it in `direction` into a set. Edges go from
 /// dependency → dependent: `Incoming` collects dependencies, `Outgoing` dependents.
 fn collect_reachable(
@@ -3493,17 +3647,10 @@ pub fn destroy_addresses(
         &build_provider_map(workspace),
         &var_defaults,
     )?;
-    let mut reached = std::collections::HashSet::new();
-    for idx in graph.node_indices() {
-        let node = &graph[idx];
-        if targets.is_empty()
-            || targets
-                .iter()
-                .any(|t| node.address() == t || node.base_address() == t)
-        {
-            collect_reachable(&graph, idx, petgraph::Direction::Outgoing, &mut reached);
-        }
-    }
+    let reached: std::collections::HashSet<NodeIndex> = match targets.is_empty() {
+        true => graph.node_indices().collect(),
+        false => targeted_nodes(&graph, targets, petgraph::Direction::Outgoing),
+    };
     let mut addresses: Vec<String> = reached
         .into_iter()
         .filter_map(|idx| match &graph[idx] {
@@ -3866,6 +4013,46 @@ pub async fn upgrade_stored(
         .await?;
     debug!(resource_type, from, to = current, "Upgraded stored state");
     Ok((upgraded, Some(current)))
+}
+
+/// Refuse an apply-time provider plan that differs from the approved one: another action, or
+/// a planned value that was known when the plan was approved and is now different (values
+/// unknown then may be anything now). Nothing new starts after a refusal.
+fn check_approved(
+    address: &str,
+    approved: &PlannedChange,
+    action: &ResourceAction,
+    planned: Option<&serde_json::Value>,
+) -> Result<()> {
+    use super::unknown::known_values_match;
+    // An update can turn out to change nothing: one of values unknown at plan time, or one
+    // that only saves marks. The planned values below still have to agree.
+    let action_ok = *action == approved.action
+        || (approved.action == ResourceAction::Update && *action == ResourceAction::NoOp);
+    let differing: Vec<String> = match (approved.planned_state.as_ref(), planned) {
+        (Some(serde_json::Value::Object(a)), Some(serde_json::Value::Object(b))) => a
+            .iter()
+            .filter(|(k, v)| !b.get(*k).is_some_and(|w| known_values_match(v, w)))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        (Some(a), Some(b)) if known_values_match(a, b) => Vec::new(),
+        (None, None) => Vec::new(),
+        _ => vec!["(the whole object)".to_string()],
+    };
+    if action_ok && differing.is_empty() {
+        return Ok(());
+    }
+    crate::state::lock::request_stop();
+    let why = match action_ok {
+        // Names only: the values may be secrets.
+        true => format!("planned values of {} differ", differing.join(", ")),
+        false => format!("the action is now {:?}, not {:?}", action, approved.action),
+    };
+    anyhow::bail!(
+        "{address}: the change differs from the approved plan ({why}), so nothing more is \
+         applied; something changed since the plan (another run, or the infrastructure). \
+         Re-run apply to review the new plan."
+    )
 }
 
 /// Determine what action to take based on prior and planned state.

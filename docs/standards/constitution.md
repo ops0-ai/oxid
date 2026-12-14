@@ -59,7 +59,7 @@ state can cost hours or money.
 
 ### V. Terraform & OpenTofu Compatibility
 
-Oxid is a drop-in replacement. Users MUST be able to point Oxid at
+Oxid runs existing configurations. Users MUST be able to point Oxid at
 existing `.tf` configurations and get correct results without file
 modifications.
 

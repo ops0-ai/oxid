@@ -5,6 +5,7 @@ use petgraph::graph::{DiGraph, NodeIndex};
 
 use crate::config::types::{Expression, ResourceConfig, ResourceIndex, WorkspaceConfig};
 use crate::executor::engine::{eval_expression, EvalContext, EvalScope};
+use crate::executor::eval::mask_error;
 use crate::executor::unknown::contains_unknown;
 
 /// A node in the resource-level dependency graph.
@@ -124,7 +125,9 @@ fn build_dag(
         let base_address = format!("{}.{}", resource.resource_type, resource.name);
         let provider_source = resolve_provider_source(resource, provider_map);
 
-        if let Some(count) = evaluate_count(resource, &eval_ctx)? {
+        if let Some(count) =
+            evaluate_count(resource, &eval_ctx).map_err(|e| mask_error(e, &eval_ctx.secrets()))?
+        {
             for i in 0..count {
                 let address = format!("{}[{}]", base_address, i);
                 let node = DagNode::Resource {
@@ -143,7 +146,9 @@ fn build_dag(
                     .or_default()
                     .push(idx);
             }
-        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx)? {
+        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx)
+            .map_err(|e| mask_error(e, &eval_ctx.secrets()))?
+        {
             for (key, value) in &keys {
                 let address = format!("{}[\"{}\"]", base_address, key);
                 let value_json = serde_json::to_string(value).unwrap_or_default();

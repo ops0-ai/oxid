@@ -66,10 +66,10 @@ fn json_to_body(root: &serde_json::Map<String, JsonValue>, file_path: &Path) -> 
                 key
             );
         } else {
-            tracing::debug!(
-                "Ignoring unknown top-level key '{}' in {}",
-                key,
-                file_path.display()
+            anyhow::bail!(
+                "{}: unknown top-level block type `{}`",
+                file_path.display(),
+                key
             );
         }
     }
@@ -238,6 +238,7 @@ fn is_nested_block(parent_block_type: &str, key: &str, _value: &JsonValue) -> bo
         "resource" | "data" => matches!(key, "lifecycle" | "provisioner" | "connection"),
         "terraform" => matches!(key, "backend" | "required_providers" | "cloud"),
         "output" => key == "precondition",
+        "variable" => key == "validation",
         _ => false,
     };
 

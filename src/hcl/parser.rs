@@ -115,15 +115,17 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     "backend" => {
                         settings.backend = Some(parse_backend_block(inner_block));
                     }
-                    _ => {}
+                    // `encryption` and `cloud` change where and how state is kept: ignoring them
+                    // would plan against the wrong (empty) state.
+                    other => bail!("terraform.{other} blocks are not supported by oxid"),
                 }
             }
-            hcl::Structure::Attribute(attr) => {
-                let key: &str = &attr.key;
-                if key == "required_version" {
+            hcl::Structure::Attribute(attr) => match attr.key.as_str() {
+                "required_version" => {
                     settings.required_version = Some(expr_to_string(&attr.expr));
                 }
-            }
+                other => bail!("terraform.{other} is not supported by oxid"),
+            },
         }
     }
 
@@ -154,6 +156,9 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
             endpoint: attrs.remove("endpoint"),
             profile: attrs.remove("profile"),
         },
+        "local" => BackendConfig::Local {
+            path: attrs.remove("path"),
+        },
         _ => BackendConfig::Unsupported { backend_type },
     }
 }
@@ -169,7 +174,9 @@ fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<Require
                 match key.as_str() {
                     "source" => source = expr_to_string(value_expr),
                     "version" => version = Some(expr_to_string(value_expr)),
-                    _ => {}
+                    // Only meaningful inside modules, which oxid refuses anyway.
+                    "configuration_aliases" => {}
+                    other => bail!("required_providers.{name}: unknown argument `{other}`"),
                 }
             }
         }
@@ -453,30 +460,38 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                             other
                         ),
                     },
-                    _ => {}
+                    // Only a warning when the variable is set, in OpenTofu.
+                    "deprecated" => {}
+                    other => bail!("variable \"{name}\": `{other}` is not supported by oxid"),
                 }
             }
             hcl::Structure::Block(inner_block) => {
-                if inner_block.identifier() == "validation" {
-                    let mut condition = Expression::Literal(Value::Bool(true));
-                    let mut error_message = String::new();
+                if inner_block.identifier() != "validation" {
+                    bail!(
+                        "variable \"{name}\": `{}` blocks are not supported",
+                        inner_block.identifier()
+                    );
+                }
+                let mut condition = Expression::Literal(Value::Bool(true));
+                let mut error_message = String::new();
 
-                    for s in inner_block.body().iter() {
-                        if let hcl::Structure::Attribute(a) = s {
-                            let k: &str = &a.key;
-                            match k {
-                                "condition" => condition = hcl_expr_to_expression(&a.expr)?,
-                                "error_message" => error_message = expr_to_string(&a.expr),
-                                _ => {}
+                for s in inner_block.body().iter() {
+                    if let hcl::Structure::Attribute(a) = s {
+                        let k: &str = &a.key;
+                        match k {
+                            "condition" => condition = hcl_expr_to_expression(&a.expr)?,
+                            "error_message" => error_message = expr_to_string(&a.expr),
+                            other => {
+                                bail!("variable \"{name}\": unknown validation argument `{other}`")
                             }
                         }
                     }
-
-                    validation.push(ValidationRule {
-                        condition,
-                        error_message,
-                    });
                 }
+
+                validation.push(ValidationRule {
+                    condition,
+                    error_message,
+                });
             }
         }
     }
@@ -518,7 +533,9 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
                     "description" => description = Some(expr_to_string(&attr.expr)),
                     "sensitive" => sensitive = expr_to_bool(&attr.expr),
                     "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
-                    _ => {}
+                    // Only a warning for callers of a module, in OpenTofu.
+                    "deprecated" => {}
+                    other => bail!("output \"{name}\": `{other}` is not supported by oxid"),
                 }
             }
             hcl::Structure::Block(inner) if inner.identifier() == "precondition" => {

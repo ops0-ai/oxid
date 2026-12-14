@@ -119,6 +119,10 @@ pub enum BackendConfig {
         endpoint: Option<String>,
         profile: Option<String>,
     },
+    /// `backend "local"`: the state file, relative to the configuration directory.
+    Local {
+        path: Option<String>,
+    },
     Unsupported {
         backend_type: String,
     },

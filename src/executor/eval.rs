@@ -37,6 +37,10 @@ pub struct EvalScope {
     multi_instance: HashMap<String, bool>,
     /// `path.root` / `path.module` (see `WorkspaceConfig::root_dir`).
     pub root_dir: String,
+    /// Variables declared `sensitive = true`.
+    pub sensitive_vars: HashSet<String>,
+    /// See [`EvalScope::with_secrets`].
+    pub secrets: Vec<String>,
 }
 
 impl EvalScope {
@@ -63,7 +67,21 @@ impl EvalScope {
                 .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
                 .collect(),
             root_dir: workspace.root_dir.clone(),
+            sensitive_vars: workspace
+                .variables
+                .iter()
+                .filter(|v| v.sensitive)
+                .map(|v| v.name.clone())
+                .collect(),
+            secrets: Vec::new(),
         }
+    }
+
+    /// Values errors must not show besides sensitive variables': those of stored sensitive
+    /// attributes (see `masked_strings`).
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// Record that the `count` / `for_each` resources `bases` have no instances.
@@ -174,6 +192,17 @@ impl EvalContext {
             .with_scope(Arc::new(EvalScope::from_workspace(workspace)))
     }
 
+    /// The values errors must not show: sensitive variables' and the scope's secrets.
+    pub fn secrets(&self) -> Vec<String> {
+        let mut out = self.scope.secrets.clone();
+        for name in &self.scope.sensitive_vars {
+            if let Some(v) = self.var_defaults.get(name) {
+                string_leaves(v, &mut out);
+            }
+        }
+        out
+    }
+
     pub fn with_scope(mut self, scope: Arc<EvalScope>) -> Self {
         self.scope = scope;
         self
@@ -194,6 +223,17 @@ impl EvalContext {
     }
 }
 
+/// The non-empty string leaves of `v` (numbers too, as errors show them).
+fn string_leaves(v: &Json, out: &mut Vec<String>) {
+    match v {
+        Json::String(s) if !s.is_empty() => out.push(s.clone()),
+        Json::Number(n) => out.push(n.to_string()),
+        Json::Array(items) => items.iter().for_each(|i| string_leaves(i, out)),
+        Json::Object(m) => m.values().for_each(|i| string_leaves(i, out)),
+        _ => {}
+    }
+}
+
 /// Convert attribute expressions to a JSON object. Errors name the attribute.
 pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext) -> Result<Json> {
     let mut keys: Vec<&String> = attrs.keys().collect();
@@ -207,8 +247,40 @@ pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext
     Ok(Json::Object(map))
 }
 
-/// Evaluate an expression to a JSON value.
+/// Evaluate an expression to a JSON value. Sensitive values an error shows are masked.
 pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+    eval_expr(expr, ctx).map_err(|e| mask_error(e, &ctx.secrets()))
+}
+
+/// `e` with each of `secrets` it shows replaced by "(sensitive value)": evaluation errors
+/// quote the values they fail on (`cannot convert "..." to a number`). Secrets under 4
+/// characters are masked only where quoted, so that they do not mangle the message.
+pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
+    use super::engine::SENSITIVE_VALUE;
+    let mut text = format!("{e:#}");
+    let mut masked = false;
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        let needle = match secret.len() >= 4 {
+            true => secret.clone(),
+            false => format!("\"{secret}\""),
+        };
+        if text.contains(&needle) {
+            let with = match secret.len() >= 4 {
+                true => SENSITIVE_VALUE.to_string(),
+                false => format!("\"{SENSITIVE_VALUE}\""),
+            };
+            text = text.replace(&needle, &with);
+            masked = true;
+        }
+    }
+    match masked {
+        true => anyhow!(text),
+        false => e,
+    }
+}
+
+/// Evaluate an expression to a JSON value (errors not masked: see [`eval_expression`]).
+fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
     match expr {
         Expression::Literal(val) => resolve_value_json(val, ctx),
         Expression::Reference(parts) => resolve_reference(parts, ctx)
@@ -222,40 +294,40 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             true_val,
             false_val,
         } => {
-            let cond = eval_expression(condition, ctx)?;
+            let cond = eval_expr(condition, ctx)?;
             if is_unknown(&cond) {
                 return Ok(unknown());
             }
             if to_bool(&cond).context("condition of a conditional expression")? {
-                eval_expression(true_val, ctx)
+                eval_expr(true_val, ctx)
             } else {
-                eval_expression(false_val, ctx)
+                eval_expr(false_val, ctx)
             }
         }
         Expression::Index { collection, key } => {
-            let coll = eval_expression(collection, ctx)?;
-            let k = eval_expression(key, ctx)?;
+            let coll = eval_expr(collection, ctx)?;
+            let k = eval_expr(key, ctx)?;
             if is_unknown(&coll) || is_unknown(&k) {
                 return Ok(unknown());
             }
             index_value(&coll, &k)
         }
         Expression::GetAttr { object, name } => {
-            let obj = eval_expression(object, ctx)?;
+            let obj = eval_expr(object, ctx)?;
             if is_unknown(&obj) {
                 return Ok(unknown());
             }
             get_attr(&obj, name)
         }
         Expression::BinaryOp { op, left, right } => {
-            let l = eval_expression(left, ctx)?;
+            let l = eval_expr(left, ctx)?;
             // `||` and `&&` short-circuit, as in Terraform 1.12+: the right side is not
             // evaluated when the left one decides (`var.x == null || length(var.x) > 0`).
             if matches!(op, BinOp::Or | BinOp::And) && !contains_unknown(&l) {
                 let is_or = *op == BinOp::Or;
                 if logic_operand(&l).context("left operand")? == Some(is_or) {
                     // Errors on the right are ignored, but a known value must be a bool.
-                    if let Ok(r) = eval_expression(right, ctx) {
+                    if let Ok(r) = eval_expr(right, ctx) {
                         if !contains_unknown(&r) {
                             logic_operand(&r).context("right operand")?;
                         }
@@ -263,14 +335,14 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
                     return Ok(Json::Bool(is_or));
                 }
             }
-            let r = eval_expression(right, ctx)?;
+            let r = eval_expr(right, ctx)?;
             if contains_unknown(&l) || contains_unknown(&r) {
                 return Ok(unknown());
             }
             binary_op(*op, &l, &r)
         }
         Expression::UnaryOp { op, operand } => {
-            let v = eval_expression(operand, ctx)?;
+            let v = eval_expr(operand, ctx)?;
             if is_unknown(&v) {
                 return Ok(unknown());
             }
@@ -295,7 +367,7 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             condition,
             grouping,
         } => {
-            let coll = eval_expression(collection, ctx)?;
+            let coll = eval_expr(collection, ctx)?;
             if is_unknown(&coll) {
                 return Ok(unknown());
             }
@@ -320,7 +392,7 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
                     child.bindings.insert(kv.clone(), k);
                 }
                 if let Some(cond) = condition {
-                    let c = eval_expression(cond, &child)?;
+                    let c = eval_expr(cond, &child)?;
                     if is_unknown(&c) {
                         return Ok(unknown());
                     }
@@ -328,11 +400,11 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
                         continue;
                     }
                 }
-                let value = eval_expression(value_expr, &child)?;
+                let value = eval_expr(value_expr, &child)?;
                 match key_expr {
                     None => list.push(value),
                     Some(ke) => {
-                        let key = eval_expression(ke, &child)?;
+                        let key = eval_expr(ke, &child)?;
                         if is_unknown(&key) {
                             return Ok(unknown());
                         }
@@ -378,7 +450,7 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
         match part {
             TemplatePart::Literal(s) => out.push_str(s),
             TemplatePart::Interpolation(expr) => {
-                let v = eval_expression(expr, ctx)?;
+                let v = eval_expr(expr, ctx)?;
                 if contains_unknown(&v) {
                     any_unknown = true;
                     continue;
@@ -505,7 +577,7 @@ fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Json> 
     child.each_value = None;
     child.bindings.clear();
     child.local_stack.push(name.to_string());
-    eval_expression(expr, &child).with_context(|| format!("in local.{}", name))
+    eval_expr(expr, &child).with_context(|| format!("in local.{}", name))
 }
 
 /// Instances of a resource present in state: (index json, address).
@@ -662,7 +734,7 @@ fn eval_index(part: &str, ctx: &EvalContext) -> Result<Json> {
         return Ok(Json::from(n));
     }
     let expr = crate::hcl::parser::parse_expression_str(inner)?;
-    eval_expression(&expr, ctx)
+    eval_expr(&expr, ctx)
 }
 
 /// Walk attribute names, `[expr]` indexes and `[*]` splats into a value.
@@ -754,7 +826,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
         Value::Int(i) => serde_json::Number::from_i128(*i).map_or(Json::Null, Json::Number),
         Value::Float(f) => number_json(*f)?,
         Value::String(s) => Json::String(s.clone()),
-        Value::Expr(expr) => eval_expression(expr, ctx)?,
+        Value::Expr(expr) => eval_expr(expr, ctx)?,
         Value::List(items) => Json::Array(
             items
                 .iter()
@@ -765,7 +837,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
             let mut map = serde_json::Map::new();
             for (k, v) in entries {
                 let key = if is_template(k) {
-                    let kv = eval_expression(&crate::hcl::parser::parse_template(k)?, ctx)?;
+                    let kv = eval_expr(&crate::hcl::parser::parse_template(k)?, ctx)?;
                     if is_unknown(&kv) {
                         return Ok(unknown());
                     }
@@ -1018,7 +1090,7 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
         "try" => {
             let mut last_err = None;
             for arg in args {
-                match eval_expression(arg, ctx) {
+                match eval_expr(arg, ctx) {
                     Ok(v) => return Ok(v),
                     Err(e) => last_err = Some(e),
                 }
@@ -1030,7 +1102,7 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             if args.len() != 1 {
                 bail!("can() expects 1 argument, got {}", args.len());
             }
-            match eval_expression(&args[0], ctx) {
+            match eval_expr(&args[0], ctx) {
                 Ok(v) if is_unknown(&v) => Ok(unknown()),
                 Ok(_) => Ok(Json::Bool(true)),
                 Err(_) => Ok(Json::Bool(false)),
@@ -1039,7 +1111,7 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
         _ => {
             let values = args
                 .iter()
-                .map(|a| eval_expression(a, ctx))
+                .map(|a| eval_expr(a, ctx))
                 .collect::<Result<Vec<_>>>()?;
             if values.iter().any(contains_unknown) {
                 // Function results over unknown inputs are unknown (whole-value)
@@ -1817,12 +1889,18 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
     let mut defaults = HashMap::new();
     for var in &workspace.variables {
         if let Some(ref default) = var.default {
-            let mut value = eval_expression(default, &empty_ctx)
+            let mut value = eval_expr(default, &empty_ctx)
                 .with_context(|| format!("in value of variable `{}`", var.name))?;
             if let Some(ref ty) = var.var_type {
-                value = convert_to_type(value, &parse_type(ty)?, "").with_context(|| {
-                    format!("Invalid value for variable `{}` (type {})", var.name, ty)
-                })?;
+                let mut secrets = Vec::new();
+                if var.sensitive {
+                    string_leaves(&value, &mut secrets);
+                }
+                value = convert_to_type(value, &parse_type(ty)?, "")
+                    .with_context(|| {
+                        format!("Invalid value for variable `{}` (type {})", var.name, ty)
+                    })
+                    .map_err(|e| mask_error(e, &secrets))?;
             }
             if value.is_null() && !var.nullable {
                 bail!(
@@ -2030,7 +2108,7 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
                     _ if optional => match default {
                         Some(d) => {
                             let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
-                            eval_expression(&d, &EvalContext::plan_only(HashMap::new()))?
+                            eval_expr(&d, &EvalContext::plan_only(HashMap::new()))?
                         }
                         None => Json::Null,
                     },
@@ -2052,7 +2130,8 @@ pub fn validate_locals(ctx: &EvalContext) -> Result<()> {
     let mut names: Vec<&String> = ctx.scope.locals.keys().collect();
     names.sort();
     for name in names {
-        eval_local(name, &ctx.scope.locals[name], ctx)?;
+        eval_local(name, &ctx.scope.locals[name], ctx)
+            .map_err(|e| mask_error(e, &ctx.secrets()))?;
     }
     Ok(())
 }
