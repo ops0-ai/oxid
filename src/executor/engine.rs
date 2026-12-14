@@ -4035,6 +4035,9 @@ fn check_approved(
     planned: Option<&serde_json::Value>,
 ) -> Result<()> {
     use super::unknown::known_values_match;
+    // As OpenTofu's checkPlannedChange: only Update -> NoOp is allowed (a planned replace that
+    // is now an update is an error), and value mismatches are errors for legacy-SDK providers
+    // too (their leniency is in other checks).
     // An update can turn out to change nothing: one of values unknown at plan time, or one
     // that only saves marks. The planned values below still have to agree.
     let action_ok = *action == approved.action
