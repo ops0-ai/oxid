@@ -10,7 +10,7 @@
 
 ### Changed
 
-- **`destroy` refreshes first, as in Terraform and OpenTofu.** It reads every object it will destroy from its provider (ReadResource, `--parallelism` at a time) before the confirmation prompt, and deletes each from its current state, not the stored one. An object already deleted outside oxid is not destroyed: its row is removed from state and it is listed apart in the preview. A refresh that fails stops the destroy before anything is deleted. `plan --destroy` refreshes the same way (orphans included), so it lists exactly what `destroy` deletes. `-refresh=false` (`--refresh=false`) skips the refresh and destroys from stored state, as before.
+- **`destroy` refreshes first, as in Terraform and OpenTofu.** It reads every object it will destroy from its provider (ReadResource, `--parallelism` at a time) before the confirmation prompt, and deletes each from its current state, not the stored one. An object already deleted outside oxid is not destroyed: its row is removed from state (history action `forget`), and destroy's preview lists it apart. A refresh that fails stops the destroy before anything is deleted. `plan --destroy` refreshes the same way (orphans included) and leaves such objects out, so its deletes match what `destroy` deletes. `-refresh=false` (`--refresh=false`) skips the refresh and destroys from stored state, as before.
 - The vendored `hcl-primitives` patch is gone: upstream 0.1.13 keeps whole numbers beyond 64 bits exact, as the patch did.
 
 ## v0.5.0 (2026-12-13)

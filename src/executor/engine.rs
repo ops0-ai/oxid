@@ -1660,7 +1660,7 @@ impl ResourceEngine {
             )
             .await?;
         // Refreshed objects are deleted as they are now; those gone are only removed from state.
-        let mut gone = Vec::new();
+        let mut gone = HashMap::new();
         for res in &rows {
             let mut stored = StoredInstance::from_row(res)?;
             if let Some(current) = refreshed.and_then(|r| r.get(&res.address)) {
@@ -1670,7 +1670,9 @@ impl ResourceEngine {
                     res.address
                 );
                 match current.state.is_null() {
-                    true => gone.push((res.address.clone(), stored.version)),
+                    true => {
+                        gone.insert(res.address.clone(), stored.version);
+                    }
                     false => stored = current.clone(),
                 }
             }
@@ -1685,7 +1687,7 @@ impl ResourceEngine {
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
-                .filter(|a| !gone.iter().any(|(g, _)| g == a))
+                .filter(|a| !gone.contains_key(a))
                 .collect(),
         );
         let stored_states = Arc::new(stored_states);
@@ -1731,16 +1733,12 @@ impl ResourceEngine {
             .await?;
 
         let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
-        for (address, version) in &gone {
-            // A failed write is recorded in `writer` and stops the walks below.
-            if writer
-                .commit(address, RowWrite::Delete(*version), "delete", None, None)
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
+        // Queued together so the writer batches them. A failed write is recorded in `writer`
+        // and stops the walks below.
+        futures::future::join_all(gone.iter().map(|(address, version)| {
+            writer.commit(address, RowWrite::Delete(*version), "forget", None, None)
+        }))
+        .await;
         let executor = Arc::new(destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),

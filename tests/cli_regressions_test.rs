@@ -3943,9 +3943,16 @@ fn destroy_refreshes_and_forgets_objects_gone_outside_oxid() {
     assert!(out.contains("Resources: 1 destroyed"), "{out}");
     assert!(state_addresses(dir.path()).is_empty());
     assert!(!dir.path().join("g.txt").exists());
+    let forgot = query(
+        dir.path(),
+        "SELECT address FROM resource_history WHERE action = 'forget'",
+    );
+    assert_eq!(forgot, [serde_json::json!({"address": "local_file.f"})]);
 }
 
-/// A refresh that fails stops the destroy before anything is deleted.
+/// A refresh that fails stops the destroy before anything is deleted. (Not as root: root
+/// reads a mode-000 file.)
+#[cfg(unix)]
 #[test]
 fn destroy_refresh_failure_deletes_nothing() {
     use std::os::unix::fs::PermissionsExt;
