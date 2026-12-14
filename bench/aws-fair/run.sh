@@ -45,6 +45,7 @@ WORK=${BENCH_WORK:-$(mktemp -d -t oxid-aws-fair)}
 REGION=eu-central-1
 STEPS="init apply plan plan_norefresh change destroy"
 PARALLELISM=${PARALLELISM:-10}
+MAX_RETRIES=${MAX_RETRIES:-5} # a step with more SDK retries is void (stats.py uses the same rule)
 
 die() {
   printf '\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n!!! %s\n!!! work dir: %s\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n' "$*" "$WORK" >&2
@@ -279,8 +280,8 @@ run_step() {
     status=fail; note="exit $rc$([ $rc = 142 ] && echo " (timeout ${STEP_TIMEOUT}s)"): $(grep -m1 -i 'error' "$out" | head -1 | cut -c1-160 | tr '\t|\n' '   ')"
   elif [ -n "$expect" ] && ! grep -q "$expect" "$out"; then
     status=invalid; note="expected '$expect'"
-  elif echo "$counts" | grep -qE '"(throttles|retries)":[1-9]'; then
-    status=void; note="throttling or SDK retries in the provider log"
+  elif [ "$(echo "$counts" | sed -nE 's/.*"retries":([0-9]+).*/\1/p')" -gt "$MAX_RETRIES" ] 2>/dev/null; then
+    status=void; note="more than $MAX_RETRIES SDK retries in the provider log"
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$r" "$mode" "$step" "$label" "$secs" "$status" "$note" "$counts" >> "$WORK/records.tsv"
   log "  ${secs}s $status $note"

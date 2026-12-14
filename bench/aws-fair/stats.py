@@ -32,6 +32,7 @@ THROTTLE = re.compile(r"Throttl|RequestLimitExceeded|TooManyRequests|Rate exceed
                       r"failed to get rate limit token")
 RETRY = re.compile(r"retrying request ([A-Za-z0-9 ]+/[A-Za-z0-9]+)?")
 STARTS = ("plugin started:", "Starting provider:")
+MAX_RETRIES = 5  # a step with more SDK retries (or a failed command) is void; fewer are kept and shown
 
 
 def records(path):
@@ -172,8 +173,10 @@ above with these in mind.
 - **AWS waits:** IAM propagation retries, S3 existence waits and VPC/IGW delete polling are
   provider-side and identical for every engine. They dominate apply and destroy, so expect
   overlapping ranges there. A speed-up is claimed only where ranges do not overlap.
-- **Void runs:** any step whose provider log shows throttling or an SDK retry is void and
-  left out of the medians (listed below, with the retried operations; the wall-time table
+- **Void runs:** a step with more than 5 SDK retries is void and left out of the medians.
+  Steps with fewer retries (EC2 throttled CreateSubnet for every engine, even at
+  parallelism 5) are kept; the retries table lists them per engine, and a second table gives
+  medians without any retried step (listed below, with the retried operations; the wall-time table
   counts them per mode, because dropping them can favour the engine whose burst caused the
   throttling). Invalid runs (a no-op plan that was not
   "No changes", wrong change counts, a failed command) are also left out.
@@ -191,6 +194,10 @@ def report(work, out):
             rnd, mode, step, label, secs, status, note, counts = f8
             recs.append(dict(round=int(rnd), mode=mode, step=step, label=label, secs=float(secs),
                              status=status, note=note, c=json.loads(counts)))
+            r = recs[-1]
+            # The rule changed mid-run: re-judge steps an earlier runner voided for a few retries.
+            if r["status"] == "void" and r["c"].get("retries", 0) <= MAX_RETRIES:
+                r["status"], r["note"] = "ok", ""
     modes = list(dict.fromkeys(r["mode"] for r in recs))
     labels = list(dict.fromkeys(r["label"] for r in recs))
     ok = collections.defaultdict(list)
@@ -198,13 +205,30 @@ def report(work, out):
         if r["status"] == "ok":
             ok[(r["label"], r["mode"])].append(r)
     meta = open(os.path.join(work, "meta.md")).read()
-    o = [meta, "\n## Wall time: median (min–max, n valid runs)\n\n",
-         "| step | " + " | ".join(modes) + " |\n", "| --- |" + " ---: |" * len(modes) + "\n"]
+    head = "| step | " + " | ".join(modes) + " |\n" + "| --- |" + " ---: |" * len(modes) + "\n"
+    o = [meta, f"\n## Wall time: median (min–max, n valid runs), all valid steps\n\n"
+               f"Steps with up to {MAX_RETRIES} SDK retries are included; their retries are listed in the "
+               "next table.\n\n", head]
     for lb in labels:
         o.append(f"| {lb} | " + " | ".join(fmt_range([r["secs"] for r in ok[(lb, m)]]) for m in modes) + " |\n")
+    o.append("\n## Wall time excluding steps with any SDK retry\n\n" + head)
+    for lb in labels:
+        o.append(f"| {lb} | " + " | ".join(fmt_range([r["secs"] for r in ok[(lb, m)] if not r["c"].get("retries")])
+                                               for m in modes) + " |\n")
+    o.append("\n## SDK retries per step (valid runs: per-run counts; retried operations)\n\n" + head)
+    for lb in labels:
+        cells = []
+        for m in modes:
+            rs = ok[(lb, m)]
+            ops = collections.Counter()
+            for r in rs:
+                ops.update(r["c"].get("retried", {}))
+            n = "/".join(str(r["c"].get("retries", 0)) for r in rs) or "–"
+            cells.append(n + (" (" + ", ".join(f"{k}×{v}" for k, v in sorted(ops.items())) + ")" if ops else ""))
+        o.append(f"| {lb} | " + " | ".join(cells) + " |\n")
     # Left-out runs per mode, next to the medians: dropping a void run can favour the engine that caused it.
     bad_n = collections.Counter(r["mode"] for r in recs if r["status"] != "ok")
-    o.append("| steps left out (void/invalid/fail) | " + " | ".join(str(bad_n[m]) for m in modes) + " |\n")
+    o.append("\nSteps left out (void/invalid/fail): " + ", ".join(f"{m} {bad_n[m]}" for m in modes) + "\n")
 
     rpcs = sorted({k for r in recs for k in r["c"].get("rpc", {})})
     o.append("\n## Provider RPCs per step (median over valid runs; * = varied)\n")
