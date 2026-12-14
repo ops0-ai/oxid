@@ -834,11 +834,11 @@ impl ResourceEngine {
                 }
             }
         }
-        // The approved changes, to compare each apply-time provider plan with.
+        // The approved plan: each apply-time provider plan is compared with it, and unchanged
+        // resources pass on the (refreshed) values it was planned with.
         let approved: Arc<HashMap<String, PlannedChange>> = Arc::new(
             plan.changes
                 .iter()
-                .filter(|c| c.action != ResourceAction::NoOp)
                 .map(|c| (c.address.clone(), c.clone()))
                 .collect(),
         );
@@ -980,6 +980,16 @@ impl ResourceEngine {
                         let mut expected_version = stored.map(|s| s.version);
                         // Skip unchanged resources — just load their state for dependents
                         let Some(planned_action) = changed_addresses.get(address) else {
+                            // Refreshed during plan: dependents were planned with these values,
+                            // not the stored ones (drift).
+                            // shortcut: the refreshed state is not saved, as Terraform's apply
+                            // does; the next refresh finds the same drift.
+                            if let Some(state) =
+                                approved.get(address).and_then(|c| c.prior_state.clone())
+                            {
+                                resource_states.insert(address.clone(), state.clone());
+                                return Ok(Some(state));
+                            }
                             if let Some(stored) = stored {
                                 let (state, _) = upgrade_stored(
                                     &pm,

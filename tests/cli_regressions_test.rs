@@ -3705,3 +3705,69 @@ resource "random_password" "p" {
     assert!(!o.status.success(), "{t}");
     assert!(!t.contains(PW), "secret shown:\n{t}");
 }
+
+/// A dependency that drifted (refresh returns other values than state) but is unchanged: apply
+/// passes on the refreshed values its dependents were planned with, instead of the stored ones,
+/// which made every apply refuse ("differs from the approved plan"). Needs Docker: its provider
+/// refreshes from the live object.
+#[test]
+fn apply_uses_refreshed_values_of_unchanged_dependencies() {
+    if !Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("docker not available; skipping");
+        return;
+    }
+    struct Network(String);
+    impl Drop for Network {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["network", "rm", &self.0])
+                .output();
+        }
+    }
+    let net = Network(format!(
+        "oxid-test-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let dir = project(&format!(
+        r#"
+terraform {{
+  required_providers {{
+    docker = {{ source = "kreuzwerker/docker", version = "3.6.2" }}
+    null   = {{ source = "hashicorp/null", version = "3.2.4" }}
+  }}
+}}
+variable "w" {{
+  type    = string
+  default = "x"
+}}
+resource "docker_network" "n" {{ name = "{}" }}
+resource "null_resource" "b" {{
+  triggers = {{ d = docker_network.n.driver, w = var.w }}
+}}
+"#,
+        net.0
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    // Drift: state says another driver than the live network has.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET attributes_json = json_set(attributes_json, '$.driver', 'drifted')
+         WHERE address = 'docker_network.n'",
+        [],
+    )
+    .unwrap();
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_w", "y")],
+    ));
+    assert_eq!(
+        attributes(dir.path(), "null_resource.b")["triggers"]["d"],
+        "bridge"
+    );
+}
