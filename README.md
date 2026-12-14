@@ -47,16 +47,19 @@ For teams, point Oxid at PostgreSQL with `OXID_DATABASE_URL=postgres://...` ([de
 
 ## Speed
 
-1,000 resources, median of 5 runs, providers that make no network calls (so this measures each engine's own overhead):
+Real AWS in eu-central-1: a VPC, subnets, route tables, security groups and rules, IAM roles and policies, S3 buckets, log groups and SSM parameters with real dependencies. Oxid 0.5.1 (with its schema cache cleared), OpenTofu 1.13.11 and Terraform 1.17.3, the same AWS provider binary, parallelism 5 for all, median seconds; every engine made the same AWS API calls.
 
-| step | Oxid 0.5.0 | OpenTofu 1.13.11 | Terraform 1.17.3 |
-|---|---:|---:|---:|
-| first apply | 1.05s | 1.38s | 10.92s |
-| no-op plan | 0.36s | 0.89s | 0.93s |
+| step | 60 resources (n=4): Oxid / OpenTofu / Terraform | 300 resources (n=3): Oxid / OpenTofu / Terraform |
+|---|---|---|
+| first apply | 27.4 / 26.9 / 28.1 (tie) | 68.1 / 70.1 / 72.0 (tie with OpenTofu) |
+| no-op plan | 7.8 / 7.9 / 8.1 (tie) | 22.0 / 22.8 / 22.1 (tie) |
+| plan, refresh off | **1.4** / 2.2 / 2.3 | **1.8** / 2.3 / 2.8 |
+| change 10% in place | **9.0** / 11.5 / 11.5 | **24.9** / 27.7 / 27.7 |
+| destroy (all refresh first) | **15.0** / 18.5 / 18.8 | **55.4** / 57.0 / 59.7 |
 
-Where the difference comes from: Oxid starts each provider once per command (Terraform and OpenTofu start it three times on a plan: schema, validate, plan), reads provider schemas from an on-disk cache, and on a no-op plan makes 2 provider calls per resource where they make 4–5: it calls `UpgradeResourceState` only when a schema version changed and validates only resources that change. Reading state from SQLite is not a factor (under 10 ms for 1,000 rows). Terraform 1.17.3 rewrites its whole state file after every resource, so at scale compare mainly against OpenTofu.
+Bold: the ranges don't overlap. Oxid saves a roughly fixed 0.5–4 s per command; where AWS's own time dominates (first apply, a plan that refreshes everything) the engines tie. The saving is engine-side, not the database: Oxid starts each provider once per command (Terraform and OpenTofu 3–5 times), and skips `UpgradeResourceState` when a schema version is unchanged and validation of resources that don't change, so it also runs fewer configuration checks than they do.
 
-Against real AWS (50 SSM parameters in eu-central-1, three runs), apply and destroy are dominated by AWS's API time and the three engines overlap; Oxid's no-op plan was 0.6–1.2s faster, a fixed per-command saving (fewer provider processes, cached schema) that does not grow with state size. No destroy comparison is published: Oxid 0.5.0's destroy did not refresh first while Terraform's and OpenTofu's do, so those runs were not like-for-like (0.5.1 refreshes first). A re-run with equal work on every engine is in progress. Details and raw results: [docs/benchmarks.md](docs/benchmarks.md).
+Caveats: small samples (3–4 runs per cell, one laptop, one session); EC2 throttled subnet creation more often under Oxid (retried steps were kept, and the report shows the results without them too). Method, ranges, call counts and every caveat: [bench/results](bench/results/2026-12-14-aws-fair-small.md), [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Compatibility
 

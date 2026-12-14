@@ -1,13 +1,15 @@
 # Benchmarks
 
-Oxid 0.5.0 against Terraform 1.17.3 and OpenTofu 1.13.11. Summary in the [README](../README.md#speed).
+Oxid against Terraform 1.17.3 and OpenTofu 1.13.11. Summary in the [README](../README.md#speed).
 
-> **Read this first.** Not every row below is like-for-like:
+**The real-AWS benchmark is the one to quote.** Like-for-like runs in eu-central-1 with Oxid 0.5.1 (destroy refreshing, as the others do), the same provider binary, parallelism 5 and equal AWS API calls: [60 resources](../bench/results/2026-12-14-aws-fair-small.md), [300 resources](../bench/results/2026-12-14-aws-fair-large.md), harness in [`bench/aws-fair/`](../bench/aws-fair/README.md). Everything below that comes from earlier runs: synthetic providers that make no network calls (they measure engine overhead only), and an earlier 50-parameter AWS run that is superseded.
+
+> **Read this first about the older runs below.** Not every row is like-for-like:
 > - **destroy:** these rows were measured with Oxid 0.5.0, whose destroy did not refresh, re-plan or validate before destroying; Terraform and OpenTofu refresh and plan first. They are kept as measured, but they are not a fair comparison. Oxid 0.5.1 refreshes before destroying (`-refresh=false` skips it) and has not been re-measured.
 > - **init vs Terraform:** Terraform 1.17.3 checks the registry on every `init` (network round-trips); Oxid and OpenTofu make no network calls. The init ratios against Terraform measure network latency, not the engine.
 > - **plan and apply:** Oxid starts each provider once per command (Terraform and OpenTofu: three times on a plan), caches provider schemas on disk, and on a no-op plan makes 2 provider calls per resource where they make 4–5 (it skips `UpgradeResourceState` when the schema version is unchanged and validates only resources that change). Reading state from SQLite is not a factor.
 > - **Terraform at scale:** Terraform 1.17.3 rewrites its whole state file after every resource, which we believe explains most of its 5,000-resource times; compare mainly against OpenTofu.
-> - **Real AWS:** three runs from a laptop in a fixed engine order; treat them as indicative. A re-run with randomized order, equal work and AWS API call counts is in progress.
+> - **The 50-parameter AWS run:** three runs from a laptop in a fixed engine order, with Oxid 0.5.0; superseded by the like-for-like runs linked above.
 
 ### Speed
 
