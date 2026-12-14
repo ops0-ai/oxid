@@ -3975,6 +3975,220 @@ fn destroy_refresh_failure_deletes_nothing() {
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+/// The addresses destroy's own preview lists for deletion, sorted.
+fn destroy_listed(out: &str) -> Vec<String> {
+    let mut listed: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("  - "))
+        .map(str::to_string)
+        .collect();
+    listed.sort();
+    listed
+}
+
+/// Destroy sees state at the addresses plan moves it to when `count` is added or removed
+/// (`x` <-> `x[0]`): a `prevent_destroy` resource that gained `count` is still protected.
+#[test]
+fn destroy_keeps_prevent_destroy_after_count_is_added() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{\n  lifecycle {{ prevent_destroy = true }}\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{\n  count = 1\n  lifecycle {{ prevent_destroy = true }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    for refresh in ["-refresh=true", "-refresh=false"] {
+        let o = oxid(dir.path(), &["destroy", refresh, "--auto-approve"]);
+        let t = text(&o);
+        assert!(!o.status.success(), "{refresh}: destroyed:\n{t}");
+        assert!(t.contains("prevent_destroy"), "{refresh}: {t}");
+        assert_eq!(state_addresses(dir.path()), ["null_resource.x"]);
+    }
+}
+
+/// After `count` is added to one resource and removed from another, `plan --destroy` and
+/// destroy's preview list the same (moved) addresses, and destroy removes every row.
+#[test]
+fn destroy_preview_matches_after_count_changes() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{}}\nresource \"null_resource\" \"y\" {{ count = 1 }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ count = 1 }}\nresource \"null_resource\" \"y\" {{}}\n"
+        ),
+    )
+    .unwrap();
+    let expected = ["null_resource.x[0]", "null_resource.y"];
+    assert_eq!(destroy_preview(dir.path(), &[]), expected);
+    assert_eq!(destroy_preview(dir.path(), &["-refresh=false"]), expected);
+    let out = ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert_eq!(destroy_listed(&out), expected, "{out}");
+    assert!(out.contains("Resources: 2 destroyed"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+}
+
+/// When everything destroy would delete is already gone, there is nothing to approve: destroy
+/// says so and only removes the rows, without a prompt (Terraform: "No changes").
+#[test]
+fn destroy_with_everything_gone_only_forgets_rows() {
+    let dir = project(TWO_LOCAL_FILES);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+    std::fs::remove_file(dir.path().join("g.txt")).unwrap();
+    let out = ok(oxid(dir.path(), &["destroy"]));
+    assert!(
+        out.contains("Nothing left to delete: 2 resource(s) already deleted outside oxid"),
+        "{out}"
+    );
+    assert!(!out.contains("Do you really want"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+}
+
+/// `-target` with an object gone outside oxid: it is forgotten, its dependents destroyed.
+#[test]
+fn targeted_destroy_forgets_a_gone_target() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "2.5.3" }
+  }
+}
+resource "local_file" "f" {
+  content  = "x"
+  filename = "${path.module}/f.txt"
+}
+resource "local_file" "g" {
+  content  = "${local_file.f.content}-y"
+  filename = "${path.module}/g.txt"
+}
+resource "local_file" "h" {
+  content  = "z"
+  filename = "${path.module}/h.txt"
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+    let target = ["--target", "local_file.f"];
+    assert_eq!(destroy_preview(dir.path(), &target), ["local_file.g"]);
+    let out = ok(oxid(
+        dir.path(),
+        &["destroy", "--target", "local_file.f", "--auto-approve"],
+    ));
+    assert_eq!(destroy_listed(&out), ["local_file.g"], "{out}");
+    assert!(out.contains("Resources: 1 destroyed"), "{out}");
+    assert_eq!(state_addresses(dir.path()), ["local_file.h"]);
+    assert!(dir.path().join("h.txt").exists());
+}
+
+/// An object gone outside oxid whose resource is no longer configured is refreshed through
+/// its stored provider and forgotten, not destroyed.
+#[test]
+fn destroy_forgets_a_gone_object_no_longer_configured() {
+    let dir = project(TWO_LOCAL_FILES);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+    // Configuration without local_file.f
+    let config = TWO_LOCAL_FILES.replace(
+        "resource \"local_file\" \"f\" {\n  content  = \"x\"\n  filename = \"${path.module}/f.txt\"\n}\n",
+        "",
+    );
+    assert!(!config.contains("\"f\""));
+    std::fs::write(dir.path().join("main.tf"), config).unwrap();
+    assert_eq!(destroy_preview(dir.path(), &[]), ["local_file.g"]);
+    let out = ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(
+        out.contains("local_file.f: No longer exists (deleted outside oxid)"),
+        "{out}"
+    );
+    assert_eq!(destroy_listed(&out), ["local_file.g"], "{out}");
+    assert!(out.contains("Resources: 1 destroyed"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+}
+
+/// A destroy waiting at its prompt is refused once another run changed what it would
+/// destroy: the versions it refreshed and showed are checked again under the locks.
+#[test]
+fn destroy_is_refused_after_state_changes_at_its_prompt() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{
+  type    = string
+  default = "one"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ v = var.v }}
+}}
+resource "null_resource" "b" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+
+    let mut d = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "destroy"])
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = d.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("Do you really want to destroy") {
+                tx.send(()).unwrap();
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("destroy never prompted");
+
+    // Another run replaces null_resource.a while destroy waits.
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_v", "two")],
+    ));
+
+    d.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let status = d.wait().unwrap();
+    let mut err = String::new();
+    d.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let out = reader.join().unwrap() + &err;
+    assert!(!status.success(), "the stale destroy ran:\n{out}");
+    assert!(
+        out.contains("State changed after this destroy plan was made"),
+        "{out}"
+    );
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.a", "null_resource.b"]
+    );
+}
+
 /// `-refresh=false` destroys from stored state without reading anything: the object deleted
 /// outside oxid is previewed and destroyed (its delete is a no-op) like the others.
 #[test]

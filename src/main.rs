@@ -1886,9 +1886,11 @@ async fn cmd_destroy(
     check_pending(cli, &*backend, &ws.id, None, true).await?;
 
     // What this destroy removes, and the versions it is based on (re-checked under the locks)
-    let rows = backend
+    let mut rows = backend
         .list_resources(&ws.id, &ResourceFilter::default())
         .await?;
+    // At the addresses plan gives them (`x` <-> `x[0]` when `count` was added or removed)
+    let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
     let in_state = executor::engine::managed_addresses(&rows);
     let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
     if to_destroy.is_empty() {
@@ -1922,25 +1924,34 @@ async fn cmd_destroy(
         |a: &String| (refreshed.as_ref().and_then(|r| r.get(a))).is_some_and(|c| c.state.is_null());
     let gone: Vec<&String> = to_destroy.iter().filter(|a| is_gone(a)).collect();
 
-    println!("\nDestruction Plan");
-    println!("{}", "─".repeat(60));
-    for address in to_destroy.iter().filter(|a| !is_gone(a)) {
-        println!("  {} {}", "-".red().bold(), address.red());
-    }
-    println!("{}", "─".repeat(60));
-    if !gone.is_empty() {
-        println!("\nAlready deleted outside oxid, only removed from state:");
-        for address in &gone {
-            println!("    {}", address.dimmed());
+    let deletes = to_destroy.len() - gone.len();
+    if deletes == 0 {
+        // Nothing to approve, as in Terraform ("No changes"): the rows are only forgotten.
+        println!(
+            "\nNothing left to delete: {} resource(s) already deleted outside oxid will only be removed from state.",
+            gone.len()
+        );
+    } else {
+        println!("\nDestruction Plan");
+        println!("{}", "─".repeat(60));
+        for address in to_destroy.iter().filter(|a| !is_gone(a)) {
+            println!("  {} {}", "-".red().bold(), address.red());
         }
+        println!("{}", "─".repeat(60));
+        if !gone.is_empty() {
+            println!("\nAlready deleted outside oxid, only removed from state:");
+            for address in &gone {
+                println!("    {}", address.dimmed());
+            }
+        }
+        println!(
+            "\n{} This will destroy {} resource(s).",
+            "⚠".yellow().bold(),
+            deletes.to_string().red().bold()
+        );
     }
-    println!(
-        "\n{} This will destroy {} resource(s).",
-        "⚠".yellow().bold(),
-        (to_destroy.len() - gone.len()).to_string().red().bold()
-    );
 
-    if !auto_approve {
+    if !auto_approve && deletes > 0 {
         require_input(cli)?;
         println!(
             "\nDo you really want to destroy {}{}? Only '{}' will be accepted.",
@@ -1964,17 +1975,19 @@ async fn cmd_destroy(
     }
 
     // A full destroy touches everything: the whole-workspace lock. A targeted one locks only
-    // the addresses it destroys, like apply.
+    // the addresses it destroys (a moved one: both addresses), like apply.
     let lock_addresses = if targets.is_empty() {
         vec![state::models::WORKSPACE_LOCK_ADDRESS.to_string()]
     } else {
-        to_destroy.clone()
+        let stored = to_destroy.iter().filter_map(|a| moves.get(a));
+        to_destroy.iter().chain(stored).cloned().collect()
     };
     let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await?;
     let destroyed = hold_run_locks(&*backend, &locks, async {
-        let rows = backend
+        let mut rows = backend
             .list_resources(&ws.id, &ResourceFilter::default())
             .await?;
+        executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
         let now = executor::engine::destroy_addresses(
             &workspace,
             targets,
@@ -1993,7 +2006,7 @@ async fn cmd_destroy(
             .start_run(
                 &ws.id,
                 "destroy",
-                (to_destroy.len() - gone.len()) as i32,
+                deletes as i32,
                 state::lock::process_holder(),
             )
             .await?;

@@ -979,6 +979,7 @@ impl ResourceEngine {
             Arc::new(DashMap::new()),
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
+            Arc::default(),
         );
 
         let run_writer = writer.clone();
@@ -1653,12 +1654,14 @@ impl ResourceEngine {
         // reference other resources.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
         let mut stored_states = HashMap::new();
-        let rows = backend
+        let mut rows = backend
             .list_resources(
                 workspace_id,
                 &crate::state::models::ResourceFilter::default(),
             )
             .await?;
+        // At the addresses plan moves them to (`x` <-> `x[0]`), so `prevent_destroy` applies.
+        let moves = implied_moves(&graph, &mut rows);
         // Refreshed objects are deleted as they are now; those gone are only removed from state.
         let mut gone = HashMap::new();
         for res in &rows {
@@ -1671,7 +1674,8 @@ impl ResourceEngine {
                 );
                 match current.state.is_null() {
                     true => {
-                        gone.insert(res.address.clone(), stored.version);
+                        let row = moves.get(&res.address).unwrap_or(&res.address);
+                        gone.insert(res.address.clone(), (row.clone(), stored.version));
                     }
                     false => stored = current.clone(),
                 }
@@ -1735,8 +1739,8 @@ impl ResourceEngine {
         let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
         // Queued together so the writer batches them. A failed write is recorded in `writer`
         // and stops the walks below.
-        futures::future::join_all(gone.iter().map(|(address, version)| {
-            writer.commit(address, RowWrite::Delete(*version), "forget", None, None)
+        futures::future::join_all(gone.values().map(|(row, version)| {
+            writer.commit(row, RowWrite::Delete(*version), "forget", None, None)
         }))
         .await;
         let executor = Arc::new(destroy_executor(
@@ -1748,6 +1752,7 @@ impl ResourceEngine {
             resource_states,
             stored_states,
             Arc::clone(&to_destroy),
+            Arc::new(moves),
         ));
 
         // Progress is shown only for what is destroyed.
@@ -3550,6 +3555,8 @@ fn destroy_executor(
     resource_states: Arc<DashMap<String, serde_json::Value>>,
     stored_states: Arc<HashMap<String, StoredInstance>>,
     to_destroy: Arc<std::collections::HashSet<String>>,
+    // Implied moves (address -> stored row address): the row a delete removes
+    moves: Arc<HashMap<String, String>>,
 ) -> NodeExecutor {
     Box::new(move |_idx: NodeIndex, node: DagNode| {
         let pm = Arc::clone(&pm);
@@ -3560,6 +3567,7 @@ fn destroy_executor(
         let resource_states = Arc::clone(&resource_states);
         let stored_states = Arc::clone(&stored_states);
         let to_destroy = Arc::clone(&to_destroy);
+        let moves = Arc::clone(&moves);
 
         Box::pin(async move {
             let DagNode::Resource {
@@ -3638,19 +3646,16 @@ fn destroy_executor(
                 &config_json,
                 &plan_result.planned_private,
             );
+            let row = moves.get(address).unwrap_or(address);
+            // shortcut: a failed delete keeps the stored row, not the refreshed object (Terraform
+            // saves the refreshed one); upgrade if stale rows after failed destroys matter.
             writer
-                .provider_apply(address, "delete", current_state.as_ref(), apply)
+                .provider_apply(row, "delete", current_state.as_ref(), apply)
                 .await?;
 
             // Remove from state (unless another run wrote it meanwhile), with its history
             writer
-                .commit(
-                    address,
-                    RowWrite::Delete(stored.version),
-                    "delete",
-                    None,
-                    None,
-                )
+                .commit(row, RowWrite::Delete(stored.version), "delete", None, None)
                 .await?;
 
             let resource_id = current_state
@@ -3765,6 +3770,21 @@ fn implied_moves(
         }
     }
     moves
+}
+
+/// Moves stored `rows` to the addresses plan gives them (see [`implied_moves`]), as destroy
+/// and its preview see them. Returns the moves, new address -> stored address.
+pub fn implied_destroy_moves(
+    workspace: &WorkspaceConfig,
+    rows: &mut [crate::state::models::ResourceState],
+) -> Result<HashMap<String, String>> {
+    let var_defaults = build_variable_defaults(workspace)?;
+    let (graph, _) = resource_graph::build_destroy_dag(
+        workspace,
+        &build_provider_map(workspace),
+        &var_defaults,
+    )?;
+    Ok(implied_moves(&graph, rows))
 }
 
 /// Graph of orphaned instances to destroy (see [`add_orphans`]).

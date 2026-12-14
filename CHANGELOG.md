@@ -10,7 +10,11 @@
 
 ### Changed
 
-- **`destroy` refreshes first, as in Terraform and OpenTofu.** It reads every object it will destroy from its provider (ReadResource, `--parallelism` at a time) before the confirmation prompt, and deletes each from its current state, not the stored one. An object already deleted outside oxid is not destroyed: its row is removed from state (history action `forget`), and destroy's preview lists it apart. A refresh that fails stops the destroy before anything is deleted. `plan --destroy` refreshes the same way (orphans included) and leaves such objects out, so its deletes match what `destroy` deletes. `-refresh=false` (`--refresh=false`) skips the refresh and destroys from stored state, as before.
+- **`destroy` refreshes first, as in Terraform and OpenTofu.** It reads every object it will destroy from its provider (ReadResource, `--parallelism` at a time) before the confirmation prompt, and deletes each from its current state, not the stored one. An object already deleted outside oxid is not destroyed: its row is removed from state (history action `forget`), and destroy's preview lists it apart. A refresh that fails stops the destroy before anything is deleted. `plan --destroy` refreshes the same way (orphans included) and leaves such objects out, so its deletes match what `destroy` deletes. `-refresh=false` (`--refresh=false`) skips the refresh and destroys from stored state, as before. When everything left is already gone, destroy says so and only removes the rows, without a prompt.
+
+### Fixed (destroy)
+
+- **`prevent_destroy` was skipped after `count` was added or removed.** `plan` moves a stored `x` to `x[0]` (and back) when `count` is added or removed, but `destroy` did not: it destroyed `x` as a resource no longer in the configuration, without its `prevent_destroy`, and its preview differed from `plan --destroy`. Destroy and its preview now apply the same moves (a targeted destroy locks both addresses).
 - The vendored `hcl-primitives` patch is gone: upstream 0.1.13 keeps whole numbers beyond 64 bits exact, as the patch did.
 
 ## v0.5.0 (2026-12-13)
