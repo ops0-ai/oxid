@@ -1623,13 +1623,15 @@ mod pg {
         let t = pg_or_skip!();
         let b = t.query_backend().await;
         let sql = "SELECT current_setting('statement_timeout') AS t";
-        std::env::remove_var("OXID_QUERY_TIMEOUT");
-        assert_eq!(b.query_raw(sql).await.unwrap()[0]["t"], "30s");
-        std::env::set_var("OXID_QUERY_TIMEOUT", "2min");
+        // Set per backend, not through the (process-wide) environment: other query tests run
+        // in parallel.
+        if std::env::var("OXID_QUERY_TIMEOUT").is_err() {
+            assert_eq!(b.query_raw(sql).await.unwrap()[0]["t"], "30s");
+        }
+        let b = b.with_query_timeout("2min");
         assert_eq!(b.query_raw(sql).await.unwrap()[0]["t"], "2min");
-        std::env::set_var("OXID_QUERY_TIMEOUT", "soon");
+        let b = b.with_query_timeout("soon");
         let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
-        std::env::remove_var("OXID_QUERY_TIMEOUT");
         assert!(format!("{e:#}").contains("OXID_QUERY_TIMEOUT"), "{e:#}");
         t.drop().await;
     }

@@ -24,6 +24,8 @@ pub struct PostgresBackend {
     query_role: String,
     /// `OXID_QUERY_DATABASE_URL`: `oxid query` logs in as the query role itself.
     query_url: Option<String>,
+    /// `oxid query`'s statement timeout (`OXID_QUERY_TIMEOUT`, else 30s).
+    query_timeout: String,
     /// `OXID_STATE_ENCRYPTION_KEY`: the passphrase sensitive outputs are encrypted with.
     /// Without it sensitive outputs are not stored (writing one fails).
     encryption_key: Option<String>,
@@ -118,6 +120,7 @@ impl PostgresBackend {
             schema: schema.to_lowercase(),
             query_role: query_role_name(&database, schema),
             query_url: None,
+            query_timeout: std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into()),
             encryption_key: std::env::var(ENCRYPTION_KEY_ENV)
                 .ok()
                 .filter(|k| !k.is_empty()),
@@ -128,6 +131,12 @@ impl PostgresBackend {
     /// role with a password): then nothing in a query can act as oxid's own user.
     pub fn with_query_url(mut self, url: &str) -> Self {
         self.query_url = Some(url.to_string());
+        self
+    }
+
+    /// `oxid query`'s statement timeout, as PostgreSQL reads it (`30s`, `2min`).
+    pub fn with_query_timeout(mut self, timeout: &str) -> Self {
+        self.query_timeout = timeout.to_string();
         self
     }
 
@@ -1516,9 +1525,9 @@ impl StateBackend for PostgresBackend {
                 .execute(&mut *tx)
                 .await?;
             // Bound, so any value is only ever a setting (an invalid one fails here).
-            let timeout = std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into());
+            let timeout = &self.query_timeout;
             sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                .bind(&timeout)
+                .bind(timeout)
                 .execute(&mut *tx)
                 .await
                 .with_context(|| format!("invalid {QUERY_TIMEOUT_ENV}={timeout:?}"))?;
