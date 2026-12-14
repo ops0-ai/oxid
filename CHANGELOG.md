@@ -1,9 +1,10 @@
 # Changelog
 
-## v0.5.1 (unreleased)
+## v0.5.1 (2026-12-14)
 
 ### Fixed
 
+- **`prevent_destroy` was skipped after `count` was added or removed.** `plan` moves a stored `x` to `x[0]` (and back) when `count` is added or removed, but `destroy` did not: it destroyed `x` as a resource no longer in the configuration, without its `prevent_destroy`, and its preview differed from `plan --destroy`. Destroy and its preview now apply the same moves (a targeted destroy locks both addresses).
 - **Linux: a run could die silently with SIGPIPE.** oxid set SIGPIPE to its default action (so `oxid graph | head` would end quietly), and on Linux a write to a provider's unix socket that the provider had already closed then killed oxid mid-run with no message. SIGPIPE is ignored again; a closed stdout still ends oxid quietly (exit status 141).
 - **`terraform.workspace`** evaluates to the selected workspace's name (`default`, or the one chosen with `workspace select`, `OXID_WORKSPACE` or `TF_WORKSPACE`). It was refused as unsupported. Thanks to @SulimanAbdulrazzaq (#9) and @so0k (#5).
 - **`oxid validate`** refuses what `plan` refuses without values: calls to unknown functions and references to undeclared variables, locals, resources and data sources. It reported such configurations as valid.
@@ -13,9 +14,6 @@
 
 - **`destroy` refreshes first, as in Terraform and OpenTofu.** It reads every object it will destroy from its provider (ReadResource, `--parallelism` at a time) before the confirmation prompt, and deletes each from its current state, not the stored one. An object already deleted outside oxid is not destroyed: its row is removed from state (history action `forget`), and destroy's preview lists it apart. A refresh that fails stops the destroy before anything is deleted. `plan --destroy` refreshes the same way (orphans included) and leaves such objects out, so its deletes match what `destroy` deletes. `-refresh=false` (`--refresh=false`) skips the refresh and destroys from stored state, as before. When everything left is already gone, destroy says so and only removes the rows, without a prompt.
 
-### Fixed (destroy)
-
-- **`prevent_destroy` was skipped after `count` was added or removed.** `plan` moves a stored `x` to `x[0]` (and back) when `count` is added or removed, but `destroy` did not: it destroyed `x` as a resource no longer in the configuration, without its `prevent_destroy`, and its preview differed from `plan --destroy`. Destroy and its preview now apply the same moves (a targeted destroy locks both addresses).
 - The vendored `hcl-primitives` patch is gone: upstream 0.1.13 keeps whole numbers beyond 64 bits exact, as the patch did.
 
 ## v0.5.0 (2026-12-13)
