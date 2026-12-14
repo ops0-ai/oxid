@@ -176,6 +176,7 @@ async fn plan_is_identical_at_any_parallelism() {
             &ws_id,
             &[],
             Some(&destroy_run),
+            None,
         )
         .await
         .unwrap();
@@ -319,6 +320,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             &ws_id,
             &["random_id.cnt[1]".to_string()],
             None,
+            None,
         )
         .await
         .unwrap();
@@ -331,6 +333,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             Arc::clone(&backend),
             &ws_id,
             &["null_resource.c1".to_string()],
+            None,
             None,
         )
         .await
@@ -374,6 +377,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             &ws_id,
             &["random_pet.aliased".to_string()],
             None,
+            None,
         )
         .await
         .unwrap();
@@ -385,13 +389,14 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
             &ws_id,
             &["random_pet.root".to_string()],
             None,
+            None,
         )
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("prevent_destroy"), "{err:#}");
 
     engine
-        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[], None)
+        .destroy(&workspace(), Arc::clone(&backend), &ws_id, &[], None, None)
         .await
         .unwrap();
     assert_eq!(backend.count_resources(&ws_id).await.unwrap(), 0);

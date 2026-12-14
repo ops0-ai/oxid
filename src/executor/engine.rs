@@ -359,8 +359,21 @@ impl ResourceEngine {
         let mut rows = rows?;
         // `x` <-> `x[0]` when `count` was added or removed: planned at the new address.
         let moves = implied_moves(&graph, &mut rows);
+        // A destroy plan refreshes what destroy removes, as destroy does: objects gone outside
+        // oxid drop out, the rest are planned from their current state.
+        let mut refreshed = Refreshed::new();
+        if destroy && refresh {
+            let to_destroy = destroy_addresses(workspace, targets, &managed_addresses(&rows))?;
+            refreshed = self
+                .refresh_for_destroy(workspace, &rows, &to_destroy)
+                .await?;
+            rows.retain(|r| refreshed.get(&r.address).is_none_or(|c| !c.state.is_null()));
+        }
         for res in &rows {
-            let stored = StoredInstance::from_row(res)?;
+            let stored = match refreshed.remove(&res.address) {
+                Some(current) => current,
+                None => StoredInstance::from_row(res)?,
+            };
             resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address.clone(), stored);
         }
@@ -966,6 +979,7 @@ impl ResourceEngine {
             Arc::new(DashMap::new()),
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
+            Arc::default(),
         );
 
         let run_writer = writer.clone();
@@ -1618,7 +1632,8 @@ impl ResourceEngine {
 
     /// Destroy resources in reverse dependency order: all of them, or with `targets` the
     /// targets and their dependents (see [`destroy_addresses`]). Instances in state that the
-    /// configuration no longer declares are destroyed first.
+    /// configuration no longer declares are destroyed first. With `refreshed`, each is deleted
+    /// from its refreshed object, and those gone outside oxid are only removed from state.
     pub async fn destroy(
         &self,
         workspace: &WorkspaceConfig,
@@ -1627,6 +1642,8 @@ impl ResourceEngine {
         targets: &[String],
         // The run its history rows belong to
         run_id: Option<&str>,
+        // Objects refreshed for this destroy (`None`: `-refresh=false`, from stored state)
+        refreshed: Option<&Refreshed>,
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
@@ -1637,14 +1654,32 @@ impl ResourceEngine {
         // reference other resources.
         let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
         let mut stored_states = HashMap::new();
-        let rows = backend
+        let mut rows = backend
             .list_resources(
                 workspace_id,
                 &crate::state::models::ResourceFilter::default(),
             )
             .await?;
+        // At the addresses plan moves them to (`x` <-> `x[0]`), so `prevent_destroy` applies.
+        let moves = implied_moves(&graph, &mut rows);
+        // Refreshed objects are deleted as they are now; those gone are only removed from state.
+        let mut gone = HashMap::new();
         for res in &rows {
-            let stored = StoredInstance::from_row(res)?;
+            let mut stored = StoredInstance::from_row(res)?;
+            if let Some(current) = refreshed.and_then(|r| r.get(&res.address)) {
+                anyhow::ensure!(
+                    current.version == stored.version,
+                    "{}: state changed after it was refreshed (another run?). Re-run destroy.",
+                    res.address
+                );
+                match current.state.is_null() {
+                    true => {
+                        let row = moves.get(&res.address).unwrap_or(&res.address);
+                        gone.insert(res.address.clone(), (row.clone(), stored.version));
+                    }
+                    false => stored = current.clone(),
+                }
+            }
             resource_states.insert(res.address.clone(), stored.state.clone());
             stored_states.insert(res.address.clone(), stored);
         }
@@ -1656,6 +1691,7 @@ impl ResourceEngine {
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
+                .filter(|a| !gone.contains_key(a))
                 .collect(),
         );
         let stored_states = Arc::new(stored_states);
@@ -1701,6 +1737,12 @@ impl ResourceEngine {
             .await?;
 
         let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
+        // Queued together so the writer batches them. A failed write is recorded in `writer`
+        // and stops the walks below.
+        futures::future::join_all(gone.values().map(|(row, version)| {
+            writer.commit(row, RowWrite::Delete(*version), "forget", None, None)
+        }))
+        .await;
         let executor = Arc::new(destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),
@@ -1710,6 +1752,7 @@ impl ResourceEngine {
             resource_states,
             stored_states,
             Arc::clone(&to_destroy),
+            Arc::new(moves),
         ));
 
         // Progress is shown only for what is destroyed.
@@ -1775,6 +1818,101 @@ impl ResourceEngine {
             state_error: failure.error,
             unsaved: failure.unsaved,
         })
+    }
+
+    /// Refresh (ReadResource) the stored objects at `addresses` before a destroy, as Terraform
+    /// and OpenTofu do, `parallelism` at a time. Read-only: any failure fails the destroy
+    /// before anything is deleted. See [`Refreshed`].
+    pub async fn refresh_for_destroy(
+        &self,
+        workspace: &WorkspaceConfig,
+        rows: &[crate::state::models::ResourceState],
+        addresses: &[String],
+    ) -> Result<Refreshed> {
+        use futures::StreamExt;
+        let provider_map = build_provider_map(workspace);
+        let var_defaults = build_variable_defaults(workspace)?;
+        let (graph, node_map) =
+            resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
+        let wanted: HashSet<&str> = addresses.iter().map(String::as_str).collect();
+        let orphans: Vec<_> = orphan_rows(&graph, rows, &[])
+            .into_iter()
+            .filter(|r| wanted.contains(r.address.as_str()))
+            .collect();
+        self.initialize_providers(workspace).await?;
+        self.start_orphan_providers(workspace, &orphan_graph(&orphans, &provider_map))
+            .await?;
+
+        let pm = &self.provider_manager;
+        let provider_map = &provider_map;
+        let (graph, node_map) = (&graph, &node_map);
+        let mut read: Vec<(&String, Result<StoredInstance>)> =
+            futures::stream::iter(rows.iter().filter(|r| wanted.contains(r.address.as_str())))
+                .map(|row| async move {
+                    let address = &row.address;
+                    let read = async {
+                        let source = match node_map.get(address).map(|&i| &graph[i]) {
+                            Some(DagNode::Resource {
+                                provider_source, ..
+                            }) => provider_source.clone(),
+                            _ => stored_provider_instance(row, provider_map),
+                        };
+                        let mut stored = StoredInstance::from_row(row)?;
+                        let schema = pm
+                            .get_resource_schema(&source, &row.resource_type)
+                            .await
+                            .ok()
+                            .flatten();
+                        let (state, _) = upgrade_stored(
+                            pm,
+                            &source,
+                            &row.resource_type,
+                            &stored,
+                            schema.as_deref(),
+                        )
+                        .await
+                        .with_context(|| format!("{}: upgrading state failed", address))?;
+                        let padded = match schema {
+                            Some(ref s) => build_full_resource_config(&state, s),
+                            None => state,
+                        };
+                        let id = padded
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|id| format!(" [id={}]", id))
+                            .unwrap_or_default();
+                        println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
+                        let read = pm
+                            .read_resource(&source, &row.resource_type, &padded, &stored.private)
+                            .await
+                            .with_context(|| format!("{}: refreshing state failed", address))?;
+                        match read.new_state {
+                            Some(current) => stored.state = current,
+                            None => {
+                                println!(
+                                    "{}: {}",
+                                    address,
+                                    "No longer exists (deleted outside oxid): nothing to destroy"
+                                        .yellow()
+                                );
+                                stored.state = serde_json::Value::Null;
+                            }
+                        }
+                        stored.private = read.private;
+                        // Read at the provider's schema version (upgraded above)
+                        if let Some(v) = schema.as_deref().and_then(schema_version_of) {
+                            stored.schema_version = Some(v);
+                        }
+                        anyhow::Ok(stored)
+                    };
+                    (address, read.await)
+                })
+                .buffer_unordered(self.parallelism.max(1))
+                .collect()
+                .await;
+        // Every read finishes, and the error reported is the first by address, not by timing.
+        read.sort_by(|a, b| a.0.cmp(b.0));
+        read.into_iter().map(|(a, r)| Ok((a.clone(), r?))).collect()
     }
 
     /// Start the providers of orphaned instances that no configured resource uses, from the
@@ -2061,10 +2199,10 @@ impl NodePlanner {
                     None => None,
                 };
 
-                // Refresh: call ReadResource to get actual cloud state.
-                // Plan never writes state.
+                // Refresh: call ReadResource to get actual cloud state (a destroy plan
+                // refreshed it already). Plan never writes state.
                 let prior_state = match prior_state_padded {
-                    Some(padded) if self.refresh => {
+                    Some(padded) if self.refresh && !self.destroy => {
                         let id = padded
                             .get("id")
                             .and_then(|v| v.as_str())
@@ -2081,9 +2219,6 @@ impl NodePlanner {
                                 resource_states.insert(address.clone(), refreshed.clone());
                                 Some(refreshed)
                             }
-                            // Gone outside oxid: destroy still removes its row, so the
-                            // preview lists it, from the stored object.
-                            None if self.destroy => Some(padded),
                             None => {
                                 // Gone outside oxid: plan a create; apply's create
                                 // path overwrites the stale state row.
@@ -2094,7 +2229,7 @@ impl NodePlanner {
                         }
                     }
                     Some(padded) => {
-                        // --refresh=false: use cached state from DB directly
+                        // --refresh=false (or refreshed already): the prior state as loaded
                         resource_states.insert(address.clone(), padded.clone());
                         Some(padded)
                     }
@@ -3409,7 +3544,7 @@ async fn record_run_resources(
 }
 
 /// Executor that destroys the selected (`to_destroy`) resource nodes it is given, from their
-/// stored states. Used for `destroy` and for orphaned instances during apply.
+/// stored (or refreshed) states. Used for `destroy` and for orphaned instances during apply.
 #[allow(clippy::too_many_arguments)]
 fn destroy_executor(
     pm: Arc<ProviderManager>,
@@ -3420,6 +3555,8 @@ fn destroy_executor(
     resource_states: Arc<DashMap<String, serde_json::Value>>,
     stored_states: Arc<HashMap<String, StoredInstance>>,
     to_destroy: Arc<std::collections::HashSet<String>>,
+    // Implied moves (address -> stored row address): the row a delete removes
+    moves: Arc<HashMap<String, String>>,
 ) -> NodeExecutor {
     Box::new(move |_idx: NodeIndex, node: DagNode| {
         let pm = Arc::clone(&pm);
@@ -3430,6 +3567,7 @@ fn destroy_executor(
         let resource_states = Arc::clone(&resource_states);
         let stored_states = Arc::clone(&stored_states);
         let to_destroy = Arc::clone(&to_destroy);
+        let moves = Arc::clone(&moves);
 
         Box::pin(async move {
             let DagNode::Resource {
@@ -3508,19 +3646,16 @@ fn destroy_executor(
                 &config_json,
                 &plan_result.planned_private,
             );
+            let row = moves.get(address).unwrap_or(address);
+            // shortcut: a failed delete keeps the stored row, not the refreshed object (Terraform
+            // saves the refreshed one); upgrade if stale rows after failed destroys matter.
             writer
-                .provider_apply(address, "delete", current_state.as_ref(), apply)
+                .provider_apply(row, "delete", current_state.as_ref(), apply)
                 .await?;
 
             // Remove from state (unless another run wrote it meanwhile), with its history
             writer
-                .commit(
-                    address,
-                    RowWrite::Delete(stored.version),
-                    "delete",
-                    None,
-                    None,
-                )
+                .commit(row, RowWrite::Delete(stored.version), "delete", None, None)
                 .await?;
 
             let resource_id = current_state
@@ -3635,6 +3770,21 @@ fn implied_moves(
         }
     }
     moves
+}
+
+/// Moves stored `rows` to the addresses plan gives them (see [`implied_moves`]), as destroy
+/// and its preview see them. Returns the moves, new address -> stored address.
+pub fn implied_destroy_moves(
+    workspace: &WorkspaceConfig,
+    rows: &mut [crate::state::models::ResourceState],
+) -> Result<HashMap<String, String>> {
+    let var_defaults = build_variable_defaults(workspace)?;
+    let (graph, _) = resource_graph::build_destroy_dag(
+        workspace,
+        &build_provider_map(workspace),
+        &var_defaults,
+    )?;
+    Ok(implied_moves(&graph, rows))
 }
 
 /// Graph of orphaned instances to destroy (see [`add_orphans`]).
@@ -4070,6 +4220,11 @@ pub async fn save_upgraded_states(
     }
     Ok(())
 }
+
+/// Objects refreshed before a destroy ([`ResourceEngine::refresh_for_destroy`]), by address:
+/// the stored instance with the current object and private data, its row version kept. A
+/// null `state` means the object no longer exists: its row is removed, nothing is deleted.
+pub type Refreshed = HashMap<String, StoredInstance>;
 
 /// A stored resource instance: attributes plus what the provider protocol carries with them.
 #[derive(Debug, Clone)]
