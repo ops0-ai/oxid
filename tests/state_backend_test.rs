@@ -707,7 +707,51 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(ids, [op_c2.id.as_str()]);
 }
 
+/// `record_resource_results`: all rows in one write; a repeated address keeps its last.
+async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
+    use oxid::state::models::ResourceResult;
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let run = b.start_run(&ws, "apply", 2, "me").await.unwrap();
+    let result = |address: &str, status: &str, error: Option<&str>| ResourceResult {
+        address: address.into(),
+        action: "create".into(),
+        status: status.into(),
+        started_at: Some(chrono::Utc::now().to_rfc3339()),
+        completed_at: None,
+        error_message: error.map(str::to_string),
+        diff_json: Some(r#"{"a":1}"#.into()),
+    };
+    b.record_resource_results(
+        &run,
+        &[
+            result("x", "pending", None),
+            result("y", "succeeded", None),
+            result("x", "failed", Some("boom")),
+        ],
+    )
+    .await
+    .unwrap();
+    b.record_resource_results(&run, &[]).await.unwrap();
+    let rows = b
+        .query_raw(
+            "SELECT resource_address, status, error_message FROM run_resources \
+             ORDER BY resource_address",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["resource_address"], "x");
+    assert_eq!(rows[0]["status"], "failed");
+    assert_eq!(rows[0]["error_message"], "boom");
+    assert_eq!(rows[1]["status"], "succeeded");
+}
+
 // ─── SQLite ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sqlite_run_results() {
+    check_run_results(&sqlite().await, "ws").await;
+}
 
 #[tokio::test]
 async fn sqlite_commit_batch() {
@@ -1301,6 +1345,13 @@ mod pg {
     async fn pg_journal_and_holders() {
         let t = pg_or_skip!();
         check_journal_and_holders(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_run_results() {
+        let t = pg_or_skip!();
+        check_run_results(&t.query_backend().await, "ws").await;
         t.drop().await;
     }
 
