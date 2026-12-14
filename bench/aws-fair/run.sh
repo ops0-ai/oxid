@@ -8,6 +8,7 @@
 #        MODES="oxid oxidcold terraform tofu"
 #        COOL_STEP=30 COOL_ENGINE=120 COOL_ROUND=300   cool-downs in seconds
 #        SEED=<random>       order seed (logged; reuse it to replay an order)
+#        ORDER="m1 m2 ..."   fixed order for every round instead of the randomized square
 #        DESTROY_VARIANT=auto|default|norefresh|alternate
 #                            auto: alternate (odd rounds default destroy, even rounds
 #                            terraform/tofu -refresh=false) unless `oxid destroy` has --refresh
@@ -357,6 +358,10 @@ for ((blk = 0; blk < ROUNDS; blk += N)); do
     ORDERS+=("${row[*]}")
   done
 done
+# ORDER="m1 m2 ..." fixes the order of every round (e.g. to reverse an earlier round's order).
+if [ -n "${ORDER:-}" ]; then
+  for ((i = 0; i < ROUNDS; i++)); do ORDERS[i]=$ORDER; done
+fi
 
 # ---- run ----------------------------------------------------------------------------------
 PKG=$MIRROR/registry.terraform.io/hashicorp/aws
