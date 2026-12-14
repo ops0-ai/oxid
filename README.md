@@ -109,6 +109,7 @@ Other limits:
 
 - No registry service discovery or private registry auth
 - Integers past 64 bits are approximated
+- `oxid init` imports only Terraform's `default` workspace. For each other one, run `terraform workspace select <ws> && terraform state pull > <ws>.tfstate`, then `oxid workspace new <ws> && oxid import tfstate <ws>.tfstate`
 - macOS and Linux only
 
 PostgreSQL users with sensitive outputs must set `OXID_STATE_ENCRYPTION_KEY` before their first 0.5 apply.
@@ -394,7 +395,7 @@ renamed `name_2`, `name_3`, ... in every format.
 
 Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
 `workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
-`default` is empty).
+`default` is empty and has never run).
 
 ## PostgreSQL for Teams
 
