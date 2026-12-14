@@ -578,6 +578,22 @@ fn parse_json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).unwrap_or(serde_json::json!({}))
 }
 
+/// A journal row's planned object for JSONB, which cannot hold NUL characters: those of its
+/// unknown values (`UNKNOWN_SENTINEL`) are dropped. The row is only shown to people.
+fn journal_json(s: &str) -> serde_json::Value {
+    fn strip_nul(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) => s.retain(|c| c != '\0'),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip_nul),
+            serde_json::Value::Object(m) => m.values_mut().for_each(strip_nul),
+            _ => {}
+        }
+    }
+    let mut v = parse_json(s);
+    strip_nul(&mut v);
+    v
+}
+
 /// Read a JSONB column as a String (for model compatibility).
 fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -> String {
     row.try_get::<serde_json::Value, _>(col)
@@ -2167,7 +2183,7 @@ async fn insert_pending_op(conn: &mut sqlx::PgConnection, op: &PendingOp) -> Res
     .bind(&op.run_id)
     .bind(&op.address)
     .bind(&op.action)
-    .bind(op.planned_json.as_deref().map(parse_json))
+    .bind(op.planned_json.as_deref().map(journal_json))
     .bind(parse_ts(&op.created_at))
     .execute(conn)
     .await?;
