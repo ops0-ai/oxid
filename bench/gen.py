@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Generate a credential-free Terraform config with N resources.
 
-Usage: bench/gen.py [--no-indexed-refs] <N> <out_dir>
+Usage: bench/gen.py [--no-indexed-refs | --dense] <N> <out_dir>
 
 --no-indexed-refs: for_each groups use only each.key instead of referencing
   random_id.cntG[0].hex (oxid <= 0.4.4 rejects indexed references with
   "Missing resource instance key").
+
+--dense: four equal groups instead: random_id.a (count) and null_resource.b (count,
+  each instance referencing random_id.a[count.index]), random_id.c (for_each) and
+  null_resource.d (for_each, referencing random_id.c[each.key]). Every instance of b/d
+  needs one instance of a/c, which a per-resource dependency graph makes quadratic.
+  A good -target is null_resource.b[0].
 
 Shape (fractions of N, remainder goes to fan-out):
   40% chains of depth 10: random_id head -> 9 null_resource links, each
@@ -98,14 +104,30 @@ def generate(n, indexed_refs=True):
     return "\n".join(out), count
 
 
+def generate_dense(n):
+    """Return (hcl_text, resource_count) for --dense."""
+    q, keys = n // 4, ", ".join(f'"k{i}"' for i in range(n // 4))
+    out = [
+        HEADER,
+        f'resource "random_id" "a" {{\n  count       = {q}\n  byte_length = 4\n}}\n',
+        f'resource "null_resource" "b" {{\n  count = {q}\n'
+        f'  triggers = {{\n    a = random_id.a[count.index].id\n  }}\n}}\n',
+        f'resource "random_id" "c" {{\n  for_each    = toset([{keys}])\n  byte_length = 4\n}}\n',
+        f'resource "null_resource" "d" {{\n  for_each = toset([{keys}])\n'
+        f'  triggers = {{\n    c = random_id.c[each.key].id\n  }}\n}}\n',
+    ]
+    return "\n".join(out), 4 * q
+
+
 def main():
     args = sys.argv[1:]
     indexed_refs = "--no-indexed-refs" not in args
-    args = [a for a in args if a != "--no-indexed-refs"]
+    dense = "--dense" in args
+    args = [a for a in args if a not in ("--no-indexed-refs", "--dense")]
     if len(args) != 2:
-        sys.exit("usage: gen.py [--no-indexed-refs] <N> <out_dir>")
+        sys.exit("usage: gen.py [--no-indexed-refs | --dense] <N> <out_dir>")
     n = int(args[0])
-    text, count = generate(n, indexed_refs)
+    text, count = generate_dense(n) if dense else generate(n, indexed_refs)
     assert count == n, f"generated {count} resources, wanted {n}"
     os.makedirs(args[1], exist_ok=True)
     with open(os.path.join(args[1], "main.tf"), "w") as f:
