@@ -155,3 +155,49 @@ fn secrets_match_exactly_or_contained() {
     assert!(!reveals(&json!({"a": ["pw-0000", 4, null]}), &secrets));
     assert!(!reveals(&json!("abc"), &Secrets::new(&[]).unwrap()));
 }
+
+/// A provider may list a RequiresReplace path whose value did not change (the AWS provider
+/// lists `region` on a tags-only edit): as in Terraform, only changed paths force a replace.
+#[test]
+fn unchanged_requires_replace_paths_do_not_force_replacement() {
+    use oxid::executor::engine::{determine_action, replace_paths, ResourceAction};
+    use oxid::executor::unknown::unknown;
+    use serde_json::json;
+
+    let prior =
+        json!({"region": "us-east-1", "tags": {"a": "1"}, "rule": [{"port": 80}], "m": null});
+    let planned =
+        json!({"region": "us-east-1", "tags": {"a": "2"}, "rule": [{"port": 80}], "m": null});
+    let listed = [
+        "region".to_string(),
+        r#"rule[0]["port"]"#.to_string(),
+        r#"m["k"]"#.to_string(),
+    ];
+    let kept = replace_paths(Some(&prior), Some(&planned), &listed);
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(
+        determine_action(Some(&prior), Some(&planned), &kept),
+        ResourceAction::Update
+    );
+
+    // A changed path, one unknown until apply, or one missing on a side still replaces.
+    let mut changed = planned.clone();
+    changed["rule"][0]["port"] = json!(443);
+    changed["region"] = unknown();
+    changed["m"] = json!({"k": "v"});
+    let kept = replace_paths(Some(&prior), Some(&changed), &listed);
+    assert_eq!(kept, listed);
+    assert_eq!(
+        determine_action(Some(&prior), Some(&changed), &kept),
+        ResourceAction::Replace
+    );
+    // A path into a block unknown until apply is changed, as in OpenTofu.
+    let path = [r#"rule[0]["port"]"#.to_string()];
+    for prior in [json!({"rule": null}), json!({"rule": [{"port": null}]})] {
+        let planned = json!({"rule": unknown()});
+        assert_eq!(replace_paths(Some(&prior), Some(&planned), &path), path);
+    }
+    // A path this version cannot walk is kept, to be safe.
+    let odd = ["tags[?]".to_string(), "nope".to_string()];
+    assert_eq!(replace_paths(Some(&prior), Some(&planned), &odd), odd);
+}

@@ -2387,6 +2387,50 @@ resource "time_sleep" "s" { create_duration = "3s" }
     assert!(status.success());
 }
 
+/// An unchanged force-new attribute next to a changed in-place one plans an update, not a
+/// replacement; changing the force-new one replaces and marks only it.
+#[test]
+fn unchanged_force_new_attribute_does_not_force_replacement() {
+    let config = |duration: &str, trigger: &str| {
+        format!(
+            r#"
+terraform {{
+  required_providers {{
+    time = {{ source = "hashicorp/time", version = "0.13.1" }}
+  }}
+}}
+resource "time_sleep" "s" {{
+  create_duration = "{duration}"
+  triggers        = {{ k = "{trigger}" }}
+}}
+"#
+        )
+    };
+    let dir = project(&config("1s", "a"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+
+    std::fs::write(dir.path().join("main.tf"), config("2s", "a")).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("time_sleep.s will be updated in-place"),
+        "{plan}"
+    );
+    assert!(!plan.contains("forces replacement"), "{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(!apply.contains("Destroying"), "{apply}");
+
+    std::fs::write(dir.path().join("main.tf"), config("3s", "b")).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("must be replaced"), "{plan}");
+    // The map's marker is on its closing brace.
+    let marked: Vec<&str> = plan
+        .lines()
+        .filter(|l| l.contains("# forces replacement"))
+        .collect();
+    assert_eq!(marked, ["        } # forces replacement"], "{plan}");
+}
+
 // ─── Docs audit regressions ─────────────────────────────────────────────────
 
 /// `oxid` with `input` on stdin.

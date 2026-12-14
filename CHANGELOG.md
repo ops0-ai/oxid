@@ -7,6 +7,7 @@
 - **Linux: a run could die silently with SIGPIPE.** oxid set SIGPIPE to its default action (so `oxid graph | head` would end quietly), and on Linux a write to a provider's unix socket that the provider had already closed then killed oxid mid-run with no message. SIGPIPE is ignored again; a closed stdout still ends oxid quietly (exit status 141).
 - **`terraform.workspace`** evaluates to the selected workspace's name (`default`, or the one chosen with `workspace select`, `OXID_WORKSPACE` or `TF_WORKSPACE`). It was refused as unsupported. Thanks to @SulimanAbdulrazzaq (#9) and @so0k (#5).
 - **`oxid validate`** refuses what `plan` refuses without values: calls to unknown functions and references to undeclared variables, locals, resources and data sources. It reported such configurations as valid.
+- **Unnecessary destroy-and-recreate.** A resource was replaced whenever the provider listed any attribute as forcing replacement, even one whose value had not changed. The AWS provider lists `region` that way, so editing only the `tags` of an `aws_vpc_security_group_ingress_rule` or `_egress_rule` destroyed and re-created the rule. As in Terraform, only an attribute whose value changes (or is not known until apply) forces a replacement now, and only those are marked `# forces replacement` in the plan.
 
 ### Changed
 

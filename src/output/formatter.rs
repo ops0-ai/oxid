@@ -299,7 +299,11 @@ fn print_resource_change(change: &PlannedChange) {
                     _ => format_value_short(value),
                 };
                 if change.action == ResourceAction::Replace
-                    && change.requires_replace.iter().any(|k| k == key.as_str())
+                    // A nested path marks its top-level attribute, the one shown here.
+                    && change
+                        .requires_replace
+                        .iter()
+                        .any(|k| crate::executor::marks::path_steps(k).0 == key.as_str())
                 {
                     display_val.push_str(" # forces replacement");
                 }

@@ -1140,7 +1140,7 @@ impl ResourceEngine {
                         };
 
                         // Plan
-                        let plan_result = pm
+                        let mut plan_result = pm
                             .plan_resource(
                                 provider_source,
                                 resource_type,
@@ -1153,6 +1153,11 @@ impl ResourceEngine {
                             .with_context(|| {
                                 format!("{}: provider failed to plan the change", address)
                             })?;
+                        plan_result.requires_replace = replace_paths(
+                            prior_state.as_ref(),
+                            plan_result.planned_state.as_ref(),
+                            &plan_result.requires_replace,
+                        );
 
                         // An approved replacement stays one, as in OpenTofu, which plans the new
                         // object as a create and keeps the approved action: a force-new value
@@ -2266,6 +2271,11 @@ impl NodePlanner {
                     )
                     .await
                     .with_context(|| format!("{}: provider failed to plan the change", address))?;
+                plan_result.requires_replace = replace_paths(
+                    prior_state.as_ref(),
+                    plan_result.planned_state.as_ref(),
+                    &plan_result.requires_replace,
+                );
 
                 let action = if self.destroy {
                     ResourceAction::Delete
@@ -4346,6 +4356,54 @@ fn check_approved(
          applied; something changed since the plan (another run, or the infrastructure). \
          Re-run apply to review the new plan."
     )
+}
+
+/// The provider's RequiresReplace paths whose value differs between prior and planned (an
+/// unknown counts as changed): providers may list unchanged ones (the AWS provider lists
+/// `region` on a tags-only edit), and OpenTofu's plan() replaces only for changed ones.
+/// A path missing on one side counts as null there; one missing on both (inside a null block)
+/// is dropped, where OpenTofu reports an invalid plan; one this version cannot walk (a set
+/// element, an unknown attribute) is kept.
+pub fn replace_paths(
+    prior: Option<&serde_json::Value>,
+    planned: Option<&serde_json::Value>,
+    requires_replace: &[String],
+) -> Vec<String> {
+    use super::unknown::contains_unknown;
+    let (Some(prior), Some(planned)) = (prior, planned) else {
+        return requires_replace.to_vec();
+    };
+    fn at<'v>(
+        v: &'v serde_json::Value,
+        steps: &[serde_json::Value],
+    ) -> Option<&'v serde_json::Value> {
+        steps.iter().try_fold(v, |v, s| match s {
+            // Anything inside an unknown is unknown.
+            _ if super::unknown::is_unknown(v) => Some(v),
+            serde_json::Value::String(k) => v.get(k.as_str()),
+            n => n.as_u64().and_then(|i| v.get(i as usize)),
+        })
+    }
+    requires_replace
+        .iter()
+        .filter(|path| {
+            let (top, steps) = super::marks::path_steps(path);
+            let Some(mut steps) = steps else {
+                return true;
+            };
+            steps.insert(0, serde_json::Value::String(top.to_string()));
+            match (at(prior, &steps), at(planned, &steps)) {
+                // Inside a null block or a missing element on both sides; an unknown attribute
+                // name is kept, to be safe.
+                (None, None) => prior.get(top).is_none() && planned.get(top).is_none(),
+                (old, new) => {
+                    let new = new.unwrap_or(&serde_json::Value::Null);
+                    contains_unknown(new) || old.unwrap_or(&serde_json::Value::Null) != new
+                }
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// Determine what action to take based on prior and planned state.
