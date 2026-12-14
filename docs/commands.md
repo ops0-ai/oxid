@@ -1,0 +1,250 @@
+# Commands and features
+
+Every command, plus the features beyond Terraform. Full reference at [oxid.sh/docs](https://oxid.sh/docs).
+
+### Key Features
+
+The example output below comes from a small configuration of `null`, `random` and `time`
+resources.
+
+#### Blast Radius Analysis
+
+See which resources depend on one before you change it:
+
+```bash
+$ oxid blast-radius random_pet.vpc
+
+💥  Blast radius for random_pet.vpc
+
+  Severity: MEDIUM  (5 resources, 3 levels deep)
+
+  Types: 1 null_resource, 1 output, 2 random_id, 1 time_static
+
+  ▸ Depth 1 — direct dependent (3 resources):
+    ~ pet (output)
+    ~ random_id.subnet[0]
+    ~ random_id.subnet[1]
+
+  ▸ Depth 2 — transitive dependent (1 resources):
+    ~ null_resource.cluster
+
+  ▸ Depth 3 — transitive dependent (1 resources):
+    ~ time_static.created
+
+  ⚠ Changing random_pet.vpc may affect 5 other resource(s) across 3 level(s).
+```
+
+`--reverse` shows upstream dependencies instead:
+
+```bash
+$ oxid blast-radius time_static.created --reverse
+
+🔍  Dependencies of time_static.created
+
+  4 upstream dependencies, 3 levels deep
+  ...
+```
+
+It also takes a resource type (`oxid blast-radius random_id`), `--state` to show only
+resources that exist in state, and `--plan` to run it for each resource the current plan
+changes.
+
+#### Resource Change History
+
+Every change Oxid makes to a resource is recorded. Creates and updates keep the attributes
+after the change. A replace is recorded as two entries: a `replace-destroy` (shown as
+`-/+ replace`) and a `replace-create` with the new object (shown as `+  replace`). Deletes,
+imports and syncs are recorded too, and `state mv` carries a resource's history to its new
+address. Sensitive values are stored and shown as `(sensitive value)`, as in `state show`.
+
+```bash
+$ oxid history time_sleep.wait
+
+📋  Change history for time_sleep.wait
+
+  2026-12-13T19:28:36.948055+00:00 ~  update (6m ago)
+    id: 2026-12-13T19:26:33Z
+
+  2026-12-13T19:26:46.730405+00:00 ~  update (8m ago)
+    id: 2026-12-13T19:26:33Z
+
+  2026-12-13T19:26:33.964392+00:00 ~  update (8m ago)
+    id: 2026-12-13T19:26:33Z
+
+  2026-12-13T19:26:33.913136+00:00 +  create (8m ago)
+    id: 2026-12-13T19:26:33Z
+
+
+  4 entries shown (use -n 50 for more)
+```
+
+For resources that have them, it also prints `tags` and common sizing attributes
+(`instance_type`, `cidr_block`, `desired_size`, ...) and the tag and size changes between
+entries. `-n` sets how many entries to show and `--json` prints the full records (sensitive
+values masked).
+
+Query history with SQL:
+
+```sql
+oxid query "SELECT address, action, captured_at FROM resource_history ORDER BY captured_at DESC"
+```
+
+#### Structured JSON Logging
+
+Write structured logs for Datadog, Splunk, ELK, or OpenTelemetry:
+
+```bash
+oxid apply --log-file ./oxid.log
+```
+
+Each line is one JSON event. A `resource.apply.complete` event carries the address, type,
+resource ID, action and provider; the `apply.summary` event carries the counts and elapsed time:
+
+```json
+{"timestamp":"2026-12-13T19:26:46.730509Z","level":"INFO","fields":{"message":"Resource applied successfully","event":"resource.apply.complete","address":"time_sleep.wait","resource_type":"time_sleep","resource_id":"2026-12-13T19:26:33Z","provider":"hashicorp/time","action":"update","workspace":"ec509a73-0c3a-4aa8-b8e3-9b71e3ff73fd"},"target":"oxid::executor::engine"}
+{"timestamp":"2026-12-13T19:26:46.730552Z","level":"INFO","fields":{"message":"Apply complete","event":"apply.summary","added":0,"changed":1,"destroyed":0,"failed":0,"skipped":0,"elapsed_secs":0},"target":"oxid::executor::engine"}
+```
+
+#### Terraform/OpenTofu Log Bridge
+
+Already using Terraform or OpenTofu? Pipe their JSON output through `oxid watch` to get structured logs without changing your workflow:
+
+```bash
+terraform apply -auto-approve -json | oxid watch --log-file ./tf.log
+tofu apply -auto-approve -json | oxid watch --log-file ./tf.log
+```
+
+#### SQL-Queryable State
+
+```sql
+-- Find all t3.micro instances
+oxid query "SELECT address FROM resources WHERE attributes_json->>'instance_type' = 't3.micro'"
+
+-- Resources with an empty tags map
+oxid query "SELECT address FROM resources WHERE attributes_json->'tags' = '{}'"
+
+-- Count by resource type
+oxid query "SELECT resource_type, COUNT(*) FROM resources GROUP BY resource_type"
+```
+
+Columns keep their `SELECT` order, and `WITH ... SELECT` works. Results are JSON values: numbers (PostgreSQL `numeric` as the nearest floating-point number
+unless it is an integer), binary columns (`bytea`, SQLite blobs) as lowercase hex, timestamps as
+text. A PostgreSQL column of a type oxid cannot show is an error; cast it (`col::text`).
+
+#### Smart Apply
+
+Every resource is refreshed and planned, but only resources whose plan has changes are sent
+to the provider to apply. Unchanged resources get a `Refreshing state...` line but no apply
+call and no apply line. The end of an apply where one of seven resources changed (the
+`[7/7]` counter counts every resource in the plan):
+
+```
+...
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+time_sleep.wait: Updating...
+time_sleep.wait: Update complete after 0s [7/7] [id=2026-12-13T19:26:33Z]
+
+Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
+```
+
+### All Commands
+
+```bash
+oxid init                              # download providers, create state, import existing state
+oxid init -upgrade                     # allow provider versions other than the locked ones
+oxid plan                              # preview changes
+oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: changes
+oxid plan -out=tfplan                  # save the plan to inspect (apply cannot use it)
+oxid show tfplan                       # show a saved plan
+oxid apply                             # apply changes (exit 1 if you decline)
+oxid destroy                           # tear down infrastructure
+oxid state list                        # list managed resources
+oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
+oxid state show <address>              # show resource details
+oxid state rm <address>                # forget a resource without destroying it
+oxid state mv <from> <to>              # move a resource to a new address
+oxid state unlock <address>            # release a lock left by a crashed run
+oxid state unlock --run <id>           # release every lock of a run (`oxid query "SELECT id, status, holder FROM runs"`)
+oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
+oxid state pending clear <address>     # forget a journaled create that never happened
+oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
+oxid import tfstate [path]             # import a .tfstate file or the configured backend
+oxid import resource <address> <id>    # import one existing resource by its provider ID
+oxid query "SQL"                       # query state with SQL (--format table|json|csv; raw values)
+oxid blast-radius <resource>           # downstream impact analysis
+oxid blast-radius <resource> --reverse # upstream dependency chain
+oxid blast-radius --plan               # blast radius for planned changes
+oxid history <resource>                # resource change audit trail
+oxid drift                             # detect drift (exit 2 when found)
+oxid sync                              # sync from an S3 Terraform backend or a local .tfstate
+oxid output --json                     # show outputs (Terraform-compatible)
+oxid watch                             # watch Terraform/OpenTofu JSON output
+oxid graph                             # dependency graph (DOT format)
+oxid providers                         # required providers, source and locked version
+oxid workspace new|select|list|delete  # workspaces; the selected one applies to other commands
+                                       # (`new` switches to it; `delete -force` if it has resources)
+oxid validate                          # validate configuration
+```
+
+Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`,
+`-lock-timeout=30s`, `-input=false`.
+The global options `-c`, `-w`, `-p`/`-parallelism=N`, `-lock-timeout=<duration>` (retry a held lock
+that long; default `0s`, fail at once) and `-input=false` (never prompt: `apply` and `destroy` then
+need `-auto-approve`) go before or after the subcommand.
+
+The workspace a command uses is, in order: `OXID_WORKSPACE`, `TF_WORKSPACE` (both for one process,
+checked like `workspace select`, which refuses while either is set), the one `oxid workspace
+select` wrote to `.oxid/.workspace`, then `default`.
+
+#### Locks and crashes
+
+Runs lock the resources they change, held by `user@hostname pid=N host=<host id> id=<random>`
+(plus `agent=` with `OXID_AGENT_ID`) and renewed every 2.5 minutes. A lock whose holder is a dead
+process on the same host is released by the next command there, with a warning, and that run is
+marked `crashed`; locks held from other hosts expire 10 minutes after their last renewal.
+`oxid state unlock --run <id>` releases all of a run's locks.
+
+Before a create or delete is sent to a provider, a `pending_ops` row records it; saving the result
+removes it in the same transaction. If oxid is killed in between, the next `plan`/`apply`/`destroy`
+lists the address ("it may exist in reality but is not in state"), and `apply` will not create it
+again until you `oxid import resource <address> <id>` it or run `oxid state pending clear
+<address>`.
+
+If saving state fails mid-apply, the run starts nothing new, lets what is running finish, writes
+the objects it could not save to `.oxid/errored-<run_id>.json` (mode 0600), releases its locks and
+exits 1 (after Ctrl-C or lost locks it exits as those do, still printing the error). Fix the
+cause and run `oxid state recover .oxid/errored-<run_id>.json`, which writes over a row only if
+it is still at `expected_version`. The file is JSON:
+
+```jsonc
+{
+  "format_version": 1,
+  "oxid_version": "0.5.0",
+  "run_id": "…", "workspace": "default", "workspace_id": "…",
+  "error": "the first state write that failed",
+  "objects": [{
+    "address": "aws_s3_bucket.logs",
+    "write": "upsert",            // upsert: save as below; delete: remove the row; none: no row change
+    "action": "create",           // the history action
+    "resource_type": "aws_s3_bucket", "resource_name": "logs", "provider_source": "hashicorp/aws",
+    "index_key": null, "status": "created",   // or "tainted"
+    "attributes": { "id": "…" }, "sensitive_attrs": [], "schema_version": 0,
+    "private": "<base64>",
+    "expected_version": 12,       // the row version the write was checked against (null: no row)
+    "old_object": null,           // a create_before_destroy's old object, still to destroy
+    "error": "why it was not saved"
+  }]
+}
+```
+
+A provider error that comes with a new object (a create that failed half way) keeps the object
+in state as `tainted`; the next plan replaces it.
+
+`oxid query` returns what is stored, unmasked: `resources.attributes_json` holds sensitive
+values in plain text, as Terraform state does. Columns sharing a name are kept, the later ones
+renamed `name_2`, `name_3`, ... in every format.
+
+Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
+`workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
+`default` is empty and has never run).

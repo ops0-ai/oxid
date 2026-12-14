@@ -1,0 +1,69 @@
+# PostgreSQL for teams
+
+Shared state in PostgreSQL.
+
+### PostgreSQL for Teams
+
+```bash
+export OXID_DATABASE_URL="postgres://user:pass@host:5432/dbname"
+oxid init   # tables created automatically
+```
+
+Tables go in the `public` schema unless `OXID_DATABASE_SCHEMA` names another, so several states
+can share one database.
+
+Sensitive outputs are stored encrypted with pgcrypto (`pgp_sym_encrypt`, AES-256) under the
+passphrase in `OXID_STATE_ENCRYPTION_KEY`. Set it to a long random secret (e.g.
+`openssl rand -hex 32`), the same for everyone who applies to this state, and keep it out of the
+database URL. Without it, an apply that has a sensitive output fails at the end (its resources
+are saved) and the output is not stored; oxid never stores one in clear text on PostgreSQL. The
+key is sent to the database server with each statement that encrypts or decrypts, so whoever can
+read the server's statement logs can see it. If the database does not have pgcrypto yet, oxid
+creates it in `public` (run `CREATE EXTENSION pgcrypto WITH SCHEMA public` yourself if oxid's
+user may not); if it already exists in another schema, oxid uses it there.
+Outputs that earlier versions encrypted with a key derived from `OXID_DATABASE_URL` still read, and are
+re-encrypted with the new key when next written.
+
+Only outputs are encrypted. Resource attributes (`attributes_json`, including values the provider
+marks sensitive such as passwords) are stored as plain JSON on both backends, as in Terraform
+state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensitive outputs are
+plain text too.
+
+`oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction, with a
+statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`; the timeout is reliably
+enforced only with the login setup below, since under `SET ROLE` a query that switches back to
+oxid's user can lift it). `OXID_QUERY_DATABASE_URL` must not log in as oxid's own user. On PostgreSQL it runs only as its
+own role, which can read oxid's tables and nothing else: create it once per schema. The strong setup gives the role a
+login, so a query runs with no way back to oxid's own database user:
+
+```bash
+OXID_QUERY_ROLE_PASSWORD='...' oxid state setup-query-role
+export OXID_QUERY_DATABASE_URL='postgres://oxid_query_<database>_<schema>:...@host:5432/dbname'
+```
+
+`setup-query-role` creates `oxid_query_<database>_<schema>` (lowercase, other characters as `_`, e.g.
+`oxid_query_infra_public`) with `USAGE` on the schema and `SELECT` on oxid's tables in it (not
+on other tables in the schema), and lets oxid's user switch to it. With
+`OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
+`ALTER ROLE` statement: if your server logs DDL (`log_statement`), set it with your own tools
+instead.
+
+Without a password the role is `NOLOGIN` and `oxid query` switches to it with `SET ROLE`. That
+is weaker: a query can switch back to oxid's user through functions that run SQL text, and
+although oxid refuses the results when that happens, the query has already run. Without the
+role at all, `oxid query` refuses to run on PostgreSQL: oxid's own user can read other schemas
+and server catalogs. A name-based denylist of server functions (`pg_terminate_backend`,
+`pg_read_file`, `pg_create_physical_replication_slot`, `pg_stat_reset`, `set_config`, ...) is
+applied in every case as a backstop. For any database other people can query through oxid, use
+the login setup. The SQL, if you prefer to run it yourself:
+
+```sql
+CREATE ROLE oxid_query_<database>_<schema> LOGIN PASSWORD '...';   -- or NOLOGIN
+GRANT oxid_query_<database>_<schema> TO <oxid user>;
+GRANT USAGE ON SCHEMA <schema> TO oxid_query_<database>_<schema>;
+GRANT SELECT ON <schema>.resources, <schema>.workspaces, ... TO oxid_query_<database>_<schema>;
+```
+
+Re-run it after upgrading oxid, so tables added by new versions are readable. Set
+`OXID_QUERY_ROLE_PASSWORD` again when you do: a re-run without it turns the role back to
+`NOLOGIN`.
