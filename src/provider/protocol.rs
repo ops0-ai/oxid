@@ -1351,20 +1351,23 @@ fn dynamic_to_json_v5(dv: &super::tfplugin5::DynamicValue) -> Result<serde_json:
     }
 }
 
+/// A path as `attr["key"][0]["nested"]`, the form `executor::marks::path_steps` reads.
 fn attribute_path_to_string_v5(path: &super::tfplugin5::AttributePath) -> String {
     path.steps
         .iter()
-        .map(|step| {
+        .enumerate()
+        .map(|(i, step)| {
             use super::tfplugin5::attribute_path::step::Selector;
             match &step.selector {
-                Some(Selector::AttributeName(name)) => name.clone(),
-                Some(Selector::ElementKeyString(key)) => format!("[{}]", key),
+                Some(Selector::AttributeName(name)) if i == 0 => name.clone(),
+                Some(Selector::AttributeName(key) | Selector::ElementKeyString(key)) => {
+                    format!("[{}]", serde_json::Value::from(key.as_str()))
+                }
                 Some(Selector::ElementKeyInt(idx)) => format!("[{}]", idx),
-                None => "?".to_string(),
+                None => "[?]".to_string(),
             }
         })
-        .collect::<Vec<_>>()
-        .join(".")
+        .collect()
 }
 
 fn check_diagnostics_v5(diagnostics: &[super::tfplugin5::Diagnostic]) -> Result<()> {
@@ -1413,20 +1416,23 @@ fn dynamic_to_json_v6(dv: &super::tfplugin6::DynamicValue) -> Result<serde_json:
     }
 }
 
+/// A path as `attr["key"][0]["nested"]`, the form `executor::marks::path_steps` reads.
 fn attribute_path_to_string_v6(path: &super::tfplugin6::AttributePath) -> String {
     path.steps
         .iter()
-        .map(|step| {
+        .enumerate()
+        .map(|(i, step)| {
             use super::tfplugin6::attribute_path::step::Selector;
             match &step.selector {
-                Some(Selector::AttributeName(name)) => name.clone(),
-                Some(Selector::ElementKeyString(key)) => format!("[{}]", key),
+                Some(Selector::AttributeName(name)) if i == 0 => name.clone(),
+                Some(Selector::AttributeName(key) | Selector::ElementKeyString(key)) => {
+                    format!("[{}]", serde_json::Value::from(key.as_str()))
+                }
                 Some(Selector::ElementKeyInt(idx)) => format!("[{}]", idx),
-                None => "?".to_string(),
+                None => "[?]".to_string(),
             }
         })
-        .collect::<Vec<_>>()
-        .join(".")
+        .collect()
 }
 
 fn check_diagnostics_v6(diagnostics: &[super::tfplugin6::Diagnostic]) -> Result<()> {
@@ -1565,4 +1571,32 @@ fn block_to_json_v6(block: &super::tfplugin6::schema::Block) -> serde_json::Valu
             })
         }).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tfplugin5::{attribute_path::step::Selector, attribute_path::Step};
+
+    #[test]
+    fn attribute_paths_read_back_as_mark_paths() {
+        let path = super::super::tfplugin5::AttributePath {
+            steps: [
+                Selector::AttributeName("rule".into()),
+                Selector::ElementKeyInt(0),
+                Selector::AttributeName("ports".into()),
+                Selector::ElementKeyString("a\"]b".into()),
+            ]
+            .into_iter()
+            .map(|s| Step { selector: Some(s) })
+            .collect(),
+        };
+        let s = super::attribute_path_to_string_v5(&path);
+        assert_eq!(s, r#"rule[0]["ports"]["a\"]b"]"#);
+        let (top, steps) = crate::executor::marks::path_steps(&s);
+        assert_eq!(top, "rule");
+        assert_eq!(
+            serde_json::Value::from(steps.unwrap()),
+            serde_json::json!([0, "ports", "a\"]b"])
+        );
+    }
 }
