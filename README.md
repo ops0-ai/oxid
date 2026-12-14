@@ -76,6 +76,20 @@ The provider here (`null_resource` chains from `bench/gen.py`) makes no network 
 
 `-target=b[0]` plans only `a[0]` where Terraform and OpenTofu plan every instance of `a`, so part of the `-target` gap is doing less work.
 
+**Against a real cloud: 50 SSM parameters in AWS Frankfurt (eu-central-1)**
+
+Range over three runs (OpenTofu: two; its third `init` hung downloading the provider). Uses [`bench/aws`](bench/aws/main.tf): `BENCH_SRC=bench/aws bench/run.sh 50 oxid terraform tofu`.
+
+| step | Oxid | Terraform | OpenTofu |
+|---|---:|---:|---:|
+| init | 0.53–0.56s | 1.17–1.27s | 0.35s |
+| first apply | 10.3–30.6s | 12.2–14.2s | 9.4–13.4s |
+| no-op plan | 4.67–4.83s | 5.44–5.62s | 5.79–5.85s |
+| no-op plan, refresh off | 1.14–1.26s | 2.14–2.31s | 2.09–2.22s |
+| destroy | 3.0–14.4s | 12.2–19.8s | 13.4–31.2s |
+
+Here AWS's own API time dominates: apply and destroy wait for AWS to confirm each change, and the three engines overlap from run to run (Oxid's 30.6s apply came from a run where individual creates took 1–5s each). Oxid's no-op plans stay ahead because their engine-side work is smaller. Expect a real-cloud speed-up mainly on plans and large states, not on single slow resources.
+
 ## State as a database
 
 One row per resource instead of one JSON file. Terraform and OpenTofu keep a workspace's state as one document behind one lock. Oxid keeps it in SQLite locally or PostgreSQL for teams, with a version on every row.

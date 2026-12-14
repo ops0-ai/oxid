@@ -6,6 +6,8 @@
 #        BENCH_WORK     scratch dir (default: mktemp -d)
 #        TF_PLUGIN_CACHE_DIR  shared tf/tofu plugin cache
 #        BENCH_GEN_FLAGS extra bench/gen.py flags (e.g. --no-indexed-refs)
+#        BENCH_SRC      use this config dir instead of bench/gen.py; <size> is passed as
+#                       TF_VAR_n (e.g. bench/aws: real SSM parameters in eu-central-1)
 #        BENCH_TAG      suffix for the results file name
 #        BENCH_SKIP_DESTROY=1  leave out the destroy step (e.g. where policy forbids running it)
 #        BENCH_TARGET   also time a no-op `plan -target=<address>` (e.g. with --dense:
@@ -80,7 +82,12 @@ version_of() {
   esac
 }
 
-python3 "$REPO/bench/gen.py" ${BENCH_GEN_FLAGS:-} "$SIZE" "$WORK/src" >/dev/null || exit 1
+if [ -n "${BENCH_SRC:-}" ]; then
+  mkdir -p "$WORK/src" && cp -R "$BENCH_SRC"/. "$WORK/src/" || exit 1
+  export TF_VAR_n=$SIZE
+else
+  python3 "$REPO/bench/gen.py" ${BENCH_GEN_FLAGS:-} "$SIZE" "$WORK/src" >/dev/null || exit 1
+fi
 
 for e in $ENGINES; do
   b=$(bin_for "$e")
@@ -133,7 +140,8 @@ OUT="$REPO/bench/results/$DATE-$SIZE${BENCH_TAG:+-$BENCH_TAG}.md"
   echo "- Machine: $(sysctl -n hw.model 2>/dev/null || uname -m), $(sysctl -n hw.ncpu 2>/dev/null || nproc) CPUs, $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GB RAM, $(uname -sr)"
   for e in $ENGINES; do echo "- $e: $(version_of "$e")"; done
   echo "- Parallelism: defaults (terraform/tofu 10, oxid \`--parallelism\` 10)"
-  echo "- Config: \`bench/gen.py ${BENCH_GEN_FLAGS:+$BENCH_GEN_FLAGS }$SIZE\` (null/random/time only; chains of depth 10, fan-out, count, for_each)"
+  if [ -n "${BENCH_SRC:-}" ]; then echo "- Config: \`$BENCH_SRC\` with n=$SIZE"
+  else echo "- Config: \`bench/gen.py ${BENCH_GEN_FLAGS:+$BENCH_GEN_FLAGS }$SIZE\` (null/random/time only; chains of depth 10, fan-out, count, for_each)"; fi
   echo "- Provider downloads happen in an untimed warm-up; each step is a single wall-clock run."
   echo
   printf "| step |"; for e in $ENGINES; do printf " %s |" "$e"; done; echo
