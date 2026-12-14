@@ -73,7 +73,7 @@ rmpv = "1"
 futures = "0.3"
 flate2 = "1"
 tar = "0.4"
-zip = "2"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 # AWS SDK for S3 backend state import (optional)
 aws-sdk-s3 = { version = "1", optional = true }

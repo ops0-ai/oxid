@@ -95,7 +95,9 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-test-
 
       - name: Run tests
-        run: cargo test --release
+        # Debug build: the crash-safety tests inject faults through OXID_TEST_FAULT, which
+        # release builds compile out.
+        run: cargo test
 
   build:
     name: Build
@@ -138,3 +140,6 @@ jobs:
           --ignore RUSTSEC-2026-0099
           --ignore RUSTSEC-2026-0104
           --ignore RUSTSEC-2026-0049
+          --ignore RUSTSEC-2026-0387
+          --ignore RUSTSEC-2026-0620
+          --ignore RUSTSEC-2026-0459

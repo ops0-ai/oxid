@@ -578,7 +578,7 @@ pub fn h1_hash(archive: &[u8]) -> Result<String> {
     let mut files = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.to_string();
         let mut hasher = Sha256::new();
         std::io::copy(&mut entry, &mut hasher)
             .with_context(|| format!("Failed to read {}", name))?;
@@ -749,7 +749,7 @@ pub fn extract_provider_archive(archive: &[u8], dest_dir: &Path) -> Result<PathB
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.to_string();
         let unsafe_name = !entry.is_file()
             || name.is_empty()
             || name == "."
