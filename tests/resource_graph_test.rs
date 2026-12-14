@@ -145,6 +145,32 @@ resource "a_b" "missing"   {{ v = a_b.n[7].id }}
     assert_eq!(deps(&g, &n, "a_b.shadowed[\"x\"]"), all_k);
 }
 
+/// An instance referring to a sibling instance is a cycle for the resource, as before (and as
+/// destroy sees it): refused at plan, not created and then impossible to destroy.
+#[test]
+fn reference_to_a_sibling_instance_is_a_cycle() {
+    let ws = parse_hcl(
+        r#"resource "a_b" "n" {
+  count = 2
+  v     = count.index == 0 ? "" : a_b.n[0].id
+}"#,
+        Path::new("test.tf"),
+    )
+    .unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let pm = build_provider_map(&ws);
+    for (destroy, built) in [
+        (false, build_resource_dag(&ws, &pm, &vars)),
+        (true, build_destroy_dag(&ws, &pm, &vars)),
+    ] {
+        let e = built.map(|_| ()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("Circular"),
+            "destroy={destroy}: {e:#}"
+        );
+    }
+}
+
 #[test]
 fn destroy_graph_keeps_resource_level_edges() {
     let src = format!(

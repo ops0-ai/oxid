@@ -192,7 +192,11 @@ resource "null_resource" "n" {{ count = 30 }}
     let saved = state_addresses(dir.path());
     assert!(saved.contains(&"null_resource.n[5]".to_string()), "{out}");
     assert_eq!(count(dir.path(), "resource_history") as usize, saved.len());
-    assert_eq!(count(dir.path(), "pending_ops"), 0);
+    // A journal row committed in the failed batch is answered as failed, so its operation
+    // never ran: the row stays (shown next run), but never for an object that was saved.
+    for p in query(dir.path(), "SELECT address FROM pending_ops") {
+        assert!(!saved.contains(&p["address"].as_str().unwrap().to_string()));
+    }
     let errored: Vec<_> = std::fs::read_dir(dir.path().join(".oxid"))
         .unwrap()
         .flatten()

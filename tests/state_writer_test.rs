@@ -20,9 +20,10 @@ async fn check_writer(b: Arc<dyn StateBackend>) {
     let rows: Vec<ResourceState> = (0..N)
         .map(|i| ResourceState::new(&ws, "t", "n", &format!("t.n[{i}]")))
         .collect();
-    // On a current-thread runtime all 40 are queued before the writer task first runs, so
-    // they go in one batch; one expects a row that is not there (stale), which fails that
-    // batch in the database and so exercises the rollback and the one-at-a-time retry.
+    // On a current-thread runtime the first 32 (join_all polls that many before yielding)
+    // are queued before the writer task first runs, so they go in one batch; one of them
+    // expects a row that is not there (stale), which fails that batch in the database and so
+    // exercises the rollback and the one-at-a-time retry.
     let saves = rows.iter().enumerate().map(|(i, r)| {
         let writer = writer.clone();
         async move {

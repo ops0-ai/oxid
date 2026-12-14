@@ -298,10 +298,13 @@ fn build_dag(
         for ref_address in &refs {
             for &to_idx in &to_indices {
                 let at = graph[to_idx].index().cloned();
+                // A reference to its own resource links every instance (a cycle, as for
+                // destroy), never one sibling.
+                let own = ref_address.split('[').next() == Some(base_address.as_str());
                 let from_indices = resolve_ref_indices(
                     ref_address,
                     at.as_ref(),
-                    !destroy,
+                    !destroy && !own,
                     &node_map,
                     &base_to_indices,
                 );

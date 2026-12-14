@@ -18,6 +18,7 @@
 # Steps are run once each (they are stateful); results go to
 # bench/results/<date>-<size>.md.
 set -u
+set -f # commands are built as words: a -target like x[0] must not glob
 
 [ $# -ge 1 ] || { echo "usage: $0 <size> [oxid] [terraform] [tofu]" >&2; exit 2; }
 SIZE=$1; shift

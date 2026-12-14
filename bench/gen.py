@@ -127,6 +127,8 @@ def main():
     if len(args) != 2:
         sys.exit("usage: gen.py [--no-indexed-refs | --dense] <N> <out_dir>")
     n = int(args[0])
+    if dense and (n % 4 or not indexed_refs):
+        sys.exit("--dense needs N divisible by 4 and no --no-indexed-refs")
     text, count = generate_dense(n) if dense else generate(n, indexed_refs)
     assert count == n, f"generated {count} resources, wanted {n}"
     os.makedirs(args[1], exist_ok=True)
