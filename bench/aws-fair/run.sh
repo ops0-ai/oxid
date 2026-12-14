@@ -21,6 +21,7 @@
 #        SWEEP_WAIT=300      seconds to wait for the tagging API to drop deleted resources
 #        ALLOW_CONFIG_COST=1 run even though AWS Config records (and bills) resource changes
 #        ALLOW_SHORT_CREDS=1 run with session credentials that expire within ROUNDS hours
+#        PARALLELISM=10      -parallelism for every engine and step (same value for all)
 #        STEP_TIMEOUT=2400   seconds before an engine command is killed (step marked fail)
 # Results: bench/results/<date>-aws-fair-<size>.md
 set -u
@@ -43,6 +44,7 @@ MIRROR=${BENCH_MIRROR:-$HOME/.cache/oxid-bench/plugin-cache}
 WORK=${BENCH_WORK:-$(mktemp -d -t oxid-aws-fair)}
 REGION=eu-central-1
 STEPS="init apply plan plan_norefresh change destroy"
+PARALLELISM=${PARALLELISM:-10}
 
 die() {
   printf '\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n!!! %s\n!!! work dir: %s\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n' "$*" "$WORK" >&2
@@ -139,19 +141,20 @@ args_for() {
     [ "$4" = 1 ] && v="-v "
     case $2 in
       init) echo "${v}init" ;;
-      apply | change) echo "${v}apply --auto-approve --parallelism 10" ;;
-      plan) echo "${v}plan --parallelism 10" ;;
-      plan_norefresh) echo "${v}plan --refresh=false --parallelism 10" ;;
-      destroy) echo "${v}destroy --auto-approve --parallelism 10" ;;
+      apply | change) echo "${v}apply --auto-approve --parallelism $PARALLELISM" ;;
+      plan) echo "${v}plan --parallelism $PARALLELISM" ;;
+      plan_norefresh) echo "${v}plan --refresh=false --parallelism $PARALLELISM" ;;
+      destroy) if [ "$3" = 1 ]; then echo "${v}destroy --auto-approve --parallelism $PARALLELISM --refresh=false"
+               else echo "${v}destroy --auto-approve --parallelism $PARALLELISM"; fi ;;
     esac
   else
     case $2 in
       init) echo "init -input=false -no-color" ;;
-      apply | change) echo "apply -auto-approve -input=false -no-color -parallelism=10" ;;
-      plan) echo "plan -input=false -no-color -parallelism=10" ;;
-      plan_norefresh) echo "plan -input=false -no-color -parallelism=10 -refresh=false" ;;
-      destroy) if [ "$3" = 1 ]; then echo "destroy -auto-approve -input=false -no-color -parallelism=10 -refresh=false"
-               else echo "destroy -auto-approve -input=false -no-color -parallelism=10"; fi ;;
+      apply | change) echo "apply -auto-approve -input=false -no-color -parallelism=$PARALLELISM" ;;
+      plan) echo "plan -input=false -no-color -parallelism=$PARALLELISM" ;;
+      plan_norefresh) echo "plan -input=false -no-color -parallelism=$PARALLELISM -refresh=false" ;;
+      destroy) if [ "$3" = 1 ]; then echo "destroy -auto-approve -input=false -no-color -parallelism=$PARALLELISM -refresh=false"
+               else echo "destroy -auto-approve -input=false -no-color -parallelism=$PARALLELISM"; fi ;;
     esac
   fi
 }
@@ -195,7 +198,7 @@ preflight() {
   if [ -n "$rec" ] && [ "${ALLOW_CONFIG_COST:-0}" != 1 ]; then
     die "AWS Config is recording in $REGION ($rec): each resource change is a billed configuration item (about \$7 for 4 small rounds, \$18 for 2 large). Set ALLOW_CONFIG_COST=1 to accept"
   fi
-  echo "- AWS account: $acct, region $REGION; before the run: $vpcs VPCs (quota ${vq%.*}), $igws internet gateways (quota ${iq%.*})"
+  echo "- AWS account: ****${acct: -4} (masked), region $REGION; before the run: $vpcs VPCs (quota ${vq%.*}), $igws internet gateways (quota ${iq%.*})"
 }
 rtt() { # median TCP connect time to SSM over 5 tries, ms
   local i
@@ -237,7 +240,7 @@ $direct"
   tagged=$(leftovers_tagged "$p"); sweep_ok "$tagged"
   [ -n "$tagged" ] && { sleep 60; tagged=$(leftovers_tagged "$p"); sweep_ok "$tagged"; }
   if [ -n "$tagged" ]; then
-    echo "- sweep $p: direct checks clean, tagging API still listed (index lag?): $(echo "$tagged" | tr '\n' ' ')" >> "$WORK/meta.md"
+    echo "- sweep $p: direct checks clean, tagging API still listed (index lag; ARNs not published): $(echo "$tagged" | sed -E 's#^arn:aws:([a-z0-9-]+):[^:]*:[0-9]*:([a-z-]+).*#\1 \2#' | sort | uniq -c | tr -s ' \n' ' ')" >> "$WORK/meta.md"
     log "WARNING: tagging API still lists $(echo "$tagged" | wc -l | tr -d ' ') ARNs for $p; direct checks are clean"
   else
     log "sweep $p: clean"
@@ -290,7 +293,8 @@ run_mode() { # <round> <mode>
   e=$(engine_of "$mode"); b=$(bin_of "$e")
   prefix=oxb-$mode-${SIZE:0:1}-r$r-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')
   export TF_VAR_prefix=$prefix
-  nr=0; [ "$e" != oxid ] && nr=$(norefresh_round "$r")
+  # -refresh=false applies to Oxid too once its destroy refreshes; before that it never did.
+  nr=0; { [ "$e" != oxid ] || [ $OXID_DESTROY_REFRESHES = 1 ]; } && nr=$(norefresh_round "$r")
   echo "- round $r $mode: prefix \`$prefix\`" >> "$WORK/meta.md"
   CURRENT="prefix $prefix, dir $WORK/r$r-$mode"
   log "r$r $mode: $CURRENT"
@@ -315,7 +319,7 @@ run_mode() { # <round> <mode>
 
   for step in $STEPS; do
     label=$step
-    [ "$step" = destroy ] && { if [ "$(norefresh_round "$r")" = 1 ]; then label="destroy (tf/tofu -refresh=false)"; else label="destroy (default)"; fi; }
+    [ "$step" = destroy ] && { if [ "$(norefresh_round "$r")" = 1 ]; then label="destroy ($( [ $OXID_DESTROY_REFRESHES = 1 ] && echo all engines || echo tf/tofu) -refresh=false)"; else label="destroy (default)"; fi; }
     [ $INTERRUPTED = 1 ] && failed=1
     if [ $failed = 1 ] && [ "$step" != destroy ]; then continue; fi
     st=$(run_step "$r" "$mode" "$dir" "$step" "$label" "$nr")
@@ -364,7 +368,7 @@ PKG=$MIRROR/registry.terraform.io/hashicorp/aws
   echo "- Lock-file hashes: $(grep -o 'h1:[^"]*' "$WORK/src/.terraform.lock.hcl" | tr '\n' ' ')"
   echo "- Rounds: $ROUNDS; modes: $MODES; seed $SEED; cool-downs: ${COOL_STEP}s steps, ${COOL_ENGINE}s engines, ${COOL_ROUND}s rounds"
   echo "- Destroy variant: $DESTROY_VARIANT (oxid destroy refreshes: $([ $OXID_DESTROY_REFRESHES = 1 ] && echo yes || echo no))"
-  echo "- Parallelism 10 everywhere; every timed step logs with TF_LOG_PROVIDER=trace; change step: TF_VAR_rev=2 ($EXPECT_CHANGED changed, $EXPECT_ADD added, $EXPECT_DESTROYED destroyed)"
+  echo "- Parallelism $PARALLELISM for every engine; every timed step logs with TF_LOG_PROVIDER=trace; change step: TF_VAR_rev=2 ($EXPECT_CHANGED changed, $EXPECT_ADD added, $EXPECT_DESTROYED destroyed)"
   if [ "$REAL_AWS" = 1 ]; then preflight; fi
 } > "$WORK/meta.md" || exit 3
 
