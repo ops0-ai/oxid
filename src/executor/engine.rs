@@ -359,8 +359,21 @@ impl ResourceEngine {
         let mut rows = rows?;
         // `x` <-> `x[0]` when `count` was added or removed: planned at the new address.
         let moves = implied_moves(&graph, &mut rows);
+        // A destroy plan refreshes what destroy removes, as destroy does: objects gone outside
+        // oxid drop out, the rest are planned from their current state.
+        let mut refreshed = Refreshed::new();
+        if destroy && refresh {
+            let to_destroy = destroy_addresses(workspace, targets, &managed_addresses(&rows))?;
+            refreshed = self
+                .refresh_for_destroy(workspace, &rows, &to_destroy)
+                .await?;
+            rows.retain(|r| refreshed.get(&r.address).is_none_or(|c| !c.state.is_null()));
+        }
         for res in &rows {
-            let stored = StoredInstance::from_row(res)?;
+            let stored = match refreshed.remove(&res.address) {
+                Some(current) => current,
+                None => StoredInstance::from_row(res)?,
+            };
             resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address.clone(), stored);
         }
@@ -1627,6 +1640,8 @@ impl ResourceEngine {
         targets: &[String],
         // The run its history rows belong to
         run_id: Option<&str>,
+        // Objects refreshed for this destroy (`None`: `-refresh=false`, from stored state)
+        refreshed: Option<&Refreshed>,
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
@@ -1643,8 +1658,21 @@ impl ResourceEngine {
                 &crate::state::models::ResourceFilter::default(),
             )
             .await?;
+        // Refreshed objects are deleted as they are now; those gone are only removed from state.
+        let mut gone = Vec::new();
         for res in &rows {
-            let stored = StoredInstance::from_row(res)?;
+            let mut stored = StoredInstance::from_row(res)?;
+            if let Some(current) = refreshed.and_then(|r| r.get(&res.address)) {
+                anyhow::ensure!(
+                    current.version == stored.version,
+                    "{}: state changed after it was refreshed (another run?). Re-run destroy.",
+                    res.address
+                );
+                match current.state.is_null() {
+                    true => gone.push((res.address.clone(), stored.version)),
+                    false => stored = current.clone(),
+                }
+            }
             resource_states.insert(res.address.clone(), stored.state.clone());
             stored_states.insert(res.address.clone(), stored);
         }
@@ -1656,6 +1684,7 @@ impl ResourceEngine {
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
+                .filter(|a| !gone.iter().any(|(g, _)| g == a))
                 .collect(),
         );
         let stored_states = Arc::new(stored_states);
@@ -1701,6 +1730,16 @@ impl ResourceEngine {
             .await?;
 
         let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
+        for (address, version) in &gone {
+            // A failed write is recorded in `writer` and stops the walks below.
+            if writer
+                .commit(address, RowWrite::Delete(*version), "delete", None, None)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
         let executor = Arc::new(destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),
@@ -1775,6 +1814,89 @@ impl ResourceEngine {
             state_error: failure.error,
             unsaved: failure.unsaved,
         })
+    }
+
+    /// Refresh (ReadResource) the stored objects at `addresses` before a destroy, as Terraform
+    /// and OpenTofu do, `parallelism` at a time. Read-only: any failure fails the destroy
+    /// before anything is deleted. See [`Refreshed`].
+    pub async fn refresh_for_destroy(
+        &self,
+        workspace: &WorkspaceConfig,
+        rows: &[crate::state::models::ResourceState],
+        addresses: &[String],
+    ) -> Result<Refreshed> {
+        use futures::{StreamExt, TryStreamExt};
+        let provider_map = build_provider_map(workspace);
+        let var_defaults = build_variable_defaults(workspace)?;
+        let (graph, node_map) =
+            resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
+        let wanted: HashSet<&str> = addresses.iter().map(String::as_str).collect();
+        let orphans: Vec<_> = orphan_rows(&graph, rows, &[])
+            .into_iter()
+            .filter(|r| wanted.contains(r.address.as_str()))
+            .collect();
+        self.initialize_providers(workspace).await?;
+        self.start_orphan_providers(workspace, &orphan_graph(&orphans, &provider_map))
+            .await?;
+
+        let pm = &self.provider_manager;
+        let provider_map = &provider_map;
+        let (graph, node_map) = (&graph, &node_map);
+        futures::stream::iter(rows.iter().filter(|r| wanted.contains(r.address.as_str())))
+            .map(|row| async move {
+                let address = &row.address;
+                let source = match node_map.get(address).map(|&i| &graph[i]) {
+                    Some(DagNode::Resource {
+                        provider_source, ..
+                    }) => provider_source.clone(),
+                    _ => stored_provider_instance(row, provider_map),
+                };
+                let mut stored = StoredInstance::from_row(row)?;
+                let schema = pm
+                    .get_resource_schema(&source, &row.resource_type)
+                    .await
+                    .ok()
+                    .flatten();
+                let (state, _) =
+                    upgrade_stored(pm, &source, &row.resource_type, &stored, schema.as_deref())
+                        .await
+                        .with_context(|| format!("{}: upgrading state failed", address))?;
+                let padded = match schema {
+                    Some(ref s) => build_full_resource_config(&state, s),
+                    None => state,
+                };
+                let id = padded
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| format!(" [id={}]", id))
+                    .unwrap_or_default();
+                println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
+                let read = pm
+                    .read_resource(&source, &row.resource_type, &padded, &stored.private)
+                    .await
+                    .with_context(|| format!("{}: refreshing state failed", address))?;
+                match read.new_state {
+                    Some(current) => stored.state = current,
+                    None => {
+                        println!(
+                            "{}: {}",
+                            address,
+                            "No longer exists (deleted outside oxid): nothing to destroy"
+                                .yellow()
+                        );
+                        stored.state = serde_json::Value::Null;
+                    }
+                }
+                stored.private = read.private;
+                // Read at the provider's schema version (upgraded above)
+                if let Some(v) = schema.as_deref().and_then(schema_version_of) {
+                    stored.schema_version = Some(v);
+                }
+                anyhow::Ok((address.clone(), stored))
+            })
+            .buffer_unordered(self.parallelism.max(1))
+            .try_collect()
+            .await
     }
 
     /// Start the providers of orphaned instances that no configured resource uses, from the
@@ -2061,10 +2183,10 @@ impl NodePlanner {
                     None => None,
                 };
 
-                // Refresh: call ReadResource to get actual cloud state.
-                // Plan never writes state.
+                // Refresh: call ReadResource to get actual cloud state (a destroy plan
+                // refreshed it already). Plan never writes state.
                 let prior_state = match prior_state_padded {
-                    Some(padded) if self.refresh => {
+                    Some(padded) if self.refresh && !self.destroy => {
                         let id = padded
                             .get("id")
                             .and_then(|v| v.as_str())
@@ -2081,9 +2203,6 @@ impl NodePlanner {
                                 resource_states.insert(address.clone(), refreshed.clone());
                                 Some(refreshed)
                             }
-                            // Gone outside oxid: destroy still removes its row, so the
-                            // preview lists it, from the stored object.
-                            None if self.destroy => Some(padded),
                             None => {
                                 // Gone outside oxid: plan a create; apply's create
                                 // path overwrites the stale state row.
@@ -2094,7 +2213,7 @@ impl NodePlanner {
                         }
                     }
                     Some(padded) => {
-                        // --refresh=false: use cached state from DB directly
+                        // --refresh=false (or refreshed already): the prior state as loaded
                         resource_states.insert(address.clone(), padded.clone());
                         Some(padded)
                     }
@@ -4070,6 +4189,11 @@ pub async fn save_upgraded_states(
     }
     Ok(())
 }
+
+/// Objects refreshed before a destroy ([`ResourceEngine::refresh_for_destroy`]), by address:
+/// the stored instance with the current object and private data, its row version kept. A
+/// null `state` means the object no longer exists: its row is removed, nothing is deleted.
+pub type Refreshed = HashMap<String, StoredInstance>;
 
 /// A stored resource instance: attributes plus what the provider protocol carries with them.
 #[derive(Debug, Clone)]

@@ -157,6 +157,10 @@ enum Commands {
         /// Skip confirmation prompt
         #[arg(long)]
         auto_approve: bool,
+
+        /// Refresh what is destroyed from the providers first (default: true)
+        #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
+        refresh: bool,
     },
 
     /// Sync state from Terraform remote backend (S3) or local tfstate
@@ -495,7 +499,8 @@ async fn main() -> Result<()> {
         Commands::Destroy {
             ref target,
             auto_approve,
-        } => cmd_destroy(&cli, target, auto_approve).await,
+            refresh,
+        } => cmd_destroy(&cli, target, auto_approve, refresh).await,
         Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
         Commands::State { ref command } => cmd_state(&cli, command).await,
         Commands::Import { ref command } => cmd_import(&cli, command).await,
@@ -1856,10 +1861,16 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<()> {
+async fn cmd_destroy(
+    cli: &Cli,
+    targets: &[String],
+    auto_approve: bool,
+    refresh: bool,
+) -> Result<()> {
     tracing::info!(
         event = "command.destroy",
         auto_approve = auto_approve,
+        refresh = refresh,
         targets = ?targets,
         "Starting destroy"
     );
@@ -1879,8 +1890,6 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
         .list_resources(&ws.id, &ResourceFilter::default())
         .await?;
     let in_state = executor::engine::managed_addresses(&rows);
-    let planned_versions: std::collections::HashMap<String, i64> =
-        rows.into_iter().map(|r| (r.address, r.version)).collect();
     let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
     if to_destroy.is_empty() {
         if targets.is_empty() {
@@ -1895,16 +1904,41 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
         return Ok(());
     }
 
+    // Refreshed first, as in Terraform: the preview and the deletes use the objects as they
+    // are now. Read-only, so before the locks like apply's plan (versions re-checked below).
+    let pm = Arc::new(provider_manager(&cli.working_dir));
+    let engine = ResourceEngine::new(pm, cli.parallelism);
+    let refreshed = match refresh {
+        true => Some(
+            engine
+                .refresh_for_destroy(&workspace, &rows, &to_destroy)
+                .await?,
+        ),
+        false => None,
+    };
+    let planned_versions: std::collections::HashMap<String, i64> =
+        rows.into_iter().map(|r| (r.address, r.version)).collect();
+    let is_gone = |a: &String| {
+        (refreshed.as_ref().and_then(|r| r.get(a))).is_some_and(|c| c.state.is_null())
+    };
+    let gone: Vec<&String> = to_destroy.iter().filter(|a| is_gone(a)).collect();
+
     println!("\nDestruction Plan");
     println!("{}", "─".repeat(60));
-    for address in &to_destroy {
+    for address in to_destroy.iter().filter(|a| !is_gone(a)) {
         println!("  {} {}", "-".red().bold(), address.red());
     }
     println!("{}", "─".repeat(60));
+    if !gone.is_empty() {
+        println!("\nAlready deleted outside oxid, only removed from state:");
+        for address in &gone {
+            println!("    {}", address.dimmed());
+        }
+    }
     println!(
         "\n{} This will destroy {} resource(s).",
         "⚠".yellow().bold(),
-        to_destroy.len().to_string().red().bold()
+        (to_destroy.len() - gone.len()).to_string().red().bold()
     );
 
     if !auto_approve {
@@ -1929,9 +1963,6 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
             bail!("Destroy cancelled.");
         }
     }
-
-    let pm = Arc::new(provider_manager(&cli.working_dir));
-    let engine = ResourceEngine::new(pm, cli.parallelism);
 
     // A full destroy touches everything: the whole-workspace lock. A targeted one locks only
     // the addresses it destroys, like apply.
@@ -1974,6 +2005,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
                 &ws.id,
                 targets,
                 Some(&run_id),
+                refreshed.as_ref(),
             )
             .await?;
         if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {

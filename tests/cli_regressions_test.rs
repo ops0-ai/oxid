@@ -3889,11 +3889,7 @@ resource "null_resource" "a" {
     }
 }
 
-/// An object deleted outside oxid is still in the destroy preview: destroy removes its row.
-#[test]
-fn destroy_preview_lists_objects_gone_outside_oxid() {
-    let dir = project(
-        r#"
+const TWO_LOCAL_FILES: &str = r#"
 terraform {
   required_providers {
     local = { source = "hashicorp/local", version = "2.5.3" }
@@ -3903,21 +3899,92 @@ resource "local_file" "f" {
   content  = "x"
   filename = "${path.module}/f.txt"
 }
-"#,
-    );
-    ok(oxid(dir.path(), &["init"]));
-    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
-    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
-    let plan = stdout_json(&oxid(dir.path(), &["plan", "--destroy", "--json"]));
-    let deletes: Vec<&str> = plan["resource_changes"]
+resource "local_file" "g" {
+  content  = "y"
+  filename = "${path.module}/g.txt"
+}
+"#;
+
+/// The deletes `plan --destroy` previews (JSON), sorted.
+fn destroy_preview(dir: &Path, extra: &[&str]) -> Vec<String> {
+    let args = [&["plan", "--destroy", "--json"][..], extra].concat();
+    let plan = stdout_json(&oxid(dir, &args));
+    let mut deletes: Vec<String> = plan["resource_changes"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|c| c["change"]["actions"] == serde_json::json!(["delete"]))
-        .map(|c| c["address"].as_str().unwrap())
+        .map(|c| c["address"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(deletes, ["local_file.f"], "{plan}");
-    ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    deletes.sort();
+    deletes
+}
+
+/// Destroy refreshes every object first (ReadResource), as Terraform and OpenTofu do: one
+/// deleted outside oxid is not destroyed and not in the preview; its row is removed and
+/// reported. The preview lists exactly what destroy deletes.
+#[test]
+fn destroy_refreshes_and_forgets_objects_gone_outside_oxid() {
+    let dir = project(TWO_LOCAL_FILES);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+
+    assert_eq!(destroy_preview(dir.path(), &[]), ["local_file.g"]);
+    let out = ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(out.contains("local_file.f: Refreshing state..."), "{out}");
+    assert!(out.contains("local_file.g: Refreshing state..."), "{out}");
+    assert!(
+        out.contains("local_file.f: No longer exists (deleted outside oxid)"),
+        "{out}"
+    );
+    assert!(out.contains("- local_file.g"), "{out}");
+    assert!(!out.contains("- local_file.f"), "{out}");
+    assert!(out.contains("Resources: 1 destroyed"), "{out}");
+    assert!(state_addresses(dir.path()).is_empty());
+    assert!(!dir.path().join("g.txt").exists());
+}
+
+/// A refresh that fails stops the destroy before anything is deleted.
+#[test]
+fn destroy_refresh_failure_deletes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project(TWO_LOCAL_FILES);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    // local_file cannot read it back: ReadResource fails
+    let f = dir.path().join("f.txt");
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let o = oxid(dir.path(), &["destroy", "--auto-approve"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("local_file.f: refreshing state failed"), "{t}");
+    assert!(dir.path().join("g.txt").exists(), "{t}");
+    assert_eq!(state_addresses(dir.path()), ["local_file.f", "local_file.g"]);
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// `-refresh=false` destroys from stored state without reading anything: the object deleted
+/// outside oxid is previewed and destroyed (its delete is a no-op) like the others.
+#[test]
+fn destroy_refresh_false_skips_the_refresh() {
+    let dir = project(TWO_LOCAL_FILES);
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+
+    assert_eq!(
+        destroy_preview(dir.path(), &["-refresh=false"]),
+        ["local_file.f", "local_file.g"]
+    );
+    let out = ok(oxid(
+        dir.path(),
+        &["destroy", "-refresh=false", "--auto-approve"],
+    ));
+    assert!(!out.contains("Refreshing state"), "{out}");
+    assert!(out.contains("- local_file.f"), "{out}");
+    assert!(out.contains("Resources: 2 destroyed"), "{out}");
     assert!(state_addresses(dir.path()).is_empty());
 }
 
