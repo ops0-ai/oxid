@@ -2032,6 +2032,9 @@ impl NodePlanner {
                                 resource_states.insert(address.clone(), refreshed.clone());
                                 Some(refreshed)
                             }
+                            // Gone outside oxid: destroy still removes its row, so the
+                            // preview lists it, from the stored object.
+                            None if self.destroy => Some(padded),
                             None => {
                                 // Gone outside oxid: plan a create; apply's create
                                 // path overwrites the stale state row.

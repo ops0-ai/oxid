@@ -3888,3 +3888,35 @@ resource "null_resource" "a" {
         assert!(!t.contains(SECRET), "{args:?}: secret shown:\n{t}");
     }
 }
+
+/// An object deleted outside oxid is still in the destroy preview: destroy removes its row.
+#[test]
+fn destroy_preview_lists_objects_gone_outside_oxid() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "2.5.3" }
+  }
+}
+resource "local_file" "f" {
+  content  = "x"
+  filename = "${path.module}/f.txt"
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::remove_file(dir.path().join("f.txt")).unwrap();
+    let plan = stdout_json(&oxid(dir.path(), &["plan", "--destroy", "--json"]));
+    let deletes: Vec<&str> = plan["resource_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["change"]["actions"] == serde_json::json!(["delete"]))
+        .map(|c| c["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(deletes, ["local_file.f"], "{plan}");
+    ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(state_addresses(dir.path()).is_empty());
+}
