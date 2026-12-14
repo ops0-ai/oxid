@@ -1075,11 +1075,19 @@ impl ResourceEngine {
 
                         // Apply only what was approved.
                         if let Some(approved) = approved {
-                            let action = determine_action(
+                            let action = match determine_action(
                                 prior_state.as_ref(),
                                 plan_result.planned_state.as_ref(),
                                 &plan_result.requires_replace,
-                            );
+                            ) {
+                                // A tainted object is replaced, as plan decided.
+                                ResourceAction::NoOp | ResourceAction::Update
+                                    if stored.is_some_and(|s| s.tainted) =>
+                                {
+                                    ResourceAction::Replace
+                                }
+                                a => a,
+                            };
                             // A replacement is planned as a create, as plan does.
                             let planned = match action {
                                 ResourceAction::Replace => {
