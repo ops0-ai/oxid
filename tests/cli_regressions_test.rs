@@ -3858,3 +3858,33 @@ resource "null_resource" "b" {{
     assert!(out.contains("2 added"), "{out}");
     assert_ne!(attributes(dir.path(), "null_resource.b")["id"], before);
 }
+
+/// Values of a data source's sensitive attributes are masked in evaluation errors too.
+#[test]
+fn evaluation_errors_mask_sensitive_data_source_values() {
+    const SECRET: &str = "TopSecret-file-456";
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null  = { source = "hashicorp/null", version = "3.2.4" }
+    local = { source = "hashicorp/local", version = "2.5.3" }
+  }
+}
+data "local_sensitive_file" "f" {
+  filename = "${path.module}/secret.txt"
+}
+resource "null_resource" "a" {
+  triggers = { n = tonumber(data.local_sensitive_file.f.content) }
+}
+"#,
+    );
+    std::fs::write(dir.path().join("secret.txt"), SECRET).unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    for args in [&["plan"][..], &["apply", "--auto-approve"][..]] {
+        let o = oxid(dir.path(), args);
+        let t = text(&o);
+        assert!(!o.status.success(), "{t}");
+        assert!(!t.contains(SECRET), "{args:?}: secret shown:\n{t}");
+    }
+}

@@ -66,7 +66,7 @@ Oxid 0.5 makes state a real database, checks everything it downloads, refuses to
 - Cached packages are re-hashed before every start (~0.35 s for the 733 MB AWS provider on Apple Silicon, using the ARMv8 SHA-256 instructions; providers are verified concurrently and alongside state loading).
 - `install.sh` verifies the release checksum.
 - Database URLs are redacted in output.
-- Evaluation errors no longer show secrets: values of sensitive variables and of stored sensitive attributes in an error (`tonumber(var.db_pw)` gave `cannot convert "SuperSecret..." to a number`, also in `count`, `for_each`, locals and variable type conversion) show as `(sensitive value)`. Known limit: a sensitive value created during the same apply is not masked yet.
+- Evaluation errors no longer show secrets: values of sensitive variables, of stored sensitive attributes and of data sources' sensitive attributes in an error (`tonumber(var.db_pw)` gave `cannot convert "SuperSecret..." to a number`, also in `count`, `for_each`, locals and variable type conversion) show as `(sensitive value)`. Known limits: a sensitive resource value created during the same apply is not masked yet, nor are values derived from a secret (`upper(var.pw)`, `base64encode(var.pw)`).
 - Providers are reached directly through their own unix socket (go-plugin's, in a per-user temporary directory), as in OpenTofu. Earlier versions forwarded it through a TCP listener on 127.0.0.1 without authentication, so any local user could call a configured provider, and the cloud credentials it holds, while a run was going. Oxid now listens on no port. Known limit: a provider that offers only TCP (go-plugin on Windows) is still reached on the loopback port it opens, without OpenTofu's automatic mTLS.
 
 ### Speed

@@ -367,7 +367,14 @@ impl ResourceEngine {
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
-                .with_secrets(stored_secrets(&prior_states)),
+                .with_secrets(stored_secrets(&prior_states))
+                .with_data_marks(
+                    schema_keys
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("data."))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                ),
         );
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
@@ -774,7 +781,8 @@ impl ResourceEngine {
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
-                .with_secrets(stored_secrets(&stored_states)),
+                .with_secrets(stored_secrets(&stored_states))
+                .with_data_marks(self.data_marks(workspace, &provider_map).await),
         );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
@@ -2668,6 +2676,32 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
         if let Some(v) = super::marks::marked_value(state, k) {
             strings(v, out);
         }
+    }
+}
+
+impl ResourceEngine {
+    /// Schema-sensitive attributes of each data source, by base address (see
+    /// `EvalScope::data_marks`).
+    async fn data_marks(
+        &self,
+        workspace: &WorkspaceConfig,
+        provider_map: &HashMap<String, String>,
+    ) -> HashMap<String, Vec<String>> {
+        let mut out = HashMap::new();
+        for d in &workspace.data_sources {
+            let source = resource_graph::resolve_provider_source(d, provider_map);
+            let schema = self
+                .provider_manager
+                .get_data_source_schema(&source, &d.resource_type)
+                .await;
+            if let Some(schema) = schema.ok().flatten() {
+                out.insert(
+                    format!("data.{}.{}", d.resource_type, d.name),
+                    schema_sensitive_keys(&schema),
+                );
+            }
+        }
+        out
     }
 }
 

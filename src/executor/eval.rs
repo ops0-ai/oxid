@@ -41,6 +41,10 @@ pub struct EvalScope {
     pub sensitive_vars: HashSet<String>,
     /// See [`EvalScope::with_secrets`].
     pub secrets: Vec<String>,
+    /// Schema-sensitive attributes of data sources, by base address (`data.x.y`): their values
+    /// in the states errors are evaluated against are secrets too (data sources are read
+    /// during the run, after the scope is made).
+    pub data_marks: HashMap<String, Vec<String>>,
 }
 
 impl EvalScope {
@@ -74,6 +78,7 @@ impl EvalScope {
                 .map(|v| v.name.clone())
                 .collect(),
             secrets: Vec::new(),
+            data_marks: HashMap::new(),
         }
     }
 
@@ -81,6 +86,12 @@ impl EvalScope {
     /// attributes (see `masked_strings`).
     pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    /// See [`EvalScope::data_marks`].
+    pub fn with_data_marks(mut self, marks: HashMap<String, Vec<String>>) -> Self {
+        self.data_marks = marks;
         self
     }
 
@@ -198,6 +209,14 @@ impl EvalContext {
         for name in &self.scope.sensitive_vars {
             if let Some(v) = self.var_defaults.get(name) {
                 string_leaves(v, &mut out);
+            }
+        }
+        if !self.scope.data_marks.is_empty() {
+            for entry in self.resource_states.iter() {
+                let base = entry.key().split('[').next().unwrap_or_default();
+                if let Some(keys) = self.scope.data_marks.get(base) {
+                    super::engine::masked_strings(keys, entry.value(), &mut out);
+                }
             }
         }
         out
