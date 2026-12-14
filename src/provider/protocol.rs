@@ -188,13 +188,19 @@ fn memo(
 }
 
 /// The level of a go-hclog JSON log line (`{..."@level":"debug",...}`), read without parsing
-/// the line. `None` when the line is not one.
+/// the line. `None` when the line is not one: it must be a `{...}` object whose top-level
+/// keys come first (hclog sorts them, so only `@caller` precedes `@level`).
 pub fn hclog_level(line: &str) -> Option<&str> {
     const KEY: &str = "\"@level\":\"";
-    if !line.starts_with('{') {
+    if !line.starts_with('{') || !line.ends_with('}') {
         return None;
     }
-    let rest = &line[line.find(KEY)? + KEY.len()..];
+    let at = line.find(KEY)?;
+    // A `{` before it would make it a nested object's key
+    if line[1..at].contains('{') {
+        return None;
+    }
+    let rest = &line[at + KEY.len()..];
     rest.get(..rest.find('"')?)
 }
 

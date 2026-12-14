@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::backend::StateBackend;
-use super::error::StateError;
+use super::error::{CommitUnknown, StateError};
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
@@ -649,7 +649,7 @@ impl StateBackend for SqliteBackend {
                 }
             });
         }
-        tx.commit()?;
+        tx.commit().context(CommitUnknown)?;
         Ok(out)
     }
 

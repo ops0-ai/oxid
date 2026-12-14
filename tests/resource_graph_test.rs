@@ -178,22 +178,28 @@ resource "a_b" "c" { v = a_b.b[*].id }
         false,
     );
     let done: Arc<Mutex<Vec<String>>> = Arc::default();
-    let d = Arc::clone(&done);
+    let b0_done = Arc::new(tokio::sync::Notify::new());
+    let (d, b0) = (Arc::clone(&done), Arc::clone(&b0_done));
     let exec: NodeExecutor = Box::new(move |_, node| {
-        let d = Arc::clone(&d);
+        let (d, b0) = (Arc::clone(&d), Arc::clone(&b0));
         let addr = node.address().to_string();
         Box::pin(async move {
-            // a[19] is slow: b[0] must not wait for it.
+            // a[19] finishes only after b[0]: b[0] must not wait for it.
             if addr == "a_b.a[19]" {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                b0.notified().await;
             }
-            d.lock().unwrap().push(addr);
+            d.lock().unwrap().push(addr.clone());
+            if addr == "a_b.b[0]" {
+                b0.notify_one();
+            }
             Ok(None)
         })
     });
-    let results = DagWalker::new(8)
-        .walk(&g, Arc::new(exec), WalkMode::Plan)
+    let walker = DagWalker::new(8);
+    let walk = walker.walk(&g, Arc::new(exec), WalkMode::Plan);
+    let results = tokio::time::timeout(std::time::Duration::from_secs(10), walk)
         .await
+        .expect("b[0] waited for a[19]")
         .unwrap();
     assert_eq!(results.len(), n.len());
     assert!(results.iter().all(|r| r.status == NodeStatus::Succeeded));

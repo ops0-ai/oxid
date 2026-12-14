@@ -7,7 +7,7 @@ use sqlx::{Column, PgPool, Row};
 use std::collections::HashMap;
 
 use super::backend::StateBackend;
-use super::error::{redact_url, StateError};
+use super::error::{redact_url, CommitUnknown, StateError};
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
@@ -1215,7 +1215,7 @@ impl StateBackend for PostgresBackend {
                 out
             }
         };
-        tx.commit().await?;
+        tx.commit().await.context(CommitUnknown)?;
         Ok(out)
     }
 
@@ -1371,18 +1371,22 @@ impl StateBackend for PostgresBackend {
         run_id: &str,
         results: &[ResourceResult],
     ) -> Result<()> {
-        // One statement, which may change a row only once: a repeated address keeps its last.
-        let last: HashMap<&str, usize> = results
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.address.as_str(), i))
-            .collect();
-        let rows: Vec<&ResourceResult> = results
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| last[r.address.as_str()] == *i)
-            .map(|(_, r)| r)
-            .collect();
+        // One statement, which may change a row only once. A repeated address ends as
+        // row-by-row upserts leave it: inserted from its first result, updated by its last.
+        let mut first: HashMap<&str, usize> = HashMap::new();
+        let mut last: HashMap<&str, usize> = HashMap::new();
+        for (i, r) in results.iter().enumerate() {
+            first.entry(r.address.as_str()).or_insert(i);
+            last.insert(r.address.as_str(), i);
+        }
+        let (mut inserted, mut rows): (Vec<&ResourceResult>, Vec<&ResourceResult>) =
+            (vec![], vec![]);
+        for (i, r) in results.iter().enumerate() {
+            if last[r.address.as_str()] == i {
+                inserted.push(&results[first[r.address.as_str()]]);
+                rows.push(r);
+            }
+        }
         let col = |f: fn(&ResourceResult) -> Option<&String>| -> Vec<Option<String>> {
             rows.iter().map(|r| f(r).cloned()).collect()
         };
@@ -1408,9 +1412,14 @@ impl StateBackend for PostgresBackend {
         )
         .bind(run_id)
         .bind(col(|r| Some(&r.address)))
-        .bind(col(|r| Some(&r.action)))
+        .bind(inserted.iter().map(|r| r.action.as_str()).collect::<Vec<_>>())
         .bind(col(|r| Some(&r.status)))
-        .bind(ts(|r| r.started_at.as_ref()))
+        .bind(
+            inserted
+                .iter()
+                .map(|r| r.started_at.as_deref().map(parse_ts))
+                .collect::<Vec<_>>(),
+        )
         .bind(ts(|r| r.completed_at.as_ref()))
         .bind(col(|r| r.error_message.as_ref()))
         .bind(diff_json)

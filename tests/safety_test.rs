@@ -173,6 +173,43 @@ resource "null_resource" "after" {{
     assert!(out.contains("3 added"), "{out}");
 }
 
+/// A COMMIT that fails may have saved its writes: they are not written again (no duplicate
+/// history, no false stale error), every one of them fails the run, and recovering the
+/// errored file is harmless.
+#[test]
+fn failed_commit_is_not_replayed() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "n" {{ count = 30 }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve", "--parallelism", "30"],
+        &[("OXID_TEST_FAULT", "fail-commit:null_resource.n[5]")],
+    ));
+    let saved = state_addresses(dir.path());
+    assert!(saved.contains(&"null_resource.n[5]".to_string()), "{out}");
+    assert_eq!(count(dir.path(), "resource_history") as usize, saved.len());
+    assert_eq!(count(dir.path(), "pending_ops"), 0);
+    let errored: Vec<_> = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("errored-"))
+        .collect();
+    assert_eq!(errored.len(), 1, "{out}");
+    let file = errored[0].path().to_string_lossy().to_string();
+    let objects: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for o in objects["objects"].as_array().unwrap() {
+        assert!(saved.contains(&o["address"].as_str().unwrap().to_string()));
+    }
+    ok(oxid(dir.path(), &["state", "recover", &file]));
+    assert_eq!(state_addresses(dir.path()), saved);
+    assert_eq!(count(dir.path(), "resource_history") as usize, saved.len());
+}
+
 /// Writes saved together (one transaction per batch) when one of them fails: only that one
 /// is unsaved, every other object the provider created is in state with its history, its
 /// journal row ended.

@@ -707,7 +707,8 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(ids, [op_c2.id.as_str()]);
 }
 
-/// `record_resource_results`: all rows in one write; a repeated address keeps its last.
+/// `record_resource_results`: all rows in one write; a repeated address ends as row-by-row
+/// upserts leave it.
 async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     use oxid::state::models::ResourceResult;
     let ws = b.create_workspace(ws_name).await.unwrap();
@@ -726,7 +727,10 @@ async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
         &[
             result("x", "pending", None),
             result("y", "succeeded", None),
-            result("x", "failed", Some("boom")),
+            ResourceResult {
+                action: "update".into(),
+                ..result("x", "failed", Some("boom"))
+            },
         ],
     )
     .await
@@ -734,13 +738,15 @@ async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     b.record_resource_results(&run, &[]).await.unwrap();
     let rows = b
         .query_raw(
-            "SELECT resource_address, status, error_message FROM run_resources \
+            "SELECT resource_address, action, status, error_message FROM run_resources \
              ORDER BY resource_address",
         )
         .await
         .unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0]["resource_address"], "x");
+    // As row-by-row upserts: inserted from the first result, updated by the last.
+    assert_eq!(rows[0]["action"], "create");
     assert_eq!(rows[0]["status"], "failed");
     assert_eq!(rows[0]["error_message"], "boom");
     assert_eq!(rows[1]["status"], "succeeded");

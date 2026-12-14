@@ -242,8 +242,9 @@ pub trait StateBackend: Send + Sync {
         resources_failed: i32,
     ) -> Result<()>;
 
-    /// Record per-resource results within a run, in one transaction (a repeated address
-    /// keeps its last result).
+    /// Record per-resource results within a run, in one transaction, as upserts one after
+    /// another would (a repeated address keeps its first action and start, and its last
+    /// status, completion, error and diff).
     async fn record_resource_results(&self, run_id: &str, results: &[ResourceResult])
         -> Result<()>;
 

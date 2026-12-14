@@ -5,8 +5,9 @@
 //!
 //! Journal rows and outcomes go through one writer task that saves what is queued together
 //! in one transaction (group commit): a caller hears back only once its write committed.
-//! When a batch fails, its writes are saved one at a time, so the one that fails is known
-//! and every other one still saves.
+//! When a batch fails before its COMMIT (nothing of it saved), its writes are saved one at a
+//! time, so the one that fails is known and every other one still saves. When its COMMIT
+//! fails, whether it saved is unknown: every write of it fails, without a replay.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::protocol::{ApplyFailed, ApplyResult};
 use crate::state::backend::StateBackend;
+use crate::state::error::CommitUnknown;
 use crate::state::models::{
     BatchWrite, ChangeCommit, JournalClear, PendingOp, ResourceState, RowWrite,
 };
@@ -200,9 +202,10 @@ impl Queued {
         }
     }
 
-    /// `OXID_TEST_FAULT=fail-save:<address>`: the database refuses this outcome.
-    fn faulted(&self) -> bool {
-        matches!(self, Queued::Change { address, .. } if super::test_fault("fail-save", address))
+    /// `OXID_TEST_FAULT=<kind>:<address>` for this outcome: `fail-save`, the database
+    /// refuses it; `fail-commit`, it is saved but its COMMIT reports a failure.
+    fn faulted(&self, kind: &str) -> bool {
+        matches!(self, Queued::Change { address, .. } if super::test_fault(kind, address))
     }
 }
 
@@ -225,14 +228,28 @@ async fn save_queued(
                 Err(_) => break,
             }
         }
-        if batch.len() > 1 && !batch.iter().any(|(q, _)| q.faulted()) {
+        let fault = |kind| batch.iter().any(|(q, _)| q.faulted(kind));
+        if batch.len() > 1 && !fault("fail-save") {
             let writes: Vec<BatchWrite<'_>> =
                 batch.iter().map(|(q, _)| q.write(&ws_id, run_id)).collect();
-            match backend.commit_batch(&writes).await {
+            let committed = match backend.commit_batch(&writes).await {
+                Ok(_) if fault("fail-commit") => Err(anyhow::Error::new(CommitUnknown)),
+                committed => committed,
+            };
+            match committed {
                 Ok(versions) => {
                     drop(writes);
                     for ((_, reply), v) in batch.into_iter().zip(versions) {
                         let _ = reply.send(Ok(v));
+                    }
+                    continue;
+                }
+                // The batch may have been saved: replaying would duplicate it or find it
+                // stale, so every write of it fails (fatal; objects go to the errored file).
+                Err(e) if e.downcast_ref::<CommitUnknown>().is_some() => {
+                    drop(writes);
+                    for (_, reply) in batch {
+                        let _ = reply.send(Err(anyhow::anyhow!("{e:#}")));
                     }
                     continue;
                 }
@@ -246,8 +263,11 @@ async fn save_queued(
         // One at a time: a failure is that write's own, and the others still save.
         for (q, reply) in batch {
             let saved = match q.write(&ws_id, run_id) {
-                _ if q.faulted() => Err(anyhow::anyhow!("injected state write failure")),
-                BatchWrite::Change(c) => backend.commit_change(&c).await,
+                _ if q.faulted("fail-save") => Err(anyhow::anyhow!("injected state write failure")),
+                BatchWrite::Change(c) => match backend.commit_change(&c).await {
+                    Ok(_) if q.faulted("fail-commit") => Err(anyhow::Error::new(CommitUnknown)),
+                    saved => saved,
+                },
                 BatchWrite::Journal(op) => backend.add_pending_op(op).await.map(|()| None),
             };
             let _ = reply.send(saved);

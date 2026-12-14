@@ -33,6 +33,12 @@ pub enum StateError {
     LocksLost { lost: usize, held: usize },
 }
 
+/// A transaction's COMMIT failed, so whether its writes were saved is unknown: they must not
+/// be written again (a replay would duplicate them, or see them as stale).
+#[derive(Debug, Error)]
+#[error("committing the state transaction failed; whether it was saved is unknown")]
+pub struct CommitUnknown;
+
 /// Hide credentials and query parameters in a database URL before printing it:
 /// `postgres://user:pass@host/db?password=x` -> `postgres://user:***@host/db`.
 pub fn redact_url(url: &str) -> String {

@@ -20,8 +20,9 @@ async fn check_writer(b: Arc<dyn StateBackend>) {
     let rows: Vec<ResourceState> = (0..N)
         .map(|i| ResourceState::new(&ws, "t", "n", &format!("t.n[{i}]")))
         .collect();
-    // All queued at once, so the writer saves them in batches; one expects a row that is
-    // not there (stale), which fails its batch.
+    // On a current-thread runtime all 40 are queued before the writer task first runs, so
+    // they go in one batch; one expects a row that is not there (stale), which fails that
+    // batch in the database and so exercises the rollback and the one-at-a-time retry.
     let saves = rows.iter().enumerate().map(|(i, r)| {
         let writer = writer.clone();
         async move {
@@ -66,7 +67,7 @@ async fn check_writer(b: Arc<dyn StateBackend>) {
     assert_eq!(unsaved, [format!("t.n[{STALE}]")]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn sqlite_writer_batches_and_isolates_a_failed_write() {
     let b = SqliteBackend::open_memory().unwrap();
     b.initialize().await.unwrap();
@@ -74,7 +75,7 @@ async fn sqlite_writer_batches_and_isolates_a_failed_write() {
 }
 
 #[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn pg_writer_batches_and_isolates_a_failed_write() {
     use oxid::state::postgres::PostgresBackend;
     let Ok(url) = std::env::var("OXID_TEST_PG_URL") else {

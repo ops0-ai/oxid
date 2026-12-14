@@ -449,5 +449,10 @@ fn hclog_level_reads_the_level_key() {
     // Not hclog JSON: left to the full check
     assert_eq!(hclog_level(r#"panic: "@level":"debug""#), None);
     assert_eq!(hclog_level(r#"{"@message":"no level"}"#), None);
-    assert_eq!(hclog_level(r#"{"@level":"unterminated"#), None);
+    assert_eq!(hclog_level(r#"{"@level":"unterminated}"#), None);
+    assert_eq!(hclog_level(r#"{"@level":"debug" and then not JSON"#), None);
+    assert_eq!(
+        hclog_level(r#"{"0":{"@level":"debug"},"@level":"error"}"#),
+        None
+    );
 }
