@@ -3254,6 +3254,7 @@ async fn record_run_resources(
     let Some(run_id) = run_id else {
         return;
     };
+    let mut rows = Vec::new();
     for r in results {
         let Some(action) = actions.get(r.address.as_str()) else {
             continue;
@@ -3264,7 +3265,7 @@ async fn record_run_resources(
             NodeStatus::Skipped(e) => ("skipped", Some(e.clone())),
             NodeStatus::Pending | NodeStatus::Running => ("pending", None),
         };
-        let result = crate::state::models::ResourceResult {
+        rows.push(crate::state::models::ResourceResult {
             address: r.address.clone(),
             action: action.to_string(),
             status: status.to_string(),
@@ -3272,10 +3273,10 @@ async fn record_run_resources(
             completed_at: None,
             error_message,
             diff_json: None,
-        };
-        if let Err(e) = backend.record_resource_result(run_id, &result).await {
-            tracing::warn!(address = %r.address, error = %format!("{e:#}"), "Failed to record run result");
-        }
+        });
+    }
+    if let Err(e) = backend.record_resource_results(run_id, &rows).await {
+        tracing::warn!(error = %format!("{e:#}"), "Failed to record run results");
     }
 }
 

@@ -173,6 +173,50 @@ resource "null_resource" "after" {{
     assert!(out.contains("3 added"), "{out}");
 }
 
+/// Writes saved together (one transaction per batch) when one of them fails: only that one
+/// is unsaved, every other object the provider created is in state with its history, its
+/// journal row ended.
+#[test]
+fn failed_write_in_a_batch_loses_nothing_else() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "n" {{ count = 30 }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve", "--parallelism", "30"],
+        &[("OXID_TEST_FAULT", "fail-save:null_resource.n[5]")],
+    ));
+    let saved = state_addresses(dir.path());
+    assert!(!saved.contains(&"null_resource.n[5]".to_string()), "{out}");
+    // Every object a provider created is in state or the errored file, not lost.
+    for i in (0..30).filter(|&i| i != 5) {
+        let address = format!("null_resource.n[{i}]");
+        if out.contains(&format!("{address}: Creation complete")) {
+            assert!(saved.contains(&address), "{address} lost:\n{out}");
+        }
+    }
+    assert!(saved.len() > 1, "{out}");
+    // Row and history together; the only journal row left is the unsaved create's.
+    assert_eq!(count(dir.path(), "resource_history") as usize, saved.len());
+    let pending = query(dir.path(), "SELECT address FROM pending_ops");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0]["address"], "null_resource.n[5]");
+    let errored: Vec<_> = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("errored-"))
+        .collect();
+    assert_eq!(errored.len(), 1, "{out}");
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(errored[0].path()).unwrap()).unwrap();
+    let objects = file["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 1, "{file:#}");
+    assert_eq!(objects[0]["address"], "null_resource.n[5]");
+}
+
 /// Item 2: A provider error that comes with a new state keeps the object: saved tainted, and
 /// replaced by the next apply.
 #[test]

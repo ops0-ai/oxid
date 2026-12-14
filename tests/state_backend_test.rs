@@ -604,7 +604,115 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert!(dead.completed_at.is_some());
 }
 
+/// `commit_batch`: every write in one transaction, all or none.
+async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
+    use oxid::state::models::{BatchWrite, ChangeCommit, JournalClear, PendingOp, RowWrite};
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let op = |address: &str| PendingOp {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        run_id: Some("run1".into()),
+        address: address.into(),
+        action: "create".into(),
+        planned_json: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let (ra, rb) = (
+        ResourceState::new(&ws, "t", "a", "a"),
+        ResourceState::new(&ws, "t", "b", "b"),
+    );
+    let (op_a, mut op_c) = (op("a"), op("c"));
+    // A create's planned object holds unknown values (NUL characters, which JSONB refuses).
+    op_c.planned_json = Some(
+        serde_json::json!({"id": oxid::executor::unknown::UNKNOWN_SENTINEL, "n": 1}).to_string(),
+    );
+    b.add_pending_op(&op_a).await.unwrap();
+    let change = |address, write, clears| ChangeCommit {
+        workspace_id: &ws,
+        address,
+        run_id: Some("run1"),
+        write,
+        history_action: "create",
+        history_attributes: Some(r#"{"id":"x"}"#),
+        clears,
+        journal: None,
+    };
+    let ws_id = ws.as_str();
+    let history = |address: &'static str| async move {
+        b.get_resource_history(ws_id, address, 10)
+            .await
+            .unwrap()
+            .len()
+    };
+
+    // A stale change fails the batch: nothing of it is written, the others' writes neither.
+    let stale = [
+        BatchWrite::Journal(&op_c),
+        BatchWrite::Change(change(
+            "a",
+            RowWrite::Upsert(&ra, None),
+            JournalClear::Op(&op_a.id),
+        )),
+        BatchWrite::Change(change(
+            "b",
+            RowWrite::Upsert(&rb, Some(5)),
+            JournalClear::Nothing,
+        )),
+    ];
+    let e = b.commit_batch(&stale).await.unwrap_err();
+    assert!(
+        matches!(
+            e.downcast_ref::<StateError>(),
+            Some(StateError::StaleResource { .. })
+        ),
+        "{e:#}"
+    );
+    assert!(b.get_resource(&ws, "a").await.unwrap().is_none());
+    assert_eq!(history("a").await, 0);
+    assert_eq!(pending_addresses(b, &ws).await, ["a"]);
+
+    // Without it, every write commits and each change gets its own version.
+    let good = [
+        stale[0],
+        stale[1],
+        BatchWrite::Change(change(
+            "b",
+            RowWrite::Upsert(&rb, None),
+            JournalClear::Nothing,
+        )),
+    ];
+    let versions = b.commit_batch(&good).await.unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[0], None);
+    let va = b.get_resource(&ws, "a").await.unwrap().unwrap().version;
+    let vb = b.get_resource(&ws, "b").await.unwrap().unwrap().version;
+    assert_eq!(versions[1..], [Some(va), Some(vb)]);
+    assert_ne!(va, vb);
+    assert_eq!((history("a").await, history("b").await), (1, 1));
+    // a's journal row ended with it; c's was added.
+    assert_eq!(pending_addresses(b, &ws).await, ["c"]);
+
+    // Journal writes that depend on their order are applied in it: a row added then cleared
+    // in one batch is gone; one added after its address was cleared stays.
+    let (op_d, op_c2) = (op("d"), op("c"));
+    let ordered = [
+        BatchWrite::Journal(&op_d),
+        BatchWrite::Change(change("d", RowWrite::Keep, JournalClear::Op(&op_d.id))),
+        BatchWrite::Change(change("c", RowWrite::Keep, JournalClear::Address)),
+        BatchWrite::Journal(&op_c2),
+    ];
+    b.commit_batch(&ordered).await.unwrap();
+    let pending = b.list_pending_ops(&ws, "me").await.unwrap();
+    let ids: Vec<&str> = pending.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, [op_c2.id.as_str()]);
+}
+
 // ─── SQLite ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sqlite_commit_batch() {
+    check_commit_batch(&sqlite().await, "ws").await;
+}
 
 async fn sqlite() -> SqliteBackend {
     let b = SqliteBackend::open_memory().unwrap();
@@ -1193,6 +1301,13 @@ mod pg {
     async fn pg_journal_and_holders() {
         let t = pg_or_skip!();
         check_journal_and_holders(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_commit_batch() {
+        let t = pg_or_skip!();
+        check_commit_batch(&t.backend().await, "ws").await;
         t.drop().await;
     }
 

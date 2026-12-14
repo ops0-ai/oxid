@@ -631,44 +631,26 @@ impl StateBackend for SqliteBackend {
     async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = match c.write {
-            RowWrite::Upsert(r, expected) => Some(upsert_checked(&tx, r, expected)?),
-            RowWrite::Delete(expected) => {
-                delete_checked(&tx, c.workspace_id, c.address, expected)?;
-                None
-            }
-            RowWrite::Keep => None,
-        };
-        tx.execute(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                uuid::Uuid::new_v4().to_string(),
-                c.workspace_id,
-                c.address,
-                c.history_action,
-                c.history_attributes,
-                c.run_id,
-                Self::now()
-            ],
-        )?;
-        match c.clears {
-            JournalClear::Op(id) => {
-                tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
-            }
-            JournalClear::Address => {
-                tx.execute(
-                    "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
-                    params![c.workspace_id, c.address],
-                )?;
-            }
-            JournalClear::Nothing => {}
-        }
-        if let Some(op) = c.journal {
-            insert_pending_op(&tx, op)?;
-        }
+        let version = write_change(&tx, c)?;
         tx.commit()?;
         Ok(version)
+    }
+
+    async fn commit_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<Option<i64>>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Vec::with_capacity(writes.len());
+        for w in writes {
+            out.push(match w {
+                BatchWrite::Change(c) => write_change(&tx, c)?,
+                BatchWrite::Journal(op) => {
+                    insert_pending_op(&tx, op)?;
+                    None
+                }
+            });
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     // ─── Outputs ────────────────────────────────────────────────────────────
@@ -835,25 +817,35 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
-    async fn record_resource_result(&self, run_id: &str, result: &ResourceResult) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO run_resources (run_id, resource_address, action, status, started_at, completed_at, error_message, diff_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(run_id, resource_address) DO UPDATE SET
-                status = excluded.status, completed_at = excluded.completed_at,
-                error_message = excluded.error_message, diff_json = excluded.diff_json",
-            params![
-                run_id,
-                result.address,
-                result.action,
-                result.status,
-                result.started_at,
-                result.completed_at,
-                result.error_message,
-                result.diff_json,
-            ],
-        )?;
+    async fn record_resource_results(
+        &self,
+        run_id: &str,
+        results: &[ResourceResult],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO run_resources (run_id, resource_address, action, status, started_at, completed_at, error_message, diff_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(run_id, resource_address) DO UPDATE SET
+                    status = excluded.status, completed_at = excluded.completed_at,
+                    error_message = excluded.error_message, diff_json = excluded.diff_json",
+            )?;
+            for result in results {
+                stmt.execute(params![
+                    run_id,
+                    result.address,
+                    result.action,
+                    result.status,
+                    result.started_at,
+                    result.completed_at,
+                    result.error_message,
+                    result.diff_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1440,6 +1432,47 @@ fn delete_checked(
     }
     bump_serial(tx, workspace_id)?;
     Ok(())
+}
+
+/// `commit_change`'s writes, in the caller's transaction `tx`.
+fn write_change(tx: &Connection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+    let version = match c.write {
+        RowWrite::Upsert(r, expected) => Some(upsert_checked(tx, r, expected)?),
+        RowWrite::Delete(expected) => {
+            delete_checked(tx, c.workspace_id, c.address, expected)?;
+            None
+        }
+        RowWrite::Keep => None,
+    };
+    tx.execute(
+        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            c.workspace_id,
+            c.address,
+            c.history_action,
+            c.history_attributes,
+            c.run_id,
+            SqliteBackend::now()
+        ],
+    )?;
+    match c.clears {
+        JournalClear::Op(id) => {
+            tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
+        }
+        JournalClear::Address => {
+            tx.execute(
+                "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2",
+                params![c.workspace_id, c.address],
+            )?;
+        }
+        JournalClear::Nothing => {}
+    }
+    if let Some(op) = c.journal {
+        insert_pending_op(tx, op)?;
+    }
+    Ok(version)
 }
 
 fn insert_pending_op(conn: &Connection, op: &PendingOp) -> Result<()> {

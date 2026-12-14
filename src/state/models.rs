@@ -366,6 +366,15 @@ pub struct ChangeCommit<'a> {
     pub journal: Option<&'a PendingOp>,
 }
 
+/// One write of [`crate::state::backend::StateBackend::commit_batch`].
+#[derive(Debug, Clone, Copy)]
+pub enum BatchWrite<'a> {
+    /// As `commit_change`.
+    Change(ChangeCommit<'a>),
+    /// As `add_pending_op`.
+    Journal(&'a PendingOp),
+}
+
 // ─── Query Results ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]
