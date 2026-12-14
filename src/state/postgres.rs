@@ -1531,6 +1531,23 @@ impl StateBackend for PostgresBackend {
                 .execute(&mut *tx)
                 .await
                 .with_context(|| format!("invalid {QUERY_TIMEOUT_ENV}={timeout:?}"))?;
+            if self.query_url.is_some() {
+                // A URL that logs in as the state owner would run queries with all its rights.
+                let user: String = sqlx::query_scalar("SELECT current_user::text")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let owner: String = sqlx::query_scalar("SELECT current_user::text")
+                    .fetch_one(&self.pool)
+                    .await?;
+                if user == owner {
+                    anyhow::bail!(
+                        "OXID_QUERY_DATABASE_URL logs in as {user}, oxid's own database user: \
+                         it must log in as the query role {} (see `oxid state \
+                         setup-query-role`)",
+                        self.query_role
+                    );
+                }
+            }
             let role_exists: bool = self.query_url.is_none()
                 && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
                     .bind(&self.query_role)

@@ -425,7 +425,9 @@ state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensiti
 plain text too.
 
 `oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction, with a
-statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`). On PostgreSQL it runs only as its
+statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`; the timeout is reliably
+enforced only with the login setup below, since under `SET ROLE` a query that switches back to
+oxid's user can lift it). `OXID_QUERY_DATABASE_URL` must not log in as oxid's own user. On PostgreSQL it runs only as its
 own role, which can read oxid's tables and nothing else: create it once per schema. The strong setup gives the role a
 login, so a query runs with no way back to oxid's own database user:
 

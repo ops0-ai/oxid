@@ -1602,6 +1602,7 @@ mod pg {
             "SELECT pg_stat_reset()",
             "SELECT pg_stat_reset_shared('bgwriter')",
             "SELECT pg_signal_backend(0, 15)",
+            "SELECT U&\"set\\0063onfig\"('role', 'x', true)",
             "SELECT pg_ls_dir('.')",
             "SELECT pg_read_file('postgresql.conf')",
             "SELECT \"set_config\"('role', 'x', true)",
@@ -1611,7 +1612,7 @@ mod pg {
         ] {
             let e = b.query_raw(sql).await.expect_err(sql);
             // Refused by name, before the server sees it.
-            assert!(format!("{e:#}").contains("is not allowed"), "{sql}: {e:#}");
+            assert!(format!("{e:#}").contains("not allowed"), "{sql}: {e:#}");
         }
         assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
         t.drop().await;
@@ -1681,6 +1682,20 @@ mod pg {
         for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
             sqlx::query(&sql).execute(&pool).await.unwrap();
         }
+        t.drop().await;
+    }
+
+    /// `OXID_QUERY_DATABASE_URL` logging in as oxid's own user (the state owner) is refused:
+    /// it would run queries with everything that user may do.
+    #[tokio::test]
+    async fn pg_query_url_must_not_be_the_state_owner() {
+        let t = pg_or_skip!();
+        let b = t.backend().await.with_query_url(&t.url);
+        let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("OXID_QUERY_DATABASE_URL"),
+            "{e:#}"
+        );
         t.drop().await;
     }
 
