@@ -1,7 +1,7 @@
 <p align="center">
   <h1 align="center">Oxid</h1>
   <p align="center">
-    <strong>Infrastructure as a Database (IaaD): run your existing Terraform configs with state kept safely in a real database. The fastest Terraform-compatible engine we've measured.</strong>
+    <strong>Infrastructure as a Database (IaaD): run your existing Terraform configs with state kept safely in a real database. Low overhead per command, against Terraform and OpenTofu alike.</strong>
   </p>
   <p align="center">
     <a href="https://oxid.sh/docs">Documentation</a> |

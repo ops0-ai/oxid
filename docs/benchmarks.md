@@ -59,4 +59,4 @@ Range over three runs (OpenTofu: two; its third `init` hung downloading the prov
 | no-op plan, refresh off | 1.14–1.26s | 2.14–2.31s | 2.09–2.22s |
 | destroy | 3.0–14.4s | 12.2–19.8s | 13.4–31.2s |
 
-Here AWS's own API time dominates: apply and destroy wait for AWS to confirm each change, and the three engines overlap from run to run (Oxid's 30.6s apply came from a run where individual creates took 1–5s each). Oxid's no-op plans stay ahead because their engine-side work is smaller. Expect a real-cloud speed-up mainly on plans and large states, not on single slow resources.
+Here AWS's own API time dominates: apply and destroy wait for AWS to confirm each change, and the three engines overlap from run to run (Oxid's 30.6s apply came from a run where individual creates took 1–5s each). Oxid's no-op plans stay ahead by a fixed per-command amount (fewer provider processes, a cached schema), which does not grow with state size.
