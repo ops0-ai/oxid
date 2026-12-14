@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Counters and report for bench/aws-fair/run.sh.
+
+  stats.py count <log>               one JSON line: provider RPCs, provider starts, AWS API
+                                     calls, throttles, SDK retries, HTTP error responses
+  stats.py report <work_dir> <out>   markdown report from <work_dir>/records.tsv + meta.md
+  stats.py selfcheck                 assert the parsers on sample lines of both log formats
+
+<log> is a Terraform/OpenTofu TF_LOG_PATH file or Oxid `-v` stderr, both written with
+TF_LOG_PROVIDER=trace. Counts come from the provider's own log lines ("Received request"
+from terraform-plugin-go, "HTTP Request Sent" from aws-sdk-go-base), so the same code
+produces them under every engine. Oxid relays them as JSON, Terraform/OpenTofu as key=value.
+"""
+import collections
+import json
+import os
+import re
+import statistics
+import sys
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+RPC = re.compile(r'tf_rpc"?[=:]"?([A-Za-z]+)')
+REQ_ID = re.compile(r'tf_req_id"?[=:]"?([0-9a-f-]+)')
+# aws-sdk-go-base logs no service name; the endpoint host names it (ssm.eu-central-1...,
+# iam.amazonaws.com, <bucket>.s3.eu-central-1...).
+HOST = re.compile(r'net\.peer\.name"?[=:]\s*"?([^\s",]+)')
+SERVICE = re.compile(r"(?:^|\.)([a-z0-9-]+)\.(?:[a-z]{2}-[a-z]+-\d\.)?amazonaws\.com")
+METHOD = re.compile(r'rpc\.method"?[=:]\s*"?([A-Za-z0-9]+)')
+RECORD = re.compile(r"\d{4}-\d\d-\d\dT")  # Terraform logs multi-line values on continuation lines
+STATUS = re.compile(r'http\.status_code"?[=:]\s*"?(\d{3})')
+THROTTLE = re.compile(r"Throttl|RequestLimitExceeded|TooManyRequests|Rate exceeded|SlowDown|"
+                      r"failed to get rate limit token")
+RETRY = re.compile(r"retrying request ([A-Za-z0-9 ]+/[A-Za-z0-9]+)?")
+STARTS = ("plugin started:", "Starting provider:")
+
+
+def records(path):
+    rec = []
+    with open(path, errors="replace") as f:
+        for line in f:
+            line = ANSI.sub("", line)
+            if RECORD.match(line) and rec:
+                yield " ".join(rec)
+                rec = []
+            rec.append(line.rstrip("\n"))
+    if rec:
+        yield " ".join(rec)
+
+
+def count(path):
+    rpc, api, errors = collections.Counter(), collections.Counter(), collections.Counter()
+    seen, starts, throttles, retries, retried = set(), 0, 0, 0, collections.Counter()
+    for line in records(path):
+        if "Received request" in line:
+            m, rid = RPC.search(line), REQ_ID.search(line)
+            key = (rid.group(1) if rid else len(seen), m and m.group(1))
+            if m and key not in seen:  # a muxed provider may log one request twice
+                seen.add(key)
+                rpc[m.group(1)] += 1
+        elif "HTTP Request Sent" in line:
+            h, m = HOST.search(line), METHOD.search(line)
+            s = h and SERVICE.search(h.group(1))
+            api[f"{s.group(1) if s else '?'}.{m.group(1) if m else '?'}"] += 1
+        elif "HTTP Response Received" in line:
+            m = STATUS.search(line)
+            if m and m.group(1) >= "400":
+                errors[m.group(1)] += 1
+        if any(s in line for s in STARTS):
+            starts += 1
+        if THROTTLE.search(line):
+            throttles += 1
+        m = RETRY.search(line)
+        if m:
+            retries += 1
+            retried[m.group(1) or "?"] += 1
+    return {"rpc": dict(sorted(rpc.items())), "starts": starts, "api": dict(sorted(api.items())),
+            "api_total": sum(api.values()), "http_errors": dict(sorted(errors.items())),
+            "throttles": throttles, "retries": retries, "retried": dict(retried)}
+
+
+def selfcheck():
+    tf = ('2026-12-13T23:47:02.561-0600 [TRACE] provider.terraform-provider-null_v3.2.4_x5: Received request: '
+          '@module=sdk.proto tf_req_id=5dc1d6ff-56b2 tf_rpc=GetProviderSchema timestamp=x\n'
+          '2026-12-13T23:47:02.561-0600 [TRACE] provider.terraform-provider-null_v3.2.4_x5: Received request: '
+          '@module=sdk.proto tf_req_id=5dc1d6ff-56b2 tf_rpc=GetProviderSchema timestamp=x\n'
+          '2026-12-13T23:47:02.534-0600 [DEBUG] provider: plugin started: path=x pid=1\n'
+          '2026-12-13T23:55:34.631-0600 [DEBUG] provider.terraform-provider-aws: HTTP Request Sent: tf_rpc=ApplyResourceChange\n'
+          '  http.request.body=\n'
+          '  | Action=CreateLogGroup\n'
+          '   rpc.method=CreateLogGroup net.peer.name=logs.eu-central-1.amazonaws.com\n'
+          '2026-12-13T23:55:34.700-0600 [DEBUG] provider.terraform-provider-aws: HTTP Request Sent: rpc.method=PutBucketTagging '
+          'net.peer.name=oxb-x-e0.s3.eu-central-1.amazonaws.com\n'
+          '2026-12-13T23:55:34.701-0600 [DEBUG] provider.terraform-provider-aws: HTTP Response Received: http.status_code=400\n'
+          '  http.response.body=\n'
+          '  | {"__type":"ThrottlingException"}\n'
+          '2026-12-13T23:55:34.747-0600 [DEBUG] provider.terraform-provider-aws: retrying request SSM/PutParameter, attempt 2\n')
+    ox = ('\x1b[2m2026-12-14T05:55:06.285867Z\x1b[0m \x1b[34mDEBUG\x1b[0m {"@message":"Received request","tf_req_id":"9bff","tf_rpc":"ReadResource"}\n'
+          '2026-12-14T05:55:06.285867Z  INFO Starting provider: .oxid/providers/x\n'
+          '2026-12-14T05:55:06.285867Z DEBUG {"@message":"HTTP Request Sent","http.request.body":"Action=X\\n",'
+          '"net.peer.name":"iam.amazonaws.com","rpc.method":"CreateRole"}\n'
+          '2026-12-14T05:55:06.285867Z DEBUG {"@message":"HTTP Response Received","http.status_code":200}\n')
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, text in (("tf", tf), ("ox", ox)):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        a, b = count(os.path.join(d, "tf")), count(os.path.join(d, "ox"))
+    assert a["rpc"] == {"GetProviderSchema": 1} and a["starts"] == 1, a
+    assert a["api"] == {"logs.CreateLogGroup": 1, "s3.PutBucketTagging": 1}, a
+    assert a["http_errors"] == {"400": 1} and a["throttles"] == 1 and a["retries"] == 1, a
+    assert a["retried"] == {"SSM/PutParameter": 1}, a
+    assert b["rpc"] == {"ReadResource": 1} and b["starts"] == 1 and b["api"] == {"iam.CreateRole": 1}, b
+    assert b["throttles"] == 0 and b["retries"] == 0 and b["http_errors"] == {}, b
+    print("stats.py selfcheck ok")
+
+
+def fmt_range(xs):
+    if not xs:
+        return "–"
+    med = statistics.median(xs)
+    return f"{med:.2f}s ({min(xs):.2f}–{max(xs):.2f}, n={len(xs)})" if len(xs) > 1 else f"{med:.2f}s (n=1)"
+
+
+def num(xs):
+    """Median of a count; '*' marks a count that differed between valid runs."""
+    if not xs:
+        return "–"
+    m = statistics.median(xs)
+    return f"{m:g}" + ("*" if min(xs) != max(xs) else "")
+
+
+DISCLOSURES = """\
+## What is and isn't the same work
+
+From the Terraform, OpenTofu and Oxid architecture reviews (2026-12-13). Read every number
+above with these in mind.
+
+- **Same work:** one ReadResource per managed resource on refresh; on apply one
+  PlanResourceChange per resource plus a re-plan before each create or in-place update
+  (replacements differ: in the offline self-test Oxid made 30 PlanResourceChange calls
+  against 24 for 2 replacements; the AWS change step has none);
+  parallelism 10 on every engine; the same `registry.terraform.io/hashicorp/aws` 6.32.1
+  binary (filesystem mirror, one lock file); a lock-file hash check on every command. No data
+  sources in the config, so `-refresh=false` means the same thing on every engine.
+- **Different, in Oxid's favour (structural, disclosed, not neutralized):**
+  - Oxid starts each provider once per command; Terraform and OpenTofu start it 3 times per
+    plan, 4 per apply and 5 per default destroy (schema, validate, plan and apply walks).
+    With AWS each extra start costs about 0.15–0.2 s, and Configure runs again in each.
+  - Oxid keeps provider schemas in an on-disk cache. The **oxid** column ran with the cache
+    written by the untimed warm-up; the **oxidcold** column deleted it before every step.
+    Compute headline ratios from oxidcold.
+  - Oxid calls UpgradeResourceState only when the stored schema version changed, calls
+    ValidateResourceConfig only for resources that change, and never calls
+    ValidateProviderConfig. Terraform and OpenTofu call all three every time, so they catch
+    some configuration errors Oxid does not. The RPC table shows each count.
+- **Destroy:** rows labelled `default` ran every engine's default destroy. Unless Oxid's
+  destroy refreshes (see the meta section), Oxid's default destroy does **not** refresh,
+  while Terraform's and OpenTofu's do, so those rows compare different amounts of AWS work.
+  Rows labelled `tf/tofu -refresh=false` remove that refresh (and the second
+  PlanResourceChange per resource that comes with it) but not the extra provider starts
+  or UpgradeResourceState (2 per resource), measured offline.
+- **init:** Terraform and OpenTofu install from a filesystem mirror (a symlink, no
+  registry call). Oxid's provider directory was hard-linked from the same mirror before
+  timing, so Oxid's init only re-hashes the package and creates its database.
+- **State:** Terraform 1.17 rewrites the whole `terraform.tfstate` after every resource
+  (OpenTofu writes it once, Oxid writes one SQLite row per resource). At these sizes AWS
+  API time dominates, but it is part of Terraform's apply and destroy times.
+- **Logging:** every timed step ran with `TF_LOG_PROVIDER=trace` (Terraform/OpenTofu to
+  `TF_LOG_PATH`, Oxid with `-v` to stderr), because throttling and retries are only visible
+  in those logs. Logging slows every engine, not necessarily equally;
+  `bench/aws-fair/README.md` gives the offline measurement of that overhead.
+- **AWS waits:** IAM propagation retries, S3 existence waits and VPC/IGW delete polling are
+  provider-side and identical for every engine. They dominate apply and destroy, so expect
+  overlapping ranges there. A speed-up is claimed only where ranges do not overlap.
+- **Void runs:** any step whose provider log shows throttling or an SDK retry is void and
+  left out of the medians (listed below, with the retried operations; the wall-time table
+  counts them per mode, because dropping them can favour the engine whose burst caused the
+  throttling). Invalid runs (a no-op plan that was not
+  "No changes", wrong change counts, a failed command) are also left out.
+"""
+
+
+def report(work, out):
+    recs = []
+    with open(os.path.join(work, "records.tsv")) as f:
+        for line in f:
+            f8 = line.rstrip("\n").split("\t")
+            if len(f8) != 8:  # never lose a whole report to one bad row
+                print(f"skipping malformed row: {line[:120]!r}", file=sys.stderr)
+                continue
+            rnd, mode, step, label, secs, status, note, counts = f8
+            recs.append(dict(round=int(rnd), mode=mode, step=step, label=label, secs=float(secs),
+                             status=status, note=note, c=json.loads(counts)))
+    modes = list(dict.fromkeys(r["mode"] for r in recs))
+    labels = list(dict.fromkeys(r["label"] for r in recs))
+    ok = collections.defaultdict(list)
+    for r in recs:
+        if r["status"] == "ok":
+            ok[(r["label"], r["mode"])].append(r)
+    meta = open(os.path.join(work, "meta.md")).read()
+    o = [meta, "\n## Wall time: median (min–max, n valid runs)\n\n",
+         "| step | " + " | ".join(modes) + " |\n", "| --- |" + " ---: |" * len(modes) + "\n"]
+    for lb in labels:
+        o.append(f"| {lb} | " + " | ".join(fmt_range([r["secs"] for r in ok[(lb, m)]]) for m in modes) + " |\n")
+    # Left-out runs per mode, next to the medians: dropping a void run can favour the engine that caused it.
+    bad_n = collections.Counter(r["mode"] for r in recs if r["status"] != "ok")
+    o.append("| steps left out (void/invalid/fail) | " + " | ".join(str(bad_n[m]) for m in modes) + " |\n")
+
+    rpcs = sorted({k for r in recs for k in r["c"].get("rpc", {})})
+    o.append("\n## Provider RPCs per step (median over valid runs; * = varied)\n")
+    for lb in labels:
+        o.append(f"\n**{lb}**\n\n| RPC | " + " | ".join(modes) + " |\n| --- |" + " ---: |" * len(modes) + "\n")
+        for k in rpcs + ["provider starts", "AWS API calls", "HTTP 4xx/5xx"]:
+            vals = []
+            for m in modes:
+                rs = ok[(lb, m)]
+                if k == "provider starts":
+                    xs = [r["c"].get("starts", 0) for r in rs]
+                elif k == "AWS API calls":
+                    xs = [r["c"].get("api_total", 0) for r in rs]
+                elif k == "HTTP 4xx/5xx":
+                    xs = [sum(r["c"].get("http_errors", {}).values()) for r in rs]
+                else:
+                    xs = [r["c"].get("rpc", {}).get(k, 0) for r in rs]
+                vals.append(num(xs))
+            if any(v not in ("0", "–") for v in vals):
+                o.append(f"| {k} | " + " | ".join(vals) + " |\n")
+
+    o.append("\n## AWS API calls per step and operation (median over valid runs)\n")
+    for lb in labels:
+        ops = sorted({k for m in modes for r in ok[(lb, m)] for k in r["c"].get("api", {})})
+        if not ops:
+            continue
+        o.append(f"\n<details><summary>{lb}</summary>\n\n| operation | " + " | ".join(modes) +
+                 " |\n| --- |" + " ---: |" * len(modes) + "\n")
+        for k in ops:
+            o.append(f"| {k} | " + " | ".join(num([r["c"].get("api", {}).get(k, 0) for r in ok[(lb, m)]])
+                                               for m in modes) + " |\n")
+        o.append("\n</details>\n")
+
+    bad = [r for r in recs if r["status"] != "ok"]
+    o.append("\n## Void, invalid and failed steps\n\n")
+    if bad:
+        o.append("| round | mode | step | status | secs | throttles | SDK retries (operations) | note |\n"
+                 "| ---: | --- | --- | --- | ---: | ---: | ---: | --- |\n")
+        for r in bad:
+            o.append(f"| {r['round']} | {r['mode']} | {r['label']} | {r['status']} | {r['secs']:.2f} | "
+                     f"{r['c'].get('throttles', 0)} | {r['c'].get('retries', 0)} {json.dumps(r['c'].get('retried', {}))} | {r['note']} |\n")
+    else:
+        o.append("None.\n")
+    o.append("\n" + DISCLOSURES)
+    with open(out, "w") as f:
+        f.write("".join(o))
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["count"] and len(a) == 2:
+        print(json.dumps(count(a[1]), separators=(",", ":")))
+    elif a[:1] == ["report"] and len(a) == 3:
+        report(a[1], a[2])
+    elif a == ["selfcheck"]:
+        selfcheck()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
