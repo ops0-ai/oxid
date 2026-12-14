@@ -1631,7 +1631,8 @@ impl ResourceEngine {
 
     /// Destroy resources in reverse dependency order: all of them, or with `targets` the
     /// targets and their dependents (see [`destroy_addresses`]). Instances in state that the
-    /// configuration no longer declares are destroyed first.
+    /// configuration no longer declares are destroyed first. With `refreshed`, each is deleted
+    /// from its refreshed object, and those gone outside oxid are only removed from state.
     pub async fn destroy(
         &self,
         workspace: &WorkspaceConfig,
@@ -1825,7 +1826,7 @@ impl ResourceEngine {
         rows: &[crate::state::models::ResourceState],
         addresses: &[String],
     ) -> Result<Refreshed> {
-        use futures::{StreamExt, TryStreamExt};
+        use futures::StreamExt;
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         let (graph, node_map) =
@@ -1842,61 +1843,73 @@ impl ResourceEngine {
         let pm = &self.provider_manager;
         let provider_map = &provider_map;
         let (graph, node_map) = (&graph, &node_map);
-        futures::stream::iter(rows.iter().filter(|r| wanted.contains(r.address.as_str())))
-            .map(|row| async move {
-                let address = &row.address;
-                let source = match node_map.get(address).map(|&i| &graph[i]) {
-                    Some(DagNode::Resource {
-                        provider_source, ..
-                    }) => provider_source.clone(),
-                    _ => stored_provider_instance(row, provider_map),
-                };
-                let mut stored = StoredInstance::from_row(row)?;
-                let schema = pm
-                    .get_resource_schema(&source, &row.resource_type)
-                    .await
-                    .ok()
-                    .flatten();
-                let (state, _) =
-                    upgrade_stored(pm, &source, &row.resource_type, &stored, schema.as_deref())
+        let mut read: Vec<(&String, Result<StoredInstance>)> =
+            futures::stream::iter(rows.iter().filter(|r| wanted.contains(r.address.as_str())))
+                .map(|row| async move {
+                    let address = &row.address;
+                    let read = async {
+                        let source = match node_map.get(address).map(|&i| &graph[i]) {
+                            Some(DagNode::Resource {
+                                provider_source, ..
+                            }) => provider_source.clone(),
+                            _ => stored_provider_instance(row, provider_map),
+                        };
+                        let mut stored = StoredInstance::from_row(row)?;
+                        let schema = pm
+                            .get_resource_schema(&source, &row.resource_type)
+                            .await
+                            .ok()
+                            .flatten();
+                        let (state, _) = upgrade_stored(
+                            pm,
+                            &source,
+                            &row.resource_type,
+                            &stored,
+                            schema.as_deref(),
+                        )
                         .await
                         .with_context(|| format!("{}: upgrading state failed", address))?;
-                let padded = match schema {
-                    Some(ref s) => build_full_resource_config(&state, s),
-                    None => state,
-                };
-                let id = padded
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|id| format!(" [id={}]", id))
-                    .unwrap_or_default();
-                println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
-                let read = pm
-                    .read_resource(&source, &row.resource_type, &padded, &stored.private)
-                    .await
-                    .with_context(|| format!("{}: refreshing state failed", address))?;
-                match read.new_state {
-                    Some(current) => stored.state = current,
-                    None => {
-                        println!(
-                            "{}: {}",
-                            address,
-                            "No longer exists (deleted outside oxid): nothing to destroy"
-                                .yellow()
-                        );
-                        stored.state = serde_json::Value::Null;
-                    }
-                }
-                stored.private = read.private;
-                // Read at the provider's schema version (upgraded above)
-                if let Some(v) = schema.as_deref().and_then(schema_version_of) {
-                    stored.schema_version = Some(v);
-                }
-                anyhow::Ok((address.clone(), stored))
-            })
-            .buffer_unordered(self.parallelism.max(1))
-            .try_collect()
-            .await
+                        let padded = match schema {
+                            Some(ref s) => build_full_resource_config(&state, s),
+                            None => state,
+                        };
+                        let id = padded
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|id| format!(" [id={}]", id))
+                            .unwrap_or_default();
+                        println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
+                        let read = pm
+                            .read_resource(&source, &row.resource_type, &padded, &stored.private)
+                            .await
+                            .with_context(|| format!("{}: refreshing state failed", address))?;
+                        match read.new_state {
+                            Some(current) => stored.state = current,
+                            None => {
+                                println!(
+                                    "{}: {}",
+                                    address,
+                                    "No longer exists (deleted outside oxid): nothing to destroy"
+                                        .yellow()
+                                );
+                                stored.state = serde_json::Value::Null;
+                            }
+                        }
+                        stored.private = read.private;
+                        // Read at the provider's schema version (upgraded above)
+                        if let Some(v) = schema.as_deref().and_then(schema_version_of) {
+                            stored.schema_version = Some(v);
+                        }
+                        anyhow::Ok(stored)
+                    };
+                    (address, read.await)
+                })
+                .buffer_unordered(self.parallelism.max(1))
+                .collect()
+                .await;
+        // Every read finishes, and the error reported is the first by address, not by timing.
+        read.sort_by(|a, b| a.0.cmp(b.0));
+        read.into_iter().map(|(a, r)| Ok((a.clone(), r?))).collect()
     }
 
     /// Start the providers of orphaned instances that no configured resource uses, from the
@@ -3528,7 +3541,7 @@ async fn record_run_resources(
 }
 
 /// Executor that destroys the selected (`to_destroy`) resource nodes it is given, from their
-/// stored states. Used for `destroy` and for orphaned instances during apply.
+/// stored (or refreshed) states. Used for `destroy` and for orphaned instances during apply.
 #[allow(clippy::too_many_arguments)]
 fn destroy_executor(
     pm: Arc<ProviderManager>,

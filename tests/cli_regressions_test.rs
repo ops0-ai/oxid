@@ -3961,7 +3961,10 @@ fn destroy_refresh_failure_deletes_nothing() {
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("local_file.f: refreshing state failed"), "{t}");
     assert!(dir.path().join("g.txt").exists(), "{t}");
-    assert_eq!(state_addresses(dir.path()), ["local_file.f", "local_file.g"]);
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["local_file.f", "local_file.g"]
+    );
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 

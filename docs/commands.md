@@ -158,7 +158,8 @@ oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: change
 oxid plan -out=tfplan                  # save the plan to inspect (apply cannot use it)
 oxid show tfplan                       # show a saved plan
 oxid apply                             # apply changes (exit 1 if you decline)
-oxid destroy                           # tear down infrastructure
+oxid destroy                           # tear down infrastructure (refreshes every resource first)
+oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid state list                        # list managed resources
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details

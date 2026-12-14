@@ -1918,9 +1918,8 @@ async fn cmd_destroy(
     };
     let planned_versions: std::collections::HashMap<String, i64> =
         rows.into_iter().map(|r| (r.address, r.version)).collect();
-    let is_gone = |a: &String| {
-        (refreshed.as_ref().and_then(|r| r.get(a))).is_some_and(|c| c.state.is_null())
-    };
+    let is_gone =
+        |a: &String| (refreshed.as_ref().and_then(|r| r.get(a))).is_some_and(|c| c.state.is_null());
     let gone: Vec<&String> = to_destroy.iter().filter(|a| is_gone(a)).collect();
 
     println!("\nDestruction Plan");
@@ -1994,7 +1993,7 @@ async fn cmd_destroy(
             .start_run(
                 &ws.id,
                 "destroy",
-                to_destroy.len() as i32,
+                (to_destroy.len() - gone.len()) as i32,
                 state::lock::process_holder(),
             )
             .await?;
