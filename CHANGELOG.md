@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.5.0 (unreleased)
+## v0.5.0 (2026-12-13)
 
 Oxid 0.5 makes state a real database, checks everything it downloads, refuses to guess, and plans in parallel.
 
