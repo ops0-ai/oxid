@@ -823,9 +823,12 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
         .get_workspace(DEFAULT_WORKSPACE)
         .await?
         .context("Default workspace missing after init")?;
-    let existing_count = backend.count_resources(&ws.id).await?;
+    // A workspace with runs was imported or applied before, even if it is empty now (destroyed):
+    // importing again would bring back what was destroyed, or fail on a backend gone since.
+    let fresh = backend.count_resources(&ws.id).await? == 0
+        && backend.list_runs(&ws.id, 1).await?.is_empty();
 
-    if existing_count == 0 {
+    if fresh {
         // Importing nothing from state that exists would plan every resource as new: any
         // failure to read it fails init.
         let backend_config = configured_backend(config_path)?;
@@ -951,8 +954,10 @@ async fn record_import(backend: &dyn StateBackend, ws_id: &str, imported: usize)
         .await
 }
 
-/// Refuse to plan an empty workspace whose configuration has Terraform state that was never
-/// imported (no run ever recorded): every resource would be planned as a duplicate create.
+/// Refuse to plan an empty default workspace whose configuration has Terraform state that was
+/// never imported (no run ever recorded): every resource would be planned as a duplicate
+/// create. Only `default`: init imports into it, and another workspace starts empty, as a new
+/// Terraform workspace does (its Terraform state, e.g. `env:/<ws>/<key>`, is not imported).
 async fn check_state_imported(
     cli: &Cli,
     workspace: &config::types::WorkspaceConfig,
@@ -961,6 +966,7 @@ async fn check_state_imported(
 ) -> Result<()> {
     use config::types::BackendConfig;
     if cli.allow_empty_state
+        || ws.name != DEFAULT_WORKSPACE
         || backend.count_resources(&ws.id).await? > 0
         || !backend.list_runs(&ws.id, 1).await?.is_empty()
     {
@@ -984,8 +990,8 @@ async fn check_state_imported(
         bail!(
             "Workspace \"{}\" is empty, but the configuration has Terraform state ({}) that \
              was never imported, so every resource would be planned as new.\n  \
-             Run `oxid init` (or `oxid import tfstate`) first, or pass --allow-empty-state if \
-             that state really is empty.",
+             Run `oxid init` first, which imports it, or pass --allow-empty-state if that \
+             state really is empty.",
             ws.name,
             source
         );

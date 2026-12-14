@@ -3771,3 +3771,55 @@ resource "null_resource" "b" {{
         "bridge"
     );
 }
+
+/// The never-imported-state guard is for `default`, where init imports: a new workspace starts
+/// empty, as in Terraform, and plans.
+#[test]
+fn empty_state_guard_leaves_other_workspaces_alone() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nterraform {{\n  backend \"local\" {{\n    path = \"s/t.tfstate\"\n  }}\n}}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    std::fs::create_dir(dir.path().join("s")).unwrap();
+    std::fs::write(
+        dir.path().join("s/t.tfstate"),
+        opentofu_state("registry.opentofu.org"),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("1 to add"), "{plan}");
+}
+
+/// Init does not import again into a workspace that was used, even if it is empty now (all
+/// destroyed), and so does not fail when the backend cannot be reached any more.
+#[test]
+fn init_does_not_import_into_a_used_workspace() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+terraform {{
+  backend "s3" {{
+    bucket   = "b"
+    key      = "k.tfstate"
+    region   = "us-east-1"
+    endpoint = "http://127.0.0.1:1"
+  }}
+}}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    let aws = [
+        ("AWS_ACCESS_KEY_ID", "x"),
+        ("AWS_SECRET_ACCESS_KEY", "y"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_MAX_ATTEMPTS", "1"),
+    ];
+    fails(oxid_env(dir.path(), &["init"], &aws), "s3://b/k.tfstate");
+    ok(oxid(
+        dir.path(),
+        &["apply", "--auto-approve", "--allow-empty-state"],
+    ));
+    ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(state_addresses(dir.path()).is_empty());
+    ok(oxid_env(dir.path(), &["init"], &aws));
+}
