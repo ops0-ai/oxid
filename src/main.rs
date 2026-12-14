@@ -3,13 +3,23 @@
 use std::path::Path;
 use std::sync::Arc;
 
-/// Reset SIGPIPE to default behavior so piping (e.g. `oxid graph | dot`) exits cleanly
-/// instead of panicking on broken pipe.
-#[cfg(unix)]
-fn reset_sigpipe() {
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+/// SIGPIPE stays ignored (Rust's default): with it fatal, a write to a provider's unix socket
+/// after the provider closed it killed oxid on Linux mid-run. A closed stdout (`oxid graph |
+/// head`) instead exits quietly with the status a SIGPIPE death gives.
+fn quiet_broken_stdout() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
 }
 
 use anyhow::{bail, Context, Result};
@@ -375,8 +385,7 @@ fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, Strin
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    #[cfg(unix)]
-    reset_sigpipe();
+    quiet_broken_stdout();
 
     // Terraform spells long flags with one dash (`-refresh=false`); clap wants two, and would
     // read `-target=x` as `-t` with the value `arget=x`.
@@ -607,6 +616,13 @@ fn workspace_override() -> Result<Option<(&'static str, String)>> {
 
 /// The workspace in use: `OXID_WORKSPACE` or `TF_WORKSPACE` (see [`workspace_override`]), else
 /// the one chosen by `oxid workspace select` (`<working dir>/.workspace`), else `default`.
+/// The configuration, with `terraform.workspace` set to the selected workspace.
+fn load_selected_workspace(cli: &Cli) -> Result<config::types::WorkspaceConfig> {
+    let mut workspace = loader::load_workspace(Path::new(&cli.config))?;
+    workspace.workspace_name = selected_workspace_name(cli)?;
+    Ok(workspace)
+}
+
 fn selected_workspace_name(cli: &Cli) -> Result<String> {
     if let Some((_, name)) = workspace_override()? {
         return Ok(name);
@@ -1007,7 +1023,7 @@ async fn cmd_plan(
     destroy: bool,
     out_file: Option<&str>,
 ) -> Result<bool> {
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
 
     // Validate count/for_each references before planning
     let validation_errors = dag::validation::validate_count_references(&workspace);
@@ -1169,7 +1185,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     if !auto_approve {
         require_input(cli)?;
     }
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
 
     // Validate count/for_each references before applying
     let validation_errors = dag::validation::validate_count_references(&workspace);
@@ -1850,7 +1866,7 @@ async fn cmd_destroy(cli: &Cli, targets: &[String], auto_approve: bool) -> Resul
     if !auto_approve {
         require_input(cli)?;
     }
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
     let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
@@ -2413,7 +2429,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
         }
 
         ImportCommands::Resource { address, id } => {
-            let workspace = loader::load_workspace(Path::new(&cli.config))?;
+            let workspace = load_selected_workspace(cli)?;
             let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
             let (graph, _) = dag::resource_graph::build_resource_dag(
                 &workspace,
@@ -2639,7 +2655,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
 }
 
 async fn cmd_graph(cli: &Cli, graph_type: &str) -> Result<()> {
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
 
     match graph_type {
         "resource" => {
@@ -3246,7 +3262,7 @@ async fn cmd_blast_radius(
         bail!("Either provide a resource address or use --plan to auto-detect changed resources.");
     }
 
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
     let provider_map = executor::engine::build_provider_map(&workspace);
     let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
     let (graph, node_map) =
@@ -3579,7 +3595,7 @@ async fn cmd_blast_radius(
 }
 
 async fn cmd_providers(cli: &Cli) -> Result<()> {
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
     let providers = configured_providers(&workspace);
     if providers.is_empty() {
         println!("{}", "No providers required by the configuration.".dimmed());
@@ -3624,7 +3640,7 @@ async fn cmd_providers(cli: &Cli) -> Result<()> {
 }
 
 async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
-    let workspace = loader::load_workspace(Path::new(&cli.config))?;
+    let workspace = load_selected_workspace(cli)?;
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -4272,6 +4288,8 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
         workspace.variables.len(),
         workspace.outputs.len(),
     );
+
+    executor::eval::check_workspace_static(&workspace)?;
 
     // Validate provider sources
     for provider in &workspace.providers {

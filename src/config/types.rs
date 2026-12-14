@@ -79,6 +79,8 @@ pub struct WorkspaceConfig {
     /// The configuration directory (`-c`), the value of `path.root` and `path.module`.
     /// Empty when not loaded from a directory (`.` is used).
     pub root_dir: String,
+    /// The selected workspace's name, the value of `terraform.workspace` (empty: `default`).
+    pub workspace_name: String,
 }
 
 impl WorkspaceConfig {

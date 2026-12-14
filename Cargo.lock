@@ -5692,7 +5692,3 @@ dependencies = [
  "log",
  "simd-adler32",
 ]
-
-[[patch.unused]]
-name = "hcl-primitives"
-version = "0.1.11"

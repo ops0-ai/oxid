@@ -4002,3 +4002,86 @@ resource "null_resource" "b" {
     );
     assert!(!state_addresses(dir.path()).contains(&"null_resource.b[0]".to_string()));
 }
+
+/// A reader that goes away (`oxid graph | head -1`) ends oxid quietly, with no panic message,
+/// although SIGPIPE stays ignored so a closed provider socket cannot kill a run.
+#[test]
+fn closed_stdout_exits_quietly() {
+    let body: String = (0..300)
+        .map(|i| format!("resource \"null_resource\" \"r{i}\" {{}}\n"))
+        .collect();
+    let dir = project(&format!("{NULL_ONLY}\n{body}"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .arg("graph")
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(
+        !out.status.success(),
+        "graph should stop on the closed pipe"
+    );
+}
+
+/// SIGPIPE does not kill a run. On Linux a write to a provider's unix socket that the
+/// provider already closed raises it, and with the default disposition oxid died mid-run with
+/// no message (CI saw `signal: 13 (SIGPIPE)`).
+#[test]
+fn sigpipe_does_not_kill_a_run() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+resource "time_sleep" "s" { create_duration = "3s" }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply", "--auto-approve"])
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // SAFETY: signals the child we just started.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGPIPE) };
+    ok(child.wait_with_output().unwrap());
+}
+
+/// `terraform.workspace` is the selected workspace's name (issue #5, PR #9).
+#[test]
+fn terraform_workspace_is_the_selected_name() {
+    let dir = project("output \"ws\" { value = terraform.workspace }\n");
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(out.contains("ws = \"default\""), "{out}");
+    ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(out.contains("ws = \"dev\""), "{out}");
+}
+
+/// `oxid validate` refuses what `plan` refuses without values: unknown functions and
+/// undeclared names.
+#[test]
+fn validate_refuses_unknown_functions() {
+    let dir = project("output \"o\" { value = nosuchfn(1) }\n");
+    let o = oxid(dir.path(), &["validate"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("unknown function `nosuchfn()`"), "{t}");
+    let dir = project("output \"o\" { value = var.missing }\n");
+    let o = oxid(dir.path(), &["validate"]);
+    assert!(!o.status.success(), "{}", text(&o));
+}

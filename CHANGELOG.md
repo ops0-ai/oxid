@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.1 (unreleased)
+
+### Fixed
+
+- **Linux: a run could die silently with SIGPIPE.** oxid set SIGPIPE to its default action (so `oxid graph | head` would end quietly), and on Linux a write to a provider's unix socket that the provider had already closed then killed oxid mid-run with no message. SIGPIPE is ignored again; a closed stdout still ends oxid quietly (exit status 141).
+- **`terraform.workspace`** evaluates to the selected workspace's name (`default`, or the one chosen with `workspace select`, `OXID_WORKSPACE` or `TF_WORKSPACE`). It was refused as unsupported. Thanks to @SulimanAbdulrazzaq (#9) and @so0k (#5).
+- **`oxid validate`** refuses what `plan` refuses without values: calls to unknown functions and references to undeclared variables, locals, resources and data sources. It reported such configurations as valid.
+
+### Changed
+
+- The vendored `hcl-primitives` patch is gone: upstream 0.1.13 keeps whole numbers beyond 64 bits exact, as the patch did.
+
 ## v0.5.0 (2026-12-13)
 
 Oxid 0.5 makes state a real database, checks everything it downloads, refuses to guess, and plans in parallel.

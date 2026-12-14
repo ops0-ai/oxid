@@ -37,6 +37,8 @@ pub struct EvalScope {
     multi_instance: HashMap<String, bool>,
     /// `path.root` / `path.module` (see `WorkspaceConfig::root_dir`).
     pub root_dir: String,
+    /// `terraform.workspace`.
+    pub workspace_name: String,
     /// Variables declared `sensitive = true`.
     pub sensitive_vars: HashSet<String>,
     /// See [`EvalScope::with_secrets`].
@@ -71,6 +73,10 @@ impl EvalScope {
                 .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
                 .collect(),
             root_dir: workspace.root_dir.clone(),
+            workspace_name: match workspace.workspace_name.as_str() {
+                "" => "default".to_string(),
+                name => name.to_string(),
+            },
             sensitive_vars: workspace
                 .variables
                 .iter()
@@ -570,6 +576,9 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
             )),
             other => bail!("unsupported attribute `path.{}`", other),
         },
+        "terraform" if parts.len() == 2 && parts[1] == "workspace" => {
+            Ok(Json::String(ctx.scope.workspace_name.clone()))
+        }
         "self" | "terraform" | "module" => {
             bail!("`{}.*` references are not supported yet", head)
         }
@@ -1157,6 +1166,30 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             builtin(name, &values)
         }
     }
+}
+
+/// [`check_static`] over every expression in the configuration, for `oxid validate`: the
+/// errors `plan` would stop on that need no values (unknown functions, undeclared names).
+pub fn check_workspace_static(workspace: &WorkspaceConfig) -> Result<()> {
+    let ctx = EvalContext::for_workspace(workspace, HashMap::new(), Arc::new(DashMap::new()));
+    for r in workspace.resources.iter().chain(&workspace.data_sources) {
+        let addr = format!("{}.{}", r.resource_type, r.name);
+        let exprs = r
+            .count
+            .iter()
+            .chain(&r.for_each)
+            .chain(r.attributes.values());
+        for e in exprs {
+            check_static(e, &ctx).with_context(|| addr.clone())?;
+        }
+    }
+    for o in &workspace.outputs {
+        check_static(&o.value, &ctx).with_context(|| format!("output.{}", o.name))?;
+    }
+    for (name, e) in &workspace.locals {
+        check_static(e, &ctx).with_context(|| format!("local.{name}"))?;
+    }
+    Ok(())
 }
 
 /// Errors in `expr` that do not depend on values: references to undeclared variables, locals,
