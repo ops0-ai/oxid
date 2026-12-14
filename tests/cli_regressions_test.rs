@@ -3920,3 +3920,85 @@ resource "local_file" "f" {
     ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
     assert!(state_addresses(dir.path()).is_empty());
 }
+
+/// An unchanged resource a change reads is not locked by apply: if another run replaces it
+/// while the apply runs, the change is refused when it starts instead of using stale values.
+#[test]
+fn apply_refuses_a_dependency_replaced_while_it_runs() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+variable "v" {
+  type    = string
+  default = "one"
+}
+variable "on" {
+  type    = bool
+  default = false
+}
+resource "null_resource" "d" {
+  triggers = { v = var.v }
+}
+resource "time_sleep" "s" {
+  count           = var.on ? 1 : 0
+  create_duration = "4s"
+}
+resource "null_resource" "b" {
+  count    = var.on ? 1 : 0
+  triggers = { d = null_resource.d.id, s = time_sleep.s[0].id }
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+
+    let mut r1 = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply", "--auto-approve"])
+        .env("NO_COLOR", "1")
+        .env("TF_VAR_on", "true")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = r1.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("time_sleep.s[0]: Creating") {
+                tx.send(()).unwrap();
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("apply never started time_sleep.s[0]");
+    // R2 replaces the dependency while R1 waits for the sleep.
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve", "--target", "null_resource.d"],
+        &[("TF_VAR_v", "two")],
+    ));
+    let status = r1.wait().unwrap();
+    let mut err = String::new();
+    r1.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let out = reader.join().unwrap() + &err;
+    assert!(!status.success(), "applied with a stale dependency:\n{out}");
+    assert!(
+        out.contains("null_resource.d (read by null_resource.b[0]) changed in state while"),
+        "{out}"
+    );
+    assert!(!state_addresses(dir.path()).contains(&"null_resource.b[0]".to_string()));
+}

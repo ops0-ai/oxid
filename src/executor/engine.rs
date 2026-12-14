@@ -821,6 +821,9 @@ impl ResourceEngine {
             .iter()
             .map(|c| (c.address.as_str(), c))
             .collect();
+        // The unchanged resources each change reads, with their planned versions: this run does
+        // not lock them, so they are checked again just before the change is made.
+        let mut read_deps: HashMap<String, Vec<(String, Option<i64>)>> = HashMap::new();
         for c in &changing {
             let Some(&idx) = node_map.get(&c.address) else {
                 continue;
@@ -831,6 +834,12 @@ impl ResourceEngine {
             }
             for dep in deps {
                 if let Some(p) = planned.get(graph[dep].address()) {
+                    if p.action == ResourceAction::NoOp && p.moved_from.is_none() {
+                        read_deps
+                            .entry(c.address.clone())
+                            .or_default()
+                            .push((p.address.clone(), p.prior_version));
+                    }
                     if !unchanged_since_plan(p) {
                         anyhow::bail!(
                             "{} (read by {}) changed in state after this plan was made \
@@ -842,6 +851,7 @@ impl ResourceEngine {
                 }
             }
         }
+        let read_deps = Arc::new(read_deps);
         // The approved plan: each apply-time provider plan is compared with it, and unchanged
         // resources pass on the (refreshed) values it was planned with.
         let approved: Arc<HashMap<String, PlannedChange>> = Arc::new(
@@ -959,6 +969,7 @@ impl ResourceEngine {
             let plan_sensitive = Arc::clone(&plan_sensitive);
             let writer = writer.clone();
             let approved = Arc::clone(&approved);
+            let read_deps = Arc::clone(&read_deps);
 
             Box::pin(async move {
                 match node {
@@ -1021,6 +1032,24 @@ impl ResourceEngine {
                             }
                             return Ok(None);
                         };
+
+                        // Unchanged resources this change reads are not locked: one another run
+                        // changed since the start of this apply would give it stale values.
+                        // shortcut: a change in the moment between this check and the provider
+                        // call is not caught; lock read dependencies if that ever matters.
+                        if let Some(deps) = read_deps.get(address) {
+                            let names: Vec<String> = deps.iter().map(|(a, _)| a.clone()).collect();
+                            let now = backend.get_resource_versions(&ws_id, &names).await?;
+                            if let Some((dep, _)) =
+                                deps.iter().find(|(a, v)| now.get(a) != v.as_ref())
+                            {
+                                crate::state::lock::request_stop();
+                                anyhow::bail!(
+                                    "{dep} (read by {address}) changed in state while this apply \
+                                     ran (another run?), so nothing more is applied. Re-run apply."
+                                );
+                            }
+                        }
 
                         let user_config = attributes_to_json(&config.attributes, &eval_ctx)
                             .with_context(|| format!("{}: invalid configuration", address))?;
