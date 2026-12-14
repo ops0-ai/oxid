@@ -292,11 +292,20 @@ fn build_dag(
         for expr in resource.count.iter().chain(resource.for_each.iter()) {
             refs.extend(extract_references_from_expression(expr));
         }
-        let refs = resolve_through_locals(refs, &workspace.locals);
+        let mut refs = resolve_through_locals(refs, &workspace.locals);
+        refs.sort_unstable();
+        refs.dedup();
         for ref_address in &refs {
-            let from_indices = resolve_dep_indices(ref_address, &node_map, &base_to_indices);
-            for &from_idx in &from_indices {
-                for &to_idx in &to_indices {
+            for &to_idx in &to_indices {
+                let at = graph[to_idx].index().cloned();
+                let from_indices = resolve_ref_indices(
+                    ref_address,
+                    at.as_ref(),
+                    !destroy,
+                    &node_map,
+                    &base_to_indices,
+                );
+                for from_idx in from_indices {
                     if from_idx != to_idx {
                         graph.add_edge(from_idx, to_idx, DependencyEdge::Implicit);
                     }
@@ -326,8 +335,9 @@ fn build_dag(
                 &workspace.locals,
             );
             for ref_address in &refs {
-                let from_indices = resolve_dep_indices(ref_address, &node_map, &base_to_indices);
-                for &from_idx in &from_indices {
+                let from_indices =
+                    resolve_ref_indices(ref_address, None, !destroy, &node_map, &base_to_indices);
+                for from_idx in from_indices {
                     graph.add_edge(from_idx, to_idx, DependencyEdge::Implicit);
                 }
             }
@@ -357,6 +367,55 @@ fn resolve_dep_indices(
         return indices.clone();
     }
     vec![]
+}
+
+/// The nodes an expression reference (`aws_vpc.main`, or `aws_instance.web[<index>]` as
+/// [`collect_references`] gives it) needs, for the instance `at` of the referring resource.
+/// With `exact`, an index known before planning (a literal, `count.index`, `each.key`,
+/// `each.value`) that names a configured instance links that instance only, as evaluation
+/// reads only it; any other index links every instance.
+fn resolve_ref_indices(
+    reference: &str,
+    at: Option<&ResourceIndex>,
+    exact: bool,
+    node_map: &HashMap<String, NodeIndex>,
+    base_to_indices: &HashMap<String, Vec<NodeIndex>>,
+) -> Vec<NodeIndex> {
+    let Some((base, index)) = reference.strip_suffix(']').and_then(|r| r.split_once('[')) else {
+        return resolve_dep_indices(reference, node_map, base_to_indices);
+    };
+    let instance = static_key(index, at)
+        .filter(|_| exact)
+        .and_then(|key| crate::executor::eval::instance_address(base, &key).ok())
+        .and_then(|address| node_map.get(&address));
+    match instance {
+        Some(&idx) => vec![idx],
+        None => resolve_dep_indices(base, node_map, base_to_indices),
+    }
+}
+
+/// The instance key an index expression (the text between the brackets) evaluates to in
+/// the instance `at`, when it is known before planning. Mirrors `eval_index`.
+fn static_key(index: &str, at: Option<&ResourceIndex>) -> Option<serde_json::Value> {
+    use serde_json::Value as Json;
+    match (index, at) {
+        ("count.index", Some(ResourceIndex::Count(i))) => Some(Json::from(*i)),
+        ("each.key", Some(ResourceIndex::ForEach(k, _))) => Some(Json::String(k.clone())),
+        // As `EvalContext::with_index` sets `each.value`
+        ("each.value", Some(ResourceIndex::ForEach(k, v))) => {
+            Some(serde_json::from_str(v).unwrap_or_else(|_| Json::String(k.clone())))
+        }
+        ("count.index" | "each.key" | "each.value", _) => None,
+        _ => match index.parse::<u64>() {
+            Ok(n) => Some(Json::from(n)),
+            Err(_) => match crate::hcl::parser::parse_expression_str(index).ok()? {
+                Expression::Literal(crate::config::types::Value::String(s)) => {
+                    Some(Json::String(s))
+                }
+                _ => None,
+            },
+        },
+    }
 }
 
 /// Resources whose `count` or `for_each` is known to be empty before anything is planned:
@@ -529,8 +588,14 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
                         // individual resource addresses (modules are opaque).
                     }
                     _ => {
-                        // resource_type.name pattern
-                        refs.push(format!("{}.{}", parts[0], parts[1]));
+                        // resource_type.name, with its instance index if one follows
+                        let base = format!("{}.{}", parts[0], parts[1]);
+                        match parts.get(2) {
+                            Some(i) if i.starts_with('[') && i != "[*]" => {
+                                refs.push(format!("{base}{i}"))
+                            }
+                            _ => refs.push(base),
+                        }
                     }
                 }
             }
@@ -558,15 +623,28 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
             key_expr,
             value_expr,
             condition,
+            key_var,
+            val_var,
             ..
         } => {
             collect_references(collection, refs);
+            let start = refs.len();
             if let Some(k) = key_expr {
                 collect_references(k, refs);
             }
             collect_references(value_expr, refs);
             if let Some(c) = condition {
                 collect_references(c, refs);
+            }
+            // `for count, each in ...` shadows `count` / `each`: those indexes are not the
+            // instance's, so the references inside need every instance.
+            let shadows = |v: &str| v == "count" || v == "each";
+            if shadows(val_var) || key_var.as_deref().is_some_and(shadows) {
+                for r in &mut refs[start..] {
+                    if let Some(i) = r.find('[') {
+                        r.truncate(i);
+                    }
+                }
             }
         }
         Expression::Template(parts) => {

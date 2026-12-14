@@ -406,7 +406,13 @@ impl ResourceEngine {
             let planner = Arc::clone(&walker_planner);
             Box::pin(async move { planner.run(idx, node).await })
         });
-        let results = DagWalker::new(self.parallelism)
+        // Under -target only the target set is walked: what lies outside plans nothing, and
+        // the set holds what its nodes depend on (destroy: what plans before them is unused).
+        let mut walker = DagWalker::new(self.parallelism);
+        if let Some(ref t) = target_indices {
+            walker = walker.only(t.clone());
+        }
+        let results = walker
             .walk(
                 &graph,
                 Arc::new(executor),
