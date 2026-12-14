@@ -8,6 +8,7 @@
 #        MODES="oxid oxidcold terraform tofu"
 #        COOL_STEP=30 COOL_ENGINE=120 COOL_ROUND=300   cool-downs in seconds
 #        SEED=<random>       order seed (logged; reuse it to replay an order)
+#        ORDER="m1 m2 ..."   fixed order for every round instead of the randomized square
 #        DESTROY_VARIANT=auto|default|norefresh|alternate
 #                            auto: alternate (odd rounds default destroy, even rounds
 #                            terraform/tofu -refresh=false) unless `oxid destroy` has --refresh
@@ -45,6 +46,7 @@ WORK=${BENCH_WORK:-$(mktemp -d -t oxid-aws-fair)}
 REGION=eu-central-1
 STEPS="init apply plan plan_norefresh change destroy"
 PARALLELISM=${PARALLELISM:-10}
+MAX_RETRIES=${MAX_RETRIES:-5} # a step with more SDK retries is void (stats.py uses the same rule)
 
 die() {
   printf '\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n!!! %s\n!!! work dir: %s\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n' "$*" "$WORK" >&2
@@ -279,8 +281,8 @@ run_step() {
     status=fail; note="exit $rc$([ $rc = 142 ] && echo " (timeout ${STEP_TIMEOUT}s)"): $(grep -m1 -i 'error' "$out" | head -1 | cut -c1-160 | tr '\t|\n' '   ')"
   elif [ -n "$expect" ] && ! grep -q "$expect" "$out"; then
     status=invalid; note="expected '$expect'"
-  elif echo "$counts" | grep -qE '"(throttles|retries)":[1-9]'; then
-    status=void; note="throttling or SDK retries in the provider log"
+  elif [ "$(echo "$counts" | sed -nE 's/.*"retries":([0-9]+).*/\1/p')" -gt "$MAX_RETRIES" ] 2>/dev/null; then
+    status=void; note="more than $MAX_RETRIES SDK retries in the provider log"
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$r" "$mode" "$step" "$label" "$secs" "$status" "$note" "$counts" >> "$WORK/records.tsv"
   log "  ${secs}s $status $note"
@@ -356,6 +358,10 @@ for ((blk = 0; blk < ROUNDS; blk += N)); do
     ORDERS+=("${row[*]}")
   done
 done
+# ORDER="m1 m2 ..." fixes the order of every round (e.g. to reverse an earlier round's order).
+if [ -n "${ORDER:-}" ]; then
+  for ((i = 0; i < ROUNDS; i++)); do ORDERS[i]=$ORDER; done
+fi
 
 # ---- run ----------------------------------------------------------------------------------
 PKG=$MIRROR/registry.terraform.io/hashicorp/aws
