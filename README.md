@@ -21,7 +21,7 @@
 
 Oxid reads your existing `.tf` files, talks directly to any Terraform provider via gRPC, and stores state in SQLite or PostgreSQL. No Terraform or OpenTofu binary required.
 
-- **State as a database:** one versioned row per resource in SQLite or PostgreSQL, per-resource locks, stale plans refused, every create and delete journaled so a crash never leaves untracked resources behind, secrets masked in output and encrypted at rest on PostgreSQL, and a read-only role for SQL queries.
+- **State as a database:** one versioned row per resource in SQLite or PostgreSQL, per-resource locks, stale plans refused, every create and delete journaled first so after a crash the next run lists what may exist but isn't in state, secrets masked in output (sensitive outputs encrypted at rest on PostgreSQL), and a read-only role for SQL queries.
 - **Speed:** faster than Terraform 1.17.3 and OpenTofu 1.13.11 on every step we measured except init at 1,000 resources, where OpenTofu was 0.01s ahead. A 1,000-resource destroy took 0.21s, against 14.00s and 1.32s (providers making no network calls; against real AWS the gap is mostly in plans). See [Speed](#speed).
 
 ```bash
