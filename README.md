@@ -40,29 +40,41 @@ Error: aws_instance.api changed in state after this plan was made (another run?)
 
 ## Speed
 
-Measured against current releases: Oxid 0.5.0, Terraform 1.17.3 and OpenTofu 1.13.11 on an Apple M3 Max (16 cores). Wall-clock seconds on the same generated configuration, providers already cached. 1,000 resources is the median of 5 runs; 5,000 is one run. Raw results are in [`bench/results/`](bench/results/).
+Measured against current releases: Oxid 0.5.0, Terraform 1.17.3 and OpenTofu 1.13.11 on an Apple M3 Max (16 cores). Wall-clock seconds on the same generated configuration, providers already cached. 1,000 resources is the median of 5 runs; 5,000 and the dense configuration are one run each. Raw results are in [`bench/results/`](bench/results/).
 
 **1,000 resources**
 
 | step | Oxid | Terraform | OpenTofu | Oxid vs Terraform | Oxid vs OpenTofu |
 |---|---:|---:|---:|---:|---:|
-| init | 0.06s | 0.54s | 0.06s | 9.0× | same |
-| first apply | 1.03s | 10.98s | 1.37s | 11× | 1.3× |
-| no-op plan | 0.36s | 0.92s | 0.88s | 2.6× | 2.4× |
-| no-op plan, refresh off | 0.26s | 0.80s | 0.75s | 3.1× | 2.9× |
+| init | 0.07s | 0.62s | 0.06s | 8.9× | same |
+| first apply | 1.05s | 10.92s | 1.38s | 10× | 1.3× |
+| no-op plan | 0.36s | 0.93s | 0.89s | 2.6× | 2.5× |
+| no-op plan, refresh off | 0.26s | 0.81s | 0.76s | 3.1× | 2.9× |
+| destroy | 0.21s | 14.00s | 1.32s | 67× | 6.3× |
 
 **5,000 resources**
 
 | step | Oxid | Terraform | OpenTofu | Oxid vs Terraform | Oxid vs OpenTofu |
 |---|---:|---:|---:|---:|---:|
-| init | 0.08s | 0.75s | 0.10s | 9.4× | 1.3× |
-| first apply | 3.22s | 145s | 5.62s | 45× | 1.7× |
-| no-op plan | 1.50s | 3.55s | 3.38s | 2.4× | 2.3× |
-| no-op plan, refresh off | 1.01s | 2.61s | 2.72s | 2.6× | 2.7× |
+| init | 0.08s | 1.09s | 0.13s | 14× | 1.6× |
+| first apply | 3.51s | 148s | 5.68s | 42× | 1.6× |
+| no-op plan | 1.46s | 3.39s | 3.38s | 2.3× | 2.3× |
+| no-op plan, refresh off | 0.98s | 2.76s | 2.74s | 2.8× | 2.8× |
+| destroy | 0.99s | 238s | 5.11s | 241× | 5.2× |
 
-The provider here (`null_resource` chains from `bench/gen.py`) makes no network calls, so these numbers measure the engine: parsing, graph walking, provider calls and state writes. Against a real cloud the API calls take most of the time, and the gap narrows. Reproduce with `bench/run.sh 1000 oxid terraform tofu`. Destroy is not measured in these runs.
+**1,000 resources, dense `count`/`for_each` cross-references** (`bench/gen.py --dense`)
 
-These configurations do not stress `count`/`for_each`: configurations with dense `count`/`for_each` cross-references currently plan slower than Terraform (a fix is in progress).
+| step | Oxid | Terraform | OpenTofu | Oxid vs Terraform | Oxid vs OpenTofu |
+|---|---:|---:|---:|---:|---:|
+| first apply | 1.00s | 9.54s | 2.25s | 9.5× | 2.3× |
+| no-op plan | 0.38s | 0.90s | 0.90s | 2.4× | 2.4× |
+| no-op plan, refresh off | 0.28s | 0.80s | 0.79s | 2.9× | 2.8× |
+| no-op plan, `-target=null_resource.b[0]` | 0.05s | 0.42s | 0.41s | 8.4× | 8.2× |
+| destroy | 0.23s | 12.18s | 2.15s | 53× | 9.3× |
+
+The provider here (`null_resource` chains from `bench/gen.py`) makes no network calls, so these numbers measure the engine: parsing, graph walking, provider calls and state writes. Against a real cloud the API calls take most of the time, and the gap narrows. Reproduce with `bench/run.sh 1000 oxid terraform tofu` (add `BENCH_GEN_FLAGS=--dense BENCH_TARGET='null_resource.b[0]'` for the dense run). Every destroy was checked to leave no resources in state.
+
+`-target=b[0]` plans only `a[0]` where Terraform and OpenTofu plan every instance of `a`, so part of the `-target` gap is doing less work.
 
 ## State as a database
 
@@ -133,7 +145,7 @@ Oxid is built for runs nobody is watching. An agent can:
 
 **How is this different from the `pg` backend in Terraform or OpenTofu?** That backend stores the whole state as one document in one row behind one lock. Oxid stores one row per resource with a version, so runs that touch different resources proceed in parallel and stale plans are refused.
 
-**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3× and a no-op plan 2.4× faster; init is the same. Against Terraform 1.17.3 the gap is larger (11× on first apply). Configurations with dense `count`/`for_each` cross-references currently plan slower than Terraform (a fix is in progress). See [Speed](#speed).
+**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3×, a no-op plan 2.5× and destroy 6.3× faster; init is the same. Against Terraform 1.17.3 the gap is larger (10× on first apply, 67× on destroy). See [Speed](#speed).
 
 **Is it open source?** Yes, Apache-2.0.
 
