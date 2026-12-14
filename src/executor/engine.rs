@@ -1083,6 +1083,11 @@ impl ResourceEngine {
                                 format!("{}: provider failed to plan the change", address)
                             })?;
 
+                        // An approved replacement stays one, as in OpenTofu, which plans the new
+                        // object as a create and keeps the approved action: a force-new value
+                        // unknown at plan may turn out unchanged.
+                        let approved_replace =
+                            approved.is_some_and(|a| a.action == ResourceAction::Replace);
                         // Apply only what was approved.
                         if let Some(approved) = approved {
                             let action = match determine_action(
@@ -1096,6 +1101,7 @@ impl ResourceEngine {
                                 {
                                     ResourceAction::Replace
                                 }
+                                _ if approved_replace => ResourceAction::Replace,
                                 a => a,
                             };
                             // A replacement is planned as a create, as plan does.
@@ -1133,7 +1139,8 @@ impl ResourceEngine {
                         marks.dedup();
 
                         // A tainted object (a create that failed part way) is replaced.
-                        let replace = !plan_result.requires_replace.is_empty()
+                        let replace = approved_replace
+                            || !plan_result.requires_replace.is_empty()
                             || stored.is_some_and(|s| s.tainted);
 
                         // If prior state exists and planned state matches it, no changes needed.

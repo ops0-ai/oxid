@@ -3823,3 +3823,38 @@ resource "null_resource" "a" {{}}
     assert!(state_addresses(dir.path()).is_empty());
     ok(oxid_env(dir.path(), &["init"], &aws));
 }
+
+/// A replacement approved because a force-new value was unknown at plan stays a replacement at
+/// apply even when that value turns out unchanged, as in OpenTofu (which plans the new object
+/// as a create and keeps the approved action); it was refused as "now NoOp".
+#[test]
+fn approved_replacement_with_unknown_trigger_is_applied() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{
+  type    = string
+  default = "one"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ v = var.v }}
+}}
+data "null_data_source" "d" {{
+  inputs     = {{ k = "same" }}
+  depends_on = [null_resource.a]
+}}
+resource "null_resource" "b" {{
+  triggers = {{ k = data.null_data_source.d.outputs["k"] }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let before = attributes(dir.path(), "null_resource.b")["id"].clone();
+    let out = ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_v", "two")],
+    ));
+    assert!(out.contains("2 added"), "{out}");
+    assert_ne!(attributes(dir.path(), "null_resource.b")["id"], before);
+}
