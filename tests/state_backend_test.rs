@@ -453,6 +453,65 @@ async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
     );
 }
 
+/// What another run may be changing: its unexpired locks and the journal rows of live runs
+/// (their holder still holds a lock); not the caller's own locks or runs, expired locks, rows
+/// of runs whose holder holds nothing (or of no run), or addresses not asked about.
+async fn check_locked_by_others(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let other = b
+        .create_workspace(&format!("{ws_name}-other"))
+        .await
+        .unwrap();
+    let asked = s(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+    assert!(b
+        .locked_by_others(&ws, &asked, "me")
+        .await
+        .unwrap()
+        .is_empty());
+    b.acquire_locks(&ws, &s(&["c", "x"]), "them", 300)
+        .await
+        .unwrap();
+    b.acquire_locks(&ws, &s(&["a"]), "me", 300).await.unwrap();
+    b.acquire_locks(&ws, &s(&["d"]), "them", 1).await.unwrap();
+    b.acquire_locks(&other, &s(&["f"]), "them", 300)
+        .await
+        .unwrap();
+    let alive = b.start_run(&ws, "apply", 1, "them").await.unwrap();
+    let dead = b.start_run(&ws, "apply", 1, "gone").await.unwrap();
+    let mine = b.start_run(&ws, "apply", 1, "me").await.unwrap();
+    let rows = [
+        (&ws, "e", Some(&alive)),
+        (&ws, "e", Some(&alive)),
+        (&ws, "g", Some(&dead)),
+        (&ws, "h", None),
+        (&ws, "i", Some(&mine)),
+        (&other, "b", Some(&alive)),
+    ];
+    for (workspace_id, address, run_id) in rows {
+        b.add_pending_op(&oxid::state::models::PendingOp {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: workspace_id.clone(),
+            run_id: run_id.cloned(),
+            address: address.into(),
+            action: "replace-create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        b.locked_by_others(&ws, &asked, "me").await.unwrap(),
+        ["c", "d", "e"]
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(
+        b.locked_by_others(&ws, &asked, "me").await.unwrap(),
+        ["c", "e"]
+    );
+    assert!(b.locked_by_others(&ws, &[], "me").await.unwrap().is_empty());
+}
+
 async fn pending_addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
     let ops = b.list_pending_ops(ws, "me").await.unwrap();
     ops.into_iter().map(|p| p.address).collect()
@@ -768,6 +827,11 @@ async fn sqlite() -> SqliteBackend {
     let b = SqliteBackend::open_memory().unwrap();
     b.initialize().await.unwrap();
     b
+}
+
+#[tokio::test]
+async fn sqlite_locked_by_others() {
+    check_locked_by_others(&sqlite().await, "ws").await;
 }
 
 #[tokio::test]
@@ -1344,6 +1408,13 @@ mod pg {
             .unwrap();
         assert_eq!(v, 7);
         pool.close().await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_locked_by_others() {
+        let t = pg_or_skip!();
+        check_locked_by_others(&t.backend().await, "ws").await;
         t.drop().await;
     }
 

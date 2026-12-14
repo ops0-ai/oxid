@@ -193,10 +193,8 @@ resource "null_resource" "n" {{ count = 30 }}
     assert!(saved.contains(&"null_resource.n[5]".to_string()), "{out}");
     assert_eq!(count(dir.path(), "resource_history") as usize, saved.len());
     // A journal row committed in the failed batch is answered as failed, so its operation
-    // never ran: the row stays (shown next run), but never for an object that was saved.
-    for p in query(dir.path(), "SELECT address FROM pending_ops") {
-        assert!(!saved.contains(&p["address"].as_str().unwrap().to_string()));
-    }
+    // never ran: the row is removed again. Every other one ended with its operation.
+    assert_eq!(count(dir.path(), "pending_ops"), 0, "{out}");
     let errored: Vec<_> = std::fs::read_dir(dir.path().join(".oxid"))
         .unwrap()
         .flatten()
@@ -752,4 +750,126 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     );
     assert_eq!(o.status.code(), Some(130), "{out}");
     assert!(out.contains(".oxid/errored-"), "{out}");
+}
+
+/// Wait (up to a minute) until `sql`, a `SELECT COUNT(*) AS n`, counts something.
+fn wait_for(dir: &Path, sql: &str) {
+    for _ in 0..300 {
+        if query(dir, sql)[0]["n"].as_i64().unwrap() > 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    panic!("timed out waiting for {sql}");
+}
+
+/// Two runs: one replaces `d` (its new row commits only when the slow create returns); the
+/// other changes `r`, which reads `d` but does not change it, so does not lock it. Its
+/// version checks see only the old, committed `d`; the other run's lock on it refuses.
+#[test]
+fn a_read_resource_another_run_is_replacing_is_refused() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+variable "x" {{ default = "1" }}
+variable "wait" {{ default = "0s" }}
+variable "y" {{ default = "1" }}
+resource "time_sleep" "d" {{
+  create_duration = var.wait
+  triggers        = {{ x = var.x }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+resource "null_resource" "r" {{
+  triggers   = {{ y = var.y }}
+  depends_on = [time_sleep.d]
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let replacing = [("TF_VAR_x", "2"), ("TF_VAR_wait", "20s")];
+    let other = oxid_cmd(dir.path(), &["apply", "--auto-approve"], &replacing)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The replacement is journaled: its create is with the provider.
+    wait_for(
+        dir.path(),
+        "SELECT COUNT(*) AS n FROM pending_ops WHERE address = 'time_sleep.d'",
+    );
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_y", "2")],
+    ));
+    assert!(
+        out.contains("time_sleep.d (read by this apply) is being changed by another run"),
+        "{out}"
+    );
+    assert!(!out.contains("null_resource.r: Creating"), "{out}");
+    ok(other.wait_with_output().unwrap());
+    // Once that run is done, the change applies.
+    let out = ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[replacing[0], replacing[1], ("TF_VAR_y", "2")],
+    ));
+    let r = query(
+        dir.path(),
+        "SELECT attributes_json FROM resources WHERE address = 'null_resource.r'",
+    );
+    assert_eq!(r[0]["attributes_json"]["triggers"]["y"], "2", "{out}");
+}
+
+/// The same check just before each change: a read resource another run starts changing
+/// while this apply runs stops it before that change is sent.
+#[test]
+fn a_read_resource_locked_by_another_run_mid_apply_stops_the_change() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+variable "wait" {{ default = "0s" }}
+variable "y" {{ default = "1" }}
+resource "time_sleep" "d" {{ create_duration = "0s" }}
+resource "time_sleep" "wait" {{
+  create_duration = var.wait
+  triggers        = {{ y = var.y }}
+}}
+resource "null_resource" "r" {{
+  triggers   = {{ y = var.y }}
+  depends_on = [time_sleep.d, time_sleep.wait]
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let run = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_y", "2"), ("TF_VAR_wait", "15s")],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    // `wait` is being created (15s); meanwhile another run locks `d`, which `r` reads.
+    wait_for(
+        dir.path(),
+        "SELECT COUNT(*) AS n FROM pending_ops WHERE address = 'time_sleep.wait' \
+         AND action LIKE '%create'",
+    );
+    let db = dir.path().join(".oxid/oxid.db");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        b.acquire_locks(&ws, &["time_sleep.d".into()], "carol@elsewhere pid=1", 600)
+            .await
+            .unwrap();
+    });
+    let out = fails(run.wait_with_output().unwrap());
+    assert!(
+        out.contains("time_sleep.d (read by null_resource.r) is being changed by another run"),
+        "{out}"
+    );
+    assert!(!out.contains("null_resource.r: Creating"), "{out}");
 }

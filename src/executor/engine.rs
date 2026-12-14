@@ -857,6 +857,16 @@ impl ResourceEngine {
                 }
             }
         }
+        // A read resource another run is changing (it is locked, or journaled by a live run)
+        // has no new version yet; the object it read may be the one being replaced.
+        let mut read: Vec<String> = read_deps
+            .values()
+            .flatten()
+            .map(|(a, _)| a.clone())
+            .collect();
+        read.sort();
+        read.dedup();
+        refuse_changing_reads(&*backend, workspace_id, &read, None).await?;
         let read_deps = Arc::new(read_deps);
         // The approved plan: each apply-time provider plan is compared with it, and unchanged
         // resources pass on the (refreshed) values it was planned with.
@@ -1040,11 +1050,15 @@ impl ResourceEngine {
                         };
 
                         // Unchanged resources this change reads are not locked: one another run
-                        // changed since the start of this apply would give it stale values.
-                        // shortcut: a change in the moment between this check and the provider
-                        // call is not caught; lock read dependencies if that ever matters.
+                        // changed, or started changing, since the start of this apply would give
+                        // it stale values. Locks first: a run that locks one and commits after
+                        // that is caught by the version check.
+                        // shortcut: another run that locks one after these checks, while this
+                        // change is in flight, is not caught; lock read dependencies if that
+                        // ever matters.
                         if let Some(deps) = read_deps.get(address) {
                             let names: Vec<String> = deps.iter().map(|(a, _)| a.clone()).collect();
+                            refuse_changing_reads(&*backend, &ws_id, &names, Some(address)).await?;
                             let now = backend.get_resource_versions(&ws_id, &names).await?;
                             if let Some((dep, _)) =
                                 deps.iter().find(|(a, v)| now.get(a) != v.as_ref())
@@ -3289,6 +3303,37 @@ fn targeted_nodes(
         }
     }
     included
+}
+
+/// Fail if another run is changing one of the `read` resources (it holds a lock, or has an
+/// operation journaled, there): its committed row may be the object being replaced. `reader`: the
+/// change about to be made (the apply then stops), or `None` before anything is applied.
+async fn refuse_changing_reads(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    read: &[String],
+    reader: Option<&str>,
+) -> Result<()> {
+    if read.is_empty() {
+        return Ok(());
+    }
+    let busy = backend
+        .locked_by_others(workspace_id, read, crate::state::lock::process_holder())
+        .await?;
+    let Some(dep) = busy.first() else {
+        return Ok(());
+    };
+    if let Some(reader) = reader {
+        crate::state::lock::request_stop();
+        anyhow::bail!(
+            "{dep} (read by {reader}) is being changed by another run, so nothing more is \
+             applied. Re-run apply once that run is done."
+        );
+    }
+    anyhow::bail!(
+        "{dep} (read by this apply) is being changed by another run. Re-run apply once that \
+         run is done."
+    )
 }
 
 /// The managed resources whose values `idx` passes on: itself if it is one, else (a data
