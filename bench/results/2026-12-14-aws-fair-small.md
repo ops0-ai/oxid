@@ -1,13 +1,52 @@
 # Real-AWS benchmark: small (60 resources, eu-central-1), 2026-12-14
 
+## Safe summary
+
+Quote these statements; everything else in this report is supporting detail.
+
+- **Setup:** 60 free AWS resources in eu-central-1, 4 rounds in a balanced randomized order,
+  parallelism 5 on every engine, from a laptop with an RTT of 153–211 ms.
+- **Where Oxid (cold schema cache) is faster:** the ranges below do not overlap with
+  Terraform 1.17.3's or OpenTofu 1.13.11's. Median of 4 runs.
+  - refresh-off no-op plan: 1.44 s, against 2.25 s (Terraform) and 2.20 s (OpenTofu);
+  - 10% in-place change (apply): 8.98 s, against 11.50 s and 11.45 s;
+  - destroy, every engine refreshing first: 15.01 s, against 18.75 s and 18.48 s.
+- **Ties:** first apply (27.38 s, against 28.08 s and 26.86 s) and the refreshing no-op
+  plan (7.75 s, against 8.14 s and 7.93 s) overlap. AWS API time dominates both.
+- **Equal work:** every engine made the same AWS API calls per step, apart from 2 extra STS
+  calls per destroy for Terraform and OpenTofu. They also made the same ReadResource,
+  PlanResourceChange and ApplyResourceChange calls, except on destroy.
+- **Where Oxid makes fewer calls:**
+  - on destroy, one PlanResourceChange per resource instead of two;
+  - no UpgradeResourceState or ValidateResourceConfig on unchanged resources;
+  - one provider process per command instead of 3–5.
+
+  See "What is and isn't the same work".
+- **Caveats:**
+  - 4 runs per engine; some of the gaps are about 0.5 s (see the statistics note);
+  - init is not compared (not like-for-like);
+  - Oxid's first applies hit more EC2 throttling than the others (below).
+
+## Run metadata
+
 - Machine: Mac15,9, 16 CPUs, Darwin 25.5.0
-- oxid: oxid 0.5.0 (76b7820, sha256 56aa489a28ee4ada…); terraform: Terraform v1.17.3; tofu: OpenTofu v1.13.11
+- oxid: 0.5.0 built from a5d2123 (includes the replace fix e7e4cef), binary sha256 56aa489a28ee4ada…; terraform: Terraform v1.17.3; tofu: OpenTofu v1.13.11
 - Providers (one binary for every engine, from the mirror): aws/6.32.1 ; aws sha256 ac99ec7c2fe6138e…
 - Lock-file hashes: h1:j691GxEePvwjhYV08mwgTLD/CiCG4YHdZOXL+gV6qt0= 
 - Rounds: 4; modes: oxid oxidcold terraform tofu; seed 742187438; cool-downs: 30s steps, 120s engines, 300s rounds
 - Destroy variant: default (oxid destroy refreshes: yes)
 - Parallelism 5 for every engine; every timed step logs with TF_LOG_PROVIDER=trace; change step: TF_VAR_rev=2 (6 changed, 0 added, 0 destroyed)
 - AWS account: ****8857 (masked), region eu-central-1; before the run: 1 VPCs (quota 5), 1 internet gateways (quota 5)
+- **Binary:** the line above names the source commit of the Oxid binary. Repo HEAD at run time
+  (76b7820) differed only in benchmark scripts.
+- **Retries on first apply (EC2 `CreateSubnet` throttling):**
+  - share of applies that hit at least one retry: Oxid modes 8 of 8, Terraform 0 of 4,
+    OpenTofu 1 of 4;
+  - Oxid appears to burst `CreateSubnet` harder, which costs Oxid time (SDK backoff);
+  - no step exceeded 5 retries, so none were void;
+  - the excluding-retries table shows the effect.
+- **Order and cool-downs:** this run started 33 s after the first large run ended, not
+  after the 300 s round cool-down.
 - round 1 order: oxid oxidcold tofu terraform; RTT to ssm.eu-central-1: 161 ms
 - round 1 oxid: prefix `oxb-oxid-s-r1-dab2`
 - sweep oxb-oxid-s-r1-dab2: direct checks clean, tagging API still listed (index lag; ARNs not published):  10 ec2 security-group-rule 1 ec2 subnet 
@@ -395,50 +434,70 @@ None.
 
 ## What is and isn't the same work
 
-From the Terraform, OpenTofu and Oxid architecture reviews (2026-12-13). Read every number
-above with these in mind.
+Based on the Terraform, OpenTofu and Oxid architecture reviews (2026-12-13). Read every
+number above with these points in mind.
 
-- **Same work:** one ReadResource per managed resource on refresh; on apply one
-  PlanResourceChange per resource plus a re-plan before each create or in-place update
-  (replacements differ: in the offline self-test Oxid made 30 PlanResourceChange calls
-  against 24 for 2 replacements; the AWS change step has none);
-  parallelism 10 on every engine; the same `registry.terraform.io/hashicorp/aws` 6.32.1
-  binary (filesystem mirror, one lock file); a lock-file hash check on every command. No data
-  sources in the config, so `-refresh=false` means the same thing on every engine.
+- **Same work:**
+  - one ReadResource per managed resource on every refresh, destroy included when every
+    engine's destroy refreshes;
+  - on apply, one PlanResourceChange per resource, plus a re-plan before each create or
+    in-place update. Replacements differ: in the offline self-test Oxid made 30
+    PlanResourceChange calls against 24 for 2 replacements; the AWS change step has none;
+  - the same parallelism on every engine (the value is in the metadata above);
+  - the same `registry.terraform.io/hashicorp/aws` 6.32.1 binary, from a filesystem mirror,
+    with one lock file. OpenTofu's init logs that it "calculated lock file checksums locally"
+    and rewrites its lock entry, but the `h1:` hash stays identical;
+  - a lock-file hash check on every command;
+  - no data sources in the config, so `-refresh=false` means the same thing on every engine.
 - **Different, in Oxid's favour (structural, disclosed, not neutralized):**
-  - Oxid starts each provider once per command; Terraform and OpenTofu start it 3 times per
-    plan, 4 per apply and 5 per default destroy (schema, validate, plan and apply walks).
-    With AWS each extra start costs about 0.15–0.2 s, and Configure runs again in each.
+  - Oxid starts each provider once per command. Terraform and OpenTofu start it 3 times per
+    plan, 4 per apply and 5 per destroy (schema, validate, plan and apply walks), and call
+    Configure (one STS GetCallerIdentity) again in each. The time this costs was not
+    measured separately here.
   - Oxid keeps provider schemas in an on-disk cache. The **oxid** column ran with the cache
     written by the untimed warm-up; the **oxidcold** column deleted it before every step.
-    Compute headline ratios from oxidcold.
+    Quote headline numbers from oxidcold.
   - Oxid calls UpgradeResourceState only when the stored schema version changed, calls
     ValidateResourceConfig only for resources that change, and never calls
     ValidateProviderConfig. Terraform and OpenTofu call all three every time, so they catch
-    some configuration errors Oxid does not. The RPC table shows each count.
-- **Destroy:** rows labelled `default` ran every engine's default destroy. Unless Oxid's
-  destroy refreshes (see the meta section), Oxid's default destroy does **not** refresh,
-  while Terraform's and OpenTofu's do, so those rows compare different amounts of AWS work.
-  Rows labelled `tf/tofu -refresh=false` remove that refresh (and the second
-  PlanResourceChange per resource that comes with it) but not the extra provider starts
-  or UpgradeResourceState (2 per resource), measured offline.
-- **init:** Terraform and OpenTofu install from a filesystem mirror (a symlink, no
-  registry call). Oxid's provider directory was hard-linked from the same mirror before
-  timing, so Oxid's init only re-hashes the package and creates its database.
-- **State:** Terraform 1.17 rewrites the whole `terraform.tfstate` after every resource
-  (OpenTofu writes it once, Oxid writes one SQLite row per resource). At these sizes AWS
-  API time dominates, but it is part of Terraform's apply and destroy times.
-- **Logging:** every timed step ran with `TF_LOG_PROVIDER=trace` (Terraform/OpenTofu to
-  `TF_LOG_PATH`, Oxid with `-v` to stderr), because throttling and retries are only visible
-  in those logs. Logging slows every engine, not necessarily equally;
-  `bench/aws-fair/README.md` gives the offline measurement of that overhead.
+    some configuration errors Oxid does not. The RPC tables show each count.
+- **Destroy:** rows labelled `default` ran every engine's default destroy. When the metadata
+  says Oxid's destroy refreshes, every engine refreshed (equal ReadResource), and the
+  remaining differences are in the RPC table:
+  - provider starts: 1 against 5;
+  - PlanResourceChange: 1 against 2 per resource;
+  - UpgradeResourceState: 0 against 3 per resource;
+  - STS GetCallerIdentity: 1 against 3.
+
+  Rows labelled `-refresh=false` (if any) skip the refresh on the engines named.
+- **init is not like-for-like:**
+  - Terraform and OpenTofu install from the filesystem mirror inside the timed step (a
+    symlink, no registry call).
+  - Oxid's provider directory was hard-linked from the same mirror before timing, so its
+    timed init only re-hashes the package and creates its database.
+  - No init lead is claimed.
+- **State:** Terraform 1.17 rewrote the whole state file after every resource in the
+  reviews' offline traces. OpenTofu wrote it once, and Oxid writes one SQLite row per
+  resource. How much time this costs on AWS was not measured here.
+- **Logging:**
+  - Every timed step ran with `TF_LOG_PROVIDER=trace`: Terraform and OpenTofu log to
+    `TF_LOG_PATH`, and Oxid runs with `-v` and stderr goes to a file. Throttling and retries
+    are only visible in those logs.
+  - Logging slows every engine, not necessarily equally. The overhead was measured offline
+    only (`bench/aws-fair/README.md`), not on AWS.
 - **AWS waits:** IAM propagation retries, S3 existence waits and VPC/IGW delete polling are
-  provider-side and identical for every engine. They dominate apply and destroy, so expect
-  overlapping ranges there. A speed-up is claimed only where ranges do not overlap.
-- **Void runs:** a step with more than 5 SDK retries is void and left out of the medians.
-  Steps with fewer retries (EC2 throttled CreateSubnet for every engine, even at
-  parallelism 5) are kept; the retries table lists them per engine, and a second table gives
-  medians without any retried step (listed below, with the retried operations; the wall-time table
-  counts them per mode, because dropping them can favour the engine whose burst caused the
-  throttling). Invalid runs (a no-op plan that was not
-  "No changes", wrong change counts, a failed command) are also left out.
+  provider-side and the same for every engine. They dominate apply and destroy, so expect
+  the ranges to overlap there. A speed-up is claimed only where the ranges do not overlap.
+- **Retries and void steps:**
+  - A step with more than 5 SDK retries, or a failed command, is void and left out of the
+    medians. Steps with 5 retries or fewer are kept.
+  - The retries table lists each run's retry count and the operations retried, per engine.
+  - The "excluding steps with any SDK retry" table shows the medians without those steps.
+  - Invalid steps (a no-op plan without "No changes", wrong change counts) are also left
+    out.
+- **Statistics:** two samples from the same distribution fail to overlap by chance:
+  - with 3 runs per side: 1 time in 20 in a given direction (1 in 10 either way);
+  - with 4 runs per side: 1 time in 70 (1 in 35 either way).
+
+  Some of the non-overlapping gaps are only about 0.5 s, so treat them as indications, not
+  proof.

@@ -107,13 +107,15 @@ positions but not which mode runs right before which.
 |---|---|---|---|---|---|
 | 0 | warm-up: `init` + empty-state `plan` in a throwaway copy | no | | | must succeed |
 | 1 | init | yes | `init -input=false -no-color` | `init` | exit 0 |
-| 2 | first apply | yes | `apply -auto-approve -input=false -no-color -parallelism=10` | `apply --auto-approve --parallelism 10` | `Resources: N added, 0 changed, 0 destroyed` |
-| 3 | no-op plan | yes | `plan ... -parallelism=10` | `plan --parallelism 10` | `No changes` |
+| 2 | first apply | yes | `apply -auto-approve -input=false -no-color -parallelism=$PARALLELISM` | `apply --auto-approve --parallelism $PARALLELISM` | `Resources: N added, 0 changed, 0 destroyed` |
+| 3 | no-op plan | yes | `plan ... -parallelism=$PARALLELISM` | `plan --parallelism $PARALLELISM` | `No changes` |
 | 4 | no-op plan, refresh off | yes | `plan ... -refresh=false` | `plan --refresh=false` | `No changes` |
 | 5 | change 10%, plan-free apply | yes | `TF_VAR_rev=2 apply ...` | same | `Resources: 0 added, K changed, 0 destroyed` |
-| 6 | destroy | yes | default, or `-refresh=false` (see below) | `destroy --auto-approve --parallelism 10` | `Resources: N destroyed` |
+| 6 | destroy | yes | default, or `-refresh=false` (see below) | `destroy --auto-approve --parallelism $PARALLELISM` (default; `--refresh=false` in the same rounds as the others) | `Resources: N destroyed` |
 | 7 | cleanup sweep | no | | | nothing left, or the run stops |
 
+- **Parallelism:** `PARALLELISM` (default 10) is passed to every engine on plan, apply and
+  destroy. **The 2026-12-14 runs used 5**, because EC2 throttled subnet creation at 10.
 - **Cool-downs:** 30 s between steps, 120 s between engines and 300 s between rounds
   (`COOL_STEP`, `COOL_ENGINE`, `COOL_ROUND`).
 - **If something fails:**
@@ -147,8 +149,10 @@ positions but not which mode runs right before which.
 - **Status of a step:**
   - `fail`: non-zero exit;
   - `invalid`: the check in the table did not match;
-  - `void`: any throttle or SDK retry (the owner's rule). The report lists the retried
-    operations. If benign retries void many steps, the first real round shows which ones.
+  - `void`: more than `MAX_RETRIES` (5) SDK retries. Steps with fewer retries are kept,
+    and the report lists each step's retry count and retried operations, plus medians that
+    exclude any retried step. The rule was changed on 2026-12-14 from "any retry" after EC2
+    throttled `CreateSubnet` on most first applies, even at parallelism 5.
     Run one large round on its own first: SSM is the likeliest service to throttle, and
     the engine with the fastest burst is the one most likely to lose samples.
   - `ok`: everything else. Only `ok` steps go into medians.
@@ -195,11 +199,11 @@ positions but not which mode runs right before which.
 | Provider binary | `hashicorp/aws` (OpenTofu got the opentofu.org build) | full `registry.terraform.io` address | — | **full address + filesystem mirror for TF/tofu, hard links for Oxid** | One binary and one lock file. No registry traffic: this removes Terraform's per-init registry GET and OpenTofu's cache hang. |
 | Warm-up | init + empty plan | unscored warm-up round | init + empty plan per engine | **init + empty-state plan per mode per round, untimed** | Pages in the 761 MB binary before every timed sequence, and writes Oxid's schema cache for the warm mode. |
 | Oxid schema cache | cold and warm, headline from cold | warm, plus a cold sensitivity row | warm default, cold row | **both as modes in the rotation; headline from `oxidcold`** | Cold is the conservative comparison; warm is what users get. |
-| Destroy | `-refresh=false` main, default as footnote | alternate default / `-refresh=false` | alternate | **`DESTROY_VARIANT=auto`**: if `oxid destroy` has `--refresh`, every engine runs its default destroy; until then, odd rounds run the default destroy and even rounds run Terraform/OpenTofu with `-refresh=false`. Rows are labelled. | Matches the owner's instruction. Alternating needs no extra applies. With few rounds each variant has few samples, and the report shows `n`. |
+| Destroy | `-refresh=false` main, default as footnote | alternate default / `-refresh=false` | alternate | **`DESTROY_VARIANT=auto`**: if `oxid destroy` has `--refresh` (it has since 60e9b74), every engine runs its default destroy, refresh included; before that, odd rounds ran the default destroy and even rounds Terraform/OpenTofu with `-refresh=false`. `DESTROY_VARIANT=alternate` still gives `-refresh=false` rows, now for all engines. Rows are labelled. | Matches the owner's instruction. Alternating needs no extra applies. With few rounds each variant has few samples, and the report shows `n`. |
 | Rounds | 4 × 4 Latin square per size | 12 per size, all 6 permutations twice | 6 per size | **`ROUNDS`, default 4; plan 4 small + 2 large** | Fits the time budget. A full Williams block needs 4 rounds; with 2 large rounds, position balance is only partial (disclosed by the per-round order in the report). |
 | Cool-downs | 30 s / 120 s / 5 min | 30 s / 120 s / 10 min | – / 60 s / 5 min | **30 s / 120 s / 5 min, configurable** | The majority choice; it lets SSM and IAM token buckets refill between engines. |
 | Instrumentation | separate untimed pass | separate untimed pass | untimed twin pass | **in every timed step** (owner's spec) | Throttling and retries can only be detected in the run being timed, and the owner asked for void marking per run. The cost was measured and is disclosed (below). |
-| Throttle handling | void and redo the round | publish the count, show the median without them | flag or reject | **void the step, keep it in the report, leave it out of medians** | Simple and visible. Rounds are not redone automatically; rerun with more `ROUNDS` if too many are void. |
+| Throttle handling | void and redo the round | publish the count, show the median without them | flag or reject | **void a step only above 5 SDK retries; show retries per step and medians with and without retried steps** | The first rule (void on any retry) voided nearly every large first apply on every engine. Rounds are not redone automatically. |
 | Statistics | median + min–max | median + IQR (12 runs) | median + min–max | **median + min–max, n shown** | An IQR from 2–4 samples is meaningless. Claim a difference only where ranges do not overlap. |
 | Cleanup check | tagging API + IAM | tagging API + IAM roles | tagging API + IAM + S3 | **direct checks (authoritative) + tagging API; stop on leftovers** | The tagging API lags behind deletes and misses untaggable types; direct checks do not lag. |
 | Post-change verify plan | yes, untimed | no | yes, untimed | **no** | The two no-op plan checks already catch perpetual diffs; the change step checks exact counts. |
@@ -276,9 +280,14 @@ The box covers:
 - the schema cache (warm against cold);
 - the RPCs Oxid skips: UpgradeResourceState at the same schema version,
   ValidateResourceConfig on unchanged resources, and ValidateProviderConfig;
-- that Oxid's destroy does not refresh (until it does);
-- init from the mirror, with Oxid's providers linked before timing;
-- Terraform's per-resource rewrites of the whole state file;
+- destroy: every engine refreshes now; Oxid still plans each resource once and starts the
+  provider once;
+- init is not like-for-like: Terraform and OpenTofu install from the mirror inside the timed
+  step, while Oxid's provider is hard-linked before timing. No init lead is claimed.
+  OpenTofu "calculated lock file checksums locally" and rewrote its lock entry; the `h1:`
+  hash stayed the same;
+- Terraform's per-resource rewrites of the whole state file (seen in the reviews' offline
+  traces; not measured on AWS);
 - that logging was on in every timed step;
 - that provider-side AWS waits dominate apply and destroy.
 
