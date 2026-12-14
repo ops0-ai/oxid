@@ -259,7 +259,19 @@ pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
     use super::engine::SENSITIVE_VALUE;
     let mut text = format!("{e:#}");
     let mut masked = false;
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+    // Each secret as shown and JSON-escaped (errors quote values that way), longest first, so
+    // that a secret containing a shorter one is masked whole.
+    let mut forms: Vec<String> = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .flat_map(|s| {
+            let escaped = serde_json::to_string(s).unwrap_or_default();
+            [s.clone(), escaped[1..escaped.len() - 1].to_string()]
+        })
+        .collect();
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.dedup();
+    for secret in &forms {
         let needle = match secret.len() >= 4 {
             true => secret.clone(),
             false => format!("\"{secret}\""),

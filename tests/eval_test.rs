@@ -1126,3 +1126,23 @@ fn history_and_drift_mask_sensitive_values() {
         Some(json!("(sensitive value)"))
     );
 }
+
+/// Every secret is masked whole: a longer one containing a shorter one is masked first, and
+/// JSON-escaped forms (as errors quote values) are masked too.
+#[test]
+fn mask_error_masks_whole_and_escaped_secrets() {
+    use oxid::executor::eval::mask_error;
+    let secrets = vec!["admin".to_string(), "admin-S3cret!".to_string()];
+    let e = mask_error(
+        anyhow::anyhow!("cannot convert \"admin-S3cret!\" to a number"),
+        &secrets,
+    );
+    assert!(!format!("{e:#}").contains("S3cret"), "{e:#}");
+
+    let quoted = vec!["pa\"ss\\word".to_string()];
+    let e = mask_error(
+        anyhow::anyhow!("value \"pa\\\"ss\\\\word\" is invalid"),
+        &quoted,
+    );
+    assert!(!format!("{e:#}").contains("ss"), "{e:#}");
+}
