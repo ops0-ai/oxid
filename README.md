@@ -47,7 +47,7 @@ For teams, point Oxid at PostgreSQL with `OXID_DATABASE_URL=postgres://...` ([de
 
 ## Speed
 
-Real AWS in eu-central-1: a VPC, subnets, route tables, security groups and rules, IAM roles and policies, S3 buckets, log groups and SSM parameters with real dependencies. Oxid 0.5.1 (with its schema cache cleared), OpenTofu 1.13.11 and Terraform 1.17.3, the same AWS provider binary, parallelism 5 for all, median seconds; every engine made the same AWS API calls.
+Real AWS in eu-central-1: a VPC, subnets, route tables, security groups and rules, IAM roles and policies, S3 buckets, log groups and SSM parameters with real dependencies. Oxid 0.5.1 (with its schema cache cleared), OpenTofu 1.13.11 and Terraform 1.17.3, the same AWS provider binary, parallelism 5 for all, median seconds; every engine made the same AWS API calls, apart from 2 extra STS calls per destroy for Terraform and OpenTofu.
 
 | step | 60 resources (n=4): Oxid / OpenTofu / Terraform | 300 resources (n=3): Oxid / OpenTofu / Terraform |
 |---|---|---|
@@ -59,7 +59,7 @@ Real AWS in eu-central-1: a VPC, subnets, route tables, security groups and rule
 
 Bold: the ranges don't overlap. Oxid saves a roughly fixed 0.5–4 s per command; where AWS's own time dominates (first apply, a plan that refreshes everything) the engines tie. The saving is engine-side, not the database: Oxid starts each provider once per command (Terraform and OpenTofu 3–5 times), and skips `UpgradeResourceState` when a schema version is unchanged and validation of resources that don't change, so it also runs fewer configuration checks than they do.
 
-Caveats: small samples (3–4 runs per cell, one laptop, one session); EC2 throttled subnet creation more often under Oxid (retried steps were kept, and the report shows the results without them too). Method, ranges, call counts and every caveat: [bench/results](bench/results/2026-12-14-aws-fair-small.md), [docs/benchmarks.md](docs/benchmarks.md).
+Caveats: small samples (3–4 runs per cell, one laptop, one session; some gaps are about 0.5 s); init is not compared (not like-for-like); EC2 throttled subnet creation more often under Oxid (retried steps were kept, and the report shows the results without them too). Method, ranges, call counts and every caveat: [bench/results](bench/results/2026-12-14-aws-fair-small.md), [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Compatibility
 
