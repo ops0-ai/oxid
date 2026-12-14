@@ -49,7 +49,7 @@ Measured against current releases: Oxid 0.5.0, Terraform 1.17.3 and OpenTofu 1.1
 
 | step | Oxid | Terraform | OpenTofu | Oxid vs Terraform | Oxid vs OpenTofu |
 |---|---:|---:|---:|---:|---:|
-| init | 0.07s | 0.62s | 0.06s | 8.9× | same |
+| init | 0.07s | 0.62s | 0.06s | 8.9× | 0.9× (OpenTofu 0.01s ahead) |
 | first apply | 1.05s | 10.92s | 1.38s | 10× | 1.3× |
 | no-op plan | 0.36s | 0.93s | 0.89s | 2.6× | 2.5× |
 | no-op plan, refresh off | 0.26s | 0.81s | 0.76s | 3.1× | 2.9× |
@@ -162,7 +162,7 @@ Oxid is built for runs nobody is watching. An agent can:
 
 **How is this different from the `pg` backend in Terraform or OpenTofu?** That backend stores the whole state as one document in one row behind one lock. Oxid stores one row per resource with a version, so runs that touch different resources proceed in parallel and stale plans are refused.
 
-**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3×, a no-op plan 2.5× and destroy 6.3× faster; init is the same. Against Terraform 1.17.3 the gap is larger (10× on first apply, 67× on destroy). See [Speed](#speed).
+**Is it faster than OpenTofu?** Somewhat. At 1,000 resources, first apply is 1.3×, a no-op plan 2.5× and destroy 6.3× faster; init is 0.01s slower. Against Terraform 1.17.3 the gap is larger (10× on first apply, 67× on destroy). See [Speed](#speed).
 
 **Is it open source?** Yes, Apache-2.0.
 
