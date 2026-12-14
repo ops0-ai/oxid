@@ -34,7 +34,7 @@ fn text(o: &Output) -> String {
 #[track_caller]
 fn ok(o: Output) -> String {
     let t = text(&o);
-    assert!(o.status.success(), "command failed:\n{t}");
+    assert!(o.status.success(), "command failed ({}):\n{t}", o.status);
     t
 }
 
