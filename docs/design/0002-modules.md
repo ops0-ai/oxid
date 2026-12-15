@@ -214,6 +214,18 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   no cap on the total number of module instances (only depth 64): a configuration whose calls
   fan out (each module calling several others, 64 deep) loads exponentially many children; cap
   the total (OpenTofu has none either, so a generous one) when instances expand.
+- **`try`/`can` catch only genuine failures.** The evaluator raises typed errors (`eval.rs`):
+  `Unsupported` for what oxid does not evaluate yet (dynamic blocks, directives, argument
+  expansion, format flags/width/precision and `%b %o %x %X %e %g`, IPv6 CIDR functions, `self`
+  and `module.*` references) and `InvalidReference` for what OpenTofu rejects before evaluating
+  (`count.index` without `count`, `each` without `for_each`, `terraform.x` other than
+  `workspace`, a variable with no value). `try` and `can` re-raise both (`is_uncatchable`); T3
+  and T4 must raise `Unsupported` for anything they leave out, and lift it where they add the
+  feature. Index text in references (`a[expr]`) is now parsed at load, by the loader and by
+  `check_static`. A `depends_on` entry must parse as a resource address (a literal key, nothing
+  after it). In tf.json, object keys holding `${` or `%{` are templates, as in OpenTofu, and the
+  `dynamic` refusal matches only a value shaped like dynamic blocks (labels to bodies with
+  `for_each` or `content`).
 - **Instance keys stay unescaped** (the question T1 left to T2): escaping would change state
   addresses, which are T1's and T6's; T1's import refusal of keys holding `"` or `\` stands.
 
