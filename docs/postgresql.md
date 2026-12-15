@@ -61,7 +61,7 @@ per table, under the same name, which `oxid query` reads (it sets `search_path` 
 sensitive attributes in `resources.attributes_json` and `resource_history.attributes_json`
 (each top-level attribute a `sensitive_attrs` mark points into) and sensitive outputs read
 `"(sensitive value)"`, and `resources.private` and `pending_ops.planned_json` read NULL. The
-role gets `USAGE` on that schema and `SELECT` on its views, nothing else. With
+role gets `USAGE` on that schema and `SELECT` on its views, nothing else (oxid's user needs `CREATE` on the database to make that schema). With
 `OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
 `ALTER ROLE` statement: if your server logs DDL (`log_statement`), set it with your own tools
 instead.
