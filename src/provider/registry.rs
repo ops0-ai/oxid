@@ -23,6 +23,18 @@ pub const HASHICORP_SIGNING_KEY: &str = include_str!("hashicorp_signing_key.asc"
 /// The registry whose `hashicorp/*` providers must be signed with [`HASHICORP_SIGNING_KEY`].
 const HASHICORP_REGISTRY: &str = "registry.terraform.io";
 
+/// The one subkey of [`HASHICORP_SIGNING_KEY`] accepted for signatures: its current signing
+/// subkey (created 2021-04-21, expires 2030-03-01). The key also holds an encryption-only
+/// subkey (E091 216D ... 2379 BA9A) and a signing subkey that expired 2022-04-20
+/// (B36C BA91 ... 7685 B676); neither may sign. Update this with the key when HashiCorp
+/// rotates its signing subkey.
+pub const HASHICORP_SIGNING_SUBKEY: &str = "374ec75b485913604a831cc7c820c6d5cd27ab87";
+
+/// Line of the cache marker of a package whose SHA256SUMS verified against the pinned
+/// HashiCorp key. Official packages cached without it (by earlier versions, which trusted the
+/// registry's key) are downloaded and verified again.
+pub const PINNED_KEY_MARKER: &str = "signed-by:hashicorp-pinned";
+
 /// Information about a provider resolved from the registry.
 #[derive(Debug, Clone)]
 pub struct ProviderSource {
@@ -139,6 +151,19 @@ impl RegistryClient {
     pub fn with_lock_file(mut self, path: PathBuf) -> Self {
         self.lock_file = path;
         self
+    }
+
+    /// Whether `namespace` providers from this registry must be signed with the pinned
+    /// [`HASHICORP_SIGNING_KEY`]: `hashicorp/*` from registry.terraform.io.
+    pub fn pins_hashicorp_key(&self, namespace: &str) -> bool {
+        reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case(HASHICORP_REGISTRY))
+            })
+            .unwrap_or(false)
+            && namespace.eq_ignore_ascii_case("hashicorp")
     }
 
     /// Registry hostname used in lock file addresses (e.g. `registry.terraform.io`).
@@ -448,12 +473,30 @@ impl RegistryClient {
         if !is_safe_version(&source.version) {
             bail!("Refusing provider {}: invalid version string", label);
         }
+        // The archive must be the one asked for: a registry could otherwise serve another
+        // (genuinely signed) version or platform under this one's name.
+        let (os, arch) = detect_platform();
+        let expected = format!(
+            "terraform-provider-{}_{}_{os}_{arch}.zip",
+            source.provider_type, source.version
+        );
+        if source.filename != expected || source.os != os || source.arch != arch {
+            bail!(
+                "Refusing provider {}: the registry offered {} ({}/{}), expected {}",
+                label,
+                source.filename,
+                source.os,
+                source.arch,
+                expected
+            );
+        }
 
         // Everything is verified in memory before a single byte touches the cache.
         let zip_bytes = self.fetch(&source.download_url, "provider archive").await?;
         let sums_bytes = self.fetch(&source.shasums_url, "SHA256SUMS").await?;
 
         let skip_signature = std::env::var(SKIP_SIGNATURE_ENV).as_deref() == Ok("1");
+        let official = self.pins_hashicorp_key(&source.namespace);
         if skip_signature {
             eprintln!(
                 "{}",
@@ -471,14 +514,13 @@ impl RegistryClient {
                 .await?;
             // Official providers: HashiCorp's key built into oxid, never one the registry
             // sends (a compromised registry would send its own). Others: the registry's keys.
-            let host = reqwest::Url::parse(&self.base_url).ok();
-            let official = host
-                .as_ref()
-                .and_then(|u| u.host_str())
-                .is_some_and(|h| h.eq_ignore_ascii_case(HASHICORP_REGISTRY))
-                && source.namespace.eq_ignore_ascii_case("hashicorp");
-            let keys = match official {
-                true => vec![HASHICORP_SIGNING_KEY.to_string()],
+            let verified = match official {
+                true => verify_hashicorp_signature(&sums_bytes, &sig_bytes).with_context(|| {
+                    format!(
+                        "Refusing provider {}: SHA256SUMS is not signed by HashiCorp's release key",
+                        label
+                    )
+                }),
                 false => {
                     eprintln!(
                         "{}",
@@ -492,18 +534,13 @@ impl RegistryClient {
                         )
                         .yellow()
                     );
-                    source.signing_keys.clone()
+                    verify_detached_signature(&sums_bytes, &sig_bytes, &source.signing_keys)
+                        .with_context(|| {
+                            format!("Refusing provider {}: bad SHA256SUMS signature", label)
+                        })
                 }
             };
-            verify_detached_signature(&sums_bytes, &sig_bytes, &keys).with_context(|| {
-                match official {
-                    true => format!(
-                        "Refusing provider {}: SHA256SUMS is not signed by HashiCorp's release key",
-                        label
-                    ),
-                    false => format!("Refusing provider {}: bad SHA256SUMS signature", label),
-                }
-            })?;
+            verified?;
         }
 
         let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS is not UTF-8")?;
@@ -540,7 +577,13 @@ impl RegistryClient {
             })?;
         let staged_binary = extract_provider_archive(&zip_bytes, staging.path())?;
         let marker = staging.path().join(VERIFIED_MARKER);
-        std::fs::write(&marker, format!("{}\n", own_hashes.join("\n")))
+        let pinned = (official && !skip_signature).then_some(PINNED_KEY_MARKER);
+        let marker_lines: Vec<&str> = own_hashes
+            .iter()
+            .map(String::as_str)
+            .chain(pinned)
+            .collect();
+        std::fs::write(&marker, format!("{}\n", marker_lines.join("\n")))
             .with_context(|| format!("Failed to write {}", marker.display()))?;
         if dest_dir.exists() {
             std::fs::remove_dir_all(dest_dir)
@@ -742,6 +785,46 @@ pub fn verify_archive_checksum(
     Ok(actual)
 }
 
+/// Verify a detached signature over `data` made by HashiCorp's current signing subkey
+/// ([`HASHICORP_SIGNING_SUBKEY`] of [`HASHICORP_SIGNING_KEY`]), bound to its primary key.
+pub fn verify_hashicorp_signature(data: &[u8], signature: &[u8]) -> Result<()> {
+    use pgp::composed::{Deserializable, SignedPublicKey};
+    use pgp::types::KeyDetails;
+    let (key, _) = SignedPublicKey::from_string(HASHICORP_SIGNING_KEY)
+        .context("the built-in HashiCorp key does not parse")?;
+    let sig = parse_detached_signature(signature)?;
+    let sub = key
+        .public_subkeys
+        .iter()
+        .find(|s| hex::encode(s.key.fingerprint().as_bytes()) == HASHICORP_SIGNING_SUBKEY)
+        .context("the built-in HashiCorp key lacks its signing subkey")?;
+    sub.verify_bindings(&key.primary_key)
+        .context("HashiCorp's signing subkey is not bound to its key")?;
+    sig.verify(&sub.key, data)
+        .context("signature is not made by HashiCorp's signing subkey")?;
+    Ok(())
+}
+
+fn parse_detached_signature(signature: &[u8]) -> Result<pgp::composed::DetachedSignature> {
+    use pgp::composed::{Deserializable, DetachedSignature};
+    if signature.starts_with(b"-----BEGIN") {
+        DetachedSignature::from_armor_single(signature)
+            .map(|(s, _)| s)
+            .context("Failed to parse armored signature")
+    } else {
+        DetachedSignature::from_bytes(signature).context("Failed to parse signature")
+    }
+}
+
+/// Whether a package marker (`.oxid-verified` next to `binary`) records verification against
+/// the pinned HashiCorp key.
+pub fn verified_with_pinned_key(binary: &Path) -> bool {
+    binary
+        .parent()
+        .and_then(|d| std::fs::read_to_string(d.join(VERIFIED_MARKER)).ok())
+        .is_some_and(|m| m.lines().any(|l| l == PINNED_KEY_MARKER))
+}
+
 /// Verify a detached OpenPGP signature (binary or armored) over `data` against any of the
 /// ASCII-armored public keys (primary key or a properly bound subkey).
 pub fn verify_detached_signature(
@@ -749,18 +832,12 @@ pub fn verify_detached_signature(
     signature: &[u8],
     armored_keys: &[String],
 ) -> Result<()> {
-    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+    use pgp::composed::{Deserializable, SignedPublicKey};
 
     if armored_keys.is_empty() {
         bail!("registry returned no signing keys");
     }
-    let sig = if signature.starts_with(b"-----BEGIN") {
-        DetachedSignature::from_armor_single(signature)
-            .map(|(s, _)| s)
-            .context("Failed to parse armored signature")?
-    } else {
-        DetachedSignature::from_bytes(signature).context("Failed to parse signature")?
-    };
+    let sig = parse_detached_signature(signature)?;
 
     for armor in armored_keys {
         // An unparsable key is skipped; verification still fails closed if none match.
@@ -824,7 +901,7 @@ pub fn extract_provider_archive(archive: &[u8], dest_dir: &Path) -> Result<PathB
 }
 
 /// Detect the current OS and architecture for registry downloads.
-fn detect_platform() -> (String, String) {
+pub fn detect_platform() -> (String, String) {
     let os = if cfg!(target_os = "macos") {
         "darwin"
     } else if cfg!(target_os = "linux") {

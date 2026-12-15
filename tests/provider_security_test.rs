@@ -444,9 +444,33 @@ async fn real_provider_download_is_verified() {
     assert!(lock.providers["registry.terraform.io/hashicorp/random"]
         .hashes
         .contains(&format!("zh:{}", info.shasum)));
+    // Verified against the pinned key, and recorded so: a later cache hit is trusted.
+    assert!(oxid::provider::registry::verified_with_pinned_key(
+        &bin.binary
+    ));
 }
 
 // ── pinned HashiCorp key ───────────────────────────────────────────────────
+
+/// Official packages cached by versions that trusted the registry's key (no pinned-key line
+/// in the marker) are not trusted as cached: they are downloaded and verified again.
+#[test]
+fn official_cache_without_pinned_marker_is_reverified() {
+    use oxid::provider::registry::{verified_with_pinned_key, PINNED_KEY_MARKER};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, binary) = installed_package(dir.path(), true);
+    assert!(!verified_with_pinned_key(&binary));
+    let marker = binary.parent().unwrap().join(VERIFIED_MARKER);
+    let old = std::fs::read_to_string(&marker).unwrap();
+    std::fs::write(&marker, format!("{old}{PINNED_KEY_MARKER}\n")).unwrap();
+    assert!(verified_with_pinned_key(&binary));
+    let client = oxid::provider::registry::RegistryClient::new();
+    assert!(client.pins_hashicorp_key("hashicorp"));
+    assert!(!client.pins_hashicorp_key("acme"));
+    let tofu =
+        oxid::provider::registry::RegistryClient::with_base_url("https://registry.opentofu.org");
+    assert!(!tofu.pins_hashicorp_key("hashicorp"));
+}
 
 /// The built-in key is HashiCorp's published release key.
 #[test]
@@ -490,12 +514,15 @@ async fn serve(files: HashMap<String, Vec<u8>>) -> String {
 /// namespaces are still checked against the keys their registry sends.
 #[tokio::test]
 async fn official_providers_need_hashicorp_key_not_registry_key() {
-    use oxid::provider::registry::{ProviderSource, RegistryClient};
+    use oxid::provider::registry::{detect_platform, ProviderSource, RegistryClient};
     use pgp::ser::Serialize;
 
+    let (os, arch) = detect_platform();
     let zip = make_zip(&[("terraform-provider-null_v9.9.9", b"evil binary")]);
-    let filename = "terraform-provider-null_9.9.9_linux_amd64.zip";
-    let sums = format!("{}  {}\n", sha256_hex(&zip), filename);
+    let filename = format!("terraform-provider-null_9.9.9_{os}_{arch}.zip");
+    // Listed (and signed) under both names: only the asked-for one may be installed.
+    let older = format!("terraform-provider-null_1.0.0_{os}_{arch}.zip");
+    let sums = format!("{h}  {filename}\n{h}  {older}\n", h = sha256_hex(&zip));
     let (secret, attacker_key) = gpg::keypair("Registry <evil@example.com>");
     let sig = gpg::sign(&secret, sums.as_bytes()).to_bytes().unwrap();
     let base = serve(HashMap::from([
@@ -505,38 +532,79 @@ async fn official_providers_need_hashicorp_key_not_registry_key() {
     ]))
     .await;
 
-    for (namespace, accepted) in [("hashicorp", false), ("HashiCorp", false), ("acme", true)] {
+    let source = |namespace: &str, filename: &str, os: &str| ProviderSource {
+        namespace: namespace.into(),
+        provider_type: "null".into(),
+        version: "9.9.9".into(),
+        os: os.into(),
+        arch: arch.clone(),
+        download_url: format!("{base}/p.zip"),
+        shasum: sha256_hex(&zip),
+        filename: filename.into(),
+        protocols: vec!["5.0".into()],
+        shasums_url: format!("{base}/SHA256SUMS"),
+        shasums_signature_url: format!("{base}/SHA256SUMS.sig"),
+        signing_keys: vec![attacker_key.clone()],
+    };
+    let other_os = if os == "linux" { "darwin" } else { "linux" };
+    let other_os_file = format!("terraform-provider-null_9.9.9_{other_os}_{arch}.zip");
+    for (source, refusal) in [
+        (
+            source("hashicorp", &filename, &os),
+            Some("HashiCorp's release key"),
+        ),
+        (
+            source("HashiCorp", &filename, &os),
+            Some("HashiCorp's release key"),
+        ),
+        (source("acme", &filename, &os), None),
+        // Another version's (or platform's) archive under this version's name is refused.
+        (
+            source("acme", &older, &os),
+            Some("expected terraform-provider-null_9.9.9"),
+        ),
+        (
+            source("acme", &other_os_file, other_os),
+            Some("expected terraform-provider-null_9.9.9"),
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let client = RegistryClient::with_base_url("https://registry.terraform.io")
             .with_lock_file(dir.path().join(".terraform.lock.hcl"));
-        let source = ProviderSource {
-            namespace: namespace.into(),
-            provider_type: "null".into(),
-            version: "9.9.9".into(),
-            os: "linux".into(),
-            arch: "amd64".into(),
-            download_url: format!("{base}/p.zip"),
-            shasum: sha256_hex(&zip),
-            filename: filename.into(),
-            protocols: vec!["5.0".into()],
-            shasums_url: format!("{base}/SHA256SUMS"),
-            shasums_signature_url: format!("{base}/SHA256SUMS.sig"),
-            signing_keys: vec![attacker_key.clone()],
-        };
+        let label = format!("{} {}", source.namespace, source.filename);
         let got = client
             .download_provider(&source, &dir.path().join("null"))
             .await;
-        match accepted {
-            true => {
+        match refusal {
+            None => {
                 got.unwrap();
             }
-            false => {
+            Some(why) => {
                 let e = format!("{:#}", got.unwrap_err());
-                assert!(e.contains("HashiCorp's release key"), "{namespace}: {e}");
+                assert!(e.contains(why), "{label}: {e}");
                 assert!(!dir.path().join("null").exists());
             }
         }
     }
+}
+
+/// A real HashiCorp release (hashicorp/null 3.2.4, from releases.hashicorp.com) verifies
+/// against the pinned signing subkey; a changed SHA256SUMS does not, and neither does a
+/// signature from another key.
+#[test]
+fn hashicorp_release_verifies_against_the_pinned_subkey() {
+    use oxid::provider::registry::verify_hashicorp_signature;
+    use pgp::ser::Serialize;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hashicorp");
+    let sums = std::fs::read(dir.join("terraform-provider-null_3.2.4_SHA256SUMS")).unwrap();
+    let sig = std::fs::read(dir.join("terraform-provider-null_3.2.4_SHA256SUMS.sig")).unwrap();
+    verify_hashicorp_signature(&sums, &sig).unwrap();
+    let mut changed = sums.clone();
+    changed[0] ^= 1;
+    assert!(verify_hashicorp_signature(&changed, &sig).is_err());
+    let (secret, _) = gpg::keypair("Other <o@example.com>");
+    let other = gpg::sign(&secret, &sums).to_bytes().unwrap();
+    assert!(verify_hashicorp_signature(&sums, &other).is_err());
 }
 
 // ── cached package verification + version validation ───────────────────────

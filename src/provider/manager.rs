@@ -190,18 +190,24 @@ impl ProviderManager {
             return Ok(v.clone());
         }
 
+        // An official provider cached before oxid pinned HashiCorp's key was verified against
+        // the registry's own key: it is downloaded and verified again, once.
+        let needs_pin = registry.pins_hashicorp_key(&namespace);
         // Hashing a cached package reads the whole binary: keep it off the async workers.
         let lookup = |version: Option<String>| {
             let cache = cache.clone();
             let (namespace, provider_type) = (namespace.clone(), provider_type.clone());
             let constraint = version_constraint.to_string();
             async move {
-                tokio::task::spawn_blocking(move || match version {
+                let found = tokio::task::spawn_blocking(move || match version {
                     Some(v) => cache.find_exact(&namespace, &provider_type, &v),
                     None => cache.find(&namespace, &provider_type, &constraint),
                 })
                 .await
-                .context("provider cache lookup panicked")?
+                .context("provider cache lookup panicked")??;
+                anyhow::Ok(found.filter(|p| {
+                    !needs_pin || crate::provider::registry::verified_with_pinned_key(&p.binary)
+                }))
             }
         };
 
