@@ -190,6 +190,13 @@ oxid workspace new|select|list|delete  # workspaces; the selected one applies to
 oxid validate                          # validate configuration
 ```
 
+`oxid drift` reads every resource from its provider and reports each attribute that differs from
+state, as `terraform plan -refresh-only` does. That includes computed attributes that changed as a
+side effect of the same apply, such as an IAM policy's `attachment_count` going from 0 to 1 once its
+attachment was created. Terraform's ordinary `plan` lists such changes under "Objects have changed
+outside of Terraform" only when they matter to the plan. `oxid plan` doesn't list them at all, and
+`oxid drift` doesn't filter them, because working out which attributes matter needs a full plan.
+
 Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`,
 `-lock-timeout=30s`, `-input=false`.
 The global options `-c`, `-w`, `-p`/`-parallelism=N`, `-lock-timeout=<duration>` (retry a held lock
