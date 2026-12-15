@@ -808,7 +808,9 @@ fn module_state_export_round_trips() {
     ok(oxid_env(d, &["import", "tfstate", "child.tfstate"], &env));
     let out = oxid_env(d, &["state", "export"], &env);
     let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    ok(out);
+    // Its schema is the same provider's: no warning that it cannot be loaded.
+    let out = ok(out);
+    assert!(!out.contains("cannot load the schema"), "{out}");
     let b = state["resources"]
         .as_array()
         .unwrap()
@@ -816,4 +818,6 @@ fn module_state_export_round_trips() {
         .find(|r| r["module"] == "module.b")
         .unwrap();
     assert_eq!(b["provider"], IN_CHILD);
+    // Running a child module's provider is not supported yet: plan stops, deleting nothing.
+    fails(oxid_env(d, &["plan"], &env));
 }

@@ -214,7 +214,9 @@ fn key(s: &str) -> Option<(Option<Key>, &str)> {
     }
     let end = inner.find(']')?;
     let digits = &inner[..end];
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    // Canonical only (no `[007]`), so an address prints back as it was written.
+    let canonical = digits == "0" || !digits.starts_with('0');
+    if digits.is_empty() || !canonical || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some((Some(Key::Int(digits.parse().ok()?)), &inner[end + 1..]))
@@ -273,6 +275,7 @@ mod tests {
             "x.y[",
             "x.y[-1]",
             "x.y[a]",
+            "x.y[007]",
             "x.y[\"a]",
             "x.y[0]z",
             "module.a",

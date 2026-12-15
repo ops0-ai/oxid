@@ -2421,7 +2421,14 @@ async fn export_tfstate(
                 &r.resource_type,
                 &r.resource_name,
             );
-            let instance = state::models::provider_instance(&r.provider_source);
+            // A provider configured in a child module (`module.x.provider["…"]`): the same
+            // provider's schema.
+            let stored = r.provider_source.trim();
+            let stored = match stored.find("provider[\"") {
+                Some(at) if stored.starts_with("module.") => &stored[at..],
+                _ => stored,
+            };
+            let instance = state::models::provider_instance(stored);
             let data = r.resource_mode == "data";
             (b, instance, r.resource_type.clone(), data)
         })
