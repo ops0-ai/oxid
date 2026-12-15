@@ -547,6 +547,30 @@ impl TfState {
         }
         Ok(state)
     }
+
+    /// Every instance with its address and resource.
+    pub(crate) fn instances(
+        &self,
+    ) -> impl Iterator<Item = (String, &TfStateResource, &TfInstance)> {
+        self.resources.iter().flat_map(|r| {
+            r.instances.iter().enumerate().map(move |(idx, i)| {
+                let key = i
+                    .index_key
+                    .clone()
+                    .or_else(|| (r.instances.len() > 1).then(|| idx.into()));
+                (r.address(key.as_ref()), r, i)
+            })
+        })
+    }
+}
+
+/// Debug builds only: `OXID_TEST_FAULT=fail-tfstate-row:<address>` fails the import or sync
+/// write of that row (the regression tests' way to break one row in the middle).
+pub(crate) fn fail_tfstate_row(address: &str) -> anyhow::Result<()> {
+    if crate::executor::test_fault("fail-tfstate-row", address) {
+        anyhow::bail!("{address}: injected state write failure");
+    }
+    Ok(())
 }
 
 impl TfStateResource {

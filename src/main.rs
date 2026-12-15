@@ -900,8 +900,12 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
                 "→".blue(),
                 source
             );
-            let result = backend.import_tfstate(&ws.id, &state_json).await?;
-            record_import(&*backend, &ws.id, result.imported).await?;
+            let result = with_workspace_lock(cli, &*backend, &ws.id, async {
+                let result = backend.import_tfstate(&ws.id, &state_json).await?;
+                record_import(&*backend, &ws.id, result.imported).await?;
+                Ok(result)
+            })
+            .await?;
             println!(
                 "  {} Imported {} resource(s) from {}",
                 "✓".green().bold(),
@@ -1720,6 +1724,21 @@ async fn hold_run_locks<T>(
     state::lock::hold_locks(backend, &ids, RUN_LOCK_TTL_SECS, work).await
 }
 
+/// Run `work` holding the whole-workspace lock (as [`hold_run_locks`]): for commands that
+/// write rows they did not plan (`sync`, `import tfstate`), so no run is changing any.
+async fn with_workspace_lock<T>(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let locks = acquire_run_locks(backend, workspace_id, &all, cli.lock_timeout).await?;
+    let done = hold_run_locks(backend, &locks, work).await;
+    release_run_locks(backend, &locks).await;
+    done
+}
+
 async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::Lock]) {
     if locks.is_empty() {
         return;
@@ -1864,22 +1883,27 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     };
     state::remote::check_importable_tfstate(&state_json)?;
 
-    // A run, as apply records, so the history rows of this sync share its id.
-    let run_id = backend
-        .start_run(&ws.id, "sync", 0, state::lock::process_holder())
-        .await?;
-    let synced = backend
-        .sync_tfstate(&ws.id, &state_json, Some(&run_id))
-        .await;
-    let (status, succeeded) = match &synced {
-        Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
-        Err(_) => ("failed", 0),
-    };
-    let completed = backend
-        .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()))
-        .await;
-    let result = synced?;
-    completed?;
+    // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any.
+    let result = with_workspace_lock(cli, &*backend, &ws.id, async {
+        // A run, as apply records, so the history rows of this sync share its id.
+        let run_id = backend
+            .start_run(&ws.id, "sync", 0, state::lock::process_holder())
+            .await?;
+        let synced = backend
+            .sync_tfstate(&ws.id, &state_json, Some(&run_id))
+            .await;
+        let (status, succeeded) = match &synced {
+            Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
+            Err(_) => ("failed", 0),
+        };
+        let completed = backend
+            .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()))
+            .await;
+        let result = synced?;
+        completed?;
+        Ok(result)
+    })
+    .await?;
 
     tracing::info!(
         event = "sync.complete",
@@ -2485,8 +2509,12 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             };
             state::remote::check_importable_tfstate(&state_json)?;
 
-            let result = backend.import_tfstate(&ws.id, &state_json).await?;
-            record_import(&*backend, &ws.id, result.imported).await?;
+            let result = with_workspace_lock(cli, &*backend, &ws.id, async {
+                let result = backend.import_tfstate(&ws.id, &state_json).await?;
+                record_import(&*backend, &ws.id, result.imported).await?;
+                Ok(result)
+            })
+            .await?;
 
             println!();
             println!("{}", "Import Results".bold().cyan());

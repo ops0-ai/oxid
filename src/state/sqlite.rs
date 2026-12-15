@@ -913,15 +913,15 @@ impl StateBackend for SqliteBackend {
         attributes_json: Option<&str>,
         run_id: Option<&str>,
     ) -> Result<()> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, workspace_id, address, action, attributes_json, run_id, now],
-        )?;
-        Ok(())
+        insert_history(
+            &conn,
+            workspace_id,
+            address,
+            action,
+            attributes_json,
+            run_id,
+        )
     }
 
     async fn get_resource_history(
@@ -976,104 +976,65 @@ impl StateBackend for SqliteBackend {
 
     async fn import_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<ImportResult> {
         let state = TfState::parse(state_json)?;
-
-        let mut imported = 0;
-        let mut skipped = 0;
-        let mut warnings = Vec::new();
+        let (mut imported, mut skipped, mut warnings) = (0, 0, Vec::new());
         let now = Self::now();
-
-        // Collect history entries to write after releasing conn lock
-        let mut history_entries: Vec<(String, String)> = Vec::new();
-
-        {
-            let mut guard = self.conn.lock().unwrap();
-            let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-            for tf_resource in &state.resources {
-                for (idx, instance) in tf_resource.instances.iter().enumerate() {
-                    let key = instance
-                        .index_key
-                        .clone()
-                        .or_else(|| (tf_resource.instances.len() > 1).then(|| idx.into()));
-                    let address = super::models::tfstate_address(
-                        &tf_resource.mode,
-                        &tf_resource.resource_type,
-                        &tf_resource.name,
-                        key.as_ref(),
-                    );
-
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let attrs_json = serde_json::to_string(&instance.attributes)
-                        .unwrap_or_else(|_| "{}".to_string());
-                    let marks = instance.marks();
-                    let sensitive_json = serde_json::to_string(&marks)?;
-
-                    let result = conn.execute(
-                        "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                            resource_mode, provider_source, index_key, address, status,
-                            attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
-                         ON CONFLICT(workspace_id, address) DO NOTHING",
-                        params![
-                            id,
-                            workspace_id,
-                            "",
-                            tf_resource.resource_type,
-                            tf_resource.name,
-                            tf_resource.mode,
-                            tf_resource.provider,
-                            super::models::tfstate_index_key(instance.index_key.as_ref()),
-                            address,
-                            "created",
-                            attrs_json,
-                            sensitive_json,
-                            instance.schema_version.unwrap_or(0),
-                            now,
-                            now,
-                            instance.private_bytes(),
-                        ],
-                    );
-
-                    match result {
-                        Ok(rows) if rows > 0 => {
-                            imported += 1;
-                            history_entries.push((address.clone(), instance.history(&marks)?));
-                        }
-                        Ok(_) => {
-                            skipped += 1;
-                            warnings.push(format!("Skipped {} (already exists)", address));
-                        }
-                        Err(e) => {
-                            skipped += 1;
-                            warnings.push(format!("Failed to import {}: {}", address, e));
-                        }
-                    }
-                }
+        // One transaction: a row that fails fails the import, which then writes nothing.
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (address, r, instance) in state.instances() {
+            super::models::fail_tfstate_row(&address)?;
+            let marks = instance.marks();
+            let rows = tx
+                .execute(
+                    "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
+                        resource_mode, provider_source, index_key, address, status,
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                     VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, 'created', ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                     ON CONFLICT(workspace_id, address) DO NOTHING",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        workspace_id,
+                        r.resource_type,
+                        r.name,
+                        r.mode,
+                        r.provider,
+                        super::models::tfstate_index_key(instance.index_key.as_ref()),
+                        address,
+                        serde_json::to_string(&instance.attributes)?,
+                        serde_json::to_string(&marks)?,
+                        instance.schema_version.unwrap_or(0),
+                        now,
+                        instance.private_bytes(),
+                    ],
+                )
+                .with_context(|| format!("Failed to import {address}"))?;
+            if rows == 0 {
+                skipped += 1;
+                warnings.push(format!("Skipped {} (already exists)", address));
+                continue;
             }
-
-            // Import outputs
-            for (name, output) in &state.outputs {
-                let id = uuid::Uuid::new_v4().to_string();
-                let value_str = serde_json::to_string(&output.value).unwrap_or_default();
-                let _ = conn.execute(
-                    "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-                     VALUES (?1, ?2, '', ?3, ?4, ?5)
-                     ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                        output_value = excluded.output_value",
-                    params![id, workspace_id, name, value_str, output.sensitive.unwrap_or(false) as i32],
-                );
-            }
-            bump_serial(&conn, workspace_id)?;
-            conn.commit()?;
-        } // drop conn lock
-
-        // Record history entries (after conn is dropped)
-        for (address, attrs_str) in &history_entries {
-            let _ = self
-                .record_resource_history(workspace_id, address, "import", Some(attrs_str), None)
-                .await;
+            imported += 1;
+            let attrs = instance.history(&marks)?;
+            insert_history(&tx, workspace_id, &address, "import", Some(&attrs), None)?;
         }
-
+        for (name, output) in &state.outputs {
+            tx.execute(
+                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5)
+                 ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
+                    output_value = excluded.output_value",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    workspace_id,
+                    name,
+                    serde_json::to_string(&output.value)?,
+                    output.sensitive.unwrap_or(false) as i32
+                ],
+            )
+            .with_context(|| format!("Failed to import output \"{name}\""))?;
+        }
+        bump_serial(&tx, workspace_id)?;
+        tx.commit()?;
         Ok(ImportResult {
             imported,
             skipped,
@@ -1088,157 +1049,108 @@ impl StateBackend for SqliteBackend {
         run_id: Option<&str>,
     ) -> Result<SyncResult> {
         let state = TfState::parse(state_json)?;
-
-        let mut added = 0usize;
-        let updated = 0usize;
+        let (mut added, mut removed) = (0, 0);
         let now = Self::now();
-        let mut seen_addresses = Vec::new();
-        // (address, attrs_str, action)
-        let mut history_entries: Vec<(String, String, String)> = Vec::new();
-
-        {
-            let mut guard = self.conn.lock().unwrap();
-            let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-            for tf_resource in &state.resources {
-                for (idx, instance) in tf_resource.instances.iter().enumerate() {
-                    let key = instance
-                        .index_key
-                        .clone()
-                        .or_else(|| (tf_resource.instances.len() > 1).then(|| idx.into()));
-                    let address = super::models::tfstate_address(
-                        &tf_resource.mode,
-                        &tf_resource.resource_type,
-                        &tf_resource.name,
-                        key.as_ref(),
-                    );
-                    seen_addresses.push(address.clone());
-
-                    let attrs_json = serde_json::to_string(&instance.attributes)
-                        .unwrap_or_else(|_| "{}".to_string());
-
-                    // Check existing state to determine action
-                    let existing: Option<(String, String)> = conn
-                        .query_row(
-                            "SELECT attributes_json, sensitive_attrs FROM resources WHERE workspace_id = ?1 AND address = ?2",
-                            params![workspace_id, address],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .ok();
-
-                    let action = match &existing {
-                        None => Some("create"),
-                        Some((old, _)) if *old != attrs_json => Some("update"),
-                        _ => None, // no change
-                    };
-
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let marks = match existing {
-                        // State without `sensitive_attributes` (before Terraform 0.15) keeps
-                        // the marks saved.
-                        Some((old, stored)) if instance.sensitive_attributes.is_null() => {
-                            super::models::read_marks(&stored, &old)
-                        }
-                        _ => instance.marks(),
-                    };
-                    let sensitive_json = serde_json::to_string(&marks)?;
-
-                    let result = conn.execute(
-                    "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                        resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
-                     ON CONFLICT(workspace_id, address) DO UPDATE SET
-                        attributes_json = excluded.attributes_json,
-                        sensitive_attrs = excluded.sensitive_attrs,
-                        provider_source = excluded.provider_source,
-                        status = excluded.status,
-                        schema_version = excluded.schema_version,
-                        private = excluded.private,
-                        updated_at = excluded.updated_at,
-                        version = resources.version + 1",
-                    params![
-                        id,
-                        workspace_id,
-                        "",
-                        tf_resource.resource_type,
-                        tf_resource.name,
-                        tf_resource.mode,
-                        tf_resource.provider,
-                        super::models::tfstate_index_key(instance.index_key.as_ref()),
-                        address,
-                        "created",
-                        attrs_json,
-                        sensitive_json,
-                        instance.schema_version.unwrap_or(0),
-                        now,
-                        now,
-                        instance.private_bytes(),
-                    ],
-                );
-
-                    match result {
-                        Ok(_) => {
-                            if let Some(act) = action {
-                                added += 1;
-                                history_entries.push((
-                                    address.clone(),
-                                    instance.history(&marks)?,
-                                    act.to_string(),
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to sync {}: {}", address, e);
-                        }
-                    }
+        let mut seen = std::collections::HashSet::new();
+        // One transaction: a row that fails fails the sync, which then writes nothing.
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (address, r, instance) in state.instances() {
+            super::models::fail_tfstate_row(&address)?;
+            let attrs_json = serde_json::to_string(&instance.attributes)?;
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT attributes_json, sensitive_attrs FROM resources WHERE workspace_id = ?1 AND address = ?2",
+                    params![workspace_id, address],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let action = match &existing {
+                None => Some("create"),
+                Some((old, _)) if *old != attrs_json => Some("update"),
+                _ => None,
+            };
+            let marks = match existing {
+                // State without `sensitive_attributes` (before Terraform 0.15) keeps the marks
+                // saved.
+                Some((old, stored)) if instance.sensitive_attributes.is_null() => {
+                    super::models::read_marks(&stored, &old)
                 }
+                _ => instance.marks(),
+            };
+            tx.execute(
+                "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
+                    resource_mode, provider_source, index_key, address, status,
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, 'created', ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                 ON CONFLICT(workspace_id, address) DO UPDATE SET
+                    attributes_json = excluded.attributes_json,
+                    sensitive_attrs = excluded.sensitive_attrs,
+                    provider_source = excluded.provider_source,
+                    status = excluded.status,
+                    schema_version = excluded.schema_version,
+                    private = excluded.private,
+                    updated_at = excluded.updated_at,
+                    version = resources.version + 1",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    workspace_id,
+                    r.resource_type,
+                    r.name,
+                    r.mode,
+                    r.provider,
+                    super::models::tfstate_index_key(instance.index_key.as_ref()),
+                    address,
+                    attrs_json,
+                    serde_json::to_string(&marks)?,
+                    instance.schema_version.unwrap_or(0),
+                    now,
+                    instance.private_bytes(),
+                ],
+            )
+            .with_context(|| format!("Failed to sync {address}"))?;
+            if let Some(act) = action {
+                added += 1;
+                let attrs = instance.history(&marks)?;
+                insert_history(&tx, workspace_id, &address, act, Some(&attrs), run_id)?;
             }
-
-            // Sync outputs (upsert)
-            for (name, output) in &state.outputs {
-                let id = uuid::Uuid::new_v4().to_string();
-                let value_str = serde_json::to_string(&output.value).unwrap_or_default();
-                let _ = conn.execute(
+            seen.insert(address);
+        }
+        for (name, output) in &state.outputs {
+            tx.execute(
                 "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
                  VALUES (?1, ?2, '', ?3, ?4, ?5)
                  ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
                     output_value = excluded.output_value,
                     sensitive = excluded.sensitive",
-                params![id, workspace_id, name, value_str, output.sensitive.unwrap_or(false) as i32],
-            );
-            }
-            bump_serial(&conn, workspace_id)?;
-            conn.commit()?;
-        } // drop conn before await
-
-        // Record history entries (after conn is dropped)
-        for (address, attrs_str, action) in &history_entries {
-            let _ = self
-                .record_resource_history(workspace_id, address, action, Some(attrs_str), run_id)
-                .await;
-        }
-
-        // Remove resources no longer in the state file
-        let existing = self
-            .list_resources(
-                workspace_id,
-                &crate::state::models::ResourceFilter::default(),
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    workspace_id,
+                    name,
+                    serde_json::to_string(&output.value)?,
+                    output.sensitive.unwrap_or(false) as i32
+                ],
             )
-            .await?;
-        let mut removed = 0usize;
-        for res in &existing {
-            if !seen_addresses.contains(&res.address) {
-                let _ = self.delete_resource(workspace_id, &res.address).await;
-                let _ = self
-                    .record_resource_history(workspace_id, &res.address, "delete", None, run_id)
-                    .await;
-                removed += 1;
-            }
+            .with_context(|| format!("Failed to sync output \"{name}\""))?;
         }
-
+        // Rows no longer in the state file are removed.
+        let stored: Vec<String> = tx
+            .prepare("SELECT address FROM resources WHERE workspace_id = ?1")?
+            .query_map(params![workspace_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for address in stored.iter().filter(|a| !seen.contains(*a)) {
+            super::models::fail_tfstate_row(address)?;
+            tx.execute(
+                "DELETE FROM resources WHERE workspace_id = ?1 AND address = ?2",
+                params![workspace_id, address],
+            )?;
+            insert_history(&tx, workspace_id, address, "delete", None, run_id)?;
+            removed += 1;
+        }
+        bump_serial(&tx, workspace_id)?;
+        tx.commit()?;
         Ok(SyncResult {
-            updated: added + updated,
+            updated: added,
             added,
             removed,
         })
@@ -1481,18 +1393,13 @@ fn write_change(tx: &Connection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
         }
         RowWrite::Keep => None,
     };
-    tx.execute(
-        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            c.workspace_id,
-            c.address,
-            c.history_action,
-            c.history_attributes,
-            c.run_id,
-            SqliteBackend::now()
-        ],
+    insert_history(
+        tx,
+        c.workspace_id,
+        c.address,
+        c.history_action,
+        c.history_attributes,
+        c.run_id,
     )?;
     match c.clears {
         JournalClear::Op(id) => {
@@ -1510,6 +1417,30 @@ fn write_change(tx: &Connection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
         insert_pending_op(tx, op)?;
     }
     Ok(version)
+}
+
+fn insert_history(
+    conn: &Connection,
+    workspace_id: &str,
+    address: &str,
+    action: &str,
+    attributes_json: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            workspace_id,
+            address,
+            action,
+            attributes_json,
+            run_id,
+            SqliteBackend::now()
+        ],
+    )?;
+    Ok(())
 }
 
 fn insert_pending_op(conn: &Connection, op: &PendingOp) -> Result<()> {
