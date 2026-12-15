@@ -2751,36 +2751,60 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                 );
             }
             let ws = ws.context(format!("Workspace '{}' not found.", name))?;
-            // As in OpenTofu: deleting would forget these objects, leaving them unmanaged.
-            let rows = backend
-                .list_resources(&ws.id, &ResourceFilter::default())
-                .await?;
-            let pending = backend
-                .list_pending_ops(&ws.id, state::lock::process_holder())
-                .await?;
-            if (!rows.is_empty() || !pending.is_empty()) && !force {
-                let listed: Vec<String> =
-                    rows.iter()
-                        .map(|r| format!("  - {}", r.address))
-                        .chain(pending.iter().map(|p| {
-                            format!("  - {} (pending {}: may exist)", p.address, p.action)
-                        }))
-                        .collect();
-                bail!(
-                    "Workspace is not empty\n\n\
-                     Workspace \"{name}\" is currently tracking the following resource instances:\n{}\n\n\
-                     Deleting this workspace would make oxid lose track of these objects, which \
-                     would then have to be deleted manually. Destroy them with oxid first, or use \
-                     -force to delete the workspace anyway and forget them.",
-                    listed.join("\n")
-                );
-            }
-            backend.delete_workspace(name).await?;
+            // Never under a live run, even with -force: the deletion would remove its locks
+            // and journal while it creates objects. Its whole-workspace lock keeps new runs
+            // out until the workspace (and the lock with it) is gone; dead runs' locks are
+            // reclaimed by taking it.
+            let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+            let locks = acquire_run_locks(&*backend, &ws.id, &all, cli.lock_timeout)
+                .await
+                .with_context(|| {
+                    format!("Workspace \"{name}\" is in use by a running oxid command; it cannot be deleted (even with -force) until that ends")
+                })?;
+            let deleted = delete_workspace(&*backend, &ws, *force).await;
+            release_run_locks(&*backend, &locks).await;
+            deleted?;
             output::formatter::print_success(&format!("Deleted workspace '{}'.", name));
         }
     }
 
     Ok(())
+}
+
+/// `workspace delete` of `ws`, its lock held.
+async fn delete_workspace(
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    force: bool,
+) -> Result<()> {
+    let name = &ws.name;
+    // As in OpenTofu: deleting would forget these objects, leaving them unmanaged.
+    let rows = backend
+        .list_resources(&ws.id, &ResourceFilter::default())
+        .await?;
+    let pending = backend
+        .list_pending_ops(&ws.id, state::lock::process_holder())
+        .await?;
+    if (!rows.is_empty() || !pending.is_empty()) && !force {
+        let listed: Vec<String> = rows
+            .iter()
+            .map(|r| format!("  - {}", r.address))
+            .chain(
+                pending
+                    .iter()
+                    .map(|p| format!("  - {} (pending {}: may exist)", p.address, p.action)),
+            )
+            .collect();
+        bail!(
+            "Workspace is not empty\n\n\
+             Workspace \"{name}\" is currently tracking the following resource instances:\n{}\n\n\
+             Deleting this workspace would make oxid lose track of these objects, which \
+             would then have to be deleted manually. Destroy them with oxid first, or use \
+             -force to delete the workspace anyway and forget them.",
+            listed.join("\n")
+        );
+    }
+    backend.delete_workspace(name).await
 }
 
 async fn cmd_graph(cli: &Cli, graph_type: &str) -> Result<()> {

@@ -408,3 +408,123 @@ resource "time_sleep" "slow" {{ create_duration = "6s" }}
         .unwrap();
     ok(applied);
 }
+
+/// `workspace delete` is refused while a live run holds locks in the workspace, even with
+/// `-force` (before, a run whose first creates were in flight had no rows yet and its journal
+/// was hidden as live, so the workspace, its locks and journal were deleted under it). Locks
+/// that expired do not count.
+#[tokio::test]
+async fn workspace_delete_waits_for_live_runs() {
+    let dir = project("");
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "dev"]));
+    ok(oxid(dir.path(), &["workspace", "select", "default"]));
+    let (b, _) = backend(dir.path()).await;
+    let dev = b.get_workspace("dev").await.unwrap().unwrap().id;
+    let live = b
+        .acquire_locks(
+            &dev,
+            &["null_resource.a".to_string()],
+            "someone@elsewhere",
+            600,
+        )
+        .await
+        .unwrap();
+    b.add_pending_op(&oxid::state::models::PendingOp {
+        id: "op1".into(),
+        workspace_id: dev.clone(),
+        run_id: None,
+        address: "null_resource.a".into(),
+        action: "create".into(),
+        planned_json: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+    for args in [
+        &["workspace", "delete", "dev"][..],
+        &["workspace", "delete", "-force", "dev"],
+    ] {
+        let out = fails(oxid(dir.path(), args));
+        assert!(
+            out.contains("cannot be deleted (even with -force)")
+                && out.contains("null_resource.a is locked by someone@elsewhere"),
+            "{out}"
+        );
+    }
+    assert!(b.get_workspace("dev").await.unwrap().is_some());
+
+    // The run ended (its lock expired): only the left-behind journal row stays, which
+    // `-force` may forget.
+    b.release_locks(&[live[0].lock_id.clone()]).await.unwrap();
+    b.acquire_locks(
+        &dev,
+        &["null_resource.a".to_string()],
+        "someone@elsewhere",
+        1,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let out = fails(oxid(dir.path(), &["workspace", "delete", "dev"]));
+    assert!(
+        out.contains("null_resource.a (pending create: may exist)"),
+        "{out}"
+    );
+    ok(oxid(dir.path(), &["workspace", "delete", "-force", "dev"]));
+    assert!(b.get_workspace("dev").await.unwrap().is_none());
+}
+
+/// `oxid import resource` takes the address's lock, so it never clears the journal row of a
+/// run creating that address right now (before, it cleared every row of the address, and if
+/// that run then died its object was left untracked with no record).
+#[tokio::test]
+async fn import_resource_leaves_a_live_runs_journal_alone() {
+    let dir = project(&format!(
+        "{PROVIDERS}\nresource \"time_static\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let (b, ws) = backend(dir.path()).await;
+    let live = b
+        .acquire_locks(
+            &ws,
+            &["time_static.a".to_string()],
+            "someone@elsewhere",
+            600,
+        )
+        .await
+        .unwrap();
+    b.add_pending_op(&oxid::state::models::PendingOp {
+        id: "op1".into(),
+        workspace_id: ws.clone(),
+        run_id: None,
+        address: "time_static.a".into(),
+        action: "create".into(),
+        planned_json: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+    let import = [
+        "import",
+        "resource",
+        "time_static.a",
+        "2020-02-12T06:36:13Z",
+    ];
+    let out = fails(oxid(dir.path(), &import));
+    assert!(
+        out.contains("time_static.a is locked by someone@elsewhere"),
+        "{out}"
+    );
+    assert_eq!(query(dir.path(), "SELECT id FROM pending_ops").len(), 1);
+    assert!(rows(dir.path()).is_empty());
+
+    // Once that run is done, the import resolves the address (its row cleared).
+    b.release_locks(&[live[0].lock_id.clone()]).await.unwrap();
+    ok(oxid(dir.path(), &import));
+    assert_eq!(
+        rows(dir.path()),
+        [r#"time_static.a="2020-02-12T06:36:13Z""#]
+    );
+    assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
+}
