@@ -924,6 +924,8 @@ fn test_tf_json_dynamic_inside_a_nested_block_is_refused() {
     for src in [
         r#"{"provider": {"azurerm": {"features": {"dynamic": {"key_vault": {"for_each": [], "content": {}}}}}}}"#,
         r#"{"resource": {"a_b": {"x": {"ingress": [{"dynamic": {"c": {"for_each": [], "content": {}}}}]}}}}"#,
+        // HCL JSON also allows a list of label objects
+        r#"{"resource": {"a_b": {"x": {"ingress": {"dynamic": [{"c": {"for_each": [], "content": {}}}]}}}}}"#,
     ] {
         let e = err_of(json(src));
         assert!(e.contains("holds a `dynamic` block"), "{src}\n{e}");

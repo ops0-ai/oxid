@@ -566,7 +566,11 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
     let name = || -> Result<&str> {
         match parts.get(1) {
             Some(n) if !n.starts_with('[') => Ok(n.as_str()),
-            _ => bail!("invalid reference `{}`", join_ref(parts)),
+            // OpenTofu rejects it before evaluating: not a `try` fallback.
+            _ => Err(invalid_reference(format!(
+                "invalid reference `{}`",
+                join_ref(parts)
+            ))),
         }
     };
     match head {
@@ -617,21 +621,26 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
                 };
             traverse(&v, &parts[2..], ctx)
         }
-        "path" => match name()? {
-            "module" | "root" => Ok(Json::String(match ctx.scope.root_dir.as_str() {
-                "" => ".".to_string(),
-                dir => dir.to_string(),
-            })),
-            "cwd" => Ok(Json::String(
-                std::env::current_dir()?.to_string_lossy().to_string(),
-            )),
-            other => Err(invalid_reference(format!(
-                "unsupported attribute `path.{other}`"
-            ))),
-        },
-        "terraform" if parts.len() == 2 && parts[1] == "workspace" => {
-            Ok(Json::String(ctx.scope.workspace_name.clone()))
+        "path" => {
+            let v = match name()? {
+                "module" | "root" => Json::String(match ctx.scope.root_dir.as_str() {
+                    "" => ".".to_string(),
+                    dir => dir.to_string(),
+                }),
+                "cwd" => Json::String(std::env::current_dir()?.to_string_lossy().to_string()),
+                other => {
+                    return Err(invalid_reference(format!(
+                        "unsupported attribute `path.{other}`"
+                    )))
+                }
+            };
+            traverse(&v, &parts[2..], ctx)
         }
+        "terraform" if parts.get(1).is_some_and(|p| p == "workspace") => traverse(
+            &Json::String(ctx.scope.workspace_name.clone()),
+            &parts[2..],
+            ctx,
+        ),
         "terraform" => Err(invalid_reference(format!(
             "`{}`: `terraform` has only the attribute `workspace`",
             join_ref(parts)
@@ -651,7 +660,8 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
             resolve_resource(&base, &parts[3..], declared, ctx)
         }
         _ => {
-            let n = name().map_err(|_| anyhow!("unknown name `{}`", join_ref(parts)))?;
+            let n = name()
+                .map_err(|_| invalid_reference(format!("unknown name `{}`", join_ref(parts))))?;
             let base = format!("{}.{}", head, n);
             let declared = ctx.scope.resources.contains(&base);
             resolve_resource(&base, &parts[2..], declared, ctx)
@@ -661,15 +671,16 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
 
 fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Json> {
     if ctx.local_stack.iter().any(|n| n == name) {
-        bail!(
-            "cycle in local values: {} -> {}",
+        // A configuration error OpenTofu reports before evaluating: not a `try` fallback.
+        return Err(invalid_reference(format!(
+            "cycle in local values: {} -> local.{}",
             ctx.local_stack
                 .iter()
                 .map(|n| format!("local.{}", n))
                 .collect::<Vec<_>>()
                 .join(" -> "),
-            format_args!("local.{}", name)
-        );
+            name
+        )));
     }
     let mut child = ctx.clone();
     child.count_index = None;
@@ -1773,7 +1784,15 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         }
         "cidrnetmask" => {
             arity(1)?;
-            let (_, mask) = parse_cidr(expect_str(&a[0], "prefix")?)?;
+            let prefix = expect_str(&a[0], "prefix")?;
+            // OpenTofu has no IPv6 netmask either: an ordinary error, which `can` catches.
+            if prefix
+                .split_once('/')
+                .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok())
+            {
+                bail!("cidrnetmask: only IPv4 prefixes have a netmask, got \"{prefix}\"");
+            }
+            let (_, mask) = parse_cidr(prefix)?;
             Json::String(std::net::Ipv4Addr::from(mask_bits(mask)).to_string())
         }
         "regex" | "regexall" => {

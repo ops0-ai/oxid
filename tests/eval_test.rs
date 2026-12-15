@@ -493,6 +493,12 @@ fn try_and_can_re_raise_unsupported_and_invalid() {
 variable "unset" {}
 resource "a_b" "x" {
   uv   = try(var.unset, "d")
+  bare    = try(foo, "fb")
+  barevar = try(var, "fb")
+  barecnt = try(count, "fb")
+  ok4  = try(path.module.foo, "fallback")
+  ok5  = try(terraform.workspace[0], "fallback")
+  ok6  = can(cidrnetmask("fd00::/64")) ? "x" : "fallback"
   f02  = try(format("web-%02d", 1), "web")
   fx   = try(format("%x", 255), "hex")
   f5s  = try(format("%5s", "a"), "pad")
@@ -523,6 +529,9 @@ resource "a_b" "x" {
         ("slf", "`self.*` references are not supported yet"),
         ("tf", "`terraform` has only the attribute `workspace`"),
         ("uv", "variable `unset` has no value"),
+        ("bare", "unknown name `foo`"),
+        ("barevar", "invalid reference `var`"),
+        ("barecnt", "invalid reference `count`"),
     ] {
         let r = eval_expression(&attrs[attr], &c);
         let e = r.expect_err(attr);
@@ -538,13 +547,46 @@ resource "a_b" "x" {
         .downcast_ref::<oxid::executor::eval::Unsupported>()
         .is_some());
     // Genuine failures still fall back.
-    for attr in ["ok1", "ok2", "ok3"] {
+    // Genuine failures, as in OpenTofu (`path.module.foo` traverses a string; there is no IPv6
+    // netmask in OpenTofu either).
+    for attr in ["ok1", "ok2", "ok3", "ok4", "ok5", "ok6"] {
         assert_eq!(
             eval_expression(&attrs[attr], &c).unwrap(),
             json!("fallback"),
             "{attr}"
         );
     }
+}
+
+/// A cycle between locals is a configuration error, not a `try` fallback.
+#[test]
+fn local_cycle_through_try_is_an_error() {
+    let ws = parse(
+        r#"locals {
+  a = try(local.b, 1)
+  b = local.a
+}
+resource "a_b" "x" { v = local.a }"#,
+    )
+    .unwrap();
+    let e = err_of(validate_locals(&ctx(&ws, &[])));
+    assert!(e.contains("cycle in local values"), "{}", e);
+}
+
+/// A tf.json variable default is a literal value: neither its strings nor its keys are
+/// templates (OpenTofu keeps `$${x}` and `k${1+1}` as written).
+#[test]
+fn tf_json_variable_default_is_literal() {
+    let ws = oxid::hcl::json_parser::parse_tf_json(
+        r#"{"variable": {"v": {"default": {"$${x}": "a", "k${1+1}": "b", "plain": "$${y}"}}}}"#,
+        Path::new("t.tf.json"),
+    )
+    .unwrap();
+    let c = ctx(&ws, &[]);
+    assert_eq!(
+        c.var_defaults["v"],
+        json!({"$${x}": "a", "k${1+1}": "b", "plain": "$${y}"})
+    );
 }
 
 /// tf.json object keys holding an interpolation are templates, as in OpenTofu.

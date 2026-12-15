@@ -241,7 +241,11 @@ fn build_single_block(
                     file_path.display()
                 );
             }
-            let expr = json_value_to_expression(val);
+            // A variable's default is a literal value in JSON, as in OpenTofu: no templates.
+            let expr = match (block_type, key.as_str()) {
+                ("variable", "default") => json_value_to_literal(val),
+                _ => json_value_to_expression(val),
+            };
             builder = builder.add_attribute((key.as_str(), expr));
         }
     }
@@ -257,13 +261,18 @@ fn has_dynamic_block(value: &JsonValue) -> bool {
         b.as_object()
             .is_some_and(|o| o.contains_key("for_each") || o.contains_key("content"))
     };
-    let is_dynamic = |v: &JsonValue| {
+    let is_labels = |v: &JsonValue| {
         v.as_object().is_some_and(|labels| {
             labels.values().any(|b| match b {
                 JsonValue::Array(bodies) => bodies.iter().any(is_body),
                 b => is_body(b),
             })
         })
+    };
+    // `{"label": body}`, or a list of such objects (HCL JSON allows both)
+    let is_dynamic = |v: &JsonValue| match v {
+        JsonValue::Array(items) => items.iter().any(is_labels),
+        v => is_labels(v),
     };
     match value {
         JsonValue::Object(obj) => {
@@ -420,6 +429,27 @@ fn convert_locals_block(value: &JsonValue, file_path: &Path) -> Result<Vec<hcl::
     }
 
     Ok(vec![builder.build()])
+}
+
+/// A JSON value taken literally: strings and object keys are not templates.
+fn json_value_to_literal(value: &JsonValue) -> hcl::Expression {
+    match value {
+        JsonValue::String(s) => hcl::Expression::String(s.clone()),
+        JsonValue::Array(arr) => {
+            hcl::Expression::Array(arr.iter().map(json_value_to_literal).collect())
+        }
+        JsonValue::Object(obj) => hcl::Expression::Object(
+            obj.iter()
+                .map(|(k, v)| {
+                    (
+                        hcl::expr::ObjectKey::Expression(hcl::Expression::String(k.clone())),
+                        json_value_to_literal(v),
+                    )
+                })
+                .collect(),
+        ),
+        other => json_value_to_expression(other),
+    }
 }
 
 /// Convert a serde_json::Value into an hcl::Expression.
