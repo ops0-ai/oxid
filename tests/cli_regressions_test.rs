@@ -231,16 +231,10 @@ output "pw" {
     let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     assert!(!apply.contains("s3cr3t-value-123"), "{apply}");
 
-    let rows = query(
-        dir.path(),
-        "SELECT attributes_json FROM resources WHERE address = 'random_password.p'",
-    );
-    let attrs = &rows[0]["attributes_json"];
-    let attrs: serde_json::Value = match attrs {
-        serde_json::Value::String(s) => serde_json::from_str(s).unwrap(),
-        v => v.clone(),
-    };
-    let password = attrs["result"].as_str().unwrap().to_string();
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Changing `v` replaces random_password.p and null_resource.r.
     let plan = ok(oxid_env(dir.path(), &["plan"], &[("TF_VAR_v", "two")]));
@@ -265,15 +259,10 @@ output "pw" {
         apply.contains("pw") && apply.contains("<sensitive>"),
         "{apply}"
     );
-    let rows = query(
-        dir.path(),
-        "SELECT attributes_json FROM resources WHERE address = 'random_password.p'",
-    );
-    let attrs: serde_json::Value = match &rows[0]["attributes_json"] {
-        serde_json::Value::String(s) => serde_json::from_str(s).unwrap(),
-        v => v.clone(),
-    };
-    let password = attrs["result"].as_str().unwrap().to_string();
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(!apply.contains(&password), "{apply}");
     let plan = ok(oxid_env(dir.path(), &["plan"], &[("TF_VAR_v", "two")]));
     assert!(!plan.contains(&password), "{plan}");
@@ -282,6 +271,33 @@ output "pw" {
         !shown.contains(&password) && shown.contains("(sensitive)"),
         "{shown}"
     );
+}
+
+/// `oxid query` shows no secret of a resource added by `oxid import resource`: it is saved
+/// with the marks of the provider schema (it had none), in its row and its history.
+#[test]
+fn imported_resource_secrets_are_not_queryable() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" { length = 20 }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let import = ["import", "resource", "random_password.p", "imp0rted-s3cret"];
+    ok(oxid(dir.path(), &import));
+    for table in ["resources", "resource_history"] {
+        let rows = query(dir.path(), &format!("SELECT * FROM {table}"));
+        let text = serde_json::to_string(&rows).unwrap();
+        assert!(!rows.is_empty(), "{table}");
+        assert!(!text.contains("imp0rted-s3cret"), "{table}: {text}");
+    }
+    let shown = ok(oxid(dir.path(), &["state", "show", "random_password.p"]));
+    assert!(!shown.contains("imp0rted-s3cret"), "{shown}");
 }
 
 /// Ctrl-C (to the whole process group, as a terminal sends it) lets the operation in progress
@@ -847,15 +863,18 @@ output "derived" {
 }
 
 /// The `attributes_json` of the row at `address`.
+/// The stored attributes at `address`, secrets included: read from the database file, since
+/// `oxid query` redacts them.
 fn attributes(dir: &Path, address: &str) -> serde_json::Value {
-    let rows = query(
-        dir,
-        &format!("SELECT attributes_json FROM resources WHERE address = '{address}'"),
-    );
-    match &rows[0]["attributes_json"] {
-        serde_json::Value::String(s) => serde_json::from_str(s).unwrap(),
-        v => v.clone(),
-    }
+    let conn = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
+    let json: String = conn
+        .query_row(
+            "SELECT attributes_json FROM resources WHERE address = ?1",
+            [address],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&json).unwrap()
 }
 
 /// Terraform state with `for_each` instances is imported at the addresses the configuration

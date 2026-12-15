@@ -21,6 +21,88 @@ fn state_err(e: &anyhow::Error) -> &StateError {
 
 // ─── Shared scenarios (run against every backend) ──────────────────────────
 
+/// `oxid query` never shows a secret: sensitive attributes (by `sensitive_attrs`, whole
+/// top-level attribute), sensitive outputs, unmasked history, journal objects and provider
+/// private data are redacted, and the tables themselves cannot be read around that.
+/// `bypasses` are queries that name the unredacted tables directly: each must fail.
+async fn check_query_redacts_secrets(b: &dyn StateBackend, bypasses: &[String]) {
+    let ws = b.create_workspace("redact").await.unwrap();
+    let mut r = ResourceState::new(&ws, "random_password", "p", "random_password.p");
+    let attrs = serde_json::json!({
+        "id": "p1", "length": 16, "result": "hunter2-attr",
+        "keepers": {"plain": "visible", "key": "hunter2-nested"},
+    });
+    r.attributes_json = attrs.to_string();
+    r.sensitive_attrs = s(&["result", r#"keepers["key"]"#]);
+    r.private = b"hunter2-private".to_vec();
+    b.upsert_resource(&r).await.unwrap();
+    // A history row stored unmasked (as before 0.5.0), a journal entry, a sensitive output.
+    b.record_resource_history(&ws, &r.address, "create", Some(&attrs.to_string()), None)
+        .await
+        .unwrap();
+    b.add_pending_op(&oxid::state::models::PendingOp {
+        id: "op-redact".into(),
+        workspace_id: ws.clone(),
+        run_id: None,
+        address: r.address.clone(),
+        action: "update".into(),
+        planned_json: Some(attrs.to_string()),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+    b.set_output(&ws, "", "pw", "\"hunter2-output\"", true, None)
+        .await
+        .unwrap();
+    b.set_output(&ws, "", "plain", "\"shown\"", false, None)
+        .await
+        .unwrap();
+
+    let rows = b
+        .query_raw("SELECT attributes_json, private FROM resources")
+        .await
+        .unwrap();
+    let a = &rows[0]["attributes_json"];
+    assert_eq!(a["result"], "(sensitive value)", "{rows:?}");
+    assert_eq!(a["keepers"], "(sensitive value)", "{rows:?}");
+    assert_eq!((&a["id"], &a["length"]), (&"p1".into(), &16.into()));
+    assert!(rows[0]["private"].is_null(), "{rows:?}");
+    let outputs = b
+        .query_raw("SELECT output_name, output_value FROM resource_outputs ORDER BY output_name")
+        .await
+        .unwrap();
+    assert_ne!(outputs[0]["output_value"], "(sensitive value)");
+    assert_eq!(outputs[1]["output_value"], "(sensitive value)");
+    // Nothing anywhere: every column of every table that holds a secret.
+    for table in [
+        "resources",
+        "resource_history",
+        "pending_ops",
+        "resource_outputs",
+    ] {
+        let count = format!("SELECT COUNT(*) AS n FROM {table}");
+        let n = b.query_raw(&count).await.unwrap();
+        assert!(n[0]["n"].as_i64() >= Some(1), "{table}");
+        let all = b
+            .query_raw(&format!("SELECT * FROM {table}"))
+            .await
+            .unwrap();
+        assert!(!all.is_empty(), "{table}");
+        let text = serde_json::to_string(&all).unwrap();
+        // `private` would show as hex on SQLite.
+        let private_hex = hex::encode(b"hunter2-private");
+        assert!(
+            !text.contains("hunter2") && !text.contains(&private_hex),
+            "{table}: {text}"
+        );
+    }
+    for sql in bypasses {
+        let e = b.query_raw(sql).await.expect_err(sql);
+        let text = format!("{e:#}");
+        assert!(!text.contains("hunter2"), "{sql}: {text}");
+    }
+}
+
 /// Provider private data and the resource schema version round-trip through every write path.
 async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
@@ -1049,6 +1131,29 @@ async fn sqlite_move() {
 }
 
 #[tokio::test]
+async fn sqlite_query_redacts_secrets() {
+    let bypasses = [
+        "SELECT attributes_json FROM main.resources",
+        "SELECT private FROM main.resources",
+        "WITH resources AS (SELECT * FROM main.resources) SELECT attributes_json FROM resources",
+        "SELECT attributes_json FROM main.resource_history",
+        "SELECT planned_json FROM main.pending_ops",
+        "SELECT output_value FROM main.resource_outputs",
+    ];
+    let b = sqlite().await;
+    check_query_redacts_secrets(&b, &s(&bypasses)).await;
+    // Unqualified table names resolve to oxid's own tables again afterwards.
+    let ws = b.get_workspace("redact").await.unwrap().unwrap().id;
+    let r = b
+        .get_resource(&ws, "random_password.p")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.attributes_json.contains("hunter2-attr"));
+    assert_eq!(r.private, b"hunter2-private");
+}
+
+#[tokio::test]
 async fn sqlite_private_and_schema_version() {
     check_private_and_schema_version(&sqlite().await, "ws").await;
 }
@@ -1506,10 +1611,12 @@ mod pg {
 
         async fn drop(self) {
             let pool = sqlx::PgPool::connect(&self.url).await.unwrap();
-            sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.name))
-                .execute(&pool)
-                .await
-                .unwrap();
+            for schema in [format!("{}_redacted", self.name), self.name.clone()] {
+                sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
             let roles = std::mem::take(&mut *self.roles.lock().unwrap());
             for role in roles {
                 for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
@@ -1542,6 +1649,51 @@ mod pg {
     async fn pg_move() {
         let t = pg_or_skip!();
         check_move(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_query_redacts_secrets() {
+        let t = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        set_key(Some("test-key-1"));
+        let b = t.query_backend().await;
+        let bypasses: Vec<String> = [
+            "SELECT attributes_json FROM SCHEMA.resources",
+            "SELECT private FROM SCHEMA.resources",
+            "SELECT attributes_json FROM SCHEMA.resource_history",
+            "SELECT planned_json FROM SCHEMA.pending_ops",
+            "SELECT pgp_sym_decrypt(decode(output_value, 'base64'), 'test-key-1') FROM SCHEMA.resource_outputs",
+        ]
+        .iter()
+        .map(|q| q.replace("SCHEMA", &t.name))
+        .collect();
+        check_query_redacts_secrets(&b, &bypasses).await;
+        // Statistics on the tables are not readable either (no privilege on them).
+        sqlx::query(&format!("ANALYZE {}.resources", t.name))
+            .execute(&t.raw().await)
+            .await
+            .unwrap();
+        let stats = b
+            .query_raw(
+                "SELECT most_common_vals::text AS v FROM pg_stats WHERE tablename = 'resources'",
+            )
+            .await
+            .unwrap();
+        assert!(!serde_json::to_string(&stats).unwrap().contains("hunter2"));
+        // A role set up by an earlier version (SELECT on the tables) is refused until re-run.
+        sqlx::query(&format!(
+            "GRANT SELECT ON {}.resources TO {}",
+            t.name,
+            b.query_role()
+        ))
+        .execute(&t.raw().await)
+        .await
+        .unwrap();
+        let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
+        assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
+        b.setup_query_role(None).await.unwrap();
+        assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
         t.drop().await;
     }
 

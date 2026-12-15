@@ -990,18 +990,49 @@ impl StateBackend for SqliteBackend {
     // ─── Query ──────────────────────────────────────────────────────────────
 
     async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        // Tables holding secrets are read through redacted TEMP copies, which shadow the main
+        // tables for unqualified names; the copies exist only inside this transaction, which
+        // is rolled back (they are also dropped first, should the rollback fail).
+        let tx = conn.transaction()?;
+        let lower = sql.to_ascii_lowercase();
+        let redacted: Vec<&str> = QUERY_REDACTIONS
+            .iter()
+            .filter(|(table, _)| lower.contains(table))
+            .map(|(table, redact)| {
+                tx.execute_batch(&format!(
+                    "CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}; {redact}"
+                ))
+                .map(|_| *table)
+            })
+            .collect::<rusqlite::Result<_>>()?;
         // Deny everything but reads at prepare time (blocks ATTACH, BEGIN, PRAGMA,
-        // DML, DDL); always removed before returning.
-        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        // DML, DDL), and any read of a table holding secrets but its redacted copy; always
+        // removed before returning.
+        tx.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            // An empty column (`COUNT(*)`, which SQLite reports without a database) reads
+            // no value.
+            AuthAction::Read {
+                table_name,
+                column_name,
+            } if !column_name.is_empty()
+                && ctx.database_name != Some("temp")
+                && QUERY_REDACTIONS.iter().any(|(t, _)| *t == table_name) =>
+            {
+                Authorization::Deny
+            }
             AuthAction::Select
             | AuthAction::Read { .. }
             | AuthAction::Function { .. }
             | AuthAction::Recursive => Authorization::Allow,
             _ => Authorization::Deny,
         }));
-        let result = query_read_only(&conn, sql);
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let result = query_read_only(&tx, sql);
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        for table in redacted {
+            tx.execute_batch(&format!("DROP TABLE temp.{table}"))?;
+        }
+        tx.rollback()?;
         result
     }
 
@@ -1235,6 +1266,72 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
         )
     })
 }
+
+/// SQL for the JSON object `$attrs` with every top-level attribute a mark in `$marks` (a
+/// `sensitive_attrs` array) points into replaced by `"(sensitive value)"`. Fails closed: NULL
+/// when either is not valid JSON of the expected shape, or a mark is not a string.
+macro_rules! redact_sql {
+    ($attrs:expr, $marks:expr) => {
+        concat!(
+            "CASE WHEN json_valid(",
+            $attrs,
+            ") IS NOT 1 OR json_valid(",
+            $marks,
+            ") IS NOT 1 THEN NULL ",
+            "WHEN json_type(",
+            $attrs,
+            ") <> 'object' OR json_type(",
+            $marks,
+            ") <> 'array' THEN NULL ",
+            "WHEN EXISTS (SELECT 1 FROM json_each(",
+            $marks,
+            ") WHERE type <> 'text') THEN NULL ",
+            "ELSE json_patch(",
+            $attrs,
+            ", (SELECT json_group_object(k, '(sensitive value)') FROM ",
+            "(SELECT DISTINCT substr(value, 1, instr(value || '[', '[') - 1) AS k FROM json_each(",
+            $marks,
+            ")) ",
+            "WHERE k IN (SELECT key FROM json_each(",
+            $attrs,
+            ")))) END"
+        )
+    };
+}
+
+/// What `oxid query` sees of the tables that hold secrets: each is read through a TEMP copy
+/// that this statement then redacts. Sensitive attributes (by `sensitive_attrs`, whole
+/// top-level attribute) and sensitive outputs read `(sensitive value)`; provider private data
+/// and the journal's planned objects read NULL. As `postgres::QUERY_VIEW_COLUMNS`.
+const QUERY_REDACTIONS: &[(&str, &str)] = &[
+    (
+        "resources",
+        concat!(
+            "UPDATE temp.resources SET private = NULL, attributes_json = ",
+            redact_sql!("attributes_json", "sensitive_attrs"),
+        ),
+    ),
+    (
+        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks.
+        "resource_history",
+        concat!(
+            "UPDATE temp.resource_history SET attributes_json = ",
+            redact_sql!(
+                "attributes_json",
+                "COALESCE((SELECT r.sensitive_attrs FROM main.resources r WHERE r.workspace_id = \
+                 resource_history.workspace_id AND r.address = resource_history.address), '[]')"
+            ),
+        ),
+    ),
+    (
+        "pending_ops",
+        "UPDATE temp.pending_ops SET planned_json = NULL",
+    ),
+    (
+        "resource_outputs",
+        "UPDATE temp.resource_outputs SET output_value = '(sensitive value)' WHERE sensitive <> 0",
+    ),
+];
 
 fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
     let mut batch = rusqlite::Batch::new(conn, sql);

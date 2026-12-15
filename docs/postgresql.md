@@ -27,13 +27,14 @@ re-encrypted with the new key when next written.
 Only outputs are encrypted. Resource attributes (`attributes_json`, including values the provider
 marks sensitive such as passwords) are stored as plain JSON on both backends, as in Terraform
 state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensitive outputs are
-plain text too.
+plain text too. `oxid query` and its role never see them (below); oxid's own database user,
+a superuser, the server's backups and replicas do.
 
 `oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction, with a
 statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`; the timeout is reliably
 enforced only with the login setup below, since under `SET ROLE` a query that switches back to
 oxid's user can lift it). `OXID_QUERY_DATABASE_URL` must not log in as oxid's own user. On PostgreSQL it runs only as its
-own role, which can read oxid's tables and nothing else: create it once per schema. The strong setup gives the role a
+own role, which can read redacted views of oxid's tables and nothing else: create it once per schema. The strong setup gives the role a
 login, so a query runs with no way back to oxid's own database user:
 
 ```bash
@@ -42,8 +43,13 @@ export OXID_QUERY_DATABASE_URL='postgres://oxid_query_<database>_<schema>:...@ho
 ```
 
 `setup-query-role` creates `oxid_query_<database>_<schema>` (lowercase, other characters as `_`, e.g.
-`oxid_query_infra_public`) with `USAGE` on the schema and `SELECT` on oxid's tables in it (not
-on other tables in the schema), and lets oxid's user switch to it. With
+`oxid_query_infra_public`), and lets oxid's user switch to it. The role gets no privilege on
+oxid's tables (any it had is revoked). Instead, the schema `<schema>_redacted` holds one view
+per table, under the same name, which `oxid query` reads (it sets `search_path` to that schema):
+sensitive attributes in `resources.attributes_json` and `resource_history.attributes_json`
+(each top-level attribute a `sensitive_attrs` mark points into) and sensitive outputs read
+`"(sensitive value)"`, and `resources.private` and `pending_ops.planned_json` read NULL. The
+role gets `USAGE` on that schema and `SELECT` on its views, nothing else. With
 `OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
 `ALTER ROLE` statement: if your server logs DDL (`log_statement`), set it with your own tools
 instead.
@@ -60,10 +66,11 @@ the login setup. The SQL, if you prefer to run it yourself:
 ```sql
 CREATE ROLE oxid_query_<database>_<schema> LOGIN PASSWORD '...';   -- or NOLOGIN
 GRANT oxid_query_<database>_<schema> TO <oxid user>;
-GRANT USAGE ON SCHEMA <schema> TO oxid_query_<database>_<schema>;
-GRANT SELECT ON <schema>.resources, <schema>.workspaces, ... TO oxid_query_<database>_<schema>;
+-- then let `oxid state setup-query-role` create the views in <schema>_redacted and grant them
 ```
 
-Re-run it after upgrading oxid, so tables added by new versions are readable. Set
+Re-run it after upgrading oxid, so tables and columns added by new versions are readable. A
+role set up by an earlier version can still read the tables: `oxid query` refuses to run until
+`setup-query-role` is re-run, which revokes that. Set
 `OXID_QUERY_ROLE_PASSWORD` again when you do: a re-run without it turns the role back to
 `NOLOGIN`.

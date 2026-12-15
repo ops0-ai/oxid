@@ -2649,6 +2649,12 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             resource.schema_version = schema
                 .as_deref()
                 .and_then(executor::engine::schema_version_of);
+            // Marked as the schema marks it, so `oxid query` and history never show its secrets.
+            resource.sensitive_attrs = schema
+                .as_deref()
+                .map(executor::engine::schema_sensitive_keys)
+                .unwrap_or_default();
+            let history = executor::engine::history_attributes(&state, &resource.sensitive_attrs)?;
             resource.index_key = match index {
                 Some(config::types::ResourceIndex::Count(i)) => Some(i.to_string()),
                 Some(config::types::ResourceIndex::ForEach(k, _)) => Some(k.clone()),
@@ -2671,7 +2677,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                         run_id: None,
                         write: state::models::RowWrite::Upsert(&resource, None),
                         history_action: "import",
-                        history_attributes: Some(&resource.attributes_json),
+                        history_attributes: Some(&history),
                         clears: state::models::JournalClear::Address,
                         journal: None,
                     },

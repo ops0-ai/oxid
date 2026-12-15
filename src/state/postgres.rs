@@ -62,6 +62,58 @@ fn oxid_tables() -> Vec<String> {
     tables
 }
 
+/// The schema holding the views `oxid query` reads (`<schema>_redacted`): oxid's tables with
+/// secrets redacted, under the same names.
+pub fn query_view_schema(schema: &str) -> Result<String> {
+    let views = format!("{schema}_redacted");
+    anyhow::ensure!(
+        views.len() <= 63,
+        "schema name {schema} is too long for its query views ({views})"
+    );
+    Ok(views)
+}
+
+/// Body of `<views>.oxid_redact(attrs, marks)`: `attrs` with every top-level attribute a mark
+/// in `marks` (a `sensitive_attrs` array) points into replaced by `"(sensitive value)"`. Fails
+/// closed: NULL when either is not of the expected shape or a mark is not a string. As
+/// `sqlite::redact_sql`.
+const REDACT_FUNCTION_BODY: &str = "RETURNS jsonb LANGUAGE sql IMMUTABLE AS $f$
+SELECT CASE
+  WHEN jsonb_typeof(attrs) IS DISTINCT FROM 'object'
+    OR jsonb_typeof(marks) IS DISTINCT FROM 'array' THEN NULL
+  WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(marks) e WHERE jsonb_typeof(e) <> 'string')
+    THEN NULL
+  ELSE attrs || COALESCE((SELECT jsonb_object_agg(k, to_jsonb('(sensitive value)'::text))
+    FROM (SELECT DISTINCT split_part(m, '[', 1) AS k FROM jsonb_array_elements_text(marks) m) s
+    WHERE attrs ? k), '{}'::jsonb)
+END
+$f$";
+
+/// A column of a query view of `table` (read as `r`): secrets redacted, as
+/// `sqlite::QUERY_REDACTIONS`. Sensitive attributes and outputs read `(sensitive value)`;
+/// provider private data and the journal's planned objects read NULL.
+fn query_view_column(views: &str, schema: &str, table: &str, column: &str) -> String {
+    let quoted = format!("\"{}\"", column.replace('"', "\"\""));
+    let expr = match (table, column) {
+        ("resources", "attributes_json") => {
+            format!("{views}.oxid_redact(r.attributes_json, r.sensitive_attrs)")
+        }
+        ("resources", "private") => "NULL::bytea".to_string(),
+        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks.
+        ("resource_history", "attributes_json") => format!(
+            "{views}.oxid_redact(r.attributes_json, COALESCE((SELECT x.sensitive_attrs FROM \
+             {schema}.resources x WHERE x.workspace_id = r.workspace_id AND x.address = \
+             r.address), '[]'::jsonb))"
+        ),
+        ("pending_ops", "planned_json") => "NULL::jsonb".to_string(),
+        ("resource_outputs", "output_value") => {
+            "CASE WHEN r.sensitive THEN '(sensitive value)' ELSE r.output_value END".to_string()
+        }
+        _ => format!("r.{quoted}"),
+    };
+    format!("{expr} AS {quoted}")
+}
+
 /// `url` with oxid's schema as the search path, so every pooled connection uses it.
 fn with_search_path(url: &str, schema: &str) -> String {
     if schema == "public" || schema.is_empty() {
@@ -175,10 +227,11 @@ impl PostgresBackend {
         Ok(self)
     }
 
-    /// Create the `oxid query` role if needed, let the current user switch to it, and grant
-    /// it USAGE on this schema and SELECT on its tables, nothing else. With `password` the role
+    /// Create the `oxid query` role if needed, let the current user switch to it, and give it
+    /// SELECT on a view of each of oxid's tables in [`query_view_schema`], with secrets
+    /// redacted, and nothing else (none on the tables themselves). With `password` the role
     /// can log in (for `OXID_QUERY_DATABASE_URL`); without, it is NOLOGIN. Idempotent; re-run
-    /// after upgrading oxid so new tables are readable.
+    /// after upgrading oxid so new tables and columns are readable.
     pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
         let (role, schema) = (&self.query_role, &self.schema);
         // DDL takes no bind parameters: let the server quote the password (correct whatever
@@ -201,30 +254,57 @@ impl PostgresBackend {
         let tables: Vec<String> = oxid_tables()
             .into_iter()
             .filter(|t| existing.contains(t))
-            .map(|t| format!("{schema}.{t}"))
             .collect();
         anyhow::ensure!(
             !tables.is_empty(),
             "No oxid tables in schema {schema}; run `oxid init` first"
         );
-        for sql in [
+        let views = query_view_schema(schema)?;
+        let mut tx = self.pool.begin().await?;
+        let mut statements = vec![
             format!(
                 "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
                  EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
             ),
             format!("ALTER ROLE {role} {login}"),
             format!("GRANT {role} TO CURRENT_USER"),
-            format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
-            format!("GRANT SELECT ON {} TO {role}", tables.join(", ")),
-        ] {
-            sqlx::query(&sql)
-                .execute(&self.pool)
-                .await
-                .with_context(|| {
-                    // Never echo the statement: it may hold the password.
-                    format!("Failed to set up query role {role}")
-                })?;
+            // The role reads the redacted views only, never the tables (grants from earlier
+            // versions are revoked).
+            format!("REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {role}"),
+            format!("REVOKE ALL ON SCHEMA {schema} FROM {role}"),
+            format!("CREATE SCHEMA IF NOT EXISTS {views}"),
+            format!("CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {REDACT_FUNCTION_BODY}"),
+        ];
+        for table in &tables {
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name::text FROM information_schema.columns
+                 WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&mut *tx)
+            .await?;
+            let select: Vec<String> = columns
+                .iter()
+                .map(|c| query_view_column(&views, schema, table, c))
+                .collect();
+            statements.push(format!("DROP VIEW IF EXISTS {views}.{table}"));
+            statements.push(format!(
+                "CREATE VIEW {views}.{table} AS SELECT {} FROM {schema}.{table} r",
+                select.join(", ")
+            ));
         }
+        statements.push(format!("GRANT USAGE ON SCHEMA {views} TO {role}"));
+        statements.push(format!(
+            "GRANT SELECT ON ALL TABLES IN SCHEMA {views} TO {role}"
+        ));
+        for sql in statements {
+            sqlx::query(&sql).execute(&mut *tx).await.with_context(|| {
+                // Never echo the statement: it may hold the password.
+                format!("Failed to set up query role {role}")
+            })?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1695,6 +1775,29 @@ impl StateBackend for PostgresBackend {
                             self.query_role
                         )
                     })?;
+            }
+            // Queries read the redacted views under the tables' names. A role that can still
+            // read a table (set up by an earlier version) would see secrets: refused.
+            let views = query_view_schema(&self.schema)?;
+            let ready: bool = sqlx::query_scalar(
+                "SELECT to_regnamespace($1) IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = $2 AND c.relname = 'resources'
+                          AND has_table_privilege(c.oid, 'SELECT'))
+                    AND set_config('search_path', $1, true) IS NOT NULL",
+            )
+            .bind(&views)
+            .bind(&self.schema)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !ready {
+                anyhow::bail!(
+                    "oxid query reads state through redacted views that the query role {} \
+                     cannot use yet (or it can still read the tables themselves); re-run \
+                     `oxid state setup-query-role` as the oxid database user",
+                    self.query_role
+                );
             }
             let rows = sqlx::query(sql).fetch_all(&mut *tx).await.with_context(|| {
                 match role_exists {

@@ -172,7 +172,7 @@ oxid state pending clear <address>     # forget a journaled create that never ha
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import resource <address> <id>    # import one existing resource by its provider ID
-oxid query "SQL"                       # query state with SQL (--format table|json|csv; raw values)
+oxid query "SQL"                       # query state with SQL (--format table|json|csv; secrets redacted)
 oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
@@ -242,9 +242,15 @@ it is still at `expected_version`. The file is JSON:
 A provider error that comes with a new object (a create that failed half way) keeps the object
 in state as `tainted`; the next plan replaces it.
 
-`oxid query` returns what is stored, unmasked: `resources.attributes_json` holds sensitive
-values in plain text, as Terraform state does. Columns sharing a name are kept, the later ones
-renamed `name_2`, `name_3`, ... in every format.
+`oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) every
+top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
+when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, as does a sensitive output's
+`output_value`; `resources.private` and `pending_ops.planned_json` read NULL. Naming the
+tables some other way (`main.resources` on SQLite, `<schema>.resources` on PostgreSQL) is
+refused. The database itself still holds these values in plain text, as Terraform state does
+(on PostgreSQL sensitive outputs are encrypted): anyone who can open `.oxid/oxid.db` or log in
+as oxid's database user reads them. Columns sharing a name are kept, the later ones renamed
+`name_2`, `name_3`, ... in every format.
 
 Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
 `workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
