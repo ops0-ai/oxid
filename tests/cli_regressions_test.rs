@@ -1422,6 +1422,28 @@ resource "null_resource" "b" {{ triggers = {{ aid = null_resource.a.id }} }}
     assert!(!shown.contains(&upper), "{shown}");
 }
 
+/// `-target` warns that the run may leave changes out, as Terraform's "Resource targeting is
+/// in effect"; a run without it does not.
+#[test]
+fn target_warns_that_targeting_is_in_effect() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+resource "null_resource" "a" {{}}
+resource "null_resource" "b" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(!plan.contains("targeting is in effect"), "{plan}");
+    for args in [
+        &["plan", "-target=null_resource.a"][..],
+        &["apply", "-auto-approve", "-target=null_resource.a"],
+    ] {
+        let out = ok(oxid(dir.path(), args));
+        assert!(out.contains("Resource targeting is in effect"), "{out}");
+    }
+}
+
 /// Apply progress counts the resources it changes: the first completion is [1/N], and
 /// unchanged resources and outputs count for nothing.
 #[test]

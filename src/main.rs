@@ -1083,6 +1083,18 @@ async fn check_state_imported(
     Ok(())
 }
 
+/// Terraform's warning for `-target`: the run may leave other changes of the configuration out.
+fn warn_targeting(targets: &[String]) {
+    if !targets.is_empty() {
+        eprintln!(
+            "\n{} Resource targeting is in effect: this run may not include every change the \
+             configuration asks for. -target is for exceptional situations, such as recovering \
+             from errors or mistakes; run `oxid plan` afterwards to see what else is pending.\n",
+            "warning:".yellow().bold()
+        );
+    }
+}
+
 async fn cmd_plan(
     cli: &Cli,
     targets: &[String],
@@ -1091,6 +1103,7 @@ async fn cmd_plan(
     destroy: bool,
     out_file: Option<&str>,
 ) -> Result<bool> {
+    warn_targeting(targets);
     let workspace = load_selected_workspace(cli)?;
     // Hashed with the configuration just loaded: an edit during the plan must not be bound to it.
     let digests = out_file.map(|_| digests(cli, &workspace)).transpose()?;
@@ -1408,6 +1421,7 @@ async fn cmd_apply(
     if plan_file.is_some() && !targets.is_empty() {
         bail!("-target cannot be used with a saved plan: plan with -target and -out instead.");
     }
+    warn_targeting(targets);
     // A saved plan was approved when it was saved, as in Terraform.
     let auto_approve = auto_approve || plan_file.is_some();
     if !auto_approve {
@@ -2147,6 +2161,7 @@ async fn cmd_destroy(
         targets = ?targets,
         "Starting destroy"
     );
+    warn_targeting(targets);
     if !auto_approve {
         require_input(cli)?;
     }
