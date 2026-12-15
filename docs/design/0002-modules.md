@@ -386,7 +386,12 @@ expressions resolved on demand, and graph edges pass through them.
   calls, which may be stricter than Terraform) and never into itself. Moves (also apply's implied
   moves, through `move_resource`) and export now need an address the parser reads: a row whose
   name is not an identifier (possible only from YAML configurations) or whose key holds `"]` is
-  refused rather than written wrongly.
+  refused rather than written wrongly. Because oxid writes keys unescaped, tfstate import and sync
+  refuse an instance key (module or resource) holding `"` or `\`; T2 decides whether to escape
+  keys. Left for the tracks that own the code, now reachable with module rows: `state list`
+  prints a child-configured provider garbled (`provider_instance`, T6), plan stops on such a row
+  with an "Invalid provider source" error (T6), and `add_orphans` derives `base_address` by
+  splitting at `[`, which gives `module.c` for `module.c[0].x.y` (T6).
   Rows are read again under the locks, and the command stops if what it locked changed. `state
   rm` of a module instance deletes the locked rows one by one, not in one transaction (an error
   in the middle leaves the rest; running it again removes them).
