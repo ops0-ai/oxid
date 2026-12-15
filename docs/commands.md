@@ -297,8 +297,11 @@ Two commands ignore the selected workspace: `oxid query` sees every workspace's 
 
 `oxid state export` writes the selected workspace's state as a Terraform state file (format
 version 4, read by Terraform 1.0 and later and by OpenTofu) to stdout, or to a file with
-`-out=FILE`. Terraform 1.5.7 and OpenTofu 1.11.5 plan no changes with it (checked by the tests),
-apart from the known limits below:
+`-out=FILE`. OpenTofu 1.11.5 plans no changes with it, with or without `-refresh=false` (checked
+by the tests), apart from the known limits below. Terraform 1.5.7 plans an in-place update of each
+resource with a sensitive attribute that changes no value, only which attributes are sensitive: it
+saves none of the marks the provider schema gives, and OpenTofu 1.11 does (no format satisfies
+both). `terraform apply` of that plan settles it.
 
 ```bash
 oxid state export -out=terraform.tfstate   # in the configuration directory
@@ -327,19 +330,19 @@ alias included), `count` and `for_each` keys, schema version, attributes, provid
 and `"status": "tainted"` for tainted objects (Terraform replaces them, as oxid would); root
 outputs with their type, sensitive as the configuration declares them. `sensitive_attributes` holds the marks the
 configuration gives (a sensitive variable, or a value read from another resource's sensitive
-attribute), worked out from the configuration as `plan` does, without those the resource's own
-provider schema gives: that is what Terraform saves, and Terraform 1.5 otherwise plans an update
-that only changes which attributes are sensitive. Each mark is written as the cty path the provider
+attribute), worked out from the configuration as `plan` does, and those the resource's own
+provider schema gives, as OpenTofu 1.11 saves them: the sensitive attributes inside a block or
+nested attribute each by its own path (`attached_disk[0].disk_encryption_key_raw`). Without the
+schema's marks, OpenTofu's `plan -refresh=false` plans an update. Each mark is written as the cty path the provider
 schema gives it (attributes of objects and blocks, list block elements, map keys; a mark that
 names no element of a list block holding several covers the whole block). Run it from the
 configuration directory (it reads `.terraform.lock.hcl` there), after `oxid init`: schemas come only from the provider versions locked in
 `.terraform.lock.hcl` and already in the provider cache (nothing is downloaded, and the lock file is
 not touched; in a fresh checkout run `oxid init` first). If the configuration
-cannot be loaded, the stored marks less the schema's are written; if a provider's schema cannot be
+cannot be loaded, the stored marks less the schema's are written, with the schema's; if a provider's schema cannot be
 loaded, its resources keep their stored marks; either way with a warning. It also warns about
 `.oxid/errored-*.json` files: objects a failed run could not save are missing from the export
-until `oxid state recover` saves them. `import tfstate` of an exported file stores fewer marks than
-oxid had; the next `apply` adds the schema's back.
+until `oxid state recover` saves them.
 
 It refuses, writing nothing:
 

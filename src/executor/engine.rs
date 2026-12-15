@@ -641,11 +641,15 @@ impl ResourceEngine {
             };
             // An unchanged resource whose marks differ from its stored ones is updated in
             // place to save them, as in OpenTofu. Schema marks are left out: apply always
-            // saves them, and rows imported without them must not plan updates.
+            // saves them, and rows imported without them (or with a block's sensitive
+            // attributes each by its path, as OpenTofu and `state export` write them) must not
+            // plan updates.
+            let parts = nested_parts.get(&change.address).map(|(_, p)| p);
             let extra = |marks: &[String]| -> std::collections::HashSet<String> {
                 marks
                     .iter()
                     .filter(|k| !change.schema_sensitive.contains(k))
+                    .filter(|k| !parts.is_some_and(|p| p.contains(k)))
                     .cloned()
                     .collect()
             };

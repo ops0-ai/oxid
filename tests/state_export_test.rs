@@ -238,8 +238,11 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
     assert_eq!(p["instances"][0]["schema_version"], 3);
     assert_eq!(
         p["instances"][0]["sensitive_attributes"],
-        serde_json::json!([]),
-        "marks the provider schema gives are left out, as Terraform does"
+        serde_json::json!([
+            [{"type": "get_attr", "value": "bcrypt_hash"}],
+            [{"type": "get_attr", "value": "result"}]
+        ]),
+        "the marks the provider schema gives, as OpenTofu 1.11 and Terraform 1.6+ save them"
     );
     assert_eq!(
         resource("random_pet")["provider"],
@@ -247,8 +250,11 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
     );
     assert_eq!(
         resource("local_sensitive_file")["instances"][0]["sensitive_attributes"],
-        serde_json::json!([[{"type": "get_attr", "value": "content"}]]),
-        "a schema-sensitive attribute the configuration marks too keeps its mark"
+        serde_json::json!([
+            [{"type": "get_attr", "value": "content"}],
+            [{"type": "get_attr", "value": "content_base64"}]
+        ]),
+        "a schema-sensitive attribute the configuration marks too is written once"
     );
     let password = p["instances"][0]["attributes"]["result"].clone();
     assert_eq!(
@@ -298,27 +304,17 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
             format!("registry.terraform.io/{}", a.provider_source),
             "{at}"
         );
-        // Schema marks are not exported (oxid adds them back at the next apply).
-        assert!(
-            b.sensitive_attrs
-                .iter()
-                .all(|m| a.sensitive_attrs.contains(m)),
-            "{at}: {:?} vs {:?}",
-            b.sensitive_attrs,
-            a.sensitive_attrs
-        );
+        // The schema's marks are exported too, so they come back.
+        assert_eq!(b.sensitive_attrs, a.sensitive_attrs, "{at}");
     }
-    // oxid itself hides an output showing a secret (`open`); the export does not.
-    let mut expected = outputs_a.clone();
-    expected["open"]["sensitive"] = false.into();
-    assert_eq!(outputs(d, &env_b), expected);
+    assert_eq!(outputs(d, &env_b), outputs_a);
     assert_eq!(outputs_a.as_object().unwrap().len(), 5, "{outputs_a:#}");
     // Exported again it is the same state.
     let again = oxid_env(d, &["state", "export"], &env_b);
     let again_json = again.stdout.clone();
     ok(again);
     assert_eq!(content(json(&again_json)), content(json(&exported)));
-    // No resource changes (oxid itself marks `open` sensitive again: an output change).
+    // No resource changes.
     let plan = ok(oxid_env(d, &["plan"], &env_b));
     assert!(
         !plan.contains(" will be ") && !plan.contains(" must be "),

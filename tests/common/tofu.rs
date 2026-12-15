@@ -92,19 +92,31 @@ pub fn plans_no_changes(
     };
     let init = run(&["init", "-input=false", "-no-color", "-plugin-dir=plugins"]);
     assert!(init.status.success(), "{version} init:\n{}", text(&init));
-    let plan = run(&[
-        "plan",
-        "-detailed-exitcode",
-        "-input=false",
-        "-lock=false",
-        "-no-color",
-    ]);
-    assert_eq!(
-        plan.status.code(),
-        Some(0),
-        "{version} plans changes with the exported state:\n{}",
-        text(&plan)
-    );
+    // Without refresh too: the state as exported, marks included, is what is compared (a CI
+    // check right after a migration may plan so).
+    for refresh in ["-refresh=true", "-refresh=false"] {
+        let plan = run(&[
+            "plan",
+            "-detailed-exitcode",
+            "-input=false",
+            "-lock=false",
+            "-no-color",
+            refresh,
+        ]);
+        // Terraform 1.5 saves no marks the provider schema gives (OpenTofu 1.11 does, and the
+        // export writes them), so it plans updates that only drop those: no value changes.
+        let plan_text = text(&plan);
+        let marks_only = version.starts_with("Terraform v1.5.")
+            && plan.status.code() == Some(2)
+            && plan_text.contains("Plan: 0 to add, ")
+            && plan_text.contains(" to change, 0 to destroy.")
+            && !plan_text.contains(" -> ")
+            && !plan_text.contains("Changes to Outputs");
+        assert!(
+            plan.status.code() == Some(0) || marks_only,
+            "{version} plans changes ({refresh}) with the exported state:\n{plan_text}"
+        );
+    }
     eprintln!("{version}: no changes");
     Some(version)
 }

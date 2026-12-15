@@ -2492,7 +2492,7 @@ async fn export_tfstate(
         let Some(schema) = resource_schemas.get(&b) else {
             continue; // the stored marks
         };
-        let written: Vec<String> = configured.unwrap_or_else(|| {
+        let mut written: Vec<String> = configured.unwrap_or_else(|| {
             let keys = &schema_keys[&b];
             let schema_marked = |m: &&String| {
                 let top = m.split('[').next().unwrap_or(m);
@@ -2502,6 +2502,19 @@ async fn export_tfstate(
             stored.filter(|m| !schema_marked(m)).cloned().collect()
         });
         let attributes = serde_json::from_str(&r.attributes_json).ok();
+        // And the marks the provider schema gives, a block's sensitive attributes each by its
+        // own path, as OpenTofu 1.11 saves them: without them its `plan -refresh=false`
+        // plans an update. (Terraform 1.5 saves none and plans a marks-only update instead.)
+        let (nested, parts) = executor::engine::schema_sensitive_parts(schema, &[&attributes]);
+        written.extend(
+            schema_keys[&b]
+                .iter()
+                .filter(|k| !nested.contains(k))
+                .cloned(),
+        );
+        written.extend(parts);
+        written.sort();
+        written.dedup();
         let written = written
             .iter()
             .map(|m| state::models::mark_path(m, Some(schema), attributes.as_ref()))
