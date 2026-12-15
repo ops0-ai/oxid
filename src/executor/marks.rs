@@ -209,6 +209,14 @@ impl<'a> Marks<'a> {
         self.mark(expr).deep()
     }
 
+    /// The marked paths of `expr`'s value, as saved marks write them: `[""]` when the whole
+    /// value is marked, none when nothing is.
+    pub fn expr_paths(&mut self, expr: &Expression) -> Vec<String> {
+        let mut out = Vec::new();
+        self.mark(expr).paths("", &mut out);
+        out
+    }
+
     /// Fails with OpenTofu's "Invalid for_each argument" when the `for_each` value of a
     /// resource is itself sensitive (sensitive parts inside it are allowed, as in OpenTofu).
     /// Run before `for_each` is expanded, so a refused key shows nowhere.
@@ -317,9 +325,9 @@ impl<'a> Marks<'a> {
             } => {
                 let args: Vec<M> = exprs.iter().map(|a| self.mark(a)).collect();
                 let arg = |i: usize| args.get(i).cloned().unwrap_or(M::Clean);
-                match name.as_str() {
+                match name.strip_prefix("core::").unwrap_or(name) {
                     // Whether the argument evaluates is not secret (`issensitive` is not
-                    // supported, so it fails as an unknown function rather than as marked).
+                    // supported yet, so it fails as unsupported rather than as marked).
                     "nonsensitive" | "can" | "issensitive" => M::Clean,
                     "sensitive" => M::Whole,
                     // A marked argument marks the result, as OpenTofu unmarks it for the call.
@@ -397,6 +405,45 @@ impl<'a> Marks<'a> {
                             m => M::elems(m),
                         },
                     },
+                    // Elements keep their marks where the configuration shows them.
+                    "chunklist" => {
+                        let size = match exprs.get(1).and_then(constant) {
+                            Some(Const::Num(n)) => n.parse::<usize>().ok(),
+                            _ => None,
+                        };
+                        match (exprs.first().and_then(|e| self.items(e)), size) {
+                            (Some(items), Some(0)) => M::list(vec![M::list(items)]),
+                            (Some(items), Some(k)) => {
+                                M::list(items.chunks(k).map(|c| M::list(c.to_vec())).collect())
+                            }
+                            _ => M::Whole,
+                        }
+                    }
+                    "setproduct" => {
+                        match exprs
+                            .iter()
+                            .map(|e| self.items(e))
+                            .collect::<Option<Vec<_>>>()
+                        {
+                            Some(sets) => {
+                                let mut product: Vec<Vec<M>> = vec![Vec::new()];
+                                for set in &sets {
+                                    product = product
+                                        .into_iter()
+                                        .flat_map(|p| {
+                                            set.iter().map(move |m| {
+                                                let mut p = p.clone();
+                                                p.push(m.clone());
+                                                p
+                                            })
+                                        })
+                                        .collect();
+                                }
+                                M::list(product.into_iter().map(M::list).collect())
+                            }
+                            None => M::Whole,
+                        }
+                    }
                     // Any other function (`toset` included: set elements cannot hold marks)
                     // marks its result, as OpenTofu does for marks it does not keep apart.
                     _ => M::Whole,

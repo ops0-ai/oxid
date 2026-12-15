@@ -179,10 +179,10 @@ fn operators_evaluate_or_error() {
     assert_eq!(v["fm"], json!({"b": 20}));
 
     for (src, needle) in [
-        (r#"v = "a" * 2"#, "cannot convert \"a\" to a number"),
-        (r#"v = true + 1"#, "expected a number"),
+        (r#"v = "a" * 2"#, "a number is required"),
+        (r#"v = true + 1"#, "a number is required"),
         (r#"v = 1 && true"#, "expected a bool"),
-        (r#"v = 1 / 0"#, "division by zero"),
+        (r#"v = 1 / 0"#, "infinite number"),
         (r#"v = [1][3]"#, "out of range"),
         (r#"v = "x${null}""#, "null value in a string template"),
     ] {
@@ -224,8 +224,9 @@ fn list_functions_and_big_integers_match_opentofu() {
     }
 }
 
-/// Exact as in OpenTofu 1.11.5: negation, numeric strings in comparisons and `%d`, and
-/// whole numbers past u64 (`18446744073709551615 + 1`), while `1e23` keeps its digits.
+/// Exact as in OpenTofu 1.11.5: negation, numeric strings in comparisons and `%d`, and `1e23`
+/// keeps its digits. A whole result past u64 whose digits an f64 does not keep
+/// (`18446744073709551615 + 1`) is refused as unsupported.
 #[test]
 fn big_integers_stay_exact_as_in_opentofu() {
     let ws = parse(
@@ -235,8 +236,7 @@ fn big_integers_stay_exact_as_in_opentofu() {
   cmp   = "9223372036854775807" > "9223372036854775806"
   cmp2  = "9223372036854775807" >= 9223372036854775806
   fmt   = format("%d", "9223372036854775807")
-  fmt2  = format("%d", 18446744073709551615 + 1)
-  arith = "n${18446744073709551615 + 1}"
+  fmt3  = format("%d", 1e23)
   e23   = "n${1e23}"
 }"#,
     )
@@ -247,8 +247,10 @@ fn big_integers_stay_exact_as_in_opentofu() {
     assert_eq!(v["cmp"], json!(true));
     assert_eq!(v["cmp2"], json!(true));
     assert_eq!(v["fmt"], json!("9223372036854775807"));
-    assert_eq!(v["fmt2"], json!("18446744073709551616"));
-    assert_eq!(v["arith"], json!("n18446744073709551616"));
+    assert_eq!(v["fmt3"], json!("100000000000000000000000"));
+    let ws = parse(r#"resource "a_b" "x" { v = "n${18446744073709551615 + 1}" }"#).unwrap();
+    let e = eval_attrs(&ws, &[]).unwrap_err();
+    assert!(oxid::executor::eval::is_uncatchable(&e), "{e:#}");
     assert_eq!(v["e23"], json!("n100000000000000000000000"));
 }
 
@@ -493,7 +495,7 @@ fn try_and_can_re_raise_unsupported_and_invalid() {
 variable "unset" {}
 resource "a_b" "x" {
   uv   = try(var.unset, "d")
-  orr  = true || format("%02d", 1) == ""
+  orr  = true || base64gzip("x") == ""
   app  = try(terraform.applying, false)
   ok7  = try(cidrhost("::/200", 1), "fallback")
   bare    = try(foo, "fb")
@@ -502,6 +504,7 @@ resource "a_b" "x" {
   ok4  = try(path.module.foo, "fallback")
   ok5  = try(terraform.workspace[0], "fallback")
   ok6  = can(cidrnetmask("fd00::/64")) ? "x" : "fallback"
+  gz   = try(base64gzip("x"), "y")
   f02  = try(format("web-%02d", 1), "web")
   fx   = try(format("%x", 255), "hex")
   f5s  = try(format("%5s", "a"), "pad")
@@ -521,18 +524,13 @@ resource "a_b" "x" {
     let c = ctx(&ws, &[]);
     let attrs = &ws.resources[0].attributes;
     for (attr, want) in [
-        ("f02", "not supported yet"),
-        ("fx", "not supported yet"),
-        ("f5s", "not supported yet"),
-        ("f2f", "not supported yet"),
-        ("cidr", "IPv6 is not supported yet"),
-        ("can6", "IPv6 is not supported yet"),
+        ("gz", "base64gzip"),
         ("mod", "`module.*` references are not supported yet"),
         ("cnt", "count.index is only valid"),
         ("slf", "`self.*` references are not supported yet"),
         ("tf", "`terraform` has only the attribute `workspace`"),
         ("uv", "variable `unset` has no value"),
-        ("orr", "not supported yet"),
+        ("orr", "base64gzip"),
         (
             "app",
             "`terraform.applying` (OpenTofu 1.10) is not supported yet",
@@ -550,10 +548,21 @@ resource "a_b" "x" {
         assert!(format!("{e:#}").contains(want), "{attr}: {e:#}");
     }
     // The typed error itself is what `try` passes on.
-    let e = eval_expression(&attrs["f02"], &c).unwrap_err();
+    let e = eval_expression(&attrs["gz"], &c).unwrap_err();
     assert!(e
         .downcast_ref::<oxid::executor::eval::Unsupported>()
         .is_some());
+    // Format flags and verbs and IPv6 prefixes evaluate (T3).
+    for (attr, want) in [
+        ("f02", json!("web-01")),
+        ("fx", json!("ff")),
+        ("f5s", json!("    a")),
+        ("f2f", json!("1.50")),
+        ("cidr", json!("fd00::1")),
+        ("can6", json!(true)),
+    ] {
+        assert_eq!(eval_expression(&attrs[attr], &c).unwrap(), want, "{attr}");
+    }
     // Genuine failures still fall back.
     // Genuine failures, as in OpenTofu (`path.module.foo` traverses a string; there is no IPv6
     // netmask in OpenTofu either).
@@ -959,7 +968,7 @@ resource "a_b" "x" {
 fn cidrsubnet_rejects_huge_newbits() {
     let ws =
         parse(r#"resource "a_b" "x" { v = cidrsubnet("10.0.0.0/16", 4294967295, 0) }"#).unwrap();
-    assert!(err_of(eval_attrs(&ws, &[])).contains("exceeds 32"));
+    assert!(err_of(eval_attrs(&ws, &[])).contains("insufficient address space"));
 }
 
 #[test]

@@ -285,6 +285,24 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   and `rsa` for P3. `serde_yaml`, `base64`, `flate2`, `chrono` and `glob` are already
   dependencies; `yamlencode` gets its own emitter, because its bytes must match OpenTofu's in plan
   values and `serde_yaml` formats differently.
+- **As built in T3.** `functions::call(name, &[Json], &FnEnv)` and `functions::is_function`;
+  `FnEnv { plan_timestamp, phase, files_read }` (`FnEnv::new(phase, ts)`). Until T4 threads it,
+  `builtin()` passes `FnEnv::default()`, whose missing phase makes `timestamp`, `uuid`, `bcrypt`
+  and `plantimestamp` raise `Unsupported`; `bcrypt` is phase-dependent too (OpenTofu makes it
+  unknown during plan). `templatefile`, `templatestring` and `issensitive` are listed and raise
+  `Unsupported` for T4. Arithmetic moved to `src/executor/number.rs` (cty's 512-bit floats; a
+  result oxid cannot hold exactly raises `Unsupported`, and so does a quotient of two integers
+  not exact in 64 bits, since cty holds integers from functions to 64 bits and oxid does not
+  track where a number came from; T4/T6 could lift that by carrying precision with values); `yamlencode`/`yamldecode` drive libyaml
+  through the one `unsafe` module, `src/executor/libyaml.rs`. Every string an expression or a
+  function yields is NFC, as in cty. New dependencies: `md-5`, `sha1`, `rsa`, `num-bigint-dig`,
+  `num-traits`, `num-integer`, `unicode-segmentation`, `unicode-normalization`, `unsafe-libyaml`
+  (all already in Cargo.lock) and `bcrypt`; `serde_json` gains `float_roundtrip`. Not `csv`,
+  `encoding_rs` or the `v5` feature of `uuid`: Go's CSV reader, the three supported text
+  encodings and UUIDv5 are a few lines each. Oxid cannot tell a list from a set, so `index` and
+  `element` accept a set (OpenTofu errors) and `setproduct` refuses when the result's order
+  would depend on it. Left to T6: values from providers are read as their shortest decimal,
+  where OpenTofu holds a provider's float to 53 bits.
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

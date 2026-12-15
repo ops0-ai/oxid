@@ -427,13 +427,22 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             }
             match op {
                 UnaryOp::Not => Ok(Json::Bool(!to_bool(&v).context("operand of `!`")?)),
-                UnaryOp::Neg => match int_value(&v)
-                    .and_then(i128::checked_neg)
-                    .and_then(serde_json::Number::from_i128)
-                {
-                    Some(n) => Ok(Json::Number(n)),
-                    None => number_json(-to_number(&v).context("operand of unary `-`")?),
-                },
+                UnaryOp::Neg => {
+                    let n =
+                        super::functions::num_arg(&v, "operand of unary `-`").map_err(|_| {
+                            anyhow!("Unsuitable value for unary operand: a number is required")
+                        })?;
+                    match super::number::ambiguous(&n) {
+                        true => super::number::float_json(-n.as_f64().unwrap_or_default()),
+                        false => {
+                            let d = super::number::Dec::from_json(&n);
+                            if d.is_zero() {
+                                return Err(unsupported("negative zero is not supported".into()));
+                            }
+                            d.neg().to_json()
+                        }
+                    }
+                }
             }
         }
         Expression::Splat { .. } => Err(unsupported(
@@ -538,7 +547,7 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
                 }
                 match v {
                     Json::String(s) => out.push_str(&s),
-                    Json::Number(n) => out.push_str(&number_string(&n)),
+                    Json::Number(n) => out.push_str(&super::number::to_text(&n)?),
                     Json::Bool(b) => out.push_str(&b.to_string()),
                     Json::Null => bail!("cannot include a null value in a string template"),
                     other => bail!(
@@ -557,8 +566,29 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
     Ok(if any_unknown {
         unknown()
     } else {
-        Json::String(out)
+        Json::String(nfc(out))
     })
+}
+
+/// `s` in Unicode NFC, as cty holds every string.
+fn nfc(s: String) -> String {
+    use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+    match is_nfc_quick(s.chars()) {
+        IsNormalized::Yes => s,
+        _ => s.nfc().collect(),
+    }
+}
+
+/// Every string in `v` (keys too) in NFC.
+fn nfc_json(v: Json) -> Json {
+    match v {
+        Json::String(s) => Json::String(nfc(s)),
+        Json::Array(items) => Json::Array(items.into_iter().map(nfc_json).collect()),
+        Json::Object(m) => {
+            Json::Object(m.into_iter().map(|(k, v)| (nfc(k), nfc_json(v))).collect())
+        }
+        v => v,
+    }
 }
 
 // ─── References ─────────────────────────────────────────────────────────────
@@ -925,10 +955,16 @@ fn index_value(coll: &Json, key: &Json) -> Result<Json> {
             .get(s)
             .cloned()
             .ok_or_else(|| anyhow!("key \"{}\" not found in map", s)),
-        (Json::Object(map), Json::Number(n)) => map
-            .get(&n.to_string())
+        (Json::Object(map), Json::Number(n)) => {
+            let k = super::number::to_text(n)?;
+            map.get(&k)
+                .cloned()
+                .ok_or_else(|| anyhow!("key \"{}\" not found in map", k))
+        }
+        (Json::Object(map), Json::Bool(b)) => map
+            .get(&b.to_string())
             .cloned()
-            .ok_or_else(|| anyhow!("key \"{}\" not found in map", n)),
+            .ok_or_else(|| anyhow!("key \"{}\" not found in map", b)),
         (Json::Null, _) => bail!("cannot index a null value"),
         (c, k) => bail!("cannot index a {} with {}", type_name(c), k),
     }
@@ -944,8 +980,8 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
         Value::Null => Json::Null,
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(i) => serde_json::Number::from_i128(*i).map_or(Json::Null, Json::Number),
-        Value::Float(f) => number_json(*f)?,
-        Value::String(s) => Json::String(s.clone()),
+        Value::Float(f) => super::number::float_json(*f)?,
+        Value::String(s) => Json::String(nfc(s.clone())),
         Value::Expr(expr) => eval_expr(expr, ctx)?,
         Value::List(items) => Json::Array(
             items
@@ -963,7 +999,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
                     }
                     scalar_to_string(&kv).with_context(|| format!("map key `{}`", k))?
                 } else {
-                    k.clone()
+                    nfc(k.clone())
                 };
                 let value = resolve_value_json(v, ctx).with_context(|| format!("in `{}`", k))?;
                 map.insert(key, value);
@@ -975,7 +1011,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
 
 // ─── Operators ──────────────────────────────────────────────────────────────
 
-fn type_name(v: &Json) -> &'static str {
+pub(crate) fn type_name(v: &Json) -> &'static str {
     match v {
         Json::Null => "null",
         Json::Bool(_) => "bool",
@@ -989,10 +1025,10 @@ fn type_name(v: &Json) -> &'static str {
 fn to_number(v: &Json) -> Result<f64> {
     match v {
         Json::Number(n) => n.as_f64().ok_or_else(|| anyhow!("invalid number {}", n)),
-        Json::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| anyhow!("cannot convert \"{}\" to a number", s)),
+        Json::String(s) => match super::number::Dec::parse(s) {
+            Some(d) => d.text().parse::<f64>().map_err(|e| anyhow!("{e}")),
+            None => bail!("cannot convert \"{}\" to a number", s),
+        },
         other => bail!("expected a number, got {}", type_name(other)),
     }
 }
@@ -1016,7 +1052,7 @@ fn logic_operand(v: &Json) -> Result<Option<bool>> {
 
 fn number_json(f: f64) -> Result<Json> {
     if !f.is_finite() {
-        bail!("arithmetic result is not a finite number");
+        return super::number::float_json(f);
     }
     // Whole numbers in the i64/u64 range are exact integers.
     if f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&f)
@@ -1071,105 +1107,68 @@ pub fn number_string(n: &serde_json::Number) -> String {
 fn scalar_to_string(v: &Json) -> Result<String> {
     match v {
         Json::String(s) => Ok(s.clone()),
-        Json::Number(n) => Ok(number_string(n)),
+        Json::Number(n) => super::number::to_text(n),
         Json::Bool(b) => Ok(b.to_string()),
         other => bail!("expected a string, got {}", type_name(other)),
     }
 }
 
-fn values_equal(l: &Json, r: &Json) -> bool {
+pub(crate) fn values_equal(l: &Json, r: &Json) -> bool {
     match (l, r) {
-        (Json::Number(a), Json::Number(b)) => match (a.as_i128(), b.as_i128()) {
-            (Some(a), Some(b)) => a == b,
-            _ => a.as_f64() == b.as_f64(),
-        },
+        (Json::Number(a), Json::Number(b)) => {
+            super::number::compare(a, b) == std::cmp::Ordering::Equal
+        }
+        (Json::Array(a), Json::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equal(x, y))
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, x)| b.get(k).is_some_and(|y| values_equal(x, y)))
+        }
         _ => l == r,
     }
 }
 
-/// An integer number, or a string holding one, exactly.
-fn int_value(v: &Json) -> Option<i128> {
-    match v {
-        Json::Number(n) => n.as_i128(),
-        Json::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-/// A number parsed from a string; integers stay exact (`12345678901234567890`).
-fn parse_number(s: &str) -> Option<Json> {
-    let s = s.trim();
-    match s
-        .parse::<i128>()
-        .ok()
-        .and_then(serde_json::Number::from_i128)
-    {
-        Some(n) => Some(Json::Number(n)),
-        None => s
-            .parse::<f64>()
-            .ok()
-            .filter(|f| f.is_finite())
-            .and_then(|f| number_json(f).ok()),
-    }
+/// A number parsed from a string as cty converts one (decimal only, no spaces): `None` when the
+/// string is no number; an error when oxid cannot hold it.
+fn parse_number(s: &str) -> Result<Option<Json>> {
+    super::number::parse_text(s)?
+        .map(|d| d.to_json())
+        .transpose()
 }
 
 fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
-    let nums = || -> Result<(f64, f64)> {
-        Ok((
-            to_number(l).context("left operand")?,
-            to_number(r).context("right operand")?,
-        ))
-    };
-    // Integer sums, differences and products stay exact while they fit in i64 or u64.
-    if let (Some(a), Some(b)) = (int_value(l), int_value(r)) {
-        let exact = match op {
-            BinOp::Add => a.checked_add(b),
-            BinOp::Sub => a.checked_sub(b),
-            BinOp::Mul => a.checked_mul(b),
-            _ => None,
+    use super::functions::num_arg;
+    let nums = || -> Result<(serde_json::Number, serde_json::Number)> {
+        let operand = |v: &Json, which: &str| {
+            num_arg(v, which).map_err(|e| match e.downcast_ref::<Unsupported>() {
+                Some(_) => e,
+                None => anyhow!("Unsuitable value for {which} operand: a number is required"),
+            })
         };
-        if let Some(n) = exact.and_then(serde_json::Number::from_i128) {
-            return Ok(Json::Number(n));
-        }
-    }
+        Ok((operand(l, "left")?, operand(r, "right")?))
+    };
     Ok(match op {
-        BinOp::Add => {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
             let (a, b) = nums()?;
-            number_json(a + b)?
-        }
-        BinOp::Sub => {
-            let (a, b) = nums()?;
-            number_json(a - b)?
-        }
-        BinOp::Mul => {
-            let (a, b) = nums()?;
-            number_json(a * b)?
-        }
-        BinOp::Div => {
-            let (a, b) = nums()?;
-            if b == 0.0 {
-                bail!("division by zero");
-            }
-            number_json(a / b)?
-        }
-        BinOp::Mod => {
-            let (a, b) = nums()?;
-            if b == 0.0 {
-                bail!("modulo by zero");
-            }
-            number_json(a % b)?
-        }
-        BinOp::Eq => Json::Bool(values_equal(l, r)),
-        BinOp::NotEq => Json::Bool(!values_equal(l, r)),
-        BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
-            // Integers compare exactly; f64 cannot tell 2^63-1 from 2^63-2.
-            let ord = match (int_value(l), int_value(r)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => {
-                    let (a, b) = nums()?;
-                    a.partial_cmp(&b).context("numbers are not comparable")?
-                }
+            let c = match op {
+                BinOp::Add => '+',
+                BinOp::Sub => '-',
+                BinOp::Mul => '*',
+                BinOp::Div => '/',
+                _ => '%',
             };
+            super::number::arith(c, &a, &b)?
+        }
+        BinOp::Eq | BinOp::NotEq => {
+            super::number::check_exact(l)?;
+            super::number::check_exact(r)?;
+            Json::Bool(values_equal(l, r) == (op == BinOp::Eq))
+        }
+        BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
+            let (a, b) = nums()?;
+            let ord = super::number::exact(&a)?.cmp(&super::number::exact(&b)?);
             Json::Bool(match op {
                 BinOp::Lt => ord.is_lt(),
                 BinOp::Lte => ord.is_le(),
@@ -1198,6 +1197,7 @@ fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
 // ─── Functions ──────────────────────────────────────────────────────────────
 
 fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<Json> {
+    let name = name.strip_prefix("core::").unwrap_or(name);
     match name {
         // try/can catch evaluation errors, so they take unevaluated arguments. Mistakes in
         // the configuration itself (undeclared names, unknown functions) are not caught.
@@ -1224,7 +1224,7 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
                 bail!("can() expects 1 argument, got {}", args.len());
             }
             match eval_expr(&args[0], ctx) {
-                Ok(v) if is_unknown(&v) => Ok(unknown()),
+                Ok(v) if contains_unknown(&v) => Ok(unknown()),
                 Ok(_) => Ok(Json::Bool(true)),
                 Err(e) if is_uncatchable(&e) => Err(e),
                 Err(_) => Ok(Json::Bool(false)),
@@ -1238,14 +1238,17 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             if values.iter().any(contains_unknown) {
                 // Function results over unknown inputs are unknown (whole-value)
                 if !is_builtin(name) {
-                    bail!(
-                        "call to unknown function `{}()` (not supported by oxid)",
-                        name
-                    );
+                    return Err(unsupported(format!(
+                        "call to unknown function `{name}()` (not supported by oxid)"
+                    )));
                 }
                 return Ok(unknown());
             }
-            builtin(name, &values)
+            // Comparing a number oxid does not hold exactly would decide by digits it lacks.
+            if COMPARES.contains(&name) {
+                values.iter().try_for_each(super::number::check_exact)?;
+            }
+            builtin(name, &values).map(nfc_json)
         }
     }
 }
@@ -1329,11 +1332,12 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 ..
             } => bail!("argument expansion (`...`) in {name}() is not supported yet"),
             Expression::FunctionCall { name, args, .. } => {
+                let name = name.strip_prefix("core::").unwrap_or(name);
                 if !is_builtin(name) && name != "try" && name != "can" {
-                    bail!(
-                        "call to unknown function `{}()` (not supported by oxid)",
-                        name
-                    );
+                    // OpenTofu's try/can catch it: not an ordinary error.
+                    return Err(unsupported(format!(
+                        "call to unknown function `{name}()` (not supported by oxid)"
+                    )));
                 }
                 args.iter().try_for_each(|a| walk(a, ctx, bound))
             }
@@ -1424,7 +1428,6 @@ const BUILTINS: &[&str] = &[
     "element",
     "join",
     "split",
-    "format",
     "coalesce",
     "lower",
     "upper",
@@ -1434,9 +1437,6 @@ const BUILTINS: &[&str] = &[
     "compact",
     "flatten",
     "distinct",
-    "cidrsubnet",
-    "cidrhost",
-    "cidrnetmask",
     "regex",
     "regexall",
     "contains",
@@ -1455,15 +1455,28 @@ const BUILTINS: &[&str] = &[
     "zipmap",
 ];
 
+/// Functions that compare numbers (or values holding them).
+const COMPARES: &[&str] = &[
+    "contains",
+    "distinct",
+    "toset",
+    "index",
+    "matchkeys",
+    "setunion",
+    "setintersection",
+    "setsubtract",
+    "setproduct",
+    "min",
+    "max",
+];
+
 fn is_builtin(name: &str) -> bool {
-    BUILTINS.contains(&name)
+    BUILTINS.contains(&name) || super::functions::is_function(name)
 }
 
-fn expect_str<'a>(v: &'a Json, what: &str) -> Result<&'a str> {
-    match v {
-        Json::String(s) => Ok(s),
-        other => bail!("{} must be a string, got {}", what, type_name(other)),
-    }
+/// A string parameter, converted as cty converts numbers and bools.
+fn expect_str(v: &Json, what: &str) -> Result<String> {
+    super::functions::str_arg(v, what)
 }
 
 fn expect_array<'a>(v: &'a Json, what: &str) -> Result<&'a Vec<Json>> {
@@ -1490,53 +1503,135 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
     out
 }
 
-/// Elements of a list or set have one type: mixed strings, numbers and bools become
-/// strings, as in OpenTofu (`toset(["b", 1])` is `["1", "b"]`).
-fn unify(items: &[Json]) -> Result<Vec<Json>> {
-    let kinds: HashSet<&str> = items
-        .iter()
-        .filter(|v| !v.is_null())
-        .map(type_name)
-        .collect();
-    let scalar = kinds
-        .iter()
-        .all(|k| matches!(*k, "string" | "number" | "bool"));
-    if kinds.len() < 2 || !scalar {
-        return Ok(items.to_vec());
-    }
-    if !kinds.contains("string") {
-        bail!("cannot convert a tuple of numbers and bools to a list or set of any single type");
-    }
-    Ok(items
-        .iter()
-        .map(|v| match v {
-            Json::Number(n) => Json::String(number_string(n)),
-            Json::Bool(b) => Json::String(b.to_string()),
-            other => other.clone(),
-        })
-        .collect())
+/// A value's type, as cty unifies types (`null` fits any).
+#[derive(Clone, PartialEq)]
+enum Ty {
+    Null,
+    Str,
+    Num,
+    Bool,
+    Tuple(Vec<Ty>),
+    Obj(std::collections::BTreeMap<String, Ty>),
+    List(Box<Ty>),
+    Map(Box<Ty>),
 }
 
-/// A set's elements in Terraform's order: duplicates dropped, strings and numbers sorted.
-// shortcut: sets of other element types keep their given order (Terraform orders them by
-// hash); sort them too if a provider or plan diff ever depends on it.
-fn set_elements(items: &[Json]) -> Vec<Json> {
-    // A null element sorts last, after the others in their order.
-    let (mut out, nulls): (Vec<Json>, Vec<Json>) =
-        dedupe(items).into_iter().partition(|v| !v.is_null());
-    if out.iter().all(Json::is_string) {
-        out.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    } else if out.iter().all(Json::is_boolean) {
-        out.sort_by_key(Json::as_bool);
-    } else if out.iter().all(Json::is_number) {
-        out.sort_by(|a, b| {
-            a.as_f64()
-                .partial_cmp(&b.as_f64())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+fn ty_of(v: &Json) -> Ty {
+    match v {
+        Json::Null => Ty::Null,
+        Json::String(_) => Ty::Str,
+        Json::Number(_) => Ty::Num,
+        Json::Bool(_) => Ty::Bool,
+        Json::Array(a) => Ty::Tuple(a.iter().map(ty_of).collect()),
+        Json::Object(m) => Ty::Obj(m.iter().map(|(k, v)| (k.clone(), ty_of(v))).collect()),
     }
-    out.extend(nulls);
-    out
+}
+
+/// cty's `UnifyUnsafe`: the one type all of `tys` convert to.
+fn unify_types(tys: &[Ty]) -> Result<Ty> {
+    let tys: Vec<&Ty> = tys.iter().filter(|t| **t != Ty::Null).collect();
+    let Some(first) = tys.first() else {
+        return Ok(Ty::Null);
+    };
+    if tys.iter().all(|t| t == first) {
+        return Ok((*first).clone());
+    }
+    let prim = |t: &Ty| matches!(t, Ty::Str | Ty::Num | Ty::Bool);
+    if tys.iter().all(|t| prim(t)) {
+        if tys.iter().any(|t| **t == Ty::Str) {
+            return Ok(Ty::Str);
+        }
+        bail!("cannot convert numbers and bools to one type");
+    }
+    let elems = |t: &Ty| -> Option<Vec<Ty>> {
+        match t {
+            Ty::Tuple(v) => Some(v.clone()),
+            Ty::List(e) => Some(vec![(**e).clone()]),
+            _ => None,
+        }
+    };
+    if let Some(all) = tys.iter().map(|t| elems(t)).collect::<Option<Vec<_>>>() {
+        let flat: Vec<Ty> = all.into_iter().flatten().collect();
+        return Ok(Ty::List(Box::new(unify_types(&flat)?)));
+    }
+    let objs: Option<Vec<&std::collections::BTreeMap<String, Ty>>> = tys
+        .iter()
+        .map(|t| match t {
+            Ty::Obj(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    if let Some(objs) = objs {
+        if objs.iter().all(|m| m.keys().eq(objs[0].keys())) {
+            let mut out = std::collections::BTreeMap::new();
+            for k in objs[0].keys() {
+                let attr: Vec<Ty> = objs.iter().map(|m| m[k].clone()).collect();
+                out.insert(k.clone(), unify_types(&attr)?);
+            }
+            return Ok(Ty::Obj(out));
+        }
+    }
+    let values = |t: &Ty| -> Option<Vec<Ty>> {
+        match t {
+            Ty::Obj(m) => Some(m.values().cloned().collect()),
+            Ty::Map(e) => Some(vec![(**e).clone()]),
+            _ => None,
+        }
+    };
+    if let Some(all) = tys.iter().map(|t| values(t)).collect::<Option<Vec<_>>>() {
+        let flat: Vec<Ty> = all.into_iter().flatten().collect();
+        return Ok(Ty::Map(Box::new(unify_types(&flat)?)));
+    }
+    bail!("the values have no common type")
+}
+
+/// `v` converted to `ty` (one `unify_types` gave).
+fn convert_value(v: &Json, ty: &Ty) -> Result<Json> {
+    Ok(match (v, ty) {
+        (Json::Null, _) | (_, Ty::Null) => v.clone(),
+        (Json::Number(n), Ty::Str) => Json::String(super::number::to_text(n)?),
+        (Json::Bool(b), Ty::Str) => Json::String(b.to_string()),
+        (Json::Array(a), Ty::List(e)) => Json::Array(
+            a.iter()
+                .map(|x| convert_value(x, e))
+                .collect::<Result<_>>()?,
+        ),
+        (Json::Array(a), Ty::Tuple(ts)) => Json::Array(
+            a.iter()
+                .zip(ts)
+                .map(|(x, t)| convert_value(x, t))
+                .collect::<Result<_>>()?,
+        ),
+        (Json::Object(m), Ty::Map(e)) => Json::Object(
+            m.iter()
+                .map(|(k, x)| Ok((k.clone(), convert_value(x, e)?)))
+                .collect::<Result<_>>()?,
+        ),
+        (Json::Object(m), Ty::Obj(ts)) => Json::Object(
+            m.iter()
+                .map(|(k, x)| {
+                    Ok((
+                        k.clone(),
+                        ts.get(k).map_or(Ok(x.clone()), |t| convert_value(x, t))?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        _ => v.clone(),
+    })
+}
+
+/// Elements of a list or set have one type: cty unifies them (`toset(["b", 1])` is
+/// `["1", "b"]`, `tolist([[1], ["a"]])` is `[["1"], ["a"]]`).
+pub(crate) fn unify(items: &[Json]) -> Result<Vec<Json>> {
+    let ty = unify_types(&items.iter().map(ty_of).collect::<Vec<_>>())
+        .context("cannot convert the values to a list or set of any single type")?;
+    items.iter().map(|v| convert_value(v, &ty)).collect()
+}
+
+/// A set's elements in cty's order (see `functions::set_order`).
+fn set_elements(items: &[Json]) -> Result<Vec<Json>> {
+    super::functions::set_order(items.to_vec(), false)
 }
 
 /// One `regex()` match as Terraform returns it: the matched text when the pattern has no
@@ -1576,6 +1671,7 @@ fn flatten_into(items: &[Json], out: &mut Vec<Json>) {
 }
 
 fn builtin(name: &str, a: &[Json]) -> Result<Json> {
+    use super::functions::{int_arg, list_arg, num_arg};
     let arity = |n: usize| -> Result<()> {
         if a.len() != n {
             bail!("{}() expects {} argument(s), got {}", name, n, a.len());
@@ -1587,7 +1683,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null => Json::Null,
-                Json::Array(items) if name == "toset" => Json::Array(set_elements(&unify(items)?)),
+                Json::Array(items) if name == "toset" => Json::Array(set_elements(&unify(items)?)?),
                 Json::Array(items) => Json::Array(unify(items)?),
                 other => bail!("cannot convert {} to a list or set", type_name(other)),
             }
@@ -1595,7 +1691,12 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         "tomap" => {
             arity(1)?;
             match &a[0] {
-                Json::Null | Json::Object(_) => a[0].clone(),
+                Json::Null => Json::Null,
+                // A map's values have one type, as cty converts an object to a map.
+                Json::Object(m) => {
+                    let values: Vec<Json> = m.values().cloned().collect();
+                    Json::Object(m.keys().cloned().zip(unify(&values)?).collect())
+                }
                 other => bail!("cannot convert {} to a map", type_name(other)),
             }
         }
@@ -1608,7 +1709,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null | Json::String(_) => a[0].clone(),
-                Json::Number(n) => Json::String(number_string(n)),
+                Json::Number(n) => Json::String(super::number::to_text(n)?),
                 Json::Bool(b) => Json::String(b.to_string()),
                 other => bail!("cannot convert {} to a string", type_name(other)),
             }
@@ -1617,9 +1718,9 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null | Json::Number(_) => a[0].clone(),
-                Json::String(s) => parse_number(s)
+                Json::String(s) => parse_number(s)?
                     .ok_or_else(|| anyhow!("cannot convert \"{}\" to a number", s))?,
-                other => number_json(to_number(other)?)?,
+                other => bail!("cannot convert {} to number", type_name(other)),
             }
         }
         "tobool" => {
@@ -1631,23 +1732,46 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         }
         "jsonencode" => {
             arity(1)?;
-            Json::String(serde_json::to_string(&a[0])?)
+            Json::String(super::functions::json_text(&a[0])?)
         }
         "jsondecode" => {
             arity(1)?;
             let s = expect_str(&a[0], "argument")?;
-            normalize_numbers(serde_json::from_str(s).context("invalid JSON")?)?
+            super::number::check_json_numbers(&s)?;
+            {
+                use unicode_normalization::{is_nfc_quick, IsNormalized};
+                if is_nfc_quick(s.chars()) != IsNormalized::Yes {
+                    return Err(unsupported(
+                        "jsondecode: text not in Unicode NFC is not supported".into(),
+                    ));
+                }
+            }
+            let v: Json = serde_json::from_str(&s).map_err(|e| {
+                let msg = e.to_string();
+                if ["recursion limit", "surrogate", "hex escape", "out of range"]
+                    .iter()
+                    .any(|m| msg.contains(m))
+                {
+                    unsupported(format!("jsondecode: {msg}"))
+                } else {
+                    anyhow!("invalid JSON: {msg}")
+                }
+            })?;
+            normalize_numbers(v)?
         }
         "length" => {
             arity(1)?;
             Json::from(match &a[0] {
                 Json::Array(arr) => arr.len(),
                 Json::Object(m) => m.len(),
-                Json::String(s) => s.chars().count(),
+                Json::String(s) => super::functions::grapheme_count(s)?,
                 other => bail!("cannot take the length of {}", type_name(other)),
             })
         }
         "concat" => {
+            if a.is_empty() {
+                bail!("at least one argument is required");
+            }
             let mut out = Vec::new();
             for (i, v) in a.iter().enumerate() {
                 out.extend(
@@ -1697,77 +1821,87 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         "element" => {
             arity(2)?;
             let arr = expect_array(&a[0], "first argument")?;
+            let i = int_arg(&a[1], "index").map_err(|e| anyhow!("invalid index: {e}"))?;
             if arr.is_empty() {
-                bail!("cannot use element() on an empty list");
+                bail!("cannot use element function with an empty list");
             }
-            let i = to_number(&a[1])?;
-            if i < 0.0 || i.fract() != 0.0 {
-                bail!("invalid index {}", a[1]);
-            }
-            arr[(i as usize) % arr.len()].clone()
+            // Go's %: the sign of the dividend, then wrapped into range.
+            let len = arr.len() as i64;
+            arr[(i % len + len) as usize % arr.len()].clone()
         }
         "join" => {
-            arity(2)?;
+            if a.len() < 2 {
+                bail!("join() expects a separator and at least one list");
+            }
             let sep = expect_str(&a[0], "separator")?;
-            let parts = expect_array(&a[1], "second argument")?
-                .iter()
-                .map(|v| scalar_to_string(v).context("list element"))
-                .collect::<Result<Vec<_>>>()?;
-            Json::String(parts.join(sep))
+            let mut parts = Vec::new();
+            for list in &a[1..] {
+                for (i, v) in list_arg(list, "lists")?.iter().enumerate() {
+                    if v.is_null() {
+                        bail!("element {i} is null; cannot concatenate null values");
+                    }
+                    parts.push(expect_str(v, "lists")?);
+                }
+            }
+            Json::String(parts.join(&sep))
         }
         "split" => {
             arity(2)?;
             let sep = expect_str(&a[0], "separator")?;
-            let s = expect_str(&a[1], "second argument")?;
-            Json::Array(s.split(sep).map(|p| Json::String(p.to_string())).collect())
+            let s = expect_str(&a[1], "str")?;
+            // Go's strings.Split: an empty separator splits into characters.
+            let parts: Vec<String> = if sep.is_empty() {
+                s.chars().map(String::from).collect()
+            } else {
+                s.split(sep.as_str()).map(String::from).collect()
+            };
+            Json::Array(parts.into_iter().map(Json::String).collect())
         }
-        "format" => {
-            if a.is_empty() {
-                bail!("format() needs a format string");
-            }
-            Json::String(format_impl(expect_str(&a[0], "format string")?, &a[1..])?)
-        }
-        "coalesce" => a
+        "coalesce" => unify(a)?
             .iter()
             .find(|v| !v.is_null() && v.as_str() != Some(""))
             .cloned()
             .ok_or_else(|| anyhow!("no non-null, non-empty-string arguments"))?,
         "lower" | "upper" | "trimspace" => {
             arity(1)?;
-            let s = expect_str(&a[0], "argument")?;
+            let s = expect_str(&a[0], "str")?;
             Json::String(match name {
-                "lower" => s.to_lowercase(),
-                "upper" => s.to_uppercase(),
+                "lower" => super::functions::simple_case(&s, false),
+                "upper" => super::functions::simple_case(&s, true),
                 _ => s.trim().to_string(),
             })
         }
         "trim" => {
             arity(2)?;
-            let s = expect_str(&a[0], "first argument")?;
-            let cutset = expect_str(&a[1], "second argument")?;
+            let s = expect_str(&a[0], "str")?;
+            let cutset = expect_str(&a[1], "cutset")?;
             Json::String(s.trim_matches(|c| cutset.contains(c)).to_string())
         }
         "replace" => {
             arity(3)?;
-            let s = expect_str(&a[0], "first argument")?;
-            let old = expect_str(&a[1], "second argument")?;
-            let new = expect_str(&a[2], "third argument")?;
-            if old.len() >= 2 && old.starts_with('/') && old.ends_with('/') {
-                let re = regex::Regex::new(&old[1..old.len() - 1]).context("invalid regex")?;
-                Json::String(re.replace_all(s, new).to_string())
+            let s = expect_str(&a[0], "str")?;
+            let old = expect_str(&a[1], "substr")?;
+            let new = expect_str(&a[2], "replace")?;
+            if old.len() > 1 && old.starts_with('/') && old.ends_with('/') {
+                let re = super::functions::go_regex(&old[1..old.len() - 1])?;
+                let template = super::functions::go_template(&new);
+                Json::String(re.replace_all(&s, template.as_str()).to_string())
             } else {
-                Json::String(s.replace(old, new))
+                Json::String(s.replace(old.as_str(), &new))
             }
         }
         "compact" => {
             arity(1)?;
-            Json::Array(
-                expect_array(&a[0], "argument")?
-                    .iter()
-                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                    .cloned()
-                    .collect(),
-            )
+            let mut out = Vec::new();
+            for v in expect_array(&a[0], "list")? {
+                if !v.is_null() {
+                    let s = expect_str(v, "list")?;
+                    if !s.is_empty() {
+                        out.push(Json::String(s));
+                    }
+                }
+            }
+            Json::Array(out)
         }
         "flatten" => {
             arity(1)?;
@@ -1777,47 +1911,21 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         }
         "distinct" => {
             arity(1)?;
-            Json::Array(dedupe(expect_array(&a[0], "argument")?))
-        }
-        "cidrsubnet" => {
-            arity(3)?;
-            cidrsubnet_impl(
-                expect_str(&a[0], "prefix")?,
-                to_u32(&a[1], "newbits")?,
-                to_u32(&a[2], "netnum")?,
-            )?
-        }
-        "cidrhost" => {
-            arity(2)?;
-            cidrhost_impl(expect_str(&a[0], "prefix")?, to_u32(&a[1], "hostnum")?)?
-        }
-        "cidrnetmask" => {
-            arity(1)?;
-            let prefix = expect_str(&a[0], "prefix")?;
-            // OpenTofu has no IPv6 netmask either: an ordinary error, which `can` catches.
-            if prefix
-                .split_once('/')
-                .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok())
-            {
-                bail!("cidrnetmask: only IPv4 prefixes have a netmask, got \"{prefix}\"");
-            }
-            let (_, mask) = parse_cidr(prefix)?;
-            Json::String(std::net::Ipv4Addr::from(mask_bits(mask)).to_string())
+            Json::Array(dedupe(&unify(expect_array(&a[0], "list")?)?))
         }
         "regex" | "regexall" => {
             arity(2)?;
-            let re = regex::Regex::new(expect_str(&a[0], "pattern")?)
-                .context("invalid regexp pattern")?;
+            let re = super::functions::go_regex(&expect_str(&a[0], "pattern")?)?;
             let s = expect_str(&a[1], "string")?;
             if name == "regexall" {
                 Json::Array(
-                    re.captures_iter(s)
+                    re.captures_iter(&s)
                         .map(|c| regex_match(&re, &c))
                         .collect::<Result<_>>()?,
                 )
             } else {
                 let caps = re
-                    .captures(s)
+                    .captures(&s)
                     .context("pattern did not match any part of the given string")?;
                 regex_match(&re, &caps)?
             }
@@ -1840,32 +1948,41 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         }
         "startswith" | "endswith" | "strcontains" => {
             arity(2)?;
-            let s = expect_str(&a[0], "first argument")?;
-            let x = expect_str(&a[1], "second argument")?;
+            let s = expect_str(&a[0], "str")?;
+            let x = expect_str(&a[1], "substr")?;
             Json::Bool(match name {
-                "startswith" => s.starts_with(x),
-                "endswith" => s.ends_with(x),
-                _ => s.contains(x),
+                "startswith" => s.starts_with(x.as_str()),
+                "endswith" => s.ends_with(x.as_str()),
+                _ => s.contains(x.as_str()),
             })
         }
         "min" | "max" => {
             if a.is_empty() {
-                bail!("{}() needs at least one argument", name);
+                bail!("must pass at least one number");
             }
-            let nums = a.iter().map(to_number).collect::<Result<Vec<_>>>()?;
-            let pick = if name == "min" { f64::min } else { f64::max };
-            number_json(nums.into_iter().reduce(pick).unwrap_or_default())?
+            let nums = a
+                .iter()
+                .map(|v| num_arg(v, "numbers"))
+                .collect::<Result<Vec<_>>>()?;
+            let want = if name == "min" {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+            let mut best = nums[0].clone();
+            for n in &nums[1..] {
+                if super::number::compare(n, &best) == want {
+                    best = n.clone();
+                }
+            }
+            Json::Number(best)
         }
         "substr" => {
             arity(3)?;
-            let chars: Vec<char> = expect_str(&a[0], "first argument")?.chars().collect();
-            let len = chars.len() as i64;
-            let offset = to_number(&a[1]).context("offset")? as i64;
-            let length = to_number(&a[2]).context("length")? as i64;
-            // A negative offset counts from the end; a negative length means "to the end".
-            let start = if offset < 0 { len + offset } else { offset }.clamp(0, len);
-            let end = if length < 0 { len } else { start + length }.min(len);
-            Json::String(chars[start as usize..end as usize].iter().collect())
+            let s = expect_str(&a[0], "str")?;
+            let offset = int_arg(&a[1], "offset")?;
+            let length = int_arg(&a[2], "length")?;
+            Json::String(super::functions::substr(&s, offset, length)?)
         }
         "one" => {
             arity(1)?;
@@ -1881,11 +1998,22 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             if items.is_empty() {
                 bail!("cannot sum an empty list");
             }
-            let mut total = 0.0;
+            let mut total: Option<super::number::Sum> = None;
             for v in items {
-                total += to_number(v)?;
+                if v.is_null() {
+                    bail!("argument must be list, set, or tuple of number values");
+                }
+                let n = num_arg(v, "list")
+                    .context("argument must be list, set, or tuple of number values")?;
+                match total.as_mut() {
+                    Some(t) => t.add(&n)?,
+                    None => total = Some(super::number::Sum::new(&n)?),
+                }
             }
-            number_json(total)?
+            match total {
+                Some(t) => t.value()?,
+                None => bail!("cannot sum an empty list"),
+            }
         }
         "reverse" => {
             arity(1)?;
@@ -1900,15 +2028,24 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         "slice" => {
             arity(3)?;
             let list = expect_array(&a[0], "first argument")?;
-            let start = to_u32(&a[1], "start_index")? as usize;
-            let end = to_u32(&a[2], "end_index")? as usize;
-            if end > list.len() {
-                bail!("end_index must not be greater than the length of the list");
+            let start = int_arg(&a[1], "start_index")?;
+            let end = int_arg(&a[2], "end_index")?;
+            if start < 0 {
+                bail!("invalid value for \"start_index\": start index must not be less than zero");
+            }
+            if end > list.len() as i64 {
+                bail!(
+                    "invalid value for \"end_index\": end index must not be greater than the \
+                     length of the list"
+                );
             }
             if start > end {
-                bail!("start_index must be less than or equal to end_index");
+                bail!(
+                    "invalid value for \"start_index\": start index must not be greater than \
+                     end index"
+                );
             }
-            Json::Array(list[start..end].to_vec())
+            Json::Array(list[start as usize..end as usize].to_vec())
         }
         "zipmap" => {
             arity(2)?;
@@ -1928,142 +2065,8 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             }
             Json::Object(out)
         }
-        other => bail!(
-            "call to unknown function `{}()` (not supported by oxid)",
-            other
-        ),
+        other => super::functions::call(other, a, &super::functions::FnEnv::default())?,
     })
-}
-
-fn to_u32(v: &Json, what: &str) -> Result<u32> {
-    let n = to_number(v).with_context(|| what.to_string())?;
-    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-        bail!("{} must be a non-negative integer, got {}", what, v);
-    }
-    Ok(n as u32)
-}
-
-/// `format()` with the %s %d %v %q %t %f verbs and `%%`.
-fn format_impl(fmt: &str, args: &[Json]) -> Result<String> {
-    let mut out = String::new();
-    let mut next = 0;
-    let mut chars = fmt.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        let verb = chars
-            .next()
-            .ok_or_else(|| anyhow!("format string ends with a lone %"))?;
-        if verb == '%' {
-            out.push('%');
-            continue;
-        }
-        let arg = args
-            .get(next)
-            .ok_or_else(|| anyhow!("not enough arguments for format string \"{}\"", fmt))?;
-        next += 1;
-        match verb {
-            's' => out.push_str(&scalar_to_string(arg)?),
-            'v' => match arg {
-                Json::Array(_) | Json::Object(_) => out.push_str(&arg.to_string()),
-                other => out.push_str(&scalar_to_string(other)?),
-            },
-            'q' => out.push_str(&Json::String(scalar_to_string(arg)?).to_string()),
-            't' => out.push_str(&to_bool(arg)?.to_string()),
-            'd' => match int_value(arg) {
-                Some(i) => out.push_str(&i.to_string()),
-                None => {
-                    let n = to_number(arg)?;
-                    if n.fract() != 0.0 {
-                        bail!("%d needs an integer, got {}", arg);
-                    }
-                    out.push_str(&number_string(
-                        &serde_json::Number::from_f64(n).context("%d needs a finite number")?,
-                    ));
-                }
-            },
-            'f' => out.push_str(&format!("{:.6}", to_number(arg)?)),
-            // Flags, width, precision and verbs OpenTofu has that oxid lacks.
-            other if "0123456789-+ #.[*boxXeEgG".contains(other) => {
-                return Err(unsupported(format!(
-                    "format: `%{other}...` (flags, width, precision and %b %o %x %X %e %g) is \
-                     not supported yet"
-                )))
-            }
-            other => bail!("unsupported format verb %{}", other),
-        }
-    }
-    if next < args.len() {
-        bail!("too many arguments for format string \"{}\"", fmt);
-    }
-    Ok(out)
-}
-
-fn parse_cidr(prefix: &str) -> Result<(std::net::Ipv4Addr, u32)> {
-    let (ip, mask) = prefix
-        .split_once('/')
-        .ok_or_else(|| anyhow!("invalid CIDR prefix \"{}\"", prefix))?;
-    // A malformed IPv6 prefix is an ordinary error, as in OpenTofu.
-    if ip.parse::<std::net::Ipv6Addr>().is_ok() && mask.parse::<u32>().is_ok_and(|m| m <= 128) {
-        return Err(unsupported(format!(
-            "IPv6 prefix \"{prefix}\": IPv6 is not supported yet"
-        )));
-    }
-    let ip: std::net::Ipv4Addr = ip
-        .parse()
-        .map_err(|_| anyhow!("invalid IP address in \"{}\"", prefix))?;
-    let mask: u32 = mask
-        .parse()
-        .ok()
-        .filter(|m| *m <= 32)
-        .ok_or_else(|| anyhow!("invalid prefix length in \"{}\"", prefix))?;
-    Ok((ip, mask))
-}
-
-fn mask_bits(mask: u32) -> u32 {
-    if mask == 0 {
-        0
-    } else {
-        !0u32 << (32 - mask)
-    }
-}
-
-/// `cidrsubnet("10.0.0.0/16", 8, 1)` → `"10.0.1.0/24"`
-fn cidrsubnet_impl(prefix: &str, newbits: u32, netnum: u32) -> Result<Json> {
-    let (ip, mask) = parse_cidr(prefix)?;
-    let new_mask = mask.saturating_add(newbits);
-    if new_mask > 32 {
-        bail!("new prefix length {} exceeds 32", new_mask);
-    }
-    if newbits < 32 && netnum >= (1u32 << newbits) {
-        bail!("netnum {} does not fit in {} bits", netnum, newbits);
-    }
-    let network = u32::from(ip) & mask_bits(mask);
-    let subnet = if new_mask == 32 {
-        netnum
-    } else {
-        netnum << (32 - new_mask)
-    };
-    Ok(Json::String(format!(
-        "{}/{}",
-        std::net::Ipv4Addr::from(network | subnet),
-        new_mask
-    )))
-}
-
-/// `cidrhost("10.0.1.0/24", 5)` → `"10.0.1.5"`
-fn cidrhost_impl(prefix: &str, hostnum: u32) -> Result<Json> {
-    let (ip, mask) = parse_cidr(prefix)?;
-    let host_bits = 32 - mask;
-    if host_bits < 32 && hostnum >= (1u32 << host_bits) {
-        bail!("host number {} does not fit in prefix {}", hostnum, prefix);
-    }
-    let network = u32::from(ip) & mask_bits(mask);
-    Ok(Json::String(
-        std::net::Ipv4Addr::from(network | hostnum).to_string(),
-    ))
 }
 
 /// Build a map of variable name -> value from workspace variables (defaults, after
@@ -2194,7 +2197,7 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
             },
             "number" => match &v {
                 Json::Number(_) => Ok(v),
-                Json::String(s) => parse_number(s).ok_or_else(|| at("a number")),
+                Json::String(s) => parse_number(s)?.ok_or_else(|| at("a number")),
                 _ => Err(at("a number")),
             },
             "bool" => match v.as_str() {
@@ -2230,7 +2233,7 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
                 .map(|(i, x)| convert_to_type(x, arg, &item(&i)))
                 .collect::<Result<Vec<_>>>()?;
             Json::Array(if kind == "set" {
-                set_elements(&items)
+                set_elements(&items)?
             } else {
                 items
             })

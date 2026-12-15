@@ -786,6 +786,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bcrypt"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b1866ecef4f2d06a0bb77880015fdf2b89e25a1c2e5addacb87e459c86dc67e"
+dependencies = [
+ "base64 0.22.1",
+ "blowfish",
+ "getrandom 0.2.17",
+ "subtle",
+]
+
+[[package]]
 name = "bitfields"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2934,6 +2946,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "base64 0.22.1",
+ "bcrypt",
  "chrono",
  "clap",
  "colored",
@@ -2946,6 +2959,10 @@ dependencies = [
  "hyper-util",
  "indicatif",
  "libc",
+ "md-5 0.10.6",
+ "num-bigint-dig",
+ "num-integer",
+ "num-traits",
  "petgraph 0.6.5",
  "pgp",
  "predicates",
@@ -2957,10 +2974,12 @@ dependencies = [
  "reqwest",
  "rmp-serde",
  "rmpv",
+ "rsa",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "sqlx",
  "tar",
@@ -2974,6 +2993,9 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-normalization",
+ "unicode-segmentation",
+ "unsafe-libyaml",
  "uuid",
  "zip",
 ]

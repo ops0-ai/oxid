@@ -1,0 +1,195 @@
+//! Built-in functions against OpenTofu: every case of tests/fixtures/functions/corpus.json
+//! (captured from `tofu console` by scripts/gen-function-corpus.py) evaluated by oxid.
+//!
+//! The corpus test changes the working directory (file functions read relative to it), so it is
+//! the only test in this binary that evaluates the corpus; the others do not touch files.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::TimeZone;
+use oxid::config::loader::load_workspace;
+use oxid::executor::engine::{build_variable_defaults, eval_expression, EvalContext};
+use oxid::executor::eval::Unsupported;
+use oxid::executor::functions::{call, FnEnv, Phase};
+use oxid::executor::marks::Marks;
+use oxid::executor::unknown::{contains_unknown, is_unknown};
+use oxid::hcl::parser::parse_expression_str;
+use serde_json::{json, Value};
+
+/// JSON values equal as cty values: numbers by value.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+            (Some(p), Some(q)) => p == q,
+            _ => match (x.as_u64(), y.as_u64()) {
+                (Some(p), Some(q)) => p == q,
+                _ => x.as_f64() == y.as_f64(),
+            },
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+#[test]
+fn test_functions_match_opentofu_corpus() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/functions");
+    let corpus: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("corpus.json")).unwrap()).unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let ws = load_workspace(Path::new(".")).unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let ctx = EvalContext::for_workspace(&ws, vars.clone(), Arc::default());
+    let cases = corpus["cases"].as_array().unwrap();
+    let mut failures = Vec::new();
+    let mut unsupported = 0;
+    for case in cases {
+        let expr_text = case["expr"].as_str().unwrap();
+        let result = parse_expression_str(expr_text).and_then(|e| {
+            let v = eval_expression(&e, &ctx)?;
+            let mut marks = Marks::new(&ws, HashMap::new(), &vars, &HashSet::new());
+            Ok((v, marks.expr_paths(&e)))
+        });
+        let fail = |why: String| format!("{expr_text}: {why}");
+        if case["unsupported"] == json!(true) {
+            unsupported += 1;
+            match &result {
+                Err(e) if e.downcast_ref::<Unsupported>().is_some() => {}
+                other => failures.push(fail(format!("expected Unsupported, got {other:?}"))),
+            }
+            continue;
+        }
+        if case.get("error").is_some() {
+            if let Ok((v, _)) = &result {
+                failures.push(fail(format!("OpenTofu errors, oxid gave {v}")));
+            }
+            continue;
+        }
+        let (v, marks) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                // A number past f64 (1e400), which oxid must refuse as unsupported.
+                let beyond_f64 = case["json"]
+                    .as_str()
+                    .is_some_and(|t| serde_json::from_str::<Value>(t).is_err());
+                if !(beyond_f64 && e.downcast_ref::<Unsupported>().is_some()) {
+                    failures.push(fail(format!("oxid errors: {e:#}")));
+                }
+                continue;
+            }
+        };
+        let tofu_marks = case
+            .get("sensitive")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let oxid_marks = match marks.as_slice() {
+            [] => "none",
+            [m] if m.is_empty() => "whole",
+            _ => "part",
+        };
+        if tofu_marks != oxid_marks {
+            failures.push(fail(format!(
+                "sensitivity: OpenTofu {tofu_marks}, oxid {oxid_marks} ({marks:?})"
+            )));
+        }
+        if case["unknown"] == json!(true) {
+            if !contains_unknown(&v) {
+                failures.push(fail(format!("OpenTofu: unknown, oxid: {v}")));
+            }
+            continue;
+        }
+        let Some(text) = case.get("json").and_then(Value::as_str) else {
+            continue; // partly sensitive: the value is not recorded
+        };
+        let Ok(want) = serde_json::from_str::<Value>(text) else {
+            // A number past f64 (1e400): oxid must have refused it, which it did not.
+            failures.push(fail(format!("OpenTofu {text}, beyond f64, oxid {v}")));
+            continue;
+        };
+        let want = &want;
+        // A function of an unknown argument is unknown in oxid even where OpenTofu can tell
+        // the result (`length([unknown, 1])`): later, at apply, the values agree.
+        if is_unknown(&v) && expr_text.contains("terraform_data.u") {
+            continue;
+        }
+        if !same(want, &v) {
+            failures.push(fail(format!("OpenTofu {want}, oxid {v}")));
+        }
+    }
+    println!(
+        "{} corpus cases, {} expected unsupported, {} failures",
+        cases.len(),
+        unsupported,
+        failures.len()
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn env(phase: Phase) -> FnEnv {
+    FnEnv::new(
+        phase,
+        chrono::Utc.with_ymd_and_hms(2024, 5, 6, 7, 8, 9).unwrap(),
+    )
+}
+
+#[test]
+fn test_plantimestamp_is_the_plan_start_in_both_phases() {
+    for phase in [Phase::Plan, Phase::Apply] {
+        let v = call("plantimestamp", &[], &env(phase)).unwrap();
+        assert_eq!(v, json!("2024-05-06T07:08:09Z"));
+        // Constant within the run.
+        assert_eq!(call("plantimestamp", &[], &env(phase)).unwrap(), v);
+    }
+}
+
+#[test]
+fn test_impure_functions_are_unknown_during_plan_and_known_at_apply() {
+    for name in ["timestamp", "uuid", "bcrypt"] {
+        let args: Vec<Value> = match name {
+            "bcrypt" => vec![json!("pw"), json!(4)],
+            _ => vec![],
+        };
+        assert!(
+            is_unknown(&call(name, &args, &env(Phase::Plan)).unwrap()),
+            "{name}"
+        );
+        let v = call(name, &args, &env(Phase::Apply)).unwrap();
+        assert!(
+            v.as_str().is_some_and(|s| !s.is_empty()) && !is_unknown(&v),
+            "{name}"
+        );
+    }
+    let ts = call("timestamp", &[], &env(Phase::Apply)).unwrap();
+    assert!(regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        .unwrap()
+        .is_match(ts.as_str().unwrap()));
+    let hash = call("bcrypt", &[json!("pw"), json!(4)], &env(Phase::Apply)).unwrap();
+    assert!(bcrypt::verify("pw", hash.as_str().unwrap()).unwrap());
+}
+
+#[test]
+fn test_phase_dependent_functions_are_unsupported_without_a_phase() {
+    for name in ["timestamp", "uuid", "plantimestamp"] {
+        let e = call(name, &[], &FnEnv::default()).unwrap_err();
+        assert!(e.downcast_ref::<Unsupported>().is_some(), "{name}: {e}");
+    }
+}
+
+#[test]
+fn test_file_reads_are_logged_with_their_hash() {
+    let env = env(Phase::Plan);
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/functions/files/hello.txt");
+    let v = call("filesha256", &[json!(path.to_str().unwrap())], &env).unwrap();
+    let log = env.files_read.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].0, path.to_str().unwrap());
+    assert_eq!(json!(log[0].1), v);
+}

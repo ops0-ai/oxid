@@ -18,7 +18,7 @@ async-trait = "0.1"
 # Config parsing
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # HCL parsing
 hcl-rs = "0.19"
@@ -83,6 +83,23 @@ aws-config = { version = "1", features = ["behavior-version-latest"], optional =
 # 0.22.x, which was under two weeks old when adopted; bzip2 default feature not needed.
 pgp = { version = "0.21.1", default-features = false }
 base64 = "0.22"
+
+# Built-in functions (src/executor/functions.rs). All but bcrypt were already in Cargo.lock as
+# dependencies of pgp, rsa and serde_yaml.
+md-5 = "0.10"
+sha1 = "0.10"
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+bcrypt = { version = "0.16", default-features = false, features = ["std"] }
+# Exact numbers: cty computes with 512-bit binary floats
+num-bigint-dig = "0.8"
+num-traits = "0.2"
+num-integer = "0.1"
+# Grapheme clusters, as cty counts string length
+unicode-segmentation = "1"
+# cty holds every string in Unicode NFC
+unicode-normalization = "0.1"
+# yamlencode / yamldecode: the libyaml OpenTofu's go-cty-yaml ports (src/executor/libyaml.rs)
+unsafe-libyaml = "0.2.11"
 
 # Cached provider packages (hundreds of MB) are re-hashed on every run: on aarch64 sha2 uses the
 # ARMv8 SHA-256 instructions only with `asm` (x86_64 detects SHA-NI without it).

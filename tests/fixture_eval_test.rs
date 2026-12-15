@@ -49,7 +49,6 @@ fn fixtures_evaluate_without_errors() {
         })();
         let expected_error = match dir.rsplit('/').next().unwrap() {
             "modules" => Some("modules are not supported yet"),
-            "multi-provider" => Some("unknown function `md5()`"),
             _ => None,
         };
         match (result, expected_error) {

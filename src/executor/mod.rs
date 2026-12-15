@@ -1,7 +1,10 @@
 pub mod engine;
 pub mod eval;
+pub mod functions;
 pub mod journal;
+mod libyaml;
 pub mod marks;
+pub mod number;
 pub mod objchange;
 pub mod output_parser;
 pub mod parallel;
