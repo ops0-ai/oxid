@@ -305,9 +305,16 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   Left to T6: values from providers are read as their shortest decimal, where OpenTofu holds a
   provider's float to 53 bits. Left to T4/T6: a function with an argument that holds an unknown
   is wholly unknown (`call_function`), where OpenTofu keeps what it can (`chunklist`, `concat`,
-  `keys`, ...); only `length` of a list or map with unknown elements is known today, since
-  `count` depends on it. `log` gives only `log(1, b)` and `log(b, b)` (Go's `math.Log` is not
-  reproduced) and `pow` only whole and half powers (Go's `math.Pow` is ported for those).
+  `keys`, ...); only `length` of a map with unknown values is known today (not of a list,
+  which oxid cannot tell from a set whose unknown elements may merge). `log` gives only
+  `log(1, b)` for b > 1 and `log(b, b)` (Go's `math.Log` is not reproduced) and `pow` only
+  whole and half powers (Go's `math.Pow` is ported for those). Text with a code point Unicode
+  15.0 (Go 1.24's) does not assign is refused by case mapping, `title`, regexes, grapheme
+  clusters and set ordering (`src/executor/unicode15.rs`, from `scripts/gen-unicode15.py`).
+  For T2: a fractional number literal with more digits than f64 keeps
+  (`0.1000000000000000000001`) rounds silently, and literals at or past 2^64 do not parse,
+  because hcl-rs gives no source text; whole literals past 64 bits are refused (in .tf.json
+  only beyond -2^63, which serde rounds into range first).
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

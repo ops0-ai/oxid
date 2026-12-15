@@ -266,8 +266,9 @@ fn int(i: i64) -> Json {
 
 /// Go's `unicode.ToUpper` / `ToLower`: one character for one (Rust's full mappings would turn
 /// `ß` into `SS`).
-pub(crate) fn simple_case(s: &str, upper: bool) -> String {
-    s.chars()
+pub(crate) fn simple_case(s: &str, upper: bool) -> Result<String> {
+    check_unicode15(s)?;
+    Ok(s.chars()
         .map(|c| {
             if !upper && c == '\u{130}' {
                 return 'i';
@@ -286,7 +287,7 @@ pub(crate) fn simple_case(s: &str, upper: bool) -> String {
                 _ => c,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// The simple upper (and title) case of the Greek letters with a subscript iota, whose full
@@ -304,20 +305,21 @@ fn greek_iota_upper(c: char) -> Option<char> {
 }
 
 /// Go's `strings.Title`.
-fn title(s: &str) -> String {
+fn title(s: &str) -> Result<String> {
+    check_unicode15(s)?;
     let separator = |r: char| match r {
         '0'..='9' | 'a'..='z' | 'A'..='Z' | '_' => false,
         r if r.is_ascii() => true,
         r => r.is_whitespace(),
     };
     let mut prev = ' ';
-    s.chars()
+    Ok(s.chars()
         .map(|r| {
             let out = if separator(prev) { title_char(r) } else { r };
             prev = r;
             out
         })
-        .collect()
+        .collect())
 }
 
 /// `unicode.ToTitle` of one character.
@@ -347,6 +349,7 @@ pub(crate) fn graphemes(s: &str) -> Result<Vec<&str>> {
     const VIRAMAS: [char; 6] = [
         '\u{94D}', '\u{9CD}', '\u{ACD}', '\u{B4D}', '\u{C4D}', '\u{D4D}',
     ];
+    check_unicode15(s)?;
     if s.contains(VIRAMAS) {
         return Err(unsupported(
             "grapheme clusters of text with an Indic virama are not supported",
@@ -826,7 +829,7 @@ fn dyadic(d: &Dec) -> bool {
 fn float_text(d: &Dec, mode: char, prec: Option<usize>) -> Result<String> {
     let (mut mant, mut exp) = number::decimal_parts(&d.abs());
     let shortest = prec.is_none();
-    let mut prec = prec.map_or(-1i64, |p| p.min(100_000) as i64);
+    let mut prec = prec.map_or(-1i64, |p| p as i64);
     if shortest {
         prec = match mode {
             'e' => mant.len() as i64 - 1,
@@ -968,22 +971,20 @@ fn formatlist(fmt: &str, args: &[Json]) -> Result<Json> {
 
 // ─── Sets ───────────────────────────────────────────────────────────────────
 
-/// Whether Go's `unicode.IsPrint` is false for a non-ASCII character, as far as oxid can tell
-/// without Unicode tables: spaces other than U+0020, controls, format characters, private use
-/// and noncharacters.
-fn go_unprintable(c: char) -> bool {
-    let u = c as u32;
-    c.is_whitespace()
-        || c.is_control()
-        || matches!(
-            u,
-            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
-                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-                | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
-                | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
-                | 0xE000..=0xF8FF | 0xF0000..=0x10FFFF | 0xFDD0..=0xFDEF
-        )
-        || u & 0xFFFE == 0xFFFE
+/// Refuses text holding a code point Unicode 15.0 does not assign: Go 1.24 (OpenTofu's) knows
+/// Unicode 15.0, oxid's libraries a newer one, so case mapping, classes and clusters of such
+/// text may differ.
+pub(crate) fn check_unicode15(s: &str) -> Result<()> {
+    match s
+        .chars()
+        .find(|&c| !c.is_ascii() && !super::unicode15::contains(super::unicode15::ASSIGNED, c))
+    {
+        Some(c) => Err(unsupported(format!(
+            "text with U+{:04X}, which Unicode 15.0 (OpenTofu's) does not assign, is not supported",
+            c as u32
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Go's `strconv.Quote`.
@@ -1003,7 +1004,7 @@ fn go_quote(s: &str) -> String {
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\x{:02x}", c as u32))
             }
-            c if !c.is_ascii() && go_unprintable(c) => {
+            c if !c.is_ascii() && !super::unicode15::contains(super::unicode15::PRINTABLE, c) => {
                 if (c as u32) < 0x10000 {
                     out.push_str(&format!("\\u{:04x}", c as u32))
                 } else {
@@ -1037,7 +1038,10 @@ fn set_hash(v: &Json, ty: &super::eval::Ty, out: &mut String) -> Result<()> {
             }
             out.push_str(&t);
         }
-        (Json::String(s), _) => out.push_str(&go_quote(s)),
+        (Json::String(s), _) => {
+            check_unicode15(s)?;
+            out.push_str(&go_quote(s))
+        }
         (Json::Array(items), Ty::List(e)) => {
             out.push('[');
             for i in items {
@@ -1090,7 +1094,7 @@ fn set_hash(v: &Json, ty: &super::eval::Ty, out: &mut String) -> Result<()> {
 
 /// The elements of a set in cty's order: duplicates dropped; strings, numbers and bools sorted;
 /// others by their hash text; nulls last.
-pub(crate) fn set_order(items: Vec<Json>, tuple: bool) -> Result<Vec<Json>> {
+pub(crate) fn set_order(items: Vec<Json>, ty: Option<&super::eval::Ty>) -> Result<Vec<Json>> {
     let mut out: Vec<Json> = Vec::new();
     for i in items {
         if !out.iter().any(|o| super::eval::values_equal(o, &i)) {
@@ -1109,9 +1113,9 @@ pub(crate) fn set_order(items: Vec<Json>, tuple: bool) -> Result<Vec<Json>> {
         });
     } else {
         // The set's element type: each tuple its own (setproduct), else the unified one.
-        let unified = match tuple {
-            true => super::eval::Ty::Null,
-            false => {
+        let unified = match ty {
+            Some(t) => t.clone(),
+            None => {
                 super::eval::unify_types(&vals.iter().map(super::eval::ty_of).collect::<Vec<_>>())?
             }
         };
@@ -1119,11 +1123,7 @@ pub(crate) fn set_order(items: Vec<Json>, tuple: bool) -> Result<Vec<Json>> {
             .into_iter()
             .map(|v| {
                 let mut h = String::new();
-                let ty = match tuple {
-                    true => super::eval::ty_of(&v),
-                    false => unified.clone(),
-                };
-                set_hash(&v, &ty, &mut h)?;
+                set_hash(&v, &unified, &mut h)?;
                 Ok((h, v))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1141,7 +1141,7 @@ fn set_args(name: &str, a: &[Json]) -> Result<Vec<Vec<Json>>> {
         .map(|v| list_arg(v, "sets").cloned())
         .collect::<Result<Vec<_>>>()?;
     let all: Vec<Json> = lists.iter().flatten().cloned().collect();
-    let unified = super::eval::unify(&all)
+    let unified = super::eval::unify_elements(&all)
         .with_context(|| format!("{name}: given sets must all have compatible element types"))?;
     let mut it = unified.into_iter();
     Ok(lists
@@ -1170,7 +1170,7 @@ fn set_op(name: &str, a: &[Json]) -> Result<Json> {
                 .collect(),
         };
     }
-    Ok(Json::Array(set_order(acc, false)?))
+    Ok(Json::Array(set_order(acc, None)?))
 }
 
 fn setproduct(a: &[Json]) -> Result<Json> {
@@ -1187,7 +1187,7 @@ fn setproduct(a: &[Json]) -> Result<Json> {
     // Each argument's elements are one type (cty converts a tuple's to their common type).
     let sets = sets
         .iter()
-        .map(|s| super::eval::unify(s).context("all elements must be of the same type"))
+        .map(|s| super::eval::unify_elements(s).context("all elements must be of the same type"))
         .collect::<Result<Vec<_>>>()?;
     let mut product: Vec<Vec<Json>> = vec![Vec::new()];
     for s in &sets {
@@ -1211,8 +1211,16 @@ fn setproduct(a: &[Json]) -> Result<Json> {
     // might be a set, the two orders must agree.
     let all_lists = sets
         .iter()
-        .all(|s| set_order(s.clone(), false).map_or(true, |o| &o != s));
-    if !all_lists && set_order(tuples.clone(), true)? != tuples {
+        .all(|s| set_order(s.clone(), None).map_or(true, |o| &o != s));
+    // cty hashes each tuple with each argument's element type.
+    let tuple_ty = super::eval::Ty::Tuple(
+        sets.iter()
+            .map(|s| {
+                super::eval::unify_types(&s.iter().map(super::eval::ty_of).collect::<Vec<_>>())
+            })
+            .collect::<Result<_>>()?,
+    );
+    if !all_lists && set_order(tuples.clone(), Some(&tuple_ty))? != tuples {
         return Err(unsupported(
             "setproduct: oxid cannot tell whether these arguments are lists or sets, and the \
              result's order depends on it",
@@ -1807,7 +1815,7 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<FixedOffset>> {
 fn parse_go_rfc3339(s: &str) -> Result<DateTime<FixedOffset>> {
     let bad = || anyhow!("not a valid RFC3339 timestamp: {s:?}");
     let re = regex::Regex::new(
-        r"^(\d{4})-(\d{2})-(\d{2})T(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d+))?(Z|([+-])(\d{2}):(\d{2}))$",
+        r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:[.,]([0-9]+))?(Z|([+-])([0-9]{2}):([0-9]{2}))$",
     )?;
     let c = re.captures(s).ok_or_else(bad)?;
     let n = |i: usize| {
@@ -2221,7 +2229,7 @@ fn abspath(path: &str) -> Result<String> {
 
 /// Go's `os.Getwd`: `$PWD` when it is absolute and names the same directory as `.` (so a
 /// symlinked path is kept), else the resolved working directory.
-fn go_getwd() -> Result<String> {
+pub(crate) fn go_getwd() -> Result<String> {
     if let Ok(pwd) = std::env::var("PWD") {
         #[cfg(unix)]
         {
@@ -2366,6 +2374,15 @@ fn fileset(dir: &str, pattern: &str) -> Result<Json> {
             "fileset: escapes in the directory part are not supported",
         ));
     }
+    // A pattern without wildcards is a path doublestar checks directly: it exists as written
+    // (on a case-insensitive file system, in any case) or not at all (a dangling link).
+    if !rest.contains(['*', '?', '[', '{', '\\']) {
+        let found = match std::fs::metadata(&full) {
+            Ok(m) if m.is_file() => vec![string(rel(&dir, &full))],
+            _ => Vec::new(),
+        };
+        return Ok(Json::Array(found));
+    }
     let re = glob_regex(rest)?;
     // Descend only as deep as the pattern reaches (`**` reaches any depth).
     let max_depth = match rest.contains("**") {
@@ -2417,7 +2434,7 @@ fn fileset(dir: &str, pattern: &str) -> Result<Json> {
             }
         }
     }
-    Ok(Json::Array(set_order(found, false)?))
+    Ok(Json::Array(set_order(found, None)?))
 }
 
 // ─── Encoding ───────────────────────────────────────────────────────────────
@@ -2629,14 +2646,26 @@ fn rsadecrypt(ct: &str, key: &str) -> Result<Json> {
     // Go's pem.Decode: the body after the BEGIN line, headers (`Key: value` lines) before a
     // blank line, base64 with any whitespace.
     let body = &block[block.find('\n').map_or(block.len(), |i| i + 1)..end];
-    if body
-        .lines()
-        .take_while(|l| !l.trim().is_empty())
-        .any(|l| l.contains(':'))
-    {
+    let mut lines = body.lines().peekable();
+    let mut encrypted = false;
+    if lines.peek().is_some_and(|l| l.contains(':')) {
+        // Headers up to a blank line; only `Proc-Type: 4,ENCRYPTED` matters to Go.
+        for l in lines.by_ref() {
+            if l.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = l.split_once(':') {
+                encrypted |= k.trim() == "Proc-Type" && v.contains("ENCRYPTED");
+            }
+        }
+    }
+    if encrypted {
         bail!("invalid private key: ssh: this private key is passphrase protected");
     }
-    let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let b64: String = lines
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let der = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|_| anyhow!("invalid private key: ssh: no key found"))?;
@@ -3006,7 +3035,7 @@ fn go_parse_int(s: &str) -> Option<i128> {
 fn yaml_timestamp(s: &str) -> Result<Option<String>> {
     let none = Ok(None);
     let re = regex::Regex::new(
-        r"\A(\d{4})-(\d{1,2})-(\d{1,2})(?:([Tt ])(\d{1,2}):(\d{1,2}):(\d{1,2})(?:[.,](\d+))?(Z|[+-]\d{2}:\d{2})?)?\z",
+        r"\A([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:([Tt ])([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})(?:[.,]([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})?)?\z",
     )?;
     let Some(c) = re.captures(s) else {
         return none;
@@ -3243,7 +3272,8 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
             let b = float_arg(&a[1], "base")?;
             // Go's math.Log is a polynomial whose rounding (and fused multiply-adds) oxid does
             // not reproduce: only log(1, b) = 0 and log(b, b) = 1 are certain.
-            if b > 0.0 && b != 1.0 && b.is_finite() && (x == 1.0 || x == b) {
+            // log(1, b) for b < 1 is 0 / negative, a negative zero oxid does not hold.
+            if b > 0.0 && b != 1.0 && b.is_finite() && ((x == 1.0 && b > 1.0) || x == b) {
                 int(i64::from(x == b))
             } else {
                 return Err(unsupported(format!(
@@ -3294,7 +3324,7 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
         }
         "title" => {
             arity(name, a, 1)?;
-            string(title(&s(0, "str")?))
+            string(title(&s(0, "str")?)?)
         }
         "trimprefix" | "trimsuffix" => {
             arity(name, a, 2)?;
@@ -3907,6 +3937,7 @@ pub(crate) fn go_template(t: &str) -> String {
 /// literal. Rust-only syntax Go rejects (`(?x)`, repetition counts past 1000) errors as in Go;
 /// class set operations (`&&`, `--`, `~~`), which Go reads as literals, are refused.
 pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
+    check_unicode15(pattern)?;
     let invalid = |what: &str| anyhow!("invalid regexp pattern: {what}");
     let c: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
@@ -3915,7 +3946,7 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
     let mut class_start = 0;
     // After a repetition operator: 1, or 2 once its lazy `?` follows.
     let mut after_rep = 0u8;
-    let counted = regex::Regex::new(r"^\{(\d+)(,(\d*))?\}")?;
+    let counted = regex::Regex::new(r"^\{([0-9]+)(,([0-9]*))?\}")?;
     let mut names: Vec<String> = Vec::new();
     let script_name = regex::Regex::new(r"^[A-Z][a-z]+(_[A-Z][a-z]+)*$")?;
     while i < c.len() {

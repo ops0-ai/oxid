@@ -131,6 +131,22 @@ fn test_functions_match_opentofu_corpus() {
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
+    let eval = |src: &str| eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap();
+    // A list with an unknown element may be a set whose unknowns merge: its length is unknown.
+    // A map's is not.
+    assert!(is_unknown(&eval("length([terraform_data.u.output, 1])")));
+    assert_eq!(eval("length({a = terraform_data.u.output})"), json!(1));
+    // A literal fileset pattern is a path checked as written: on a case-insensitive file
+    // system (macOS) it matches in any case, as doublestar's does in OpenTofu.
+    let insensitive = Path::new("files/HELLO.TXT").exists();
+    assert_eq!(
+        eval(r#"fileset("files", "HELLO.TXT")"#),
+        match insensitive {
+            true => json!(["HELLO.TXT"]),
+            false => json!([]),
+        }
+    );
+
     // abspath keeps a symlinked working directory as $PWD names it, as Go's os.Getwd does
     // (here, since this test owns the process's working directory).
     #[cfg(unix)]
@@ -146,6 +162,10 @@ fn check_abspath_keeps_symlinked_pwd(dir: &Path) {
     std::env::set_var("PWD", &link);
     let v = call("abspath", &[json!("x")], &FnEnv::default()).unwrap();
     assert_eq!(v, json!(format!("{}/x", link.display())));
+    // path.cwd too.
+    let ctx = EvalContext::plan_only(HashMap::new());
+    let cwd = eval_expression(&parse_expression_str("path.cwd").unwrap(), &ctx).unwrap();
+    assert_eq!(cwd, json!(link.display().to_string()));
     std::env::set_var("PWD", "/nonexistent");
     let v = call("abspath", &[json!("x")], &FnEnv::default()).unwrap();
     assert!(!v.as_str().unwrap().contains("linked"), "{v}");

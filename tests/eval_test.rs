@@ -296,13 +296,29 @@ fn big_numbers_match_opentofu() {
 
     // .tf.json numbers too
     let ws = oxid::hcl::json_parser::parse_tf_json(
-        r#"{"resource": {"a_b": {"x": {"big": 1e20, "neg": -12345678901234567890}}}}"#,
+        r#"{"resource": {"a_b": {"x": {"big": 1e20}}}}"#,
         Path::new("test.tf.json"),
     )
     .unwrap();
     let v = eval_attrs(&ws, &[]).unwrap();
     assert_eq!(v["big"].as_f64(), Some(1e20));
-    assert_eq!(v["neg"].as_f64(), Some(-12345678901234567890.0));
+    // A whole literal past 64 bits whose digits an f64 does not keep is refused, not rounded
+    // (OpenTofu keeps -9223372036854775809 exactly). In .tf.json, serde rounds a number at
+    // -2^63 into range first, so only those beyond it are caught there.
+    let e = oxid::hcl::json_parser::parse_tf_json(
+        r#"{"resource": {"a_b": {"x": {"neg": -12345678901234567890}}}}"#,
+        Path::new("test.tf.json"),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("more digits than oxid holds"),
+        "{e:#}"
+    );
+    let e = parse(r#"resource "a_b" "x" { v = -9223372036854775809 }"#).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("more digits than oxid holds"),
+        "{e:#}"
+    );
 }
 
 /// A sensitive `for_each` fails what expands it, but not a destroy, which needs no keys

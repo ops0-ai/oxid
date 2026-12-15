@@ -1147,6 +1147,20 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
 }
 
 fn number_to_value(n: &hcl::Number) -> Result<Value> {
+    // A whole literal that fit no 64-bit integer (`-9223372036854775809`) arrives as an f64
+    // that keeps 15-17 of its digits; OpenTofu keeps them all, so it is refused. (A fractional
+    // literal with more digits than f64 keeps, such as `0.1000000000000000000001`, cannot be
+    // told apart: hcl-rs gives no source text.)
+    if let Some(f) = n.as_f64().filter(|_| n.is_f64()) {
+        let digits = format!("{}", f.abs())
+            .trim_end_matches('0')
+            .trim_start_matches(['0', '.'])
+            .replace('.', "")
+            .len();
+        if f.fract() == 0.0 && f.abs() >= 9_007_199_254_740_992.0 && digits > 15 {
+            bail!("the number literal {n} has more digits than oxid holds exactly (not supported)");
+        }
+    }
     if let Some(i) = n
         .as_i64()
         .map(i128::from)

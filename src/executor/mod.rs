@@ -10,6 +10,7 @@ pub mod output_parser;
 pub mod parallel;
 pub mod retry;
 pub mod terraform;
+mod unicode15;
 pub mod unknown;
 
 /// Debug builds only (the regression tests' binary): whether `OXID_TEST_FAULT`, a

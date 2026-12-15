@@ -667,7 +667,7 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
                     "" => ".".to_string(),
                     dir => dir.to_string(),
                 }),
-                "cwd" => Json::String(std::env::current_dir()?.to_string_lossy().to_string()),
+                "cwd" => Json::String(super::functions::go_getwd()?),
                 other => {
                     return Err(invalid_reference(format!(
                         "unsupported attribute `path.{other}`"
@@ -1240,8 +1240,8 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
                 .map(|a| eval_expr(a, ctx))
                 .collect::<Result<Vec<_>>>()?;
             // The length of a list or map with unknown elements is known (count depends on it).
-            let known_length =
-                name == "length" && matches!(values.as_slice(), [Json::Array(_) | Json::Object(_)]);
+            // Not a list: oxid cannot tell it from a set, whose unknown elements may merge.
+            let known_length = name == "length" && matches!(values.as_slice(), [Json::Object(_)]);
             if !known_length && values.iter().any(contains_unknown) {
                 // Function results over unknown inputs are unknown (whole-value)
                 if !is_builtin(name) {
@@ -1557,6 +1557,22 @@ pub(crate) fn unify_types(tys: &[Ty]) -> Result<Ty> {
             _ => None,
         }
     };
+    // Tuples of one length unify element by element; otherwise into a list.
+    let tuples: Option<Vec<&Vec<Ty>>> = tys
+        .iter()
+        .map(|t| match t {
+            Ty::Tuple(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    if let Some(tuples) = tuples {
+        if tuples.iter().all(|t| t.len() == tuples[0].len()) {
+            return (0..tuples[0].len())
+                .map(|k| unify_types(&tuples.iter().map(|t| t[k].clone()).collect::<Vec<_>>()))
+                .collect::<Result<Vec<_>>>()
+                .map(Ty::Tuple);
+        }
+    }
     if let Some(all) = tys.iter().map(|t| elems(t)).collect::<Option<Vec<_>>>() {
         let flat: Vec<Ty> = all.into_iter().flatten().collect();
         return Ok(Ty::List(Box::new(unify_types(&flat)?)));
@@ -1630,6 +1646,16 @@ fn convert_value(v: &Json, ty: &Ty) -> Result<Json> {
 
 /// Elements of a list or set have one type: cty unifies them (`toset(["b", 1])` is
 /// `["1", "b"]`, `tolist([[1], ["a"]])` is `[["1"], ["a"]]`).
+/// The elements of a list or set (`tolist`, `toset`, `distinct`, the set functions): as
+/// [`unify`], and a bare `null` beside a list or object has no common type, as in cty.
+pub(crate) fn unify_elements(items: &[Json]) -> Result<Vec<Json>> {
+    let structured = items.iter().any(|v| v.is_array() || v.is_object());
+    if structured && items.iter().any(Json::is_null) {
+        bail!("cannot convert the values to a list or set of any single type");
+    }
+    unify(items)
+}
+
 pub(crate) fn unify(items: &[Json]) -> Result<Vec<Json>> {
     let ty = unify_types(&items.iter().map(ty_of).collect::<Vec<_>>())
         .context("cannot convert the values to a list or set of any single type")?;
@@ -1638,7 +1664,7 @@ pub(crate) fn unify(items: &[Json]) -> Result<Vec<Json>> {
 
 /// A set's elements in cty's order (see `functions::set_order`).
 fn set_elements(items: &[Json]) -> Result<Vec<Json>> {
-    super::functions::set_order(items.to_vec(), false)
+    super::functions::set_order(items.to_vec(), None)
 }
 
 /// One `regex()` match as Terraform returns it: the matched text when the pattern has no
@@ -1690,8 +1716,10 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             match &a[0] {
                 Json::Null => Json::Null,
-                Json::Array(items) if name == "toset" => Json::Array(set_elements(&unify(items)?)?),
-                Json::Array(items) => Json::Array(unify(items)?),
+                Json::Array(items) if name == "toset" => {
+                    Json::Array(set_elements(&unify_elements(items)?)?)
+                }
+                Json::Array(items) => Json::Array(unify_elements(items)?),
                 other => bail!("cannot convert {} to a list or set", type_name(other)),
             }
         }
@@ -1873,8 +1901,8 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             let s = expect_str(&a[0], "str")?;
             Json::String(match name {
-                "lower" => super::functions::simple_case(&s, false),
-                "upper" => super::functions::simple_case(&s, true),
+                "lower" => super::functions::simple_case(&s, false)?,
+                "upper" => super::functions::simple_case(&s, true)?,
                 _ => s.trim().to_string(),
             })
         }
@@ -1891,6 +1919,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             let new = expect_str(&a[2], "replace")?;
             if old.len() > 1 && old.starts_with('/') && old.ends_with('/') {
                 let re = super::functions::go_regex(&old[1..old.len() - 1])?;
+                super::functions::check_unicode15(&s)?;
                 let template = super::functions::go_template(&new);
                 Json::String(re.replace_all(&s, template.as_str()).to_string())
             } else {
@@ -1918,12 +1947,13 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         }
         "distinct" => {
             arity(1)?;
-            Json::Array(dedupe(&unify(expect_array(&a[0], "list")?)?))
+            Json::Array(dedupe(&unify_elements(expect_array(&a[0], "list")?)?))
         }
         "regex" | "regexall" => {
             arity(2)?;
             let re = super::functions::go_regex(&expect_str(&a[0], "pattern")?)?;
             let s = expect_str(&a[1], "string")?;
+            super::functions::check_unicode15(&s)?;
             if name == "regexall" {
                 Json::Array(
                     re.captures_iter(&s)
