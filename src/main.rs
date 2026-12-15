@@ -2364,7 +2364,6 @@ async fn cmd_destroy(
     Ok(())
 }
 
-/// The workspace's state as Terraform state JSON (`oxid state export`).
 /// A row's provider instance; one configured in a child module (`module.x.provider["…"]`)
 /// is the same provider, with the same schema.
 fn row_provider_instance(provider_source: &str) -> String {
@@ -2398,6 +2397,7 @@ async fn cached_schema_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The workspace's state as Terraform state JSON (`oxid state export`).
 async fn export_tfstate(
     cli: &Cli,
     backend: &dyn StateBackend,
@@ -4595,8 +4595,10 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
 
         let mut refreshed = 0;
         // Masked by marks, and, as in plans, wherever a sensitive variable's value shows.
-        let vars = executor::engine::build_variable_defaults(&workspace)?;
-        let secrets = executor::engine::sensitive_values(&workspace, &vars);
+        // (When the variables cannot be evaluated, as warned above, marks alone mask.)
+        let secrets = executor::engine::build_variable_defaults(&workspace)
+            .map(|vars| executor::engine::sensitive_values(&workspace, &vars))
+            .unwrap_or_default();
         let secrets = executor::engine::Secrets::new(&secrets)?;
         for (resource, read) in reads {
             match read {
