@@ -201,3 +201,59 @@ fn unchanged_requires_replace_paths_do_not_force_replacement() {
     let odd = ["tags[?]".to_string(), "nope".to_string()];
     assert_eq!(replace_paths(Some(&prior), Some(&planned), &odd), odd);
 }
+
+/// A block holding a schema-sensitive attribute (GCP `attached_disk.disk_encryption_key_raw`)
+/// is masked only at that attribute, in each element, so a change to the block's other
+/// attributes (`source`) shows (Q-3). Nested attributes and map nesting likewise.
+#[test]
+fn test_schema_sensitive_parts_mask_only_sensitive_leaves() {
+    use oxid::executor::engine::{schema_sensitive_keys, schema_sensitive_parts};
+    use serde_json::json;
+    let schema = json!({"block": {
+        "attributes": [
+            {"name": "name"},
+            {"name": "password", "sensitive": true},
+            {"name": "conn", "nested_type": {"nesting": 4, "attributes": [
+                {"name": "host"}, {"name": "token", "sensitive": true}]}},
+            {"name": "whole", "sensitive": true, "nested_type": {"nesting": 1, "attributes": [
+                {"name": "a"}]}}
+        ],
+        "block_types": [
+            {"type_name": "attached_disk", "nesting": 2, "block": {"attributes": [
+                {"name": "source"}, {"name": "disk_encryption_key_raw", "sensitive": true}]}},
+            {"type_name": "boot_disk", "nesting": 2, "block": {"attributes": [{"name": "size"}],
+                "block_types": [{"type_name": "params", "nesting": 1, "block": {"attributes": [
+                    {"name": "key", "sensitive": true}]}}]}},
+            {"type_name": "plain", "nesting": 2, "block": {"attributes": [{"name": "x"}]}}
+        ]
+    }});
+    assert_eq!(
+        schema_sensitive_keys(&schema),
+        ["password", "conn", "whole", "attached_disk", "boot_disk"]
+    );
+    let prior = Some(json!({
+        "attached_disk": [{"source": "d1", "disk_encryption_key_raw": "k"}],
+        "boot_disk": [{"size": 10, "params": {"key": "p"}}],
+        "conn": {"x": {"host": "h", "token": "t"}},
+        "plain": [{"x": 1}],
+    }));
+    let planned = Some(json!({
+        "attached_disk": [
+            {"source": "d2", "disk_encryption_key_raw": "k"},
+            {"source": "d3", "disk_encryption_key_raw": null}
+        ],
+        "boot_disk": [],
+        "conn": {"x": {"host": "h", "token": "t"}},
+    }));
+    let (whole, paths) = schema_sensitive_parts(&schema, &[&None, &planned, &prior]);
+    assert_eq!(whole, ["conn", "attached_disk", "boot_disk"]);
+    assert_eq!(
+        paths,
+        [
+            r#"attached_disk[0]["disk_encryption_key_raw"]"#,
+            r#"attached_disk[1]["disk_encryption_key_raw"]"#,
+            r#"boot_disk[0]["params"]["key"]"#,
+            r#"conn["x"]["token"]"#,
+        ]
+    );
+}

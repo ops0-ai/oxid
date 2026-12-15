@@ -402,6 +402,18 @@ fn print_resource_change(change: &PlannedChange) {
 
 /// `old -> new`; for two maps, only the keys that change, one per line, as Terraform shows them.
 fn format_change(old: &serde_json::Value, new: &serde_json::Value) -> String {
+    // Two lists of blocks of one length: the changed blocks, each as its changed keys.
+    if let (Some(o), Some(n)) = (old.as_array(), new.as_array()) {
+        if o.len() == n.len() && o.iter().chain(n).all(|v| v.is_object()) {
+            let mut lines = vec!["[".to_string()];
+            for (a, b) in o.iter().zip(n).filter(|(a, b)| a != b) {
+                let block = format_change(a, b).replace('\n', "\n    ");
+                lines.push(format!("          ~ {block},"));
+            }
+            lines.push("        ]".to_string());
+            return lines.join("\n");
+        }
+    }
     let (Some(o), Some(n)) = (old.as_object(), new.as_object()) else {
         return format!("{} -> {}", format_value_short(old), format_value_short(new));
     };
@@ -1102,4 +1114,27 @@ pub fn print_resource_detail(resource: &ResourceState) {
 
     println!("{}", "─".repeat(60));
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A changed list of blocks shows which block attributes change, a masked one as
+    /// "(sensitive value)", not `[...1 items] -> [...1 items]`.
+    #[test]
+    fn changed_block_lists_show_their_changed_attributes() {
+        colored::control::set_override(false);
+        let old = serde_json::json!([{"source": "d1", "key": MASKED, "mode": "rw"}]);
+        let new = serde_json::json!([{"source": "d2", "key": MASKED, "mode": "rw"}]);
+        let shown = format_change(&old, &new);
+        assert!(shown.contains(r#"~ "source" = "d1" -> "d2""#), "{shown}");
+        assert!(!shown.contains("mode") && !shown.contains("key"), "{shown}");
+        let new = serde_json::json!([{"source": "d1", "key": MASKED_NEW, "mode": "rw"}]);
+        let shown = format_change(&old, &new);
+        assert!(
+            shown.contains(r#"~ "key" = (sensitive value) -> (sensitive value)"#),
+            "{shown}"
+        );
+    }
 }

@@ -590,6 +590,8 @@ impl ResourceEngine {
             });
         }
 
+        // Per address: blocks counted whole by the schema, and the paths of their sensitive parts.
+        let mut nested_parts = HashMap::new();
         for change in &mut changes {
             change.moved_from = moves.get(&change.address).cloned();
             let schema = if change.address.starts_with("data.") {
@@ -601,12 +603,22 @@ impl ResourceEngine {
                     .get_resource_schema(&change.provider_source, &change.resource_type)
                     .await
             };
+            let schema = schema.ok().flatten();
             change.schema_sensitive = schema
-                .ok()
-                .flatten()
                 .as_deref()
                 .map(schema_sensitive_keys)
                 .unwrap_or_default();
+            if let Some(schema) = schema.as_deref() {
+                let states = [
+                    &change.user_config,
+                    &change.planned_state,
+                    &change.prior_state,
+                ];
+                let parts = schema_sensitive_parts(schema, &states);
+                if !parts.0.is_empty() {
+                    nested_parts.insert(change.address.clone(), parts);
+                }
+            }
         }
         // Sensitive variables' values are masked wherever they show in resource attributes (a
         // display safety net: it never marks an output, plans an update or saves a mark).
@@ -616,16 +628,15 @@ impl ResourceEngine {
         for change in &mut changes {
             let stored = planner.prior_states.get(&change.address);
             // The marks apply saves: from the configuration and schemas (orphans have none).
-            change.new_sensitive = match node_map.get(&change.address) {
-                Some(&i) => {
-                    let key = match graph[i].index() {
-                        Some(crate::config::types::ResourceIndex::ForEach(k, _)) => {
-                            Some(k.as_str())
-                        }
-                        _ => None,
-                    };
-                    marks.of(graph[i].base_address(), key)
-                }
+            let instance = node_map.get(&change.address).map(|&i| {
+                let key = match graph[i].index() {
+                    Some(crate::config::types::ResourceIndex::ForEach(k, _)) => Some(k.as_str()),
+                    _ => None,
+                };
+                (graph[i].base_address(), key)
+            });
+            change.new_sensitive = match instance {
+                Some((base, key)) => marks.of(base, key),
                 None => Vec::new(),
             };
             // An unchanged resource whose marks differ from its stored ones is updated in
@@ -662,6 +673,15 @@ impl ResourceEngine {
             ];
             let mut keys = sensitive_attrs(&change.new_sensitive, &states, &hidden);
             keys.extend(stored.into_iter().flat_map(|s| s.sensitive_attrs.clone()));
+            // A block the schema counts whole for a sensitive part shows with only its
+            // sensitive parts masked, as in Terraform, unless the configuration marks it whole.
+            if let Some((whole, paths)) = nested_parts.get(&change.address) {
+                let config = instance
+                    .and_then(|(base, key)| marks.config_of(base, key))
+                    .unwrap_or_default();
+                keys.retain(|k| !whole.contains(k) || config.contains(k));
+                keys.extend(paths.iter().cloned());
+            }
             keys.sort();
             keys.dedup();
             change.sensitive_attrs = keys;
@@ -3278,27 +3298,119 @@ pub fn revealing(value: &serde_json::Value, path: &str, secrets: &Secrets, out: 
     }
 }
 
+fn schema_items<'a>(
+    block: &'a serde_json::Value,
+    key: &str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    block
+        .get(key)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+}
+
+fn schema_flag(a: &serde_json::Value) -> bool {
+    a.get("sensitive").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn attr_sensitive(a: &serde_json::Value) -> bool {
+    schema_flag(a) || a.get("nested_type").is_some_and(block_sensitive)
+}
+
+fn block_sensitive(block: &serde_json::Value) -> bool {
+    schema_items(block, "attributes").any(attr_sensitive)
+        || schema_items(block, "block_types").any(|bt| bt.get("block").is_some_and(block_sensitive))
+}
+
+/// The sensitive nested blocks and nested attributes of `block` with a sensitive part (not
+/// sensitive whole): (name, nested block or object type, nesting).
+fn sensitive_nested(
+    block: &serde_json::Value,
+) -> impl Iterator<Item = (&str, &serde_json::Value, i64)> {
+    let nesting = |n: &serde_json::Value| n.get("nesting").and_then(|n| n.as_i64()).unwrap_or(1);
+    let attrs = schema_items(block, "attributes")
+        .filter(|a| !schema_flag(a))
+        .filter_map(move |a| Some((a.get("name")?.as_str()?, a.get("nested_type")?)))
+        .map(move |(name, nt)| (name, nt, nesting(nt)));
+    let blocks = schema_items(block, "block_types").filter_map(move |bt| {
+        Some((
+            bt.get("type_name")?.as_str()?,
+            bt.get("block")?,
+            nesting(bt),
+        ))
+    });
+    attrs.chain(blocks).filter(|(_, b, _)| block_sensitive(b))
+}
+
+/// For display: the top-level blocks and nested attributes that [`schema_sensitive_keys`]
+/// counts whole only because a part of them is sensitive, and the saved-mark paths of those
+/// parts in each of `states`, so that a plan masks only them, as Terraform does.
+pub fn schema_sensitive_parts(
+    schema: &serde_json::Value,
+    states: &[&Option<serde_json::Value>],
+) -> (Vec<String>, Vec<String>) {
+    // `nesting` as tfplugin5/6 number it: 2 list, 3 set, 4 map; otherwise a single object.
+    fn nested(
+        block: &serde_json::Value,
+        nesting: i64,
+        v: &serde_json::Value,
+        path: &str,
+        out: &mut Vec<String>,
+    ) {
+        match (nesting, v) {
+            (2 | 3, serde_json::Value::Array(items)) => {
+                for (i, e) in items.iter().enumerate() {
+                    parts(block, e, &format!("{path}[{i}]"), out);
+                }
+            }
+            (4, serde_json::Value::Object(m)) => {
+                for (k, e) in m {
+                    let step = serde_json::Value::from(k.as_str());
+                    parts(block, e, &format!("{path}[{step}]"), out);
+                }
+            }
+            _ => parts(block, v, path, out),
+        }
+    }
+    fn parts(block: &serde_json::Value, v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        let Some(obj) = v.as_object() else {
+            return;
+        };
+        for a in schema_items(block, "attributes").filter(|a| schema_flag(a)) {
+            if let Some(name) = a.get("name").and_then(|n| n.as_str()) {
+                if obj.contains_key(name) {
+                    out.push(format!("{path}[{}]", serde_json::Value::from(name)));
+                }
+            }
+        }
+        for (name, b, nesting) in sensitive_nested(block) {
+            if let Some(v) = obj.get(name) {
+                let step = serde_json::Value::from(name);
+                nested(b, nesting, v, &format!("{path}[{step}]"), out);
+            }
+        }
+    }
+    let (mut keys, mut paths) = (Vec::new(), Vec::new());
+    let Some(block) = schema.get("block") else {
+        return (keys, paths);
+    };
+    for (name, b, nesting) in sensitive_nested(block) {
+        keys.push(name.to_string());
+        for state in states.iter().copied().flatten() {
+            if let Some(v) = state.get(name) {
+                nested(b, nesting, v, name, &mut paths);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    (keys, paths)
+}
+
 /// Top-level attributes a resource schema marks sensitive; a block or nested attribute with
 /// any sensitive part counts whole.
 pub fn schema_sensitive_keys(schema: &serde_json::Value) -> Vec<String> {
-    fn items<'a>(
-        block: &'a serde_json::Value,
-        key: &str,
-    ) -> impl Iterator<Item = &'a serde_json::Value> {
-        block
-            .get(key)
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-    }
-    fn attr_sensitive(a: &serde_json::Value) -> bool {
-        a.get("sensitive").and_then(|v| v.as_bool()) == Some(true)
-            || a.get("nested_type").is_some_and(block_sensitive)
-    }
-    fn block_sensitive(block: &serde_json::Value) -> bool {
-        items(block, "attributes").any(attr_sensitive)
-            || items(block, "block_types").any(|bt| bt.get("block").is_some_and(block_sensitive))
-    }
+    let items = schema_items;
     let mut keys: Vec<String> = Vec::new();
     if let Some(block) = schema.get("block") {
         for a in items(block, "attributes").filter(|a| attr_sensitive(a)) {
