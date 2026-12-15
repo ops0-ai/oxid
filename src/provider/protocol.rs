@@ -29,6 +29,9 @@ pub struct ProviderConnection {
     schema: Option<std::sync::Arc<ProviderSchema>>,
 }
 
+/// Held while a provider and its watchdog are spawned (see `ProviderConnection::start`).
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// How long a provider gets to answer Stop before it is killed.
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -39,9 +42,7 @@ const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// not used: it fires when the spawning thread exits, and macOS has none. Killed with the
 /// connection on a normal stop.
 // shortcut: if the pid is reused as a new process group in the instant between oxid's
-// exit and the shell's kill, that group is killed; pids are not reused that fast. And where
-// pipes are not created close-on-exec atomically (macOS), a provider spawned at that instant
-// can hold another watchdog's pipe open, which delays that watchdog until it dies too.
+// exit and the shell's kill, that group is killed; pids are not reused that fast.
 #[cfg(unix)]
 fn spawn_watchdog(pgid: u32) -> Option<Child> {
     Command::new("/bin/sh")
@@ -275,7 +276,7 @@ pub fn apply_deadline(
         .iter()
         .find_map(|k| timeouts?.get(k)?.as_str())
         .and_then(|t| crate::state::lock::parse_duration(t).ok())
-        .map_or(APPLY_DEFAULT_DEADLINE, |t| t + APPLY_GRACE)
+        .map_or(APPLY_DEFAULT_DEADLINE, |t| t.saturating_add(APPLY_GRACE))
 }
 
 /// ApplyResourceChange got no answer within `deadline`. Not an [`ApplyFailed`]: the journal
@@ -283,8 +284,8 @@ pub fn apply_deadline(
 fn apply_timed_out(type_name: &str, deadline: std::time::Duration) -> anyhow::Error {
     anyhow::anyhow!(
         "ApplyResourceChange for {type_name} got no answer within {}s (the resource's `timeouts` \
-         value plus a grace period, or a day without one); the provider may still be working on \
-         it, so the operation stays journaled and the next plan reports it",
+         value plus a grace period, or a day without one); the provider may have stopped part way \
+         or still be working, so the operation stays journaled and the next plan reports it",
         deadline.as_secs()
     )
 }
@@ -307,11 +308,16 @@ impl ProviderConnection {
         // Its own process group, for the watchdog to kill (with anything it started).
         #[cfg(unix)]
         cmd.process_group(0);
+        // One provider and its watchdog at a time: where pipes are not made close-on-exec
+        // atomically (macOS), two concurrent starts could each inherit the other's watchdog
+        // pipe, and neither watchdog would ever fire.
+        let spawning = SPAWNING.lock().unwrap_or_else(|p| p.into_inner());
         let mut child = cmd.spawn().context("Failed to start provider binary")?;
         #[cfg(unix)]
         let watchdog = child.id().and_then(spawn_watchdog);
         #[cfg(not(unix))]
         let watchdog = None;
+        drop(spawning);
 
         // Drain stderr in a background task to prevent the provider from blocking
         // when its log output exceeds the OS pipe buffer (typically 64KB on macOS).

@@ -1334,7 +1334,12 @@ impl ResourceEngine {
                                     &ResourceAction::Replace,
                                     &config.lifecycle,
                                 )?;
-                                if config.lifecycle.create_before_destroy {
+                                // As planned: its old-object node destroys the old one.
+                                let cbd = approved
+                                    .map_or(config.lifecycle.create_before_destroy, |a| {
+                                        a.create_before_destroy
+                                    });
+                                if cbd {
                                     info!(
                                         address = %address,
                                         replace_fields = ?plan_result.requires_replace,
@@ -2147,15 +2152,21 @@ fn deposed_label(address: &str) -> String {
 }
 
 /// Add a node for each create_before_destroy replacement in `plan` that destroys its old
-/// object, as Terraform's deposed objects: after the replacement and what depends on it
-/// directly, and after those dependents' own old objects. Returns the new nodes, with the
-/// address each one's object was replaced at.
+/// object, as Terraform's deposed objects: after the replacement and every changed resource
+/// or data source that depends on it, directly or not, and after those dependents' own old
+/// objects. Returns the new nodes, with the address each one's object was replaced at.
 fn add_deposed(
     graph: &mut resource_graph::ResourceGraph,
     node_map: &HashMap<String, NodeIndex>,
     plan: &PlanSummary,
 ) -> Result<HashMap<NodeIndex, String>> {
     use crate::dag::resource_graph::DependencyEdge::Implicit;
+    let changed: HashSet<&str> = plan
+        .changes
+        .iter()
+        .filter(|c| c.action != ResourceAction::NoOp)
+        .map(|c| c.address.as_str())
+        .collect();
     let mut old_of = HashMap::new();
     for c in &plan.changes {
         if c.action != ResourceAction::Replace || !c.create_before_destroy {
@@ -2164,8 +2175,12 @@ fn add_deposed(
         let Some(&x) = node_map.get(&c.address) else {
             continue;
         };
-        let dependents: Vec<NodeIndex> = graph
-            .neighbors_directed(x, petgraph::Direction::Outgoing)
+        // Before any old-object node has edges, so these are configured nodes only.
+        let mut below = HashSet::new();
+        collect_reachable(graph, x, petgraph::Direction::Outgoing, &mut below);
+        let dependents: Vec<NodeIndex> = below
+            .into_iter()
+            .filter(|&d| d != x && changed.contains(graph[d].address()))
             .collect();
         let mut node = graph[x].clone();
         if let DagNode::Resource { address, .. } = &mut node {
@@ -2238,22 +2253,27 @@ fn deposed_executor(
 /// plan report it), and its node's result fails. Returns the addresses whose old object
 /// was kept.
 async fn keep_deposed(
-    results: &mut [NodeResult],
+    results: &mut Vec<NodeResult>,
     of: &HashMap<NodeIndex, String>,
     deposed: &HashMap<String, Deposed>,
     destroyed: &HashSet<String>,
     writer: &StateWriter,
 ) -> HashSet<String> {
+    // None registered: no replacement was made, so the old object is still in state and
+    // its node had nothing to do.
+    results.retain(|r| {
+        of.get(&r.node_index)
+            .is_none_or(|a| deposed.contains_key(a))
+    });
     let mut kept = HashSet::new();
     for r in results.iter_mut() {
         let Some(address) = of.get(&r.node_index) else {
             continue;
         };
-        // None registered: no replacement was made, so the old object is still in state.
         let Some(d) = deposed.get(address) else {
             continue;
         };
-        let (why, shown) = match &r.status {
+        let why = match &r.status {
             NodeStatus::Succeeded => continue,
             // Gone, but saving that failed: the run stops, and the errored file has it.
             NodeStatus::Failed(e) if destroyed.contains(address) => {
@@ -2262,14 +2282,8 @@ async fn keep_deposed(
                 ));
                 continue;
             }
-            NodeStatus::Failed(e) => (
-                format!("destroying it failed: {e}"),
-                "destroying it failed".to_string(),
-            ),
-            _ => {
-                let why = "not everything using it was applied, or the run stopped";
-                (why.to_string(), why.to_string())
-            }
+            NodeStatus::Failed(_) => "destroying it failed".to_string(),
+            _ => "not everything using it was applied, or the run stopped".to_string(),
         };
         let mut message = format!(
             "{address}: the replacement was created and saved, but the old object was not \
@@ -2283,13 +2297,11 @@ async fn keep_deposed(
         if let Err(e) = recorded {
             message = format!("{message}\n{e:#}");
         }
-        println!(
-            "{}: {} — {}",
-            r.address.bold(),
-            "Kept".yellow(),
-            shown.dimmed()
-        );
-        r.status = NodeStatus::Failed(message);
+        println!("{}: {} — {}", r.address.bold(), "Kept".yellow(), message);
+        r.status = match &r.status {
+            NodeStatus::Failed(e) => NodeStatus::Failed(format!("{message}\n{e}")),
+            _ => NodeStatus::Failed(message),
+        };
         kept.insert(address.clone());
     }
     kept

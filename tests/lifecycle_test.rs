@@ -151,6 +151,45 @@ resource "time_sleep" "slow" {{
     assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
 }
 
+/// P0-8: the old object also waits for what depends on it indirectly (here through a data
+/// source), not only for its direct dependents.
+#[test]
+fn cbd_old_object_waits_for_indirect_dependents() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "random_id" "x" {{
+  byte_length = 4
+  keepers     = {{ k = var.k }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+data "null_data_source" "d" {{
+  inputs = {{ v = random_id.x.id }}
+}}
+resource "time_sleep" "e" {{
+  create_duration = "2s"
+  triggers        = {{ v = data.null_data_source.d.outputs["v"] }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let out = ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_k", "two")],
+    ));
+    assert_eq!(
+        replace_history(dir.path()),
+        [
+            "replace-create random_id.x",
+            "replace-destroy time_sleep.e",
+            "replace-create time_sleep.e",
+            "replace-destroy random_id.x",
+        ],
+        "{out}"
+    );
+}
+
 /// P0-8: as in Terraform, what a create_before_destroy resource depends on is
 /// create_before_destroy too, so an old dependency outlives its dependents' old objects.
 #[test]
