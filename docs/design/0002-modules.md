@@ -1,0 +1,765 @@
+# Design: Terraform modules
+
+Status: revised for the product owner's decision that the next release supports modules fully:
+local, registry, git and https sources, so that real registry modules run unchanged. References
+are to `main` at 482cf47 (d3ce371 plus `oxid state export`). Oxid follows OpenTofu 1.11.5
+(`OPENTOFU_LANGUAGE_VERSION`, `src/config/loader.rs:50`).
+
+## 1. Goal and definition of done
+
+A configuration that calls these modules (eks is a stretch goal and does not gate the release)
+at the pinned versions plans, applies, re-plans with no changes and destroys under Oxid, and `oxid plan --json` agrees with `tofu show -json` on
+addresses, actions and known values (section 10):
+
+| Module (registry address) | Version | Commit the registry resolves to |
+| --- | --- | --- |
+| terraform-aws-modules/vpc/aws | 6.9.0 | de96717f (tag v6.9.0) |
+| terraform-aws-modules/s3-bucket/aws | 5.18.0 | 65413dde |
+| terraform-aws-modules/iam/aws `//modules/iam-user`, `//modules/iam-role` | 6.12.0 | b14e67d7 |
+| terraform-aws-modules/security-group/aws (root and `//modules/http-80`) | 6.0.0 | 58d8e895 |
+| terraform-google-modules/network/google | 18.4.0 | 42394da3 |
+| Azure/avm-res-network-virtualnetwork/azurerm | 0.23.0 | 874b2d1c |
+| terraform-aws-modules/eks/aws (stretch goal) | 21.30.2 | 25c846a3 |
+
+The nested registry modules they call come along: terraform-aws-modules/kms/aws 4.0.0 (from eks)
+and Azure/avm-utl-interfaces/azure 0.10.0 (from the Azure module). terraform-google-modules/cloud-dns/google
+`~> 7.2` (7.2.1 today) is called only by the google package's `private-service-connect` and `foundation/network`
+submodules, which the root network module does not reach. In v6 the iam package renamed `iam-assumable-role` to
+`iam-role`; the v6 module is the target.
+
+Everything below is one release. Tracks land on `main` one by one while the loader keeps refusing
+`module` blocks (`src/config/loader.rs:37-44`); the last track lifts the refusal. Each new construct
+that also works at the root stays refused at load until the track that executes it lands (section
+8), so `main` never plans a configuration it would get wrong.
+
+## 2. Feature inventory
+
+Method: each module in the table, and the kms, avm-utl-interfaces, cloudposse/label/null and
+hashicorp/dir/template modules, was downloaded as a GitHub tarball (codeload, no `.git`) of the tag or commit above and read,
+never run (cloud-dns, reached only through one google submodule, was not read). The counts
+cover the module's own `.tf` files, not `examples/`, `tests/`, `wrappers/` or generator
+directories (security-group's `generate/` is a maintainer tool, so its `templatefile` and `file`
+calls do not count). "Oxid today" is `main` at 482cf47.
+
+### 2.1 Language
+
+| Feature | Used by | Oxid today | Track |
+| --- | --- | --- | --- |
+| `module` blocks with local sources (`./modules/x`, `../../`, `../_user_data`); every target is itself called through one | eks, s3-bucket, security-group (each of its 53 `modules/*` calls `../../`), google, Azure | refused, `src/config/loader.rs:37-44`; the parser turns `count`/`for_each` into inputs and drops nested blocks, `src/hcl/parser.rs:612-630` | T2, T4, T5 |
+| Registry sources inside modules | eks (kms 4.0.0), Azure (avm-utl-interfaces 0.10.0), two google submodules (cloud-dns `~> 7.2`) | none | T8 |
+| `count` / `for_each` on module calls | eks, s3-bucket, Azure, google | see first row | T5 |
+| `count` / `for_each` on data sources | eks 47, iam 39, s3-bucket 30, vpc 11, Azure 3, google 1 | refused, `src/dag/resource_graph.rs:194-199` | T5 |
+| `count` depending on a data source (`length(var.azs)` with `azs` from `data.aws_availability_zones` in vpc's own examples) | vpc (`count` at main.tf:146; the local `nat_gateway_count`, :1203, used by `count` at :325) | evaluated before any data source is read, so it errors, `src/dag/resource_graph.rs:484-495` | T5, T6 |
+| `for_each` over a child's output (`module.interfaces.role_assignments_azapi`) | Azure (main.interfaces.tf:41, :71) | `module.*` bails, `src/executor/eval.rs:582-584` | T4, T5 |
+| `dynamic` blocks | eks 169, s3-bucket 89, iam 79, google 30, vpc 23, security-group 1; `iterator` in google | refused, `src/hcl/parser.rs:307`, `:846-849` | T2, T4 |
+| `moved` blocks, also inside child modules and for module calls (`module.gcr` to `module.gcr[0]`) | eks (4 submodules), iam (iam-user, iam-group), Azure, google | refused, `src/hcl/parser.rs:84-86`, `src/hcl/json_parser.rs:66-71` | T2, T6 |
+| `removed` blocks with `lifecycle { destroy = false }` | Azure, avm-utl-interfaces | same | T2, T6 |
+| `lifecycle { precondition }` on resources | s3-bucket 8, Azure 3, eks 1, google 1, avm-utl-interfaces 1 | refused, `src/hcl/parser.rs:399-402` | T2, T6 |
+| `lifecycle { postcondition }` | none of these | same | T2, T6 |
+| `lifecycle.replace_triggered_by` | Azure peering submodule (6) | refused, `src/hcl/parser.rs:393-395` | T2, T6 |
+| `ignore_changes` with nested paths (`scaling_config[0].desired_size`) | eks | refused, `src/hcl/parser.rs:429-433`; `apply_ignore_changes` is top-level only, `src/executor/engine.rs:4248` | T2, T6 |
+| `terraform { provider_meta "…" { … } }` (`"aws"` with `user_agent`; google uses `"google"`/`"google-beta"` with `module_name`) | vpc, s3-bucket, iam, eks, google, security-group (root only) | refused, `src/hcl/parser.rs:135` | T2 |
+| Template directives (`%{ if }` in eks; `%{ for }` in none) and `~` strip markers on directives (12) and on interpolations (5: `pre_bootstrap_user_data`, `post_bootstrap_user_data`, `bootstrap_extra_args`) in eks's `templates/*.tpl`, through `templatefile` | eks | directives refused, `src/hcl/parser.rs:686-688`, `src/executor/eval.rs:506`; an interpolation's `strip` is dropped, `src/hcl/parser.rs:682-684` | T2, T4 |
+| Argument expansion `f(list...)` | cloudposse/label/null (`descriptors.tf:25`, a CI compatibility case) | refused, `src/hcl/parser.rs:713-718` | T2, T4 |
+| `terraform_data` (built-in `terraform` provider) | Azure (telemetry, peering triggers), avm-utl-interfaces | refused, `src/executor/engine.rs:2110-2114` | T6 |
+| `nullable = false`: a null input takes the default | eks 101, security-group 265, Azure 36, s3-bucket 19 | root semantics only (null errors), `src/executor/eval.rs:1969-1974` | T4 |
+| Variable `validation` on inputs that are unknown at plan | security-group 108, Azure 41, google 10, s3-bucket 1 | an unknown condition errors, `src/executor/eval.rs:1988-1993` | T4 |
+| `optional(type, default)` | all seven targets (kms uses `optional` only without defaults) | supported, `src/executor/eval.rs:2160-2181`; an unknown value fails conversion (`convert_to_type` passes only null, `:2053`) | T4 |
+| `sensitive = true` outputs read by a caller | iam (3), kms | marks are per workspace, `Marks`, `src/executor/marks.rs:140`, `:612` | T4 |
+| `file`, `fileexists`, `templatefile` with `path.module` / `path.root` | Azure, avm-utl-interfaces, eks | not built in; `path.module` is the root, `src/executor/eval.rs:569-573` | T3, T4 |
+| `provider = google-beta` and other non-default providers in children | google | supported at the root | T5 |
+| IPv6 `cidrsubnet` / `cidrhost` | vpc (when `enable_ipv6`), eks (`modules/_user_data/main.tf:52`), Azure validations | IPv4 only, `src/executor/eval.rs:1886-1902` | T3 |
+| `azapi_resource.body` and other dynamically typed attributes | Azure, avm-utl-interfaces | encoded as plain msgpack, `src/provider/protocol.rs:1413`; `coerce_value_to_cty_type` passes `"dynamic"` through, `src/executor/engine.rs:3633` | T9 |
+| `provider` blocks in a child | none of these (Terraform supports them as legacy) | parse; never reach a child today | T5, T6 |
+| `-target=module.x` | used by operators, not modules | targets match resource addresses only, `src/executor/engine.rs:3673-3689` | T6 |
+| `try` / `can` | every target uses one or both | supported, `src/executor/eval.rs:1124-1150` | — |
+| `check`, `import` blocks, `terraform_remote_state`, `ephemeral` variables, outputs and resources, provisioners | none of these modules | refused (`src/hcl/parser.rs:84-87`, `:480`, `:553`, `:308`; engine.rs:2110-2114) | stay refused |
+
+`self` appears only as an attribute name (eks, vpc) or a string (`"self"` in security-group and
+s3-bucket), never as a reference. Override files, `provider::` functions and
+`-var` into children appear in none. The nested modules add nothing new: kms has 20 `dynamic`
+blocks and 3 data sources with `count`/`for_each`; avm-utl-interfaces 8 `nullable = false`, 15
+validations and 3 data sources with `count`/`for_each`; null-label 5 validations. null-label and
+template-dir also use P1 functions (`coalescelist`, `title`, `trimsuffix`; `templatefile`,
+`setunion`, `sha1`). s3-bucket's `...` at `modules/file-system/main.tf:568` is `for` grouping,
+which Oxid supports.
+
+### 2.2 Built-in functions
+
+`BUILTINS` (`src/executor/eval.rs:1304-1353`) has 48 names; `try` and `can` are handled before it
+(`:1124-1150`). OpenTofu 1.11.5 has 121 (`tofu metadata functions -json`), each also reachable as
+`core::<name>`. 71 are missing (`issensitive` is named in `src/executor/marks.rs:315` but not in
+`BUILTINS`, so `check_static` refuses it at `src/executor/eval.rs:1235`).
+
+| Priority | Functions | Why |
+| --- | --- | --- |
+| P1, used by the target modules or their nested modules | `base64decode` (eks), `base64encode` (eks, google), `coalescelist` (eks, iam, vpc, google, kms), `file` (Azure, avm-utl-interfaces), `fileexists` (same), `formatlist` (eks, vpc, google), `plantimestamp` (Azure, avm-utl-interfaces), `pow` (Azure), `range` (eks, google), `setproduct` (security-group), `setunion` (avm-utl-interfaces), `sha1` (Azure, avm-utl-interfaces), `templatefile` (eks), `title` (s3-bucket), `trimprefix` (iam), `trimsuffix` (vpc), `uuidv5` (avm-utl-interfaces), `basename` (avm-utl-interfaces); IPv6 in `cidrhost`/`cidrsubnet` | the definition of done |
+| P2, used by their examples, by local-only compatibility modules (cloudposse/label/null, hashicorp/dir/template) or common in root configs | `chomp`, `md5`, `filemd5`, `formatdate`, `timeadd`, `timestamp`, `setintersection`, `fileset`, `filebase64`, `filesha1`, `filesha256`, `filesha512`, `filebase64sha256`, `filebase64sha512`, `sha256`, `sha512`, `base64sha256`, `base64sha512`, `issensitive`, `templatestring`, `abs`, `ceil`, `floor`, `log`, `parseint`, `signum`, `index`, `sort`, `setsubtract`, `transpose`, `matchkeys`, `chunklist`, `cidrsubnets`, `indent`, `strrev`, `urlencode`, `yamlencode`, `yamldecode`, `csvdecode`, `textencodebase64`, `textdecodebase64`, `base64gzip`, `timecmp`, `dirname`, `abspath`, `pathexpand`, `uuid` | the rest of the everyday library |
+| P3, rare or OpenTofu-only | `bcrypt`, `rsadecrypt`, `base64gunzip`, `urldecode`, `cidrcontains`, `ephemeralasnull` (identity without ephemeral values) | completeness |
+
+`provider::<p>::<f>` functions stay an "unknown function" error.
+
+## 3. Model
+
+**Configuration tree.** Each module call loads into a child `WorkspaceConfig`. Expressions are not
+rewritten and nothing is flattened. A child has its own variables, locals, outputs, resources,
+data sources, `required_providers` and `provider` blocks.
+
+**Addresses.** A module instance path is written as tfstate's `module` field: `""`,
+`module.net`, `module.net[0].module.sg`, `module.net["a"]`. An object's address is the path plus
+`[data.]type.name[key]`. State rows, locks, journal rows, history, plans and plan JSON use this
+address unchanged. One parser and printer, `src/config/address.rs` (T1), replaces every ad hoc
+split that assumes a root address; today these are `src/executor/engine.rs:393`, `:588`, `:3946`,
+`:3949`, `:4103-4108`, `:4205-4208`, `:4347`, `src/executor/eval.rs:222`,
+`src/output/formatter.rs:213-224`, `:784-799`, `:820-823`, `:879`, `src/main.rs:1483`, `:1587`,
+`:2923-2944` and `src/dag/resource_graph.rs:241`, `:303`. `ResourceAddress`
+(`src/config/types.rs:518-523`, `:532-598`, `:600-604`) has no callers and its `parse` cannot
+read `module.x[0]`; it is deleted (`ResourceIndex`, `:526-530`, stays).
+
+**Schema.** `module_path` already exists on `resources` and `resource_outputs`
+(`src/state/schema.rs:42`, `:73`; `src/state/postgres_schema.rs:41`, `:72`, with an index at
+`schema.rs:154` and `postgres_schema.rs:139`). No migration. Root rows keep `module_path = ""`.
+
+**Scopes.** Evaluation has one scope per module instance. A scope knows its configuration, its
+module path, its caller scope and the instance key it was called with, and the call's argument
+expressions. Module variables and outputs are not graph nodes; like locals today they are
+expressions resolved on demand, and graph edges pass through them.
+
+## 4. Design
+
+### 4.1 Loading and syntax (T2)
+
+| Concern | Rule (OpenTofu) | Integration point |
+| --- | --- | --- |
+| Module call | Reserved arguments: `source`, `version`, `count`, `for_each`, `depends_on`, `providers`. Anything else is an input. `version` only with a registry source. Deliberate gaps, refused with a named error: OpenTofu 1.8+ early evaluation (variables and locals in `source`/`version`), OpenTofu 1.11's `lifecycle { enabled }` on calls, and the `_ {}` escape block; any other nested block is an error. | `parse_module_block`, `src/hcl/parser.rs:595-642`; tf.json, `src/hcl/json_parser.rs:10-19` |
+| Local source | `./` or `../`, resolved against the calling module's directory. Inside a remote package it may not leave the package root. Recursion rejects cycles and caps nesting at 64. | `parse_directory`, `src/hcl/mod.rs:13` |
+| Variable values | Only the root reads `.tfvars`, `TF_VAR_*`, `-var` and `-var-file`. Split that step out of `parse_directory` so a child directory is parsed without it. | `src/hcl/mod.rs:77-102` |
+| Override files | As in the root: still refused, in a child too. | `src/hcl/mod.rs:44-55` |
+| `dynamic "x" { for_each, iterator, content }` | Becomes an expression yielding a list of block objects, each evaluated with the iterator bound to `{key, value}`. Static `x` blocks and dynamic ones concatenate in source order. Nested `dynamic` inside `content` works. `labels` is refused. A single-nesting block takes a list of zero or one. HCL and tf.json. | `src/hcl/parser.rs:307`, `:846-849`; `add_nested_block`, `:358-378`; `collect_block_paths`, `:348` |
+| `moved { from, to }`, `removed { from, lifecycle { destroy } }` | Parsed into the module's `WorkspaceConfig`; addresses are relative to the module. | `src/hcl/parser.rs:84-86`, `src/hcl/json_parser.rs:66-71` |
+| `lifecycle` | Adds `precondition` and `postcondition` blocks, `replace_triggered_by` (references), and `ignore_changes` paths (`a[0].b`, `a["k"]`). | `parse_lifecycle_block`, `src/hcl/parser.rs:380-441`; `LifecycleConfig`, `src/config/types.rs:172-177` |
+| Template directives | `if`/`else`/`endif` and `for`/`endfor`, from hcl-rs's template elements, into structured `TemplatePart`s that replace the never-built `TemplatePart::Directive` (matched at `src/dag/validation.rs:201`, `src/dag/resource_graph.rs:761`, `src/executor/eval.rs:506`, `src/executor/marks.rs:457`), with the `~` strip markers of directives and of interpolations (dropped today, `:682-684`). | `parse_template`, `src/hcl/parser.rs:675-695`; `TemplatePart`, `src/config/types.rs:383-387` |
+| Argument expansion | `f(a, list...)` parses into the call with its last argument marked for expansion. | `src/hcl/parser.rs:713-718` |
+| `provider_meta` | Accepted and ignored: providers get the all-null value they get today (`build_provider_meta`, `src/provider/protocol.rs:1247`). It only feeds the AWS provider's User-Agent. | `src/hcl/parser.rs:135` |
+| `configuration_aliases` | Parsed (ignored today, `src/hcl/parser.rs:193`). | `RequiredProvider`, `src/config/types.rs:134-137` |
+| YAML modules | Stay refused. `yaml_to_workspace` turns them into `ModuleRef`s (`src/config/yaml_converter.rs:25-40`), and only the generic refusal (`src/config/loader.rs:37-44`) stops them, so T10 keeps a YAML-only refusal when it lifts that one. | `src/config/loader.rs` |
+
+### 4.2 Evaluation (T3, T4)
+
+- **Variables of a child.** `var.x` evaluates the call's argument in the caller's scope, with the
+  caller's instance (`count.index`, `each.*` of the module instance). Then, as OpenTofu: a missing
+  argument takes the default; a missing one without default errors; an undeclared argument
+  errors; a null argument to `nullable = false` takes the default (null without one is an error);
+  the value converts to the type, and an unknown value or unknown part passes conversion
+  (`convert_to_type`, `src/executor/eval.rs:2051`); `validation` runs when its condition is known
+  and otherwise at apply, where it must be known (today unknown errors, `:1988-1993`). Root
+  variables keep `build_variable_defaults` (`:1951`).
+- **Outputs of a child.** `module.c.o`, `module.c[0].o`, `module.c["k"].o`, `module.c[*].o`,
+  `module.c` (an object of outputs; a list with `count`, a map with `for_each`). A child output's
+  `precondition`s are checked as root outputs are (`check_output_preconditions`, `:2010`), and its
+  `depends_on` adds edges for whatever reads it.
+- **Resolution.** `resolve_reference` (`:519-600`) looks up `var`, `local`, resources and data
+  sources in the current scope; resource state keys are full addresses, so `resource_states`
+  stays one map. `path.root` is unchanged; `path.module` is the module's `Dir` (4.7), which is
+  relative to the working directory and normalized without a leading `./`, so run from the
+  configuration directory it is the string OpenTofu gives (`modules/x`, `.terraform/modules/vpc`).
+  `self` is bound in
+  postconditions only.
+- **Marks.** `Marks` (`src/executor/marks.rs:140`) follows module arguments into child variables
+  and child outputs back to the caller; an output declared `sensitive` marks its whole value.
+  `refuse_sensitive_for_each` covers module `for_each`. `config_of` (`:260`), which `oxid state
+  export` uses, takes full addresses. `issensitive(x)` is answered here, from the marks of its
+  argument, because sensitivity is not part of the JSON value (it is already treated as clean at
+  `:315`).
+- **Templates.** `eval_template` (`:483-514`) renders directives and strip markers.
+  `templatefile(path, vars)` parses the file as a template and evaluates it with only `vars`
+  bound; `templatestring` likewise. Both live in `eval.rs` because they need the evaluator.
+- **Functions.** T3 adds a new `src/executor/functions.rs` with every function in 2.2 except
+  `templatefile`, `templatestring` and `issensitive`; `builtin()` (`:1475`) falls back to it and
+  `BUILTINS` lists the new names. T3 also moves the CIDR helpers (`parse_cidr` to `cidrhost_impl`,
+  `:1886-1946`, and their arms at `:1679-1695`) into `functions.rs` and adds IPv6 there. `core::name` maps to `name`. File functions read paths relative to the working
+  directory, as Terraform does; `path.module` and `path.root` are working-directory-relative, so
+  `"${path.module}/f"` works under `-c dir`. `plantimestamp()` is the plan's start time, saved in
+  the plan so apply sees the same value; `timestamp()` and `uuid()` are unknown during plan, as in
+  Terraform, so `FnEnv` carries the phase (plan or apply) besides the timestamp. Every file a
+  function reads during plan is recorded (path and SHA-256) for saved plans (4.4). T3 defines
+  `FnEnv` with defaults, T4 threads it through `EvalContext`, and T6 supplies the real time and
+  phase and saves the log. New dependencies: `md-5` and `sha1` (RustCrypto, like `sha2`), the `v5` feature of
+  `uuid`, `csv` for `csvdecode`, `encoding_rs` for `textencodebase64`/`textdecodebase64`, `bcrypt`
+  and `rsa` for P3. `serde_yaml`, `base64`, `flate2`, `chrono` and `glob` are already
+  dependencies; `yamlencode` gets its own emitter, because its bytes must match OpenTofu's in plan
+  values and `serde_yaml` formats differently.
+- **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
+  multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
+  (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.
+
+### 4.3 Graph and expansion (T5)
+
+- **Scope tree.** One configuration scope per module path is built from the configuration; the
+  builder creates an instance scope for each instance as it expands a call, since instance keys
+  can depend on data sources (below).
+- **Instances.** `build_dag` (`src/dag/resource_graph.rs:102-357`) walks the tree. A module call's
+  `count`/`for_each` is evaluated like a resource's (`evaluate_count`, `:484`;
+  `evaluate_for_each`, `:532`) in the caller's scope and yields instances; children expand per
+  instance. Data sources expand like resources. `DagNode::{Resource, DataSource}` carry the module
+  path; `address` and `base_address` include it.
+- **Expansion that needs data sources.** `count`/`for_each` may depend on data sources, directly
+  or through variables, locals and module outputs. `build_resource_dag` takes the data source
+  values already known and reports the expansions it could not evaluate, with the data sources
+  they wait for. Plan reads those data sources first (only those whose own dependencies are data
+  sources, variables and locals) and builds again, until nothing is left or nothing changes; an
+  expansion still unknown errors as today (`:490-495`). Apply builds from the data values the plan
+  read (the `planned_state` of the plan's data source changes, which `PlanSummary` already
+  carries), so it expands the instances the plan expanded. Oxid does not store data source results in state, so destroy and
+  the commands that start no provider for data sources (`graph`, `blast-radius`, `drift
+  --no-refresh`, `state export`, `import resource`, `validate`) expand such a `count`/`for_each`
+  to the instances state holds under that address, which is what they act on. OpenTofu also reads
+  a data source at plan when it depends on a managed resource with no pending change; Oxid does
+  not, and such an expansion errors.
+- **Edges.** A child's `var.x` contributes the references of the call's argument in the caller;
+  `module.c.o` contributes the references of the output's value, `precondition`s and `depends_on`
+  in the child, the same way `resolve_through_locals` (`:634`) expands locals. `module.*` is
+  ignored today (`:691-694`), and `extract_refs_from_interpolation` (`:828-875`) reads
+  `module.x.y` as a resource named `module.x`, which matches no node.
+- **`depends_on`.** On a call: every node in the instance waits for the targets. Naming
+  `module.x` waits for every node under it. The `declared` check (`:229-249`) accepts module
+  addresses. Data sources under a call with `depends_on` are read at apply when a target has a
+  pending change, through the existing `data_deps` (`src/executor/engine.rs:424-431`).
+- **Providers.** Each module resolves a provider local name through its own `required_providers`.
+  A resource uses, in order: its module's `provider` block of that name (and alias); the
+  configuration the call's `providers = { name = parent.alias }` passes; for an unaliased name,
+  the caller's default configuration of the same source, recursively. An alias listed in
+  `configuration_aliases` and not passed errors. `resolve_provider_source` (`:893-919`) and
+  `provider_local_name` (`:880-889`) take the module scope. `count`, `for_each` and `depends_on` on
+  a call whose subtree has `provider` blocks error, as in OpenTofu.
+- **Callers.** T5 keeps `build_resource_dag`, `build_destroy_dag`, `statically_empty`,
+  `resolve_provider_source` and `provider_local_name` with their current signatures as wrappers,
+  so their callers (`src/main.rs:785`, `:2423`; `src/executor/engine.rs:309`, `:2083`, `:2109`,
+  `:3127`; `tests/eval_test.rs:943`, `tests/provider_compat_test.rs:63`, `:67`) compile unchanged;
+  T6 moves the callers. T5 also adds the new `module` field to the one full `DagNode` literal
+  outside its files, in `add_orphans` (`src/executor/engine.rs:4101`).
+- **Validation.** `validate_count_references` (`src/dag/validation.rs`) and
+  `check_workspace_static` (`src/executor/eval.rs:1173`) walk children with their scopes.
+
+### 4.4 Engine (T6)
+
+- **Scopes per node.** One `EvalScope` per workspace is built today in plan, apply, destroy and
+  provider startup (`src/executor/engine.rs:386-397`, `:814-819`, `:1761`, `:2049-2050`),
+  `store_outputs` (`src/main.rs:2023`), `EvalContext::for_workspace` (`src/executor/eval.rs:209`)
+  and the DAG builder (`src/dag/resource_graph.rs:120`, `:461`); each builds the scope tree and
+  picks a node's scope by its module path. `main.rs` callers of `build_resource_dag`
+  (`store_outputs`, `src/main.rs:2015`; `import resource`, `:3002`; `graph`, `:3277`;
+  `blast-radius`, `:3881`; `drift`, `:4284`) and of `statically_empty` (`export_tfstate`,
+  `:2464`; `drift`, `:4422`) expand from state (4.3).
+- **Providers.** `initialize_providers` (`:2043-2146`) starts one instance per provider
+  configuration in the tree. A configuration from a child's `provider` block gets an instance key
+  that includes the module path, written in state as tfstate writes it
+  (`module.net.provider["registry.terraform.io/hashicorp/aws"]`); `provider_instance`
+  (`src/state/models.rs:68`), `tfstate_provider` (`:540`) and `split_instance`
+  (`src/provider/manager.rs:28`) read and write that form. `configured_providers`
+  (`src/main.rs:765`) and `cmd_init` collect `required_providers` from every module.
+- **The built-in provider's address.** `terraform_data` resolves to
+  `terraform.io/builtin/terraform`, not the `hashicorp/terraform` that `resolve_provider_source`
+  (`src/dag/resource_graph.rs:917`) derives today; the refusal at `:2110` checks that string, so
+  the change and the refusal's replacement land together in T6, with a regression test (none
+  exists today). Plan JSON (`normalize_provider_name`, `src/output/formatter.rs:803-811`) and
+  tfstate export (`tfstate_provider`, `src/state/models.rs:540`) write it as OpenTofu does.
+- **`terraform_data`.** An in-process provider for `terraform.io/builtin/terraform` in a new
+  `src/executor/builtin_provider.rs`: `input`, `output`, `triggers_replace`, `id` (a UUID set at
+  create); replaced when `triggers_replace` changes. `ProviderManager` routes that source to it
+  instead of a plugin. It replaces the refusal at `:2110-2114` and the special case at
+  `src/main.rs:786`. `terraform_remote_state` stays refused.
+- **`moved` blocks.** Explicit moves are resolved first and implied moves (`implied_moves`,
+  `:3978-4021`) only fill the gaps they leave, as in OpenTofu. Both produce the same `moved_from`,
+  so plan shows the move and apply moves rows before anything else (`:907-942`; a module move
+  goes through `move_resources`, so it is all or nothing). Rules as OpenTofu: `from`/`to` are
+  resources, instances, module calls or module instances, relative to the declaring module;
+  chains collapse; a `from` that is still configured and two moves to one address are errors; a
+  move whose `from` is absent from state does nothing, and one whose `to` is already in state is
+  skipped with a warning. A move between resource types (the Azure module moves
+  `azurerm_management_lock.this[0]` to `azapi_resource.lock[0]`, `main.interfaces.tf:94-107`) is
+  checked only when `from` is in state: then it calls the destination provider's
+  `MoveResourceState` (in both protos, `proto/tfplugin5.proto:343`, `proto/tfplugin6.proto:363`,
+  with no client today), and errors if the provider does not support it. The addresses in
+  `moved` and `removed` blocks add no provider requirements (Azure names `modtm_telemetry` and
+  `random_uuid`, whose providers it no longer declares).
+- **`removed` blocks.** `destroy = false`: plan shows "will be removed from state, not
+  destroyed"; apply deletes the row (a new `Forget` action, whose arms T6 adds to the exhaustive
+  `ResourceAction` matches in `src/output/formatter.rs:166-174`, `:176-183`, `:746-750`, with
+  `["forget"]` in plan JSON). `destroy = true`: an ordinary delete. Without a `lifecycle` block
+  OpenTofu 1.11.5 forgets, with a warning; T6 checks that against `tofu plan`. A `from` that is
+  still configured is an error.
+- **Conditions.** A resource or data source `precondition` is checked before it is planned; a
+  `postcondition` after its plan and again after apply, with `self` bound. An unknown condition is
+  checked at apply, where it must be known.
+- **`replace_triggered_by`.** A reference to a resource instance or one of its attributes
+  replaces the resource when the referenced instance is planned to be created, replaced or
+  updated (an attribute: when it changes); a reference to a whole multi-instance resource
+  triggers on a change to any instance. The reference adds a graph edge.
+- **`ignore_changes` paths.** `apply_ignore_changes` (`:4248-4265`) and `check_ignore_changes`
+  (`:4269-4296`) take paths.
+- **Orphans.** Plan refuses, instead of planning a delete, a root orphan that was imported (its
+  first history action is `import`, `src/state/sqlite.rs:1090`), whose type and name match a
+  resource in a configured module, and that no `moved` or `removed` block covers: it may be a row
+  an earlier oxid collapsed (section 7). Rows oxid created itself are never refused. The error
+  names the ways out: a `moved` block, `oxid state rm`, or a targeted destroy
+  (`-target=<address>`) to delete it on purpose. Other rows with no node are destroyed as today (`orphan_rows`, `:3935-3953`;
+  `add_orphans`, `:4062-4155`; `check_orphans_prevent_destroy`, `:4342-4356`), with addresses
+  parsed by `src/config/address.rs`. An orphan whose provider was configured in a removed child
+  errors like the missing alias at `:2006-2010`.
+- **`-target`.** `module.x` selects every node under any instance of `module.x`;
+  `module.x[0]` only that instance; `module.x.aws_s3_bucket.b` that resource in every instance
+  (`targeted_nodes`, `:3673-3689`; `orphan_rows`, `:3950`; `destroy_addresses`, `:4207-4208`).
+- **Possible-move warning.** When a delete and a create of the same type, name and key differ
+  only in module path, plan warns: `possible move: add a moved block, or run oxid state mv
+  aws_s3_bucket.b module.s3.aws_s3_bucket.b`.
+- **Saved plans.** `config_digest` (`src/main.rs:1236-1273`) also hashes every module directory's
+  configuration files (relative path, length, contents) and `.terraform/modules/modules.json`.
+  `SavedPlan` also records every file the functions read during plan (path and SHA-256), and
+  apply checks them before it changes anything: `check_approved`
+  (`src/executor/engine.rs:4602`) runs per resource, after earlier ones are applied, and does not
+  see values that were unknown at plan, outputs or instance sets. A saved plan carries
+  `plantimestamp`; `SavedPlan` (`src/main.rs:1220-1228`) binds the oxid version, so plan
+  files from before this change are refused anyway.
+- **Plan JSON configuration.** In `src/executor/engine.rs`, `build_plan_configuration`
+  (`:2730-2837`) writes
+  `configuration.root_module.module_calls` with `source`, `version_constraint`, `expressions`,
+  `count_expression`/`for_each_expression` and the child `module`, and its reference collectors
+  (`expr_to_config_json`, `:2916`; `collect_expr_refs`, `:2985`) handle dynamic blocks and
+  template directives.
+- **Data filters.** `starts_with("data.")` at `src/main.rs:1483`, `:1587` and
+  `src/executor/engine.rs:393`, `:588`, `:3946` use the parsed address's mode.
+
+### 4.5 Plan output (T7)
+
+- Human plan: `# module.vpc.aws_vpc.this[0] will be created` and the
+  `resource "aws_vpc" "this"` block, as OpenTofu (`print_resource_change`,
+  `src/output/formatter.rs:152-401`).
+- JSON (`print_plan_json`, `:813-961`): `module_address` on each resource change;
+  `planned_values.root_module.child_modules` nested by module address; `provider_name` of the
+  built-in provider (4.3). The `configuration` section is T6's (4.4).
+
+### 4.6 State (T1)
+
+- **Rows.** `ResourceState::new` (`src/state/models.rs:37-60`) sets `module_path` from the
+  address, so every row it builds is right: apply (`src/executor/engine.rs:1304`),
+  `oxid import resource` (`src/main.rs:3062`) and `state recover` (`UnsavedObject::resource`,
+  `src/executor/journal.rs:116-139`). The errored-objects file needs no new field.
+- **tfstate import and sync.** `TfState::parse` refuses any resource with a `module`
+  (`src/state/models.rs:696-712`). It reads `module` instead: `instances()` (`:738`) prefixes the
+  address and the inserts bind `module_path` instead of `''` (`src/state/sqlite.rs:1063`, `:1157`;
+  `src/state/postgres.rs:1964`, `:2063`). Copies of `aws_s3_bucket.this` under `module.a` and
+  `module.b` become two rows. A provider recorded as `module.x.provider["…"]` is stored and
+  exported verbatim (T1); running it is T6's (4.4).
+- **tfstate export.** `TfState::export` refuses rows with a `module_path` (`:781-783`). It groups by
+  module, mode, type and name (`:834`) and writes `module` (`:890`). `export_tfstate`
+  (`src/main.rs:2348`) takes marks for full addresses (`Marks::config_of`).
+- **Lifting the refusals safely.** The import and export refusals are lifted in T1, while the
+  loader still refuses `module` blocks: imported module rows can be listed, shown, moved, removed
+  and exported, but a configuration with module blocks cannot be planned until T10. `oxid import
+  tfstate`, `oxid sync`, and `oxid init` in a directory with no configuration (it ignores the
+  missing configuration, `src/main.rs:897`, and imports at `:911-925`) reach the lifted path; with
+  a modular configuration `oxid init` still returns the loader's error (`:825`, `:896`) first. A
+  root-only
+  configuration planned against state with module rows plans their deletion, as OpenTofu does
+  for a removed module call; that needs a root-only configuration pointed at a modular project's
+  state, and plan shows every delete.
+- **`state mv`, `state rm`.** Both accept module addresses, and a module instance prefix
+  (`module.a` to `module.b`; `state rm module.a`) covers every row under it. Types must match.
+  A move derives the row's new `module_path`, `resource_name` and `index_key` from `to`. Both
+  lock every source and destination row, not only the two strings they lock today
+  (`src/main.rs:2608-2613`). A new `move_resources(ws, moves)` moves several rows in one transaction, so a
+  module move is all or nothing; `move_resource` (`src/state/sqlite.rs:611`,
+  `src/state/postgres.rs:1345`, trait `src/state/backend.rs:162`) keeps its signature and derives
+  `module_path` from `to` (`src/main.rs:2603-2650`; `parse_instance_address`, `:2923-2944`).
+- **`state list`.** `--filter module=PATH` exists (`src/main.rs:2548`) and now finds rows; it
+  matches `module_path` exactly (`src/state/sqlite.rs:284-285`), so nested children are not
+  included.
+
+### 4.7 Sources and installation (T8)
+
+`oxid init` (`src/main.rs:801`) installs modules before providers, since modules add provider
+requirements. It cannot load the whole tree first (remote children are not there yet), so the
+installer parses the root, installs its calls, then parses each installed child and installs its
+calls, recursively; only then does init load the tree as every other command does. `plan`, `apply`, `validate` and every other command never fetch: a missing or
+changed module fails with `module.x: not installed (or changed since oxid init); run oxid init`.
+`-upgrade` re-resolves versions and refs.
+
+**Source forms.**
+
+| Source | Handling |
+| --- | --- |
+| `./x`, `../x` | Local (4.1). Never installed. |
+| `[host/]namespace/name/system[//subdir]` | Registry, below. `version` applies only here. |
+| `git::https://…`, `git::ssh://…`, `git::git@host:org/repo.git`, `github.com/org/repo`, `git@github.com:org/repo.git`; `?ref=`, `?depth=`, `//subdir` | git, below. |
+| `https://….zip`, `.tar.gz`, `.tgz`, `?archive=zip|tar.gz`, `?checksum=sha256:<hex>`; `https://…` answering with `X-Terraform-Get` | https archive, below. |
+| `s3::`, `gcs::`, `hg::`, `bitbucket.org/` shorthand, `http://`, `git://`, `file::`, absolute paths, `sshkey=`, `.tar.bz2`/`.tar.xz` | Refused with the reason and a working alternative. |
+
+**Registry.**
+- Discovery: `GET https://<host>/.well-known/terraform.json`, field `modules.v1` (relative to the
+  host or absolute). Both registries answer `{"modules.v1":"/v1/modules/",…}` (checked
+  2026-12-15).
+- Versions: `GET <modules.v1><ns>/<name>/<system>/versions`; the constraint goes through
+  `select_version` (`src/provider/registry.rs:297`), with the installed version as `locked` only
+  while it still satisfies the constraint (unlike providers, `:351-360`, a changed constraint
+  reinstalls without `-upgrade`, as OpenTofu does), and never with `-upgrade`.
+- Download: `GET …/<version>/download`. registry.terraform.io answers `204` with
+  `X-Terraform-Get`; registry.opentofu.org answers `200` with `{"location": "…"}`. Both are
+  accepted. A relative location resolves against the download URL. The location then goes through
+  the same source parser and refusal table as a configured source, so a registry or an
+  `X-Terraform-Get` header cannot point at `file::`, an absolute path, `s3::`, `git://` or another
+  registry. Every target resolves to `git::https://github.com/…?ref=<sha>`. A registry-relative
+  `//subdir` is appended to the location's own.
+- **Default host: registry.opentofu.org**, as OpenTofu. Oxid's language is OpenTofu's, both
+  registries resolve the seven targets, kms 4.0.0, avm-utl-interfaces 0.10.0 and cloud-dns 7.2.0 to
+  the same ref (checked on 2026-12-15; for Azure only the case of the GitHub owner differs), and
+  OpenTofu's
+  registry has no terms restricting other tools. A source naming a host uses it. Correction to the
+  brief: the provider default is registry.terraform.io (`RegistryClient::default`,
+  `src/provider/registry.rs:117-118`); registry.opentofu.org is used only when
+  `.terraform.lock.hcl` pins a provider there alone (`ProviderManager::qualify`,
+  `src/provider/manager.rs:129-147`). Aligning the two defaults is outside this design.
+- **Private registries (in).** A bearer token for a host comes from, in this order:
+  `TF_TOKEN_<host>` (dots as `_`, hyphens as `__`); `credentials "<host>" { token = … }` in the CLI
+  configuration, found as OpenTofu finds it (`TF_CLI_CONFIG_FILE`, `TERRAFORM_CONFIG`,
+  `~/.tofurc`, `$XDG_CONFIG_HOME/opentofu/tofurc`, `~/.terraformrc`, plus `*.tfrc` and
+  `*.tfrc.json` in the CLI configuration directory); `credentials.tfrc.json` in that directory
+  (`~/.terraform.d/` or its XDG equivalent; written by `tofu login` / `terraform login`). The token
+  goes only to that host over https, never to a download location on another host, and never into
+  logs or errors. `credentials_helper` is out.
+
+**git.**
+- Shells out to `git`; no new dependency. Without `git` on `PATH`, init fails naming the module
+  and saying that registry modules resolve to git sources.
+- Install: `git init` a temporary directory; `git fetch --depth 1 -- <url> <ref>` (a branch, tag
+  or SHA; GitHub and GitLab serve a reachable SHA). If the server refuses a SHA, fetch every branch
+  and tag (`'+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'`) and resolve the SHA
+  locally. Peel with `git rev-parse FETCH_HEAD^{commit}`: a registry ref can be an annotated tag
+  object (registry.opentofu.org returns the tag object `57846988…` for hashicorp/dir/template
+  1.0.2, registry.terraform.io its commit `556bd649…`). Then `git checkout --detach <commit>`,
+  `git submodule update --init --recursive`, record the ref and the commit, remove `.git`, check
+  symlinks as for archives, and move into place.
+- Every command runs with `-c protocol.allow=never -c protocol.https.allow=always
+  -c protocol.ssh.allow=always -c protocol.file.allow=never -c protocol.ext.allow=never
+  -c protocol.git.allow=never` (the explicit denials win over a user's own
+  `protocol.file.allow=always`; all of them also cover submodules) and `GIT_TERMINAL_PROMPT=0`, so
+  `ext::` (runs commands), `file::`/local and plain `git://` transports fail. The URL comes after
+  `--`, and a host or path starting with `-` is refused before git runs; a ref must match
+  `^[A-Za-z0-9][A-Za-z0-9._/+@-]*$`. `GIT_SSH_COMMAND` defaults to `ssh -o BatchMode=yes` (a
+  user's own value is kept) so ssh never waits on a prompt. Each git command has a 10-minute
+  timeout, and a checkout over the archive caps below is refused. The user's credential helpers
+  and ssh agent still work for private repositories.
+
+**https archives.**
+- `reqwest`, as the provider downloader (`RegistryClient::fetch`, `src/provider/registry.rs:447`),
+  https only, redirects only to https. A plain https URL is first asked for `X-Terraform-Get`
+  (`?terraform-get=1`), as go-getter does; HTML meta tags are not read.
+- `checksum=sha256:<hex>` is verified before extraction.
+- Download cap 256 MiB; extraction caps of 1 GiB in total and 100,000 entries (archive bombs).
+- zip (the `zip` crate) and tar.gz (`flate2` and `tar`), already dependencies.
+- Every entry is checked before it is written: no absolute paths, drive prefixes, backslashes or
+  `..` components (zip-slip); no device files, FIFOs or hard links; no duplicate names, also
+  compared case-insensitively (macOS); a symlink only if it is relative and resolves inside the
+  package, and symlinks are created after every regular file, so none can redirect a later
+  entry. Modes are clamped to 0644/0755. Extraction goes to a
+  temporary directory beside the destination, then is renamed into place.
+  `extract_provider_archive` (`src/provider/registry.rs:868-906`) is flat-only by design and is
+  not reused.
+
+**Installed layout and pinning.**
+- Packages go under `.terraform/modules/` in the working directory, beside `.terraform.lock.hcl`
+  (which Oxid reads from there, `src/provider/cache.rs:80`), as Terraform keeps both in its data
+  directory; `Dir` values are relative to it, so run from the configuration directory they equal
+  OpenTofu's. The manifest is
+  `.terraform/modules/modules.json` in Terraform's format: `{"Modules":[{"Key":"vpc","Source":
+  "registry.opentofu.org/terraform-aws-modules/vpc/aws","Version":"6.9.0","Dir":
+  ".terraform/modules/vpc"}]}`, with keys as call names joined by `.` (`eks.kms`), the root as
+  `Key ""`/`Dir "."`, local children recorded with their relative `Dir`, and subdirectories
+  appended to `Dir`. Reasons: `path.module` then has the value OpenTofu gives it, so planned values
+  built from it match (section 10); modules that read the manifest work (Azure's telemetry reads
+  `${path.root}/.terraform/modules/modules.json`, `main.telemetry.tf:25-28`); `.terraform.lock.hcl`
+  is already shared with Terraform (`src/provider/lockfile.rs:7`).
+- Oxid's pins are its own: `modules.lock.json` in Oxid's working directory (`-w`, default `.oxid`,
+  `src/main.rs:67-69`; owner-only) records per key the source, the
+  selected version, the resolved location (git URL and commit, or archive URL and SHA-256) and the
+  `h1:` hash of the installed tree. Every command verifies each remote module's tree against it
+  before parsing. `package_h1` (`src/provider/registry.rs:684-704`) reads one flat directory and
+  refuses anything but regular files; beside it goes Oxid's own tree hash: `h1:` over relative
+  paths, with a symlink hashed as its target path (Go's `dirhash` has no symlinks).
+- A directory a different tool installed (in `modules.json`, not in Oxid's lock) is not trusted:
+  `oxid init` fetches the source and adopts the directory if the hashes agree, else replaces it.
+  It only ever writes or removes `.terraform/modules/<key>` paths it derives from call keys, never
+  a `Dir` read from the file. `resolve_source` also derives every path, from the call key for a
+  remote module and from the source for a local one, and reads `modules.json` only to check that
+  a key is installed for the same source and version.
+- `modules.json` records registry sources with the host Oxid used (registry.opentofu.org by
+  default), as OpenTofu does; Terraform, which writes registry.terraform.io, then asks for
+  `terraform init`, exactly as it does after `tofu init` today. No state or infrastructure is
+  affected.
+- No global download cache: init downloads what it has not pinned.
+
+**Out: `s3::` and `gcs::` sources.** The product owner's list is local, registry, git and https;
+neither appears in the target modules; `gcs::` needs a new SDK; `s3::` would tie module installs to
+the `s3-backend` feature (on by default, but optional). The error names the alternatives: a registry, git, or a
+pre-signed https archive URL.
+
+### 4.8 Dynamically typed attributes (T9)
+
+cty's msgpack form of a `DynamicPseudoType` value is a two-element array of the JSON type and the
+value; Oxid encodes JSON as plain msgpack (`json_to_msgpack`, `src/provider/protocol.rs:1413`).
+Encode and decode attributes whose schema type is `"dynamic"` in that form, using the schema that
+`build_full_resource_config` already has. T9 first confirms from the azapi schema which attributes
+are dynamic (in azapi 2.x `body`, `output`, `sensitive_body` and
+`replace_triggers_external_values` are expected to be; `headers` is `map(string)`); if none are,
+T9 reduces to a regression test.
+
+## 5. Scope decisions
+
+| Edge | Decision | Why |
+| --- | --- | --- |
+| Local, registry, git, https sources | In | Product owner. |
+| `s3::`, `gcs::`, `hg::`, Bitbucket shorthand, `git://`, `http://`, `file::` | Out, refused with an alternative | 4.7. |
+| Default module registry | registry.opentofu.org | 4.7. |
+| Private registry credentials | In: `TF_TOKEN_*`, CLI config `credentials` blocks, `credentials.tfrc.json`; helpers out | Needed for private registries, little code. |
+| `.terraform/modules` and `modules.json` | Same layout and format as Terraform; pins in Oxid's `modules.lock.json` (`.oxid/` by default) | 4.7. |
+| `moved`, `removed`, including cross-type moves through `MoveResourceState` | In | Used by eks, iam, Azure and google; Azure moves across types. |
+| `provider` blocks in children | In, with OpenTofu's restrictions | Legacy, but OpenTofu runs them. |
+| `-target=module.x` | In | Operators rely on it. |
+| `dynamic`, data `count`/`for_each`, pre/postconditions, `replace_triggered_by`, nested `ignore_changes`, template directives, argument expansion, `terraform_data`, `provider_meta` | In | Used by the target modules (argument expansion by null-label). |
+| All 71 missing functions | In, P1 to P3 | "No partial support"; most are small. |
+| `check`, `import` blocks, `terraform_remote_state`, `ephemeral` | Out, still refused | Used by none of the targets; separate features. |
+| Provider-defined functions (`provider::`) | Out, "unknown function" | Only in the Azure module's tests. |
+| Data source read at plan when it depends on an unchanged managed resource | Out; such an expansion errors | 4.3. |
+| YAML modules, override files | Out, refused | Unchanged. |
+| `provider_meta` values | Accepted, not sent | 4.1. |
+
+## 6. Fail-closed rules
+
+Each case errors with the feature and the module address (`module.net: dynamic block "x": labels
+are not supported`):
+
+- anything section 5 marks out, in a call or in a child;
+- an undeclared or missing input, an undeclared output, an unknown `count`/`for_each` after the
+  data-source pass;
+- a cycle between modules or nesting deeper than 64;
+- a local path leaving a remote package; a refused source form; a module not installed, or whose
+  tree no longer matches its pin;
+- `count`, `for_each` or `depends_on` on a call whose subtree has `provider` blocks; an alias in
+  `configuration_aliases` that the caller does not pass;
+- invalid `moved`/`removed` blocks (4.4); a cross-type move the provider cannot do;
+- a root orphan that looks like a row imported at a root address by an earlier oxid (4.4).
+
+## 7. Data-loss safety
+
+- **Moves are explicit.** Moving `aws_s3_bucket.b` into `module.s3` without a `moved` block plans
+  a destroy and a create and shows them that way, with the possible-move warning.
+- **Existing state** needs no migration: root rows keep `module_path = ""`. Every release up to
+  v0.5.1 imported module resources at root addresses, where copies collapsed into one row; the
+  refusal (`src/state/models.rs:696-712`, commit 53ecaa0) is in the unreleased changes
+  (`CHANGELOG.md:35`). Those rows cannot be repaired; the user re-imports into a new workspace
+  (`oxid workspace new`, then `oxid import tfstate`). The CHANGELOG says so, and plan refuses to
+  delete a root row that looks like one (4.4, Orphans) rather than only warning.
+- **Atomic module moves** (4.6).
+- **Installed modules are pinned** by hash, and no command loads a remote module whose tree no
+  longer matches its pin (4.7).
+
+## 8. Tracks
+
+One heavy build at a time, so the tracks run one after another in this order. Each track lands on
+`main` with its tests and the gates of AGENTS.md (`cargo fmt`, `cargo clippy --all-targets
+--all-features -- -D warnings`, `cargo test --all-features`, the Postgres tests with
+`OXID_TEST_PG_URL`), with the loader still refusing modules. So that CLI-level tests (saved plans,
+`-target`, installed-tree checks) run before T10, T2 adds a debug-build-only switch in the style
+of `OXID_TEST_FAULT` (`crate::executor::test_fault`): `OXID_TEST_FAULT=allow-modules:load` (it
+matches `kind:target` pairs, `src/executor/mod.rs:15-24`) makes `load_workspace` skip the
+refusal. Release builds ignore it; T10 deletes it.
+
+Constructs that also work at the root keep failing closed until they are executed: T2 parses
+`dynamic`, template directives, argument expansion, `moved`, `removed`, pre- and postconditions,
+`replace_triggered_by` and nested `ignore_changes` paths, but refuses each at load, as today; T4
+lifts the refusals of the first three and T6 of the rest. Otherwise `main` would, between T2 and
+T6, ignore a root `moved` block (and plan a destroy and create), skip preconditions, and overwrite
+a nested `ignore_changes` field (`apply_ignore_changes`, `src/executor/engine.rs:4248`, matches
+top-level keys only).
+
+| Track | Owns | After | Size |
+| --- | --- | --- | --- |
+| T1 State addresses | new `src/config/address.rs`, `src/config/mod.rs`, `src/state/models.rs`, `src/state/sqlite.rs`, `src/state/postgres.rs`, `src/state/backend.rs`, `src/main.rs` (state commands, `export_tfstate`, `parse_instance_address`), new `tests/state_modules_test.rs`; `tests/state_backend_test.rs` (`check_tfstate_refusals`, :216-257); `tests/common/mod.rs` and `tests/state_export_test.rs` (moves `plans_no_changes`, :188, into `tests/common/` to reuse it) | — | 4 d |
+| T2 Config tree and syntax | `src/config/mod.rs`, new `src/config/module_source.rs` (local paths only), `src/hcl/parser.rs`, `src/hcl/mod.rs`, `src/hcl/json_parser.rs`, `src/config/types.rs`, `src/config/loader.rs` (`load_workspace` keeps the refusal; a public `load_tree` without it, and the `allow-modules` test switch), `src/config/yaml_converter.rs` (the `ModuleRef` literal, :31); match arms for the new `Expression` and `TemplatePart` variants wherever a `match` must be exhaustive (`src/executor/eval.rs`, `src/executor/marks.rs`, `src/dag/resource_graph.rs`, `src/dag/validation.rs`), which refuse them until T4 or walk them for references; `tests/eval_test.rs` (the refusal tests at :42-51, :63, :103 and :706 now check the load-time refusals, and the `LifecycleConfig` literal at :522); `tests/tf_json_test.rs` (the `provider_meta` refusal at :679-684, now accepted); new `tests/modules_config_test.rs`, `tests/fixtures/modules/config/**` | T1 | 6 d |
+| T3 Functions | new `src/executor/functions.rs`, `src/executor/mod.rs`, `Cargo.toml`, `Cargo.lock`; in `src/executor/eval.rs` the `BUILTINS` list, the fallback in `builtin()` and the CIDR code it moves out; `tests/fixture_eval_test.rs` (expects `md5()` to be unknown, :51-52); new `tests/functions_test.rs` | T2 | 6 d |
+| T4 Module evaluation | `src/executor/eval.rs`, `src/executor/marks.rs`, `src/executor/unknown.rs`, `src/main.rs` (the one `Marks::config_of` call, :2475), the load-time refusals of `dynamic`, directives and argument expansion in `src/config/loader.rs`, new `tests/modules_eval_test.rs` | T2, T3 | 6 d |
+| T5 Graph and expansion | `src/dag/resource_graph.rs` (keeping the old entry points as wrappers), `src/dag/validation.rs`, the `DagNode` literal in `add_orphans` (`src/executor/engine.rs:4101`), new `tests/modules_graph_test.rs` | T4 | 5 d |
+| T6 Engine | `src/executor/engine.rs`, `src/executor/mod.rs`, new `src/executor/builtin_provider.rs`, `src/provider/manager.rs`, `src/provider/protocol.rs` (the `MoveResourceState` call), `src/state/models.rs` (`tfstate_provider` and `provider_instance` for the built-in provider), the `Forget` arms in `src/output/formatter.rs` (:166-174, :176-183, :746-750), the remaining load-time refusals in `src/config/loader.rs`, `src/main.rs` (plan, apply, destroy, graph, drift, blast-radius, `import resource`, `store_outputs`, `config_digest`, `configured_providers`), new `tests/modules_engine_test.rs`, `tests/fixtures/modules/engine/**` | T1, T5 | 9 d |
+| T7 Plan output | `src/output/formatter.rs`, new `tests/modules_plan_json_test.rs` | T6 | 2 d |
+| T8 Installer | `src/config/mod.rs`, `src/config/module_source.rs` (every source form), new `src/config/module_install.rs` (registry, git, https, extraction, manifest, pins, credentials), `src/provider/registry.rs` (recursive `h1`, `fetch` made crate-visible), `src/main.rs` (`cmd_init`), new `tests/module_install_test.rs` | T2 | 6 d |
+| T9 Dynamic types | `src/provider/protocol.rs`, `coerce_value_to_cty_type` in `src/executor/engine.rs` (:3528-3637), new `tests/dynamic_type_test.rs` | T6 | 2 d |
+| T10 Integration | `src/config/loader.rs` (lift the refusal, keep one for YAML modules, delete the test switch), `tests/cli_regressions_test.rs` (`module_blocks_are_refused`, :96, becomes a passing module run), `tests/tf_json_test.rs` (`module_blocks_fail_at_load`, :606-612), `tests/fixture_eval_test.rs` (expects the module refusal, :51, for `tests/fixtures/tf-json/modules/cdk.tf.json`, whose `./modules/app`, `./modules/network` and registry `hashicorp/dir/template` are absent: the expectation becomes the missing-module error; the test also loads every `tests/e2e/*` directory, so `08-modules` must evaluate there), `tests/e2e_test.rs` (runs the numbered `tests/e2e/NN-*` directories, :70, :205), `CHANGELOG.md`, `README.md`, `docs/commands.md`, new `tests/e2e/08-modules/`, `tests/e2e/modules_compat.sh`, `tests/e2e/provider_matrix.sh` (a new named `modules` case, since it runs named cases, :29), `tests/fixtures/modules/compat/**` | all | 5 d |
+
+About 51 engineer-days. Shared files fix the order: `src/main.rs` (T1, T6, T8, T10),
+`src/config/mod.rs` (T1, T2, T8), `src/config/module_source.rs` (T2, T8), `src/executor/eval.rs`
+(T2, T3, T4), `src/executor/mod.rs` (T3, T6), `src/executor/engine.rs` (T6, T9),
+`src/provider/protocol.rs` (T6, T9), `src/config/loader.rs` (T2, T4, T6, T10), `src/main.rs` also T4,
+`src/output/formatter.rs` (T6, T7), `src/state/models.rs` (T1, T6),
+`tests/fixture_eval_test.rs` (T3, T10). No two tracks can run in parallel without merging one
+into the other.
+
+### Regression tests per track
+
+- **T1:** import and sync of a tfstate with `module.a.x`, `module.b.x`, `module.a[0].x`,
+  `module.a["k"].module.b.x` and data sources in modules: one row each, `module_path` set, both
+  backends; sync removes a module row missing from the file; export round-trips those rows and
+  `tofu plan` on the exported state shows no changes (`plans_no_changes`, moved to `tests/common/`);
+ a `module.x.provider["…"]` provider string is stored and exported verbatim; `state mv` root to module, module to root,
+  instance to instance, `module.a` to `module.b` (all rows, one transaction; a fault injected in
+  the middle leaves every row where it was); `state list --filter module=`; `state recover` of a
+  module row; the deposed and version refusals still hold.
+- **T2:** each construct in 4.1 parses in HCL and tf.json, and each refusal in section 6 that
+  is syntactic; nested local modules and a cycle; `../` leaving a package root; tfvars read by the
+  root only; strip markers on interpolations; argument expansion; the module-block refusal still
+  holds through `load_workspace`, and the new variants are refused where T4 has not landed.
+- **T3:** each function (except `templatefile`, `templatestring`, `issensitive`) against values captured from `tofu console` for the same inputs
+  (committed as a table, so the test does not need tofu), including errors, unknown arguments
+  (an unknown result) and `core::` names; IPv6 CIDR cases.
+- **T4:** inputs with defaults, `nullable = false` with null, `optional()` defaults, type
+  conversion with unknowns, validation known at plan and deferred to apply; outputs by
+  index, key, splat and as an object; `path.module`; marks through inputs and outputs;
+  templates with every directive and strip marker; `templatefile` relative to `path.module`;
+  argument expansion; `issensitive`; `FnEnv` reaches the functions.
+- **T5:** expansion of nested `count`/`for_each` modules; data `count`/`for_each`; an expansion
+  that waits for a data source; edges through inputs and outputs; `depends_on` both ways; provider
+  resolution (default, passed alias, child block, missing alias); `terraform_data` resolves to the
+  built-in provider; a module whose subtree has a `provider` block refuses `count`; a 53-call
+  fixture shaped like security-group builds in a bounded time; the old entry points still give
+  today's graphs.
+- **T6:** with null, random, local and time providers: plan, apply, re-plan with no changes,
+  destroy of nested modules; `moved` (resource into a module, `module.x` to `module.x[0]`, inside a
+  child, explicit over implied, `to` already in state, a cross-type move with `from` absent and
+  with `from` present against a fake provider with and without `MoveResourceState`) and
+  `removed`; the root-orphan refusal; pre- and postconditions; `replace_triggered_by` with `terraform_data`;
+  nested `ignore_changes`; orphans in a removed module; `-target=module.x` and
+  `-target=module.x[0]`; the possible-move warning; a saved plan refused before any change after a
+  child module file, or a file read by `file()`, changes; apply expands the instances plan
+  expanded; `configuration.module_calls` in plan JSON; `moved`/`removed` addresses add no provider
+  to install; the `removed` default without `lifecycle` matches `tofu plan`; the built-in
+provider's refusal is replaced by `terraform_data` working at the root; a child-configured
+provider runs and its address round-trips through export; the files read by functions during
+plan are saved and checked. CLI cases run with `OXID_TEST_FAULT=allow-modules:load`.
+- **T7:** golden plan JSON for a nested fixture, compared with `tofu show -json` output captured
+  for it and committed; the human plan's headers.
+- **T8:** against a local https test server and local git repositories: registry discovery with
+  absolute and relative `modules.v1`, `204` and `200` downloads, relative locations, subdirs,
+  version selection, pins, `-upgrade`; tokens sent only to the registry host; every refused source
+  form, also when a registry location or `X-Terraform-Get` returns it; `ext::`, `file::` and
+  `git://` refused, also through a submodule and with `protocol.file.allow=always` in the user's
+  git config; a ref starting with `-`; an annotated-tag ref peeled to its commit; a SHA fetched by
+  the fallback; a changed `version` constraint reinstalls without `-upgrade`; an escaping symlink
+  in a git checkout;
+  zip-slip, absolute paths, escaping symlinks, hard links, device entries, a bomb over the caps;
+  a modified installed tree refused by plan; `git` missing from `PATH`.
+- **T9:** round-trip of dynamic values through the msgpack codec; a fake provider schema with a
+  dynamic attribute.
+- **T10:** sections 9 and 10; the full gate set including `tests/e2e/provider_matrix.sh` and
+  `bench/run.sh 1000 oxid terraform tofu` with no regression for configurations without modules.
+
+## 9. Interface contracts
+
+- **T1:** `config::address::Address { module: String, mode: Mode, type_: String, name: String,
+  key: Option<Key> }` with `parse`, `Display`, `module_of(&str)`, and
+  `ModuleInstance::parse("module.a[0].module.b")`. `StateBackend::move_resources(ws, &[Move])`
+  where `Move { from, to, expected_version }`, one transaction, the `StaleResource` errors of
+  `move_resource`; the moved row's `module_path`, `resource_name` and `index_key` derive from `to`.
+- **T2 to T4, T5:** `ModuleRef` (`src/config/types.rs:197-205`) gains `count`, `for_each`
+  (`Option<Expression>`), `dir: PathBuf` and `child: Option<Box<WorkspaceConfig>>`; its
+  `variables` are the inputs. `WorkspaceConfig` gains `moved`, `removed`, `provider_meta` (parsed,
+  unused). `LifecycleConfig` gains `preconditions`, `postconditions` (`Vec<ValidationRule>`),
+  `replace_triggered_by: Vec<Expression>` (replacing the unused `Vec<String>`); `ignore_changes`
+  stays `Vec<String>` and now holds paths as written (`scaling_config[0].desired_size`), which T6
+  parses. `Expression::DynamicBlocks { for_each, iterator, content }`; `TemplatePart::{If, For}`
+  and a `strip` flag on interpolations; `Expression::FunctionCall` gains `expand_last: bool`. `load_tree(path)` loads the whole tree and `load_workspace` calls it (refusing modules until T10); children load through
+  `resolve_source(source, version, caller_dir, manifest) -> Result<PathBuf>`, in `src/config/module_source.rs`, which T2 creates
+  for local paths and T8 extends.
+- **T3 to T4:** `functions::call(name, &[Json], &FnEnv) -> Result<Json>` where `FnEnv` holds the
+  plan timestamp, the phase (plan or apply) and a log of files read; `functions::is_function(name)`.
+- **T4 to T5, T6:** `ConfigScopes::new(root: &WorkspaceConfig)`, one configuration scope per
+  module path; `EvalScope::instance(config_scope, caller: Arc<EvalScope>, key: Option<ResourceIndex>)`,
+  which T5's builder calls as it expands each call (instance keys can wait on data sources);
+  nodes keep their instance scope; `EvalContext` keeps one
+  `resource_states` map keyed by full address.
+- **T5 to T6:** `DagNode::{Resource, DataSource}` gain `module: String`; a new builder (the old
+  `build_resource_dag`, `build_destroy_dag` and `statically_empty` stay as wrappers until T6 moves
+  their callers) takes an `Expansion` input: either the data source
+  values known so far (`HashMap<String, Json>`, plan and apply) or the stored rows (every other
+  caller, 4.3). With data values, it also returns the expansions still waiting
+  and the data sources they wait for.
+- **T8 to T2:** `resolve_source` reads `.terraform/modules/modules.json` and Oxid's
+  `modules.lock.json` and never fetches; `module_install::install(root, upgrade)` parses the root,
+  installs, and parses each installed child in turn (4.7); it is called
+  by `cmd_init` only.
+
+## 10. Compatibility test plan
+
+`tests/e2e/modules_compat.sh` (T10). Each case is a directory with a `main.tf` that calls one
+module at its pinned version. For each case, in two copies of the directory:
+
+1. `tofu init && tofu plan -out p && tofu show -json p > tofu.json` (OpenTofu 1.11.5 is on
+   `PATH` locally and in CI, `.github/workflows/ci.yml:122-125`; the local `terraform` is 1.5.7,
+   which the Azure module's `required_version = ">= 1.9, < 2.0"` refuses, so Terraform is a
+   secondary check where the module allows it);
+2. `oxid init && oxid plan --json > oxid.json`;
+3. compare with `jq`, after sorting by address: `resource_changes[]` `address`,
+   `module_address`, `mode`, `type`, `name`, `index`, `change.actions`, and `change.after` with the
+   `after_unknown` paths removed; `output_changes` known values; `provider_name` compared without
+   its host (Oxid writes registry.terraform.io, `src/output/formatter.rs:803-811`);
+4. compare the two `.terraform/modules/modules.json` files (`Key`, `Source`, `Version`, `Dir`).
+
+Cases and where they can run (nothing here was run while writing this design):
+
+| Case | Plan | Apply, re-plan, destroy |
+| --- | --- | --- |
+| cloudposse/label/null 0.25.0, hashicorp/dir/template 1.0.2 (pure computation, null and local only) | offline, in CI | offline, in CI |
+| Local fixtures with null, random, local, time and `terraform_data` covering section 2.1 | offline, in CI | offline, in CI |
+| vpc 6.9.0, default inputs (no data sources) | offline with fake AWS credentials and the provider's `skip_*` settings | LocalStack (EC2) |
+| security-group 6.0.0 and `//modules/http-80` | offline, `vpc_id` given as a string | LocalStack (EC2) |
+| iam-user 6.12.0 | offline (only `aws_iam_policy_document`, computed by the provider) | LocalStack (IAM) |
+| iam-role 6.12.0, s3-bucket 5.18.0 | LocalStack (`aws_caller_identity` calls STS) | LocalStack (IAM, S3) |
+| vpc with `azs` from `data.aws_availability_zones` (the data-source expansion) | LocalStack | LocalStack |
+| google network 18.4.0 | expected offline with a fake `access_token` (creates do not call the API); real GCP if not | real GCP |
+| Azure vnet 0.23.0 with `enable_telemetry = false` | real Azure, unless azapi plans offline (to confirm in T10) | real Azure |
+| eks 21.30.2 (stretch) | LocalStack for plan | real AWS (EKS is not in LocalStack's free edition) |
+
+"Offline" means no cloud API: `tofu init` and `oxid init` still download modules and providers
+from the registries and GitHub, so the CI job caches provider downloads (as `E2E_PROVIDER_CACHE`
+does in `provider_matrix.sh`) and retries a failed init once. The CI job runs the
+offline cases. LocalStack and cloud cases are opt-in, like `E2E_LOCALSTACK=1`,
+`E2E_AWS=1` and `E2E_GCP=1` in `tests/e2e/provider_matrix.sh`, plus `E2E_AZURE=1`.
+
+`tests/e2e/08-modules/` (run by `tests/e2e_test.rs`, and by `provider_matrix.sh` as its named
+`modules` case) applies a nested local-provider fixture,
+re-plans expecting no changes and destroys.
+
+## 11. Complexity tracking
+
+| Complexity | Why it is needed | Simpler alternative rejected because |
+| --- | --- | --- |
+| Data sources read before expansion (4.3) | vpc's own examples size `count` from `data.aws_availability_zones` | Expanding before any read, as today, refuses that configuration |
+| Scope tree instead of flattening | Inputs, `count.index` and `each` differ per module instance | Rewriting expressions into the root loses per-instance scoping and error locations |
+| Installing into `.terraform/modules` plus Oxid's own pins | `path.module` values and manifest readers must match OpenTofu; Terraform keeps no module hashes | `.oxid/modules` changes planned values built from `path.module` |
+| `MoveResourceState` client | The Azure module moves between resource types | Refusing cross-type moves breaks upgrades of that module's existing users |
+| An in-process `terraform_data` provider | Azure and avm-utl-interfaces use it; there is no plugin to download | None |
+| 71 functions, P3 included | The product owner asked for no partial support | Only P1 would leave common root configurations failing; P3 is about 1 day and lands last in T3 |
+| One release of about 51 days with no smaller viable slice (constitution I) | The product owner's decision: a release that runs only some modules is not shipped | Phase 1 local-only modules, as the earlier draft planned: registry modules are what users run |
+
+## 12. Out of scope
+
+Everything section 5 marks out, plus: storing module outputs in `resource_outputs` (OpenTofu keeps
+only root outputs in state); a shared download cache across projects; sending `provider_meta`
+values.
+
+## 13. Risks
+
+- **The engine track is large** (9 d). If it slips, split moves and removed blocks into their own
+  track after T6.
+- **Data-source expansion** changes when apply builds its graph; the regression test that apply
+  expands the plan's instances guards it.
+- **Evaluation cost** in deep module trees (4.2).
+- **azapi** behavior is unconfirmed until T9 reads its schema.
