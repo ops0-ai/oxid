@@ -110,6 +110,11 @@ resource "random_id" "a" {{
 resource "null_resource" "user" {{
   triggers = {{ a = random_id.a.id }}
 }}
+# Unrelated and slow: the old object does not wait for it.
+resource "time_sleep" "slow" {{
+  create_duration = "3s"
+  triggers        = {{ k = var.k }}
+}}
 "#
     ));
     ok(oxid(dir.path(), &["init"]));
@@ -119,8 +124,13 @@ resource "null_resource" "user" {{
         &["apply", "--auto-approve"],
         &[("TF_VAR_k", "two")],
     ));
+    let history = replace_history(dir.path());
+    let ours: Vec<&String> = history
+        .iter()
+        .filter(|h| !h.contains("time_sleep"))
+        .collect();
     assert_eq!(
-        replace_history(dir.path()),
+        ours,
         [
             "replace-create random_id.a",
             "replace-destroy null_resource.user",
@@ -128,6 +138,11 @@ resource "null_resource" "user" {{
             "replace-destroy random_id.a",
         ],
         "{out}"
+    );
+    let at = |h: &str| history.iter().position(|x| x == h).unwrap();
+    assert!(
+        at("replace-destroy random_id.a") < at("replace-create time_sleep.slow"),
+        "{history:?}"
     );
     assert!(
         out.contains("random_id.a (deposed object): Destroying..."),

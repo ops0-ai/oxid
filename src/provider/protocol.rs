@@ -39,7 +39,9 @@ const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// not used: it fires when the spawning thread exits, and macOS has none. Killed with the
 /// connection on a normal stop.
 // shortcut: if the pid is reused as a new process group in the instant between oxid's
-// exit and the shell's kill, that group is killed; pids are not reused that fast.
+// exit and the shell's kill, that group is killed; pids are not reused that fast. And where
+// pipes are not created close-on-exec atomically (macOS), a provider spawned at that instant
+// can hold another watchdog's pipe open, which delays that watchdog until it dies too.
 #[cfg(unix)]
 fn spawn_watchdog(pgid: u32) -> Option<Child> {
     Command::new("/bin/sh")
@@ -263,7 +265,8 @@ pub fn apply_deadline(
         (_, true) => "delete",
         _ => "update",
     };
-    // A single nested block: an object (a list of one in some encodings).
+    // A single nested block: an object (a list of one in some encodings). An orphan's delete
+    // has no configuration, so no value: the default (Terraform reads it from private data).
     let timeouts = match config.get("timeouts") {
         Some(serde_json::Value::Array(a)) => a.first(),
         t => t,
@@ -1148,6 +1151,12 @@ impl ProviderConnection {
         // The watchdog first: once the provider is reaped its pid may be reused.
         if let Some(mut watchdog) = self.watchdog.take() {
             let _ = watchdog.kill().await;
+        }
+        // Its whole group (what it started too), then reap it.
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // SAFETY: kill(2) on the group our unreaped child leads.
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
         }
         let _ = self.child.kill().await;
         Ok(())

@@ -366,8 +366,11 @@ impl ResourceEngine {
         // A destroy plan refreshes what destroy removes, as destroy does: objects gone outside
         // oxid drop out, the rest are planned from their current state.
         let mut refreshed = Refreshed::new();
+        let to_destroy = match destroy {
+            true => destroy_addresses(workspace, targets, &managed_addresses(&rows))?,
+            false => Vec::new(),
+        };
         if destroy && refresh {
-            let to_destroy = destroy_addresses(workspace, targets, &managed_addresses(&rows))?;
             refreshed = self
                 .refresh_for_destroy(workspace, &rows, &to_destroy)
                 .await?;
@@ -393,10 +396,10 @@ impl ResourceEngine {
                         .collect(),
                 ),
         );
-        if destroy {
-            let to_destroy = destroy_addresses(workspace, targets, &managed_addresses(&rows))?;
-            check_destroy_prevent_destroy(&graph, &to_destroy.into_iter().collect())?;
-        }
+        // As destroy refuses: those gone outside oxid are only forgotten.
+        let in_state = managed_addresses(&rows);
+        let to_destroy = to_destroy.into_iter().filter(|a| in_state.contains(a));
+        check_destroy_prevent_destroy(&graph, &to_destroy.collect())?;
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
         check_orphans_prevent_destroy(workspace, &orphans)?;
@@ -947,8 +950,6 @@ impl ResourceEngine {
                 .collect(),
         );
 
-        // Clone for the walker (closure captures the original)
-        let changed_for_walker = Arc::clone(&changed_addresses);
         // Attributes the plan masks in the new state, saved with it (`state show` and later
         // plans mask them, also once their configuration is gone).
         let plan_sensitive: Arc<HashMap<String, Vec<String>>> = Arc::new(
@@ -994,10 +995,31 @@ impl ResourceEngine {
         );
 
         let run_writer = writer.clone();
-        let deposed_objects: Arc<std::sync::Mutex<Vec<Deposed>>> = Arc::default();
+        // The old objects of create_before_destroy replacements, destroyed in the walk.
+        let deposed_nodes = Arc::new(add_deposed(&mut graph, &node_map, plan)?);
+        let mut shown = (*changed_addresses).clone();
+        for &dx in deposed_nodes.keys() {
+            let delete = ResourceAction::Delete.to_string();
+            shown.insert(graph[dx].address().to_string(), delete);
+        }
+        let changed_for_walker = Arc::new(shown);
+        // Registered by each replacement for its old-object node.
+        let deposed_objects: Arc<std::sync::Mutex<HashMap<String, Deposed>>> = Arc::default();
+        let destroyed_old: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
+        let deposed_executor = deposed_executor(
+            Arc::clone(&pm),
+            writer.clone(),
+            Arc::clone(&deposed_nodes),
+            Arc::clone(&deposed_objects),
+            Arc::clone(&destroyed_old),
+        );
         let deposed_list = Arc::clone(&deposed_objects);
+        let deposed_of = Arc::clone(&deposed_nodes);
         // Create the node executor closure
         let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
+            if deposed_of.contains_key(&idx) {
+                return deposed_executor(idx, node);
+            }
             if orphan_set.contains(node.address()) {
                 return orphan_executor(idx, node);
             }
@@ -1496,19 +1518,20 @@ impl ResourceEngine {
                             writer.forget(address).await;
                         }
 
-                        // create_before_destroy: the replacement is saved; the old object is
-                        // destroyed after the walk, once what depends on it has moved off it.
+                        // create_before_destroy: the replacement is saved; its old-object node
+                        // destroys the old one once what depends on it has moved off it.
                         if let Some(old) = destroy_after {
-                            lock(&deposed).push(Deposed {
-                                idx,
-                                address: address.clone(),
-                                provider_source: provider_source.clone(),
-                                resource_type: resource_type.clone(),
-                                old,
-                                private: prior_private.to_vec(),
-                                config: config_json.clone(),
-                                marks: marks.clone(),
-                            });
+                            lock(&deposed).insert(
+                                address.clone(),
+                                Deposed {
+                                    provider_source: provider_source.clone(),
+                                    resource_type: resource_type.clone(),
+                                    old,
+                                    private: prior_private.to_vec(),
+                                    config: config_json.clone(),
+                                    marks: marks.clone(),
+                                },
+                            );
                         }
 
                         // Saved first so the object is tracked; an unknown here is a provider bug
@@ -1584,9 +1607,18 @@ impl ResourceEngine {
                 Some(changed_for_walker),
             )
             .await?;
-        let deposed = std::mem::take(&mut *lock(&deposed_objects));
-        self.destroy_deposed(&graph, &mut results, deposed, &run_writer)
-            .await;
+        let (deposed, destroyed_old) = (
+            std::mem::take(&mut *lock(&deposed_objects)),
+            std::mem::take(&mut *lock(&destroyed_old)),
+        );
+        let kept = keep_deposed(
+            &mut results,
+            &deposed_nodes,
+            &deposed,
+            &destroyed_old,
+            &run_writer,
+        )
+        .await;
         let elapsed_secs = start.elapsed().as_secs();
 
         let failed = results
@@ -1610,7 +1642,7 @@ impl ResourceEngine {
                 Some(ResourceAction::Create) => added += 1,
                 Some(ResourceAction::Replace) => {
                     added += 1;
-                    destroyed += 1;
+                    destroyed += usize::from(!kept.contains(&r.address));
                 }
                 Some(ResourceAction::Update) => changed += 1,
                 Some(ResourceAction::Delete) => destroyed += 1,
@@ -2091,175 +2123,6 @@ impl ResourceEngine {
         Ok(())
     }
 
-    /// Destroy the old objects of create_before_destroy replacements once the walk is done,
-    /// the old objects of dependents before those of their dependencies, as Terraform orders
-    /// them (create new, update dependents, destroy old). An old object is kept when its
-    /// replacement or anything depending on it was not applied (it may still be in use), when
-    /// a dependent's old object was kept, or when the run is stopping: it is recorded in
-    /// history as `deposed` (its `replace-destroy` journal row makes the next plan report it),
-    /// and its node's result fails.
-    async fn destroy_deposed(
-        &self,
-        graph: &resource_graph::ResourceGraph,
-        results: &mut [NodeResult],
-        deposed: Vec<Deposed>,
-        writer: &StateWriter,
-    ) {
-        if deposed.is_empty() {
-            return;
-        }
-        let not_applied: HashSet<NodeIndex> = results
-            .iter()
-            .filter(|r| r.status != NodeStatus::Succeeded)
-            .map(|r| r.node_index)
-            .collect();
-        // The order graph: one node per old object, an edge from a dependent's to its
-        // dependency's (destroyed first).
-        let mut order = resource_graph::ResourceGraph::new();
-        let mut at = HashMap::new();
-        for d in &deposed {
-            let mut node = graph[d.idx].clone();
-            if let DagNode::Resource { address, .. } = &mut node {
-                *address = deposed_label(&d.address);
-            }
-            at.insert(d.idx, order.add_node(node));
-        }
-        let mut walked = HashSet::new();
-        let mut kept: HashMap<NodeIndex, String> = HashMap::new();
-        for d in &deposed {
-            let mut downstream = HashSet::new();
-            collect_reachable(graph, d.idx, petgraph::Direction::Outgoing, &mut downstream);
-            // Upstream of a kept one is kept too: its downstream holds the same failure.
-            if downstream.iter().any(|i| not_applied.contains(i)) {
-                kept.insert(
-                    d.idx,
-                    "it or something that depends on it was not applied".into(),
-                );
-                continue;
-            }
-            walked.insert(at[&d.idx]);
-            for i in downstream.iter().filter(|i| **i != d.idx) {
-                if let Some(&o) = at.get(i) {
-                    order.add_edge(
-                        o,
-                        at[&d.idx],
-                        crate::dag::resource_graph::DependencyEdge::Implicit,
-                    );
-                }
-            }
-        }
-
-        let by_label: Arc<HashMap<String, Deposed>> = Arc::new(
-            deposed
-                .into_iter()
-                .map(|d| (deposed_label(&d.address), d))
-                .collect(),
-        );
-        // Old objects the provider destroyed (whether or not that was then saved).
-        let destroyed: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
-        let (pm, w, objects, gone) = (
-            Arc::clone(&self.provider_manager),
-            writer.clone(),
-            Arc::clone(&by_label),
-            Arc::clone(&destroyed),
-        );
-        let executor: NodeExecutor = Box::new(move |_, node: DagNode| {
-            let (pm, writer, objects) = (Arc::clone(&pm), w.clone(), Arc::clone(&objects));
-            let gone = Arc::clone(&gone);
-            Box::pin(async move {
-                let d = &objects[node.address()];
-                destroy_instance(
-                    &pm,
-                    &writer,
-                    &d.address,
-                    "replace-destroy",
-                    &d.provider_source,
-                    &d.resource_type,
-                    &d.old,
-                    &d.private,
-                    &d.config,
-                )
-                .await?;
-                lock(&gone).insert(node.address().to_string());
-                info!(address = %d.address, "Old resource destroyed");
-                writer
-                    .commit(&d.address, RowWrite::Keep, "replace-destroy", None, None)
-                    .await?;
-                Ok(None)
-            })
-        });
-        let outcome = match DagWalker::new(self.parallelism)
-            .only(walked.clone())
-            .walk(
-                &order,
-                Arc::new(executor),
-                crate::dag::walker::WalkMode::Destroy,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => order
-                .node_indices()
-                .map(|i| NodeResult {
-                    node_index: i,
-                    address: order[i].address().to_string(),
-                    status: NodeStatus::Failed(format!("{e:#}")),
-                    outputs: None,
-                })
-                .collect(),
-        };
-        let destroyed = std::mem::take(&mut *lock(&destroyed));
-        for r in outcome {
-            let d = &by_label[&r.address];
-            let why = match r.status {
-                NodeStatus::Succeeded => continue,
-                // Gone, but saving that failed: the run stops, and the errored file has it.
-                NodeStatus::Failed(e) if destroyed.contains(&r.address) => {
-                    if let Some(r) = results.iter_mut().find(|r| r.node_index == d.idx) {
-                        r.status = NodeStatus::Failed(format!(
-                            "{}: the old object was destroyed, but saving that failed: {e}",
-                            d.address
-                        ));
-                    }
-                    continue;
-                }
-                NodeStatus::Failed(e) => format!("destroying it failed: {e}"),
-                NodeStatus::Skipped(why) => why,
-                NodeStatus::Pending | NodeStatus::Running => "it was not destroyed".into(),
-            };
-            kept.insert(d.idx, why);
-        }
-
-        for (label, d) in by_label.iter() {
-            let Some(why) = kept.remove(&d.idx) else {
-                continue;
-            };
-            let mut message = format!(
-                "{}: the replacement was created and saved, but the old object was not destroyed \
-                 ({why}); it must be removed manually (its attributes are in resource history \
-                 as `deposed`, and the next plan lists it as a pending replace-destroy)",
-                d.address
-            );
-            let recorded = match history_attributes(&d.old, &d.marks) {
-                Ok(attrs) => writer.record_deposed(&d.address, &d.old, &attrs).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = recorded {
-                message = format!("{message}\n{e:#}");
-            }
-            // The walk already reported those it failed or skipped.
-            if !walked.contains(&at[&d.idx]) {
-                println!("{}: {} — {}", label.bold(), "Kept".yellow(), why.dimmed());
-            }
-            if let Some(r) = results.iter_mut().find(|r| r.node_index == d.idx) {
-                r.status = match &r.status {
-                    NodeStatus::Failed(e) => NodeStatus::Failed(format!("{e}\n{message}")),
-                    _ => NodeStatus::Failed(message),
-                };
-            }
-        }
-    }
-
     /// Stop all running providers.
     pub async fn shutdown(&self) -> Result<()> {
         self.provider_manager.stop_all().await
@@ -2267,11 +2130,9 @@ impl ResourceEngine {
 }
 
 /// The old object of a create_before_destroy replacement, still to be destroyed (see
-/// [`ResourceEngine::destroy_deposed`]).
+/// [`add_deposed`]).
+#[derive(Clone)]
 struct Deposed {
-    /// The replacement's node.
-    idx: NodeIndex,
-    address: String,
     provider_source: String,
     resource_type: String,
     old: serde_json::Value,
@@ -2283,6 +2144,155 @@ struct Deposed {
 /// How progress lines name an old object (Terraform: `<address> (deposed object <key>)`).
 fn deposed_label(address: &str) -> String {
     format!("{address} (deposed object)")
+}
+
+/// Add a node for each create_before_destroy replacement in `plan` that destroys its old
+/// object, as Terraform's deposed objects: after the replacement and what depends on it
+/// directly, and after those dependents' own old objects. Returns the new nodes, with the
+/// address each one's object was replaced at.
+fn add_deposed(
+    graph: &mut resource_graph::ResourceGraph,
+    node_map: &HashMap<String, NodeIndex>,
+    plan: &PlanSummary,
+) -> Result<HashMap<NodeIndex, String>> {
+    use crate::dag::resource_graph::DependencyEdge::Implicit;
+    let mut old_of = HashMap::new();
+    for c in &plan.changes {
+        if c.action != ResourceAction::Replace || !c.create_before_destroy {
+            continue;
+        }
+        let Some(&x) = node_map.get(&c.address) else {
+            continue;
+        };
+        let dependents: Vec<NodeIndex> = graph
+            .neighbors_directed(x, petgraph::Direction::Outgoing)
+            .collect();
+        let mut node = graph[x].clone();
+        if let DagNode::Resource { address, .. } = &mut node {
+            *address = deposed_label(address);
+        }
+        old_of.insert(x, (graph.add_node(node), dependents));
+    }
+    for (&x, (dx, dependents)) in &old_of {
+        graph.add_edge(x, *dx, Implicit);
+        for d in dependents {
+            graph.add_edge(*d, *dx, Implicit);
+            if let Some((dd, _)) = old_of.get(d) {
+                graph.add_edge(*dd, *dx, Implicit);
+            }
+        }
+    }
+    // Old-object nodes lead only to the old objects of what their objects depend on.
+    anyhow::ensure!(
+        !petgraph::algo::is_cyclic_directed(&*graph),
+        "internal error: ordering create_before_destroy old objects made a cycle"
+    );
+    Ok(old_of
+        .into_iter()
+        .map(|(x, (dx, _))| (dx, graph[x].address().to_string()))
+        .collect())
+}
+
+/// Executor for the old-object nodes of [`add_deposed`] (`of`: their addresses): destroys
+/// the old object the replacement registered in `deposed`, noting it in `destroyed`.
+fn deposed_executor(
+    pm: Arc<ProviderManager>,
+    writer: StateWriter,
+    of: Arc<HashMap<NodeIndex, String>>,
+    deposed: Arc<std::sync::Mutex<HashMap<String, Deposed>>>,
+    destroyed: Arc<std::sync::Mutex<HashSet<String>>>,
+) -> NodeExecutor {
+    Box::new(move |idx, _| {
+        let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
+        let (deposed, destroyed) = (Arc::clone(&deposed), Arc::clone(&destroyed));
+        Box::pin(async move {
+            // None registered: no replacement was made, so the old object is still in state.
+            let Some(d) = lock(&deposed).get(&address).cloned() else {
+                return Ok(None);
+            };
+            destroy_instance(
+                &pm,
+                &writer,
+                &address,
+                "replace-destroy",
+                &d.provider_source,
+                &d.resource_type,
+                &d.old,
+                &d.private,
+                &d.config,
+            )
+            .await?;
+            lock(&destroyed).insert(address.clone());
+            info!(address = %address, "Old resource destroyed");
+            writer
+                .commit(&address, RowWrite::Keep, "replace-destroy", None, None)
+                .await?;
+            Ok(None)
+        })
+    })
+}
+
+/// After the walk: an old object of [`add_deposed`] that was not destroyed (its destroy
+/// failed, or was skipped because something using it was not applied or the run stopped) is
+/// kept: recorded in history as `deposed` (its `replace-destroy` journal row makes the next
+/// plan report it), and its node's result fails. Returns the addresses whose old object
+/// was kept.
+async fn keep_deposed(
+    results: &mut [NodeResult],
+    of: &HashMap<NodeIndex, String>,
+    deposed: &HashMap<String, Deposed>,
+    destroyed: &HashSet<String>,
+    writer: &StateWriter,
+) -> HashSet<String> {
+    let mut kept = HashSet::new();
+    for r in results.iter_mut() {
+        let Some(address) = of.get(&r.node_index) else {
+            continue;
+        };
+        // None registered: no replacement was made, so the old object is still in state.
+        let Some(d) = deposed.get(address) else {
+            continue;
+        };
+        let (why, shown) = match &r.status {
+            NodeStatus::Succeeded => continue,
+            // Gone, but saving that failed: the run stops, and the errored file has it.
+            NodeStatus::Failed(e) if destroyed.contains(address) => {
+                r.status = NodeStatus::Failed(format!(
+                    "{address}: the old object was destroyed, but saving that failed: {e}"
+                ));
+                continue;
+            }
+            NodeStatus::Failed(e) => (
+                format!("destroying it failed: {e}"),
+                "destroying it failed".to_string(),
+            ),
+            _ => {
+                let why = "not everything using it was applied, or the run stopped";
+                (why.to_string(), why.to_string())
+            }
+        };
+        let mut message = format!(
+            "{address}: the replacement was created and saved, but the old object was not \
+             destroyed ({why}); it must be removed manually (its attributes are in resource \
+             history as `deposed`, and the next plan lists it as a pending replace-destroy)"
+        );
+        let recorded = match history_attributes(&d.old, &d.marks) {
+            Ok(attrs) => writer.record_deposed(address, &d.old, &attrs).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = recorded {
+            message = format!("{message}\n{e:#}");
+        }
+        println!(
+            "{}: {} — {}",
+            r.address.bold(),
+            "Kept".yellow(),
+            shown.dimmed()
+        );
+        r.status = NodeStatus::Failed(message);
+        kept.insert(address.clone());
+    }
+    kept
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

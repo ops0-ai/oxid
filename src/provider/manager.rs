@@ -508,12 +508,14 @@ impl ProviderManager {
     /// Stop all running providers.
     pub async fn stop_all(&self) -> Result<()> {
         let mut conns = self.connections.write().await;
-        for (key, mut conn) in conns.drain() {
+        // Together: each may take up to its Stop timeout.
+        futures::future::join_all(conns.drain().map(|(key, mut conn)| async move {
             info!("Stopping provider {}", key);
             if let Err(e) = conn.stop().await {
                 tracing::error!("Failed to stop provider {}: {}", key, e);
             }
-        }
+        }))
+        .await;
         Ok(())
     }
 
