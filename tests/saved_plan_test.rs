@@ -239,6 +239,8 @@ fn saved_destroy_plans_and_targets_are_refused() {
         oxid_env(d, &["apply", "p", "-target=null_resource.a"], &[]),
         "-target cannot be used with a saved plan",
     );
+    // Not a file the HCL loader reads: the plan is not stale.
+    std::fs::write(d.join("notes.yml"), "x: 1\n").unwrap();
     ok(oxid_env(d, &["apply", "p"], &[]));
     ok(oxid_env(d, &["plan", "-destroy", "-out=p"], &[]));
     fails(oxid_env(d, &["apply", "p"], &[]), "is a destroy plan");
@@ -287,4 +289,65 @@ resource "null_resource" "n" {
         &[],
     ));
     assert!(marks.contains("triggers"), "{marks}");
+}
+
+/// A targeted saved plan applies only its targets, and a saved plan deletes an instance no
+/// longer in the configuration.
+#[test]
+fn saved_targeted_and_orphan_delete_plans_apply() {
+    let dir = project();
+    let d = dir.path();
+    let state = || ok(oxid_env(d, &["state", "list"], &[]));
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(d, &["plan", "-target=random_id.r", "-out=p"], &[]));
+    ok(oxid_env(d, &["apply", "p"], &[]));
+    let listed = state();
+    assert!(listed.contains("random_id.r"), "{listed}");
+    assert!(!listed.contains("null_resource.a"), "{listed}");
+
+    ok(oxid_env(d, &["apply", "-auto-approve"], &[]));
+    let a =
+        "resource \"null_resource\" \"a\" {\n  triggers = { v = var.v, r = random_id.r.hex }\n}";
+    assert!(CONFIG.contains(a));
+    let without_a = CONFIG.replace(a, "resource \"null_resource\" \"gone\" {}");
+    std::fs::write(d.join("main.tf"), without_a).unwrap();
+    let plan = ok(oxid_env(d, &["plan", "-out=p"], &[]));
+    assert!(plan.contains("null_resource.a will be destroyed"), "{plan}");
+    ok(oxid_env(d, &["apply", "p"], &[]));
+    let listed = state();
+    assert!(!listed.contains("null_resource.a"), "{listed}");
+    assert!(listed.contains("null_resource.gone"), "{listed}");
+}
+
+/// The apply-time plan of a list is compared element by element with the saved one: an
+/// unknown in one element does not let another element change. The saved plan's known
+/// element is edited and re-hashed (the hash cannot prevent that).
+#[test]
+fn list_elements_next_to_unknowns_must_match_the_saved_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("main.tf"),
+        r#"
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_id" "r" {
+  byte_length = 4
+}
+resource "random_shuffle" "s" {
+  input = ["keep-me", random_id.r.hex]
+}
+"#,
+    )
+    .unwrap();
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(d, &["plan", "-out=p"], &[]));
+    edit_plan(&d.join("p"), |b| b.replace("keep-me", "tampered"), true);
+    fails(
+        oxid_env(d, &["apply", "p"], &[]),
+        "random_shuffle.s: the change differs from the approved plan (planned values of input",
+    );
 }

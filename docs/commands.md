@@ -204,8 +204,8 @@ nothing, when anything it was made from has changed:
 
 - a resource it changes, or one those changes read, has a newer row version in state (another run
   applied since; applying a plan that changes resources twice is refused this way);
-- a configuration file (`.tf`, `.tf.json`, `.tofu`, `.tofu.json`, `.yaml`, `.yml`) in the
-  configuration directory, or the value of a variable
+- a configuration file in the configuration directory (`.tf`, `.tf.json`, `.tofu`, `.tofu.json`;
+  `.yaml` and `.yml` for a YAML configuration), or the value of a variable
   (defaults, `*.tfvars`, `TF_VAR_*`, `-var`, `-var-file`);
 - `.terraform.lock.hcl` (provider versions and package hashes; `plan -out` needs one);
 - the selected workspace, or the oxid version.

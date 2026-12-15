@@ -1227,6 +1227,8 @@ fn sha256_hex(data: &[u8]) -> String {
 fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Result<String> {
     use sha2::Digest;
     let root = Path::new(&cli.config);
+    // The files the loader reads: a stray .yml next to .tf files is not one of them.
+    let mode = loader::detect_mode(root);
     let mut files = match root.is_file() {
         true => vec![root.to_path_buf()],
         false => std::fs::read_dir(root)?
@@ -1234,10 +1236,12 @@ fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Resul
             .map(|e| e.path())
             .filter(|p| {
                 p.is_file()
-                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        // YAML mode reads these (a directory without .tf files)
-                        hcl::is_config_file(n) || n.ends_with(".yaml") || n.ends_with(".yml")
-                    })
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| match mode {
+                            loader::ConfigMode::Hcl => hcl::is_config_file(n),
+                            loader::ConfigMode::Yaml => n.ends_with(".yaml") || n.ends_with(".yml"),
+                        })
             })
             .collect(),
     };
@@ -1281,8 +1285,9 @@ fn lock_digest() -> Result<Option<String>> {
 /// Read a plan file written by `plan -out`, refusing one modified or damaged since.
 fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>> {
     let data = std::fs::read(path).context(format!("Failed to read plan file: {}", path))?;
-    let file: PlanFile = serde_json::from_slice(&data).with_context(|| {
-        format!(
+    // Parse errors are not shown: serde's messages can quote values, which may be secrets.
+    let file: PlanFile = serde_json::from_slice(&data).map_err(|_| {
+        anyhow::anyhow!(
             "{path} is not an oxid plan file (those from older oxid versions cannot be read), \
              or it is truncated or corrupt"
         )
@@ -1298,11 +1303,26 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
             "{path}: integrity check failed: the plan file was modified or damaged after `oxid plan` wrote it. Re-run `oxid plan -out`."
         );
     }
-    serde_json::from_str(&file.body).with_context(|| format!("Failed to parse plan file: {path}"))
+    // The version first: another version may not parse.
+    #[derive(serde::Deserialize)]
+    struct Made {
+        oxid_version: String,
+    }
+    let made: Made = serde_json::from_str(&file.body)
+        .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
+    if made.oxid_version != env!("CARGO_PKG_VERSION") {
+        bail!(
+            "{path} was made by oxid {}, this is oxid {}: run `oxid plan -out` again.",
+            made.oxid_version,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    serde_json::from_str(&file.body)
+        .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))
 }
 
-/// The plan in `path`, if it was made from what is here now: the same oxid version, selected
-/// workspace, configuration and variable values, and lock file. Row versions are checked
+/// The plan in `path`, if it was made from what is here now (the oxid version is checked
+/// when it is read): the same selected workspace, configuration and variable values, and lock file. Row versions are checked
 /// later, under the locks, as for any plan.
 fn saved_plan_for(
     path: &str,
@@ -1316,13 +1336,6 @@ fn saved_plan_for(
             "Saved plan is stale: {what} changed since `oxid plan -out={path}`. Run `oxid plan -out` again."
         )
     };
-    if saved.oxid_version != env!("CARGO_PKG_VERSION") {
-        bail!(
-            "{path} was made by oxid {}, this is oxid {}: run `oxid plan -out` again.",
-            saved.oxid_version,
-            env!("CARGO_PKG_VERSION")
-        );
-    }
     if saved.workspace_id != ws.id {
         bail!(
             "{path} is a plan for workspace \"{}\", but workspace \"{}\" is selected.",
