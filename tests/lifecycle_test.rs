@@ -215,3 +215,60 @@ resource "null_resource" "user" {{
         "{pending:?}\n{out}"
     );
 }
+
+/// P0-9: no 600 s cut. oxid waits for the resource's configured `timeouts` (the provider
+/// enforces them) plus a grace period, or a day when none is set.
+#[test]
+fn apply_deadline_follows_the_resource_timeouts() {
+    use oxid::provider::protocol::apply_deadline;
+    use serde_json::json;
+    let obj = json!({"id": "x"});
+    let mins = |d: std::time::Duration| d.as_secs() / 60;
+    let config = json!({"timeouts": {"create": "90m", "update": null, "delete": "2h"}});
+    // The configured value plus 10 minutes' grace
+    assert_eq!(mins(apply_deadline("t", None, Some(&obj), &config)), 100);
+    assert_eq!(mins(apply_deadline("t", Some(&obj), None, &config)), 130);
+    // No value for the operation and no `default`: a day
+    assert_eq!(
+        mins(apply_deadline("t", Some(&obj), Some(&obj), &config)),
+        24 * 60
+    );
+    let config = json!({"timeouts": [{"default": "45m"}]});
+    assert_eq!(
+        mins(apply_deadline("t", Some(&obj), Some(&obj), &config)),
+        55
+    );
+    assert_eq!(
+        mins(apply_deadline("t", None, Some(&obj), &json!({}))),
+        24 * 60
+    );
+}
+
+/// P0-9: an apply that outlives oxid's deadline is not lost: its journal row stays, the next
+/// plan reports it and the next apply refuses to create the object a second time.
+#[test]
+fn apply_past_its_deadline_stays_journaled() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "time_sleep" "slow" {{ create_duration = "4s" }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "apply-timeout:time_sleep")],
+    ));
+    assert!(out.contains("got no answer within 1s"), "{out}");
+    let pending = query(dir.path(), "SELECT address, action FROM pending_ops");
+    assert_eq!(pending.len(), 1, "{pending:?}\n{out}");
+    assert_eq!(pending[0]["address"], "time_sleep.slow");
+    assert_eq!(pending[0]["action"], "create");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("time_sleep.slow (create, run"), "{plan}");
+    let again = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        again.contains("Refusing to create time_sleep.slow"),
+        "{again}"
+    );
+}

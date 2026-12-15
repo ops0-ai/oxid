@@ -204,6 +204,54 @@ pub fn hclog_level(line: &str) -> Option<&str> {
     rest.get(..rest.find('"')?)
 }
 
+/// Grace on top of a configured `timeouts` value before oxid stops waiting for the provider.
+const APPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long oxid waits for an operation with no configured `timeouts` value.
+const APPLY_DEFAULT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// How long to wait for ApplyResourceChange. The provider enforces the resource's `timeouts`
+/// block itself (Terraform sets no client deadline at all); this only bounds a provider that
+/// never answers: the configured `create`/`update`/`delete` timeout (or `default`) plus
+/// [`APPLY_GRACE`], else [`APPLY_DEFAULT_DEADLINE`]. Debug builds: the fault
+/// `apply-timeout:<type>` makes it one second.
+pub fn apply_deadline(
+    type_name: &str,
+    prior_state: Option<&serde_json::Value>,
+    planned_state: Option<&serde_json::Value>,
+    config: &serde_json::Value,
+) -> std::time::Duration {
+    if crate::executor::test_fault("apply-timeout", type_name) {
+        return std::time::Duration::from_secs(1);
+    }
+    let null = |v: Option<&serde_json::Value>| v.is_none_or(|v| v.is_null());
+    let op = match (null(prior_state), null(planned_state)) {
+        (true, _) => "create",
+        (_, true) => "delete",
+        _ => "update",
+    };
+    // A single nested block: an object (a list of one in some encodings).
+    let timeouts = match config.get("timeouts") {
+        Some(serde_json::Value::Array(a)) => a.first(),
+        t => t,
+    };
+    [op, "default"]
+        .iter()
+        .find_map(|k| timeouts?.get(k)?.as_str())
+        .and_then(|t| crate::state::lock::parse_duration(t).ok())
+        .map_or(APPLY_DEFAULT_DEADLINE, |t| t + APPLY_GRACE)
+}
+
+/// ApplyResourceChange got no answer within `deadline`. Not an [`ApplyFailed`]: the journal
+/// row stays, so the next run reports the operation (the object may exist or have changed).
+fn apply_timed_out(type_name: &str, deadline: std::time::Duration) -> anyhow::Error {
+    anyhow::anyhow!(
+        "ApplyResourceChange for {type_name} got no answer within {}s (the resource's `timeouts` \
+         value plus a grace period, or a day without one); the provider may still be working on \
+         it, so the operation stays journaled and the next plan reports it",
+        deadline.as_secs()
+    )
+}
+
 impl ProviderConnection {
     /// Start a provider binary and establish a gRPC connection.
     pub async fn start(binary_path: &Path) -> Result<Self> {
@@ -609,10 +657,7 @@ impl ProviderConnection {
         config: &serde_json::Value,
         planned_private: &[u8],
     ) -> Result<ApplyResult> {
-        // Apply can take a long time — EC2 instances need ~60s to terminate, IGW detach
-        // can take ~50s, and the provider retries operations like VPC deletion internally.
-        // Use 600s (10 min) to match Terraform's default resource operation timeout.
-        let timeout_dur = std::time::Duration::from_secs(600);
+        let timeout_dur = apply_deadline(type_name, prior_state, planned_state, config);
 
         // Build provider_meta from schema (required by framework-based resources)
         let provider_meta_val = self.build_provider_meta();
@@ -634,12 +679,7 @@ impl ProviderConnection {
                 let response =
                     tokio::time::timeout(timeout_dur, client.apply_resource_change(request))
                         .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "ApplyResourceChange RPC timed out after 600s for {}",
-                                type_name
-                            )
-                        })?
+                        .map_err(|_| apply_timed_out(type_name, timeout_dur))?
                         .map_err(|e| {
                             anyhow::anyhow!(
                                 "ApplyResourceChange RPC failed for {}: {}",
@@ -697,12 +737,7 @@ impl ProviderConnection {
                 let response =
                     tokio::time::timeout(timeout_dur, client.apply_resource_change(request))
                         .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "ApplyResourceChange RPC timed out after 600s for {}",
-                                type_name
-                            )
-                        })?
+                        .map_err(|_| apply_timed_out(type_name, timeout_dur))?
                         .map_err(|e| {
                             anyhow::anyhow!(
                                 "ApplyResourceChange RPC failed for {}: {}",
