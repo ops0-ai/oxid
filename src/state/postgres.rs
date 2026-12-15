@@ -93,18 +93,30 @@ impl PostgresBackend {
         let conn_str = with_search_path(connection_string, schema);
 
         // Bounded statements, and server-side keepalives that end the session (and its locks)
-        // of a client gone without closing it. Settings the URL sets itself are left to it.
-        let settings = [
-            ("statement_timeout", "5min"),
+        // of a client gone without closing it. Set after connecting, not as startup options
+        // (which poolers such as PgBouncer refuse); settings the URL sets are left to it.
+        let settings: Vec<String> = [
+            ("statement_timeout", "'5min'"),
             ("tcp_keepalives_idle", "60"),
             ("tcp_keepalives_interval", "10"),
             ("tcp_keepalives_count", "6"),
-        ];
-        let options: sqlx::postgres::PgConnectOptions = conn_str.parse()?;
-        let options = options.options(settings.into_iter().filter(|(k, _)| !conn_str.contains(k)));
+        ]
+        .into_iter()
+        .filter(|(k, _)| !conn_str.contains(k))
+        .map(|(k, v)| format!("SET {k} = {v}"))
+        .collect();
         let pool = PgPoolOptions::new()
             .max_connections(10)
-            .connect_with(options)
+            .after_connect(move |conn, _| {
+                let settings = settings.clone();
+                Box::pin(async move {
+                    for set in &settings {
+                        sqlx::Executor::execute(&mut *conn, set.as_str()).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .connect(&conn_str)
             .await
             .with_context(|| {
                 format!(
