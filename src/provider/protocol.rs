@@ -42,7 +42,11 @@ fn null_state_fault(
     new_state: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
     let changes = planned_state.is_some_and(|p| !p.is_null());
-    new_state.filter(|_| !(changes && crate::executor::test_fault("apply-null-state", type_name)))
+    match changes && crate::executor::test_fault("apply-null-state", type_name) {
+        // As a provider sends it: a msgpack nil.
+        true => Some(serde_json::Value::Null),
+        false => new_state,
+    }
 }
 
 /// The Stop (tfplugin5) or StopProvider (tfplugin6) call; its answer is not needed.
@@ -1308,8 +1312,9 @@ pub fn apply_outcome(
     private_data: Vec<u8>,
 ) -> Result<ApplyResult> {
     match diagnostics {
+        // A null object (msgpack nil) is no object: a delete's answer, or a provider bug.
         Ok(()) => Ok(ApplyResult {
-            new_state,
+            new_state: new_state.filter(|s| !s.is_null()),
             private_data,
         }),
         Err(e) => Err(ApplyFailed {

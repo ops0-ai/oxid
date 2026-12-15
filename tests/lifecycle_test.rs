@@ -566,7 +566,7 @@ resource "random_id" "a" {{
 }
 
 /// On the first interrupt providers are sent Stop (so they can cancel calls in flight), as
-/// Terraform does; the call in flight still finishes and is saved.
+/// Terraform does; a call in flight still answers and is saved (time_sleep ignores Stop).
 #[cfg(unix)]
 #[test]
 fn first_interrupt_sends_stop_to_providers() {
@@ -610,4 +610,9 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     );
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("sending Stop to the provider"), "{logged}");
+    // The time provider does not cancel on Stop: its create finishes and is saved.
+    let state = query(dir.path(), "SELECT address FROM resources");
+    assert_eq!(state.len(), 1, "{state:?}\n{rest:?}");
+    assert_eq!(state[0]["address"], "time_sleep.slow");
+    assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
 }

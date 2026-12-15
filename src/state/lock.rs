@@ -279,9 +279,18 @@ pub fn stop_requested() -> bool {
 /// Woken on a run's first interrupt.
 static INTERRUPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Returns on the first Ctrl-C or SIGTERM of a run (providers then get Stop).
+/// Set with [`INTERRUPT`], for waiters that were not yet waiting.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns on the first Ctrl-C or SIGTERM of a run (providers then get Stop), or at once if
+/// it already came.
 pub async fn interrupted() {
-    INTERRUPT.notified().await
+    let notified = INTERRUPT.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+        notified.await;
+    }
 }
 
 /// Start no new resource operations (those in progress finish): state could not be saved.
@@ -355,6 +364,7 @@ pub async fn hold_locks<T>(
     };
     // A previous hold in this process (a library caller, a test) must not stop this one.
     STOP.store(false, Ordering::SeqCst);
+    INTERRUPTED.store(false, Ordering::SeqCst);
     let mut interrupts = Interrupts::new()?;
     let mut interrupted = false;
     tokio::pin!(work, heartbeat);
@@ -383,6 +393,7 @@ pub async fn hold_locks<T>(
                 }
                 interrupted = true;
                 STOP.store(true, Ordering::SeqCst);
+                INTERRUPTED.store(true, Ordering::SeqCst);
                 INTERRUPT.notify_waiters();
                 eprintln!(
                     "\nInterrupt received: asking providers to stop operations in progress, and letting \

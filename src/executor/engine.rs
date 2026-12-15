@@ -1527,7 +1527,7 @@ impl ResourceEngine {
                             // object in state, never destroyed with no replacement.
                             anyhow::bail!(
                                 "{address}: Provider produced invalid object: the provider \
-                                 returned no object (null) for a {action}, without an error. \
+                                 returned no object (null) for the {action}, without an error. \
                                  This is a bug in the provider; nothing was saved."
                             );
                         }
