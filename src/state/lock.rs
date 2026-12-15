@@ -276,6 +276,14 @@ pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Woken on a run's first interrupt.
+static INTERRUPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Returns on the first Ctrl-C or SIGTERM of a run (providers then get Stop).
+pub async fn interrupted() {
+    INTERRUPT.notified().await
+}
+
 /// Start no new resource operations (those in progress finish): state could not be saved.
 pub fn request_stop() {
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -375,9 +383,11 @@ pub async fn hold_locks<T>(
                 }
                 interrupted = true;
                 STOP.store(true, Ordering::SeqCst);
+                INTERRUPT.notify_waiters();
                 eprintln!(
-                    "\nInterrupt received: letting operations in progress finish (nothing new starts). \
-                     Press Ctrl-C again to stop now, which can leave resources that exist but are not in state."
+                    "\nInterrupt received: asking providers to stop operations in progress, and letting \
+                     them finish (nothing new starts). Press Ctrl-C again to stop now, which can leave \
+                     resources that exist but are not in state."
                 );
             }
         }

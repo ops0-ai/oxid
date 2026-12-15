@@ -1521,6 +1521,15 @@ impl ResourceEngine {
                         } else {
                             // Nothing to save (no object): nothing may exist either.
                             writer.forget(address).await;
+                            // A create or update must return the object (Terraform: "Provider
+                            // produced invalid object"). Failing here also leaves a
+                            // create_before_destroy old object unregistered: it stays the
+                            // object in state, never destroyed with no replacement.
+                            anyhow::bail!(
+                                "{address}: Provider produced invalid object: the provider \
+                                 returned no object (null) for a {action}, without an error. \
+                                 This is a bug in the provider; nothing was saved."
+                            );
                         }
 
                         // create_before_destroy: the replacement is saved; its old-object node

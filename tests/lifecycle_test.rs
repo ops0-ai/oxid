@@ -529,3 +529,85 @@ resource "null_resource" "user" {{
     assert_eq!(refusal(&plan), refusal(&destroy), "{plan}\n---\n{destroy}");
     assert!(!plan.contains("plan failed"), "{plan}");
 }
+
+/// A create or update answered with no object and no error is a provider error (Terraform:
+/// "Provider produced invalid object"): a create_before_destroy old object is then not
+/// destroyed, since no replacement exists; it stays the object in state.
+#[test]
+fn a_replacement_with_no_object_keeps_the_old_one() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "random_id" "a" {{
+  byte_length = 4
+  keepers     = {{ k = var.k }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let id = |dir: &Path| query(dir, "SELECT attributes_json FROM resources")[0].clone();
+    let before = id(dir.path());
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[
+            ("TF_VAR_k", "two"),
+            ("OXID_TEST_FAULT", "apply-null-state:random_id"),
+        ],
+    ));
+    assert!(out.contains("Provider produced invalid object"), "{out}");
+    assert_eq!(id(dir.path()), before, "{out}");
+    let history = replace_history(dir.path());
+    assert!(
+        !history.contains(&"replace-destroy random_id.a".to_string()),
+        "{history:?}\n{out}"
+    );
+}
+
+/// On the first interrupt providers are sent Stop (so they can cancel calls in flight), as
+/// Terraform does; the call in flight still finishes and is saved.
+#[cfg(unix)]
+#[test]
+fn first_interrupt_sends_stop_to_providers() {
+    use std::io::{BufRead, BufReader};
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "time_sleep" "slow" {{ create_duration = "4s" }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let log = dir.path().join("oxid.log");
+    let mut child = oxid_cmd(
+        dir.path(),
+        &[
+            "apply",
+            "--auto-approve",
+            "--log-file",
+            log.to_str().unwrap(),
+        ],
+        &[],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let started = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .any(|l| l.contains("time_sleep.slow: Creating"));
+    assert!(started, "apply never started time_sleep.slow");
+    // SAFETY: signals the oxid process this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let rest: Vec<String> = lines.map_while(Result::ok).collect();
+    let o = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(130), "{stderr}\n{rest:?}");
+    assert!(
+        stderr.contains("asking providers to stop operations in progress"),
+        "{stderr}"
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("sending Stop to the provider"), "{logged}");
+}

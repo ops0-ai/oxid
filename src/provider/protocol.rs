@@ -26,11 +26,36 @@ pub struct ProviderConnection {
     pid: Option<u32>,
     /// Kills the provider if oxid dies (see [`spawn_watchdog`]).
     watchdog: Option<Child>,
+    /// Sends Stop on the first interrupt (see `state::lock::interrupted`).
+    on_interrupt: tokio::task::JoinHandle<()>,
     schema: Option<std::sync::Arc<ProviderSchema>>,
 }
 
 /// Held while a provider and its watchdog are spawned (see `ProviderConnection::start`).
-static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Debug builds: the fault `apply-null-state:<type>` makes a create or update answer with no
+/// object and no error (a provider bug no local provider shows).
+fn null_state_fault(
+    type_name: &str,
+    planned_state: Option<&serde_json::Value>,
+    new_state: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let changes = planned_state.is_some_and(|p| !p.is_null());
+    new_state.filter(|_| !(changes && crate::executor::test_fault("apply-null-state", type_name)))
+}
+
+/// The Stop (tfplugin5) or StopProvider (tfplugin6) call; its answer is not needed.
+async fn send_stop(v5: Option<V5Client<Channel>>, v6: Option<V6Client<Channel>>) {
+    if let Some(mut client) = v5 {
+        let _ = client.stop(super::tfplugin5::stop::Request {}).await;
+    }
+    if let Some(mut client) = v6 {
+        let _ = client
+            .stop_provider(super::tfplugin6::stop_provider::Request {})
+            .await;
+    }
+}
 
 /// How long a provider gets to answer Stop before it is killed.
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -88,6 +113,7 @@ pub fn kill_live_providers() {
 
 impl Drop for ProviderConnection {
     fn drop(&mut self) {
+        self.on_interrupt.abort();
         if let Some(pid) = self.pid {
             lock_live_pids().retain(|p| *p != pid);
         }
@@ -457,6 +483,17 @@ impl ProviderConnection {
             }
         };
 
+        // On the first interrupt, as Terraform does: ask the provider to cancel what it is
+        // doing. Calls in flight still answer (an error, maybe with a partial object), and
+        // are saved or stay journaled as usual.
+        let (v5, v6) = (v5_client.clone(), v6_client.clone());
+        let on_interrupt = tokio::spawn(async move {
+            crate::state::lock::interrupted().await;
+            info!(
+                "Interrupted: sending Stop to the provider so it can cancel operations in progress"
+            );
+            let _ = tokio::time::timeout(STOP_TIMEOUT, send_stop(v5, v6)).await;
+        });
         let pid = child.id();
         lock_live_pids().extend(pid);
         Ok(Self {
@@ -466,6 +503,7 @@ impl ProviderConnection {
             child,
             pid,
             watchdog,
+            on_interrupt,
             schema: None,
         })
     }
@@ -771,7 +809,11 @@ impl ProviderConnection {
                     // Unknown what exists: no ApplyFailed (the journal row stays).
                     Err(e) => return Err(undecodable_state(diagnostics, e)),
                 };
-                apply_outcome(diagnostics, new_state, inner.private)
+                apply_outcome(
+                    diagnostics,
+                    null_state_fault(type_name, planned_state, new_state),
+                    inner.private,
+                )
             }
             ProtocolVersion::V6 => {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
@@ -815,7 +857,11 @@ impl ProviderConnection {
                     // Unknown what exists: no ApplyFailed (the journal row stays).
                     Err(e) => return Err(undecodable_state(diagnostics, e)),
                 };
-                apply_outcome(diagnostics, new_state, inner.private)
+                apply_outcome(
+                    diagnostics,
+                    null_state_fault(type_name, planned_state, new_state),
+                    inner.private,
+                )
             }
         }
     }
@@ -1132,20 +1178,14 @@ impl ProviderConnection {
         if let Some(pid) = self.pid.take() {
             lock_live_pids().retain(|p| *p != pid);
         }
+        self.on_interrupt.abort();
         let (v5, v6) = (self.v5_client.clone(), self.v6_client.clone());
         let graceful = async move {
             // Debug builds: a provider that never answers Stop.
             if crate::executor::test_fault("stop-hang", "any") {
                 std::future::pending::<()>().await;
             }
-            if let Some(mut client) = v5 {
-                let _ = client.stop(super::tfplugin5::stop::Request {}).await;
-            }
-            if let Some(mut client) = v6 {
-                let _ = client
-                    .stop_provider(super::tfplugin6::stop_provider::Request {})
-                    .await;
-            }
+            send_stop(v5, v6).await;
         };
         // A wedged provider must not hang exit: it is killed below either way.
         if tokio::time::timeout(STOP_TIMEOUT, graceful).await.is_err() {

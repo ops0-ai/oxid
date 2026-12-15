@@ -149,8 +149,13 @@ pub async fn run_terraform(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
+    // Not while a provider's watchdog pipe may still be inheritable (see `SPAWNING`).
+    let spawning = crate::provider::protocol::SPAWNING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spawned = cmd.spawn();
+    drop(spawning);
+    let mut child = spawned
         .with_context(|| format!("Failed to spawn {} in {}", binary, module_dir.display()))?;
 
     let stdout = child.stdout.take().unwrap();
