@@ -28,7 +28,7 @@ Quote these statements; everything else in this report is supporting detail.
 ## Run metadata
 
 - Machine: Mac15,9, 16 CPUs, Darwin 25.5.0
-- oxid: 0.5.0 built from a5d2123 (includes the replace fix e7e4cef), binary sha256 56aa489a28ee4ada…; terraform: Terraform v1.17.3; tofu: OpenTofu v1.13.11
+- oxid: 0.5.0 built from a5d2123 (includes the replace fix e7e4cef; its source is identical to the v0.5.1 tag, which changed only the version string: `git diff a5d2123 v0.5.1 -- src` is empty), binary sha256 56aa489a28ee4ada…; terraform: Terraform v1.17.3; tofu: OpenTofu v1.13.11
 - Providers (one binary for every engine, from the mirror): aws/6.32.1 ; aws sha256 ac99ec7c2fe6138e…
 - Lock-file hashes: h1:j691GxEePvwjhYV08mwgTLD/CiCG4YHdZOXL+gV6qt0= 
 - Rounds: 3 (three one-round invocations); modes: oxid oxidcold terraform tofu; cool-downs: 30s steps, 120s engines, 300s rounds

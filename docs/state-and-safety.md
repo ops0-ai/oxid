@@ -19,12 +19,12 @@ Error: aws_instance.api changed in state after this plan was made (another run?)
 
 One row per resource instead of one JSON file. Terraform and OpenTofu keep a workspace's state as one document behind one lock. Oxid keeps it in SQLite locally or PostgreSQL for teams, with a version on every row.
 
-- **Terraform / OpenTofu:** run A locks the whole state. Run B waits, even if it changes something else.
+- **Terraform / OpenTofu:** run A locks the whole state. Run B is refused at once (or waits, with `-lock-timeout`), even if it changes something else.
 - **Oxid:** A and B lock only their own rows and run together. Run C wants a row A holds, so C is refused with the holder's name.
 
 | | Terraform / OpenTofu | Oxid |
 |---|---|---|
-| Stale plans | One lock covers the whole run, so other runs wait while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. |
+| Stale plans | One lock covers the whole run, so other runs are refused (or wait, with `-lock-timeout`) while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. |
 | Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). Objects created just before a crash may never reach state. | A dead run's locks are taken back by the next command on the same host, with a warning; elsewhere they expire after 10 minutes (a live run renews them). `oxid state unlock --run <id>` frees all of a run's locks, `oxid state unlock <address>` one. Every create and delete is journaled first, so after `kill -9` the next run lists what may exist but is not in state and won't create it twice. A failed state write stops the run and saves what it could not write to `.oxid/errored-<run>.json` for `oxid state recover`. Ctrl-C finishes in-flight work, saves it and releases the locks. |
 | Asking questions | `terraform show` and `jq`. | `oxid query` runs read-only SQL: SELECT and WITH only, inside a read-only transaction on PostgreSQL, where it can also run as its own reader role. |
 | Upgrades | State format versions inside the file. | Versioned, additive migrations. 0.4 databases upgrade in place; an older Oxid refuses a newer schema instead of damaging it. |
