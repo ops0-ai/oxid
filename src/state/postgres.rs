@@ -1961,7 +1961,7 @@ impl StateBackend for PostgresBackend {
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES ($1, $2, '', $3, $4, $5, $6, $7, $8, 'created', $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
+                 VALUES ($1, $2, '', $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
                  ON CONFLICT(workspace_id, address) DO NOTHING",
             )
             .bind(uuid::Uuid::new_v4().to_string())
@@ -1977,6 +1977,7 @@ impl StateBackend for PostgresBackend {
             .bind(instance.schema_version.unwrap_or(0))
             .bind(now)
             .bind(instance.private_bytes())
+            .bind(instance.row_status())
             .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to import {address}"))?
@@ -2059,7 +2060,7 @@ impl StateBackend for PostgresBackend {
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES ($1, $2, '', $3, $4, $5, $6, $7, $8, 'created', $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
+                 VALUES ($1, $2, '', $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
                  ON CONFLICT(workspace_id, address) DO UPDATE SET
                     attributes_json = EXCLUDED.attributes_json,
                     sensitive_attrs = EXCLUDED.sensitive_attrs,
@@ -2083,6 +2084,7 @@ impl StateBackend for PostgresBackend {
             .bind(instance.schema_version.unwrap_or(0))
             .bind(now)
             .bind(instance.private_bytes())
+            .bind(instance.row_status())
             .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to sync {address}"))?;

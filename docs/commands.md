@@ -171,6 +171,7 @@ oxid state unlock --run <id>           # release every lock of a run (`oxid quer
 oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
 oxid state pending clear <address>     # forget a journaled create that never happened
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
+oxid state export [-out=FILE]          # write the state as a Terraform .tfstate (holds secrets)
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import resource <address> <id>    # import one existing resource by its provider ID
 oxid query "SQL"                       # query state with SQL (--format table|json|csv; secrets redacted)
@@ -291,3 +292,51 @@ as oxid's database user reads them. Columns sharing a name are kept, the later o
 Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
 `workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
 `default` is empty and has never run).
+
+### Moving back to Terraform or OpenTofu
+
+`oxid state export` writes the selected workspace's state as a Terraform state file (format
+version 4, as Terraform 1.0+ and OpenTofu read it) to stdout, or to a file with `-out=FILE`:
+
+```bash
+oxid state export -out=terraform.tfstate   # in the configuration directory
+terraform init                             # or: tofu init
+terraform plan                             # No changes.
+```
+
+For a remote backend, push it after `init`: `terraform state push terraform.tfstate`. The file
+carries the workspace's own lineage and serial, so pushing over a state of another lineage (the one
+oxid imported from, for instance) needs `-force`.
+
+The state is read under the workspace lock (waiting up to `-lock-timeout` for running applies), so
+it is one consistent snapshot. It holds every value in plain text, sensitive ones included, as
+Terraform state does: on PostgreSQL, sensitive outputs are decrypted with
+`OXID_STATE_ENCRYPTION_KEY`. `-out` writes the file owner-only (0600 on Unix); treat it, and any
+copy of it, as a secret.
+
+What it writes: resources with their provider (`provider["registry.terraform.io/hashicorp/aws"]`,
+alias included), `count` and `for_each` keys, schema version, attributes, provider private data,
+and `"status": "tainted"` for tainted objects (Terraform replaces them, as oxid would); root
+outputs with their type. `sensitive_attributes` holds the marks the configuration gives (a
+sensitive variable, or a value read from another resource's sensitive attribute): attributes the
+provider schema marks sensitive are left out, as Terraform saves them (Terraform 1.5 otherwise plans
+an update that only changes which attributes are sensitive). That needs each provider's schema, read
+from the providers `oxid init` installed (a missing one is downloaded); if one cannot be loaded, its resources keep every mark,
+with a warning. `import tfstate` of an exported file therefore stores fewer marks; the next `apply`
+adds the schema's back.
+
+It refuses, writing nothing:
+
+- while operations were started but never saved (`oxid plan` lists them): the state may not match
+  the real objects. Resolve them with `oxid apply` or `oxid state pending clear <address>` first;
+- a resource in a module, in a status other than created or tainted, without a provider, or without
+  a recorded schema version (rows an older oxid wrote; `oxid apply` records it);
+- on PostgreSQL, a sensitive output that cannot be decrypted (wrong or missing key).
+
+Known limits: oxid does not store `dependencies`, so none are written (Terraform reads the
+dependencies from the configuration and writes them at its next apply; until then, a resource
+removed from the configuration is destroyed without ordering against what depended on it). Output
+types are not stored either: a list or map output is written as the tuple or object type an
+expression (`[a, b]`, `{ k = v }`, `for`, splats) gives, so an output that is a list, set or map
+attribute of a resource is planned as an output change, which `terraform apply` resolves without
+touching infrastructure.

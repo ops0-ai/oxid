@@ -293,6 +293,22 @@ impl ProviderManager {
         Ok(())
     }
 
+    /// The schema of provider `source` (installed, or downloaded as `ensure_provider` does),
+    /// from a binary started without configuring it and stopped again.
+    pub async fn load_schema(
+        &self,
+        source: &str,
+        version_constraint: &str,
+    ) -> Result<Arc<ProviderSchema>> {
+        let provider = self.ensure_provider(source, version_constraint).await?;
+        let mut conn = ProviderConnection::start(&provider.binary)
+            .await
+            .with_context(|| format!("Failed to start provider {}", source))?;
+        let schema = self.schema_for(&conn, &provider).await;
+        let _ = conn.stop().await;
+        schema
+    }
+
     /// The schema for `conn` (running `binary`): from memory, then the on-disk cache, then
     /// GetProviderSchema. Providers that require GetProviderSchema always get the RPC.
     async fn schema_for(

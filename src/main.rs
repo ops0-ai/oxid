@@ -331,6 +331,15 @@ enum StateCommands {
         file: String,
     },
 
+    /// Write the workspace's state as a Terraform state file (format version 4), to stdout or
+    /// `-out FILE` (owner-only, 0600), for Terraform or OpenTofu to take over. It holds
+    /// sensitive values in plain text, as Terraform state does
+    Export {
+        /// Write it to this file instead of stdout
+        #[arg(long = "out")]
+        out_file: Option<String>,
+    },
+
     /// Operations started but never saved (oxid killed mid-apply): see `oxid plan`
     Pending {
         #[command(subcommand)]
@@ -2335,6 +2344,84 @@ async fn cmd_destroy(
     Ok(())
 }
 
+/// The workspace's state as Terraform state JSON (`oxid state export`).
+async fn export_tfstate(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+) -> Result<Vec<u8>> {
+    // Read under the workspace lock: no apply writes in between, so rows, outputs and serial
+    // are one snapshot.
+    let (ws, resources, outputs) = with_workspace_lock(cli, backend, &ws.id, async {
+        let pending = backend
+            .list_pending_ops(&ws.id, state::lock::process_holder())
+            .await?;
+        if !pending.is_empty() {
+            let ops: Vec<String> = pending
+                .iter()
+                .map(|op| format!("{} ({})", op.address, op.action))
+                .collect();
+            bail!(
+                "Cannot export: operations were started but never saved, so the state may not \
+                 match the real objects: {}. Run `oxid plan` to see them, resolve them (`oxid \
+                 apply`, or `oxid state pending clear <address>`), then export again. Nothing \
+                 was written.",
+                ops.join(", ")
+            );
+        }
+        let ws = backend
+            .get_workspace(&ws.name)
+            .await?
+            .context("the workspace was deleted")?;
+        let mut resources = backend
+            .list_resources(&ws.id, &ResourceFilter::default())
+            .await?;
+        resources.sort_by(|a, b| a.address.cmp(&b.address));
+        let outputs = backend.list_outputs(&ws.id, Some("")).await?;
+        Ok((ws, resources, outputs))
+    })
+    .await?;
+
+    // Terraform (1.5 at least) saves only the marks the configuration gives, and plans an
+    // update when the saved ones differ: leave out the attributes the schema marks.
+    let pm = provider_manager(&cli.working_dir);
+    let mut schemas = std::collections::HashMap::new();
+    let mut schema_marks = std::collections::HashMap::new();
+    for r in &resources {
+        let instance = state::models::provider_instance(&r.provider_source);
+        let source = provider::manager::split_instance(&instance).0.to_string();
+        if source.is_empty() {
+            continue; // refused by the export
+        }
+        if !schemas.contains_key(&source) {
+            let loaded = pm.load_schema(&source, ">= 0.0.0").await;
+            if let Err(ref e) = loaded {
+                eprintln!(
+                    "{} cannot load the schema of provider {source} ({e:#}): its resources keep \
+                     every sensitive mark, so Terraform may plan an in-place update for them \
+                     that changes only which attributes are sensitive",
+                    "warning:".yellow().bold()
+                );
+            }
+            schemas.insert(source.clone(), loaded.ok());
+        }
+        let schema = schemas[&source]
+            .as_ref()
+            .and_then(|s| match r.resource_mode.as_str() {
+                "data" => s.data_source(&r.resource_type),
+                _ => s.resource(&r.resource_type),
+            });
+        if let Some(schema) = schema {
+            let keys = executor::engine::schema_sensitive_keys(&schema);
+            schema_marks.insert(r.address.clone(), keys);
+        }
+    }
+    let tfstate = state::models::TfState::export(&ws, &resources, &outputs, &schema_marks)?;
+    let mut json = serde_json::to_vec_pretty(&tfstate)?;
+    json.push(b'\n');
+    Ok(json)
+}
+
 async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
@@ -2484,6 +2571,24 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Recover { file } => recover_unsaved(cli, &*backend, file).await?,
+
+        StateCommands::Export { out_file } => {
+            let json = export_tfstate(cli, &*backend, &ws).await?;
+            match out_file {
+                Some(path) => {
+                    write_private_file(Path::new(path), &json)
+                        .with_context(|| format!("Failed to write {path}"))?;
+                    eprintln!(
+                        "  {} Wrote {path} (it holds sensitive values in plain text)",
+                        "→".blue()
+                    );
+                }
+                None => {
+                    use std::io::Write;
+                    std::io::stdout().write_all(&json)?;
+                }
+            }
+        }
 
         StateCommands::Pending {
             command: PendingCommands::Clear { address },
@@ -4535,7 +4640,7 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
                         .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
                     let entry = serde_json::json!({
                         "sensitive": o.sensitive,
-                        "type": infer_output_type(&value),
+                        "type": state::models::cty_type(&value),
                         "value": value,
                     });
                     println!("{}", serde_json::to_string_pretty(&entry)?);
@@ -4589,7 +4694,7 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
                 o.output_name.clone(),
                 serde_json::json!({
                     "sensitive": o.sensitive,
-                    "type": infer_output_type(&value),
+                    "type": state::models::cty_type(&value),
                     "value": value,
                 }),
             );
@@ -4615,31 +4720,6 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
     }
 
     Ok(())
-}
-
-/// Infer a Terraform-compatible type string from a JSON value.
-fn infer_output_type(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::String(_) => serde_json::json!("string"),
-        serde_json::Value::Number(_) => serde_json::json!("number"),
-        serde_json::Value::Bool(_) => serde_json::json!("bool"),
-        serde_json::Value::Array(arr) => {
-            if arr.is_empty() {
-                serde_json::json!(["tuple", []])
-            } else {
-                let elem_type = infer_output_type(&arr[0]);
-                serde_json::json!(["list", elem_type])
-            }
-        }
-        serde_json::Value::Object(obj) => {
-            let mut types = serde_json::Map::new();
-            for (k, v) in obj {
-                types.insert(k.clone(), infer_output_type(v));
-            }
-            serde_json::json!(["object", types])
-        }
-        serde_json::Value::Null => serde_json::json!("string"),
-    }
 }
 
 async fn cmd_validate(cli: &Cli) -> Result<()> {

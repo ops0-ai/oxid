@@ -442,22 +442,30 @@ pub struct ModuleOutput {
     pub output_value: String,
 }
 
-// ─── Terraform state files (import, sync) ───────────────────────────────────
+// ─── Terraform state files (import, sync, export) ───────────────────────────
 
-#[derive(Debug, Deserialize)]
+/// A Terraform state file (format version 4): read by import and sync, written by
+/// `oxid state export`.
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct TfState {
     #[serde(default)]
     version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terraform_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serial: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage: Option<String>,
+    #[serde(default)]
+    pub outputs: std::collections::BTreeMap<String, TfOutput>,
     #[serde(default)]
     pub resources: Vec<TfStateResource>,
-    #[serde(default)]
-    pub outputs: std::collections::HashMap<String, TfOutput>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct TfStateResource {
     /// The module instance (`module.a`, `module.a[0].module.b`); absent at the root.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     module: Option<String>,
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -474,28 +482,102 @@ fn default_mode() -> String {
     "managed".to_string()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct TfInstance {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_key: Option<serde_json::Value>,
+    /// `tainted`, or absent for an object that is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
     /// Set on the old object of a create_before_destroy replacement Terraform did not finish.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     deposed: Option<String>,
     #[serde(default)]
     pub schema_version: Option<i32>,
-    /// Base64 provider private data, as Terraform writes it.
-    #[serde(default)]
-    private: Option<String>,
     #[serde(default)]
     pub attributes: serde_json::Value,
     #[serde(default)]
     pub sensitive_attributes: serde_json::Value,
+    /// Base64 provider private data, as Terraform writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct TfOutput {
     pub value: serde_json::Value,
+    /// The value's cty type: written by export, not needed by import.
+    #[serde(rename = "type", default)]
+    value_type: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitive: Option<bool>,
+}
+
+/// The cty type of a JSON value, as Terraform state and `output -json` give it. oxid does not
+/// store output types: lists and maps read as the tuple and object types of expressions
+/// (`[a, b]`, `{ k = v }`, `[for ...]`, splats).
+/// shortcut: an output of a list, set or map attribute gets a tuple or object type, which
+/// Terraform counts as an output change; store the type with the output to fix.
+pub fn cty_type(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(_) | serde_json::Value::Null => serde_json::json!("string"),
+        serde_json::Value::Number(_) => serde_json::json!("number"),
+        serde_json::Value::Bool(_) => serde_json::json!("bool"),
+        serde_json::Value::Array(items) => {
+            let types: Vec<_> = items.iter().map(cty_type).collect();
+            serde_json::json!(["tuple", types])
+        }
+        serde_json::Value::Object(obj) => {
+            let types: serde_json::Map<_, _> =
+                obj.iter().map(|(k, v)| (k.clone(), cty_type(v))).collect();
+            serde_json::json!(["object", types])
+        }
+    }
+}
+
+/// A stored provider (`hashicorp/aws[.alias]`, or as imported) as Terraform state writes it:
+/// `provider["registry.terraform.io/hashicorp/aws"][.alias]`. `None` when there is none.
+fn tfstate_provider(stored: &str) -> Option<String> {
+    let instance = provider_instance(stored);
+    if instance.is_empty() {
+        return None;
+    }
+    let (source, alias) = crate::provider::manager::split_instance(&instance);
+    let source = match source.matches('/').count() {
+        0 => format!("registry.terraform.io/hashicorp/{source}"),
+        1 => format!("registry.terraform.io/{source}"),
+        _ => source.to_string(),
+    };
+    Some(match alias {
+        Some(alias) => format!("provider[\"{source}\"].{alias}"),
+        None => format!("provider[\"{source}\"]"),
+    })
+}
+
+/// A saved mark (`result`, `triggers["s"]`, `l[0]`) as a Terraform state cty path. A step
+/// not understood ends the path there, so it covers what contains it (never fails open).
+fn mark_path(mark: &str) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let (top, mut rest) = mark.split_at(mark.find('[').unwrap_or(mark.len()));
+    let mut steps = vec![json!({"type": "get_attr", "value": top})];
+    while let Some(after) = rest.strip_prefix('[') {
+        let mut values = serde_json::Deserializer::from_str(after).into_iter::<Value>();
+        let key = match values.next() {
+            Some(Ok(key)) => key,
+            _ => break,
+        };
+        let Some(next) = after[values.byte_offset()..].strip_prefix(']') else {
+            break;
+        };
+        let ty = match key {
+            Value::String(_) => "string",
+            Value::Number(_) => "number",
+            _ => break,
+        };
+        steps.push(json!({"type": "index", "value": {"value": key, "type": ty}}));
+        rest = next;
+    }
+    Value::Array(steps)
 }
 
 impl TfState {
@@ -572,6 +654,153 @@ impl TfState {
             })
         })
     }
+
+    /// The Terraform state of a workspace's rows and root outputs, as Terraform writes it.
+    /// Refuses, naming every row, what it cannot write faithfully: a row in a module, in a
+    /// status other than created or tainted, without a provider or a recorded schema version.
+    /// Sensitive values are written in plain text (as in Terraform state); an output that
+    /// could not be decrypted is refused. `schema_marks` holds, by address, the attributes
+    /// the provider schema marks sensitive: their marks are left out, as Terraform saves only
+    /// those the configuration gives (a row without an entry keeps them all).
+    pub(crate) fn export(
+        workspace: &Workspace,
+        resources: &[ResourceState],
+        outputs: &[OutputValue],
+        schema_marks: &std::collections::HashMap<String, Vec<String>>,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use base64::Engine;
+        let mut grouped: std::collections::BTreeMap<_, (String, Vec<TfInstance>)> =
+            Default::default();
+        let mut problems = Vec::new();
+        for r in resources {
+            let status = match r.status.as_str() {
+                status::CREATED => None,
+                status::TAINTED => Some(status::TAINTED.to_string()),
+                other => {
+                    problems.push(format!("{}: status `{other}`", r.address));
+                    continue;
+                }
+            };
+            if !r.module_path.is_empty() {
+                problems.push(format!("{}: in module {}", r.address, r.module_path));
+                continue;
+            }
+            let Some(provider) = tfstate_provider(&r.provider_source) else {
+                problems.push(format!("{}: no provider recorded", r.address));
+                continue;
+            };
+            let Some(schema_version) = r.schema_version else {
+                problems.push(format!(
+                    "{}: schema version not recorded (`oxid apply` records it)",
+                    r.address
+                ));
+                continue;
+            };
+            // `name["k"]` is a for_each key (a string), `name[0]` a count index (a number).
+            let base = tfstate_address(&r.resource_mode, &r.resource_type, &r.resource_name, None);
+            let index_key = match &r.index_key {
+                None => None,
+                Some(k)
+                    if r.address
+                        .strip_prefix(&base)
+                        .is_some_and(|s| s.starts_with("[\"")) =>
+                {
+                    Some(serde_json::Value::String(k.clone()))
+                }
+                Some(k) => match k.parse::<u64>() {
+                    Ok(n) => Some(n.into()),
+                    Err(_) => {
+                        problems.push(format!("{}: index key `{k}` not understood", r.address));
+                        continue;
+                    }
+                },
+            };
+            let attributes = serde_json::from_str(&r.attributes_json)
+                .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
+            let instance = TfInstance {
+                index_key,
+                status,
+                deposed: None,
+                schema_version: Some(schema_version),
+                attributes,
+                sensitive_attributes: r
+                    .sensitive_attrs
+                    .iter()
+                    .filter(|m| {
+                        let top = m.split('[').next().unwrap_or(m);
+                        !schema_marks
+                            .get(&r.address)
+                            .is_some_and(|keys| keys.iter().any(|k| k == top))
+                    })
+                    .map(|m| mark_path(m))
+                    .collect(),
+                private: (!r.private.is_empty())
+                    .then(|| base64::engine::general_purpose::STANDARD.encode(&r.private)),
+            };
+            let key = (
+                r.resource_mode.clone(),
+                r.resource_type.clone(),
+                r.resource_name.clone(),
+            );
+            let (first, instances) = grouped
+                .entry(key)
+                .or_insert_with(|| (provider.clone(), Vec::new()));
+            // Terraform state has one provider per resource, not per instance.
+            if *first != provider {
+                problems.push(format!(
+                    "{}: provider {provider}, but another instance has {first}",
+                    r.address
+                ));
+            }
+            instances.push(instance);
+        }
+        if !problems.is_empty() {
+            anyhow::bail!(
+                "Cannot export this state faithfully; nothing was written:\n  {}",
+                problems.join("\n  ")
+            );
+        }
+        let mut tf_outputs = std::collections::BTreeMap::new();
+        for o in outputs.iter().filter(|o| o.module_path.is_empty()) {
+            if let Some(e) = &o.decrypt_error {
+                anyhow::bail!("{e}; nothing was written");
+            }
+            let value = serde_json::from_str(&o.output_value)
+                .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
+            // Terraform keeps no null outputs.
+            if value.is_null() {
+                continue;
+            }
+            let output = TfOutput {
+                value_type: cty_type(&value),
+                value,
+                sensitive: o.sensitive.then_some(true),
+            };
+            tf_outputs.insert(o.output_name.clone(), output);
+        }
+        Ok(TfState {
+            version: Some(4),
+            // Terraform refuses state written by a newer version than itself.
+            terraform_version: Some("1.0.0".to_string()),
+            serial: Some(workspace.serial),
+            lineage: Some(workspace.lineage.clone()),
+            outputs: tf_outputs,
+            resources: grouped
+                .into_iter()
+                .map(
+                    |((mode, resource_type, name), (provider, instances))| TfStateResource {
+                        module: None,
+                        mode,
+                        resource_type,
+                        name,
+                        provider,
+                        instances,
+                    },
+                )
+                .collect(),
+        })
+    }
 }
 
 /// Debug builds only: `OXID_TEST_FAULT=fail-tfstate-row:<address>` fails the import or sync
@@ -591,6 +820,14 @@ impl TfStateResource {
 }
 
 impl TfInstance {
+    /// The `status` of the row it is stored as.
+    pub fn row_status(&self) -> &'static str {
+        match self.status.as_deref() {
+            Some("tainted") => status::TAINTED,
+            _ => status::CREATED,
+        }
+    }
+
     pub fn private_bytes(&self) -> Option<Vec<u8>> {
         decode_tfstate_private(self.private.as_deref())
     }

@@ -1060,7 +1060,7 @@ impl StateBackend for SqliteBackend {
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
                         attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, 'created', ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                     VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
                      ON CONFLICT(workspace_id, address) DO NOTHING",
                     params![
                         uuid::Uuid::new_v4().to_string(),
@@ -1076,6 +1076,7 @@ impl StateBackend for SqliteBackend {
                         instance.schema_version.unwrap_or(0),
                         now,
                         instance.private_bytes(),
+                        instance.row_status(),
                     ],
                 )
                 .with_context(|| format!("Failed to import {address}"))?;
@@ -1153,7 +1154,7 @@ impl StateBackend for SqliteBackend {
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, 'created', ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
                  ON CONFLICT(workspace_id, address) DO UPDATE SET
                     attributes_json = excluded.attributes_json,
                     sensitive_attrs = excluded.sensitive_attrs,
@@ -1177,6 +1178,7 @@ impl StateBackend for SqliteBackend {
                     instance.schema_version.unwrap_or(0),
                     now,
                     instance.private_bytes(),
+                    instance.row_status(),
                 ],
             )
             .with_context(|| format!("Failed to sync {address}"))?;
