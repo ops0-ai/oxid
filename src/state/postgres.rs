@@ -1056,12 +1056,15 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
+        // A TTL with no expiry (0, out of range) would turn the locks permanent: refused.
+        let ttl = ttl_interval(Some(ttl_secs))
+            .with_context(|| format!("invalid lock TTL {ttl_secs}s for a renewal"))?;
         // An expired lock stays lost: the run's writes were fenced off meanwhile.
         let renewed = sqlx::query(
             "UPDATE resource_locks SET expires_at = clock_timestamp() + make_interval(secs => $1)
              WHERE lock_id = ANY($2) AND (expires_at IS NULL OR expires_at >= clock_timestamp())",
         )
-        .bind(ttl_interval(Some(ttl_secs)))
+        .bind(ttl)
         .bind(lock_ids)
         .execute(&self.pool)
         .await?
@@ -1314,8 +1317,10 @@ impl StateBackend for PostgresBackend {
         name: &str,
         value: &str,
         sensitive: bool,
+        fence: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        check_workspace_fence(&mut tx, workspace_id, fence).await?;
         self.write_output(&mut *tx, workspace_id, module_path, name, value, sensitive)
             .await?;
         bump_serial(&mut *tx, workspace_id).await?;
@@ -1375,7 +1380,10 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         module_path: &str,
         keep: &[String],
+        fence: Option<&str>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        check_workspace_fence(&mut tx, workspace_id, fence).await?;
         sqlx::query(
             "WITH d AS (DELETE FROM resource_outputs
                         WHERE workspace_id = $1 AND module_path = $2
@@ -1387,8 +1395,9 @@ impl StateBackend for PostgresBackend {
         .bind(workspace_id)
         .bind(module_path)
         .bind(keep)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2410,6 +2419,35 @@ async fn check_fence<'a>(
             }
             .into());
         }
+    }
+    Ok(())
+}
+
+/// The fence of a workspace-wide write (outputs): `holder` has some unexpired lock there, held
+/// FOR KEY SHARE until the commit (as [`check_fence`]).
+async fn check_workspace_fence(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    holder: Option<&str>,
+) -> Result<()> {
+    let Some(holder) = holder else {
+        return Ok(());
+    };
+    let held: Option<String> = sqlx::query_scalar(
+        "SELECT resource_address FROM resource_locks
+         WHERE workspace_id = $1 AND locked_by = $2
+           AND (expires_at IS NULL OR expires_at >= clock_timestamp())
+         ORDER BY resource_address LIMIT 1 FOR KEY SHARE",
+    )
+    .bind(workspace_id)
+    .bind(holder)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if held.is_none() {
+        return Err(StateError::NotLocked {
+            address: "the workspace's outputs".to_string(),
+        }
+        .into());
     }
     Ok(())
 }

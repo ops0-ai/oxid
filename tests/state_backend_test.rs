@@ -960,6 +960,13 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
     );
     a.release_locks(&a_locks).await.unwrap();
 
+    // A renewal with no expiry (TTL 0) is refused: it would make the lock permanent.
+    let y = ids(a.acquire_locks(&ws, &s(&["y"]), "A", 600).await.unwrap());
+    a.renew_locks(&y, 0).await.unwrap_err();
+    let held = b.is_locked("y", &ws).await.unwrap().unwrap();
+    assert!(held.expires_at.is_some());
+    a.release_locks(&y).await.unwrap();
+
     // The workspace lock covers every address.
     a.acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "A", 600)
         .await
@@ -1063,7 +1070,9 @@ async fn sqlite_query_read_only() {
     assert!(!dir.path().join("x.db").exists());
     // The authorizer is removed afterwards: normal writes still work.
     let ws = b.get_workspace("ws").await.unwrap().unwrap();
-    b.set_output(&ws.id, "", "o", "1", false).await.unwrap();
+    b.set_output(&ws.id, "", "o", "1", false, None)
+        .await
+        .unwrap();
     b.clear_outputs(&ws.id, "").await.unwrap();
     let after = b.get_workspace("ws").await.unwrap().unwrap();
     assert_eq!(after.serial, ws.serial + 2);
@@ -1865,7 +1874,7 @@ mod pg {
         for t in [&a, &b] {
             let be = t.backend().await;
             let ws = be.create_workspace("w").await.unwrap();
-            be.set_output(&ws, "", "pw", "\"hunter2\"", true)
+            be.set_output(&ws, "", "pw", "\"hunter2\"", true, None)
                 .await
                 .unwrap();
             let got = be.get_output(&ws, "", "pw").await.unwrap().unwrap();
@@ -1906,7 +1915,7 @@ mod pg {
         let be = t.backend().await;
         let ws = be.create_workspace("w").await.unwrap();
         let e = be
-            .set_output(&ws, "", "pw", "\"hunter2\"", true)
+            .set_output(&ws, "", "pw", "\"hunter2\"", true, None)
             .await
             .unwrap_err();
         assert!(
@@ -1914,7 +1923,9 @@ mod pg {
             "{e:#}"
         );
         assert_eq!(stored().await, None, "nothing stored without a key");
-        be.set_output(&ws, "", "plain", "1", false).await.unwrap();
+        be.set_output(&ws, "", "plain", "1", false, None)
+            .await
+            .unwrap();
 
         // Written by earlier versions: pgcrypto defaults, key = SHA-256 of OXID_DATABASE_URL.
         let legacy = hex::encode(sha2::Sha256::digest(
@@ -1940,7 +1951,9 @@ mod pg {
                 .output_value,
             "\"old\""
         );
-        be.set_output(&ws, "", "pw", "\"new\"", true).await.unwrap();
+        be.set_output(&ws, "", "pw", "\"new\"", true, None)
+            .await
+            .unwrap();
         let ciphertext = stored().await.unwrap();
         let with = |key: &str| {
             sqlx::query_scalar::<_, String>(
@@ -1982,7 +1995,7 @@ mod pg {
         set_key(Some("k"));
         let be = t.backend().await;
         let ws = be.create_workspace("w").await.unwrap();
-        be.set_output(&ws, "", "pw", "\"hunter2\"", true)
+        be.set_output(&ws, "", "pw", "\"hunter2\"", true, None)
             .await
             .unwrap();
         let admin = sqlx::PgPool::connect(&t.url).await.unwrap();
@@ -2036,10 +2049,12 @@ mod pg {
         set_key(Some("right-key"));
         let be = t.backend().await;
         let ws = be.create_workspace("w").await.unwrap();
-        be.set_output(&ws, "", "pw", "\"hunter2\"", true)
+        be.set_output(&ws, "", "pw", "\"hunter2\"", true, None)
             .await
             .unwrap();
-        be.set_output(&ws, "", "plain", "1", false).await.unwrap();
+        be.set_output(&ws, "", "plain", "1", false, None)
+            .await
+            .unwrap();
         set_key(Some("wrong-key"));
         let be = t.backend().await;
         let listed = be.list_outputs(&ws, None).await;

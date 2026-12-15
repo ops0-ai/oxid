@@ -212,7 +212,10 @@ pub trait StateBackend: Send + Sync {
 
     // ─── Outputs ────────────────────────────────────────────────────────────
 
-    /// Set an output value.
+    /// Set an output value. With `fence` (a lock holder, as `commit_change`'s), the same
+    /// transaction first checks that the holder still has an unexpired lock in the workspace
+    /// (any address: outputs belong to the whole workspace), else fails with
+    /// `StateError::NotLocked` and writes nothing.
     async fn set_output(
         &self,
         workspace_id: &str,
@@ -220,6 +223,7 @@ pub trait StateBackend: Send + Sync {
         name: &str,
         value: &str,
         sensitive: bool,
+        fence: Option<&str>,
     ) -> Result<()>;
 
     /// Get an output value.
@@ -237,12 +241,14 @@ pub trait StateBackend: Send + Sync {
         module_path: Option<&str>,
     ) -> Result<Vec<OutputValue>>;
 
-    /// Delete the outputs of a module path whose names are not in `keep`.
+    /// Delete the outputs of a module path whose names are not in `keep`, fenced as
+    /// `set_output`.
     async fn retain_outputs(
         &self,
         workspace_id: &str,
         module_path: &str,
         keep: &[String],
+        fence: Option<&str>,
     ) -> Result<()>;
 
     /// Clear all outputs for a module path.

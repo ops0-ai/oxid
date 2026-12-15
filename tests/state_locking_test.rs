@@ -323,7 +323,9 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
 /// Lock renewal that fails (the database refuses, or hangs past the next renewal) stops the
 /// run: what is in flight finishes, nothing new starts, and the command fails saying state
 /// may need reconciling (before, a failed renewal was only logged, and a hung one never ended,
-/// while the leases ran out).
+/// while the leases ran out). Its 8s lease is never renewed, so the in-flight object, done
+/// long after it ran out, is fenced off into the errored file: no outcome depends on timing
+/// but the stop (by about 4s) coming before the 20s create ends.
 #[test]
 fn a_failed_lock_renewal_stops_the_run() {
     for (fault, says) in [
@@ -332,26 +334,25 @@ fn a_failed_lock_renewal_stops_the_run() {
     ] {
         let dir = project(&format!(
             r#"{PROVIDERS}
-resource "time_sleep" "slow" {{ create_duration = "10s" }}
+resource "time_sleep" "slow" {{ create_duration = "20s" }}
 resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
 "#
         ));
         ok(oxid(dir.path(), &["init"]));
-        // Renewed every 4s: the first renewal fails (the run stops ~8s in) while time_sleep.slow
-        // is in flight; the 16s lease outlives its save.
-        let env = [
-            ("OXID_TEST_LOCK_TTL_SECS", "16"),
-            ("OXID_TEST_FAULT", fault),
-        ];
+        // Renewed every 2s: the first renewal fails while time_sleep.slow is in flight.
+        let env = [("OXID_TEST_LOCK_TTL_SECS", "8"), ("OXID_TEST_FAULT", fault)];
         let out = fails(oxid_env(dir.path(), &["apply", "--auto-approve"], &env));
         assert!(
             out.contains("could not be renewed") && out.contains(says),
             "{fault}: {out}"
         );
         assert!(out.contains("oxid plan"), "{out}");
-        // In flight: finished and saved. Not started: never started.
-        assert_eq!(rows(dir.path()).len(), 1, "{fault}: {out}");
-        assert!(rows(dir.path())[0].starts_with("time_sleep.slow="), "{out}");
+        // In flight: finished, kept for `oxid state recover`. Not started: never started.
+        assert!(rows(dir.path()).is_empty(), "{fault}: {out}");
+        let files = errored_files(dir.path());
+        assert_eq!(files.len(), 1, "{fault}: {out}");
+        let saved = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(saved.contains("time_sleep.slow"), "{saved}");
         assert!(
             !out.contains("null_resource.after: Creating"),
             "{fault}: {out}"
@@ -565,28 +566,61 @@ fn outputs_are_stored_under_the_runs_locks() {
     ok(apply.wait_with_output().unwrap());
     assert_eq!(query(dir.path(), "SELECT 1 FROM resource_outputs").len(), 1);
     assert!(query(dir.path(), "SELECT 1 FROM resource_locks").is_empty());
+
+    // Unlocked while it is about to store them: it stores none (they are fenced on its locks).
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{PROVIDERS}\nresource \"null_resource\" \"a\" {{ triggers = {{ v = \"2\" }} }}\noutput \"id\" {{ value = null_resource.a.id }}\noutput \"more\" {{ value = 1 }}\n"
+        ),
+    )
+    .unwrap();
+    let apply = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "pause-before-outputs:run")],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    wait_for(
+        dir.path(),
+        "SELECT 1 FROM runs WHERE status = 'succeeded' AND operation = 'apply' GROUP BY operation HAVING COUNT(*) = 2",
+    );
+    ok(oxid(dir.path(), &["state", "unlock", "null_resource.a"]));
+    let out = fails(apply.wait_with_output().unwrap());
+    assert!(
+        out.contains("the state lock on the workspace's outputs is gone"),
+        "{out}"
+    );
+    let names = query(dir.path(), "SELECT output_name FROM resource_outputs");
+    assert_eq!(names.len(), 1, "{names:?}");
 }
 
 /// SQLite "database is locked" (another process writing past the busy timeout) while taking
-/// locks is retried within `-lock-timeout`, like a lock another run holds (before, the command
-/// failed at once). The hook makes the first attempt find the database locked.
+/// locks is retried, like a lock another run holds: for a few seconds even at the default
+/// `-lock-timeout=0s`, then up to `-lock-timeout` (before, the command failed at once).
 #[test]
-fn a_busy_sqlite_database_is_retried_within_the_lock_timeout() {
+fn a_busy_sqlite_database_is_retried() {
     let dir = project("");
     ok(oxid(dir.path(), &["init"]));
-    let busy = [("OXID_TEST_FAULT", "busy-once:locks")];
-    let clear = |timeout: &str| {
+    let clear = |fault: &str, timeout: &str| {
         oxid_env(
             dir.path(),
             &["state", "pending", "clear", "null_resource.x", timeout],
-            &busy,
+            &[("OXID_TEST_FAULT", fault)],
         )
     };
-    let out = fails(clear("-lock-timeout=0s"));
+    // Busy once: retried within the grace period, whatever the lock timeout.
+    let out = ok(clear("busy-once:locks", "-lock-timeout=0s"));
+    assert!(out.contains("nothing to clear"), "{out}");
+    // Busy for good: given up after the grace period, naming the cause.
+    let started = std::time::Instant::now();
+    let out = fails(clear("busy-always:locks", "-lock-timeout=0s"));
     assert!(
         out.contains("stayed locked by another oxid process") && out.contains("database is locked"),
         "{out}"
     );
-    let out = ok(clear("-lock-timeout=10s"));
-    assert!(out.contains("nothing to clear"), "{out}");
+    assert!(started.elapsed().as_secs() >= 4, "{out}");
 }

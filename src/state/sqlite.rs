@@ -65,11 +65,12 @@ impl SqliteBackend {
         let now = now_dt.to_rfc3339();
         let expires_at = lock_expiry(now_dt, ttl_secs).map(|t| t.to_rfc3339());
 
-        // Test hook (debug builds): the first acquisition finds the database locked by
-        // another process for longer than the busy timeout.
+        // Test hooks (debug builds): the first acquisition (or every one) finds the database
+        // locked by another process for longer than the busy timeout.
         static BUSY_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if crate::executor::test_fault("busy-once", "locks")
-            && !BUSY_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+        if crate::executor::test_fault("busy-always", "locks")
+            || (crate::executor::test_fault("busy-once", "locks")
+                && !BUSY_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst))
         {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
@@ -444,7 +445,10 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
-        let expires_at = lock_expiry(chrono::Utc::now(), Some(ttl_secs)).map(|t| t.to_rfc3339());
+        // A TTL with no expiry (0, out of range) would turn the locks permanent: refused.
+        let expires_at = lock_expiry(chrono::Utc::now(), Some(ttl_secs))
+            .with_context(|| format!("invalid lock TTL {ttl_secs}s for a renewal"))?
+            .to_rfc3339();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let now = Self::now();
@@ -726,10 +730,12 @@ impl StateBackend for SqliteBackend {
         name: &str,
         value: &str,
         sensitive: bool,
+        fence: Option<&str>,
     ) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let mut guard = self.conn.lock().unwrap();
         let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_workspace_fence(&conn, workspace_id, fence)?;
         conn.execute(
             "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -816,10 +822,12 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         module_path: &str,
         keep: &[String],
+        fence: Option<&str>,
     ) -> Result<()> {
         let keep = serde_json::to_string(keep)?;
         let mut guard = self.conn.lock().unwrap();
         let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_workspace_fence(&conn, workspace_id, fence)?;
         let n = conn.execute(
             "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2
                AND output_name NOT IN (SELECT value FROM json_each(?3))",
@@ -1480,6 +1488,26 @@ fn check_fence<'a>(
             }
             .into());
         }
+    }
+    Ok(())
+}
+
+/// The fence of a workspace-wide write (outputs): `holder` has some unexpired lock there.
+fn check_workspace_fence(tx: &Connection, workspace_id: &str, holder: Option<&str>) -> Result<()> {
+    let Some(holder) = holder else {
+        return Ok(());
+    };
+    let held = tx
+        .prepare_cached(
+            "SELECT 1 FROM resource_locks WHERE workspace_id = ?1 AND locked_by = ?2
+               AND (expires_at IS NULL OR expires_at >= ?3)",
+        )?
+        .exists(params![workspace_id, holder, SqliteBackend::now()])?;
+    if !held {
+        return Err(StateError::NotLocked {
+            address: "the workspace's outputs".to_string(),
+        }
+        .into());
     }
     Ok(())
 }

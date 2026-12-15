@@ -1296,7 +1296,7 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 .filter(|c| c.address.starts_with("data."))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan).await?;
+            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan, None).await?;
         }
 
         return Ok(());
@@ -1400,7 +1400,15 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
                 .filter(|r| r.address.starts_with("data."))
                 .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan).await?;
+            store_outputs(
+                &workspace,
+                &backend,
+                &ws.id,
+                &data_states,
+                &plan,
+                Some(state::lock::process_holder()),
+            )
+            .await?;
         }
         Ok(summary)
     })
@@ -1693,15 +1701,17 @@ async fn acquire_run_locks(
             Err(e) => e,
         };
         let waited = started.elapsed();
-        // SQLite busy with another process's write: retried like a held lock.
+        // SQLite busy with another process's (short) write: retried like a held lock, for at
+        // least a few seconds whatever -lock-timeout says.
         if state::sqlite::is_busy(&e) {
-            if waited >= timeout {
+            let limit = timeout.max(std::time::Duration::from_secs(5));
+            if waited >= limit {
                 return Err(e.context(
                     "Error acquiring the state lock: the state database stayed locked by another \
                      oxid process (retry with -lock-timeout=<duration>)",
                 ));
             }
-            tokio::time::sleep(delay.min(timeout - waited)).await;
+            tokio::time::sleep(delay.min(limit - waited)).await;
             delay = (delay * 2).min(std::time::Duration::from_secs(16));
             continue;
         }
@@ -1781,6 +1791,8 @@ async fn store_outputs(
     // The plan: which attributes are shown masked, and which outputs it covers (a targeted
     // plan leaves out those depending on something untargeted, as in OpenTofu)
     plan: &executor::engine::PlanSummary,
+    // The lock holder outputs are fenced on (see `StateBackend::set_output`); none without locks
+    fence: Option<&str>,
 ) -> Result<()> {
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -1827,7 +1839,7 @@ async fn store_outputs(
     // Outputs removed from the configuration are removed from state.
     let configured: Vec<String> = workspace.outputs.iter().map(|o| o.name.clone()).collect();
     backend
-        .retain_outputs(workspace_id, "", &configured)
+        .retain_outputs(workspace_id, "", &configured, fence)
         .await
         .context("Failed to remove outputs no longer in the configuration")?;
     let outputs: Vec<_> = workspace
@@ -1868,7 +1880,7 @@ async fn store_outputs(
 
         let value_str = serde_json::to_string(&value)?;
         if let Err(e) = backend
-            .set_output(workspace_id, "", &output.name, &value_str, sensitive)
+            .set_output(workspace_id, "", &output.name, &value_str, sensitive, fence)
             .await
         {
             unstored.push(format!("output \"{}\": {e:#}", output.name));
