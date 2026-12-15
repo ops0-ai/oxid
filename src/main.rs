@@ -2427,6 +2427,8 @@ async fn export_tfstate(
     }
     let pm = provider_manager(&cli.working_dir);
     let mut schemas = std::collections::HashMap::new();
+    // Resource schemas and their schema-sensitive attributes, by base address.
+    let mut resource_schemas = std::collections::HashMap::new();
     let mut schema_keys: std::collections::HashMap<String, Vec<String>> = Default::default();
     for (b, instance, ty, data) in wanted {
         let source = provider::manager::split_instance(&instance).0.to_string();
@@ -2434,10 +2436,17 @@ async fn export_tfstate(
             continue; // no provider: refused by the export
         }
         if !schemas.contains_key(&source) {
-            let loaded = pm.load_schema(&source, ">= 0.0.0").await;
+            // Only the locked versions oxid installed: never a download that would change
+            // .terraform.lock.hcl, or a schema of another version than wrote the state.
+            let loaded = match pm.is_locked(&source) {
+                Ok(true) => pm.load_schema(&source, ">= 0.0.0").await,
+                Ok(false) => Err(anyhow::anyhow!("not in .terraform.lock.hcl")),
+                Err(e) => Err(e),
+            };
             if let Err(ref e) = loaded {
                 warn(format!(
-                    "cannot load the schema of provider {source} ({e:#})"
+                    "cannot load the schema of provider {source} ({e:#}); its resources keep \
+                     their stored marks"
                 ));
             }
             schemas.insert(source.clone(), loaded.ok());
@@ -2447,14 +2456,15 @@ async fn export_tfstate(
             false => s.resource(&ty),
         });
         if let Some(schema) = schema {
-            schema_keys.insert(b, executor::engine::schema_sensitive_keys(&schema));
+            schema_keys.insert(b.clone(), executor::engine::schema_sensitive_keys(&schema));
+            resource_schemas.insert(b, schema);
         }
     }
     let mut from_config = config.as_ref().ok().map(|(w, vars)| {
         let empty = dag::resource_graph::statically_empty(w, vars);
         executor::marks::Marks::new(w, schema_keys.clone(), vars, &empty)
     });
-    let mut marks = std::collections::HashMap::new();
+    let mut paths = std::collections::HashMap::new();
     for r in &resources {
         let b = base(&r.resource_mode, &r.resource_type, &r.resource_name);
         // A for_each key (`name["k"]`); a count index does not change the marks.
@@ -2463,18 +2473,37 @@ async fn export_tfstate(
             .as_deref()
             .filter(|_| r.address.ends_with("\"]"));
         let configured = from_config.as_mut().and_then(|m| m.config_of(&b, key));
-        let keys = schema_keys.get(&b);
-        let written = configured.unwrap_or_else(|| {
-            let schema_marked = |m: &String| {
+        let Some(schema) = resource_schemas.get(&b) else {
+            continue; // the stored marks
+        };
+        let written: Vec<String> = configured.unwrap_or_else(|| {
+            let keys = &schema_keys[&b];
+            let schema_marked = |m: &&String| {
                 let top = m.split('[').next().unwrap_or(m);
-                keys.is_some_and(|keys| keys.iter().any(|k| k == top))
+                keys.iter().any(|k| k == top)
             };
             let stored = r.sensitive_attrs.iter();
             stored.filter(|m| !schema_marked(m)).cloned().collect()
         });
-        marks.insert(r.address.clone(), written);
+        let written = written
+            .iter()
+            .map(|m| state::models::mark_path(m, Some(schema)))
+            .collect();
+        paths.insert(r.address.clone(), written);
     }
-    let tfstate = state::models::TfState::export(&ws, &resources, &outputs, &marks)?;
+    // Sensitive as the configuration declares (the stored flag is also set for a value that
+    // shows a secret, which Terraform does not do).
+    let sensitive_outputs = match config {
+        Ok((ref w, _)) => w
+            .outputs
+            .iter()
+            .map(|o| (o.name.clone(), o.sensitive))
+            .collect(),
+        Err(_) => Default::default(),
+    };
+    let tfstate =
+        state::models::TfState::export(&ws, &resources, &outputs, &paths, &sensitive_outputs)?;
+    report_pending(cli, &[]); // errored-objects files: objects missing from this state
 
     // shortcut: output types are not stored (see `cty_type`); store them to drop the warning.
     let structured: Vec<&str> = outputs
@@ -2651,15 +2680,33 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
 
         StateCommands::Export { out_file } => {
             // Never over a file: it may be the Terraform state oxid imported from.
+            let exists = |path: &str| {
+                anyhow::anyhow!(
+                    "{path} already exists: remove it or export to another file. Nothing was \
+                     written."
+                )
+            };
             if let Some(path) = out_file.as_deref() {
                 if std::fs::symlink_metadata(path).is_ok() {
-                    bail!("{path} already exists: remove it or export to another file. Nothing was written.");
+                    return Err(exists(path));
                 }
             }
             let json = export_tfstate(cli, &*backend, &ws).await?;
             match out_file {
                 Some(path) => {
-                    write_private_file(Path::new(path), &json)
+                    use std::io::Write;
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+                    let mut file = match opts.open(path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Err(exists(path))
+                        }
+                        opened => opened.with_context(|| format!("Failed to create {path}"))?,
+                    };
+                    file.write_all(&json)
+                        .and_then(|()| file.sync_all())
                         .with_context(|| format!("Failed to write {path}"))?;
                     eprintln!(
                         "  {} Wrote {path} (it holds sensitive values in plain text)",

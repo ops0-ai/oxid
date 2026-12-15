@@ -554,30 +554,103 @@ fn tfstate_provider(stored: &str) -> Option<String> {
     })
 }
 
-/// A saved mark (`result`, `triggers["s"]`, `l[0]`) as a Terraform state cty path. A step
-/// not understood ends the path there, so it covers what contains it (never fails open).
-fn mark_path(mark: &str) -> serde_json::Value {
-    use serde_json::{json, Value};
-    let (top, mut rest) = mark.split_at(mark.find('[').unwrap_or(mark.len()));
-    let mut steps = vec![json!({"type": "get_attr", "value": top})];
-    while let Some(after) = rest.strip_prefix('[') {
-        let mut values = serde_json::Deserializer::from_str(after).into_iter::<Value>();
-        let key = match values.next() {
-            Some(Ok(key)) => key,
-            _ => break,
-        };
-        let Some(next) = after[values.byte_offset()..].strip_prefix(']') else {
+/// Where a mark's path points while it is walked: into a block of the resource schema, a
+/// nested block with its nesting mode, a cty type, or anything (no schema).
+#[derive(Clone, Copy)]
+enum SchemaAt<'a> {
+    Any,
+    Block(&'a serde_json::Value),
+    Nested(i64, &'a serde_json::Value),
+    Type(&'a serde_json::Value),
+}
+
+/// The cty path steps of mark step `step` from `at`, and where they lead; `None` when the
+/// path cannot go further (a set, a primitive, a name the schema does not have).
+fn path_step<'a>(
+    at: SchemaAt<'a>,
+    step: &serde_json::Value,
+) -> Option<(Vec<serde_json::Value>, SchemaAt<'a>)> {
+    use serde_json::json;
+    let get_attr = |name: &str| json!({"type": "get_attr", "value": name});
+    let index = |key: &serde_json::Value| {
+        let ty = if key.is_string() { "string" } else { "number" };
+        json!({"type": "index", "value": {"value": key, "type": ty}})
+    };
+    let named = |items: &'a serde_json::Value, field: &str, name: &str| {
+        let items = items.as_array()?.iter();
+        items
+            .into_iter()
+            .find(|i| i.get(field).and_then(|n| n.as_str()) == Some(name))
+    };
+    match at {
+        SchemaAt::Any if step.is_string() || step.is_u64() => Some((vec![index(step)], at)),
+        SchemaAt::Any => None,
+        SchemaAt::Block(block) => {
+            let name = step.as_str()?;
+            if let Some(a) = named(block.get("attributes")?, "name", name) {
+                return Some((vec![get_attr(name)], SchemaAt::Type(a.get("type")?)));
+            }
+            let bt = named(block.get("block_types")?, "type_name", name)?;
+            let nesting = bt.get("nesting")?.as_i64()?;
+            Some((
+                vec![get_attr(name)],
+                SchemaAt::Nested(nesting, bt.get("block")?),
+            ))
+        }
+        // SINGLE and GROUP blocks are objects; LIST blocks lists (one written once is
+        // element 0), MAP blocks maps of objects; SET elements have no path.
+        SchemaAt::Nested(1 | 5, block) => path_step(SchemaAt::Block(block), step),
+        SchemaAt::Nested(2, block) if step.is_u64() => {
+            Some((vec![index(step)], SchemaAt::Block(block)))
+        }
+        SchemaAt::Nested(2, block) => {
+            let (mut steps, next) = path_step(SchemaAt::Block(block), step)?;
+            steps.insert(0, index(&0.into()));
+            Some((steps, next))
+        }
+        SchemaAt::Nested(4, block) if step.is_string() => {
+            Some((vec![index(step)], SchemaAt::Block(block)))
+        }
+        SchemaAt::Nested(..) => None,
+        SchemaAt::Type(ty) => {
+            let (kind, inner) = (ty.get(0)?.as_str()?, ty.get(1)?);
+            match kind {
+                "object" => {
+                    let name = step.as_str()?;
+                    Some((vec![get_attr(name)], SchemaAt::Type(inner.get(name)?)))
+                }
+                "map" if step.is_string() => Some((vec![index(step)], SchemaAt::Type(inner))),
+                "list" if step.is_u64() => Some((vec![index(step)], SchemaAt::Type(inner))),
+                "tuple" => {
+                    let elem = inner.get(usize::try_from(step.as_u64()?).ok()?)?;
+                    Some((vec![index(step)], SchemaAt::Type(elem)))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// A saved mark (`result`, `triggers["s"]`, `subject["common_name"]`, `l[0]`) as a Terraform
+/// state cty path, following the resource `schema` when there is one: `get_attr` into objects
+/// and blocks, number `index` into lists (a list block written once is element 0), string
+/// `index` into maps. A step not understood ends the path there, so it covers what contains
+/// it (never fails open).
+pub fn mark_path(mark: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+    let (top, steps) = crate::executor::marks::path_steps(mark);
+    let mut path = vec![serde_json::json!({"type": "get_attr", "value": top})];
+    let mut at = match schema.and_then(|s| s.get("block")) {
+        Some(block) => path_step(SchemaAt::Block(block), &top.into()).map(|(_, at)| at),
+        None => Some(SchemaAt::Any),
+    };
+    for step in steps.iter().flatten() {
+        let Some((steps, next)) = at.and_then(|at| path_step(at, step)) else {
             break;
         };
-        let ty = match key {
-            Value::String(_) => "string",
-            Value::Number(_) => "number",
-            _ => break,
-        };
-        steps.push(json!({"type": "index", "value": {"value": key, "type": ty}}));
-        rest = next;
+        path.extend(steps);
+        at = Some(next);
     }
-    Value::Array(steps)
+    serde_json::Value::Array(path)
 }
 
 impl TfState {
@@ -659,13 +732,16 @@ impl TfState {
     /// Refuses, naming every row, what it cannot write faithfully: a row in a module, in a
     /// status other than created or tainted, without a provider or a recorded schema version.
     /// Sensitive values are written in plain text (as in Terraform state); an output that
-    /// could not be decrypted is refused. `marks` holds, by address, the sensitive marks to
-    /// write instead of the stored ones (Terraform saves only those the configuration gives).
+    /// could not be decrypted is refused. `sensitive_paths` holds, by address, the
+    /// `sensitive_attributes` to write instead of the stored marks (Terraform saves only those
+    /// the configuration gives); `sensitive_outputs` whether an output is sensitive, instead
+    /// of the stored flag (which values showing a secret also set).
     pub(crate) fn export(
         workspace: &Workspace,
         resources: &[ResourceState],
         outputs: &[OutputValue],
-        marks: &std::collections::HashMap<String, Vec<String>>,
+        sensitive_paths: &std::collections::HashMap<String, Vec<serde_json::Value>>,
+        sensitive_outputs: &std::collections::HashMap<String, bool>,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         use base64::Engine;
@@ -723,12 +799,14 @@ impl TfState {
                 deposed: None,
                 schema_version: Some(schema_version),
                 attributes,
-                sensitive_attributes: marks
-                    .get(&r.address)
-                    .unwrap_or(&r.sensitive_attrs)
-                    .iter()
-                    .map(|m| mark_path(m))
-                    .collect(),
+                sensitive_attributes: match sensitive_paths.get(&r.address) {
+                    Some(paths) => paths.clone().into(),
+                    None => r
+                        .sensitive_attrs
+                        .iter()
+                        .map(|m| mark_path(m, None))
+                        .collect(),
+                },
                 private: (!r.private.is_empty())
                     .then(|| base64::engine::general_purpose::STANDARD.encode(&r.private)),
             };
@@ -769,7 +847,11 @@ impl TfState {
             let output = TfOutput {
                 value_type: cty_type(&value),
                 value,
-                sensitive: o.sensitive.then_some(true),
+                sensitive: sensitive_outputs
+                    .get(&o.output_name)
+                    .copied()
+                    .unwrap_or(o.sensitive)
+                    .then_some(true),
             };
             tf_outputs.insert(o.output_name.clone(), output);
         }
@@ -834,5 +916,62 @@ impl TfInstance {
     /// The attributes as `resource_history` stores them: masked by `marks`, as apply does.
     pub fn history(&self, marks: &[String]) -> anyhow::Result<String> {
         crate::executor::engine::history_attributes(&self.attributes, marks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_path;
+    use serde_json::json;
+
+    fn attr(name: &str) -> serde_json::Value {
+        json!({"type": "get_attr", "value": name})
+    }
+
+    fn index(key: serde_json::Value) -> serde_json::Value {
+        let ty = if key.is_string() { "string" } else { "number" };
+        json!({"type": "index", "value": {"value": key, "type": ty}})
+    }
+
+    /// Marks follow the schema to Terraform's cty paths: blocks and objects by attribute,
+    /// list blocks by element (a block written once is element 0), maps by key; a set ends
+    /// the path at the set.
+    #[test]
+    fn mark_paths_follow_the_schema() {
+        let schema = json!({"block": {
+            "attributes": [
+                {"name": "tags", "type": ["map", "string"]},
+                {"name": "obj", "type": ["object", {"a": "string"}]},
+                {"name": "ids", "type": ["set", "string"]},
+            ],
+            "block_types": [
+                {"type_name": "subject", "nesting": 2, "block": {
+                    "attributes": [{"name": "cn", "type": "string"}]}},
+                {"type_name": "one", "nesting": 1, "block": {
+                    "attributes": [{"name": "x", "type": "string"}]}},
+            ],
+        }});
+        let path = |m: &str| mark_path(m, Some(&schema));
+        assert_eq!(
+            path(r#"tags["k"]"#),
+            json!([attr("tags"), index(json!("k"))])
+        );
+        assert_eq!(path(r#"obj["a"]"#), json!([attr("obj"), attr("a")]));
+        assert_eq!(
+            path(r#"subject["cn"]"#),
+            json!([attr("subject"), index(json!(0)), attr("cn")])
+        );
+        assert_eq!(
+            path(r#"subject[1]["cn"]"#),
+            json!([attr("subject"), index(json!(1)), attr("cn")])
+        );
+        assert_eq!(path(r#"one["x"]"#), json!([attr("one"), attr("x")]));
+        assert_eq!(path(r#"ids["a"]"#), json!([attr("ids")]));
+        assert_eq!(path("unknown[0]"), json!([attr("unknown")]));
+        // Without a schema, strings index maps and numbers lists.
+        assert_eq!(
+            mark_path(r#"t["k"][0]"#, None),
+            json!([attr("t"), index(json!("k")), index(json!(0))])
+        );
     }
 }

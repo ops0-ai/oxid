@@ -100,6 +100,8 @@ output "pw" {
 }
 output "ids" { value = [for r in random_id.c : r.id] }
 output "m" { value = { a = 1, b = "x" } }
+# Holds the secret but is not sensitive: Terraform saves it so.
+output "open" { value = nonsensitive(var.secret) }
 "#;
 
 /// Where the state lives: the project's SQLite file, or a PostgreSQL schema.
@@ -350,6 +352,11 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
         state["outputs"]["ids"]["type"],
         serde_json::json!(["tuple", ["string", "string"]])
     );
+    assert_eq!(
+        state["outputs"]["open"],
+        serde_json::json!({"value": "hunter2", "type": "string"}),
+        "sensitive as the configuration says, not because the value shows a secret"
+    );
 
     // Imported into a fresh workspace: the same rows and outputs.
     ok(oxid_env(d, &["workspace", "new", "b"], env));
@@ -393,15 +400,22 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
             a.sensitive_attrs
         );
     }
-    assert_eq!(outputs(d, &env_b), outputs_a);
-    assert_eq!(outputs_a.as_object().unwrap().len(), 4, "{outputs_a:#}");
+    // oxid itself hides an output showing a secret (`open`); the export does not.
+    let mut expected = outputs_a.clone();
+    expected["open"]["sensitive"] = false.into();
+    assert_eq!(outputs(d, &env_b), expected);
+    assert_eq!(outputs_a.as_object().unwrap().len(), 5, "{outputs_a:#}");
     // Exported again it is the same state.
     let again = oxid_env(d, &["state", "export"], &env_b);
     let again_json = again.stdout.clone();
     ok(again);
     assert_eq!(content(json(&again_json)), content(json(&exported)));
+    // No resource changes (oxid itself marks `open` sensitive again: an output change).
     let plan = ok(oxid_env(d, &["plan"], &env_b));
-    assert!(plan.contains("No changes"), "{plan}");
+    assert!(
+        !plan.contains(" will be ") && !plan.contains(" must be "),
+        "{plan}"
+    );
 
     // Terraform and OpenTofu take it over with no changes.
     let checked: Vec<String> = ["terraform", "tofu"]

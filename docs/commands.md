@@ -307,28 +307,35 @@ terraform plan                             # No changes.
 ```
 
 `-out` never replaces a file: if a `terraform.tfstate` from before oxid is still there, move it
-away first (or export to another name). For a remote backend, push it after `init`: `terraform state push terraform.tfstate`. The file
-carries the workspace's own lineage and serial, so pushing over a state of another lineage (the one
-oxid imported from, for instance) needs `-force`.
+away first (or export to another name). For a remote backend, push it after `init`:
+`terraform state push terraform.tfstate`. The file carries the workspace's own lineage and serial,
+so pushing over a state of another lineage (the one oxid imported from, for instance) needs
+`-force`.
 
-The state is read under the workspace lock (waiting up to `-lock-timeout` for running applies), so
-it is one consistent snapshot. It holds every value in plain text, sensitive ones included, as
-Terraform state does: on PostgreSQL, sensitive outputs are decrypted with
+The state is read under the workspace lock, waiting up to `-lock-timeout` for running applies, so
+no apply that changes resources writes in between (an apply that changes no resource takes no
+lock and may still store outputs or upgraded rows meanwhile). It holds every value in plain text,
+sensitive ones included, as Terraform state does: on PostgreSQL, sensitive outputs are decrypted with
 `OXID_STATE_ENCRYPTION_KEY`. `-out` writes the file owner-only (0600 on Unix); treat it, and any
 copy of it, as a secret.
 
 What it writes: resources with their provider (`provider["registry.terraform.io/hashicorp/aws"]`,
 alias included), `count` and `for_each` keys, schema version, attributes, provider private data,
 and `"status": "tainted"` for tainted objects (Terraform replaces them, as oxid would); root
-outputs with their type. `sensitive_attributes` holds the marks the configuration gives (a
-sensitive variable, or a value read from another resource's sensitive attribute), worked out from
-the configuration as `plan` does, without those the resource's own provider schema gives: that is
-what Terraform saves, and Terraform 1.5 otherwise plans an update that only changes which
-attributes are sensitive. Run it where the configuration is (`-c`), with the providers `oxid init`
-installed (the locked versions; a provider not installed is downloaded). If the configuration
+outputs with their type, sensitive as the configuration declares them (oxid also hides an output
+whose value shows a secret; Terraform does not). `sensitive_attributes` holds the marks the
+configuration gives (a sensitive variable, or a value read from another resource's sensitive
+attribute), worked out from the configuration as `plan` does, without those the resource's own
+provider schema gives: that is what Terraform saves, and Terraform 1.5 otherwise plans an update
+that only changes which attributes are sensitive. Each mark is written as the cty path the provider
+schema gives it (attributes of objects and blocks, list block elements, map keys). Run it where the
+configuration is (`-c`), after `oxid init`: schemas come only from the provider versions locked in
+`.terraform.lock.hcl` (nothing is downloaded or added to the lock file). If the configuration
 cannot be loaded, the stored marks less the schema's are written; if a provider's schema cannot be
-loaded, its resources keep their stored marks; either way with a warning. `import tfstate` of an
-exported file therefore stores fewer marks; the next `apply` adds the schema's back.
+loaded, its resources keep their stored marks; either way with a warning. It also warns about
+`.oxid/errored-*.json` files: objects a failed run could not save are missing from the export
+until `oxid state recover` saves them. `import tfstate` of an exported file stores fewer marks than
+oxid had; the next `apply` adds the schema's back.
 
 It refuses, writing nothing:
 
@@ -344,5 +351,7 @@ removed from the configuration is destroyed without ordering against what depend
 types are not stored either: a list or map output is written as the tuple or object type an
 expression (`[a, b]`, `{ k = v }`, `for`, splats) gives, so an output that is a list, set or map
 attribute of a resource is planned as an output change (`plan -detailed-exitcode` exits 2 while
-printing "No changes."), which `terraform apply` resolves without touching infrastructure. Export
-names every list or map output in a warning.
+printing "No changes."), which `terraform apply` resolves without touching infrastructure; so is
+an object or tuple output holding a `null` (typed as a string). Export names every list or map
+output in a warning. `create_before_destroy` is not written either (it only orders Terraform's
+replacement of resources removed from the configuration).

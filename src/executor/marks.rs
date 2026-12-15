@@ -245,6 +245,10 @@ impl<'a> Marks<'a> {
         if let Some(m) = self.memo.get(&memo_key) {
             return m.clone();
         }
+        // Not configured, or a cycle cut: not remembered.
+        if !self.configs.contains_key(base) || self.visiting.contains(base) {
+            return M::Clean;
+        }
         let m = self.own(base, key, true);
         self.memo.insert(memo_key, m.clone());
         m
