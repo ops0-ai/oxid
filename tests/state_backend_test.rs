@@ -960,6 +960,28 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
     );
     a.release_locks(&a_locks).await.unwrap();
 
+    // Outputs belong to the workspace: any live lock of the holder there covers them.
+    let out_lost = |e: anyhow::Error| match state_err(&e) {
+        StateError::NotLocked { .. } => {}
+        other => panic!("expected NotLocked, got {other:?}"),
+    };
+    out_lost(
+        a.set_output(&ws, "", "o", "1", false, Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    out_lost(a.retain_outputs(&ws, "", &[], Some("A")).await.unwrap_err());
+    assert!(b.list_outputs(&ws, None).await.unwrap().is_empty());
+    let z = ids(a.acquire_locks(&ws, &s(&["z"]), "A", 600).await.unwrap());
+    a.set_output(&ws, "", "o", "1", false, Some("A"))
+        .await
+        .unwrap();
+    a.retain_outputs(&ws, "", &s(&["o"]), Some("A"))
+        .await
+        .unwrap();
+    assert_eq!(b.list_outputs(&ws, None).await.unwrap().len(), 1);
+    a.release_locks(&z).await.unwrap();
+
     // A renewal with no expiry (TTL 0) is refused: it would make the lock permanent.
     let y = ids(a.acquire_locks(&ws, &s(&["y"]), "A", 600).await.unwrap());
     a.renew_locks(&y, 0).await.unwrap_err();

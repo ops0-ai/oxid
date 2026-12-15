@@ -624,3 +624,42 @@ fn a_busy_sqlite_database_is_retried() {
     );
     assert!(started.elapsed().as_secs() >= 4, "{out}");
 }
+
+/// A change saved without a provider call (new marks, or an upgraded schema) is fenced like
+/// any other: unlocked just before it saves, the run writes nothing (before, it was saved
+/// straight to the row).
+#[tokio::test]
+async fn a_marks_only_save_is_fenced() {
+    let dir = project(&format!(
+        "{PROVIDERS}\nvariable \"secret\" {{\n  sensitive = true\n  default   = \"s3cr3t\"\n}}\nresource \"null_resource\" \"s\" {{ triggers = {{ v = var.secret, w = \"plain\" }} }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    // Marks as earlier builds saved them: the next apply saves the precise ones.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET sensitive_attrs = '[\"triggers\"]'",
+        [],
+    )
+    .unwrap();
+    let apply = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "pause-before-save:null_resource.s")],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    wait_for(dir.path(), "SELECT 1 FROM runs WHERE status = 'running'");
+    ok(oxid(dir.path(), &["state", "unlock", "null_resource.s"]));
+    let out = fails(apply.wait_with_output().unwrap());
+    assert!(
+        out.contains("the state lock on null_resource.s is gone"),
+        "{out}"
+    );
+    let marks: String = conn
+        .query_row("SELECT sensitive_attrs FROM resources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marks, "[\"triggers\"]");
+}

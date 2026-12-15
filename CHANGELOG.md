@@ -25,7 +25,7 @@
 
 ### Known limits
 
-- Two applies on different resources lock different addresses, but outputs belong to the whole workspace: running concurrently, the last one to finish stores its outputs, which may not reflect the other's changes. The next apply corrects them.
+- Two applies on different resources lock different addresses, but outputs belong to the whole workspace: running concurrently, the last one to finish stores its outputs, which may not reflect the other's changes. The next apply corrects them. An apply that changes no resource takes no locks, so the outputs it stores are not fenced either.
 - Two `oxid init` runs at the same time on a fresh workspace can both decide to import the Terraform state; the second import then skips every row as already present.
 - `init` and `import tfstate` record the import (the run that turns off the empty-workspace guard) in its own write after the import transaction: if only that write fails, the rows stay without the record.
 - `sync` and `import tfstate` hold the workspace lock but do not re-check it inside their transaction, as a run's writes do.

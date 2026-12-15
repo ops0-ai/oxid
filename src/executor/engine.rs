@@ -1241,12 +1241,16 @@ impl ResourceEngine {
                                     }
                                     row.sensitive_attrs = marks;
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
-                                    let attrs = history_attributes(prior, &row.sensitive_attrs)?;
+                                    let saved = serde_json::from_str(&row.attributes_json)?;
+                                    let attrs = history_attributes(&saved, &row.sensitive_attrs)?;
+                                    if super::test_fault("pause-before-save", address) {
+                                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                    }
                                     writer
                                         .commit(
                                             address,
                                             RowWrite::Upsert(&row, expected_version),
-                                            "upgrade",
+                                            "update",
                                             Some(&attrs),
                                             None,
                                         )
