@@ -20,8 +20,9 @@ that CA bundle, e.g. Amazon RDS:
 `postgres://user:pass@db.xxxx.rds.amazonaws.com/dbname?sslrootcert=/path/global-bundle.pem`.
 `localhost`, loopback addresses and unix sockets keep the old default (`prefer`: TLS if the
 server offers it, unverified). An explicit weaker `sslmode` (`disable`, `allow`, `prefer`,
-`require`, `verify-ca`) is honoured, with a warning when `OXID_STATE_ENCRYPTION_KEY` is set and the server
-is not local, since the key is sent over that connection. The same applies to
+`require`, `verify-ca`) is honoured, with a warning naming where it came from (the URL or
+`PGSSLMODE`) whenever the server is not local; the warning also names `OXID_STATE_ENCRYPTION_KEY`
+when it is set, since the key is sent over that connection. The same applies to
 `OXID_QUERY_DATABASE_URL`.
 
 Sensitive outputs are stored encrypted with pgcrypto (`pgp_sym_encrypt`, AES-256) under the
@@ -46,8 +47,10 @@ a superuser, the server's backups and replicas do.
 statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`; the timeout is reliably
 enforced only with the login setup below, since under `SET ROLE` a query that switches back to
 oxid's user can lift it). `OXID_QUERY_DATABASE_URL` must not log in as oxid's own user. On PostgreSQL it runs only as its
-own role, which can read redacted views of oxid's tables and nothing else: create it once per schema. The strong setup gives the role a
-login, so a query runs with no way back to oxid's own database user:
+own role, which can read redacted views of oxid's tables and nothing else: create it once per schema.
+**Use the login setup** (`OXID_QUERY_DATABASE_URL`): the role gets its own login, so a query runs
+with no way back to oxid's own database user. The `SET ROLE` fallback below is for a database
+only you query:
 
 ```bash
 OXID_QUERY_ROLE_PASSWORD='...' oxid state setup-query-role
@@ -66,9 +69,11 @@ role gets `USAGE` on that schema and `SELECT` on its views, nothing else (oxid's
 `ALTER ROLE` statement: if your server logs DDL (`log_statement`), set it with your own tools
 instead.
 
-Without a password the role is `NOLOGIN` and `oxid query` switches to it with `SET ROLE`. That
-is weaker: a query can switch back to oxid's user through functions that run SQL text, and
-although oxid refuses the results when that happens, the query has already run. Without the
+Without a password the role is `NOLOGIN` and `oxid query` switches to it with `SET ROLE` inside a
+session that is logged in as oxid's own user. That is much weaker, and not a security boundary:
+a query can switch back to oxid's user through functions that run SQL text, and although oxid
+refuses the results when that happens, the query has already run with oxid's rights (it could,
+for instance, put values into an error message). Without the
 role at all, `oxid query` refuses to run on PostgreSQL: oxid's own user can read other schemas
 and server catalogs. A name-based denylist of server functions (`pg_terminate_backend`,
 `pg_read_file`, `pg_create_physical_replication_slot`, `pg_stat_reset`, `set_config`, ...) is

@@ -246,7 +246,9 @@ in state as `tainted`; the next plan replaces it.
 top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
 when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, as does a sensitive output's
 `output_value`; `resources.private` and `pending_ops.planned_json` read NULL; a history row of a
-resource no longer in state shows only its `id`. On SQLite
+resource no longer in state shows only its `id`. Error messages (`runs.error_message`,
+`run_resources.error_message`) are shown as stored: a provider error that quotes a value can
+show it. On SQLite
 the query runs on an in-memory copy of the tables it names, redacted, never on the state
 file; on PostgreSQL naming the tables themselves (`<schema>.resources`) is refused. The database itself still holds these values in plain text, as Terraform state does
 (on PostgreSQL sensitive outputs are encrypted): anyone who can open `.oxid/oxid.db` or log in
