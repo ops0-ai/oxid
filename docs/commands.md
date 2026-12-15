@@ -245,7 +245,8 @@ in state as `tainted`; the next plan replaces it.
 `oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) every
 top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
 when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, as does a sensitive output's
-`output_value`; `resources.private` and `pending_ops.planned_json` read NULL. Naming the
+`output_value`; `resources.private` and `pending_ops.planned_json` read NULL; a history row of a
+resource no longer in state shows only its `id`. Naming the
 tables some other way (`main.resources` on SQLite, `<schema>.resources` on PostgreSQL) is
 refused. The database itself still holds these values in plain text, as Terraform state does
 (on PostgreSQL sensitive outputs are encrypted): anyone who can open `.oxid/oxid.db` or log in

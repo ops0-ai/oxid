@@ -100,11 +100,14 @@ fn query_view_column(views: &str, schema: &str, table: &str, column: &str) -> St
             format!("{views}.oxid_redact(r.attributes_json, r.sensitive_attrs)")
         }
         ("resources", "private") => "NULL::bytea".to_string(),
-        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks.
+        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks,
+        // or, once it is gone, show nothing but `id`.
         ("resource_history", "attributes_json") => format!(
             "{views}.oxid_redact(r.attributes_json, COALESCE((SELECT x.sensitive_attrs FROM \
              {schema}.resources x WHERE x.workspace_id = r.workspace_id AND x.address = \
-             r.address), '[]'::jsonb))"
+             r.address), (SELECT COALESCE(jsonb_agg(k), '[]'::jsonb) FROM jsonb_object_keys(\
+             CASE WHEN jsonb_typeof(r.attributes_json) = 'object' THEN r.attributes_json END) k \
+             WHERE k <> 'id')))"
         ),
         ("pending_ops", "planned_json") => "NULL::jsonb".to_string(),
         ("resource_outputs", "output_value") => {
@@ -131,12 +134,13 @@ pub fn connect_options(url: &str, key_in_use: bool) -> Result<(PgConnectOptions,
     use std::str::FromStr;
     let options = PgConnectOptions::from_str(url)
         .with_context(|| format!("Invalid PostgreSQL URL {}", redact_url(url)))?;
-    let in_url = url.split_once('?').is_some_and(|(_, query)| {
-        query
-            .split('&')
-            .any(|p| p.starts_with("sslmode=") || p.starts_with("ssl-mode="))
+    // As sqlx reads them: the URL's decoded query, and `PGSSLMODE` when it parses.
+    let in_url = reqwest::Url::parse(url).is_ok_and(|u| {
+        u.query_pairs()
+            .any(|(k, _)| k == "sslmode" || k == "ssl-mode")
     });
-    let chosen = in_url || std::env::var_os("PGSSLMODE").is_some();
+    let in_env = std::env::var("PGSSLMODE").is_ok_and(|m| PgSslMode::from_str(&m).is_ok());
+    let chosen = in_url || in_env;
     let host = options.get_host();
     let local = options.get_socket().is_some()
         || host.starts_with('/')
@@ -319,7 +323,11 @@ impl PostgresBackend {
             "No oxid tables in schema {schema}; run `oxid init` first"
         );
         let views = query_view_schema(schema)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("Failed to set up the query role")?;
         let mut statements = vec![
             format!(
                 "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
@@ -332,6 +340,13 @@ impl PostgresBackend {
             format!("REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {role}"),
             format!("REVOKE ALL ON SCHEMA {schema} FROM {role}"),
             format!("CREATE SCHEMA IF NOT EXISTS {views}"),
+            // A schema of that name made by someone else is not trusted with the role's grants.
+            format!(
+                "DO $$ BEGIN IF (SELECT nspowner FROM pg_namespace WHERE nspname = '{views}') \
+                 <> (SELECT oid FROM pg_roles WHERE rolname = current_user) THEN \
+                 RAISE EXCEPTION 'schema {views} is not owned by oxid''s database user'; \
+                 END IF; END $$"
+            ),
             format!("CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {REDACT_FUNCTION_BODY}"),
         ];
         for table in &tables {
@@ -342,7 +357,8 @@ impl PostgresBackend {
             .bind(schema)
             .bind(table)
             .fetch_all(&mut *tx)
-            .await?;
+            .await
+            .with_context(|| format!("Failed to read the columns of {schema}.{table}"))?;
             let select: Vec<String> = columns
                 .iter()
                 .map(|c| query_view_column(&views, schema, table, c))
@@ -354,8 +370,10 @@ impl PostgresBackend {
             ));
         }
         statements.push(format!("GRANT USAGE ON SCHEMA {views} TO {role}"));
+        let view_names: Vec<String> = tables.iter().map(|t| format!("{views}.{t}")).collect();
         statements.push(format!(
-            "GRANT SELECT ON ALL TABLES IN SCHEMA {views} TO {role}"
+            "GRANT SELECT ON {} TO {role}",
+            view_names.join(", ")
         ));
         for sql in statements {
             sqlx::query(&sql).execute(&mut *tx).await.with_context(|| {
@@ -363,7 +381,9 @@ impl PostgresBackend {
                 format!("Failed to set up query role {role}")
             })?;
         }
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .with_context(|| format!("Failed to set up query role {role}"))?;
         Ok(())
     }
 
@@ -1841,14 +1861,16 @@ impl StateBackend for PostgresBackend {
                 "SELECT to_regnamespace($1) IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = $2 AND c.relname = 'resources'
-                          AND has_table_privilege(c.oid, 'SELECT'))
+                        WHERE n.nspname = $2 AND c.relname = ANY($3)
+                          AND has_any_column_privilege(c.oid, 'SELECT'))
                     AND set_config('search_path', $1, true) IS NOT NULL",
             )
             .bind(&views)
             .bind(&self.schema)
+            .bind(oxid_tables())
             .fetch_one(&mut *tx)
-            .await?;
+            .await
+            .context("Failed to check the query role's access")?;
             if !ready {
                 anyhow::bail!(
                     "oxid query reads state through redacted views that the query role {} \

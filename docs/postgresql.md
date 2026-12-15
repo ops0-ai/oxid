@@ -13,7 +13,7 @@ Tables go in the `public` schema unless `OXID_DATABASE_SCHEMA` names another, so
 can share one database.
 
 TLS is verified by default. For a server that is not local, oxid connects with
-`sslmode=verify-full` unless the URL (or `PGSSLMODE`) sets `sslmode`: TLS is required and the
+`sslmode=verify-full` unless the URL (or a valid `PGSSLMODE`) sets `sslmode`: TLS is required and the
 server's certificate and host name are checked against the Mozilla root certificates plus any
 `sslrootcert=<file>` in the URL. Managed databases whose certificates a private CA signs need
 that CA bundle, e.g. Amazon RDS:

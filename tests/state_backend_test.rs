@@ -36,10 +36,13 @@ async fn check_query_redacts_secrets(b: &dyn StateBackend, bypasses: &[String]) 
     r.sensitive_attrs = s(&["result", r#"keepers["key"]"#]);
     r.private = b"hunter2-private".to_vec();
     b.upsert_resource(&r).await.unwrap();
-    // A history row stored unmasked (as before 0.5.0), a journal entry, a sensitive output.
-    b.record_resource_history(&ws, &r.address, "create", Some(&attrs.to_string()), None)
-        .await
-        .unwrap();
+    // History rows stored unmasked (as before 0.5.0), of this resource and of one since
+    // deleted; a journal entry; a sensitive output.
+    for address in [r.address.as_str(), "random_password.gone"] {
+        b.record_resource_history(&ws, address, "create", Some(&attrs.to_string()), None)
+            .await
+            .unwrap();
+    }
     b.add_pending_op(&oxid::state::models::PendingOp {
         id: "op-redact".into(),
         workspace_id: ws.clone(),
@@ -1718,27 +1721,39 @@ mod pg {
         .map(|q| q.replace("SCHEMA", &t.name))
         .collect();
         check_query_redacts_secrets(&b, &bypasses).await;
-        // Statistics on the tables are not readable either (no privilege on them).
-        sqlx::query(&format!("ANALYZE {}.resources", t.name))
-            .execute(&t.raw().await)
-            .await
-            .unwrap();
-        let stats = b
-            .query_raw(
-                "SELECT most_common_vals::text AS v FROM pg_stats WHERE tablename = 'resources'",
-            )
-            .await
-            .unwrap();
+        // Statistics on the tables are not readable either (no privilege on them): several
+        // rows sharing a secret make it a most common value.
+        let ws = b.get_workspace("redact").await.unwrap().unwrap().id;
+        for i in 0..5 {
+            let mut r = ResourceState::new(&ws, "random_password", "q", &format!("q.p{i}"));
+            r.attributes_json = r#"{"result":"hunter2-common"}"#.into();
+            r.sensitive_attrs = s(&["result"]);
+            b.upsert_resource(&r).await.unwrap();
+        }
+        let raw = t.raw().await;
+        for table in ["resources", "resource_history"] {
+            let analyze = format!("ANALYZE {}.{table}", t.name);
+            sqlx::query(&analyze).execute(&raw).await.unwrap();
+        }
+        let sql = format!(
+            "SELECT s::text AS v FROM pg_stats s WHERE schemaname = '{}'",
+            t.name
+        );
+        let leaked: Vec<String> = sqlx::query_scalar(&sql).fetch_all(&raw).await.unwrap();
+        assert!(
+            leaked.concat().contains("hunter2-common"),
+            "owner sees the stats"
+        );
+        let stats = b.query_raw(&sql).await.unwrap();
         assert!(!serde_json::to_string(&stats).unwrap().contains("hunter2"));
-        // A role set up by an earlier version (SELECT on the tables) is refused until re-run.
-        sqlx::query(&format!(
-            "GRANT SELECT ON {}.resources TO {}",
+        // A role set up by an earlier version (SELECT on the tables, here on one column) is
+        // refused until setup is re-run.
+        let grant = format!(
+            "GRANT SELECT (attributes_json) ON {}.resource_history TO {}",
             t.name,
             b.query_role()
-        ))
-        .execute(&t.raw().await)
-        .await
-        .unwrap();
+        );
+        sqlx::query(&grant).execute(&raw).await.unwrap();
         let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
         assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
         b.setup_query_role(None).await.unwrap();

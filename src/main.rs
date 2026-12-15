@@ -2658,10 +2658,11 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 .as_deref()
                 .and_then(executor::engine::schema_version_of);
             // Marked as the schema marks it, so `oxid query` and history never show its secrets.
-            resource.sensitive_attrs = schema
-                .as_deref()
-                .map(executor::engine::schema_sensitive_keys)
-                .unwrap_or_default();
+            // Without a schema, everything but `id` (as `stored_marks` does for unknown marks).
+            resource.sensitive_attrs = match schema.as_deref() {
+                Some(s) => executor::engine::schema_sensitive_keys(s),
+                None => crate::state::models::stored_marks(&serde_json::Value::Bool(true), &state),
+            };
             let history = executor::engine::history_attributes(&state, &resource.sensitive_attrs)?;
             resource.index_key = match index {
                 Some(config::types::ResourceIndex::Count(i)) => Some(i.to_string()),

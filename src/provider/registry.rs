@@ -471,7 +471,11 @@ impl RegistryClient {
                 .await?;
             // Official providers: HashiCorp's key built into oxid, never one the registry
             // sends (a compromised registry would send its own). Others: the registry's keys.
-            let official = self.host().eq_ignore_ascii_case(HASHICORP_REGISTRY)
+            let host = reqwest::Url::parse(&self.base_url).ok();
+            let official = host
+                .as_ref()
+                .and_then(|u| u.host_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(HASHICORP_REGISTRY))
                 && source.namespace.eq_ignore_ascii_case("hashicorp");
             let keys = match official {
                 true => vec![HASHICORP_SIGNING_KEY.to_string()],

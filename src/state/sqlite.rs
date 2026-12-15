@@ -30,6 +30,9 @@ impl SqliteBackend {
         // same mode.
         crate::private_fs::open_append(Path::new(db_path))
             .with_context(|| format!("Failed to create state database at {}", db_path))?;
+        for suffix in ["-wal", "-shm"] {
+            crate::private_fs::warn_if_readable_by_others(Path::new(&format!("{db_path}{suffix}")));
+        }
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open state database at {}", db_path))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
@@ -995,10 +998,12 @@ impl StateBackend for SqliteBackend {
 
     async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
         let mut conn = self.conn.lock().unwrap();
+        // The copies below hold secrets until redacted: never in a temp file.
+        conn.execute_batch("PRAGMA temp_store = MEMORY")?;
         // Tables holding secrets are read through redacted TEMP copies, which shadow the main
         // tables for unqualified names; the copies exist only inside this transaction, which
         // is rolled back (they are also dropped first, should the rollback fail).
-        let tx = conn.transaction()?;
+        let tx = conn.transaction().context("Failed to start the query")?;
         let lower = sql.to_ascii_lowercase();
         let redacted: Vec<&str> = QUERY_REDACTIONS
             .iter()
@@ -1009,7 +1014,8 @@ impl StateBackend for SqliteBackend {
                 ))
                 .map(|_| *table)
             })
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<rusqlite::Result<_>>()
+            .context("Failed to prepare the redacted tables for the query")?;
         // Deny everything but reads at prepare time (blocks ATTACH, BEGIN, PRAGMA,
         // DML, DDL), and any read of a table holding secrets but its redacted copy; always
         // removed before returning.
@@ -1034,9 +1040,10 @@ impl StateBackend for SqliteBackend {
         let result = query_read_only(&tx, sql);
         tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         for table in redacted {
-            tx.execute_batch(&format!("DROP TABLE temp.{table}"))?;
+            tx.execute_batch(&format!("DROP TABLE temp.{table}"))
+                .context("Failed to drop the query's redacted tables")?;
         }
-        tx.rollback()?;
+        tx.rollback().context("Failed to end the query")?;
         result
     }
 
@@ -1306,7 +1313,7 @@ macro_rules! redact_sql {
 /// What `oxid query` sees of the tables that hold secrets: each is read through a TEMP copy
 /// that this statement then redacts. Sensitive attributes (by `sensitive_attrs`, whole
 /// top-level attribute) and sensitive outputs read `(sensitive value)`; provider private data
-/// and the journal's planned objects read NULL. As `postgres::QUERY_VIEW_COLUMNS`.
+/// and the journal's planned objects read NULL. As `postgres::query_view_column`.
 const QUERY_REDACTIONS: &[(&str, &str)] = &[
     (
         "resources",
@@ -1316,14 +1323,17 @@ const QUERY_REDACTIONS: &[(&str, &str)] = &[
         ),
     ),
     (
-        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks.
+        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks,
+        // or, once it is gone, show nothing but `id`.
         "resource_history",
         concat!(
             "UPDATE temp.resource_history SET attributes_json = ",
             redact_sql!(
                 "attributes_json",
                 "COALESCE((SELECT r.sensitive_attrs FROM main.resources r WHERE r.workspace_id = \
-                 resource_history.workspace_id AND r.address = resource_history.address), '[]')"
+                 resource_history.workspace_id AND r.address = resource_history.address), \
+                 CASE WHEN json_valid(attributes_json) THEN (SELECT json_group_array(key) \
+                 FROM json_each(attributes_json) WHERE key <> 'id') END)"
             ),
         ),
     ),
