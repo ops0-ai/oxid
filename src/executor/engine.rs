@@ -397,10 +397,15 @@ impl ResourceEngine {
         );
         // As destroy refuses: those gone outside oxid are only forgotten.
         let in_state = managed_addresses(&rows);
-        let to_destroy = to_destroy.into_iter().filter(|a| in_state.contains(a));
-        check_destroy_prevent_destroy(&graph, &to_destroy.collect())?;
+        let to_destroy_set: std::collections::HashSet<String> = to_destroy
+            .into_iter()
+            .filter(|a| in_state.contains(a))
+            .collect();
+        check_destroy_prevent_destroy(&graph, &to_destroy_set)?;
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
+        let destroyed = rows.iter().filter(|r| to_destroy_set.contains(&r.address));
+        refuse_module_deletes(orphans.iter().copied().chain(destroyed))?;
         check_orphans_prevent_destroy(workspace, &orphans)?;
         let orphan_graph = orphan_graph(&orphans, &provider_map);
         self.start_orphan_providers(workspace, &orphan_graph)
@@ -3950,6 +3955,29 @@ fn orphan_rows<'a>(
             targets.is_empty() || targets.iter().any(|t| *t == r.address || t == base)
         })
         .collect()
+}
+
+/// Refuses deleting rows in modules (`module_path` set): until configurations with modules
+/// load, plan, apply and destroy cannot address them correctly (type, mode, `-target`).
+pub fn refuse_module_deletes<'a>(
+    rows: impl IntoIterator<Item = &'a crate::state::models::ResourceState>,
+) -> Result<()> {
+    let mut in_modules: Vec<&str> = rows
+        .into_iter()
+        .filter(|r| !r.module_path.is_empty())
+        .map(|r| r.address.as_str())
+        .collect();
+    if in_modules.is_empty() {
+        return Ok(());
+    }
+    in_modules.sort();
+    anyhow::bail!(
+        "This would delete resources in modules: {}. Oxid cannot plan changes to resources in \
+         modules yet; configurations with modules arrive in a later release. Nothing was \
+         changed. To stop tracking them without destroying anything, run `oxid state rm \
+         <address>` (a module instance such as `module.a` removes every row in it).",
+        in_modules.join(", ")
+    )
 }
 
 /// The provider instance recorded for a stored resource: oxid's `hashicorp/aws[.alias]`, or

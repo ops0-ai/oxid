@@ -720,10 +720,17 @@ impl TfState {
                 );
             }
         }
-        for (address, _, _) in state.instances() {
-            let bare = address.replace("[\"", "[").replace("\"]", "]");
-            let parsed = crate::config::address::Address::parse(&address);
-            if !parsed.is_ok_and(|a| a.to_string() == address) || bare.contains(['"', '\\']) {
+        for (address, r, instance) in state.instances() {
+            use crate::config::address::{Address, Key, ModuleInstance};
+            let unstorable = |k: &str| k.contains(['"', '\\']);
+            let module_keys = ModuleInstance::parse(r.module_path()).unwrap_or_default();
+            let bad_key = module_keys
+                .0
+                .iter()
+                .any(|(_, k)| matches!(k, Some(Key::Str(s)) if unstorable(s)))
+                || matches!(&instance.index_key, Some(serde_json::Value::String(s)) if unstorable(s));
+            let parsed = Address::parse(&address);
+            if bad_key || !parsed.is_ok_and(|a| a.to_string() == address) {
                 anyhow::bail!(
                     "The state has an address oxid cannot store: {address} (instance keys \
                      holding `\"` or `\\` are not supported). Nothing was imported."
@@ -752,6 +759,49 @@ impl TfState {
             );
         }
         Ok(state)
+    }
+
+    /// Refuses an import into a workspace holding rows that oxid v0.5.1 or earlier imported
+    /// at root addresses for what this state has in modules: an existing managed root row
+    /// (`existing`: address, type, attributes JSON) with the type and `id` of an incoming
+    /// managed module instance. Importing next to it would track one object twice.
+    pub(crate) fn refuse_collapsed(
+        &self,
+        existing: &[(String, String, String)],
+    ) -> anyhow::Result<()> {
+        let id_of = |attrs: &serde_json::Value| -> Option<String> {
+            Some(
+                attrs
+                    .get("id")?
+                    .as_str()
+                    .filter(|id| !id.is_empty())?
+                    .to_string(),
+            )
+        };
+        let incoming: std::collections::HashMap<(String, String), String> = self
+            .instances()
+            .filter(|(_, r, _)| !r.module_path().is_empty() && r.mode == "managed")
+            .filter_map(|(a, r, i)| Some(((r.resource_type.clone(), id_of(&i.attributes)?), a)))
+            .collect();
+        let mut collapsed: Vec<String> = existing
+            .iter()
+            .filter_map(|(address, ty, attrs)| {
+                let id = id_of(&serde_json::from_str(attrs).ok()?)?;
+                let module = incoming.get(&(ty.clone(), id))?;
+                Some(format!("{address} (the same object as {module})"))
+            })
+            .collect();
+        collapsed.sort();
+        if !collapsed.is_empty() {
+            anyhow::bail!(
+                "This workspace has rows an earlier oxid imported at root addresses for \
+                 resources this state has in modules: {}. Importing would track those objects \
+                 twice. Import into a new workspace instead (`oxid workspace new <name>`, then \
+                 `oxid import tfstate`). Nothing was imported.",
+                collapsed.join(", ")
+            );
+        }
+        Ok(())
     }
 
     /// Every instance with its address and resource.

@@ -2176,6 +2176,9 @@ async fn cmd_destroy(
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
     let in_state = executor::engine::managed_addresses(&rows);
     let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
+    executor::engine::refuse_module_deletes(
+        rows.iter().filter(|r| to_destroy.contains(&r.address)),
+    )?;
     if to_destroy.is_empty() {
         if targets.is_empty() {
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
@@ -2615,9 +2618,27 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 if rows.iter().map(|r| &r.address).ne(&addresses) {
                     bail!("{}", state_changed(address));
                 }
-                for a in &addresses {
-                    backend.delete_resource(&ws.id, a).await?;
-                }
+                refuse_pending_at(&*backend, &ws.id, &addresses).await?;
+                // One transaction, each delete checked against the version just read, with
+                // its history row.
+                let writes: Vec<state::models::BatchWrite> = rows
+                    .iter()
+                    .map(|r| {
+                        state::models::BatchWrite::Change(state::models::ChangeCommit {
+                            workspace_id: &ws.id,
+                            address: &r.address,
+                            run_id: None,
+                            write: state::models::RowWrite::Delete(r.version),
+                            history_action: "delete",
+                            history_attributes: None,
+                            clears: state::models::JournalClear::Nothing,
+                            journal: None,
+                        })
+                    })
+                    .collect();
+                backend
+                    .commit_batch(&writes, Some(state::lock::process_holder()))
+                    .await?;
                 Ok(())
             }
             .await;
@@ -2648,6 +2669,8 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 if pairs(&moves) != pairs(&planned) {
                     bail!("{}", state_changed(source));
                 }
+                let from: Vec<String> = moves.iter().map(|m| m.from.clone()).collect();
+                refuse_pending_at(&*backend, &ws.id, &from).await?;
                 backend.move_resources(&ws.id, &moves).await
             }
             .await;
@@ -2926,6 +2949,31 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
         );
     }
     println!("You can delete {file} now.");
+    Ok(())
+}
+
+/// Refuses when operations were started but never saved at `addresses`: the rows may not match
+/// the real objects, and moving or removing them would leave the journal pointing elsewhere.
+async fn refuse_pending_at(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    addresses: &[String],
+) -> Result<()> {
+    let pending: Vec<String> = backend
+        .list_pending_ops(workspace_id, state::lock::process_holder())
+        .await?
+        .into_iter()
+        .filter(|op| addresses.contains(&op.address))
+        .map(|op| format!("{} ({})", op.address, op.action))
+        .collect();
+    if !pending.is_empty() {
+        bail!(
+            "Operations were started but never saved at {}. Run `oxid plan` to see them and \
+             resolve them (`oxid apply`, or `oxid state pending clear <address>`) first. \
+             Nothing was changed.",
+            pending.join(", ")
+        );
+    }
     Ok(())
 }
 

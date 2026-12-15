@@ -164,7 +164,7 @@ oxid destroy -refresh=false            # destroy from stored state, without refr
 oxid state list                        # list managed resources
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
-oxid state rm <address>                # forget a resource (or every one in a module instance, one by one) without destroying it
+oxid state rm <address>                # forget a resource (or every one in a module instance, in one transaction) without destroying it
 oxid state mv <from> <to>              # move a resource, or a module instance (module.a module.b), in one transaction
 oxid state unlock <address>            # release a lock left by a crashed run
 oxid state unlock --run <id>           # release every lock of a run (`oxid query "SELECT id, status, holder FROM runs"`)

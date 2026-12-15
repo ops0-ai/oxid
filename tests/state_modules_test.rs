@@ -181,6 +181,40 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
 /// `move_resources` moves rows in one transaction: each takes its destination's module path,
 /// name and index key, and its history; one stale move (here the last) leaves every row where
 /// it was. `move_resource` derives the module path too.
+/// A workspace an earlier oxid imported the modular state into holds `null_resource.x` with
+/// module.a's object (copies collapsed at the root address). Importing again would track that
+/// object twice, so it is refused, writing nothing; sync replaces the root row with the root's
+/// own object and adds module.a's, so one row tracks each object.
+async fn check_collapsed_import(b: &dyn StateBackend) {
+    let ws = b.create_workspace("old").await.unwrap();
+    let mut old = ResourceState::new(&ws, "null_resource", "x", "null_resource.x");
+    old.attributes_json = r#"{"id":"a","triggers":null}"#.into();
+    b.upsert_resource_checked(&old, None).await.unwrap();
+    let e = b.import_tfstate(&ws, &module_state()).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("null_resource.x (the same object as module.a.null_resource.x)"),
+        "{e}"
+    );
+    assert!(e.contains("oxid workspace new"), "{e}");
+    assert_eq!(rows_of(b, &ws).await.len(), 1, "nothing imported");
+
+    b.sync_tfstate(&ws, &module_state(), None).await.unwrap();
+    let rows = rows_of(b, &ws).await;
+    assert_rows(&rows, &ROWS);
+    let ids: Vec<String> = rows
+        .iter()
+        .filter(|r| r.resource_mode == "managed")
+        .map(|r| {
+            serde_json::from_str::<serde_json::Value>(&r.attributes_json).unwrap()["id"].to_string()
+        })
+        .collect();
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "one row per object: {ids:?}");
+}
+
 async fn check_move_resources(b: &dyn StateBackend) {
     let ws = b.create_workspace("moves").await.unwrap();
     let mut version = std::collections::HashMap::new();
@@ -318,6 +352,11 @@ async fn sqlite_move_resources() {
     check_move_resources(&sqlite().await).await;
 }
 
+#[tokio::test]
+async fn sqlite_collapsed_import() {
+    check_collapsed_import(&sqlite().await).await;
+}
+
 #[cfg(feature = "postgres")]
 mod pg {
     use oxid::state::postgres::PostgresBackend;
@@ -356,6 +395,15 @@ mod pg {
             return;
         };
         super::check_move_resources(&b).await;
+        drop_schema(&url, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn pg_collapsed_import() {
+        let Some((b, url, schema)) = backend().await else {
+            return;
+        };
+        super::check_collapsed_import(&b).await;
         drop_schema(&url, &schema).await;
     }
 }
@@ -436,6 +484,33 @@ fn imported() -> tempfile::TempDir {
     ok(oxid(dir.path(), &["init"]));
     assert_eq!(cli_rows(dir.path()).len(), 7);
     dir
+}
+
+/// Adds a pending `create` at `address` as a crashed run leaves one, returning its id; with
+/// `add` false, removes the operation whose id is `address`.
+fn journal(dir: &Path, address: &str, add: bool) -> String {
+    let path = dir.join(".oxid/oxid.db");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let b = oxid::state::sqlite::SqliteBackend::open(path.to_str().unwrap()).unwrap();
+        if !add {
+            b.remove_pending_op(address).await.unwrap();
+            return address.to_string();
+        }
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        let id = uuid::Uuid::new_v4().to_string();
+        b.add_pending_op(&oxid::state::models::PendingOp {
+            id: id.clone(),
+            workspace_id: ws,
+            run_id: None,
+            address: address.to_string(),
+            action: "create".to_string(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        id
+    })
 }
 
 /// Holds locks on `addresses` as another host's run would (released when dropped).
@@ -634,11 +709,34 @@ fn state_rm_takes_module_addresses() {
         assert!(out.contains("carol@elsewhere"), "{out}");
         assert_eq!(cli_rows(d).len(), 7);
     }
+    // An operation started but never saved under it: rm and mv refuse, naming it.
+    let pending = "module.d[\"k\"].null_resource.y[\"k\"]";
+    let op = journal(d, pending, true);
+    for args in [
+        &["state", "rm", "module.d[\"k\"]"][..],
+        &["state", "mv", "module.d[\"k\"]", "module.z"],
+    ] {
+        let out = fails(oxid(d, args));
+        assert!(
+            out.contains(&format!("never saved at {pending} (create)")),
+            "{out}"
+        );
+        assert_eq!(cli_rows(d).len(), 7);
+    }
+    journal(d, &op, false);
     let out = ok(oxid(d, &["state", "rm", "module.d[\"k\"]"]));
     assert!(
         out.contains("module.d[\"k\"].module.e.null_resource.x"),
         "{out}"
     );
+    // Each removal is recorded in history.
+    let history = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let path = d.join(".oxid/oxid.db");
+        let b = oxid::state::sqlite::SqliteBackend::open(path.to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        b.get_resource_history(&ws, pending, 10).await.unwrap()
+    });
+    assert_eq!(history[0].action, "delete", "{history:?}");
     // `module.c` is the instance without a key, not `module.c[0]`: refused, naming it.
     let out = fails(oxid(d, &["state", "rm", "module.c"]));
     assert!(out.contains("name each instance: module.c[0]"), "{out}");
@@ -806,13 +904,40 @@ fn module_state_export_round_trips() {
     let want: Vec<&str> = ROWS.iter().map(|r| r.0).collect();
     assert_eq!(listed(&out), want);
 
-    // The root-only configuration: the managed module rows are planned for deletion.
-    let plan = ok(oxid(d, &["plan"]));
-    for (address, module, mode, _) in ROWS {
-        let deleted = plan.contains(&format!("# {address} will be destroyed"));
-        let want = !module.is_empty() && mode == "managed";
-        assert_eq!(deleted, want, "{address}:\n{plan}");
+    // The root-only configuration would delete the managed module rows: plan, apply and
+    // destroy refuse, naming them, until module configurations are supported.
+    let managed_in_modules: Vec<&str> = ROWS
+        .iter()
+        .filter(|r| !r.1.is_empty() && r.2 == "managed")
+        .map(|r| r.0)
+        .collect();
+    for args in [
+        &["plan"][..],
+        &["plan", "-destroy"],
+        &["apply", "-auto-approve"],
+        &["destroy", "-auto-approve"],
+        &["destroy", "-auto-approve", "-target=module.c"],
+    ] {
+        let out = fails(oxid(d, args));
+        assert!(
+            out.contains("This would delete resources in modules"),
+            "{args:?}: {out}"
+        );
+        assert!(out.contains("in a later release"), "{out}");
+        assert!(!out.contains("will be destroyed"), "{out}");
+        let named = managed_in_modules
+            .iter()
+            .filter(|a| out.contains(**a))
+            .count();
+        assert!(named > 0, "{args:?}: {out}");
+        if args == ["plan"] {
+            assert_eq!(named, managed_in_modules.len(), "{out}");
+        }
     }
+    assert_eq!(cli_rows(d).len(), 7, "nothing deleted");
+    // What deletes nothing in a module still plans.
+    let plan = ok(oxid(d, &["plan", "-target=null_resource.x"]));
+    assert!(!plan.contains("will be destroyed"), "{plan}");
 
     // Terraform and OpenTofu take the export over with no changes.
     let files: Vec<(&str, &[u8])> = MODULE_CONFIG
@@ -842,8 +967,11 @@ fn module_state_export_round_trips() {
         .find(|r| r["module"] == "module.b")
         .unwrap();
     assert_eq!(b["provider"], IN_CHILD);
-    // Running a child module's provider is not supported yet: plan stops, deleting nothing.
+    // Plan stops before it would start a child module's provider, deleting nothing.
     let out = fails(oxid_env(d, &["plan"], &env));
-    assert!(out.contains("module.b.provider["), "{out}");
+    assert!(
+        out.contains("This would delete resources in modules"),
+        "{out}"
+    );
     assert!(!out.contains("will be destroyed"), "{out}");
 }

@@ -1059,6 +1059,16 @@ impl StateBackend for SqliteBackend {
         // One transaction: a row that fails fails the import, which then writes nothing.
         let mut guard = self.conn.lock().unwrap();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let roots: Vec<(String, String, String)> = tx
+            .prepare(
+                "SELECT address, resource_type, attributes_json FROM resources
+                 WHERE workspace_id = ?1 AND module_path = '' AND resource_mode = 'managed'",
+            )?
+            .query_map(params![workspace_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        state.refuse_collapsed(&roots)?;
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
             let marks = instance.marks();

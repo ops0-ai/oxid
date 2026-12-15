@@ -238,6 +238,15 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
             ),
             "cannot store: random_id.k[\"p\"]q\"]",
         ),
+        // Reads back as the same address, but its key holds `"`.
+        (
+            format!(
+                r#"{{"version":4,"resources":[{root},
+                {{"mode":"managed","type":"random_id","name":"k",
+                  "instances":[{{"index_key":"x[\"y","attributes":{{"id":"1"}}}}]}}]}}"#
+            ),
+            "cannot store: random_id.k[\"x[\"y\"]",
+        ),
         (
             format!(
                 r#"{{"version":4,"resources":[{root},

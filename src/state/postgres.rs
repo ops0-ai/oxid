@@ -1953,6 +1953,14 @@ impl StateBackend for PostgresBackend {
         let now = Self::now_dt();
         // One transaction: a row that fails fails the import, which then writes nothing.
         let mut tx = self.pool.begin().await?;
+        let roots: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT address, resource_type, attributes_json::text FROM resources
+             WHERE workspace_id = $1 AND module_path = '' AND resource_mode = 'managed'",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        state.refuse_collapsed(&roots)?;
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
             let marks = instance.marks();
