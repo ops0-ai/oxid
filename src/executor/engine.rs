@@ -393,6 +393,10 @@ impl ResourceEngine {
                         .collect(),
                 ),
         );
+        if destroy {
+            let to_destroy = destroy_addresses(workspace, targets, &managed_addresses(&rows))?;
+            check_destroy_prevent_destroy(&graph, &to_destroy.into_iter().collect())?;
+        }
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
         check_orphans_prevent_destroy(workspace, &orphans)?;
@@ -1711,16 +1715,7 @@ impl ResourceEngine {
                 .collect(),
         );
         let stored_states = Arc::new(stored_states);
-        for idx in graph.node_indices() {
-            if let DagNode::Resource {
-                address, config, ..
-            } = &graph[idx]
-            {
-                if to_destroy.contains(address) {
-                    check_prevent_destroy(address, &ResourceAction::Delete, &config.lifecycle)?;
-                }
-            }
-        }
+        check_destroy_prevent_destroy(&graph, &to_destroy)?;
         // Orphans: protected while their resource block is still configured (as in Terraform).
         let orphans: Vec<&crate::state::models::ResourceState> = orphan_rows(&graph, &rows, &[])
             .into_iter()
@@ -4262,6 +4257,26 @@ pub fn check_prevent_destroy(
              To avoid this error, either disable lifecycle.prevent_destroy or change the \
              configuration so it is not {verb}."
         );
+    }
+    Ok(())
+}
+
+/// Refuse a destroy that would delete a configured instance in `to_destroy` whose block sets
+/// `prevent_destroy`, before anything is planned or deleted: `destroy` and its preview
+/// (`plan --destroy`) refuse alike.
+fn check_destroy_prevent_destroy(
+    graph: &resource_graph::ResourceGraph,
+    to_destroy: &HashSet<String>,
+) -> Result<()> {
+    for node in graph.node_weights() {
+        if let DagNode::Resource {
+            address, config, ..
+        } = node
+        {
+            if to_destroy.contains(address) {
+                check_prevent_destroy(address, &ResourceAction::Delete, &config.lifecycle)?;
+            }
+        }
     }
     Ok(())
 }

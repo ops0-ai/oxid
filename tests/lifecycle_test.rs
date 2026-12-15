@@ -443,3 +443,35 @@ resource "null_resource" "a" {{}}
     );
     assert!(child.wait().unwrap().success());
 }
+
+/// The destroy preview (`plan --destroy`) refuses `prevent_destroy` exactly as `destroy`
+/// does: up front, naming the same instance, not as one of several planning failures.
+#[test]
+fn plan_destroy_reports_prevent_destroy_like_destroy() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "keep" {{
+  lifecycle {{ prevent_destroy = true }}
+}}
+resource "null_resource" "many" {{
+  count = 2
+  lifecycle {{ prevent_destroy = true }}
+}}
+resource "null_resource" "user" {{
+  triggers = {{ k = null_resource.keep.id }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let refusal = |out: &str| {
+        out.lines()
+            .find(|l| l.contains("Instance cannot be destroyed"))
+            .map(|l| l.trim().trim_start_matches("Error: ").to_string())
+    };
+    let plan = fails(oxid(dir.path(), &["plan", "--destroy"]));
+    let destroy = fails(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(refusal(&destroy).is_some(), "{destroy}");
+    assert_eq!(refusal(&plan), refusal(&destroy), "{plan}\n---\n{destroy}");
+    assert!(!plan.contains("plan failed"), "{plan}");
+}
