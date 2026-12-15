@@ -76,6 +76,23 @@ jobs:
     name: Test
     needs: check
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: oxid
+          POSTGRES_PASSWORD: oxid
+          POSTGRES_DB: oxid
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oxid -d oxid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The Postgres tests fail, rather than skip, under CI when this is unset.
+      OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
     steps:
       - uses: actions/checkout@v4
 
@@ -94,10 +111,15 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-test-
 
+      - name: Create pgcrypto
+        # oxid creates it at init too (ignoring errors); doing it once here avoids parallel
+        # tests racing on it. postgres:16 ships it; the oxid user is a superuser there.
+        run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
+
       - name: Run tests
         # Debug build: the crash-safety tests inject faults through OXID_TEST_FAULT, which
-        # release builds compile out.
-        run: cargo test
+        # release builds compile out. Docker is up on the runner, so the Docker test runs too.
+        run: cargo test --all-features
 
   build:
     name: Build

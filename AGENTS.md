@@ -21,6 +21,13 @@ tests/e2e/provider_matrix.sh                                 # real providers, e
 bench/run.sh 1000 oxid terraform tofu                        # speed against Terraform and OpenTofu
 ```
 
+Postgres tests locally: start a throwaway server, e.g.
+`docker run -d --name oxid-pg -e POSTGRES_USER=oxid -e POSTGRES_PASSWORD=oxid -p 5433:5432 postgres:16`,
+then `OXID_TEST_PG_URL=postgres://oxid:oxid@127.0.0.1:5433/oxid cargo test --all-features`. The user
+must be able to create schemas and roles (a superuser is simplest), and oxid creates `pgcrypto` itself.
+Each test uses its own schema. Without the variable they print `skipped: OXID_TEST_PG_URL unset`
+and pass, except under CI (`CI` set), where they fail.
+
 ## Standards
 
 - Architecture principles: `docs/standards/constitution.md`
