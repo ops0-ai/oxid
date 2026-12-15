@@ -2155,13 +2155,17 @@ impl ResourceEngine {
                 .map(|d| (deposed_label(&d.address), d))
                 .collect(),
         );
-        let (pm, w, objects) = (
+        // Old objects the provider destroyed (whether or not that was then saved).
+        let destroyed: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
+        let (pm, w, objects, gone) = (
             Arc::clone(&self.provider_manager),
             writer.clone(),
             Arc::clone(&by_label),
+            Arc::clone(&destroyed),
         );
         let executor: NodeExecutor = Box::new(move |_, node: DagNode| {
             let (pm, writer, objects) = (Arc::clone(&pm), w.clone(), Arc::clone(&objects));
+            let gone = Arc::clone(&gone);
             Box::pin(async move {
                 let d = &objects[node.address()];
                 destroy_instance(
@@ -2176,6 +2180,7 @@ impl ResourceEngine {
                     &d.config,
                 )
                 .await?;
+                lock(&gone).insert(node.address().to_string());
                 info!(address = %d.address, "Old resource destroyed");
                 writer
                     .commit(&d.address, RowWrite::Keep, "replace-destroy", None, None)
@@ -2203,14 +2208,25 @@ impl ResourceEngine {
                 })
                 .collect(),
         };
+        let destroyed = std::mem::take(&mut *lock(&destroyed));
         for r in outcome {
+            let d = &by_label[&r.address];
             let why = match r.status {
                 NodeStatus::Succeeded => continue,
+                // Gone, but saving that failed: the run stops, and the errored file has it.
+                NodeStatus::Failed(e) if destroyed.contains(&r.address) => {
+                    if let Some(r) = results.iter_mut().find(|r| r.node_index == d.idx) {
+                        r.status = NodeStatus::Failed(format!(
+                            "{}: the old object was destroyed, but saving that failed: {e}",
+                            d.address
+                        ));
+                    }
+                    continue;
+                }
                 NodeStatus::Failed(e) => format!("destroying it failed: {e}"),
                 NodeStatus::Skipped(why) => why,
                 NodeStatus::Pending | NodeStatus::Running => "it was not destroyed".into(),
             };
-            let d = &by_label[&r.address];
             kept.insert(d.idx, why);
         }
 
