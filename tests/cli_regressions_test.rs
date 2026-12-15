@@ -1422,6 +1422,38 @@ resource "null_resource" "b" {{ triggers = {{ aid = null_resource.a.id }} }}
     assert!(!shown.contains(&upper), "{shown}");
 }
 
+/// Map entries that do not change show without `+` in an in-place update and in `state show`,
+/// as in Terraform: they are not being added.
+#[test]
+fn unchanged_map_entries_show_no_plus() {
+    let config = |sensitive: bool| {
+        format!(
+            r#"{NULL_ONLY}
+variable "pw" {{
+  default   = "HuntEr2Secret"
+  sensitive = {sensitive}
+}}
+resource "null_resource" "x" {{ triggers = {{ owner = "oxid-qa", s = var.pw }} }}
+"#
+        )
+    };
+    let dir = project(&config(true));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.x"]));
+    assert!(shown.contains(r#""owner" = "oxid-qa""#), "{shown}");
+    assert!(!shown.contains(r#"+ "owner""#), "{shown}");
+    // Only the marks change: an in-place update with `triggers` unchanged.
+    std::fs::write(dir.path().join("main.tf"), config(false)).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("null_resource.x will be updated in-place"),
+        "{plan}"
+    );
+    assert!(plan.contains(r#""owner" = "oxid-qa""#), "{plan}");
+    assert!(!plan.contains(r#"+ "owner""#), "{plan}");
+}
+
 /// A removed resource's secret values only mask what shows them: the resource that no longer
 /// uses a sensitive variable is updated to drop its mark in the same plan, as in OpenTofu.
 #[test]

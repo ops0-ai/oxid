@@ -305,6 +305,14 @@ fn print_resource_change(change: &PlannedChange) {
                 let mut display_val = match changed_from {
                     _ if masked => "(sensitive value)".to_string(),
                     Some(old) if !old.is_null() => format_change(old, value),
+                    // What an update keeps is not being added: no `+` on its map entries.
+                    _ if matches!(
+                        change.action,
+                        ResourceAction::Update | ResourceAction::Replace
+                    ) =>
+                    {
+                        format_value(value, ' ')
+                    }
                     _ => format_value_short(value),
                 };
                 if change.action == ResourceAction::Replace
@@ -1104,7 +1112,7 @@ pub fn print_resource_detail(resource: &ResourceState) {
                     let display_value = if sensitive.contains(key.as_str()) {
                         "(sensitive)".dimmed().to_string()
                     } else {
-                        format_value_short(value)
+                        format_value(value, ' ')
                     };
                     println!("    {:<20} = {}", key, display_value);
                 }
