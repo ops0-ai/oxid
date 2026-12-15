@@ -336,3 +336,110 @@ resource "random_id" "plain" {{
         serde_json::json!(["delete", "create"])
     );
 }
+
+/// Pids of the child processes of `parent` (`pgrep -P`).
+#[cfg(unix)]
+fn children_of(parent: u32) -> Vec<i32> {
+    let o = Command::new("pgrep")
+        .args(["-P", &parent.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
+fn alive(pids: &[i32]) -> Vec<i32> {
+    // SAFETY: signal 0 only checks that the process exists.
+    pids.iter()
+        .copied()
+        .filter(|&p| unsafe { libc::kill(p, 0) } == 0)
+        .collect()
+}
+
+/// Wait up to `secs` for `done`.
+fn wait_for(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    done()
+}
+
+/// P1-6: a provider does not outlive an oxid killed with SIGKILL (only oxid's pid, as an
+/// OOM kill or a CI runner does), which runs no cleanup.
+#[cfg(unix)]
+#[test]
+fn providers_die_when_oxid_is_killed() {
+    use std::io::{BufRead, BufReader};
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "time_sleep" "slow" {{ create_duration = "60s" }}
+resource "null_resource" "after" {{
+  triggers = {{ t = time_sleep.slow.id }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    // The null provider sits idle (no call in flight to cancel) while time_sleep runs.
+    let mut child = oxid_cmd(dir.path(), &["apply", "--auto-approve"], &[])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Kept open until oxid is killed: a closed stdout would end it first.
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let started = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .any(|l| l.contains("time_sleep.slow: Creating"));
+    assert!(started, "apply never started time_sleep.slow");
+    let spawned = children_of(child.id());
+    assert!(!spawned.is_empty(), "no provider running");
+    // SAFETY: signals the oxid process this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    child.wait().unwrap();
+    drop(lines);
+    let gone = wait_for(10, || alive(&spawned).is_empty());
+    let left = alive(&spawned);
+    for &pid in &left {
+        // SAFETY: cleanup of what this test's oxid started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "processes oxid started outlived it: {left:?}");
+}
+
+/// P1-6: a provider that never answers Stop does not hang oxid's exit: it is killed after a
+/// bounded wait.
+#[test]
+fn a_provider_that_ignores_stop_does_not_hang_exit() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "null_resource" "a" {{}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "stop-hang:any")],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let exited = wait_for(60, || child.try_wait().unwrap().is_some());
+    if !exited {
+        let _ = child.kill();
+    }
+    assert!(
+        exited,
+        "oxid still waiting for the provider to stop after 60s"
+    );
+    assert!(child.wait().unwrap().success());
+}

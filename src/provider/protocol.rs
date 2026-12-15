@@ -24,7 +24,41 @@ pub struct ProviderConnection {
     v6_client: Option<V6Client<Channel>>,
     child: Child,
     pid: Option<u32>,
+    /// Kills the provider if oxid dies (see [`spawn_watchdog`]).
+    watchdog: Option<Child>,
     schema: Option<std::sync::Arc<ProviderSchema>>,
+}
+
+/// How long a provider gets to answer Stop before it is killed.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A process that kills the provider's process group `pgid` once oxid is gone, however it
+/// ends (`kill -9` and OOM kills included, which run no cleanup): a shell blocked reading a
+/// pipe whose only writer is oxid, so the read ends when oxid does. Its own process group,
+/// so a signal to oxid's group does not take it down first. Linux's parent-death signal is
+/// not used: it fires when the spawning thread exits, and macOS has none. Killed with the
+/// connection on a normal stop.
+// shortcut: if the pid is reused as a new process group in the instant between oxid's
+// exit and the shell's kill, that group is killed; pids are not reused that fast.
+#[cfg(unix)]
+fn spawn_watchdog(pgid: u32) -> Option<Child> {
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"read _; kill -s KILL -- "-$1""#,
+            "oxid-provider-watchdog",
+        ])
+        .arg(pgid.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            warn!("Provider watchdog not started (the provider may outlive a killed oxid): {e}")
+        })
+        .ok()
 }
 
 /// PIDs of running provider processes. An interrupted run kills them before it exits:
@@ -41,10 +75,10 @@ fn lock_live_pids() -> std::sync::MutexGuard<'static, Vec<u32>> {
 pub fn kill_live_providers() {
     #[cfg(unix)]
     for pid in lock_live_pids().drain(..) {
-        // SAFETY: plain kill(2) on a child we started and have not reaped (reaping
-        // happens on drop, which removes the pid first).
+        // SAFETY: plain kill(2) on the process group of a child we started and have not
+        // reaped (reaping happens on drop, which removes the pid first); it leads the group.
         unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }
     }
 }
@@ -257,8 +291,8 @@ impl ProviderConnection {
     pub async fn start(binary_path: &Path) -> Result<Self> {
         info!("Starting provider: {}", binary_path.display());
 
-        let mut child = Command::new(binary_path)
-            .env(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
+        let mut cmd = Command::new(binary_path);
+        cmd.env(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
             .env("PLUGIN_MIN_PORT", "10000")
             .env("PLUGIN_MAX_PORT", "25000")
             // Without this go-plugin falls back to the SDK's default (4 for older SDKs).
@@ -266,9 +300,15 @@ impl ProviderConnection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Failed to start provider binary")?;
+            .kill_on_drop(true);
+        // Its own process group, for the watchdog to kill (with anything it started).
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn().context("Failed to start provider binary")?;
+        #[cfg(unix)]
+        let watchdog = child.id().and_then(spawn_watchdog);
+        #[cfg(not(unix))]
+        let watchdog = None;
 
         // Drain stderr in a background task to prevent the provider from blocking
         // when its log output exceeds the OS pipe buffer (typically 64KB on macOS).
@@ -416,6 +456,7 @@ impl ProviderConnection {
             v6_client,
             child,
             pid,
+            watchdog,
             schema: None,
         })
     }
@@ -1082,13 +1123,31 @@ impl ProviderConnection {
         if let Some(pid) = self.pid.take() {
             lock_live_pids().retain(|p| *p != pid);
         }
-        if let Some(ref mut client) = self.v5_client {
-            let _ = client.stop(super::tfplugin5::stop::Request {}).await;
+        let (v5, v6) = (self.v5_client.clone(), self.v6_client.clone());
+        let graceful = async move {
+            // Debug builds: a provider that never answers Stop.
+            if crate::executor::test_fault("stop-hang", "any") {
+                std::future::pending::<()>().await;
+            }
+            if let Some(mut client) = v5 {
+                let _ = client.stop(super::tfplugin5::stop::Request {}).await;
+            }
+            if let Some(mut client) = v6 {
+                let _ = client
+                    .stop_provider(super::tfplugin6::stop_provider::Request {})
+                    .await;
+            }
+        };
+        // A wedged provider must not hang exit: it is killed below either way.
+        if tokio::time::timeout(STOP_TIMEOUT, graceful).await.is_err() {
+            warn!(
+                "Provider did not answer Stop within {}s; killing it",
+                STOP_TIMEOUT.as_secs()
+            );
         }
-        if let Some(ref mut client) = self.v6_client {
-            let _ = client
-                .stop_provider(super::tfplugin6::stop_provider::Request {})
-                .await;
+        // The watchdog first: once the provider is reaped its pid may be reused.
+        if let Some(mut watchdog) = self.watchdog.take() {
+            let _ = watchdog.kill().await;
         }
         let _ = self.child.kill().await;
         Ok(())
