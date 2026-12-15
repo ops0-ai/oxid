@@ -194,12 +194,23 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   interpolations, and plan JSON's reference collectors in `src/executor/engine.rs`
   (`expr_to_config_json`, `collect_expr_refs`, T6's) skip directives and `DynamicBlocks`. Map keys
   and reference index strings (`a[f(l...)]`) are parsed again at evaluation, so the loader never
-  sees them; `eval_expr` and `eval_template` refuse them there. In tf.json, a `dynamic` key inside
-  a static nested block (`"ingress": [{"dynamic": ...}]`) is read as an argument named `dynamic`,
-  as before T2 (only the schema tells it from a map key); T4 decides it with the schema. A child's
+  sees them; `eval_expr` and `eval_template` refuse them there. In tf.json, an object key `dynamic`
+  anywhere below a resource, data source, provider or `content` body
+  (`"features": {"dynamic": ...}`) is refused: only the schema tells a nested block from a map
+  argument, so it was sent as an argument (and dropped for providers); T4 decides it with the
+  schema. `check_static` refuses directives and argument expansion, and the loader parses
+  template map keys, so `try`/`can` never take those refusals for an ordinary failure. A child's
   `workspace_name` is empty: T4 gives `terraform.workspace` the root's in every module.
   `removed.from` with an instance key, labels on `moved`/`removed` and a second `lifecycle` in
-  `removed` are refused at parse.
+  `removed` are refused at parse. A legacy index `a.0` is written `a[0]` wherever an address
+  is read from an expression (`depends_on`, `ignore_changes`, `moved`), as OpenTofu reads it;
+  before T2 `depends_on = [x.a.0]` meant all of `x.a`. `provider_meta` is accepted with a warning
+  that it is ignored.
+- **Notes for T4:** `error_message` in variable validations and conditions is kept as template
+  source (`expr_to_string`) and must be evaluated as a template, as OpenTofu does. The tree has
+  no cap on the total number of module instances (only depth 64): a configuration whose calls
+  fan out (each module calling several others, 64 deep) loads exponentially many children; cap
+  the total (OpenTofu has none either, so a generous one) when instances expand.
 - **Instance keys stay unescaped** (the question T1 left to T2): escaping would change state
   addresses, which are T1's and T6's; T1's import refusal of keys holding `"` or `\` stands.
 
