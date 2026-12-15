@@ -565,6 +565,39 @@ resource "random_id" "a" {{
     );
 }
 
+/// A create answered with no object keeps its journal row (the provider may have made an
+/// object it did not return; the next run reports it). An update's object is still the row
+/// in state, so its journal row goes.
+#[test]
+fn a_create_or_update_with_no_object_fails_and_journals_the_create() {
+    let config = |duration: &str| {
+        format!(
+            r#"{PROVIDERS}
+resource "time_sleep" "t" {{ create_duration = "{duration}" }}
+"#
+        )
+    };
+    let fault = [("OXID_TEST_FAULT", "apply-null-state:time_sleep")];
+    let pending = |dir: &Path| query(dir, "SELECT address, action FROM pending_ops");
+
+    let dir = project(&config("0s"));
+    ok(oxid(dir.path(), &["init"]));
+    let out = fails(oxid_env(dir.path(), &["apply", "--auto-approve"], &fault));
+    assert!(out.contains("Provider produced invalid object"), "{out}");
+    let rows = pending(dir.path());
+    assert_eq!(rows.len(), 1, "{rows:?}\n{out}");
+    assert_eq!(rows[0]["address"], "time_sleep.t");
+    assert_eq!(rows[0]["action"], "create");
+
+    let dir = project(&config("0s"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), config("1s")).unwrap();
+    let out = fails(oxid_env(dir.path(), &["apply", "--auto-approve"], &fault));
+    assert!(out.contains("no object (null) for the update"), "{out}");
+    assert!(pending(dir.path()).is_empty(), "{out}");
+}
+
 /// On the first interrupt providers are sent Stop (so they can cancel calls in flight), as
 /// Terraform does; a call in flight still answers and is saved (time_sleep ignores Stop).
 #[cfg(unix)]

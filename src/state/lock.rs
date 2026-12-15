@@ -365,6 +365,14 @@ pub async fn hold_locks<T>(
     // A previous hold in this process (a library caller, a test) must not stop this one.
     STOP.store(false, Ordering::SeqCst);
     INTERRUPTED.store(false, Ordering::SeqCst);
+    // And again however this returns: a later hold in this process starts uninterrupted.
+    struct ResetInterrupted;
+    impl Drop for ResetInterrupted {
+        fn drop(&mut self) {
+            INTERRUPTED.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = ResetInterrupted;
     let mut interrupts = Interrupts::new()?;
     let mut interrupted = false;
     tokio::pin!(work, heartbeat);

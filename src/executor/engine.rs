@@ -1519,8 +1519,12 @@ impl ResourceEngine {
                                 "Resource applied successfully"
                             );
                         } else {
-                            // Nothing to save (no object): nothing may exist either.
-                            writer.forget(address).await;
+                            // An update's object is still the row in state. A create's journal
+                            // row stays: the provider may have made an object it did not return,
+                            // so the next run reports the address.
+                            if action == "update" {
+                                writer.forget(address).await;
+                            }
                             // A create or update must return the object (Terraform: "Provider
                             // produced invalid object"). Failing here also leaves a
                             // create_before_destroy old object unregistered: it stays the
