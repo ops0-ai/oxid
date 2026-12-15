@@ -34,7 +34,7 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 
 Built for runs nobody is watching. When agents and pipelines apply changes, a wrong guess costs more than a stopped run. Each of these was checked against OpenTofu's behaviour.
 
-- **Verified providers.** Every download is checked against the registry's SHA-256, the GPG-signed `SHA256SUMS` and `.terraform.lock.hcl`. Cached providers are hashed again on every run, so a swapped binary is caught. Zip entries can't escape the cache, and a version string can't become a path.
+- **Verified providers.** Every download is checked against the registry's SHA-256, the GPG-signed `SHA256SUMS` and `.terraform.lock.hcl`. Official `hashicorp/*` providers from registry.terraform.io must be signed with HashiCorp's release key, which is built into oxid (fingerprint `C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F`), never a key the registry sends. Every other provider (partner, community, other registries) is checked against the signing keys its registry sends, as in Terraform and OpenTofu, so a compromised registry could serve a malicious one on first install; oxid prints a note when it installs one. Cached providers are hashed again on every run, so a swapped binary is caught. Zip entries can't escape the cache, and a version string can't become a path.
 - **No open provider port.** Oxid connects to each provider over its own Unix socket, as OpenTofu does. Earlier versions relayed through a localhost TCP port that any user on the machine could reach.
 - **Fails closed.** Unknown functions, undeclared variables, unsupported blocks, unknown arguments, failed validation rules and wrong variable types stop the plan. `try()` and `can()` don't hide typos.
   ```

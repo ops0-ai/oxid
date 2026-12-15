@@ -12,6 +12,17 @@ use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
 /// Only this exact env var (set to "1") skips GPG verification of provider checksums.
 pub const SKIP_SIGNATURE_ENV: &str = "OXID_INSECURE_SKIP_PROVIDER_SIGNATURE";
 
+/// HashiCorp's release signing key ("HashiCorp Security <security@hashicorp.com>", primary key
+/// fingerprint C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F), which signs every official
+/// `hashicorp/*` provider. Fetched 2026-12-15 from https://www.hashicorp.com/.well-known/pgp-key.txt
+/// (linked from https://www.hashicorp.com/security); byte-identical to the key
+/// registry.terraform.io serves for hashicorp/null, and the same primary key Terraform embeds
+/// (`internal/getproviders/public_keys.go`, `HashicorpPublicKey`).
+pub const HASHICORP_SIGNING_KEY: &str = include_str!("hashicorp_signing_key.asc");
+
+/// The registry whose `hashicorp/*` providers must be signed with [`HASHICORP_SIGNING_KEY`].
+const HASHICORP_REGISTRY: &str = "registry.terraform.io";
+
 /// Information about a provider resolved from the registry.
 #[derive(Debug, Clone)]
 pub struct ProviderSource {
@@ -458,9 +469,37 @@ impl RegistryClient {
             let sig_bytes = self
                 .fetch(&source.shasums_signature_url, "SHA256SUMS signature")
                 .await?;
-            verify_detached_signature(&sums_bytes, &sig_bytes, &source.signing_keys).with_context(
-                || format!("Refusing provider {}: bad SHA256SUMS signature", label),
-            )?;
+            // Official providers: HashiCorp's key built into oxid, never one the registry
+            // sends (a compromised registry would send its own). Others: the registry's keys.
+            let official = self.host().eq_ignore_ascii_case(HASHICORP_REGISTRY)
+                && source.namespace.eq_ignore_ascii_case("hashicorp");
+            let keys = match official {
+                true => vec![HASHICORP_SIGNING_KEY.to_string()],
+                false => {
+                    eprintln!(
+                        "{}",
+                        format!(
+                            "Note: {} is signed by a key its registry ({}) supplies; only \
+                             hashicorp/* providers from {} are checked against a key built \
+                             into oxid.",
+                            label,
+                            self.host(),
+                            HASHICORP_REGISTRY
+                        )
+                        .yellow()
+                    );
+                    source.signing_keys.clone()
+                }
+            };
+            verify_detached_signature(&sums_bytes, &sig_bytes, &keys).with_context(|| {
+                match official {
+                    true => format!(
+                        "Refusing provider {}: SHA256SUMS is not signed by HashiCorp's release key",
+                        label
+                    ),
+                    false => format!("Refusing provider {}: bad SHA256SUMS signature", label),
+                }
+            })?;
         }
 
         let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS is not UTF-8")?;

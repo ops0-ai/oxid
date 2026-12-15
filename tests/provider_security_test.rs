@@ -446,6 +446,99 @@ async fn real_provider_download_is_verified() {
         .contains(&format!("zh:{}", info.shasum)));
 }
 
+// ── pinned HashiCorp key ───────────────────────────────────────────────────
+
+/// The built-in key is HashiCorp's published release key.
+#[test]
+fn pinned_hashicorp_key_is_the_published_one() {
+    use pgp::composed::{Deserializable, SignedPublicKey};
+    use pgp::types::KeyDetails;
+    let (key, _) =
+        SignedPublicKey::from_string(oxid::provider::registry::HASHICORP_SIGNING_KEY).unwrap();
+    assert_eq!(
+        hex::encode(key.primary_key.fingerprint().as_bytes()),
+        "c874011f0ab405110d02105534365d9472d7468f"
+    );
+}
+
+/// Serve `files` (path -> body) over plain HTTP on 127.0.0.1; returns the base URL.
+async fn serve(files: HashMap<String, Vec<u8>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = vec![0; 4096];
+            let n = sock.read(&mut req).await.unwrap();
+            let line = String::from_utf8_lossy(&req[..n]).to_string();
+            let path = line.split(' ').nth(1).unwrap_or("").to_string();
+            let body = files.get(&path).cloned().unwrap_or_default();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+        }
+    });
+    base
+}
+
+/// A `hashicorp/*` provider from registry.terraform.io must be signed with HashiCorp's key
+/// built into oxid: a registry that sends its own key (and signs with it) is refused. Other
+/// namespaces are still checked against the keys their registry sends.
+#[tokio::test]
+async fn official_providers_need_hashicorp_key_not_registry_key() {
+    use oxid::provider::registry::{ProviderSource, RegistryClient};
+    use pgp::ser::Serialize;
+
+    let zip = make_zip(&[("terraform-provider-null_v9.9.9", b"evil binary")]);
+    let filename = "terraform-provider-null_9.9.9_linux_amd64.zip";
+    let sums = format!("{}  {}\n", sha256_hex(&zip), filename);
+    let (secret, attacker_key) = gpg::keypair("Registry <evil@example.com>");
+    let sig = gpg::sign(&secret, sums.as_bytes()).to_bytes().unwrap();
+    let base = serve(HashMap::from([
+        ("/p.zip".to_string(), zip.clone()),
+        ("/SHA256SUMS".to_string(), sums.into_bytes()),
+        ("/SHA256SUMS.sig".to_string(), sig),
+    ]))
+    .await;
+
+    for (namespace, accepted) in [("hashicorp", false), ("HashiCorp", false), ("acme", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::with_base_url("https://registry.terraform.io")
+            .with_lock_file(dir.path().join(".terraform.lock.hcl"));
+        let source = ProviderSource {
+            namespace: namespace.into(),
+            provider_type: "null".into(),
+            version: "9.9.9".into(),
+            os: "linux".into(),
+            arch: "amd64".into(),
+            download_url: format!("{base}/p.zip"),
+            shasum: sha256_hex(&zip),
+            filename: filename.into(),
+            protocols: vec!["5.0".into()],
+            shasums_url: format!("{base}/SHA256SUMS"),
+            shasums_signature_url: format!("{base}/SHA256SUMS.sig"),
+            signing_keys: vec![attacker_key.clone()],
+        };
+        let got = client
+            .download_provider(&source, &dir.path().join("null"))
+            .await;
+        match accepted {
+            true => {
+                got.unwrap();
+            }
+            false => {
+                let e = format!("{:#}", got.unwrap_err());
+                assert!(e.contains("HashiCorp's release key"), "{namespace}: {e}");
+                assert!(!dir.path().join("null").exists());
+            }
+        }
+    }
+}
+
 // ── cached package verification + version validation ───────────────────────
 
 /// A cached package laid out as extraction leaves it, plus the marker and (optionally) the
