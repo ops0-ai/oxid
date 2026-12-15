@@ -391,6 +391,7 @@ impl ResourceEngine {
         );
         // In state but no longer configured: planned for deletion, by their stored provider.
         let orphans = orphan_rows(&graph, &rows, targets);
+        check_orphans_prevent_destroy(workspace, &orphans)?;
         let orphan_graph = orphan_graph(&orphans, &provider_map);
         self.start_orphan_providers(workspace, &orphan_graph)
             .await?;
@@ -961,6 +962,7 @@ impl ResourceEngine {
             .into_iter()
             .filter(|r| orphan_set.contains(&r.address))
             .collect();
+        check_orphans_prevent_destroy(workspace, &orphans)?;
         add_orphans(
             &mut graph,
             &orphans,
@@ -1710,11 +1712,12 @@ impl ResourceEngine {
                 }
             }
         }
-        // Orphans: no config, so no prevent_destroy (as in Terraform).
+        // Orphans: protected while their resource block is still configured (as in Terraform).
         let orphans: Vec<&crate::state::models::ResourceState> = orphan_rows(&graph, &rows, &[])
             .into_iter()
             .filter(|r| to_destroy.contains(&r.address))
             .collect();
+        check_orphans_prevent_destroy(workspace, &orphans)?;
         let orphan_graph = orphan_graph(&orphans, &provider_map);
 
         // For destroy, we reverse the graph edges so dependents are destroyed first
@@ -4069,12 +4072,31 @@ pub fn check_prevent_destroy(
     };
     if lifecycle.prevent_destroy {
         anyhow::bail!(
-            "{}: lifecycle.prevent_destroy is set, but this plan would have it {}. \
-             Remove prevent_destroy or change the configuration so it is not {}.",
-            address,
-            verb,
-            verb
+            "{address}: Instance cannot be destroyed: Resource {address} has \
+             lifecycle.prevent_destroy set, but the plan calls for this resource to be {verb}. \
+             To avoid this error, either disable lifecycle.prevent_destroy or change the \
+             configuration so it is not {verb}."
         );
+    }
+    Ok(())
+}
+
+/// Refuse to delete an orphaned instance (removed by lowering `count` or shrinking
+/// `for_each`) whose resource block is still configured with `prevent_destroy`, as Terraform
+/// does. Only removing the whole block lifts the protection.
+fn check_orphans_prevent_destroy(
+    workspace: &WorkspaceConfig,
+    orphans: &[&crate::state::models::ResourceState],
+) -> Result<()> {
+    for row in orphans {
+        let base = row.address.split('[').next().unwrap_or(&row.address);
+        if let Some(r) = workspace
+            .resources
+            .iter()
+            .find(|r| format!("{}.{}", r.resource_type, r.name) == base)
+        {
+            check_prevent_destroy(&row.address, &ResourceAction::Delete, &r.lifecycle)?;
+        }
     }
     Ok(())
 }

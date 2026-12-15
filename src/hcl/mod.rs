@@ -39,19 +39,37 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
         );
     }
 
+    // Terraform merges these into the other files; loading them as ordinary files would
+    // declare their blocks twice.
+    if let Some(file) = tf_files
+        .iter()
+        .chain(&tf_json_files)
+        .find(|p| is_override_file(p))
+    {
+        anyhow::bail!(
+            "{}: override files are not supported yet (Terraform merges `override.tf` and \
+             `*_override.tf` files into the configuration). Move its contents into the blocks \
+             it overrides.",
+            file.display()
+        );
+    }
+
     // Parse native files first, then JSON files (matches Terraform behavior)
+    let mut declared = HashMap::new();
     for file in &tf_files {
         tracing::debug!("Parsing HCL file: {}", file.display());
         let content = std::fs::read_to_string(file)?;
-        let partial = parser::parse_hcl(&content, file)?;
-        merge_workspace(&mut workspace, partial);
+        let (body, lines) = parser::hcl_body(&content, file)?;
+        check_declarations(&mut declared, &body, &lines, file)?;
+        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file)?);
     }
 
     for file in &tf_json_files {
         tracing::debug!("Parsing tf.json file: {}", file.display());
         let content = std::fs::read_to_string(file)?;
-        let partial = json_parser::parse_tf_json(&content, file)?;
-        merge_workspace(&mut workspace, partial);
+        let body = json_parser::tf_json_body(&content, file)?;
+        check_declarations(&mut declared, &body, &[], file)?;
+        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file)?);
     }
 
     workspace.resolve_provider_sources();
@@ -91,6 +109,116 @@ pub fn is_config_file(name: &str) -> bool {
     [".tf", ".tofu", ".tf.json", ".tofu.json"]
         .iter()
         .any(|ext| name.ends_with(ext))
+}
+
+/// Whether `path` is a Terraform override file (`override.tf`, `x_override.tf`, and the
+/// `.tf.json` / `.tofu` / `.tofu.json` forms).
+fn is_override_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = name.strip_suffix(".json").unwrap_or(name);
+    let stem = name
+        .strip_suffix(".tf")
+        .or_else(|| name.strip_suffix(".tofu"))
+        .unwrap_or(name);
+    stem == "override" || stem.ends_with("_override")
+}
+
+/// Refuse a second declaration of a resource, data source, variable, output, local value or
+/// provider configuration (same alias), as Terraform does. `declared` maps each name seen so
+/// far to where it was declared; `lines` holds the line of each top-level block (none for JSON).
+fn check_declarations(
+    declared: &mut HashMap<String, String>,
+    body: &hcl::Body,
+    lines: &[usize],
+    file: &Path,
+) -> Result<()> {
+    for (i, structure) in body.iter().enumerate() {
+        let hcl::Structure::Block(block) = structure else {
+            continue;
+        };
+        let at = match lines.get(i) {
+            Some(line) => format!("{}:{}", file.display(), line),
+            None => file.display().to_string(),
+        };
+        let labels: Vec<&str> = block.labels().iter().map(|l| l.as_str()).collect();
+        // (key, headline, what was declared, rule)
+        let mut names: Vec<(String, String, String, &str)> = Vec::new();
+        match (block.identifier(), labels.as_slice()) {
+            ("resource", [t, n, ..]) => names.push((
+                format!("resource.{t}.{n}"),
+                format!("Duplicate resource \"{t}\" configuration"),
+                format!("A {t} resource named \"{n}\" was already declared"),
+                "Resource names must be unique per type in each module.",
+            )),
+            ("data", [t, n, ..]) => names.push((
+                format!("data.{t}.{n}"),
+                format!("Duplicate data \"{t}\" configuration"),
+                format!("A {t} data resource named \"{n}\" was already declared"),
+                "Resource names must be unique per type in each module.",
+            )),
+            ("variable", [n, ..]) => names.push((
+                format!("variable.{n}"),
+                "Duplicate variable declaration".into(),
+                format!("A variable named \"{n}\" was already declared"),
+                "Variable names must be unique within a module.",
+            )),
+            ("output", [n, ..]) => names.push((
+                format!("output.{n}"),
+                "Duplicate output definition".into(),
+                format!("An output named \"{n}\" was already defined"),
+                "Output names must be unique within a module.",
+            )),
+            ("locals", _) => {
+                for attr in block.body().attributes() {
+                    let n = attr.key();
+                    names.push((
+                        format!("local.{n}"),
+                        "Duplicate local value definition".into(),
+                        format!("A local value named \"{n}\" was already defined"),
+                        "Local value names must be unique within a module.",
+                    ));
+                }
+            }
+            ("provider", [n, ..]) => {
+                let alias = block.body().attributes().find(|a| a.key() == "alias");
+                names.push(match alias.map(|a| a.expr()) {
+                    Some(e) => {
+                        let a = match e {
+                            hcl::Expression::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        (
+                            format!("provider.{n}.{a}"),
+                            "Duplicate provider configuration".into(),
+                            format!(
+                                "A provider configuration for \"{n}\" with alias \"{a}\" was \
+                                 already given"
+                            ),
+                            "Each configuration for the same provider must have a distinct alias.",
+                        )
+                    }
+                    None => (
+                        format!("provider.{n}"),
+                        "Duplicate provider configuration".into(),
+                        format!(
+                            "A default (non-aliased) provider configuration for \"{n}\" was \
+                             already given"
+                        ),
+                        "If multiple configurations are required, set the \"alias\" argument \
+                         for alternative configurations.",
+                    ),
+                });
+            }
+            _ => {}
+        }
+        for (key, headline, what, rule) in names {
+            if let Some(prev) = declared.get(&key) {
+                anyhow::bail!("{at}: {headline}: {what} at {prev}. {rule}");
+            }
+            declared.insert(key, at.clone());
+        }
+    }
+    Ok(())
 }
 
 /// The native-syntax and JSON config files among `entries`, each sorted. As in OpenTofu, `x.tofu`

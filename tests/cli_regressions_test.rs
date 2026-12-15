@@ -4460,3 +4460,203 @@ fn var_and_var_file_apply_in_command_line_order() {
         text(&o)
     );
 }
+
+#[track_caller]
+fn refused(dir: &Path, args: &[&str], env: &[(&str, &str)], needle: &str) -> String {
+    let o = oxid_env(dir, args, env);
+    let t = text(&o);
+    assert!(!o.status.success(), "{args:?} should fail:\n{t}");
+    assert!(t.contains(needle), "{args:?}: expected `{needle}` in:\n{t}");
+    t
+}
+
+/// A second declaration of a name is refused at load time (Terraform: "Duplicate resource
+/// ... configuration"), in another file or the same one, instead of creating the object twice.
+#[test]
+fn duplicate_declarations_are_refused() {
+    // Across files: plan, apply and validate all refuse, and nothing is created.
+    let dir = project(&format!(
+        "{NULL_ONLY}resource \"null_resource\" \"a\" {{}}\n"
+    ));
+    std::fs::write(
+        dir.path().join("z.tf"),
+        "\nresource \"null_resource\" \"a\" {}\n",
+    )
+    .unwrap();
+    for args in [&["validate"][..], &["plan"], &["apply", "--auto-approve"]] {
+        let t = refused(
+            dir.path(),
+            args,
+            &[],
+            "Duplicate resource \"null_resource\" configuration: A null_resource resource named \"a\" was already declared at ",
+        );
+        assert!(t.contains("z.tf:2") && t.contains("main.tf:7"), "{t}");
+    }
+
+    // Within one file, for each kind of name.
+    for (body, needle) in [
+        (
+            "resource \"null_resource\" \"a\" {}\nresource \"null_resource\" \"a\" {}",
+            "Duplicate resource \"null_resource\" configuration",
+        ),
+        (
+            "data \"null_data_source\" \"d\" {}\ndata \"null_data_source\" \"d\" {}",
+            "Duplicate data \"null_data_source\" configuration",
+        ),
+        (
+            "variable \"v\" {}\nvariable \"v\" {}",
+            "Duplicate variable declaration: A variable named \"v\"",
+        ),
+        (
+            "output \"o\" { value = 1 }\noutput \"o\" { value = 2 }",
+            "Duplicate output definition: An output named \"o\"",
+        ),
+        (
+            "locals { n = \"prod\" }\nlocals { n = \"test\" }",
+            "Duplicate local value definition: A local value named \"n\"",
+        ),
+        (
+            "provider \"null\" {}\nprovider \"null\" {}",
+            "Duplicate provider configuration: A default (non-aliased) provider configuration for \"null\"",
+        ),
+        (
+            "provider \"null\" { alias = \"x\" }\nprovider \"null\" { alias = \"x\" }",
+            "with alias \"x\" was already given",
+        ),
+    ] {
+        let dir = project(&format!("{NULL_ONLY}{body}\n"));
+        refused(dir.path(), &["validate"], &[], needle);
+    }
+    // Distinct aliases are fine.
+    let dir = project(&format!(
+        "{NULL_ONLY}provider \"null\" {{}}\nprovider \"null\" {{ alias = \"x\" }}\n"
+    ));
+    ok(oxid(dir.path(), &["validate"]));
+}
+
+/// Terraform merges override files into the configuration; oxid refuses them rather than load
+/// them as ordinary files (which would declare their blocks twice).
+#[test]
+fn override_files_are_refused() {
+    for name in ["override.tf", "a_override.tf", "a_override.tf.json"] {
+        let dir = project(&format!(
+            "{NULL_ONLY}resource \"null_resource\" \"a\" {{}}\n"
+        ));
+        let content = match name.ends_with(".json") {
+            true => "{\"resource\": {\"null_resource\": {\"a\": {}}}}",
+            false => "resource \"null_resource\" \"a\" {}\n",
+        };
+        std::fs::write(dir.path().join(name), content).unwrap();
+        for args in [&["validate"][..], &["plan"]] {
+            let t = refused(
+                dir.path(),
+                args,
+                &[],
+                "override files are not supported yet",
+            );
+            assert!(t.contains(name), "{t}");
+        }
+    }
+}
+
+/// `for_each` over a list or tuple is refused as in Terraform (duplicates would create the
+/// same address twice); `toset(...)` and a `set(string)` variable deduplicate.
+#[test]
+fn for_each_over_a_list_is_refused() {
+    for (decl, each, ty) in [
+        ("", "[\"x\", \"x\"]", "tuple"),
+        (
+            "variable \"l\" { default = [\"p\", \"p\"] }",
+            "concat(var.l, [\"q\"])",
+            "tuple",
+        ),
+        (
+            "variable \"l\" {\n  type    = list(string)\n  default = [\"p\"]\n}",
+            "var.l",
+            "list(string)",
+        ),
+    ] {
+        let dir = project(&format!(
+            "{NULL_ONLY}{decl}\nresource \"null_resource\" \"a\" {{ for_each = {each} }}\n"
+        ));
+        ok(oxid(dir.path(), &["init"]));
+        refused(
+            dir.path(),
+            &["plan"],
+            &[],
+            &format!(
+                "must be a map, or set of strings, and you have provided a value of type {ty}"
+            ),
+        );
+    }
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "s" {{
+  type    = set(string)
+  default = ["b", "b"]
+}}
+locals {{ l = toset(["x", "x"]) }}
+resource "null_resource" "a" {{ for_each = local.l }}
+resource "null_resource" "b" {{ for_each = var.s }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(out.contains("2 added"), "{out}");
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.a[\"x\"]", "null_resource.b[\"b\"]"]
+    );
+}
+
+/// `prevent_destroy` protects instances removed by lowering `count` or shrinking `for_each`
+/// while the resource block is still configured (Terraform: "Instance cannot be destroyed"),
+/// in plan, apply and destroy.
+#[test]
+fn prevent_destroy_blocks_shrinking_count_and_for_each() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "n" {{ default = 2 }}
+variable "keys" {{
+  type    = set(string)
+  default = ["a", "b"]
+}}
+resource "null_resource" "c" {{
+  count = var.n
+  lifecycle {{ prevent_destroy = true }}
+}}
+resource "null_resource" "e" {{
+  for_each = var.keys
+  lifecycle {{ prevent_destroy = true }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let all = state_addresses(dir.path());
+    assert_eq!(all.len(), 4);
+    let needle = "Instance cannot be destroyed: Resource null_resource.c[";
+    for n in ["1", "0"] {
+        refused(dir.path(), &["plan"], &[("TF_VAR_n", n)], needle);
+        refused(
+            dir.path(),
+            &["apply", "--auto-approve"],
+            &[("TF_VAR_n", n)],
+            needle,
+        );
+    }
+    refused(
+        dir.path(),
+        &["plan"],
+        &[("TF_VAR_keys", "[\"a\"]")],
+        "Resource null_resource.e[\"b\"] has lifecycle.prevent_destroy set",
+    );
+    // No instance configured: only the orphan check can refuse the destroy.
+    refused(
+        dir.path(),
+        &["destroy", "--auto-approve"],
+        &[("TF_VAR_n", "0"), ("TF_VAR_keys", "[]")],
+        "has lifecycle.prevent_destroy set",
+    );
+    assert_eq!(state_addresses(dir.path()), all);
+}

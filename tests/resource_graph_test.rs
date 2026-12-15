@@ -266,3 +266,20 @@ resource "a_b" "b" {
     assert_eq!(results.len(), 2);
     assert_eq!(*ran.lock().unwrap(), ["a_b.a[1]", "a_b.b[1]"]);
 }
+
+/// The graph builder refuses two nodes at one address (a duplicate declaration that reached
+/// it without the loader's check) instead of keeping one and planning both.
+#[test]
+fn duplicate_instance_address_is_rejected() {
+    let ws = parse_hcl(
+        "resource \"a_b\" \"x\" {}\nresource \"a_b\" \"x\" {}\n",
+        Path::new("test.tf"),
+    )
+    .unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let err = build_resource_dag(&ws, &build_provider_map(&ws), &vars).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("a_b.x: declared more than once"),
+        "{err:#}"
+    );
+}

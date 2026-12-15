@@ -140,13 +140,13 @@ fn build_dag(
                     index: Some(ResourceIndex::Count(i)),
                 };
                 let idx = graph.add_node(node);
-                node_map.insert(address, idx);
+                insert_node(&mut node_map, address, idx)?;
                 base_to_indices
                     .entry(base_address.clone())
                     .or_default()
                     .push(idx);
             }
-        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx)
+        } else if let Some(keys) = evaluate_for_each(resource, workspace, &eval_ctx)
             .map_err(|e| mask_error(e, &eval_ctx.secrets()))?
         {
             for (key, value) in &keys {
@@ -162,7 +162,7 @@ fn build_dag(
                     index: Some(ResourceIndex::ForEach(key.clone(), value_json)),
                 };
                 let idx = graph.add_node(node);
-                node_map.insert(address, idx);
+                insert_node(&mut node_map, address, idx)?;
                 base_to_indices
                     .entry(base_address.clone())
                     .or_default()
@@ -179,7 +179,7 @@ fn build_dag(
                 index: None,
             };
             let idx = graph.add_node(node);
-            node_map.insert(base_address.clone(), idx);
+            insert_node(&mut node_map, base_address.clone(), idx)?;
             base_to_indices
                 .entry(base_address.clone())
                 .or_default()
@@ -208,7 +208,7 @@ fn build_dag(
             index: None,
         };
         let idx = graph.add_node(node);
-        node_map.insert(base_address.clone(), idx);
+        insert_node(&mut node_map, base_address.clone(), idx)?;
         base_to_indices
             .entry(base_address.clone())
             .or_default()
@@ -222,7 +222,7 @@ fn build_dag(
             module_path: String::new(),
         };
         let idx = graph.add_node(node);
-        node_map.insert(format!("output.{}", output.name), idx);
+        insert_node(&mut node_map, format!("output.{}", output.name), idx)?;
     }
 
     // `depends_on` must name declared resources or data sources (`count = 0` ones included)
@@ -439,9 +439,8 @@ pub fn statically_empty(
             let is_empty = match (&r.count, &r.for_each) {
                 _ if empty.contains(&base) => continue,
                 (Some(_), _) => matches!(evaluate_count(r, &ctx), Ok(Some(0))),
-                (_, Some(_)) => {
-                    evaluate_for_each(r, &ctx).is_ok_and(|k| k.is_some_and(|k| k.is_empty()))
-                }
+                (_, Some(_)) => evaluate_for_each(r, workspace, &ctx)
+                    .is_ok_and(|k| k.is_some_and(|k| k.is_empty())),
                 _ => false,
             };
             if is_empty {
@@ -488,9 +487,24 @@ pub fn count_number(val: &serde_json::Value) -> Option<serde_json::Number> {
     }
 }
 
+/// Add a node's address, refusing one already taken: two nodes at one address would plan and
+/// create the same object twice.
+fn insert_node(
+    node_map: &mut HashMap<String, NodeIndex>,
+    address: String,
+    idx: NodeIndex,
+) -> Result<()> {
+    if node_map.contains_key(&address) {
+        bail!("{address}: declared more than once (each address must be unique)");
+    }
+    node_map.insert(address, idx);
+    Ok(())
+}
+
 /// Evaluate the for_each expression and return key-value pairs, or None if not set.
 fn evaluate_for_each(
     resource: &ResourceConfig,
+    workspace: &WorkspaceConfig,
     ctx: &EvalContext,
 ) -> Result<Option<Vec<(String, serde_json::Value)>>> {
     let Some(ref for_each_expr) = resource.for_each else {
@@ -507,6 +521,22 @@ fn evaluate_for_each(
     }
     match val {
         serde_json::Value::Object(map) => Ok(Some(map.into_iter().collect())),
+        // Lists and sets both evaluate to arrays: only a set (unique keys) is accepted.
+        serde_json::Value::Array(_) if !is_set_expr(for_each_expr, workspace) => bail!(
+            "{}: Invalid for_each argument: The given \"for_each\" argument value is \
+             unsuitable: the \"for_each\" argument must be a map, or set of strings, and you \
+             have provided a value of type {}. Use toset(...) to make a set of strings.",
+            addr,
+            match for_each_expr {
+                Expression::Reference(p) if p.len() == 2 && p[0] == "var" => workspace
+                    .variables
+                    .iter()
+                    .find(|v| v.name == p[1])
+                    .and_then(|v| v.var_type.clone())
+                    .unwrap_or_else(|| "tuple".into()),
+                _ => "tuple".into(),
+            }
+        ),
         serde_json::Value::Array(arr) => arr
             .into_iter()
             .map(|v| match &v {
@@ -524,6 +554,40 @@ fn evaluate_for_each(
             addr,
             val
         ),
+    }
+}
+
+/// Whether a `for_each` expression whose value is an array is a set rather than a list or
+/// tuple. Values carry no type, so this reads the expression: `toset(...)` and the other set
+/// functions, a `set(...)`-typed variable, or a local or conditional made of those.
+/// Attributes and elements of other values (resources, nested variable attributes) are given
+/// the benefit of the doubt; `build_dag` still refuses a duplicate instance address.
+fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig) -> bool {
+    match expr {
+        Expression::FunctionCall { name, args } => match name.as_str() {
+            "toset" | "setunion" | "setintersection" | "setsubtract" | "setproduct" => true,
+            "try" | "coalesce" => args.iter().all(|a| is_set_expr(a, workspace)),
+            _ => false,
+        },
+        Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
+            workspace.variables.iter().any(|v| {
+                v.name == p[1]
+                    && v.var_type
+                        .as_deref()
+                        .is_some_and(|t| t.trim_start().starts_with("set"))
+            })
+        }
+        Expression::Reference(p) if p.len() == 2 && p[0] == "local" => workspace
+            .locals
+            .get(&p[1])
+            .is_some_and(|e| is_set_expr(e, workspace)),
+        Expression::Reference(_) | Expression::GetAttr { .. } | Expression::Index { .. } => true,
+        Expression::Conditional {
+            true_val,
+            false_val,
+            ..
+        } => is_set_expr(true_val, workspace) && is_set_expr(false_val, workspace),
+        _ => false,
     }
 }
 

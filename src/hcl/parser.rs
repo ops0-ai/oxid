@@ -7,9 +7,24 @@ use crate::config::types::*;
 
 /// Parse a single HCL file into a partial WorkspaceConfig.
 pub fn parse_hcl(content: &str, file_path: &Path) -> Result<WorkspaceConfig> {
-    let body: hcl::Body = hcl::from_str(content)
-        .with_context(|| format!("Failed to parse HCL in: {}", file_path.display()))?;
+    let (body, _) = hcl_body(content, file_path)?;
     parse_hcl_body(body, file_path)
+}
+
+/// Parse HCL source into a body, with the 1-based line of each top-level structure.
+pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Vec<usize>)> {
+    use hcl::edit::Span;
+    let body: hcl::edit::structure::Body = content
+        .parse()
+        .with_context(|| format!("Failed to parse HCL in: {}", file_path.display()))?;
+    let lines = body
+        .iter()
+        .map(|s| {
+            s.span()
+                .map_or(0, |r| content[..r.start].matches('\n').count() + 1)
+        })
+        .collect();
+    Ok((body.into(), lines))
 }
 
 /// Parse an hcl::Body into a partial WorkspaceConfig.

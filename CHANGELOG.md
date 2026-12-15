@@ -6,6 +6,13 @@
 
 - **`-var NAME=VALUE` and `-var-file FILE`** (both repeatable, with one dash or two). They override `terraform.tfvars`, `*.auto.tfvars` and `TF_VAR_*`, and a later one overrides an earlier one, as in Terraform. A list, map, object, tuple or `any` variable takes an HCL value (`-var 'ids=["a","b"]'`); a `-var` for an undeclared variable is an error.
 
+### Fixed
+
+- **A duplicate declaration created the object twice.** Two `resource` blocks with the same address (in one file or two) planned and created two real objects, of which only one reached state. Duplicate `resource`, `data`, `variable`, `output` and local value names, and `provider` blocks with the same alias, are now refused when the configuration is loaded (`validate`, `plan`, `apply`), as in Terraform (`Duplicate resource "type" configuration ... was already declared at <file>:<line>`). Before, a later `locals`/`variable`/`output` silently won.
+- **Override files were loaded as ordinary files.** Terraform merges `override.tf`, `*_override.tf` (and their `.tf.json` forms) into the other files; oxid declared their blocks a second time. They are now refused with an error naming the file ("override files are not supported yet").
+- **`for_each` over a list created the same instance twice** when the list held a duplicate (`for_each = ["x", "x"]`). As in Terraform, `for_each` takes a map or a set of strings: a list or tuple is refused (`... must be a map, or set of strings, and you have provided a value of type tuple`); use `toset(...)`, which removes duplicates. The graph builder also refuses any two instances at one address.
+- **`prevent_destroy` did not protect instances removed by lowering `count` or shrinking `for_each`** (including `count = 0`): `plan`, `apply` and `destroy` deleted them. As in Terraform, they are protected while the resource block is still configured (`Instance cannot be destroyed`); only removing the block lifts the protection.
+
 ## v0.5.1 (2026-12-14)
 
 ### Fixed

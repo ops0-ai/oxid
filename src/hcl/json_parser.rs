@@ -22,6 +22,11 @@ const BLOCK_SCHEMA: &[(&str, usize)] = &[
 ///
 /// Converts JSON → hcl::Body → reuses the existing parse_hcl_body() logic.
 pub fn parse_tf_json(content: &str, file_path: &Path) -> Result<WorkspaceConfig> {
+    parse_hcl_body(tf_json_body(content, file_path)?, file_path)
+}
+
+/// A `.tf.json` file as the hcl::Body that `parse_hcl_body` reads.
+pub(crate) fn tf_json_body(content: &str, file_path: &Path) -> Result<hcl::Body> {
     let root: JsonValue = serde_json::from_str(content)
         .with_context(|| format!("Failed to parse JSON in: {}", file_path.display()))?;
 
@@ -29,8 +34,7 @@ pub fn parse_tf_json(content: &str, file_path: &Path) -> Result<WorkspaceConfig>
         .as_object()
         .with_context(|| format!("Expected JSON object at root of {}", file_path.display()))?;
 
-    let body = json_to_body(root_obj, file_path)?;
-    parse_hcl_body(body, file_path)
+    json_to_body(root_obj, file_path)
 }
 
 /// Convert a root-level JSON object into an hcl::Body.
