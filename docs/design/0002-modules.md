@@ -114,7 +114,11 @@ split that assumes a root address; today these are `src/executor/engine.rs:393`,
 `src/output/formatter.rs:213-224`, `:784-799`, `:820-823`, `:879`, `src/main.rs:1483`, `:1587`,
 `:2923-2944` and `src/dag/resource_graph.rs:241`, `:303`. `ResourceAddress`
 (`src/config/types.rs:518-523`, `:532-598`, `:600-604`) has no callers and its `parse` cannot
-read `module.x[0]`; it is deleted (`ResourceIndex`, `:526-530`, stays).
+read `module.x[0]`; it is deleted (`ResourceIndex`, `:526-530`, stays). `src/config/types.rs` is
+T2's, so T2 deletes it; T1 adds `address.rs` and leaves `types.rs` alone. The ad hoc splits listed
+above move to the parser in the track that owns each file (T6 for `engine.rs`, `eval.rs` and the
+`main.rs` commands it lists, T5 for `resource_graph.rs`, T7 for `formatter.rs`); T1 moves
+`parse_instance_address` and `export_tfstate`.
 
 **Schema.** `module_path` already exists on `resources` and `resource_outputs`
 (`src/state/schema.rs:42`, `:73`; `src/state/postgres_schema.rs:41`, `:72`, with an index at
@@ -363,7 +367,9 @@ expressions resolved on demand, and graph edges pass through them.
   root-only
   configuration planned against state with module rows plans their deletion, as OpenTofu does
   for a removed module call; that needs a root-only configuration pointed at a modular project's
-  state, and plan shows every delete.
+  state, and plan shows every delete. Of section 7's rule for rows an earlier oxid collapsed,
+  T1 ships the CHANGELOG's re-import instructions; the plan refusal needs a configured module
+  to compare with, so it lands with the orphan rules in T6 (4.4).
 - **`state mv`, `state rm`.** Both accept module addresses, and a module instance prefix
   (`module.a` to `module.b`; `state rm module.a`) covers every row under it. Types must match.
   A move derives the row's new `module_path`, `resource_name` and `index_key` from `to`. Both
@@ -372,6 +378,14 @@ expressions resolved on demand, and graph edges pass through them.
   module move is all or nothing; `move_resource` (`src/state/sqlite.rs:611`,
   `src/state/postgres.rs:1345`, trait `src/state/backend.rs:162`) keeps its signature and derives
   `module_path` from `to` (`src/main.rs:2603-2650`; `parse_instance_address`, `:2923-2944`).
+  As built in T1: `move_resource` is a provided trait method that calls `move_resources` with one
+  move, so its `resource_name` and `index_key` arguments are unused (they always equal what `to`
+  gives). A module instance prefix covers that instance and the modules it calls, not other
+  instances of the call (`module.a` is not `module.a[0]`). Mode and type must match. As in
+  Terraform, a module instance moves only to one with no rows in state and never into itself.
+  Rows are read again under the locks, and the command stops if what it locked changed. `state
+  rm` of a module instance deletes the locked rows one by one, not in one transaction (an error
+  in the middle leaves the rest; running it again removes them).
 - **`state list`.** `--filter module=PATH` exists (`src/main.rs:2548`) and now finds rows; it
   matches `module_path` exactly (`src/state/sqlite.rs:284-285`), so nested children are not
   included.
@@ -584,7 +598,7 @@ top-level keys only).
 
 | Track | Owns | After | Size |
 | --- | --- | --- | --- |
-| T1 State addresses | new `src/config/address.rs`, `src/config/mod.rs`, `src/state/models.rs`, `src/state/sqlite.rs`, `src/state/postgres.rs`, `src/state/backend.rs`, `src/main.rs` (state commands, `export_tfstate`, `parse_instance_address`), new `tests/state_modules_test.rs`; `tests/state_backend_test.rs` (`check_tfstate_refusals`, :216-257); `tests/common/mod.rs` and `tests/state_export_test.rs` (moves `plans_no_changes`, :188, into `tests/common/` to reuse it) | — | 4 d |
+| T1 State addresses | new `src/config/address.rs`, `src/config/mod.rs`, `src/state/models.rs`, `src/state/sqlite.rs`, `src/state/postgres.rs`, `src/state/backend.rs`, `src/main.rs` (state commands, `export_tfstate`, `parse_instance_address`), new `tests/state_modules_test.rs`; `tests/state_backend_test.rs` (`check_tfstate_refusals`, :216-257); `tests/common/mod.rs` and `tests/state_export_test.rs` (moves `plans_no_changes`, :188, into `tests/common/` to reuse it; as built, into `tests/common/tofu.rs`, which the two test files that use it include with `#[path]`, so the others do not compile it as dead code); `CHANGELOG.md`, and the two `docs/commands.md` lines on `state rm`/`mv` and the export refusals that T1 makes wrong | — | 4 d |
 | T2 Config tree and syntax | `src/config/mod.rs`, new `src/config/module_source.rs` (local paths only), `src/hcl/parser.rs`, `src/hcl/mod.rs`, `src/hcl/json_parser.rs`, `src/config/types.rs`, `src/config/loader.rs` (`load_workspace` keeps the refusal; a public `load_tree` without it, and the `allow-modules` test switch), `src/config/yaml_converter.rs` (the `ModuleRef` literal, :31); match arms for the new `Expression` and `TemplatePart` variants wherever a `match` must be exhaustive (`src/executor/eval.rs`, `src/executor/marks.rs`, `src/dag/resource_graph.rs`, `src/dag/validation.rs`), which refuse them until T4 or walk them for references; `tests/eval_test.rs` (the refusal tests at :42-51, :63, :103 and :706 now check the load-time refusals, and the `LifecycleConfig` literal at :522); `tests/tf_json_test.rs` (the `provider_meta` refusal at :679-684, now accepted); new `tests/modules_config_test.rs`, `tests/fixtures/modules/config/**` | T1 | 6 d |
 | T3 Functions | new `src/executor/functions.rs`, `src/executor/mod.rs`, `Cargo.toml`, `Cargo.lock`; in `src/executor/eval.rs` the `BUILTINS` list, the fallback in `builtin()` and the CIDR code it moves out; `tests/fixture_eval_test.rs` (expects `md5()` to be unknown, :51-52); new `tests/functions_test.rs` | T2 | 6 d |
 | T4 Module evaluation | `src/executor/eval.rs`, `src/executor/marks.rs`, `src/executor/unknown.rs`, `src/main.rs` (the one `Marks::config_of` call, :2475), the load-time refusals of `dynamic`, directives and argument expansion in `src/config/loader.rs`, new `tests/modules_eval_test.rs` | T2, T3 | 6 d |
