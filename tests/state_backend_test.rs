@@ -24,7 +24,8 @@ fn state_err(e: &anyhow::Error) -> &StateError {
 /// `oxid query` never shows a secret: sensitive attributes (by `sensitive_attrs`, whole
 /// top-level attribute), sensitive outputs, unmasked history, journal objects and provider
 /// private data are redacted, and the tables themselves cannot be read around that.
-/// `bypasses` are queries that name the unredacted tables directly: each must fail.
+/// `bypasses` are queries that try to reach the unredacted tables: each must fail or show
+/// no secret.
 async fn check_query_redacts_secrets(b: &dyn StateBackend, bypasses: &[String]) {
     let ws = b.create_workspace("redact").await.unwrap();
     let mut r = ResourceState::new(&ws, "random_password", "p", "random_password.p");
@@ -100,8 +101,10 @@ async fn check_query_redacts_secrets(b: &dyn StateBackend, bypasses: &[String]) 
         );
     }
     for sql in bypasses {
-        let e = b.query_raw(sql).await.expect_err(sql);
-        let text = format!("{e:#}");
+        let text = match b.query_raw(sql).await {
+            Ok(rows) => serde_json::to_string(&rows).unwrap(),
+            Err(e) => format!("{e:#}"),
+        };
         assert!(!text.contains("hunter2"), "{sql}: {text}");
     }
 }
@@ -1139,6 +1142,13 @@ async fn sqlite_query_redacts_secrets() {
         "SELECT attributes_json FROM main.resources",
         "SELECT private FROM main.resources",
         "WITH resources AS (SELECT * FROM main.resources) SELECT attributes_json FROM resources",
+        // The authorizer is never asked about a JOIN ... USING / NATURAL JOIN column.
+        "WITH g(attributes_json) AS (VALUES (NULL)) \
+         SELECT attributes_json FROM g FULL JOIN main.resources USING (attributes_json)",
+        "WITH g(private) AS (VALUES (NULL)) SELECT * FROM g NATURAL FULL JOIN main.resources",
+        "WITH g(output_value) AS (VALUES (NULL)) \
+         SELECT output_value FROM g FULL JOIN main.resource_outputs USING (output_value)",
+        "ATTACH DATABASE ':memory:' AS x",
         "SELECT attributes_json FROM main.resource_history",
         "SELECT planned_json FROM main.pending_ops",
         "SELECT output_value FROM main.resource_outputs",

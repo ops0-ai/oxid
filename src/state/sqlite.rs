@@ -27,11 +27,13 @@ impl SqliteBackend {
             }
         }
         // Created owner-only (0600) before SQLite opens it; its -wal and -shm files take the
-        // same mode.
-        crate::private_fs::open_append(Path::new(db_path))
-            .with_context(|| format!("Failed to create state database at {}", db_path))?;
-        for suffix in ["-wal", "-shm"] {
+        // same mode. An existing one is left as it is.
+        for suffix in ["", "-wal", "-shm"] {
             crate::private_fs::warn_if_readable_by_others(Path::new(&format!("{db_path}{suffix}")));
+        }
+        if !Path::new(db_path).exists() {
+            crate::private_fs::open_append(Path::new(db_path))
+                .with_context(|| format!("Failed to create state database at {}", db_path))?;
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open state database at {}", db_path))?;
@@ -997,54 +999,48 @@ impl StateBackend for SqliteBackend {
     // ─── Query ──────────────────────────────────────────────────────────────
 
     async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
-        let mut conn = self.conn.lock().unwrap();
-        // The copies below hold secrets until redacted: never in a temp file.
-        conn.execute_batch("PRAGMA temp_store = MEMORY")?;
-        // Tables holding secrets are read through redacted TEMP copies, which shadow the main
-        // tables for unqualified names; the copies exist only inside this transaction, which
-        // is rolled back (they are also dropped first, should the rollback fail).
-        let tx = conn.transaction().context("Failed to start the query")?;
+        // The query runs on a separate in-memory database holding copies of the tables it
+        // names, secrets redacted: the state database is out of its reach (an authorizer on
+        // it cannot stop a read through a JOIN ... USING column, which it is never asked about).
         let lower = sql.to_ascii_lowercase();
-        let redacted: Vec<&str> = QUERY_REDACTIONS
-            .iter()
-            .filter(|(table, _)| lower.contains(table))
-            .map(|(table, redact)| {
-                tx.execute_batch(&format!(
-                    "CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}; {redact}"
-                ))
-                .map(|_| *table)
-            })
-            .collect::<rusqlite::Result<_>>()
-            .context("Failed to prepare the redacted tables for the query")?;
-        // Deny everything but reads at prepare time (blocks ATTACH, BEGIN, PRAGMA,
-        // DML, DDL), and any read of a table holding secrets but its redacted copy; always
-        // removed before returning.
-        tx.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-            // An empty column (`COUNT(*)`, which SQLite reports without a database) reads
-            // no value.
-            AuthAction::Read {
-                table_name,
-                column_name,
-            } if !column_name.is_empty()
-                && ctx.database_name != Some("temp")
-                && QUERY_REDACTIONS.iter().any(|(t, _)| *t == table_name) =>
-            {
-                Authorization::Deny
+        let isolated = Connection::open_in_memory()?;
+        {
+            let conn = self.conn.lock().unwrap();
+            // One read transaction: the copies are one snapshot.
+            let tx = conn
+                .unchecked_transaction()
+                .context("Failed to start the query")?;
+            let tables: Vec<String> = tx
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            // History is redacted with the marks of its resource.
+            let wanted = |t: &str| {
+                lower.contains(t) || (t == "resources" && lower.contains("resource_history"))
+            };
+            for table in tables.iter().filter(|t| wanted(t)) {
+                copy_table(&tx, &isolated, table)
+                    .with_context(|| format!("Failed to read {table} for the query"))?;
             }
+        }
+        for (table, redact) in QUERY_REDACTIONS {
+            if has_table(&isolated, table)? {
+                isolated
+                    .execute_batch(redact)
+                    .with_context(|| format!("Failed to redact {table} for the query"))?;
+            }
+        }
+        // Deny everything but reads at prepare time (blocks ATTACH, BEGIN, PRAGMA, DML, DDL).
+        isolated.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Select
             | AuthAction::Read { .. }
             | AuthAction::Function { .. }
             | AuthAction::Recursive => Authorization::Allow,
             _ => Authorization::Deny,
         }));
-        let result = query_read_only(&tx, sql);
-        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-        for table in redacted {
-            tx.execute_batch(&format!("DROP TABLE temp.{table}"))
-                .context("Failed to drop the query's redacted tables")?;
-        }
-        tx.rollback().context("Failed to end the query")?;
-        result
+        query_read_only(&isolated, sql)
     }
 
     // ─── Import ─────────────────────────────────────────────────────────────
@@ -1310,27 +1306,20 @@ macro_rules! redact_sql {
     };
 }
 
-/// What `oxid query` sees of the tables that hold secrets: each is read through a TEMP copy
-/// that this statement then redacts. Sensitive attributes (by `sensitive_attrs`, whole
-/// top-level attribute) and sensitive outputs read `(sensitive value)`; provider private data
-/// and the journal's planned objects read NULL. As `postgres::query_view_column`.
+/// What `oxid query` sees of the tables that hold secrets, run on its copies (see
+/// `query_with_columns`). Sensitive attributes (by `sensitive_attrs`, whole top-level
+/// attribute) and sensitive outputs read `(sensitive value)`; provider private data and the
+/// journal's planned objects read NULL. As `postgres::query_view_column`.
 const QUERY_REDACTIONS: &[(&str, &str)] = &[
-    (
-        "resources",
-        concat!(
-            "UPDATE temp.resources SET private = NULL, attributes_json = ",
-            redact_sql!("attributes_json", "sensitive_attrs"),
-        ),
-    ),
     (
         // History is stored masked (0.5.0 on); older rows are masked by the resource's marks,
         // or, once it is gone, show nothing but `id`.
         "resource_history",
         concat!(
-            "UPDATE temp.resource_history SET attributes_json = ",
+            "UPDATE resource_history SET attributes_json = ",
             redact_sql!(
                 "attributes_json",
-                "COALESCE((SELECT r.sensitive_attrs FROM main.resources r WHERE r.workspace_id = \
+                "COALESCE((SELECT r.sensitive_attrs FROM resources r WHERE r.workspace_id = \
                  resource_history.workspace_id AND r.address = resource_history.address), \
                  CASE WHEN json_valid(attributes_json) THEN (SELECT json_group_array(key) \
                  FROM json_each(attributes_json) WHERE key <> 'id') END)"
@@ -1338,14 +1327,58 @@ const QUERY_REDACTIONS: &[(&str, &str)] = &[
         ),
     ),
     (
-        "pending_ops",
-        "UPDATE temp.pending_ops SET planned_json = NULL",
+        "resources",
+        concat!(
+            "UPDATE resources SET private = NULL, attributes_json = ",
+            redact_sql!("attributes_json", "sensitive_attrs"),
+        ),
     ),
+    ("pending_ops", "UPDATE pending_ops SET planned_json = NULL"),
     (
         "resource_outputs",
-        "UPDATE temp.resource_outputs SET output_value = '(sensitive value)' WHERE sensitive <> 0",
+        "UPDATE resource_outputs SET output_value = '(sensitive value)' WHERE sensitive <> 0",
     ),
 ];
+
+/// Whether `db` holds `table`.
+fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )
+}
+
+/// Copy `table` of `src` into `dst`: the same columns (untyped, so every value keeps its
+/// type) and rows, in rowid order.
+// shortcut: copies whole tables into memory per query; for very large states, copy only the
+// columns and rows a query needs.
+fn copy_table(src: &Connection, dst: &Connection, table: &str) -> rusqlite::Result<()> {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let mut select = src.prepare(&format!("SELECT * FROM main.{}", quote(table)))?;
+    let columns: Vec<String> = select.column_names().iter().map(|c| quote(c)).collect();
+    dst.execute_batch(&format!(
+        "CREATE TABLE {} ({})",
+        quote(table),
+        columns.join(", ")
+    ))?;
+    let tx = dst.unchecked_transaction()?;
+    {
+        let placeholders = vec!["?"; columns.len()].join(", ");
+        let mut insert = tx.prepare(&format!(
+            "INSERT INTO {} VALUES ({placeholders})",
+            quote(table)
+        ))?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let values = (0..columns.len())
+                .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            insert.execute(rusqlite::params_from_iter(values))?;
+        }
+    }
+    tx.commit()
+}
 
 fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
     let mut batch = rusqlite::Batch::new(conn, sql);

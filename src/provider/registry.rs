@@ -527,7 +527,7 @@ impl RegistryClient {
         let parent = dest_dir
             .parent()
             .context("provider cache directory has no parent")?;
-        std::fs::create_dir_all(parent)
+        crate::private_fs::create_dir(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
         let staging = tempfile::Builder::new()
             .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))

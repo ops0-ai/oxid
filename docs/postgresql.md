@@ -19,8 +19,8 @@ server's certificate and host name are checked against the Mozilla root certific
 that CA bundle, e.g. Amazon RDS:
 `postgres://user:pass@db.xxxx.rds.amazonaws.com/dbname?sslrootcert=/path/global-bundle.pem`.
 `localhost`, loopback addresses and unix sockets keep the old default (`prefer`: TLS if the
-server offers it, unverified). An explicit weaker `sslmode` (`disable`, `prefer`, `require`,
-`verify-ca`) is honoured, with a warning when `OXID_STATE_ENCRYPTION_KEY` is set and the server
+server offers it, unverified). An explicit weaker `sslmode` (`disable`, `allow`, `prefer`,
+`require`, `verify-ca`) is honoured, with a warning when `OXID_STATE_ENCRYPTION_KEY` is set and the server
 is not local, since the key is sent over that connection. The same applies to
 `OXID_QUERY_DATABASE_URL`.
 

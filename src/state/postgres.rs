@@ -78,7 +78,10 @@ pub fn query_view_schema(schema: &str) -> Result<String> {
 /// in `marks` (a `sensitive_attrs` array) points into replaced by `"(sensitive value)"`. Fails
 /// closed: NULL when either is not of the expected shape or a mark is not a string. As
 /// `sqlite::redact_sql`.
-const REDACT_FUNCTION_BODY: &str = "RETURNS jsonb LANGUAGE sql IMMUTABLE AS $f$
+/// Its own search path: it sees raw values, so a caller's search path must not choose the
+/// functions and operators it runs.
+const REDACT_FUNCTION_BODY: &str = "RETURNS jsonb LANGUAGE sql IMMUTABLE
+SET search_path = pg_catalog, pg_temp AS $f$
 SELECT CASE
   WHEN jsonb_typeof(attrs) IS DISTINCT FROM 'object'
     OR jsonb_typeof(marks) IS DISTINCT FROM 'array' THEN NULL
@@ -159,7 +162,7 @@ pub fn connect_options(url: &str, key_in_use: bool) -> Result<(PgConnectOptions,
     let weak = !matches!(options.get_ssl_mode(), PgSslMode::VerifyFull);
     let warning = (weak && key_in_use).then(|| {
         format!(
-            "WARNING: the PostgreSQL connection to {} does not verify the server ({:?}), and \
+            "WARNING: the PostgreSQL connection to {} does not fully verify the server ({:?}), and \
              {ENCRYPTION_KEY_ENV} is sent over it: anyone on the network path can read the key \
              and the whole state. Use sslmode=verify-full (with sslrootcert=<CA bundle> if a \
              private CA signs the server's certificate).",
