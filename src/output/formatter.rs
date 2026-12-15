@@ -185,19 +185,19 @@ fn print_resource_change(change: &PlannedChange) {
     // marker so the change shows (marked attributes are masked whole below).
     let mut shown = change.clone();
     for part in change.sensitive_attrs.iter().filter(|k| k.contains('[')) {
-        use crate::executor::marks::{marked_value, mask};
+        use crate::executor::marks::{marked_value, mask_leaves};
         let at = |s: Option<&serde_json::Value>| s.and_then(|s| marked_value(s, part).cloned());
         let changed = at(change.prior_state.as_ref()) != at(change.planned_state.as_ref());
         let marker = serde_json::Value::from(MASKED);
         let part = std::slice::from_ref(part);
         for state in [&mut shown.prior_state, &mut shown.user_config] {
-            state.iter_mut().for_each(|s| mask(s, part, &marker));
+            state.iter_mut().for_each(|s| mask_leaves(s, part, &marker));
         }
         let marker = serde_json::Value::from(if changed { MASKED_NEW } else { MASKED });
         shown
             .planned_state
             .iter_mut()
-            .for_each(|s| mask(s, part, &marker));
+            .for_each(|s| mask_leaves(s, part, &marker));
     }
     let change = &shown;
 
