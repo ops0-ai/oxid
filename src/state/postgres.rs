@@ -92,9 +92,19 @@ impl PostgresBackend {
         }
         let conn_str = with_search_path(connection_string, schema);
 
+        // Bounded statements, and server-side keepalives that end the session (and its locks)
+        // of a client gone without closing it. Settings the URL sets itself are left to it.
+        let settings = [
+            ("statement_timeout", "5min"),
+            ("tcp_keepalives_idle", "60"),
+            ("tcp_keepalives_interval", "10"),
+            ("tcp_keepalives_count", "6"),
+        ];
+        let options: sqlx::postgres::PgConnectOptions = conn_str.parse()?;
+        let options = options.options(settings.into_iter().filter(|(k, _)| !conn_str.contains(k)));
         let pool = PgPoolOptions::new()
             .max_connections(10)
-            .connect(&conn_str)
+            .connect_with(options)
             .await
             .with_context(|| {
                 format!(
@@ -324,6 +334,15 @@ impl PostgresBackend {
     }
 
     fn now_dt() -> DateTime<Utc> {
+        // Debug builds: `OXID_TEST_CLOCK_OFFSET_SECS` skews this client's clock (the tests'
+        // proof that lock expiry follows the database's clock, not a client's).
+        #[cfg(debug_assertions)]
+        if let Some(offset) = std::env::var("OXID_TEST_CLOCK_OFFSET_SECS")
+            .ok()
+            .and_then(|o| o.parse().ok())
+        {
+            return Utc::now() + chrono::Duration::seconds(offset);
+        }
         Utc::now()
     }
 
@@ -343,14 +362,19 @@ impl PostgresBackend {
         if addrs.is_empty() {
             return Ok(vec![]);
         }
-        let now = Self::now_dt();
-        let expires_at = lock_expiry(now, ttl_secs);
-
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(workspace_id)
             .execute(&mut *tx)
             .await?;
+        // The database's clock, as every host judges expiry by it (read after the advisory
+        // lock: `now()` would be the transaction start, stale after a wait).
+        let (now, expires_at): (DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT clock_timestamp(), clock_timestamp() + make_interval(secs => $1)",
+        )
+        .bind(ttl_interval(ttl_secs))
+        .fetch_one(&mut *tx)
+        .await?;
         sqlx::query(
             "DELETE FROM resource_locks
              WHERE workspace_id = $1 AND expires_at IS NOT NULL AND expires_at < $2",
@@ -417,6 +441,14 @@ impl PostgresBackend {
 }
 
 // ─── Timestamp helpers ───────────────────────────────────────────────────────
+
+/// A lock TTL as `make_interval(secs => ..)` takes it: `None` (no expiry) for `None`, `0`
+/// and TTLs out of range, as [`lock_expiry`] reads them.
+fn ttl_interval(ttl_secs: Option<u64>) -> Option<f64> {
+    lock_expiry(Utc::now(), ttl_secs)
+        .and(ttl_secs)
+        .map(|t| t as f64)
+}
 
 /// Parse an RFC3339 string into a chrono DateTime<Utc> for binding to TIMESTAMPTZ.
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -962,15 +994,12 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>> {
-        let now = Self::now_dt();
-
         // Clean expired locks
         sqlx::query(
             "DELETE FROM resource_locks
-             WHERE workspace_id = $1 AND expires_at IS NOT NULL AND expires_at < $2",
+             WHERE workspace_id = $1 AND expires_at IS NOT NULL AND expires_at < clock_timestamp()",
         )
         .bind(workspace_id)
-        .bind(now)
         .execute(&self.pool)
         .await?;
 
@@ -1015,18 +1044,16 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
-        let renewed =
-            // An expired lock stays lost: the run's writes were fenced off meanwhile.
-            sqlx::query(
-                "UPDATE resource_locks SET expires_at = $1
-                 WHERE lock_id = ANY($2) AND (expires_at IS NULL OR expires_at >= $3)",
-            )
-                .bind(lock_expiry(Self::now_dt(), Some(ttl_secs)))
-                .bind(lock_ids)
-                .bind(Self::now_dt())
-                .execute(&self.pool)
-                .await?
-                .rows_affected() as usize;
+        // An expired lock stays lost: the run's writes were fenced off meanwhile.
+        let renewed = sqlx::query(
+            "UPDATE resource_locks SET expires_at = clock_timestamp() + make_interval(secs => $1)
+             WHERE lock_id = ANY($2) AND (expires_at IS NULL OR expires_at >= clock_timestamp())",
+        )
+        .bind(ttl_interval(Some(ttl_secs)))
+        .bind(lock_ids)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() as usize;
         if renewed < lock_ids.len() {
             return Err(StateError::LocksLost {
                 lost: lock_ids.len() - renewed,
@@ -1040,10 +1067,9 @@ impl StateBackend for PostgresBackend {
     async fn lock_holders(&self, workspace_id: &str) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar(
             "SELECT DISTINCT locked_by FROM resource_locks
-             WHERE workspace_id = $1 AND (expires_at IS NULL OR expires_at >= $2)",
+             WHERE workspace_id = $1 AND (expires_at IS NULL OR expires_at >= clock_timestamp())",
         )
         .bind(workspace_id)
-        .bind(Self::now_dt())
         .fetch_all(&self.pool)
         .await?)
     }
@@ -1097,20 +1123,19 @@ impl StateBackend for PostgresBackend {
     ) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar(
             "SELECT resource_address FROM resource_locks
-             WHERE workspace_id = $1 AND locked_by <> $3 AND (expires_at IS NULL OR expires_at >= $4)
+             WHERE workspace_id = $1 AND locked_by <> $3 AND (expires_at IS NULL OR expires_at >= clock_timestamp())
                AND resource_address = ANY($2)
              UNION
              SELECT p.address FROM pending_ops p JOIN runs r ON r.id = p.run_id
              WHERE p.workspace_id = $1 AND r.holder <> $3 AND p.address = ANY($2)
                AND EXISTS (SELECT 1 FROM resource_locks l
                  WHERE l.workspace_id = $1 AND l.locked_by = r.holder
-                   AND (l.expires_at IS NULL OR l.expires_at >= $4))
+                   AND (l.expires_at IS NULL OR l.expires_at >= clock_timestamp()))
              ORDER BY 1",
         )
         .bind(workspace_id)
         .bind(addresses)
         .bind(holder)
-        .bind(Self::now_dt())
         .fetch_all(&self.pool)
         .await?)
     }
@@ -1206,13 +1231,12 @@ impl StateBackend for PostgresBackend {
             "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
              FROM pending_ops p WHERE workspace_id = $1 AND NOT EXISTS (
                 SELECT 1 FROM resource_locks l WHERE l.workspace_id = p.workspace_id
-                  AND l.resource_address IN (p.address, $2) AND l.locked_by <> $4
-                  AND (l.expires_at IS NULL OR l.expires_at >= $3))
+                  AND l.resource_address IN (p.address, $2) AND l.locked_by <> $3
+                  AND (l.expires_at IS NULL OR l.expires_at >= clock_timestamp()))
              ORDER BY address, created_at",
         )
         .bind(workspace_id)
         .bind(WORKSPACE_LOCK_ADDRESS)
-        .bind(Self::now_dt())
         .bind(holder)
         .fetch_all(&self.pool)
         .await?;
@@ -2356,14 +2380,13 @@ async fn check_fence<'a>(
             "SELECT resource_address FROM resource_locks
              WHERE workspace_id = $1 AND locked_by = $2
                AND (resource_address = ANY($3) OR resource_address = $4)
-               AND (expires_at IS NULL OR expires_at >= $5)
+               AND (expires_at IS NULL OR expires_at >= clock_timestamp())
              ORDER BY resource_address FOR KEY SHARE",
         )
         .bind(ws)
         .bind(holder)
         .bind(&addresses)
         .bind(WORKSPACE_LOCK_ADDRESS)
-        .bind(PostgresBackend::now_dt())
         .fetch_all(&mut *conn)
         .await?;
         if held.iter().any(|a| a == WORKSPACE_LOCK_ADDRESS) {

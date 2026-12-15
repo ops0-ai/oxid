@@ -354,3 +354,57 @@ resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
         );
     }
 }
+
+/// PostgreSQL: lock expiry follows the database's clock. A host whose clock runs 15 minutes
+/// behind holds a lock another host must not take (before, its expiry was its own clock plus
+/// 10 minutes, already past for every other host, so its live lock was reclaimed). Runs only
+/// with `OXID_TEST_PG_URL`, in a schema of its own.
+#[tokio::test]
+async fn pg_lock_expiry_follows_the_database_clock() {
+    let Ok(url) = std::env::var("OXID_TEST_PG_URL") else {
+        eprintln!("OXID_TEST_PG_URL not set; skipping");
+        return;
+    };
+    let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "time_sleep" "slow" {{ create_duration = "6s" }}
+"#
+    ));
+    let pg = [
+        ("OXID_DATABASE_URL", url.as_str()),
+        ("OXID_DATABASE_SCHEMA", schema.as_str()),
+    ];
+    ok(oxid_env(dir.path(), &["init"], &pg));
+    let skewed = [pg[0], pg[1], ("OXID_TEST_CLOCK_OFFSET_SECS", "-900")];
+    let apply = oxid_cmd(dir.path(), &["apply", "--auto-approve"], &skewed)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let locked = format!("SELECT count(*) FROM {schema}.pending_ops");
+    let start = std::time::Instant::now();
+    while sqlx::query_scalar::<_, i64>(&locked)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0)
+        == 0
+    {
+        assert!(start.elapsed().as_secs() < 60, "the apply never started");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let out = fails(oxid_env(
+        dir.path(),
+        &["state", "pending", "clear", "time_sleep.slow"],
+        &pg,
+    ));
+    assert!(out.contains("time_sleep.slow is locked by"), "{out}");
+    let applied = apply.wait_with_output().unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    ok(applied);
+}
