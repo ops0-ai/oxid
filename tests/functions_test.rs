@@ -130,6 +130,25 @@ fn test_functions_match_opentofu_corpus() {
         failures.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // abspath keeps a symlinked working directory as $PWD names it, as Go's os.Getwd does
+    // (here, since this test owns the process's working directory).
+    #[cfg(unix)]
+    check_abspath_keeps_symlinked_pwd(&dir);
+}
+
+#[cfg(unix)]
+fn check_abspath_keeps_symlinked_pwd(dir: &Path) {
+    let tmp = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("linked");
+    std::os::unix::fs::symlink(dir, &link).unwrap();
+    std::env::set_current_dir(&link).unwrap();
+    std::env::set_var("PWD", &link);
+    let v = call("abspath", &[json!("x")], &FnEnv::default()).unwrap();
+    assert_eq!(v, json!(format!("{}/x", link.display())));
+    std::env::set_var("PWD", "/nonexistent");
+    let v = call("abspath", &[json!("x")], &FnEnv::default()).unwrap();
+    assert!(!v.as_str().unwrap().contains("linked"), "{v}");
 }
 
 fn env(phase: Phase) -> FnEnv {

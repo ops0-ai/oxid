@@ -440,6 +440,16 @@ fn indent(spaces: i64, s: &str) -> Result<String> {
     if spaces < 0 {
         bail!("strings: negative Repeat count");
     }
+    if spaces == i64::MAX {
+        bail!("strings: Repeat output length overflow");
+    }
+    let lines = s.matches('\n').count() as u64;
+    if lines == 0 {
+        return Ok(s.to_string());
+    }
+    if (spaces as u64).saturating_mul(lines) > 1 << 30 {
+        return Err(unsupported("indent: a result over 1 GiB is not supported"));
+    }
     Ok(s.replace('\n', &format!("\n{}", " ".repeat(spaces as usize))))
 }
 
@@ -631,6 +641,13 @@ fn format_verb(v: &Verb, full: &str, at: usize, args: &[Json], out: &mut String)
         bail!("unsupported value for {full:?} at {at}: null value cannot be formatted");
     }
     let what = format!("{full:?} at {at}");
+    // Go's fmt gives up on widths and precisions past 1e6 (`%!(NOVERB)`); cty pads strings
+    // with whatever it parsed.
+    if v.width.is_some_and(|w| w > 1_000_000) || v.prec.is_some_and(|p| p > 1_000_000) {
+        return Err(unsupported(format!(
+            "format: {what}: a width or precision past 1000000 is not supported"
+        )));
+    }
     match v.mode {
         'v' => {
             let text = match arg {
@@ -951,6 +968,24 @@ fn formatlist(fmt: &str, args: &[Json]) -> Result<Json> {
 
 // ─── Sets ───────────────────────────────────────────────────────────────────
 
+/// Whether Go's `unicode.IsPrint` is false for a non-ASCII character, as far as oxid can tell
+/// without Unicode tables: spaces other than U+0020, controls, format characters, private use
+/// and noncharacters.
+fn go_unprintable(c: char) -> bool {
+    let u = c as u32;
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            u,
+            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
+                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+                | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
+                | 0xE000..=0xF8FF | 0xF0000..=0x10FFFF | 0xFDD0..=0xFDEF
+        )
+        || u & 0xFFFE == 0xFFFE
+}
+
 /// Go's `strconv.Quote`.
 fn go_quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -968,7 +1003,7 @@ fn go_quote(s: &str) -> String {
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\x{:02x}", c as u32))
             }
-            c if c.is_control() || c == '\u{fffd}' && false => {
+            c if !c.is_ascii() && go_unprintable(c) => {
                 if (c as u32) < 0x10000 {
                     out.push_str(&format!("\\u{:04x}", c as u32))
                 } else {
@@ -982,13 +1017,19 @@ fn go_quote(s: &str) -> String {
     out
 }
 
-/// cty's set hash text of a value (`tuple`: arrays are tuples, as `setproduct` makes them;
-/// otherwise lists). Sets of other than strings, numbers and bools iterate in its byte order.
-fn set_hash(v: &Json, tuple: bool, out: &mut String) -> Result<()> {
-    match v {
-        Json::Null => out.push('~'),
-        Json::Bool(b) => out.push(if *b { 'T' } else { 'F' }),
-        Json::Number(n) => {
+/// cty's set hash text of a value of type `ty` (lists `[..]`, tuples and objects `<..>` of
+/// values, maps `{key:value;}`). Sets of other than strings, numbers and bools iterate in its
+/// byte order.
+fn set_hash(v: &Json, ty: &super::eval::Ty, out: &mut String) -> Result<()> {
+    use super::eval::Ty;
+    let ty = match ty {
+        Ty::Null => super::eval::ty_of(v),
+        t => t.clone(),
+    };
+    match (v, &ty) {
+        (Json::Null, _) => out.push('~'),
+        (Json::Bool(b), _) => out.push(if *b { 'T' } else { 'F' }),
+        (Json::Number(n), _) => {
             let d = number::exact(n)?;
             let t = float_text(&d.abs(), 'g', Some(10))?;
             if d.is_negative() {
@@ -996,22 +1037,49 @@ fn set_hash(v: &Json, tuple: bool, out: &mut String) -> Result<()> {
             }
             out.push_str(&t);
         }
-        Json::String(s) => out.push_str(&go_quote(s)),
-        Json::Array(items) => {
-            out.push(if tuple { '<' } else { '[' });
+        (Json::String(s), _) => out.push_str(&go_quote(s)),
+        (Json::Array(items), Ty::List(e)) => {
+            out.push('[');
             for i in items {
-                set_hash(i, false, out)?;
+                set_hash(i, e, out)?;
                 out.push(';');
             }
-            out.push(if tuple { '>' } else { ']' });
+            out.push(']');
         }
-        Json::Object(m) => {
-            // An object: attribute values in name order.
+        (Json::Array(items), _) => {
+            let tys = match &ty {
+                Ty::Tuple(ts) => ts.clone(),
+                _ => Vec::new(),
+            };
+            out.push('<');
+            for (k, i) in items.iter().enumerate() {
+                set_hash(i, tys.get(k).unwrap_or(&Ty::Null), out)?;
+                out.push(';');
+            }
+            out.push('>');
+        }
+        (Json::Object(m), Ty::Map(e)) => {
+            out.push('{');
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            for k in keys {
+                out.push_str(&go_quote(k));
+                out.push(':');
+                set_hash(&m[k], e, out)?;
+                out.push(';');
+            }
+            out.push('}');
+        }
+        (Json::Object(m), _) => {
+            let tys = match &ty {
+                Ty::Obj(ts) => ts.clone(),
+                _ => Default::default(),
+            };
             out.push('<');
             let mut keys: Vec<&String> = m.keys().collect();
             keys.sort();
             for k in keys {
-                set_hash(&m[k], false, out)?;
+                set_hash(&m[k], tys.get(k).unwrap_or(&Ty::Null), out)?;
                 out.push(';');
             }
             out.push('>');
@@ -1040,11 +1108,22 @@ pub(crate) fn set_order(items: Vec<Json>, tuple: bool) -> Result<Vec<Json>> {
             _ => Ordering::Equal,
         });
     } else {
+        // The set's element type: each tuple its own (setproduct), else the unified one.
+        let unified = match tuple {
+            true => super::eval::Ty::Null,
+            false => {
+                super::eval::unify_types(&vals.iter().map(super::eval::ty_of).collect::<Vec<_>>())?
+            }
+        };
         let mut keyed = vals
             .into_iter()
             .map(|v| {
                 let mut h = String::new();
-                set_hash(&v, tuple, &mut h)?;
+                let ty = match tuple {
+                    true => super::eval::ty_of(&v),
+                    false => unified.clone(),
+                };
+                set_hash(&v, &ty, &mut h)?;
                 Ok((h, v))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1454,6 +1533,12 @@ fn insert_num(ip: &[u8], num: &BigInt, prefix: i64) -> Result<Vec<u8>> {
     let width = ip.len();
     let x = BigInt::from_bytes_be(num_bigint_dig::Sign::Plus, ip);
     let shift = width as i64 * 8 - prefix;
+    if num.is_zero() {
+        return Ok(ip.to_vec());
+    }
+    if shift.abs() > 1024 {
+        return Err(unsupported("cidr: a shift this large is not supported"));
+    }
     let shifted = match shift {
         s if s >= 0 => num << s as usize,
         s => num >> (-s) as usize,
@@ -1713,6 +1798,50 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<FixedOffset>> {
     let tz = FixedOffset::east_opt(offset).ok_or_else(bad)?;
     tz.with_ymd_and_hms(year as i32, month, day, hour, min, sec)
         .single()
+        .and_then(|t| t.with_nanosecond(nsec))
+        .ok_or_else(bad)
+}
+
+/// Go's `time.Parse(time.RFC3339, s)`, which OpenTofu's `timecmp` uses: looser than cty's
+/// parser (a one- or two-digit hour, `.` or `,` before a fraction of any length).
+fn parse_go_rfc3339(s: &str) -> Result<DateTime<FixedOffset>> {
+    let bad = || anyhow!("not a valid RFC3339 timestamp: {s:?}");
+    let re = regex::Regex::new(
+        r"^(\d{4})-(\d{2})-(\d{2})T(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d+))?(Z|([+-])(\d{2}):(\d{2}))$",
+    )?;
+    let c = re.captures(s).ok_or_else(bad)?;
+    let n = |i: usize| {
+        c.get(i)
+            .map_or(0, |m| m.as_str().parse::<u32>().unwrap_or(99))
+    };
+    let (hour, min, sec) = (n(4), n(5), n(6));
+    if hour > 23 || min > 59 || sec > 59 {
+        return Err(bad());
+    }
+    let nsec: u32 = match c.get(7) {
+        Some(m) => format!("{:0<9}", &m.as_str()[..m.as_str().len().min(9)]).parse()?,
+        None => 0,
+    };
+    let offset = match c.get(8).map(|m| m.as_str()) {
+        Some("Z") | None => 0,
+        Some(_) => {
+            let (h, m) = (n(10) as i32, n(11) as i32);
+            if h > 24 || m > 60 {
+                return Err(bad());
+            }
+            if h == 24 || m == 60 {
+                return Err(unsupported(
+                    "timecmp: a zone offset of 24 hours or 60 minutes",
+                ));
+            }
+            (h * 3600 + m * 60) * if &c[9] == "-" { -1 } else { 1 }
+        }
+    };
+    FixedOffset::east_opt(offset)
+        .and_then(|tz| {
+            tz.with_ymd_and_hms(n(1) as i32, n(2), n(3), hour, min, sec)
+                .single()
+        })
         .and_then(|t| t.with_nanosecond(nsec))
         .ok_or_else(bad)
 }
@@ -2087,8 +2216,28 @@ fn abspath(path: &str) -> Result<String> {
     if path.starts_with('/') {
         return Ok(clean(path));
     }
-    let cwd = std::env::current_dir()?;
-    Ok(clean(&format!("{}/{path}", cwd.to_string_lossy())))
+    Ok(clean(&format!("{}/{path}", go_getwd()?)))
+}
+
+/// Go's `os.Getwd`: `$PWD` when it is absolute and names the same directory as `.` (so a
+/// symlinked path is kept), else the resolved working directory.
+fn go_getwd() -> Result<String> {
+    if let Ok(pwd) = std::env::var("PWD") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if pwd.starts_with('/') {
+                if let (Ok(a), Ok(b)) = (std::fs::metadata(&pwd), std::fs::metadata(".")) {
+                    if a.dev() == b.dev() && a.ino() == b.ino() {
+                        return Ok(pwd);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pwd;
+    }
+    Ok(std::env::current_dir()?.to_string_lossy().into_owned())
 }
 
 /// A doublestar glob as a regex over `/`-separated relative paths.
@@ -2218,6 +2367,11 @@ fn fileset(dir: &str, pattern: &str) -> Result<Json> {
         ));
     }
     let re = glob_regex(rest)?;
+    // Descend only as deep as the pattern reaches (`**` reaches any depth).
+    let max_depth = match rest.contains("**") {
+        true => 64,
+        false => rest.matches('/').count(),
+    };
     let mut found = Vec::new();
     let mut stack = vec![(PathBuf::from(&base), String::new(), 0usize)];
     while let Some((path, prefix, depth)) = stack.pop() {
@@ -2230,17 +2384,30 @@ fn fileset(dir: &str, pattern: &str) -> Result<Json> {
                 "" => name.clone(),
                 p => format!("{p}/{name}"),
             };
-            // Symlinks are followed, as doublestar follows them; a dangling one cannot be
-            // stat-ed, which OpenTofu reports.
-            let meta = std::fs::metadata(entry.path())
-                .with_context(|| format!("failed to stat {}", entry.path().display()))?;
-            if meta.is_dir() {
-                if depth > 64 {
-                    return Err(unsupported("fileset: directories nested past 64 levels"));
+            // Symlinks are followed, as doublestar follows them. Only a match is stat-ed, as
+            // OpenTofu stats it: a dangling link that matches is an error, one that does not
+            // is never looked at.
+            let meta = if re.is_match(&relp) {
+                Some(
+                    std::fs::metadata(entry.path())
+                        .with_context(|| format!("failed to stat {}", entry.path().display()))?,
+                )
+            } else {
+                None
+            };
+            if depth < max_depth {
+                let is_dir = match &meta {
+                    Some(m) => m.is_dir(),
+                    None => std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
+                };
+                if is_dir {
+                    if depth >= 64 {
+                        return Err(unsupported("fileset: directories nested past 64 levels"));
+                    }
+                    stack.push((entry.path(), relp.clone(), depth + 1));
                 }
-                stack.push((entry.path(), relp.clone(), depth + 1));
             }
-            if meta.is_file() && re.is_match(&relp) {
+            if meta.is_some_and(|m| m.is_file()) {
                 let path = match base.as_str() {
                     "." => relp,
                     b => format!("{b}/{relp}"),
@@ -2395,8 +2562,9 @@ fn parse_uuid(s: &str) -> Option<[u8; 16]> {
             }
             s.replace('-', "")
         }
-        38 if s.starts_with('{') && s.ends_with('}') => return parse_uuid(&s[1..37]),
-        45 if s[..9].eq_ignore_ascii_case("urn:uuid:") => return parse_uuid(&s[9..]),
+        // Go drops the first and last bytes, whatever they are.
+        38 => return parse_uuid(s.get(1..37)?),
+        45 if s.as_bytes()[..9].eq_ignore_ascii_case(b"urn:uuid:") => return parse_uuid(&s[9..]),
         32 => s.to_string(),
         _ => return None,
     };
@@ -2458,11 +2626,24 @@ fn rsadecrypt(ct: &str, key: &str) -> Result<Json> {
     let end = block
         .find(&end_marker)
         .ok_or_else(|| anyhow!("invalid private key: ssh: no key found"))?;
-    let pem = &block[..end + end_marker.len()];
+    // Go's pem.Decode: the body after the BEGIN line, headers (`Key: value` lines) before a
+    // blank line, base64 with any whitespace.
+    let body = &block[block.find('\n').map_or(block.len(), |i| i + 1)..end];
+    if body
+        .lines()
+        .take_while(|l| !l.trim().is_empty())
+        .any(|l| l.contains(':'))
+    {
+        bail!("invalid private key: ssh: this private key is passphrase protected");
+    }
+    let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| anyhow!("invalid private key: ssh: no key found"))?;
     let pk = match kind {
-        "RSA PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs1_pem(pem)
+        "RSA PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs1_der(&der)
             .map_err(|e| anyhow!("invalid private key: {e}"))?,
-        "PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs8_pem(pem)
+        "PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs8_der(&der)
             .map_err(|e| anyhow!("invalid private key: {e}"))?,
         "OPENSSH PRIVATE KEY" => {
             return Err(unsupported(
@@ -3060,13 +3241,21 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
             arity(name, a, 2)?;
             let x = float_arg(&a[0], "num")?;
             let b = float_arg(&a[1], "base")?;
-            float_result(x.ln() / b.ln())?
+            // Go's math.Log is a polynomial whose rounding (and fused multiply-adds) oxid does
+            // not reproduce: only log(1, b) = 0 and log(b, b) = 1 are certain.
+            if b > 0.0 && b != 1.0 && b.is_finite() && (x == 1.0 || x == b) {
+                int(i64::from(x == b))
+            } else {
+                return Err(unsupported(format!(
+                    "log({x}, {b}): oxid does not reproduce Go's math.Log"
+                )));
+            }
         }
         "pow" => {
             arity(name, a, 2)?;
             let x = float_arg(&a[0], "num")?;
             let p = float_arg(&a[1], "power")?;
-            float_result(x.powf(p))?
+            float_result(go_pow(x, p)?)?
         }
         "signum" => {
             arity(name, a, 1)?;
@@ -3244,8 +3433,8 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
         }
         "timecmp" => {
             arity(name, a, 2)?;
-            let x = parse_rfc3339(&s(0, "timestamp_a")?)?;
-            let y = parse_rfc3339(&s(1, "timestamp_b")?)?;
+            let x = parse_go_rfc3339(&s(0, "timestamp_a")?)?;
+            let y = parse_go_rfc3339(&s(1, "timestamp_b")?)?;
             int(match x.cmp(&y) {
                 Ordering::Less => -1,
                 Ordering::Equal => 0,
@@ -3268,7 +3457,7 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
         "chunklist" => {
             arity(name, a, 2)?;
             let list = list_arg(&a[0], "list")?;
-            let size = int_arg(&a[1], "size").map_err(|e| anyhow!("invalid size: {e}"))?;
+            let size = int_arg(&a[1], "size").context("invalid size")?;
             if size < 0 {
                 bail!("the size argument must be positive");
             }
@@ -3465,6 +3654,86 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
         }
         other => bail!("call to unknown function `{other}()` (not supported by oxid)"),
     })
+}
+
+/// Go's `math.Pow` for whole powers (repeated squaring of the mantissa, as Go does it) and
+/// powers of ±1/2 (square roots, correctly rounded in both); other powers go through Go's
+/// `Exp` and `Log`, which oxid does not reproduce.
+fn go_pow(x: f64, y: f64) -> Result<f64> {
+    let refuse = || {
+        unsupported(format!(
+            "pow({x}, {y}): oxid does not reproduce Go's math.Pow"
+        ))
+    };
+    if y == 0.0 || x == 1.0 {
+        return Ok(1.0);
+    }
+    if y == 1.0 {
+        return Ok(x);
+    }
+    if x == 0.0 || !x.is_normal() || !y.is_finite() {
+        // Zero, infinities and subnormals take Go's special cases.
+        if x == 0.0 && y > 0.0 && y.fract() == 0.0 && y % 2.0 != 0.0 {
+            return Ok(x);
+        }
+        if x == 0.0 && y > 0.0 {
+            return Ok(0.0);
+        }
+        return Err(refuse());
+    }
+    if y == 0.5 {
+        return Ok(x.sqrt());
+    }
+    if y == -0.5 {
+        return Ok(1.0 / x.sqrt());
+    }
+    let yi = y.abs().trunc();
+    if y.abs().fract() != 0.0 {
+        if x < 0.0 {
+            return Ok(f64::NAN);
+        }
+        return Err(refuse());
+    }
+    if yi >= (1u64 << 63) as f64 {
+        return Err(refuse());
+    }
+    // frexp: x = x1 * 2^xe, x1 in [0.5, 1)
+    let frexp = |v: f64| -> (f64, i64) {
+        let bits = v.to_bits();
+        let e = ((bits >> 52) & 0x7ff) as i64 - 1022;
+        (f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52)), e)
+    };
+    let (mut x1, mut xe) = frexp(x);
+    let (mut a1, mut ae) = (1.0f64, 0i64);
+    let mut i = yi as i64;
+    while i != 0 {
+        if !(-(1 << 12)..=(1 << 12)).contains(&xe) {
+            // Go's catastrophic over- or underflow: an infinity or zero.
+            return Err(refuse());
+        }
+        if i & 1 == 1 {
+            a1 *= x1;
+            ae += xe;
+        }
+        x1 *= x1;
+        xe <<= 1;
+        if x1 < 0.5 {
+            x1 += x1;
+            xe -= 1;
+        }
+        i >>= 1;
+    }
+    if y < 0.0 {
+        a1 = 1.0 / a1;
+        ae = -ae;
+    }
+    // ldexp, within the normal range only (Go's subnormal rounding is not reproduced).
+    let (m, e) = frexp(a1);
+    let e = e + ae;
+    if !(-1021..=1024).contains(&e) {
+        return Err(refuse());
+    }
+    Ok(m * 2f64.powi(e as i32))
 }
 
 /// A number for a function OpenTofu computes in float64 (`log`, `pow`).

@@ -301,8 +301,13 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   `encoding_rs` or the `v5` feature of `uuid`: Go's CSV reader, the three supported text
   encodings and UUIDv5 are a few lines each. Oxid cannot tell a list from a set, so `index` and
   `element` accept a set (OpenTofu errors) and `setproduct` refuses when the result's order
-  would depend on it. Left to T6: values from providers are read as their shortest decimal,
-  where OpenTofu holds a provider's float to 53 bits.
+  would depend on it (so `setproduct(["b", "a"], ["x"])` is refused: `["x"]` might be a set).
+  Left to T6: values from providers are read as their shortest decimal, where OpenTofu holds a
+  provider's float to 53 bits. Left to T4/T6: a function with an argument that holds an unknown
+  is wholly unknown (`call_function`), where OpenTofu keeps what it can (`chunklist`, `concat`,
+  `keys`, ...); only `length` of a list or map with unknown elements is known today, since
+  `count` depends on it. `log` gives only `log(1, b)` and `log(b, b)` (Go's `math.Log` is not
+  reproduced) and `pow` only whole and half powers (Go's `math.Pow` is ported for those).
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

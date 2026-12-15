@@ -428,10 +428,14 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             match op {
                 UnaryOp::Not => Ok(Json::Bool(!to_bool(&v).context("operand of `!`")?)),
                 UnaryOp::Neg => {
-                    let n =
-                        super::functions::num_arg(&v, "operand of unary `-`").map_err(|_| {
-                            anyhow!("Unsuitable value for unary operand: a number is required")
-                        })?;
+                    let n = super::functions::num_arg(&v, "operand of unary `-`").map_err(|e| {
+                        match e.downcast_ref::<Unsupported>() {
+                            Some(_) => e,
+                            None => {
+                                anyhow!("Unsuitable value for unary operand: a number is required")
+                            }
+                        }
+                    })?;
                     match super::number::ambiguous(&n) {
                         true => super::number::float_json(-n.as_f64().unwrap_or_default()),
                         false => {
@@ -1235,7 +1239,10 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
                 .iter()
                 .map(|a| eval_expr(a, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            if values.iter().any(contains_unknown) {
+            // The length of a list or map with unknown elements is known (count depends on it).
+            let known_length =
+                name == "length" && matches!(values.as_slice(), [Json::Array(_) | Json::Object(_)]);
+            if !known_length && values.iter().any(contains_unknown) {
                 // Function results over unknown inputs are unknown (whole-value)
                 if !is_builtin(name) {
                     return Err(unsupported(format!(
@@ -1505,7 +1512,7 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
 
 /// A value's type, as cty unifies types (`null` fits any).
 #[derive(Clone, PartialEq)]
-enum Ty {
+pub(crate) enum Ty {
     Null,
     Str,
     Num,
@@ -1516,7 +1523,7 @@ enum Ty {
     Map(Box<Ty>),
 }
 
-fn ty_of(v: &Json) -> Ty {
+pub(crate) fn ty_of(v: &Json) -> Ty {
     match v {
         Json::Null => Ty::Null,
         Json::String(_) => Ty::Str,
@@ -1528,7 +1535,7 @@ fn ty_of(v: &Json) -> Ty {
 }
 
 /// cty's `UnifyUnsafe`: the one type all of `tys` convert to.
-fn unify_types(tys: &[Ty]) -> Result<Ty> {
+pub(crate) fn unify_types(tys: &[Ty]) -> Result<Ty> {
     let tys: Vec<&Ty> = tys.iter().filter(|t| **t != Ty::Null).collect();
     let Some(first) = tys.first() else {
         return Ok(Ty::Null);
@@ -1821,7 +1828,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         "element" => {
             arity(2)?;
             let arr = expect_array(&a[0], "first argument")?;
-            let i = int_arg(&a[1], "index").map_err(|e| anyhow!("invalid index: {e}"))?;
+            let i = int_arg(&a[1], "index").context("invalid index")?;
             if arr.is_empty() {
                 bail!("cannot use element function with an empty list");
             }
