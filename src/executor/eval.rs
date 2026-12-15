@@ -11,6 +11,32 @@ use anyhow::{anyhow, bail, Context, Result};
 use dashmap::DashMap;
 use serde_json::Value as Json;
 
+/// A feature oxid does not evaluate yet, where OpenTofu would give a value. `try` and `can`
+/// re-raise it: falling back would silently give a different value than OpenTofu.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Unsupported(pub String);
+
+/// A reference OpenTofu rejects before evaluating (`count.index` without `count`,
+/// `terraform.x`): an error in the configuration, which `try` and `can` re-raise.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidReference(pub String);
+
+fn unsupported(msg: String) -> anyhow::Error {
+    Unsupported(msg).into()
+}
+
+fn invalid_reference(msg: String) -> anyhow::Error {
+    InvalidReference(msg).into()
+}
+
+/// Whether `try`/`can` must pass `e` on instead of catching it: they catch only genuine
+/// evaluation failures.
+pub fn is_uncatchable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unsupported>().is_some() || e.downcast_ref::<InvalidReference>().is_some()
+}
+
 use super::unknown::{contains_unknown, is_unknown, unknown};
 use crate::config::types::{
     BinOp, Expression, ResourceIndex, TemplatePart, UnaryOp, Value, WorkspaceConfig,
@@ -327,11 +353,15 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             name,
             expand_last: true,
             ..
-        } => bail!("argument expansion (`...`) in {name}() is not supported yet"),
+        } => Err(unsupported(format!(
+            "argument expansion (`...`) in {name}() is not supported yet"
+        ))),
         Expression::FunctionCall { name, args, .. } => {
             call_function(name, args, ctx).with_context(|| format!("in call to {}()", name))
         }
-        Expression::DynamicBlocks { .. } => bail!("dynamic blocks are not supported yet"),
+        Expression::DynamicBlocks { .. } => {
+            Err(unsupported("dynamic blocks are not supported yet".into()))
+        }
         Expression::Conditional {
             condition,
             true_val,
@@ -400,7 +430,9 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
                 },
             }
         }
-        Expression::Splat { .. } => bail!("splat expressions are not supported here yet"),
+        Expression::Splat { .. } => Err(unsupported(
+            "splat expressions are not supported here yet".into(),
+        )),
         Expression::ForExpr {
             collection,
             key_var,
@@ -510,7 +542,9 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
                 }
             }
             TemplatePart::If { .. } | TemplatePart::For { .. } => {
-                bail!("template directives (%{{if}} / %{{for}}) are not supported yet")
+                return Err(unsupported(
+                    "template directives (%{if} / %{for}) are not supported yet".into(),
+                ))
             }
         }
     }
@@ -541,11 +575,10 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
             if let Some(v) = ctx.var_defaults.get(n) {
                 traverse(v, &parts[2..], ctx)
             } else if ctx.scope.variables.contains(n) {
-                bail!(
-                    "variable `{}` has no value: set a default, a .tfvars entry, or TF_VAR_{}",
-                    n,
-                    n
-                )
+                // OpenTofu asks for it before evaluating anything: not a `try` fallback.
+                Err(invalid_reference(format!(
+                    "variable `{n}` has no value: set a default, a .tfvars entry, or TF_VAR_{n}"
+                )))
             } else {
                 bail!("reference to undeclared variable `var.{}`", n)
             }
@@ -560,18 +593,28 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
         }
         "count" => match (name()?, ctx.count_index) {
             ("index", Some(i)) => traverse(&Json::from(i), &parts[2..], ctx),
-            ("index", None) => bail!("count.index is only valid in a resource that sets `count`"),
-            (other, _) => bail!("unsupported attribute `count.{}`", other),
+            ("index", None) => Err(invalid_reference(
+                "count.index is only valid in a resource that sets `count`".into(),
+            )),
+            (other, _) => Err(invalid_reference(format!(
+                "unsupported attribute `count.{other}`"
+            ))),
         },
         "each" => {
-            let v = match (name()?, &ctx.each_key, &ctx.each_value) {
-                ("key", Some(k), _) => Json::String(k.clone()),
-                ("value", _, Some(v)) => v.clone(),
-                ("key" | "value", _, _) => {
-                    bail!("each.key / each.value are only valid in a resource that sets `for_each`")
-                }
-                (other, _, _) => bail!("unsupported attribute `each.{}`", other),
-            };
+            let v =
+                match (name()?, &ctx.each_key, &ctx.each_value) {
+                    ("key", Some(k), _) => Json::String(k.clone()),
+                    ("value", _, Some(v)) => v.clone(),
+                    ("key" | "value", _, _) => return Err(invalid_reference(
+                        "each.key / each.value are only valid in a resource that sets `for_each`"
+                            .into(),
+                    )),
+                    (other, _, _) => {
+                        return Err(invalid_reference(format!(
+                            "unsupported attribute `each.{other}`"
+                        )))
+                    }
+                };
             traverse(&v, &parts[2..], ctx)
         }
         "path" => match name()? {
@@ -582,14 +625,23 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
             "cwd" => Ok(Json::String(
                 std::env::current_dir()?.to_string_lossy().to_string(),
             )),
-            other => bail!("unsupported attribute `path.{}`", other),
+            other => Err(invalid_reference(format!(
+                "unsupported attribute `path.{other}`"
+            ))),
         },
         "terraform" if parts.len() == 2 && parts[1] == "workspace" => {
             Ok(Json::String(ctx.scope.workspace_name.clone()))
         }
-        "self" | "terraform" | "module" => {
-            bail!("`{}.*` references are not supported yet", head)
-        }
+        "terraform" => Err(invalid_reference(format!(
+            "`{}`: `terraform` has only the attribute `workspace`",
+            join_ref(parts)
+        ))),
+        // `self` is valid only in provisioners and postconditions, and module outputs are not
+        // evaluated yet: neither may become a `try` fallback.
+        "self" | "module" => Err(unsupported(format!(
+            "`{}.*` references are not supported yet",
+            head
+        ))),
         "data" => {
             if parts.len() < 3 || parts[1].starts_with('[') || parts[2].starts_with('[') {
                 bail!("invalid data source reference `{}`", join_ref(parts));
@@ -1140,6 +1192,7 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             for arg in args {
                 match eval_expr(arg, ctx) {
                     Ok(v) => return Ok(v),
+                    Err(e) if is_uncatchable(&e) => return Err(e),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -1153,6 +1206,7 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             match eval_expr(&args[0], ctx) {
                 Ok(v) if is_unknown(&v) => Ok(unknown()),
                 Ok(_) => Ok(Json::Bool(true)),
+                Err(e) if is_uncatchable(&e) => Err(e),
                 Err(_) => Ok(Json::Bool(false)),
             }
         }
@@ -1903,6 +1957,13 @@ fn format_impl(fmt: &str, args: &[Json]) -> Result<String> {
                 }
             },
             'f' => out.push_str(&format!("{:.6}", to_number(arg)?)),
+            // Flags, width, precision and verbs OpenTofu has that oxid lacks.
+            other if "0123456789-+ #.[*boxXeEgG".contains(other) => {
+                return Err(unsupported(format!(
+                    "format: `%{other}...` (flags, width, precision and %b %o %x %X %e %g) is \
+                     not supported yet"
+                )))
+            }
             other => bail!("unsupported format verb %{}", other),
         }
     }
@@ -1916,12 +1977,14 @@ fn parse_cidr(prefix: &str) -> Result<(std::net::Ipv4Addr, u32)> {
     let (ip, mask) = prefix
         .split_once('/')
         .ok_or_else(|| anyhow!("invalid CIDR prefix \"{}\"", prefix))?;
-    let ip: std::net::Ipv4Addr = ip.parse().map_err(|_| {
-        anyhow!(
-            "invalid IPv4 address in \"{}\" (IPv6 is not supported yet)",
-            prefix
-        )
-    })?;
+    if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Err(unsupported(format!(
+            "IPv6 prefix \"{prefix}\": IPv6 is not supported yet"
+        )));
+    }
+    let ip: std::net::Ipv4Addr = ip
+        .parse()
+        .map_err(|_| anyhow!("invalid IP address in \"{}\"", prefix))?;
     let mask: u32 = mask
         .parse()
         .ok()

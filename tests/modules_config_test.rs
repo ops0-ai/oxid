@@ -926,13 +926,14 @@ fn test_tf_json_dynamic_inside_a_nested_block_is_refused() {
         r#"{"resource": {"a_b": {"x": {"ingress": [{"dynamic": {"c": {"for_each": [], "content": {}}}}]}}}}"#,
     ] {
         let e = err_of(json(src));
-        assert!(
-            e.contains("holds an object with a `dynamic` key"),
-            "{src}\n{e}"
-        );
+        assert!(e.contains("holds a `dynamic` block"), "{src}\n{e}");
     }
     // Meta-arguments are never blocks.
     json(r#"{"resource": {"a_b": {"x": {"for_each": {"dynamic": "a", "static": "b"}}}}}"#).unwrap();
+    // A `dynamic` key that is not shaped like dynamic blocks is an ordinary map key.
+    json(r#"{"resource": {"kubernetes_manifest": {"m": {"manifest": {"spec": {"dynamic": "strict"}}}}}}"#)
+        .unwrap();
+    json(r#"{"provider": {"aws": {"default_tags": {"tags": {"dynamic": "yes"}}}}}"#).unwrap();
 }
 
 #[test]

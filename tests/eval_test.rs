@@ -481,6 +481,100 @@ resource "aws_subnet" "a" { vpc_id = local.wrapped.id }"#,
     );
 }
 
+/// `try` and `can` catch only genuine evaluation failures: a feature oxid does not evaluate yet,
+/// or a reference OpenTofu rejects before evaluating, is passed on (a fallback would give a
+/// different value than OpenTofu).
+#[test]
+fn try_and_can_re_raise_unsupported_and_invalid() {
+    let ws = parse(
+        r#"locals {
+  m = { a = 1 }
+}
+variable "unset" {}
+resource "a_b" "x" {
+  uv   = try(var.unset, "d")
+  f02  = try(format("web-%02d", 1), "web")
+  fx   = try(format("%x", 255), "hex")
+  f5s  = try(format("%5s", "a"), "pad")
+  f2f  = try(format("%.2f", 1.5), "float")
+  cidr = try(cidrhost("fd00::/64", 1), "none")
+  can6 = can(cidrsubnet("fd00::/56", 8, 1))
+  mod  = try(module.vpc.id, "x")
+  cnt  = try(count.index, 0)
+  slf  = try(self.id, "")
+  tf   = try(terraform.foo, "")
+  ok1  = try(local.m.missing, "fallback")
+  ok2  = try(cidrhost("garbage/8", 1), "fallback")
+  ok3  = try(format("%d", "x"), "fallback")
+}"#,
+    )
+    .unwrap();
+    let c = ctx(&ws, &[]);
+    let attrs = &ws.resources[0].attributes;
+    for (attr, want) in [
+        ("f02", "not supported yet"),
+        ("fx", "not supported yet"),
+        ("f5s", "not supported yet"),
+        ("f2f", "not supported yet"),
+        ("cidr", "IPv6 is not supported yet"),
+        ("can6", "IPv6 is not supported yet"),
+        ("mod", "`module.*` references are not supported yet"),
+        ("cnt", "count.index is only valid"),
+        ("slf", "`self.*` references are not supported yet"),
+        ("tf", "`terraform` has only the attribute `workspace`"),
+        ("uv", "variable `unset` has no value"),
+    ] {
+        let r = eval_expression(&attrs[attr], &c);
+        let e = r.expect_err(attr);
+        assert!(
+            oxid::executor::eval::is_uncatchable(&e),
+            "{attr}: not typed: {e:#}"
+        );
+        assert!(format!("{e:#}").contains(want), "{attr}: {e:#}");
+    }
+    // The typed error itself is what `try` passes on.
+    let e = eval_expression(&attrs["f02"], &c).unwrap_err();
+    assert!(e
+        .downcast_ref::<oxid::executor::eval::Unsupported>()
+        .is_some());
+    // Genuine failures still fall back.
+    for attr in ["ok1", "ok2", "ok3"] {
+        assert_eq!(
+            eval_expression(&attrs[attr], &c).unwrap(),
+            json!("fallback"),
+            "{attr}"
+        );
+    }
+}
+
+/// tf.json object keys holding an interpolation are templates, as in OpenTofu.
+#[test]
+fn tf_json_object_keys_are_templates() {
+    let ws = oxid::hcl::json_parser::parse_tf_json(
+        r#"{"variable": {"env": {"default": "prod"}},
+            "resource": {"a_b": {"x": {"tags": {"${var.env}": "x", "plain": "y", "$${lit}": "z"}}}}}"#,
+        Path::new("t.tf.json"),
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["tags"], json!({"prod": "x", "plain": "y", "${lit}": "z"}));
+}
+
+/// A `depends_on` entry is a resource or one instance with a literal key, nothing more: an
+/// attribute or a computed key would otherwise add no edge at all.
+#[test]
+fn depends_on_entries_are_resource_addresses() {
+    for dep in ["c_d.y[local.l[0]]", "c_d.y[0].id", "c_d.y.id"] {
+        let ws = parse(&format!(
+            "locals {{\n  l = [0]\n}}\nresource \"c_d\" \"y\" {{ count = 1 }}\nresource \"a_b\" \"x\" {{ depends_on = [{dep}] }}"
+        ))
+        .unwrap();
+        let vars = build_variable_defaults(&ws).unwrap();
+        let e = err_of(build_resource_dag(&ws, &HashMap::new(), &vars).map(|_| ()));
+        assert!(e.contains("depends_on"), "{dep}: {e}");
+    }
+}
+
 /// `depends_on` with an index (`.0` or `[0]`) waits for that instance, or for the whole
 /// resource when it has no such instance, never for nothing.
 #[test]

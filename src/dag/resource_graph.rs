@@ -238,7 +238,17 @@ fn build_dag(
         )
         .collect();
     let check_dep = |owner: &str, dep: &str| -> Result<()> {
-        if !declared.contains(dep.split('[').next().unwrap_or(dep)) {
+        // A resource or data source, or one instance of it with a literal key; nothing after.
+        let Some(address) = crate::config::address::Address::parse(dep)
+            .ok()
+            .filter(|a| a.module.is_empty())
+        else {
+            bail!(
+                "{owner}: depends_on entry `{dep}` must name a resource or data source, or one \
+                 instance of it with a literal key (no attributes)"
+            );
+        };
+        if !declared.contains(&address.base()) {
             bail!(
                 "{}: depends_on refers to `{}`, which is not declared in the configuration",
                 owner,
@@ -398,7 +408,7 @@ fn resolve_dep_indices(
     }
     // An instance that is not configured (`x[0]` of a resource without `count`): wait for the
     // whole resource rather than for nothing.
-    if let Some((base, _)) = dep.strip_suffix(']').and_then(|d| d.rsplit_once('[')) {
+    if let Some((base, _)) = dep.split_once('[') {
         return resolve_dep_indices(base, node_map, base_to_indices);
     }
     vec![]

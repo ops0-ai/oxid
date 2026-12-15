@@ -233,12 +233,11 @@ fn build_single_block(
                     key.as_str(),
                     "count" | "for_each" | "depends_on" | "provider"
                 )
-                && has_dynamic_key(val)
+                && has_dynamic_block(val)
             {
                 anyhow::bail!(
-                    "{}: `{key}` holds an object with a `dynamic` key: a dynamic block inside a \
-                     nested block (or a map argument with that key) is not supported yet in \
-                     .tf.json",
+                    "{}: `{key}` holds a `dynamic` block (labels with `for_each`/`content`): \
+                     dynamic blocks inside nested blocks are not supported yet in .tf.json",
                     file_path.display()
                 );
             }
@@ -250,11 +249,27 @@ fn build_single_block(
     Ok(builder.build())
 }
 
-/// Whether an object at any depth in `value` has a `dynamic` key.
-fn has_dynamic_key(value: &JsonValue) -> bool {
+/// Whether an object at any depth in `value` has a `dynamic` key shaped like dynamic blocks:
+/// labels, each to a body (or a list of bodies) with `for_each` or `content`. Other `dynamic`
+/// keys (`"dynamic": "strict"` in a manifest, a tag named `dynamic`) are ordinary map keys.
+fn has_dynamic_block(value: &JsonValue) -> bool {
+    let is_body = |b: &JsonValue| {
+        b.as_object()
+            .is_some_and(|o| o.contains_key("for_each") || o.contains_key("content"))
+    };
+    let is_dynamic = |v: &JsonValue| {
+        v.as_object().is_some_and(|labels| {
+            labels.values().any(|b| match b {
+                JsonValue::Array(bodies) => bodies.iter().any(is_body),
+                b => is_body(b),
+            })
+        })
+    };
     match value {
-        JsonValue::Object(obj) => obj.contains_key("dynamic") || obj.values().any(has_dynamic_key),
-        JsonValue::Array(items) => items.iter().any(has_dynamic_key),
+        JsonValue::Object(obj) => {
+            obj.get("dynamic").is_some_and(is_dynamic) || obj.values().any(has_dynamic_block)
+        }
+        JsonValue::Array(items) => items.iter().any(has_dynamic_block),
         _ => false,
     }
 }
@@ -441,10 +456,14 @@ fn json_value_to_expression(value: &JsonValue) -> hcl::Expression {
                 .iter()
                 .filter(|(k, _)| k.as_str() != "//")
                 .map(|(k, v)| {
-                    (
-                        hcl::expr::ObjectKey::from(k.as_str()),
-                        json_value_to_expression(v),
-                    )
+                    // A key holding an interpolation is a template, as in OpenTofu.
+                    let key = match k.contains("${") || k.contains("%{") {
+                        true => hcl::expr::ObjectKey::Expression(hcl::Expression::TemplateExpr(
+                            Box::new(hcl::expr::TemplateExpr::QuotedString(k.clone())),
+                        )),
+                        false => hcl::expr::ObjectKey::from(k.as_str()),
+                    };
+                    (key, json_value_to_expression(v))
                 })
                 .collect();
             hcl::Expression::Object(entries.into_iter().collect())
