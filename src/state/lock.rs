@@ -304,8 +304,8 @@ pub async fn hold_locks<T>(
         every.tick().await; // the first tick is immediate
         loop {
             every.tick().await;
-            // Retried (a database blip) until the next renewal is due, with at least 3/4 of
-            // the TTL still left; then the run stops rather than run on unprotected.
+            // Retried (a database blip) until the next renewal is due, while at least half the
+            // TTL is left; then the run stops rather than go on unprotected.
             let deadline = tokio::time::Instant::now() + period;
             let failed = loop {
                 let renew = async {

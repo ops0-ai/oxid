@@ -468,10 +468,9 @@ impl StateWriter {
 
     /// Run the provider apply `op` (a `create`, `update`, `replace-create`, `delete`, or
     /// `replace-destroy` of a create_before_destroy replacement's old object, `object`),
-    /// journaled first (a
-    /// `replace-destroy` already is, by the replacement's commit). When the provider answers
-    /// with an error that leaves nothing to record (a create with no object, a delete whose
-    /// object stays in state), the journal row goes.
+    /// journaled first (a `replace-destroy` already is, by the replacement's commit). When the
+    /// provider answers with an error that leaves nothing to record (a create with no object,
+    /// a delete whose object stays in state), the journal row goes.
     pub async fn provider_apply(
         &self,
         address: &str,
