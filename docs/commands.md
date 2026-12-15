@@ -203,15 +203,20 @@ machine output, which, like `plan -json`, holds sensitive values). Apply refuses
 nothing, when anything it was made from has changed:
 
 - a resource it changes, or one those changes read, has a newer row version in state (another run
-  applied since; applying the same plan twice is refused this way);
+  applied since; applying a plan that changes resources twice is refused this way);
 - a `.tf`/`.tf.json`/`.tofu` file in the configuration directory, or the value of a variable
-  (defaults, `*.tfvars`, `TF_VAR_*`, `-var`, `-var-file`: give apply the same variables as plan);
-- `.terraform.lock.hcl` (provider versions and package hashes);
+  (defaults, `*.tfvars`, `TF_VAR_*`, `-var`, `-var-file`);
+- `.terraform.lock.hcl` (provider versions and package hashes; `plan -out` needs one);
 - the selected workspace, or the oxid version.
 
 Values the plan left as `(known after apply)` are filled in by the provider at apply time, and each
 resource's apply-time plan must agree with the saved one, otherwise the run stops before that change.
-Files read by data sources are not hashed: a change there shows up in that check instead.
+Data sources read during the plan are not read again: apply uses their saved values, as Terraform
+does.
+
+Unlike Terraform, the plan file does not carry a copy of the configuration and the variable values:
+apply reads them again and requires them to be the same. Run apply from the same checkout, with the
+same variables (`TF_VAR_*`, `-var`, `-var-file`) as the plan; Terraform would use the saved ones.
 `-target` cannot be combined with a saved plan (plan with `-target -out` instead), and saved destroy
 plans (`plan -destroy -out`) cannot be applied yet: use `oxid destroy`.
 

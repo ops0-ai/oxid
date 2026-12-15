@@ -1085,6 +1085,12 @@ async fn cmd_plan(
     let workspace = load_selected_workspace(cli)?;
     // Hashed with the configuration just loaded: an edit during the plan must not be bound to it.
     let digests = out_file.map(|_| digests(cli, &workspace)).transpose()?;
+    // Without a lock file a provider release between plan and apply would go unnoticed.
+    if matches!(digests, Some((_, None))) && !configured_providers(&workspace).is_empty() {
+        bail!(
+            "-out needs .terraform.lock.hcl to bind the plan to its provider versions: run `oxid init` first."
+        );
+    }
 
     // Validate count/for_each references before planning
     let validation_errors = dag::validation::validate_count_references(&workspace);

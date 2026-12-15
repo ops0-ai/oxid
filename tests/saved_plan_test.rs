@@ -210,6 +210,22 @@ fn damaged_plan_files_are_refused() {
     );
     let plan = ok(oxid_env(d, &["plan"], &[]));
     assert!(plan.contains("null_resource.a will be created"), "{plan}");
+
+    // Another oxid version made it.
+    std::fs::write(&file, &saved).unwrap();
+    edit_plan(
+        &file,
+        |b| b.replacen("\"oxid_version\":\"", "\"oxid_version\":\"0.0.0-", 1),
+        true,
+    );
+    fails(oxid_env(d, &["apply", "p"], &[]), "was made by oxid 0.0.0-");
+
+    // Without a lock file nothing pins the provider versions: `-out` is refused.
+    std::fs::remove_file(d.join(".terraform.lock.hcl")).unwrap();
+    fails(
+        oxid_env(d, &["plan", "-out=p"], &[]),
+        "-out needs .terraform.lock.hcl",
+    );
 }
 
 /// Saved destroy plans and `-target` with a saved plan are refused, not half-applied.
