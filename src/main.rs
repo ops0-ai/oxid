@@ -1532,7 +1532,7 @@ async fn cmd_apply(
         for address in &changed {
             if planned_versions.get(address) != current.get(address) {
                 bail!(
-                    "{} changed in state after this plan was made (another run?). Re-run apply.",
+                    "{} changed in state after this plan was made (another run?). Run `oxid plan -out` again.",
                     address
                 );
             }

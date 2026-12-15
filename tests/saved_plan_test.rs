@@ -113,9 +113,14 @@ fn saved_plans_apply_once_and_only_while_current(env: &[(&str, &str)]) {
     assert!(applied.contains("2 added"), "{applied}");
     let plan = ok(run(&["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
-    fails(
+    let stale = fails(
         run(&["apply", "p2"]),
         "changed in state after this plan was made",
+    );
+    // Applying the file again cannot help: the fix is a new plan.
+    assert!(
+        stale.contains("oxid plan -out") && !stale.contains("Re-run apply"),
+        "{stale}"
     );
 
     // The configuration changed.

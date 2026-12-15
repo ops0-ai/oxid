@@ -860,7 +860,7 @@ impl ResourceEngine {
         for c in &changing {
             if !unchanged_since_plan(c) {
                 anyhow::bail!(
-                    "{} changed in state after this plan was made (another run?). Re-run apply.",
+                    "{} changed in state after this plan was made (another run?). {PLAN_AGAIN}",
                     c.moved_from.as_ref().unwrap_or(&c.address)
                 );
             }
@@ -894,7 +894,7 @@ impl ResourceEngine {
                     if !unchanged_since_plan(p) {
                         anyhow::bail!(
                             "{} (read by {}) changed in state after this plan was made \
-                             (another run?). Re-run apply.",
+                             (another run?). {PLAN_AGAIN}",
                             p.address,
                             c.address
                         );
@@ -3167,6 +3167,11 @@ fn stored_secrets(stored: &HashMap<String, StoredInstance>) -> Vec<String> {
     }
     out
 }
+
+/// The way out of a plan made stale by another run: a new plan (`apply` makes one; a saved
+/// plan file cannot be applied again).
+const PLAN_AGAIN: &str =
+    "Plan again: run `oxid apply` (it plans anew), or `oxid plan -out` again for a saved plan.";
 
 /// What history shows (and, from 0.5.0, stores) for a sensitive value.
 pub const SENSITIVE_VALUE: &str = "(sensitive value)";
