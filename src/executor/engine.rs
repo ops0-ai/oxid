@@ -3428,6 +3428,35 @@ pub fn schema_sensitive_parts(
     (keys, paths)
 }
 
+/// The marks `state export` writes for a resource: those the configuration gives
+/// (`configured`; without a configuration the `stored` ones stand in, less the schema's
+/// top-level keys) and those its provider `schema` gives, a block's sensitive attributes each
+/// by its own path, as OpenTofu 1.11 saves them: without them its `plan -refresh=false`
+/// plans an update. (Terraform 1.5 saves none and plans a marks-only update instead.)
+pub fn export_marks(
+    schema: &serde_json::Value,
+    attributes: &Option<serde_json::Value>,
+    configured: Option<Vec<String>>,
+    stored: &[String],
+) -> Vec<String> {
+    let keys = schema_sensitive_keys(schema);
+    // A stored mark inside a block (`attached_disk[0]["source"]`, from the configuration) is
+    // kept: only the schema's own whole-block and attribute marks are replaced below.
+    let mut out = configured.unwrap_or_else(|| {
+        stored
+            .iter()
+            .filter(|m| !keys.contains(m))
+            .cloned()
+            .collect()
+    });
+    let (nested, parts) = schema_sensitive_parts(schema, &[attributes]);
+    out.extend(keys.into_iter().filter(|k| !nested.contains(k)));
+    out.extend(parts);
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Top-level attributes a resource schema marks sensitive; a block or nested attribute with
 /// any sensitive part counts whole.
 pub fn schema_sensitive_keys(schema: &serde_json::Value) -> Vec<String> {

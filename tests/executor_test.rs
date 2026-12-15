@@ -257,3 +257,41 @@ fn test_schema_sensitive_parts_mask_only_sensitive_leaves() {
         ]
     );
 }
+
+/// `state export` without a configuration keeps the stored marks inside a block the schema
+/// marks for a sensitive part (a secret the configuration put in `source`), replacing only
+/// the schema's whole-block mark by its leaf paths.
+#[test]
+fn test_export_marks_keep_stored_marks_inside_blocks() {
+    use oxid::executor::engine::export_marks;
+    use serde_json::json;
+    let schema = json!({"block": {
+        "attributes": [{"name": "password", "sensitive": true}, {"name": "name"}],
+        "block_types": [
+            {"type_name": "attached_disk", "nesting": 2, "block": {"attributes": [
+                {"name": "source"}, {"name": "key", "sensitive": true}]}}
+        ]
+    }});
+    let attributes = Some(json!({
+        "password": "p", "name": "n",
+        "attached_disk": [{"source": "s", "key": "k"}]
+    }));
+    let stored = [
+        "attached_disk".to_string(),
+        r#"attached_disk[0]["source"]"#.to_string(),
+        "password".to_string(),
+    ];
+    assert_eq!(
+        export_marks(&schema, &attributes, None, &stored),
+        [
+            r#"attached_disk[0]["key"]"#,
+            r#"attached_disk[0]["source"]"#,
+            "password"
+        ]
+    );
+    // With a configuration, its marks stand instead of the stored ones.
+    assert_eq!(
+        export_marks(&schema, &attributes, Some(vec![]), &stored),
+        [r#"attached_disk[0]["key"]"#, "password"]
+    );
+}
