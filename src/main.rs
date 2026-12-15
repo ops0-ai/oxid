@@ -2425,7 +2425,7 @@ async fn export_tfstate(
             wanted.push((b, source, r.resource_type.clone(), data));
         }
     }
-    let pm = provider_manager(&cli.working_dir);
+    let pm = provider_manager(&cli.working_dir).cache_only();
     let mut schemas = std::collections::HashMap::new();
     // Resource schemas and their schema-sensitive attributes, by base address.
     let mut resource_schemas = std::collections::HashMap::new();
@@ -2436,8 +2436,8 @@ async fn export_tfstate(
             continue; // no provider: refused by the export
         }
         if !schemas.contains_key(&source) {
-            // Only the locked versions oxid installed: never a download that would change
-            // .terraform.lock.hcl, or a schema of another version than wrote the state.
+            // Only the locked versions oxid installed (cache only): never a download that
+            // would change .terraform.lock.hcl, or a schema of another version.
             let loaded = match pm.is_locked(&source) {
                 Ok(true) => pm.load_schema(&source, ">= 0.0.0").await,
                 Ok(false) => Err(anyhow::anyhow!("not in .terraform.lock.hcl")),
@@ -2485,9 +2485,10 @@ async fn export_tfstate(
             let stored = r.sensitive_attrs.iter();
             stored.filter(|m| !schema_marked(m)).cloned().collect()
         });
+        let attributes = serde_json::from_str(&r.attributes_json).ok();
         let written = written
             .iter()
-            .map(|m| state::models::mark_path(m, Some(schema)))
+            .map(|m| state::models::mark_path(m, Some(schema), attributes.as_ref()))
             .collect();
         paths.insert(r.address.clone(), written);
     }
@@ -2695,19 +2696,23 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             match out_file {
                 Some(path) => {
                     use std::io::Write;
-                    let mut opts = std::fs::OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-                    let mut file = match opts.open(path) {
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Written whole to an owner-only (0600) temporary file next to it, then
+                    // linked into place, which fails if the name exists: never a partial file.
+                    let dir = Path::new(path)
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+                        .with_context(|| format!("Failed to create a file in {}", dir.display()))?;
+                    tmp.write_all(&json)
+                        .and_then(|()| tmp.as_file().sync_all())
+                        .with_context(|| format!("Failed to write {path}"))?;
+                    match tmp.persist_noclobber(path) {
+                        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                             return Err(exists(path))
                         }
-                        opened => opened.with_context(|| format!("Failed to create {path}"))?,
+                        done => done.with_context(|| format!("Failed to write {path}"))?,
                     };
-                    file.write_all(&json)
-                        .and_then(|()| file.sync_all())
-                        .with_context(|| format!("Failed to write {path}"))?;
                     eprintln!(
                         "  {} Wrote {path} (it holds sensitive values in plain text)",
                         "→".blue()
@@ -4765,15 +4770,10 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
         match output {
             Some(o) => {
                 if json {
-                    // Terraform-compatible single output JSON format
+                    // As `terraform output -json NAME`: the value alone.
                     let value: serde_json::Value = serde_json::from_str(&o.output_value)
                         .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
-                    let entry = serde_json::json!({
-                        "sensitive": o.sensitive,
-                        "type": state::models::cty_type(&value),
-                        "value": value,
-                    });
-                    println!("{}", serde_json::to_string_pretty(&entry)?);
+                    println!("{}", serde_json::to_string_pretty(&value)?);
                 } else if raw {
                     // As `tofu output -raw`: sensitive values too, no newline after.
                     let value: serde_json::Value = serde_json::from_str(&o.output_value)

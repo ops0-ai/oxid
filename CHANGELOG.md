@@ -20,12 +20,13 @@
 
 ### Changed
 
+- **`oxid output -json NAME` prints only the value**, as `terraform output -json NAME` does (before, `{"sensitive", "type", "value"}`). `oxid output -json` without a name still lists every output with its sensitivity, type and value. Scripts that read `.value` from the single-output form must read the whole document instead.
 - **Saved plans now hold sensitive values**, as Terraform's do, since `oxid apply <planfile>` needs them; before, `plan -out` left them out. The file is still written owner-only (0600); treat it as a secret. `oxid show` masks them; `oxid show -json`, like `plan -json`, includes them. Plan files written by earlier versions are refused by `show` and `apply` (re-run `oxid plan -out`).
 
 ### Fixed
 
 - **`import tfstate`, `init` and `sync` imported a tainted object as healthy.** An instance with `"status": "tainted"` was stored as created, so the next plan kept it instead of replacing it. It is now stored as tainted, as Terraform keeps it.
-- **`oxid output -json` gave a list the type `list(<type of its first element>)`**, wrong for mixed elements. Lists now get the tuple type an expression gives (`["tuple", ["string", "number"]]`), as Terraform shows for `[a, b]` or `[for ...]`. A trade-off: an output that is a list attribute (all elements of one type) was typed right before and is now a tuple, since oxid does not store output types.
+- **`oxid output -json` gave a list the type `list(<type of its first element>)`**, wrong for mixed elements. Lists now get the tuple type an expression gives (`["tuple", ["string", "number"]]`), as Terraform shows for `[a, b]` or `[for ...]`.
 - **An unknown in one list element let the other elements change at apply.** Apply compares each resource's apply-time provider plan with the approved one, but a list holding any value unknown at plan time matched anything: an approved `ingress = [{ cidr = "10.0.0.0/8", sg = (known after apply) }]` accepted `cidr = "0.0.0.0/0"` at apply. Using the provider schema, as Terraform does: lists and tuples (attributes and nested blocks) are now compared element by element, and sets both ways (each approved element must match an element at apply, and each element at apply an approved one, in any order), so a changed known element is refused; a list holding an unknown no longer matches null either. As in Terraform, a null or unknown list, set or map nested block is not compared. This applies to every apply, and matters most for saved plans.
 - **A duplicate declaration created the object twice.** Two `resource` blocks with the same address (in one file or two) planned and created two real objects, of which only one reached state. Duplicate `resource`, `data`, `variable`, `output` and local value names, and `provider` blocks with the same alias, are now refused when the configuration is loaded (`validate`, `plan`, `apply`), as in Terraform (`Duplicate resource "type" configuration ... was already declared at <file>:<line>`). Before, a later `locals`/`variable`/`output` silently won.
 - **Override files were loaded as ordinary files.** Terraform merges `override.tf`, `*_override.tf` (and their `.tf.json` forms) into the other files; oxid declared their blocks a second time. They are now refused with an error naming the file ("override files are not supported yet").
@@ -52,6 +53,7 @@
 
 ### Known limits
 
+- Output types are not stored, so `output -json`, and `state export`, type them from the value: a list is a tuple and a map an object, as an expression (`[a, b]`, `{ k = v }`, `for`) gives. An output that is a `list(...)` variable or attribute (typed `list` before this release when its elements shared a type), a set (`set(...)`) or a map attribute gets the wrong type, and Terraform plans an output change for it after `state export`. The fix is to store each output's type with it.
 - `oxid query` does not redact error messages (`runs.error_message`, `run_resources.error_message`): a provider error that quotes a sensitive value shows it.
 - `plan` (and the plan `apply` makes before taking its locks) does not handle Ctrl-C: oxid simply ends, and its providers are killed by their watchdogs rather than sent `Stop`. Planning changes nothing, so nothing is left untracked.
 - A `create_before_destroy` old object is destroyed with the new configuration's `timeouts` values (Terraform uses those stored with the old object).

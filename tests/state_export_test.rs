@@ -423,6 +423,9 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
         .filter_map(|tool| plans_no_changes(tool, d, &exported))
         .collect();
     if checked.is_empty() {
+        // Under CI (as `common::pg_url`) the check must run, not pass by skipping.
+        let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
+        assert!(!ci, "neither terraform nor tofu is on PATH under CI");
         eprintln!("skipped: neither terraform nor tofu is on PATH");
     }
     dir
@@ -486,6 +489,28 @@ resource "null_resource" "a" {}
     .unwrap();
     ok(oxid_env(d, &["init"], &[]));
     ok(oxid_env(d, &["apply", "--auto-approve"], &[]));
+
+    // A checkout with a lock file but no installed providers: the export warns and keeps the
+    // stored marks, contacting no registry (every proxy is unreachable) and leaving the lock
+    // file and the provider cache as they are.
+    let (providers, aside) = (d.join(".oxid/providers"), d.join("providers-aside"));
+    std::fs::rename(&providers, &aside).unwrap();
+    let lock = std::fs::read(d.join(".terraform.lock.hcl")).unwrap();
+    let offline = [
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("NO_PROXY", ""),
+    ];
+    let out = ok(oxid_env(d, &["state", "export"], &offline));
+    assert!(out.contains("cannot load the schema of provider"), "{out}");
+    assert!(out.contains("not installed"), "{out}");
+    assert_eq!(std::fs::read(d.join(".terraform.lock.hcl")).unwrap(), lock);
+    let downloaded = std::fs::read_dir(&providers).map_or(0, |dir| dir.count());
+    assert_eq!(downloaded, 0, "nothing downloaded");
+    let _ = std::fs::remove_dir_all(&providers);
+    std::fs::rename(&aside, &providers).unwrap();
+
     let path = d.join(".oxid/oxid.db");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let b = oxid::state::sqlite::SqliteBackend::open(path.to_str().unwrap()).unwrap();
@@ -506,6 +531,8 @@ resource "null_resource" "a" {}
     let b_env = [("OXID_WORKSPACE", "b")];
     ok(oxid_env(d, &["import", "tfstate", "t.tfstate"], &b_env));
     assert_eq!(rows(&sqlite(d), "b").0[0].status, "tainted");
+    let plan = ok(oxid_env(d, &["plan"], &b_env));
+    assert!(plan.contains("null_resource.a must be replaced"), "{plan}");
 
     rt.block_on(b.add_pending_op(&PendingOp {
         id: uuid::Uuid::new_v4().to_string(),

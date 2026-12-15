@@ -116,6 +116,14 @@ jobs:
         # tests racing on it. postgres:16 ships it; the oxid user is a superuser there.
         run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
 
+      - name: Install OpenTofu
+        # `state export` tests plan the exported state with it (they fail under CI without
+        # terraform or tofu). No wrapper: the tests read tofu's own exit codes.
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
       - name: Run tests
         # Debug build: the crash-safety tests inject faults through OXID_TEST_FAULT, which
         # release builds compile out.

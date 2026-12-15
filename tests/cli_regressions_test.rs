@@ -1446,8 +1446,15 @@ output "plain" { value = nonsensitive(upper(random_password.p.result)) }
     );
     let raw = oxid(dir.path(), &["output", "-raw", "u"]);
     assert_eq!(String::from_utf8_lossy(&raw.stdout), password);
-    let json = ok(oxid(dir.path(), &["output", "--json", "u"]));
-    assert!(json.contains(&password), "{json}");
+    // As `terraform output -json NAME`: the value alone (sensitive too); without a name,
+    // each output with its type and sensitivity.
+    let one = stdout_json(&oxid(dir.path(), &["output", "--json", "u"]));
+    assert_eq!(one, serde_json::json!(password));
+    let all = stdout_json(&oxid(dir.path(), &["output", "--json"]));
+    assert_eq!(
+        all["u"],
+        serde_json::json!({"sensitive": true, "type": "string", "value": password})
+    );
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(
         plan.contains("No changes") && !plan.contains(&password),

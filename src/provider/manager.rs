@@ -52,6 +52,8 @@ pub struct ProviderManager {
     /// `namespace/type` of providers the lock file pins only under registry.opentofu.org,
     /// read once (see [`Self::qualify`]).
     opentofu_locked: std::sync::OnceLock<std::collections::HashSet<String>>,
+    /// Never contact a registry: only verified, locked packages already in the cache.
+    cache_only: bool,
 }
 
 const OPENTOFU_REGISTRY: &str = "registry.opentofu.org";
@@ -66,6 +68,7 @@ impl ProviderManager {
             verified: Default::default(),
             installs: Default::default(),
             opentofu_locked: Default::default(),
+            cache_only: false,
         }
     }
 
@@ -79,7 +82,15 @@ impl ProviderManager {
             verified: Default::default(),
             installs: Default::default(),
             opentofu_locked: Default::default(),
+            cache_only: false,
         }
+    }
+
+    /// Use only verified, locked packages already in the cache: never a registry (no
+    /// download, no lock file change).
+    pub fn cache_only(mut self) -> Self {
+        self.cache_only = true;
+        self
     }
 
     /// `oxid init -upgrade`: allow versions other than the locked ones.
@@ -221,6 +232,10 @@ impl ProviderManager {
             );
             cached
         } else {
+            anyhow::ensure!(
+                !self.cache_only,
+                "{key}: the locked version is not installed and verified in the provider cache (run `oxid init`)"
+            );
             // Resolve version from registry
             info!(
                 event = "provider.resolve",

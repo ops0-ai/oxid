@@ -306,15 +306,18 @@ terraform init                             # or: tofu init
 terraform plan                             # No changes.
 ```
 
-`-out` never replaces a file: if a `terraform.tfstate` from before oxid is still there, move it
-away first (or export to another name). For a remote backend, push it after `init`:
+`-out` writes the whole file to a temporary file next to it and links it into place, so it never
+leaves a partial file and never replaces one: if a `terraform.tfstate` from before oxid is
+still there, move it away first (or export to another name). For a remote backend, push it after `init`:
 `terraform state push terraform.tfstate`. The file carries the workspace's own lineage and serial,
 so pushing over a state of another lineage (the one oxid imported from, for instance) needs
 `-force`.
 
 The state is read under the workspace lock, waiting up to `-lock-timeout` for running applies, so
 no apply that changes resources writes in between (an apply that changes no resource takes no
-lock and may still store outputs or upgraded rows meanwhile). It holds every value in plain text,
+lock and may still store outputs or upgraded rows meanwhile). Taking the lock writes a lock row,
+so export needs a database login that can write the state: a read-only PostgreSQL role (such as
+the `oxid query` role) cannot export. It holds every value in plain text,
 sensitive ones included, as Terraform state does: on PostgreSQL, sensitive outputs are decrypted with
 `OXID_STATE_ENCRYPTION_KEY`. `-out` writes the file owner-only (0600 on Unix); treat it, and any
 copy of it, as a secret.
@@ -328,9 +331,11 @@ configuration gives (a sensitive variable, or a value read from another resource
 attribute), worked out from the configuration as `plan` does, without those the resource's own
 provider schema gives: that is what Terraform saves, and Terraform 1.5 otherwise plans an update
 that only changes which attributes are sensitive. Each mark is written as the cty path the provider
-schema gives it (attributes of objects and blocks, list block elements, map keys). Run it where the
+schema gives it (attributes of objects and blocks, list block elements, map keys; a mark that
+names no element of a list block holding several covers the whole block). Run it where the
 configuration is (`-c`), after `oxid init`: schemas come only from the provider versions locked in
-`.terraform.lock.hcl` (nothing is downloaded or added to the lock file). If the configuration
+`.terraform.lock.hcl` and already in the provider cache (nothing is downloaded, and the lock file is
+not touched; in a fresh checkout run `oxid init` first). If the configuration
 cannot be loaded, the stored marks less the schema's are written; if a provider's schema cannot be
 loaded, its resources keep their stored marks; either way with a warning. It also warns about
 `.oxid/errored-*.json` files: objects a failed run could not save are missing from the export

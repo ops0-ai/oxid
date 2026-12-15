@@ -569,6 +569,7 @@ enum SchemaAt<'a> {
 fn path_step<'a>(
     at: SchemaAt<'a>,
     step: &serde_json::Value,
+    elements: Option<usize>,
 ) -> Option<(Vec<serde_json::Value>, SchemaAt<'a>)> {
     use serde_json::json;
     let get_attr = |name: &str| json!({"type": "get_attr", "value": name});
@@ -598,13 +599,17 @@ fn path_step<'a>(
             ))
         }
         // SINGLE and GROUP blocks are objects; LIST blocks lists (one written once is
-        // element 0), MAP blocks maps of objects; SET elements have no path.
-        SchemaAt::Nested(1 | 5, block) => path_step(SchemaAt::Block(block), step),
+        // element 0; with more elements a step without an index ends at the block), MAP
+        // blocks maps of objects; SET elements have no path.
+        SchemaAt::Nested(1 | 5, block) => path_step(SchemaAt::Block(block), step, None),
         SchemaAt::Nested(2, block) if step.is_u64() => {
             Some((vec![index(step)], SchemaAt::Block(block)))
         }
         SchemaAt::Nested(2, block) => {
-            let (mut steps, next) = path_step(SchemaAt::Block(block), step)?;
+            if elements.is_some_and(|n| n > 1) {
+                return None;
+            }
+            let (mut steps, next) = path_step(SchemaAt::Block(block), step, None)?;
             steps.insert(0, index(&0.into()));
             Some((steps, next))
         }
@@ -633,20 +638,35 @@ fn path_step<'a>(
 
 /// A saved mark (`result`, `triggers["s"]`, `subject["common_name"]`, `l[0]`) as a Terraform
 /// state cty path, following the resource `schema` when there is one: `get_attr` into objects
-/// and blocks, number `index` into lists (a list block written once is element 0), string
-/// `index` into maps. A step not understood ends the path there, so it covers what contains
-/// it (never fails open).
-pub fn mark_path(mark: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+/// and blocks, number `index` into lists (a list block written once is element 0, as the
+/// stored `attributes` show), string `index` into maps. A step not understood ends the path
+/// there, so it covers what contains it (never fails open).
+pub fn mark_path(
+    mark: &str,
+    schema: Option<&serde_json::Value>,
+    attributes: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let (top, steps) = crate::executor::marks::path_steps(mark);
     let mut path = vec![serde_json::json!({"type": "get_attr", "value": top})];
     let mut at = match schema.and_then(|s| s.get("block")) {
-        Some(block) => path_step(SchemaAt::Block(block), &top.into()).map(|(_, at)| at),
+        Some(block) => path_step(SchemaAt::Block(block), &top.into(), None).map(|(_, at)| at),
         None => Some(SchemaAt::Any),
     };
+    // The stored value the path points to so far.
+    let mut value = attributes.and_then(|a| a.get(top));
     for step in steps.iter().flatten() {
-        let Some((steps, next)) = at.and_then(|at| path_step(at, step)) else {
+        let elements = value.and_then(|v| v.as_array()).map(Vec::len);
+        let Some((steps, next)) = at.and_then(|at| path_step(at, step, elements)) else {
             break;
         };
+        for s in &steps {
+            let key = &s["value"];
+            value = value.and_then(|v| match key.get("value") {
+                Some(serde_json::Value::String(k)) => v.get(k),
+                Some(n) => v.get(usize::try_from(n.as_u64()?).ok()?),
+                None => v.get(key.as_str()?),
+            });
+        }
         path.extend(steps);
         at = Some(next);
     }
@@ -804,7 +824,7 @@ impl TfState {
                     None => r
                         .sensitive_attrs
                         .iter()
-                        .map(|m| mark_path(m, None))
+                        .map(|m| mark_path(m, None, None))
                         .collect(),
                 },
                 private: (!r.private.is_empty())
@@ -951,7 +971,7 @@ mod tests {
                     "attributes": [{"name": "x", "type": "string"}]}},
             ],
         }});
-        let path = |m: &str| mark_path(m, Some(&schema));
+        let path = |m: &str| mark_path(m, Some(&schema), None);
         assert_eq!(
             path(r#"tags["k"]"#),
             json!([attr("tags"), index(json!("k"))])
@@ -968,9 +988,23 @@ mod tests {
         assert_eq!(path(r#"one["x"]"#), json!([attr("one"), attr("x")]));
         assert_eq!(path(r#"ids["a"]"#), json!([attr("ids")]));
         assert_eq!(path("unknown[0]"), json!([attr("unknown")]));
+        // A list block holding more than one element: a step without an index cannot say
+        // which, so the path ends at the block.
+        let two = json!({"subject": [{"cn": "a"}, {"cn": "b"}]});
+        let one = json!({"subject": [{"cn": "a"}]});
+        let with = |m: &str, a| mark_path(m, Some(&schema), Some(a));
+        assert_eq!(with(r#"subject["cn"]"#, &two), json!([attr("subject")]));
+        assert_eq!(
+            with(r#"subject["cn"]"#, &one),
+            json!([attr("subject"), index(json!(0)), attr("cn")])
+        );
+        assert_eq!(
+            with(r#"subject[1]["cn"]"#, &two),
+            json!([attr("subject"), index(json!(1)), attr("cn")])
+        );
         // Without a schema, strings index maps and numbers lists.
         assert_eq!(
-            mark_path(r#"t["k"][0]"#, None),
+            mark_path(r#"t["k"][0]"#, None, None),
             json!([attr("t"), index(json!("k")), index(json!(0))])
         );
     }
