@@ -431,3 +431,143 @@ pub struct ModuleOutput {
     pub output_key: String,
     pub output_value: String,
 }
+
+// ─── Terraform state files (import, sync) ───────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TfState {
+    #[serde(default)]
+    version: Option<u64>,
+    #[serde(default)]
+    pub resources: Vec<TfStateResource>,
+    #[serde(default)]
+    pub outputs: std::collections::HashMap<String, TfOutput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TfStateResource {
+    /// The module instance (`module.a`, `module.a[0].module.b`); absent at the root.
+    #[serde(default)]
+    module: Option<String>,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub resource_type: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub instances: Vec<TfInstance>,
+}
+
+fn default_mode() -> String {
+    "managed".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TfInstance {
+    #[serde(default)]
+    pub index_key: Option<serde_json::Value>,
+    /// Set on the old object of a create_before_destroy replacement Terraform did not finish.
+    #[serde(default)]
+    deposed: Option<String>,
+    #[serde(default)]
+    pub schema_version: Option<i32>,
+    /// Base64 provider private data, as Terraform writes it.
+    #[serde(default)]
+    private: Option<String>,
+    #[serde(default)]
+    pub attributes: serde_json::Value,
+    #[serde(default)]
+    pub sensitive_attributes: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TfOutput {
+    pub value: serde_json::Value,
+    pub sensitive: Option<bool>,
+}
+
+impl TfState {
+    /// Parse a Terraform state file, refusing what oxid would import wrongly: a format other
+    /// than version 4 (Terraform 0.12+; older ones hold no `resources`, so nothing would be
+    /// imported), resources in modules (stored at root addresses, where copies of one name
+    /// collapse into one row), and deposed objects (one would replace the current object).
+    pub(crate) fn parse(state_json: &str) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let state: TfState =
+            serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
+        if state.version != Some(4) {
+            anyhow::bail!(
+                "Unsupported Terraform state format version {}: oxid reads version 4 (written by \
+                 Terraform 0.12 and later, and by OpenTofu). Upgrade the state with a current \
+                 Terraform (`terraform apply` rewrites it), then try again. Nothing was imported.",
+                state
+                    .version
+                    .map_or_else(|| "(none)".to_string(), |v| v.to_string())
+            );
+        }
+        let mut in_modules: Vec<String> = state
+            .resources
+            .iter()
+            .filter_map(|r| {
+                let module = r.module.as_deref().filter(|m| !m.is_empty())?;
+                Some(format!("{module}.{}", r.address(None)))
+            })
+            .collect();
+        in_modules.sort();
+        in_modules.dedup();
+        if !in_modules.is_empty() {
+            anyhow::bail!(
+                "The state has resources in modules, which oxid does not support yet: {}. \
+                 They would be stored at root addresses. Nothing was imported.",
+                in_modules.join(", ")
+            );
+        }
+        let deposed: Vec<String> = state
+            .resources
+            .iter()
+            .flat_map(|r| {
+                r.instances.iter().filter_map(move |i| {
+                    let id = i.deposed.as_deref()?;
+                    Some(format!(
+                        "{} (deposed {id})",
+                        r.address(i.index_key.as_ref())
+                    ))
+                })
+            })
+            .collect();
+        if !deposed.is_empty() {
+            anyhow::bail!(
+                "The state has deposed objects, the old objects of a create_before_destroy \
+                 replacement Terraform did not finish: {}. Finish it with `terraform apply` \
+                 first, then try again. Nothing was imported.",
+                deposed.join(", ")
+            );
+        }
+        Ok(state)
+    }
+}
+
+impl TfStateResource {
+    /// The address of this resource's instance with index key `key`.
+    pub fn address(&self, key: Option<&serde_json::Value>) -> String {
+        tfstate_address(&self.mode, &self.resource_type, &self.name, key)
+    }
+}
+
+impl TfInstance {
+    pub fn private_bytes(&self) -> Option<Vec<u8>> {
+        decode_tfstate_private(self.private.as_deref())
+    }
+
+    /// The saved marks of `sensitive_attributes`.
+    pub fn marks(&self) -> Vec<String> {
+        stored_marks(&self.sensitive_attributes, &self.attributes)
+    }
+
+    /// The attributes as `resource_history` stores them: masked by `marks`, as apply does.
+    pub fn history(&self, marks: &[String]) -> anyhow::Result<String> {
+        crate::executor::engine::history_attributes(&self.attributes, marks)
+    }
+}

@@ -49,7 +49,7 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(rows[0]["n"], 1);
 
     // Terraform state carries private as base64 and the schema version per instance.
-    let tfstate = r#"{"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
+    let tfstate = r#"{"version":4,"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
         "provider":"provider[\"registry.terraform.io/hashicorp/aws\"]",
         "instances":[{"schema_version":1,"private":"eyJhIjoxfQ==","attributes":{"id":"q1"}}]}]}"#;
     b.import_tfstate(&ws, tfstate).await.unwrap();
@@ -95,7 +95,7 @@ async fn addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
 /// to: `for_each` keys quoted, `count` indexes bare, data sources prefixed with `data.`.
 async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
-    let tfstate = r#"{"resources":[
+    let tfstate = r#"{"version":4,"resources":[
         {"mode":"managed","type":"null_resource","name":"x","instances":[
             {"index_key":"a","attributes":{"id":"1"}},{"index_key":"b","attributes":{"id":"2"}}]},
         {"mode":"managed","type":"null_resource","name":"n","instances":[
@@ -120,6 +120,49 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
     let synced = b.sync_tfstate(&ws, tfstate, None).await.unwrap();
     assert_eq!((synced.added, synced.removed), (0, 0));
     assert_eq!(addresses(b, &ws).await, want);
+}
+
+/// A Terraform state oxid would import wrongly is refused by import and sync, writing
+/// nothing: resources in modules (stored at root addresses, where `module.m.x` and `x`
+/// collapse into one row), a deposed object (it would replace the current one), and a format
+/// other than 4 (a pre-0.12 state has no `resources`, so nothing would be imported).
+async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let root = r#"{"mode":"managed","type":"random_id","name":"x","instances":[{"attributes":{"id":"root"}}]}"#;
+    let cases = [
+        (
+            format!(
+                r#"{{"version":4,"resources":[{root},
+                {{"module":"module.m","mode":"managed","type":"random_id","name":"x",
+                  "instances":[{{"attributes":{{"id":"in-module"}}}}]}}]}}"#
+            ),
+            "module.m.random_id.x",
+        ),
+        (
+            r#"{"version":4,"resources":[{"mode":"managed","type":"random_id","name":"x",
+                "instances":[{"attributes":{"id":"111"}},
+                             {"deposed":"00000001","attributes":{"id":"222-deposed"}}]}]}"#
+                .to_string(),
+            "random_id.x (deposed 00000001)",
+        ),
+        (
+            r#"{"version":3,"modules":[{"path":["root"],"resources":{"random_id.x":{}}}]}"#
+                .to_string(),
+            "format version 3",
+        ),
+        (
+            format!(r#"{{"resources":[{root}]}}"#),
+            "format version (none)",
+        ),
+    ];
+    for (state, names) in &cases {
+        let e = b.import_tfstate(&ws, state).await.unwrap_err();
+        assert!(format!("{e:#}").contains(names), "{e:#}");
+        let e = b.sync_tfstate(&ws, state, None).await.unwrap_err();
+        assert!(format!("{e:#}").contains(names), "{e:#}");
+        assert!(addresses(b, &ws).await.is_empty(), "{state}");
+    }
+    assert_eq!(b.get_workspace(ws_name).await.unwrap().unwrap().serial, 0);
 }
 
 async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
@@ -1025,6 +1068,11 @@ async fn sqlite_tfstate_addresses() {
     check_tfstate_addresses(&sqlite().await, "ws").await;
 }
 
+#[tokio::test]
+async fn sqlite_tfstate_refusals() {
+    check_tfstate_refusals(&sqlite().await, "ws").await;
+}
+
 /// Rows imported before migration 4, at the addresses those versions wrote.
 const PRE_V4_ROWS: &str = "
 INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
@@ -1443,6 +1491,13 @@ mod pg {
     async fn pg_tfstate_addresses() {
         let t = pg_or_skip!();
         check_tfstate_addresses(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_tfstate_refusals() {
+        let t = pg_or_skip!();
+        check_tfstate_refusals(&t.backend().await, "ws").await;
         t.drop().await;
     }
 

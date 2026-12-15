@@ -975,8 +975,7 @@ impl StateBackend for SqliteBackend {
     // ─── Import ─────────────────────────────────────────────────────────────
 
     async fn import_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<ImportResult> {
-        let state: TfState =
-            serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
+        let state = TfState::parse(state_json)?;
 
         let mut imported = 0;
         let mut skipped = 0;
@@ -1088,8 +1087,7 @@ impl StateBackend for SqliteBackend {
         state_json: &str,
         run_id: Option<&str>,
     ) -> Result<SyncResult> {
-        let state: TfState =
-            serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
+        let state = TfState::parse(state_json)?;
 
         let mut added = 0usize;
         let updated = 0usize;
@@ -1570,73 +1568,4 @@ fn resource_version(conn: &Connection, workspace_id: &str, address: &str) -> Res
             |r| r.get(0),
         )
         .optional()?)
-}
-
-// ─── Terraform state file types for import ──────────────────────────────────
-
-#[derive(Debug, serde::Deserialize)]
-struct TfState {
-    #[serde(default)]
-    resources: Vec<TfStateResource>,
-    #[serde(default)]
-    outputs: std::collections::HashMap<String, TfOutput>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct TfStateResource {
-    #[serde(default = "default_mode")]
-    mode: String,
-    #[serde(rename = "type")]
-    resource_type: String,
-    name: String,
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    instances: Vec<TfInstance>,
-}
-
-fn default_mode() -> String {
-    "managed".to_string()
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct TfInstance {
-    #[serde(default)]
-    index_key: Option<serde_json::Value>,
-    #[serde(default)]
-    schema_version: Option<i32>,
-    /// Base64 provider private data, as Terraform writes it.
-    #[serde(default)]
-    private: Option<String>,
-    #[serde(default)]
-    attributes: serde_json::Value,
-    #[serde(default)]
-    sensitive_attributes: serde_json::Value,
-    #[serde(default)]
-    #[allow(dead_code)]
-    dependencies: Vec<serde_json::Value>,
-}
-
-impl TfInstance {
-    fn private_bytes(&self) -> Option<Vec<u8>> {
-        super::models::decode_tfstate_private(self.private.as_deref())
-    }
-
-    /// The saved marks of `sensitive_attributes`.
-    fn marks(&self) -> Vec<String> {
-        super::models::stored_marks(&self.sensitive_attributes, &self.attributes)
-    }
-
-    /// The attributes as `resource_history` stores them: masked by `marks`, as apply does.
-    fn history(&self, marks: &[String]) -> Result<String> {
-        crate::executor::engine::history_attributes(&self.attributes, marks)
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct TfOutput {
-    value: serde_json::Value,
-    #[serde(rename = "type")]
-    _output_type: Option<serde_json::Value>,
-    sensitive: Option<bool>,
 }
