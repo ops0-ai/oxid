@@ -242,6 +242,8 @@ fn test_nested_local_modules_load_into_a_tree() {
     assert_eq!(default_of(child), Some(str_lit("a-default")));
 }
 
+// Release builds ignore the switch.
+#[cfg(debug_assertions)]
 #[test]
 fn test_load_workspace_refuses_modules_unless_test_switch() {
     let root = Path::new(FIXTURES).join("nested");
@@ -621,6 +623,14 @@ resource "a_b" "x" {
     let ws = hcl("resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a.0.b]\n  }\n}")
         .unwrap();
     assert_eq!(ws.resources[0].lifecycle.ignore_changes, ["a[0].b"]);
+    let ws = json(r#"{"resource": {"a_b": {"x": {"lifecycle": {"ignore_changes": ["a.0.b"]}}}}}"#)
+        .unwrap();
+    assert_eq!(ws.resources[0].lifecycle.ignore_changes, ["a[0].b"]);
+    // A second lifecycle block would replace the first (and its conditions).
+    let e = err_of(hcl(
+        "resource \"a_b\" \"x\" {\n  lifecycle {\n    precondition {\n      condition = false\n    }\n  }\n  lifecycle {\n    create_before_destroy = true\n  }\n}",
+    ));
+    assert!(e.contains("only one lifecycle block"), "{e}");
 
     for (lifecycle, want) in [
         ("ignore_changes = [tags[var.k]]", "not an attribute path"),
@@ -753,6 +763,12 @@ terraform {
     assert_eq!(aws.configuration_aliases, ["aws.west", "aws.east"]);
 
     json(r#"{"terraform": {"provider_meta": {"google": {"module_name": "m"}}}}"#).unwrap();
+    let ws = json(
+        r#"{"terraform": {"required_providers": {"aws": {"source": "hashicorp/aws", "configuration_aliases": ["aws.west"]}}}}"#,
+    )
+    .unwrap();
+    let aws = &ws.terraform_settings.unwrap().required_providers["aws"];
+    assert_eq!(aws.configuration_aliases, ["aws.west"]);
 }
 
 // ─── Refused at load until the track that runs them ──────────────────────────
@@ -815,4 +831,71 @@ fn test_new_constructs_are_refused_at_load() {
         e.contains("module.a.module.b: a_b.x: dynamic blocks are not supported yet"),
         "{e}"
     );
+
+    // Every place an expression can be: provider blocks, variables, outputs, module calls.
+    for (files, want) in [
+        (
+            vec![("main.tf", "provider \"p\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}")],
+            "provider.p: dynamic blocks",
+        ),
+        (
+            vec![("main.tf", "variable \"v\" {\n  default = max([1]...)\n}")],
+            "var.v: argument expansion",
+        ),
+        (
+            vec![("main.tf", "variable \"v\" {\n  validation {\n    condition = max([1]...) > 0\n  }\n}")],
+            "var.v: argument expansion",
+        ),
+        (
+            vec![("main.tf", "output \"o\" {\n  value = 1\n  precondition {\n    condition = \"%{ if true }x%{ endif }\" == \"x\"\n  }\n}")],
+            "output.o: template directives",
+        ),
+        (
+            vec![
+                ("main.tf", "module \"a\" {\n  source = \"./a\"\n  x = max([1]...)\n}\n"),
+                ("a/main.tf", "variable \"x\" {}\n"),
+            ],
+            "module.a: argument expansion",
+        ),
+    ] {
+        let dir = dir_with(&files);
+        let e = err_of(load_tree(dir.path()));
+        assert!(e.contains(want), "{files:?}\n{e}");
+    }
+}
+
+#[test]
+fn test_argument_and_block_of_one_name_are_refused() {
+    // tf.json writes static blocks as arguments: with `dynamic` blocks of the same name, one
+    // would silently replace the other.
+    let e = err_of(json(
+        r#"{"resource": {"a_b": {"x": {"ingress": [{"p": 1}],
+            "dynamic": {"ingress": {"for_each": "${var.r}", "content": {}}}}}}}"#,
+    ));
+    assert!(
+        e.contains("`ingress` is set both as an argument and as a block"),
+        "{e}"
+    );
+    for src in [
+        "resource \"a_b\" \"x\" {\n  dynamic \"ingress\" {\n    for_each = []\n    content {}\n  }\n  ingress = []\n}",
+        "resource \"a_b\" \"x\" {\n  ingress {}\n  ingress = []\n}",
+        "provider \"p\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n  d = {}\n}",
+        "resource \"a_b\" \"x\" {\n  outer {\n    inner = 1\n    inner {}\n  }\n}",
+    ] {
+        let e = err_of(hcl(src));
+        assert!(e.contains("is set both as an argument and as a block"), "{src}\n{e}");
+    }
+    // dynamic blocks in a provider block parse, in HCL and tf.json.
+    let ws = hcl("provider \"p\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}")
+        .unwrap();
+    assert!(matches!(
+        ws.providers[0].config["d"],
+        Expression::DynamicBlocks { .. }
+    ));
+    let ws = json(r#"{"provider": {"p": {"dynamic": {"d": {"for_each": [], "content": {}}}}}}"#)
+        .unwrap();
+    assert!(matches!(
+        ws.providers[0].config["d"],
+        Expression::DynamicBlocks { .. }
+    ));
 }

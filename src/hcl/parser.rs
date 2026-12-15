@@ -254,7 +254,7 @@ fn parse_provider_block(block: &hcl::Block) -> Result<Option<ProviderConfig>> {
             }
             // Nested provider blocks (e.g. aws `default_tags {}`, `assume_role {}`)
             hcl::Structure::Block(inner) => {
-                add_nested_block(&mut config, inner)?;
+                add_nested_block(&mut config, inner, block.body())?;
             }
         }
     }
@@ -305,6 +305,7 @@ fn parse_resource_body(
     let mut for_each = None;
     let mut depends_on = Vec::new();
     let mut lifecycle = LifecycleConfig::default();
+    let mut seen_lifecycle = false;
     let mut attributes = HashMap::new();
     let mut block_paths = HashSet::new();
 
@@ -331,7 +332,11 @@ fn parse_resource_body(
                 }
             }
             hcl::Structure::Block(inner_block) => match inner_block.identifier() {
-                "lifecycle" => lifecycle = parse_lifecycle_block(inner_block)?,
+                "lifecycle" if seen_lifecycle => bail!("only one lifecycle block is allowed"),
+                "lifecycle" => {
+                    seen_lifecycle = true;
+                    lifecycle = parse_lifecycle_block(inner_block)?
+                }
                 "provisioner" => bail!("provisioner blocks are not supported yet"),
                 "connection" => bail!("connection blocks are not supported yet"),
                 "dynamic"
@@ -342,7 +347,7 @@ fn parse_resource_body(
                     bail!("dynamic blocks cannot generate meta-argument blocks")
                 }
                 _ => {
-                    add_nested_block(&mut attributes, inner_block)?;
+                    add_nested_block(&mut attributes, inner_block, block.body())?;
                     collect_block_paths(inner_block, "", &mut block_paths);
                 }
             },
@@ -385,12 +390,19 @@ fn collect_block_paths(block: &hcl::Block, prefix: &str, out: &mut HashSet<Strin
 }
 
 /// Add a nested block to an attribute map. Repeated blocks of the same name are
-/// collected into a list (e.g. repeated `filter` blocks in data sources).
+/// collected into a list (e.g. repeated `filter` blocks in data sources). `body` holds the
+/// block: a name set both as an argument there and by a block is refused, as in OpenTofu (one
+/// would replace the other; in tf.json, where blocks are arguments, write them all under
+/// `dynamic` or none).
 fn add_nested_block(
     attributes: &mut HashMap<String, Expression>,
     inner_block: &hcl::Block,
+    body: &hcl::Body,
 ) -> Result<()> {
     let (ident, nested) = nested_block(inner_block)?;
+    if body.attributes().any(|a| a.key() == ident) {
+        bail!("`{ident}` is set both as an argument and as a block");
+    }
     let existing = match attributes.remove(&ident) {
         None => None,
         Some(Expression::Literal(v)) => Some(v),
@@ -574,10 +586,11 @@ fn parse_ignore_changes(expr: &hcl::Expression) -> Result<Vec<String>> {
         hcl::Expression::Array(items) => items
             .iter()
             .map(|item| {
-                let (path, parsed) = match item {
-                    hcl::Expression::String(s) => (s.clone(), s.parse().ok()),
-                    other => (expr_to_string(other), Some(other.clone())),
+                let parsed: Option<hcl::Expression> = match item {
+                    hcl::Expression::String(s) => s.parse().ok(),
+                    other => Some(other.clone()),
                 };
+                let path = parsed.as_ref().map(expr_to_string).unwrap_or_default();
                 // A static attribute path: a name, then names and literal keys only.
                 let static_path = match parsed {
                     Some(hcl::Expression::Variable(_)) => true,
@@ -1184,6 +1197,9 @@ fn parse_nested_block_as_value(block: &hcl::Block) -> Result<Value> {
             }
             hcl::Structure::Block(inner) => {
                 let (ident, nested) = nested_block(inner)?;
+                if block.body().attributes().any(|a| a.key() == ident) {
+                    bail!("`{ident}` is set both as an argument and as a block");
+                }
                 // Repeated nested blocks collect into a list
                 let existing = entries
                     .iter()
