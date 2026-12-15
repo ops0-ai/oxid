@@ -1653,6 +1653,15 @@ resource "null_resource" "s" {{ triggers = {{ v = var.secret, w = "plain" }} }}
         saved_marks(dir.path(), "null_resource.s"),
         [r#"triggers["v"]"#]
     );
+    // Saved like every outcome of a run (fenced on its lock), with a history row.
+    let upgrades: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resource_history WHERE address = 'null_resource.s' AND action = 'upgrade'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(upgrades, 1);
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
 }

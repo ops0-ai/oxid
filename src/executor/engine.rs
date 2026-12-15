@@ -1226,8 +1226,9 @@ impl ResourceEngine {
                         if let Some(ref prior) = prior_state {
                             if plan_result.planned_state.as_ref() == Some(prior) && !replace {
                                 // Still save an upgraded (or newly versioned) state, or new
-                                // marks (no provider call, as in Terraform); this run holds
-                                // the lock on the address.
+                                // marks (no provider call, as in Terraform). Through the writer:
+                                // fenced on this run's lock, which covers the address (apply
+                                // locks every changed one; unchanged ones returned above).
                                 let row =
                                     backend.get_resource(&ws_id, address).await?.filter(|r| {
                                         record_version.is_some() || r.sensitive_attrs != marks
@@ -1240,13 +1241,16 @@ impl ResourceEngine {
                                     }
                                     row.sensitive_attrs = marks;
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
-                                    if let Err(e) = backend
-                                        .upsert_resource_checked(&row, expected_version)
-                                        .await
-                                    {
-                                        writer.failed(&e, None);
-                                        return Err(e);
-                                    }
+                                    let attrs = history_attributes(prior, &row.sensitive_attrs)?;
+                                    writer
+                                        .commit(
+                                            address,
+                                            RowWrite::Upsert(&row, expected_version),
+                                            "upgrade",
+                                            Some(&attrs),
+                                            None,
+                                        )
+                                        .await?;
                                 }
                                 resource_states.insert(address.clone(), prior.clone());
                                 return Ok(Some(prior.clone()));
