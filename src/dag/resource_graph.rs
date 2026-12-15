@@ -548,7 +548,12 @@ fn evaluate_for_each(
                 ),
             })
             .collect::<Result<Vec<_>>>()
-            .map(Some),
+            // A list branch unified with a set (`c ? toset(l) : ["a", "a"]`) is a set too.
+            .map(|mut keys| {
+                let mut seen = HashSet::new();
+                keys.retain(|(k, _)| seen.insert(k.clone()));
+                Some(keys)
+            }),
         _ => bail!(
             "{}: for_each must evaluate to a map or a set of strings, got {}",
             addr,
@@ -559,14 +564,15 @@ fn evaluate_for_each(
 
 /// Whether a `for_each` expression whose value is an array is a set rather than a list or
 /// tuple. Values carry no type, so this reads the expression: `toset(...)` and the other set
-/// functions, a `set(...)`-typed variable, or a local or conditional made of those.
+/// functions, a `set(...)`-typed variable, or a local made of those. As in Terraform, a
+/// conditional, `try` or `coalesce` with any set branch unifies to a set (`c ? toset(l) : []`).
 /// Attributes and elements of other values (resources, nested variable attributes) are given
 /// the benefit of the doubt; `build_dag` still refuses a duplicate instance address.
 fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig) -> bool {
     match expr {
         Expression::FunctionCall { name, args } => match name.as_str() {
             "toset" | "setunion" | "setintersection" | "setsubtract" | "setproduct" => true,
-            "try" | "coalesce" => args.iter().all(|a| is_set_expr(a, workspace)),
+            "try" | "coalesce" => args.iter().any(|a| is_set_expr(a, workspace)),
             _ => false,
         },
         Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
@@ -586,7 +592,7 @@ fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig) -> bool {
             true_val,
             false_val,
             ..
-        } => is_set_expr(true_val, workspace) && is_set_expr(false_val, workspace),
+        } => is_set_expr(true_val, workspace) || is_set_expr(false_val, workspace),
         _ => false,
     }
 }

@@ -4607,6 +4607,27 @@ resource "null_resource" "b" {{ for_each = var.s }}
         state_addresses(dir.path()),
         ["null_resource.a[\"x\"]", "null_resource.b[\"b\"]"]
     );
+
+    // A conditional, `try` or `coalesce` with a set branch is a set (branch types unify, as
+    // in Terraform): the on/off pattern plans, and a list branch's duplicates collapse.
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "on" {{ default = true }}
+variable "l" {{
+  type    = list(string)
+  default = ["p", "q"]
+}}
+resource "null_resource" "a" {{ for_each = var.on ? toset(var.l) : [] }}
+resource "null_resource" "b" {{ for_each = try(toset(var.l), []) }}
+resource "null_resource" "c" {{ for_each = coalesce(toset(var.l), []) }}
+resource "null_resource" "d" {{ for_each = var.on ? ["x", "x"] : toset([]) }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("7 to add"), "{plan}");
+    let plan = ok(oxid_env(dir.path(), &["plan"], &[("TF_VAR_on", "false")]));
+    assert!(plan.contains("4 to add"), "{plan}");
 }
 
 /// `prevent_destroy` protects instances removed by lowering `count` or shrinking `for_each`
