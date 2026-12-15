@@ -493,6 +493,9 @@ fn try_and_can_re_raise_unsupported_and_invalid() {
 variable "unset" {}
 resource "a_b" "x" {
   uv   = try(var.unset, "d")
+  orr  = true || format("%02d", 1) == ""
+  app  = try(terraform.applying, false)
+  ok7  = try(cidrhost("::/200", 1), "fallback")
   bare    = try(foo, "fb")
   barevar = try(var, "fb")
   barecnt = try(count, "fb")
@@ -529,6 +532,11 @@ resource "a_b" "x" {
         ("slf", "`self.*` references are not supported yet"),
         ("tf", "`terraform` has only the attribute `workspace`"),
         ("uv", "variable `unset` has no value"),
+        ("orr", "not supported yet"),
+        (
+            "app",
+            "`terraform.applying` (OpenTofu 1.10) is not supported yet",
+        ),
         ("bare", "unknown name `foo`"),
         ("barevar", "invalid reference `var`"),
         ("barecnt", "invalid reference `count`"),
@@ -549,7 +557,7 @@ resource "a_b" "x" {
     // Genuine failures still fall back.
     // Genuine failures, as in OpenTofu (`path.module.foo` traverses a string; there is no IPv6
     // netmask in OpenTofu either).
-    for attr in ["ok1", "ok2", "ok3", "ok4", "ok5", "ok6"] {
+    for attr in ["ok1", "ok2", "ok3", "ok4", "ok5", "ok6", "ok7"] {
         assert_eq!(
             eval_expression(&attrs[attr], &c).unwrap(),
             json!("fallback"),

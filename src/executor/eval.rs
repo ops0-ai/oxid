@@ -337,6 +337,9 @@ pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
         }
     }
     match masked {
+        // Keep the type `try`/`can` look for.
+        true if e.downcast_ref::<Unsupported>().is_some() => Unsupported(text).into(),
+        true if e.downcast_ref::<InvalidReference>().is_some() => InvalidReference(text).into(),
         true => anyhow!(text),
         false => e,
     }
@@ -399,11 +402,14 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             if matches!(op, BinOp::Or | BinOp::And) && !contains_unknown(&l) {
                 let is_or = *op == BinOp::Or;
                 if logic_operand(&l).context("left operand")? == Some(is_or) {
-                    // Errors on the right are ignored, but a known value must be a bool.
-                    if let Ok(r) = eval_expr(right, ctx) {
-                        if !contains_unknown(&r) {
+                    // Errors on the right are ignored, but a known value must be a bool, and
+                    // an unsupported feature or invalid reference is not an ordinary error.
+                    match eval_expr(right, ctx) {
+                        Ok(r) if !contains_unknown(&r) => {
                             logic_operand(&r).context("right operand")?;
                         }
+                        Err(e) if is_uncatchable(&e) => return Err(e),
+                        _ => {}
                     }
                     return Ok(Json::Bool(is_or));
                 }
@@ -641,6 +647,9 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
             &parts[2..],
             ctx,
         ),
+        "terraform" if parts.get(1).is_some_and(|p| p == "applying") => Err(unsupported(
+            "`terraform.applying` (OpenTofu 1.10) is not supported yet".into(),
+        )),
         "terraform" => Err(invalid_reference(format!(
             "`{}`: `terraform` has only the attribute `workspace`",
             join_ref(parts)
@@ -1996,7 +2005,8 @@ fn parse_cidr(prefix: &str) -> Result<(std::net::Ipv4Addr, u32)> {
     let (ip, mask) = prefix
         .split_once('/')
         .ok_or_else(|| anyhow!("invalid CIDR prefix \"{}\"", prefix))?;
-    if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+    // A malformed IPv6 prefix is an ordinary error, as in OpenTofu.
+    if ip.parse::<std::net::Ipv6Addr>().is_ok() && mask.parse::<u32>().is_ok_and(|m| m <= 128) {
         return Err(unsupported(format!(
             "IPv6 prefix \"{prefix}\": IPv6 is not supported yet"
         )));
