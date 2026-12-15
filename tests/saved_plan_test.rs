@@ -275,5 +275,16 @@ resource "null_resource" "n" {
     ok(oxid_env(d, &["apply", "p"], &[]));
     let state = ok(oxid_env(d, &["state", "show", "null_resource.n"], &[]));
     assert!(!state.contains("SuperSecret123"), "{state}");
-    assert!(state.contains("(sensitive value)"), "{state}");
+    // The mark itself is saved (not only masked by the sensitive variable's value).
+    let marks = ok(oxid_env(
+        d,
+        &[
+            "query",
+            "SELECT sensitive_attrs FROM resources",
+            "-f",
+            "json",
+        ],
+        &[],
+    ));
+    assert!(marks.contains("triggers"), "{marks}");
 }

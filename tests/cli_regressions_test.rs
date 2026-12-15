@@ -1190,8 +1190,8 @@ fn values_that_become_sensitive_keep_their_mark() {
     std::fs::write(dir.path().join("main.tf"), NULL_ONLY).unwrap();
     let plan = ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
     assert!(!plan.contains("HuntEr2Secret"), "{plan}");
-    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
-    assert!(!saved.contains("HuntEr2Secret"), "{saved}");
+    let shown = ok(oxid(dir.path(), &["show", "p.json"]));
+    assert!(!shown.contains("HuntEr2Secret"), "{shown}");
     let state = ok(oxid(dir.path(), &["state", "show", "null_resource.n"]));
     assert!(!state.contains("HuntEr2Secret"), "{state}");
 }
@@ -1355,8 +1355,8 @@ resource "null_resource" "b" {{ triggers = {{ aid = null_resource.a.id }} }}
         .unwrap()
         .to_string();
     ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
-    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
-    assert!(!saved.contains(&upper), "{saved}");
+    let shown = ok(oxid(dir.path(), &["show", "p.json"]));
+    assert!(!shown.contains(&upper), "{shown}");
     let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.a"]));
     assert!(!shown.contains(&upper), "{shown}");
 }

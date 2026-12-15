@@ -4531,16 +4531,20 @@ pub struct StoredInstance {
 
 impl StoredInstance {
     pub fn from_row(row: &crate::state::models::ResourceState) -> Result<Self> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&row.attributes_json, &row.private).hash(&mut h);
+        // SHA-256, not DefaultHasher: saved plans carry it, and builds must agree on it.
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update((row.attributes_json.len() as u64).to_le_bytes());
+        h.update(&row.attributes_json);
+        h.update(&row.private);
+        let fingerprint = u64::from_le_bytes(h.finalize()[..8].try_into().expect("8 bytes"));
         Ok(Self {
             state: serde_json::from_str(&row.attributes_json)
                 .with_context(|| format!("{}: corrupt state", row.address))?,
             private: row.private.clone(),
             schema_version: row.schema_version,
             version: row.version,
-            fingerprint: h.finish(),
+            fingerprint,
             sensitive_attrs: row.sensitive_attrs.clone(),
             tainted: row.status == crate::state::models::status::TAINTED,
         })

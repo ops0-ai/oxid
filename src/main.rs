@@ -1120,6 +1120,11 @@ async fn cmd_plan(
 
     // Save plan to file if -out is specified: owner-only (it holds sensitive values)
     if let (Some(path), Some((config_sha256, lock_sha256))) = (out_file, digests) {
+        if lock_digest()? != lock_sha256 {
+            bail!(
+                ".terraform.lock.hcl changed during the plan (a provider was added to it), so the plan was not saved: run `oxid plan -out` again."
+            );
+        }
         let saved = SavedPlan {
             oxid_version: env!("CARGO_PKG_VERSION").to_string(),
             workspace: ws.name.clone(),
@@ -1229,9 +1234,10 @@ fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Resul
             .map(|e| e.path())
             .filter(|p| {
                 p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(hcl::is_config_file)
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        // YAML mode reads these (a directory without .tf files)
+                        hcl::is_config_file(n) || n.ends_with(".yaml") || n.ends_with(".yml")
+                    })
             })
             .collect(),
     };
