@@ -1283,6 +1283,16 @@ output "bucket" {{ value = null_resource.b.triggers.name }}
         plan.contains(r#"bucket = "oxid-q2-plain-name""#),
         "output masked: {plan}"
     );
+    // The sensitive attribute itself stays masked.
+    let content_masked = |text: &str, masked: &str| {
+        text.lines().any(|l| {
+            l.trim_start()
+                .trim_start_matches("+ ")
+                .starts_with("content ")
+                && l.contains(masked)
+        })
+    };
+    assert!(content_masked(&plan, "(sensitive value)"), "{plan}");
     let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     assert!(
         apply.contains(r#"bucket = "oxid-q2-plain-name""#),
@@ -1295,8 +1305,41 @@ output "bucket" {{ value = null_resource.b.triggers.name }}
     assert_eq!(rows[0]["sensitive"], serde_json::json!(0), "{rows:?}");
     let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.b"]));
     assert!(shown.contains("oxid-q2-plain-name"), "{shown}");
+    let shown = ok(oxid(
+        dir.path(),
+        &["state", "show", "local_sensitive_file.p"],
+    ));
+    assert!(content_masked(&shown, "(sensitive)"), "{shown}");
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
+
+    // An output earlier versions stored sensitive (by value) stays sensitive: masked and
+    // stored so, with a note, never silently made plain.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resource_outputs SET sensitive = 1 WHERE output_name = 'bucket'",
+        [],
+    )
+    .unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    std::fs::write(
+        dir.path().join("extra.tf"),
+        "resource \"null_resource\" \"c\" {}\n",
+    )
+    .unwrap();
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        !apply.contains(r#"bucket = "oxid-q2-plain-name""#),
+        "{apply}"
+    );
+    assert!(apply.contains("<sensitive>"), "{apply}");
+    assert!(apply.contains("stays sensitive"), "{apply}");
+    let rows = query(
+        dir.path(),
+        "SELECT sensitive FROM resource_outputs WHERE output_name = 'bucket'",
+    );
+    assert_eq!(rows[0]["sensitive"], serde_json::json!(1), "{rows:?}");
 }
 
 /// A removed resource stored without marks (as `import tfstate` of Terraform 1.5 state saves

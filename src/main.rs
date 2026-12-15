@@ -2060,8 +2060,20 @@ async fn store_outputs(
                 output.name
             );
         }
-        // Sensitive only as declared (the plan refused an undeclared reference to a secret).
-        let sensitive = output.sensitive;
+        // As the plan decided: declared sensitive, or stored sensitive (it stays so, masked and
+        // encrypted). An undeclared reference to a secret was refused by the plan.
+        let planned = plan.outputs.iter().find(|p| p.name == output.name);
+        let sensitive = output.sensitive || planned.is_some_and(|p| p.sensitive);
+        if sensitive && !output.sensitive {
+            eprintln!(
+                "{} output \"{}\" stays sensitive because it is stored sensitive (earlier \
+                 versions also marked outputs whose value showed a secret). Add \
+                 `sensitive = true` to say so, or, to store it plain, remove the output, \
+                 apply, and add it back.",
+                "note:".bold(),
+                output.name
+            );
+        }
         let display = if sensitive {
             "<sensitive>".to_string()
         } else {

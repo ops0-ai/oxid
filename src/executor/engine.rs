@@ -128,7 +128,7 @@ pub struct PlannedOutput {
     /// The value, when known at plan time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
-    /// `sensitive = true`, or the value shows a secret (display safety net): never displayed.
+    /// `sensitive = true`, or stored sensitive (it stays so): never displayed, stored encrypted.
     #[serde(default)]
     pub sensitive: bool,
     /// The stored value it changes or removes (`sensitive`: either is).
@@ -715,6 +715,10 @@ impl ResourceEngine {
                 .and_then(|p| serde_json::from_str::<serde_json::Value>(&p.output_value).ok())
                 .filter(|v| !v.is_null());
             let was_sensitive = prior.as_ref().is_some_and(|p| p.sensitive);
+            // A stored sensitive output stays sensitive (masked, and encrypted on PostgreSQL)
+            // even when no longer declared so: making it plain is not decided by a plan. To
+            // store it plain, remove the output, apply, and add it back.
+            o.sensitive |= was_sensitive;
             o.action = match (&value, o.value.as_ref().is_some_and(|v| v.is_null())) {
                 (None, true) => ResourceAction::NoOp,
                 (None, false) => ResourceAction::Create,
@@ -722,7 +726,6 @@ impl ResourceEngine {
                 (v, false) if v == &o.value && was_sensitive == o.sensitive => ResourceAction::NoOp,
                 _ => ResourceAction::Update,
             };
-            o.sensitive |= was_sensitive;
             o.prior = value;
         }
         for (name, prior) in stored {
