@@ -148,6 +148,46 @@ expressions resolved on demand, and graph edges pass through them.
 | `configuration_aliases` | Parsed (ignored today, `src/hcl/parser.rs:193`). | `RequiredProvider`, `src/config/types.rs:134-137` |
 | YAML modules | Stay refused. `yaml_to_workspace` turns them into `ModuleRef`s (`src/config/yaml_converter.rs:25-40`), and only the generic refusal (`src/config/loader.rs:37-44`) stops them, so T10 keeps a YAML-only refusal when it lifts that one. | `src/config/loader.rs` |
 
+As built in T2 (where the design was unclear or wrong against the code, the safer reading):
+
+- **Strip markers** are applied when the template is parsed: a `~` trims the adjacent literal, which
+  is static, so the result is the same as applying it at evaluation. They trim all whitespace,
+  newlines included, as OpenTofu does (`tofu console`: `"a  \n\n  ${~ "x" ~}  \n\n b"` is `"axb"`;
+  hcl-rs's own evaluator stops at the first newline). So there is no `strip` flag: neither
+  `TemplatePart::Interpolation` nor the directives carry one, and T4's `eval_template` only evaluates
+  `TemplatePart::If { condition, then_parts, else_parts }` and `TemplatePart::For { key_var,
+  value_var, collection, body }`. Interpolation strip markers therefore work at the root from T2
+  on (a behaviour fix in the CHANGELOG); `TemplatePart::expressions()` lists a part's expressions
+  for the reference walkers, and `Expression::walk` visits every nested expression.
+- **`dynamic` blocks.** `Expression::DynamicBlocks { for_each, iterator, content }`, where `content`
+  is the `content` body as a map literal. A block name given only by one `dynamic` block has the
+  `DynamicBlocks` as its value; with several blocks of one name the value is a `Value::List` in
+  source order whose `dynamic` elements are `Value::Expr(DynamicBlocks)`, which T4 splices into the
+  list (a static block alone stays a map, as before). `dynamic "lifecycle"`, `"provisioner"` and
+  `"connection"` are refused, as in OpenTofu.
+- **`provider_meta`** is accepted and dropped: no `WorkspaceConfig.provider_meta` field, since nothing
+  would read it (section 12 never sends the values).
+- **`resolve_source(source, version, caller_dir, package_root: Option<&Path>)`**: T2 has no
+  manifest to pass, so the last parameter is the remote package root a local path may not leave
+  (always `None` until T8, tested directly). T8 adds the manifest. A `version` on a local source is
+  refused here, at load.
+- **`load_tree` and `load_workspace`** share one private loader: the module refusal comes before any
+  child is loaded, so the error a user gets for a modular configuration is unchanged whatever its
+  sources. The YAML-module refusal is in place already, also under the test switch and in
+  `load_tree`. The load-time refusals of section 8 are `refuse_unsupported` in
+  `src/config/loader.rs`, over the whole tree; `eval.rs` also refuses `DynamicBlocks`,
+  directives and `expand_last`, since map keys are parsed again at evaluation and never pass the
+  loader.
+- **Module calls** also refuse the arguments `lifecycle`, `_` and `locals` (reserved names; tf.json
+  gives blocks as attributes) and duplicate call names. A child's `root_dir` is the root's
+  (`path.root`); its `path.module` is `ModuleRef::dir`.
+- **`moved`/`removed` addresses** must parse as a managed resource (instance) or a module
+  (instance) with `config::address`; T6 checks the rest. `ignore_changes` paths are stored as
+  written (a legacy `a.0.b` as `a[0].b`) after checking that each is a name followed by names and
+  literal keys.
+- **Instance keys stay unescaped** (the question T1 left to T2): escaping would change state
+  addresses, which are T1's and T6's; T1's import refusal of keys holding `"` or `\` stands.
+
 ### 4.2 Evaluation (T3, T4)
 
 - **Variables of a child.** `var.x` evaluates the call's argument in the caller's scope, with the
@@ -699,13 +739,15 @@ plan are saved and checked. CLI cases run with `OXID_TEST_FAULT=allow-modules:lo
 - **T2 to T4, T5:** `ModuleRef` (`src/config/types.rs:197-205`) gains `count`, `for_each`
   (`Option<Expression>`), `dir: PathBuf` and `child: Option<Box<WorkspaceConfig>>`; its
   `variables` are the inputs. `WorkspaceConfig` gains `moved`, `removed`, `provider_meta` (parsed,
-  unused). `LifecycleConfig` gains `preconditions`, `postconditions` (`Vec<ValidationRule>`),
+  unused; as built, no `provider_meta` field). `LifecycleConfig` gains `preconditions`, `postconditions` (`Vec<ValidationRule>`),
   `replace_triggered_by: Vec<Expression>` (replacing the unused `Vec<String>`); `ignore_changes`
   stays `Vec<String>` and now holds paths as written (`scaling_config[0].desired_size`), which T6
   parses. `Expression::DynamicBlocks { for_each, iterator, content }`; `TemplatePart::{If, For}`
-  and a `strip` flag on interpolations; `Expression::FunctionCall` gains `expand_last: bool`. `load_tree(path)` loads the whole tree and `load_workspace` calls it (refusing modules until T10); children load through
+  and a `strip` flag on interpolations (as built: strip markers are applied at parse and there is
+  no flag, see 4.1); `Expression::FunctionCall` gains `expand_last: bool`. `load_tree(path)` loads the whole tree and `load_workspace` calls it (refusing modules until T10); children load through
   `resolve_source(source, version, caller_dir, manifest) -> Result<PathBuf>`, in `src/config/module_source.rs`, which T2 creates
-  for local paths and T8 extends.
+  for local paths and T8 extends (as built in T2, the last parameter is `package_root:
+  Option<&Path>`, see 4.1; T8 adds the manifest).
 - **T3 to T4:** `functions::call(name, &[Json], &FnEnv) -> Result<Json>` where `FnEnv` holds the
   plan timestamp, the phase (plan or apply) and a log of files read; `functions::is_function(name)`.
 - **T4 to T5, T6:** `ConfigScopes::new(root: &WorkspaceConfig)`, one configuration scope per
