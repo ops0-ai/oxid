@@ -82,6 +82,17 @@ resource "local_file" "f" {
   filename = "${path.module}/out.txt"
   content  = random_id.c[0].hex
 }
+provider "random" { alias = "two" }
+resource "random_pet" "aliased" { provider = random.two }
+# A sensitive variable in an attribute the provider schema marks sensitive too.
+resource "local_sensitive_file" "s" {
+  filename = "${path.module}/s.txt"
+  content  = var.secret
+}
+# Another resource's schema-sensitive attribute.
+resource "null_resource" "uses_pw" {
+  triggers = { pw = random_password.p.result }
+}
 output "hex" { value = random_id.c[0].hex }
 output "pw" {
   value     = random_password.p.result
@@ -182,7 +193,9 @@ fn plans_no_changes(tool: &str, project: &Path, tfstate: &[u8]) -> Option<String
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(d.join("main.tf"), CONFIG).unwrap();
-    std::fs::copy(project.join("out.txt"), d.join("out.txt")).unwrap();
+    for f in ["out.txt", "s.txt"] {
+        std::fs::copy(project.join(f), d.join(f)).unwrap();
+    }
     std::fs::write(d.join("terraform.tfstate"), tfstate).unwrap();
     plugin_dir(project, &d.join("plugins"));
     let run = |args: &[&str]| {
@@ -261,6 +274,15 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the file holds secrets");
     }
+    std::fs::write(&file, "kept").unwrap();
+    let out = fails(oxid_env(
+        d,
+        &["state", "export", "-out=exported.tfstate"],
+        env,
+    ));
+    assert!(out.contains("already exists"), "{out}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"kept", "never overwritten");
+    std::fs::write(&file, &exported).unwrap();
 
     // The v4 format, as Terraform writes it.
     let (rows_a, lineage) = rows(&db, "default");
@@ -309,6 +331,15 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
         serde_json::json!([]),
         "marks the provider schema gives are left out, as Terraform does"
     );
+    assert_eq!(
+        resource("random_pet")["provider"],
+        "provider[\"registry.terraform.io/hashicorp/random\"].two"
+    );
+    assert_eq!(
+        resource("local_sensitive_file")["instances"][0]["sensitive_attributes"],
+        serde_json::json!([[{"type": "get_attr", "value": "content"}]]),
+        "a schema-sensitive attribute the configuration marks too keeps its mark"
+    );
     let password = p["instances"][0]["attributes"]["result"].clone();
     assert_eq!(
         state["outputs"]["pw"],
@@ -333,7 +364,7 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
         rows.iter().map(|r| r.address.clone()).collect()
     };
     assert_eq!(addresses(&rows_b), addresses(&rows_a));
-    assert_eq!(rows_a.len(), 7);
+    assert_eq!(rows_a.len(), 10);
     for (a, b) in rows_a.iter().zip(&rows_b) {
         let at = &a.address;
         assert_eq!(b.resource_type, a.resource_type, "{at}");

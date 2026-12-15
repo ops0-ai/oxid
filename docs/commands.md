@@ -296,7 +296,9 @@ Two commands ignore the selected workspace: `oxid query` sees every workspace's 
 ### Moving back to Terraform or OpenTofu
 
 `oxid state export` writes the selected workspace's state as a Terraform state file (format
-version 4, as Terraform 1.0+ and OpenTofu read it) to stdout, or to a file with `-out=FILE`:
+version 4, read by Terraform 1.0 and later and by OpenTofu) to stdout, or to a file with
+`-out=FILE`. Terraform 1.5.7 and OpenTofu 1.11.5 plan no changes with it (checked by the tests),
+apart from the known limits below:
 
 ```bash
 oxid state export -out=terraform.tfstate   # in the configuration directory
@@ -304,7 +306,8 @@ terraform init                             # or: tofu init
 terraform plan                             # No changes.
 ```
 
-For a remote backend, push it after `init`: `terraform state push terraform.tfstate`. The file
+`-out` never replaces a file: if a `terraform.tfstate` from before oxid is still there, move it
+away first (or export to another name). For a remote backend, push it after `init`: `terraform state push terraform.tfstate`. The file
 carries the workspace's own lineage and serial, so pushing over a state of another lineage (the one
 oxid imported from, for instance) needs `-force`.
 
@@ -318,12 +321,14 @@ What it writes: resources with their provider (`provider["registry.terraform.io/
 alias included), `count` and `for_each` keys, schema version, attributes, provider private data,
 and `"status": "tainted"` for tainted objects (Terraform replaces them, as oxid would); root
 outputs with their type. `sensitive_attributes` holds the marks the configuration gives (a
-sensitive variable, or a value read from another resource's sensitive attribute): attributes the
-provider schema marks sensitive are left out, as Terraform saves them (Terraform 1.5 otherwise plans
-an update that only changes which attributes are sensitive). That needs each provider's schema, read
-from the providers `oxid init` installed (a missing one is downloaded); if one cannot be loaded, its resources keep every mark,
-with a warning. `import tfstate` of an exported file therefore stores fewer marks; the next `apply`
-adds the schema's back.
+sensitive variable, or a value read from another resource's sensitive attribute), worked out from
+the configuration as `plan` does, without those the resource's own provider schema gives: that is
+what Terraform saves, and Terraform 1.5 otherwise plans an update that only changes which
+attributes are sensitive. Run it where the configuration is (`-c`), with the providers `oxid init`
+installed (the locked versions; a provider not installed is downloaded). If the configuration
+cannot be loaded, the stored marks less the schema's are written; if a provider's schema cannot be
+loaded, its resources keep their stored marks; either way with a warning. `import tfstate` of an
+exported file therefore stores fewer marks; the next `apply` adds the schema's back.
 
 It refuses, writing nothing:
 
@@ -338,5 +343,6 @@ dependencies from the configuration and writes them at its next apply; until the
 removed from the configuration is destroyed without ordering against what depended on it). Output
 types are not stored either: a list or map output is written as the tuple or object type an
 expression (`[a, b]`, `{ k = v }`, `for`, splats) gives, so an output that is a list, set or map
-attribute of a resource is planned as an output change, which `terraform apply` resolves without
-touching infrastructure.
+attribute of a resource is planned as an output change (`plan -detailed-exitcode` exits 2 while
+printing "No changes."), which `terraform apply` resolves without touching infrastructure. Export
+names every list or map output in a warning.

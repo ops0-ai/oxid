@@ -245,6 +245,28 @@ impl<'a> Marks<'a> {
         if let Some(m) = self.memo.get(&memo_key) {
             return m.clone();
         }
+        let m = self.own(base, key, true);
+        self.memo.insert(memo_key, m.clone());
+        m
+    }
+
+    /// The marks of an instance its configuration gives (references to sensitive values,
+    /// other resources' schema-sensitive attributes included) without those its own schema
+    /// gives: what Terraform 1.5 saves in state. `None` when it is not configured.
+    pub fn config_of(&mut self, base: &str, key: Option<&str>) -> Option<Vec<String>> {
+        self.configs.get(base)?;
+        let mut out = Vec::new();
+        if let M::Obj(attrs) = self.own(base, key, false) {
+            for (k, m) in attrs {
+                m.paths(&k, &mut out);
+            }
+        }
+        out.sort();
+        Some(out)
+    }
+
+    /// An instance's marks, with its schema-sensitive attributes or without.
+    fn own(&mut self, base: &str, key: Option<&str>, with_schema: bool) -> M {
         let Some(config) = self.configs.get(base).copied() else {
             return M::Clean;
         };
@@ -266,13 +288,13 @@ impl<'a> Marks<'a> {
             for (k, e) in &config.attributes {
                 attrs.insert(k.clone(), s.mark(e));
             }
-            for k in s.schema.get(base).into_iter().flatten() {
+            let schema = s.schema.get(base).filter(|_| with_schema);
+            for k in schema.into_iter().flatten() {
                 attrs.insert(k.clone(), M::Whole);
             }
             M::obj(attrs)
         });
         self.visiting.remove(base);
-        self.memo.insert(memo_key, m.clone());
         m
     }
 

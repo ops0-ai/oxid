@@ -659,14 +659,13 @@ impl TfState {
     /// Refuses, naming every row, what it cannot write faithfully: a row in a module, in a
     /// status other than created or tainted, without a provider or a recorded schema version.
     /// Sensitive values are written in plain text (as in Terraform state); an output that
-    /// could not be decrypted is refused. `schema_marks` holds, by address, the attributes
-    /// the provider schema marks sensitive: their marks are left out, as Terraform saves only
-    /// those the configuration gives (a row without an entry keeps them all).
+    /// could not be decrypted is refused. `marks` holds, by address, the sensitive marks to
+    /// write instead of the stored ones (Terraform saves only those the configuration gives).
     pub(crate) fn export(
         workspace: &Workspace,
         resources: &[ResourceState],
         outputs: &[OutputValue],
-        schema_marks: &std::collections::HashMap<String, Vec<String>>,
+        marks: &std::collections::HashMap<String, Vec<String>>,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         use base64::Engine;
@@ -724,15 +723,10 @@ impl TfState {
                 deposed: None,
                 schema_version: Some(schema_version),
                 attributes,
-                sensitive_attributes: r
-                    .sensitive_attrs
+                sensitive_attributes: marks
+                    .get(&r.address)
+                    .unwrap_or(&r.sensitive_attrs)
                     .iter()
-                    .filter(|m| {
-                        let top = m.split('[').next().unwrap_or(m);
-                        !schema_marks
-                            .get(&r.address)
-                            .is_some_and(|keys| keys.iter().any(|k| k == top))
-                    })
                     .map(|m| mark_path(m))
                     .collect(),
                 private: (!r.private.is_empty())

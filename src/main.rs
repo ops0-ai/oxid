@@ -2382,41 +2382,118 @@ async fn export_tfstate(
     })
     .await?;
 
-    // Terraform (1.5 at least) saves only the marks the configuration gives, and plans an
-    // update when the saved ones differ: leave out the attributes the schema marks.
+    // Terraform saves only the marks the configuration gives, and (1.5 at least) plans an
+    // update when the saved ones differ. They are worked out from the configuration as plan
+    // does, which needs each provider's schema-sensitive attributes; without the
+    // configuration, the stored marks less those the schema gives.
+    let config = load_selected_workspace(cli).and_then(|w| {
+        let vars = executor::engine::build_variable_defaults(&w)?;
+        Ok((w, vars))
+    });
+    let warn = |what: String| {
+        eprintln!(
+            "{} {what}: Terraform may plan an in-place update that changes only which \
+             attributes are sensitive",
+            "warning:".yellow().bold()
+        )
+    };
+    if let Err(ref e) = config {
+        warn(format!(
+            "cannot load the configuration ({e:#}), so sensitive marks are the stored ones \
+             less those the provider schema gives"
+        ));
+    }
+    // (base address, provider instance, type, data source) of what may be marked.
+    let base =
+        |mode: &str, ty: &str, name: &str| state::models::tfstate_address(mode, ty, name, None);
+    let mut wanted: Vec<(String, String, String, bool)> = resources
+        .iter()
+        .map(|r| {
+            let b = base(&r.resource_mode, &r.resource_type, &r.resource_name);
+            let instance = state::models::provider_instance(&r.provider_source);
+            let data = r.resource_mode == "data";
+            (b, instance, r.resource_type.clone(), data)
+        })
+        .collect();
+    if let Ok((ref w, _)) = config {
+        let provider_map = executor::engine::build_provider_map(w);
+        let configured = w.resources.iter().map(|r| (r, false));
+        for (r, data) in configured.chain(w.data_sources.iter().map(|d| (d, true))) {
+            let mode = if data { "data" } else { "managed" };
+            let source = dag::resource_graph::resolve_provider_source(r, &provider_map);
+            let b = base(mode, &r.resource_type, &r.name);
+            wanted.push((b, source, r.resource_type.clone(), data));
+        }
+    }
     let pm = provider_manager(&cli.working_dir);
     let mut schemas = std::collections::HashMap::new();
-    let mut schema_marks = std::collections::HashMap::new();
-    for r in &resources {
-        let instance = state::models::provider_instance(&r.provider_source);
+    let mut schema_keys: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (b, instance, ty, data) in wanted {
         let source = provider::manager::split_instance(&instance).0.to_string();
-        if source.is_empty() {
-            continue; // refused by the export
+        if source.is_empty() || schema_keys.contains_key(&b) {
+            continue; // no provider: refused by the export
         }
         if !schemas.contains_key(&source) {
             let loaded = pm.load_schema(&source, ">= 0.0.0").await;
             if let Err(ref e) = loaded {
-                eprintln!(
-                    "{} cannot load the schema of provider {source} ({e:#}): its resources keep \
-                     every sensitive mark, so Terraform may plan an in-place update for them \
-                     that changes only which attributes are sensitive",
-                    "warning:".yellow().bold()
-                );
+                warn(format!(
+                    "cannot load the schema of provider {source} ({e:#})"
+                ));
             }
             schemas.insert(source.clone(), loaded.ok());
         }
-        let schema = schemas[&source]
-            .as_ref()
-            .and_then(|s| match r.resource_mode.as_str() {
-                "data" => s.data_source(&r.resource_type),
-                _ => s.resource(&r.resource_type),
-            });
+        let schema = schemas[&source].as_ref().and_then(|s| match data {
+            true => s.data_source(&ty),
+            false => s.resource(&ty),
+        });
         if let Some(schema) = schema {
-            let keys = executor::engine::schema_sensitive_keys(&schema);
-            schema_marks.insert(r.address.clone(), keys);
+            schema_keys.insert(b, executor::engine::schema_sensitive_keys(&schema));
         }
     }
-    let tfstate = state::models::TfState::export(&ws, &resources, &outputs, &schema_marks)?;
+    let mut from_config = config.as_ref().ok().map(|(w, vars)| {
+        let empty = dag::resource_graph::statically_empty(w, vars);
+        executor::marks::Marks::new(w, schema_keys.clone(), vars, &empty)
+    });
+    let mut marks = std::collections::HashMap::new();
+    for r in &resources {
+        let b = base(&r.resource_mode, &r.resource_type, &r.resource_name);
+        // A for_each key (`name["k"]`); a count index does not change the marks.
+        let key = r
+            .index_key
+            .as_deref()
+            .filter(|_| r.address.ends_with("\"]"));
+        let configured = from_config.as_mut().and_then(|m| m.config_of(&b, key));
+        let keys = schema_keys.get(&b);
+        let written = configured.unwrap_or_else(|| {
+            let schema_marked = |m: &String| {
+                let top = m.split('[').next().unwrap_or(m);
+                keys.is_some_and(|keys| keys.iter().any(|k| k == top))
+            };
+            let stored = r.sensitive_attrs.iter();
+            stored.filter(|m| !schema_marked(m)).cloned().collect()
+        });
+        marks.insert(r.address.clone(), written);
+    }
+    let tfstate = state::models::TfState::export(&ws, &resources, &outputs, &marks)?;
+
+    // shortcut: output types are not stored (see `cty_type`); store them to drop the warning.
+    let structured: Vec<&str> = outputs
+        .iter()
+        .filter(|o| {
+            let value = serde_json::from_str::<serde_json::Value>(&o.output_value);
+            value.is_ok_and(|v| v.is_array() || v.is_object())
+        })
+        .map(|o| o.output_name.as_str())
+        .collect();
+    if !structured.is_empty() {
+        eprintln!(
+            "{} output(s) {} are written as a tuple or object type (oxid does not store output \
+             types): if one is a list, set or map in the configuration, Terraform plans an \
+             output change for it (applying it changes no infrastructure)",
+            "warning:".yellow().bold(),
+            structured.join(", ")
+        );
+    }
     let mut json = serde_json::to_vec_pretty(&tfstate)?;
     json.push(b'\n');
     Ok(json)
@@ -2573,6 +2650,12 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         StateCommands::Recover { file } => recover_unsaved(cli, &*backend, file).await?,
 
         StateCommands::Export { out_file } => {
+            // Never over a file: it may be the Terraform state oxid imported from.
+            if let Some(path) = out_file.as_deref() {
+                if std::fs::symlink_metadata(path).is_ok() {
+                    bail!("{path} already exists: remove it or export to another file. Nothing was written.");
+                }
+            }
             let json = export_tfstate(cli, &*backend, &ws).await?;
             match out_file {
                 Some(path) => {
