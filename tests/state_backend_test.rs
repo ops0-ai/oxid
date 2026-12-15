@@ -1591,10 +1591,15 @@ fn postgres_tls_is_verified_by_default() {
         assert_eq!(mode(url, true), ("Prefer".into(), false), "{url}");
     }
     let weak = "postgres://u:p@db.example.com/oxid?sslmode=require";
+    // Warned about whether or not an encryption key is in use, naming where the mode came from.
     assert_eq!(mode(weak, true), ("Require".into(), true));
-    assert_eq!(mode(weak, false), ("Require".into(), false));
-    let (_, warning) = connect_options(weak, true).unwrap();
-    assert!(!warning.unwrap().contains(":p@"), "password shown");
+    assert_eq!(mode(weak, false), ("Require".into(), true));
+    let warning = connect_options(weak, true).unwrap().1.unwrap();
+    assert!(!warning.contains(":p@"), "password shown");
+    assert!(warning.contains("set by the URL"), "{warning}");
+    assert!(warning.contains("OXID_STATE_ENCRYPTION_KEY"), "{warning}");
+    let warning = connect_options(weak, false).unwrap().1.unwrap();
+    assert!(!warning.contains("OXID_STATE_ENCRYPTION_KEY"), "{warning}");
     let full = "postgres://u:p@db.example.com/oxid?sslmode=verify-full";
     assert_eq!(mode(full, true), ("VerifyFull".into(), false));
     let local_disable = "postgres://u:p@localhost/oxid?sslmode=disable";
@@ -1768,6 +1773,18 @@ mod pg {
         assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
         b.setup_query_role(None).await.unwrap();
         assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
+        // So is a raw grant on another schema's oxid tables (another state in this database).
+        let other = TestSchema::new().unwrap();
+        other.backend().await;
+        let grant = format!(
+            "GRANT USAGE ON SCHEMA {o} TO {r}; GRANT SELECT ON {o}.resources TO {r}",
+            o = other.name,
+            r = b.query_role()
+        );
+        sqlx::raw_sql(&grant).execute(&raw).await.unwrap();
+        let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
+        assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
+        other.drop().await;
         t.drop().await;
     }
 

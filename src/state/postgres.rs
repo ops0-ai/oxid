@@ -131,8 +131,8 @@ const TLS_HINT: &str = " (TLS is verified: sslmode=verify-full unless the URL se
 /// socket) gets `verify-full`: TLS required, the certificate checked against the Mozilla roots
 /// plus any `sslrootcert`, and the host name checked. A local server keeps sqlx's `prefer`
 /// (TLS if offered, unverified). The second value is a warning to show when a chosen mode
-/// weaker than `verify-full` is used for a non-local server while `key_in_use`
-/// (`OXID_STATE_ENCRYPTION_KEY` is sent over the connection).
+/// weaker than `verify-full` is used for a non-local server (naming
+/// `OXID_STATE_ENCRYPTION_KEY` when `key_in_use`: it is sent over the connection).
 pub fn connect_options(url: &str, key_in_use: bool) -> Result<(PgConnectOptions, Option<String>)> {
     use std::str::FromStr;
     let options = PgConnectOptions::from_str(url)
@@ -160,14 +160,21 @@ pub fn connect_options(url: &str, key_in_use: bool) -> Result<(PgConnectOptions,
         return Ok((options.ssl_mode(PgSslMode::VerifyFull), None));
     }
     let weak = !matches!(options.get_ssl_mode(), PgSslMode::VerifyFull);
-    let warning = (weak && key_in_use).then(|| {
+    let warning = weak.then(|| {
         format!(
-            "WARNING: the PostgreSQL connection to {} does not fully verify the server ({:?}), and \
-             {ENCRYPTION_KEY_ENV} is sent over it: anyone on the network path can read the key \
-             and the whole state. Use sslmode=verify-full (with sslrootcert=<CA bundle> if a \
-             private CA signs the server's certificate).",
+            "WARNING: the PostgreSQL connection to {} does not fully verify the server \
+             (sslmode {:?}, set by {}): anyone on the network path can read{} the state. Use \
+             sslmode=verify-full (with sslrootcert=<CA bundle> if a private CA signs the \
+             server's certificate).",
             redact_url(url),
-            options.get_ssl_mode()
+            options.get_ssl_mode(),
+            // sqlx takes the URL's sslmode over PGSSLMODE.
+            if in_url { "the URL" } else { "PGSSLMODE" },
+            if key_in_use {
+                format!(" {ENCRYPTION_KEY_ENV} and")
+            } else {
+                String::new()
+            }
         )
     });
     Ok((options, warning))
@@ -1791,9 +1798,14 @@ impl StateBackend for PostgresBackend {
         // run SQL text (the session user stays oxid's), so results are discarded when it
         // did. Never oxid's own user: it can read other schemas and the server catalogs.
         let mut conn = match &self.query_url {
-            Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect_with(
-                &connect_options(&with_search_path(url, &self.schema), false)?.0,
-            )
+            Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect_with(&{
+                let (options, warning) =
+                    connect_options(&with_search_path(url, &self.schema), false)?;
+                if let Some(warning) = warning {
+                    eprintln!("{}", warning.red().bold());
+                }
+                options
+            })
             .await
             .with_context(|| {
                 format!(
@@ -1858,18 +1870,20 @@ impl StateBackend for PostgresBackend {
                     })?;
             }
             // Queries read the redacted views under the tables' names. A role that can still
-            // read a table (set up by an earlier version) would see secrets: refused.
+            // read an oxid table, in this schema or any other holding oxid's tables (set up by
+            // an earlier version), would see secrets: refused.
             let views = query_view_schema(&self.schema)?;
             let ready: bool = sqlx::query_scalar(
                 "SELECT to_regnamespace($1) IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = $2 AND c.relname::text = ANY($3)
+                        WHERE c.relname::text = ANY($2) AND n.nspname NOT LIKE '%\\_redacted'
+                          AND EXISTS (SELECT 1 FROM pg_class h WHERE h.relnamespace = n.oid
+                              AND h.relname = 'resource_history' AND h.relkind = 'r')
                           AND has_any_column_privilege(c.oid, 'SELECT'))
                     AND set_config('search_path', $1, true) IS NOT NULL",
             )
             .bind(&views)
-            .bind(&self.schema)
             .bind(oxid_tables())
             .fetch_one(&mut *tx)
             .await
