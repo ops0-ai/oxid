@@ -1,3 +1,5 @@
 
 # Use bd merge for beads JSONL files
 .beads/issues.jsonl merge=beads
+# Function corpus inputs are read byte for byte (file(), filesha256(), ...)
+tests/fixtures/functions/files/** -text

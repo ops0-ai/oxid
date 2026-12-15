@@ -1,0 +1,17 @@
+# Configuration the function corpus is evaluated in, by `tofu console` (scripts/gen-function-corpus.py)
+# and by oxid (tests/functions_test.rs). Paths in the cases are relative to this directory.
+
+# Unknown until apply: `terraform_data.u.output`.
+resource "terraform_data" "u" {
+  input = "x"
+}
+
+variable "s" {
+  default   = "secret"
+  sensitive = true
+}
+
+variable "sl" {
+  default   = ["a", "b"]
+  sensitive = true
+}
