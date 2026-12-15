@@ -1864,7 +1864,7 @@ impl StateBackend for PostgresBackend {
                 "SELECT to_regnamespace($1) IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = $2 AND c.relname = ANY($3)
+                        WHERE n.nspname = $2 AND c.relname::text = ANY($3)
                           AND has_any_column_privilege(c.oid, 'SELECT'))
                     AND set_config('search_path', $1, true) IS NOT NULL",
             )
