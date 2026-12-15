@@ -332,13 +332,17 @@ fn a_failed_lock_renewal_stops_the_run() {
     ] {
         let dir = project(&format!(
             r#"{PROVIDERS}
-resource "time_sleep" "slow" {{ create_duration = "6s" }}
+resource "time_sleep" "slow" {{ create_duration = "10s" }}
 resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
 "#
         ));
         ok(oxid(dir.path(), &["init"]));
-        // Renewed every 2s: the first renewal fails while time_sleep.slow is in flight.
-        let env = [("OXID_TEST_LOCK_TTL_SECS", "8"), ("OXID_TEST_FAULT", fault)];
+        // Renewed every 4s: the first renewal fails (the run stops ~8s in) while time_sleep.slow
+        // is in flight; the 16s lease outlives its save.
+        let env = [
+            ("OXID_TEST_LOCK_TTL_SECS", "16"),
+            ("OXID_TEST_FAULT", fault),
+        ];
         let out = fails(oxid_env(dir.path(), &["apply", "--auto-approve"], &env));
         assert!(
             out.contains("could not be renewed") && out.contains(says),

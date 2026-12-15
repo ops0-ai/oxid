@@ -1783,7 +1783,7 @@ async fn store_outputs(
     plan: &executor::engine::PlanSummary,
 ) -> Result<()> {
     if executor::test_fault("pause-before-outputs", "run") {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
     let changes = &plan.changes;
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
