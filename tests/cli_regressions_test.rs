@@ -1238,6 +1238,53 @@ resource "local_sensitive_file" "f" {
     assert!(plan.contains("No changes"), "{plan}");
 }
 
+/// A plain value copied into a schema-sensitive attribute stays plain at its source, in
+/// other values containing it and in an output of the source: sensitivity flows from a
+/// sensitive source through references, never back by matching equal values. The output
+/// needs no `sensitive = true` and is stored as a plain output (on PostgreSQL a sensitive
+/// one fails apply without an encryption key).
+#[test]
+fn values_copied_into_sensitive_attributes_stay_plain_elsewhere() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "null_resource" "b" {{ triggers = {{ name = "oxid-q2-plain-name" }} }}
+resource "local_sensitive_file" "p" {{
+  content  = null_resource.b.triggers.name
+  filename = "${{path.module}}/oxid-q2-plain-name.txt"
+}}
+output "bucket" {{ value = null_resource.b.triggers.name }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains(r#""name" = "oxid-q2-plain-name""#),
+        "source masked: {plan}"
+    );
+    assert!(
+        plan.contains("/oxid-q2-plain-name.txt"),
+        "value containing it masked: {plan}"
+    );
+    assert!(
+        plan.contains(r#"bucket = "oxid-q2-plain-name""#),
+        "output masked: {plan}"
+    );
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        apply.contains(r#"bucket = "oxid-q2-plain-name""#),
+        "{apply}"
+    );
+    let rows = query(
+        dir.path(),
+        "SELECT sensitive FROM resource_outputs WHERE output_name = 'bucket'",
+    );
+    assert_eq!(rows[0]["sensitive"], serde_json::json!(0), "{rows:?}");
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.b"]));
+    assert!(shown.contains("oxid-q2-plain-name"), "{shown}");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+}
+
 /// A sensitive value not known until apply (a new random_password) does not mask the other
 /// unknown values, and a stored mark on an `id` does not hide values containing that id.
 #[test]

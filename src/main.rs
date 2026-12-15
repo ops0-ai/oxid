@@ -1975,8 +1975,8 @@ async fn store_outputs(
     workspace_id: &str,
     // Data sources are not persisted; their states from this run
     data_states: &[(String, serde_json::Value)],
-    // The plan: which attributes are shown masked, and which outputs it covers (a targeted
-    // plan leaves out those depending on something untargeted, as in OpenTofu)
+    // The plan: which outputs it covers (a targeted plan leaves out those depending on
+    // something untargeted, as in OpenTofu)
     plan: &executor::engine::PlanSummary,
     // The lock holder outputs are fenced on (see `StateBackend::set_output`); none without locks
     fence: Option<&str>,
@@ -1984,7 +1984,6 @@ async fn store_outputs(
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
-    let changes = &plan.changes;
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());
     let resources = backend
@@ -2003,15 +2002,6 @@ async fn store_outputs(
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    // Values no output may show: sensitive variables, and provider-sensitive attributes as now
-    // in state.
-    let mut secrets = executor::engine::sensitive_values(workspace, &var_defaults);
-    for c in changes {
-        if let Some(state) = resource_states.get(&c.address) {
-            executor::engine::masked_strings(&c.schema_sensitive, &state, &mut secrets);
-        }
-    }
-    let secrets = executor::engine::Secrets::new(&secrets)?;
     let (graph, _) = dag::resource_graph::build_resource_dag(
         workspace,
         &executor::engine::build_provider_map(workspace),
@@ -2056,8 +2046,8 @@ async fn store_outputs(
                 output.name
             );
         }
-        // An output showing a sensitive variable is treated as sensitive (shown masked, stored encrypted).
-        let sensitive = output.sensitive || executor::engine::reveals(&value, &secrets);
+        // Sensitive only as declared (the plan refused an undeclared reference to a secret).
+        let sensitive = output.sensitive;
         let display = if sensitive {
             "<sensitive>".to_string()
         } else {
@@ -2588,20 +2578,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Show { address } => {
-            let mut resource = backend
+            let resource = backend
                 .get_resource(&ws.id, address)
                 .await?
                 .context(format!("Resource '{}' not found in state.", address))?;
-            // Attributes showing a sensitive value of any resource are masked too, as in plans.
-            let hidden = state_secrets(&*backend, &ws.id).await?;
-            if let Ok(serde_json::Value::Object(attrs)) =
-                serde_json::from_str(&resource.attributes_json)
-            {
-                for (key, value) in attrs {
-                    let marks = &mut resource.sensitive_attrs;
-                    executor::engine::revealing(&value, &key, &hidden, marks);
-                }
-            }
             output::formatter::print_resource_detail(&resource);
         }
 
@@ -3823,15 +3803,14 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     let more = entries.len() > limit;
     entries.truncate(limit);
 
-    // Sensitive values are masked as `state show` masks them: by the resource's marks, and
-    // wherever a value of any resource's sensitive attribute shows. (Rows written from 0.5.0
-    // on are stored masked, so this also covers resources no longer in state.)
-    let marks = backend
-        .get_resource(&ws.id, address)
-        .await?
-        .map(|r| r.sensitive_attrs)
-        .unwrap_or_default();
-    let secrets = state_secrets(&*backend, &ws.id).await?;
+    // Sensitive values are masked as `state show` masks them: by the resource's marks. Rows
+    // written from 0.5.0 on are stored masked; for older rows of a resource no longer in
+    // state (no marks left) a value of any resource's sensitive attribute is masked where it
+    // shows, as a safety net that only hides text.
+    let (marks, secrets) = match backend.get_resource(&ws.id, address).await? {
+        Some(r) => (r.sensitive_attrs, executor::engine::Secrets::new(&[])?),
+        None => (Vec::new(), state_secrets(&*backend, &ws.id).await?),
+    };
     for entry in &mut entries {
         if let Some(attrs) = entry
             .attributes_json
@@ -4552,7 +4531,8 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .await;
 
         let mut refreshed = 0;
-        let secrets = state_secrets(&*backend, &ws.id).await?;
+        // Masked by marks only: an equal value elsewhere is no reference to a secret.
+        let secrets = executor::engine::Secrets::new(&[])?;
         for (resource, read) in reads {
             match read {
                 Ok((stored_state, Some(cloud_state), schema_marks)) => {

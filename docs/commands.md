@@ -325,8 +325,7 @@ copy of it, as a secret.
 What it writes: resources with their provider (`provider["registry.terraform.io/hashicorp/aws"]`,
 alias included), `count` and `for_each` keys, schema version, attributes, provider private data,
 and `"status": "tainted"` for tainted objects (Terraform replaces them, as oxid would); root
-outputs with their type, sensitive as the configuration declares them (oxid also hides an output
-whose value shows a secret; Terraform does not). `sensitive_attributes` holds the marks the
+outputs with their type, sensitive as the configuration declares them. `sensitive_attributes` holds the marks the
 configuration gives (a sensitive variable, or a value read from another resource's sensitive
 attribute), worked out from the configuration as `plan` does, without those the resource's own
 provider schema gives: that is what Terraform saves, and Terraform 1.5 otherwise plans an update

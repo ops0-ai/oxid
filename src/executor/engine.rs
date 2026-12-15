@@ -608,20 +608,11 @@ impl ResourceEngine {
                 .map(schema_sensitive_keys)
                 .unwrap_or_default();
         }
-        // Values masked wherever they show (a display safety net: it never plans an update or
-        // saves a mark): sensitive variables, provider-sensitive attributes, and what a
-        // removed resource's stored marks masked (the variable it showed may be gone too).
-        let mut hidden = secrets;
-        for c in &changes {
-            for state in [&c.planned_state, &c.prior_state].into_iter().flatten() {
-                masked_strings(&c.schema_sensitive, state, &mut hidden);
-            }
-        }
-        for row in &orphans {
-            let stored = &planner.prior_states[&row.address];
-            masked_strings(&stored.sensitive_attrs, &stored.state, &mut hidden);
-        }
-        let hidden = Secrets::new(&hidden)?;
+        // Sensitive variables' values are masked wherever they show in resource attributes (a
+        // display safety net: it never marks an output, plans an update or saves a mark).
+        // Values of schema-sensitive attributes are not: such an attribute can hold a plain
+        // value copied in (an SSM parameter's value), and marks never flow back to its source.
+        let hidden = Secrets::new(&secrets)?;
         for change in &mut changes {
             let stored = planner.prior_states.get(&change.address);
             // The marks apply saves: from the configuration and schemas (orphans have none).
@@ -675,11 +666,8 @@ impl ResourceEngine {
             keys.dedup();
             change.sensitive_attrs = keys;
         }
-        for o in &mut outputs {
-            if o.value.as_ref().is_some_and(|v| reveals(v, &hidden)) {
-                o.sensitive = true;
-            }
-        }
+        // An output is sensitive only as declared: referencing a marked value without
+        // `sensitive = true` failed above, and an equal value elsewhere is no reference.
         // Against the stored outputs: unchanged ones are no-ops, unconfigured ones removed.
         let mut stored: std::collections::BTreeMap<String, _> = stored_outputs?
             .into_iter()
@@ -701,7 +689,7 @@ impl ResourceEngine {
                 (v, false) if v == &o.value && was_sensitive == o.sensitive => ResourceAction::NoOp,
                 _ => ResourceAction::Update,
             };
-            o.sensitive |= was_sensitive || value.as_ref().is_some_and(|v| reveals(v, &hidden));
+            o.sensitive |= was_sensitive;
             o.prior = value;
         }
         for (name, prior) in stored {
@@ -718,8 +706,7 @@ impl ResourceEngine {
                     action: ResourceAction::Delete,
                     value_known: true,
                     value: None,
-                    sensitive: prior.sensitive
-                        || value.as_ref().is_some_and(|v| reveals(v, &hidden)),
+                    sensitive: prior.sensitive,
                     prior: value,
                 });
             }
