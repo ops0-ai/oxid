@@ -185,6 +185,16 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   (instance) with `config::address`; T6 checks the rest. `ignore_changes` paths are stored as
   written (a legacy `a.0.b` as `a[0].b`) after checking that each is a name followed by names and
   literal keys.
+- **An argument and a block of one name** in one body are refused (OpenTofu refuses them in native
+  syntax): otherwise one replaced the other silently. In tf.json, where static blocks are
+  arguments, this refuses `"ingress": [...]` beside `"dynamic": {"ingress": ...}`, which OpenTofu
+  accepts with the schema; write them all under `dynamic` (T4 may lift it with the schema). A
+  second `lifecycle` block is refused, since it replaced the first and its conditions.
+- **Left for T4** when it lifts the refusals: `check_static` (`src/executor/eval.rs`) walks only
+  interpolations, and plan JSON's reference collectors in `src/executor/engine.rs`
+  (`expr_to_config_json`, `collect_expr_refs`, T6's) skip directives and `DynamicBlocks`. Map keys
+  and reference index strings (`a[f(l...)]`) are parsed again at evaluation, so the loader never
+  sees them; `eval_expr` and `eval_template` refuse them there.
 - **Instance keys stay unescaped** (the question T1 left to T2): escaping would change state
   addresses, which are T1's and T6's; T1's import refusal of keys holding `"` or `\` stands.
 
