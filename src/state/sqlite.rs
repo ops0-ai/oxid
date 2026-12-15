@@ -65,6 +65,18 @@ impl SqliteBackend {
         let now = now_dt.to_rfc3339();
         let expires_at = lock_expiry(now_dt, ttl_secs).map(|t| t.to_rfc3339());
 
+        // Test hook (debug builds): the first acquisition finds the database locked by
+        // another process for longer than the busy timeout.
+        static BUSY_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if crate::executor::test_fault("busy-once", "locks")
+            && !BUSY_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("database is locked".into()),
+            )
+            .into());
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -1203,6 +1215,18 @@ impl StateBackend for SqliteBackend {
 }
 
 // ─── Helper functions ───────────────────────────────────────────────────────
+
+/// Whether `e` is SQLite's "database is locked": another process held the write lock past the
+/// busy timeout. Worth retrying, as a lock another run holds is.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    })
+}
 
 fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
     let mut batch = rusqlite::Batch::new(conn, sql);

@@ -562,3 +562,27 @@ fn outputs_are_stored_under_the_runs_locks() {
     assert_eq!(query(dir.path(), "SELECT 1 FROM resource_outputs").len(), 1);
     assert!(query(dir.path(), "SELECT 1 FROM resource_locks").is_empty());
 }
+
+/// SQLite "database is locked" (another process writing past the busy timeout) while taking
+/// locks is retried within `-lock-timeout`, like a lock another run holds (before, the command
+/// failed at once). The hook makes the first attempt find the database locked.
+#[test]
+fn a_busy_sqlite_database_is_retried_within_the_lock_timeout() {
+    let dir = project("");
+    ok(oxid(dir.path(), &["init"]));
+    let busy = [("OXID_TEST_FAULT", "busy-once:locks")];
+    let clear = |timeout: &str| {
+        oxid_env(
+            dir.path(),
+            &["state", "pending", "clear", "null_resource.x", timeout],
+            &busy,
+        )
+    };
+    let out = fails(clear("-lock-timeout=0s"));
+    assert!(
+        out.contains("stayed locked by another oxid process") && out.contains("database is locked"),
+        "{out}"
+    );
+    let out = ok(clear("-lock-timeout=10s"));
+    assert!(out.contains("nothing to clear"), "{out}");
+}

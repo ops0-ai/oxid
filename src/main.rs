@@ -1692,6 +1692,19 @@ async fn acquire_run_locks(
             Ok(locks) => return Ok(locks),
             Err(e) => e,
         };
+        let waited = started.elapsed();
+        // SQLite busy with another process's write: retried like a held lock.
+        if state::sqlite::is_busy(&e) {
+            if waited >= timeout {
+                return Err(e.context(
+                    "Error acquiring the state lock: the state database stayed locked by another \
+                     oxid process (retry with -lock-timeout=<duration>)",
+                ));
+            }
+            tokio::time::sleep(delay.min(timeout - waited)).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(16));
+            continue;
+        }
         let Some(
             held @ state::error::StateError::LockHeld {
                 address, holder, ..
@@ -1704,7 +1717,6 @@ async fn acquire_run_locks(
             reap_dead_runs(backend, workspace_id).await?;
             continue;
         }
-        let waited = started.elapsed();
         if waited >= timeout {
             let after = match timeout.is_zero() {
                 true => String::new(),
