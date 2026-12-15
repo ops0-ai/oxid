@@ -599,7 +599,7 @@ fn evaluate_for_each(
 fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig, ctx: &EvalContext) -> bool {
     let is_set = |e: &Expression| is_set_expr(e, workspace, ctx);
     match expr {
-        Expression::FunctionCall { name, args } => match name.as_str() {
+        Expression::FunctionCall { name, args, .. } => match name.as_str() {
             "toset" | "setunion" | "setintersection" | "setsubtract" | "setproduct" => true,
             "try" => args
                 .iter()
@@ -753,16 +753,11 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
             }
         }
         Expression::Template(parts) => {
-            for part in parts {
-                match part {
-                    crate::config::types::TemplatePart::Interpolation(e) => {
-                        collect_references(e, refs);
-                    }
-                    crate::config::types::TemplatePart::Directive(e) => {
-                        collect_references(e, refs);
-                    }
-                    crate::config::types::TemplatePart::Literal(_) => {}
-                }
+            for e in parts
+                .iter()
+                .flat_map(crate::config::types::TemplatePart::expressions)
+            {
+                collect_references(e, refs);
             }
         }
         Expression::Index { collection, key } => {
@@ -782,6 +777,12 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
         Expression::Splat { source, each } => {
             collect_references(source, refs);
             collect_references(each, refs);
+        }
+        Expression::DynamicBlocks {
+            for_each, content, ..
+        } => {
+            collect_references(for_each, refs);
+            collect_references(content, refs);
         }
     }
 }

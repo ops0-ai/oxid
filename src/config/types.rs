@@ -75,8 +75,11 @@ pub struct WorkspaceConfig {
     pub variables: Vec<VariableConfig>,
     pub outputs: Vec<OutputConfig>,
     pub locals: HashMap<String, Expression>,
+    pub moved: Vec<MovedBlock>,
+    pub removed: Vec<RemovedBlock>,
     pub terraform_settings: Option<TerraformSettings>,
-    /// The configuration directory (`-c`), the value of `path.root` and `path.module`.
+    /// The configuration directory (`-c`), the value of `path.root` and, in the root module,
+    /// of `path.module` (a child's is its `ModuleRef::dir`); the same in every module.
     /// Empty when not loaded from a directory (`.` is used).
     pub root_dir: String,
     /// The selected workspace's name, the value of `terraform.workspace` (empty: `default`).
@@ -134,6 +137,8 @@ pub enum BackendConfig {
 pub struct RequiredProvider {
     pub source: String,
     pub version: Option<String>,
+    /// `configuration_aliases = [aws.west]`, as written (`aws.west`).
+    pub configuration_aliases: Vec<String>,
 }
 
 // ─── Provider ───────────────────────────────────────────────────────────────
@@ -172,8 +177,11 @@ pub struct ResourceConfig {
 pub struct LifecycleConfig {
     pub create_before_destroy: bool,
     pub prevent_destroy: bool,
+    /// `all`, or attribute paths as written (`tags`, `scaling_config[0].desired_size`, `a["k"]`).
     pub ignore_changes: Vec<String>,
-    pub replace_triggered_by: Vec<String>,
+    pub replace_triggered_by: Vec<Expression>,
+    pub preconditions: Vec<ValidationRule>,
+    pub postconditions: Vec<ValidationRule>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,10 +206,34 @@ pub struct ModuleRef {
     pub name: String,
     pub source: String,
     pub version: Option<String>,
+    pub count: Option<Expression>,
+    pub for_each: Option<Expression>,
     pub depends_on: Vec<String>,
+    /// The call's inputs: every argument that is not a meta-argument.
     pub variables: HashMap<String, Expression>,
+    /// `providers = { aws = aws.west }`: child name (`aws`, `aws.alias`) to the caller's.
     pub providers: HashMap<String, String>,
     pub outputs: Vec<String>,
+    /// The child's directory (the value of `path.module`), set when the tree is loaded:
+    /// relative to the working directory, normalized, without a leading `./`.
+    pub dir: std::path::PathBuf,
+    /// The child configuration, set when the tree is loaded.
+    pub child: Option<Box<WorkspaceConfig>>,
+}
+
+/// `moved { from = ..., to = ... }`: addresses as written, relative to the declaring module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovedBlock {
+    pub from: String,
+    pub to: String,
+}
+
+/// `removed { from = ... lifecycle { destroy = ... } }`; `destroy` is `None` without a
+/// `lifecycle` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemovedBlock {
+    pub from: String,
+    pub destroy: Option<bool>,
 }
 
 // ─── Variable & Output ──────────────────────────────────────────────────────
@@ -247,8 +279,12 @@ pub enum Expression {
     /// A reference path like var.region, module.vpc.vpc_id, aws_vpc.main.id.
     Reference(Vec<String>),
 
-    /// A function call like join(",", var.list).
-    FunctionCall { name: String, args: Vec<Expression> },
+    /// A function call like join(",", var.list); `expand_last` for `f(a, list...)`.
+    FunctionCall {
+        name: String,
+        args: Vec<Expression>,
+        expand_last: bool,
+    },
 
     /// Ternary: condition ? true_val : false_val.
     Conditional {
@@ -301,6 +337,61 @@ pub enum Expression {
         source: Box<Expression>,
         each: Box<Expression>,
     },
+
+    /// `dynamic "x" { for_each, iterator, content {} }`: a list of `content` bodies (a map
+    /// literal), one per element of `for_each`, each evaluated with `iterator` (default `x`)
+    /// bound to `{key, value}`. It is the value of the block name `x`; inside a list of `x`
+    /// blocks (`Value::List`, static and dynamic in source order) it contributes its blocks
+    /// in place.
+    DynamicBlocks {
+        for_each: Box<Expression>,
+        iterator: String,
+        content: Box<Expression>,
+    },
+}
+
+impl Expression {
+    /// Call `f` on this expression and on every expression nested in it: in list and map
+    /// literals, template parts and `dynamic` contents.
+    pub fn walk(&self, f: &mut dyn FnMut(&Expression)) {
+        f(self);
+        let boxed: Vec<&Expression> = match self {
+            Expression::Literal(v) => return v.walk(f),
+            Expression::Reference(_) => vec![],
+            Expression::FunctionCall { args, .. } => args.iter().collect(),
+            Expression::Conditional {
+                condition,
+                true_val,
+                false_val,
+            } => vec![condition, true_val, false_val],
+            Expression::ForExpr {
+                collection,
+                key_expr,
+                value_expr,
+                condition,
+                ..
+            } => [
+                Some(collection),
+                key_expr.as_ref(),
+                Some(value_expr),
+                condition.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|e| &**e)
+            .collect(),
+            Expression::Template(parts) => parts.iter().flat_map(|p| p.expressions()).collect(),
+            Expression::Index { collection, key } => vec![collection, key],
+            Expression::GetAttr { object, .. } => vec![object],
+            Expression::BinaryOp { left, right, .. } => vec![left, right],
+            Expression::UnaryOp { operand, .. } => vec![operand],
+            Expression::Splat { source, each } => vec![source, each],
+            Expression::DynamicBlocks {
+                for_each, content, ..
+            } => vec![for_each, content],
+        };
+        boxed.into_iter().for_each(|e| e.walk(f));
+    }
 }
 
 /// The concrete value types.
@@ -337,6 +428,16 @@ impl Value {
         match self {
             Value::Int(i) => i64::try_from(*i).ok(),
             _ => None,
+        }
+    }
+
+    /// [`Expression::walk`] over the expressions nested in this value.
+    pub fn walk(&self, f: &mut dyn FnMut(&Expression)) {
+        match self {
+            Value::Expr(e) => e.walk(f),
+            Value::List(items) => items.iter().for_each(|v| v.walk(f)),
+            Value::Map(entries) => entries.iter().for_each(|(_, v)| v.walk(f)),
+            _ => {}
         }
     }
 
@@ -379,11 +480,52 @@ impl fmt::Display for Value {
     }
 }
 
+/// A part of a string template. `~` strip markers are applied to the literals when the
+/// template is parsed, so none are left to evaluate.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplatePart {
     Literal(String),
     Interpolation(Box<Expression>),
-    Directive(Box<Expression>),
+    /// `%{ if c }...%{ else }...%{ endif }`
+    If {
+        condition: Box<Expression>,
+        then_parts: Vec<TemplatePart>,
+        else_parts: Vec<TemplatePart>,
+    },
+    /// `%{ for k, v in coll }...%{ endfor }`
+    For {
+        key_var: Option<String>,
+        value_var: String,
+        collection: Box<Expression>,
+        body: Vec<TemplatePart>,
+    },
+}
+
+impl TemplatePart {
+    /// The expressions in this part, those of nested directives included.
+    pub fn expressions(&self) -> Vec<&Expression> {
+        match self {
+            TemplatePart::Literal(_) => vec![],
+            TemplatePart::Interpolation(e) => vec![e],
+            TemplatePart::If {
+                condition,
+                then_parts,
+                else_parts,
+            } => std::iter::once(&**condition)
+                .chain(
+                    then_parts
+                        .iter()
+                        .chain(else_parts)
+                        .flat_map(|p| p.expressions()),
+                )
+                .collect(),
+            TemplatePart::For {
+                collection, body, ..
+            } => std::iter::once(&**collection)
+                .chain(body.iter().flat_map(|p| p.expressions()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,92 +655,9 @@ pub struct Hooks {
 
 // ─── Resource address helpers ───────────────────────────────────────────────
 
-/// A fully qualified resource address like "module.vpc.aws_vpc.main" or "aws_instance.web".
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ResourceAddress {
-    pub module_path: Vec<String>,
-    pub resource_type: String,
-    pub resource_name: String,
-    pub index: Option<ResourceIndex>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResourceIndex {
     Count(usize),
     /// ForEach(key, value_json) — key is the map key, value_json is the serialized value.
     ForEach(String, String),
-}
-
-impl ResourceAddress {
-    pub fn new(resource_type: &str, resource_name: &str) -> Self {
-        Self {
-            module_path: vec![],
-            resource_type: resource_type.to_string(),
-            resource_name: resource_name.to_string(),
-            index: None,
-        }
-    }
-
-    pub fn with_module(mut self, module: &str) -> Self {
-        self.module_path.push(module.to_string());
-        self
-    }
-
-    pub fn format_address(&self) -> String {
-        let mut parts = Vec::new();
-        for m in &self.module_path {
-            parts.push(format!("module.{}", m));
-        }
-        parts.push(format!("{}.{}", self.resource_type, self.resource_name));
-        let base = parts.join(".");
-        match &self.index {
-            Some(ResourceIndex::Count(i)) => format!("{}[{}]", base, i),
-            Some(ResourceIndex::ForEach(k, _)) => format!("{}[\"{}\"]", base, k),
-            None => base,
-        }
-    }
-
-    /// Parse a resource address string like "module.vpc.aws_vpc.main" or "aws_vpc.main[0]".
-    pub fn parse(s: &str) -> Option<Self> {
-        let mut modules = Vec::new();
-        let mut remaining = s;
-
-        // Extract module path prefix
-        while remaining.starts_with("module.") {
-            remaining = &remaining[7..]; // skip "module."
-            let dot_pos = remaining.find('.')?;
-            modules.push(remaining[..dot_pos].to_string());
-            remaining = &remaining[dot_pos + 1..];
-        }
-
-        // Parse index suffix if present
-        let (main_part, index) = if let Some(bracket_pos) = remaining.find('[') {
-            let idx_str = &remaining[bracket_pos + 1..remaining.len() - 1];
-            let index = if idx_str.starts_with('"') {
-                ResourceIndex::ForEach(idx_str.trim_matches('"').to_string(), String::new())
-            } else {
-                ResourceIndex::Count(idx_str.parse().ok()?)
-            };
-            (&remaining[..bracket_pos], Some(index))
-        } else {
-            (remaining, None)
-        };
-
-        let dot_pos = main_part.find('.')?;
-        let resource_type = main_part[..dot_pos].to_string();
-        let resource_name = main_part[dot_pos + 1..].to_string();
-
-        Some(Self {
-            module_path: modules,
-            resource_type,
-            resource_name,
-            index,
-        })
-    }
-}
-
-impl fmt::Display for ResourceAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.format_address())
-    }
 }

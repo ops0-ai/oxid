@@ -676,12 +676,6 @@ fn test_unsupported_settings_are_errors() {
 }"#,
             "cloud",
         ),
-        (
-            r#"terraform {
-  provider_meta "aws" {}
-}"#,
-            "provider_meta",
-        ),
         (r#"terraform { experiments = [x] }"#, "experiments"),
         (
             r#"terraform {

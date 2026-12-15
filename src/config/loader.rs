@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use crate::config::types::WorkspaceConfig;
+use crate::config::module_source;
+use crate::config::types::{Expression, TemplatePart, WorkspaceConfig};
 
 /// Detection result for config format.
 #[derive(Debug, PartialEq)]
@@ -24,7 +25,23 @@ pub fn detect_mode(path: &Path) -> ConfigMode {
 ///
 /// - If .tf files exist → HCL mode (parse .tf files into WorkspaceConfig)
 /// - Otherwise → YAML mode (parse .yaml/.yml into WorkspaceConfig)
+///
+/// Module calls are refused: nothing runs module contents yet. Debug builds skip that
+/// refusal with `OXID_TEST_FAULT=allow-modules:load`, for tests of the tracks building it.
 pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
+    load(path, !crate::executor::test_fault("allow-modules", "load"))
+}
+
+/// [`load_workspace`] without the refusal of module calls: the configuration with the
+/// modules it calls loaded into each `ModuleRef::child`, recursively.
+pub fn load_tree(path: &Path) -> Result<WorkspaceConfig> {
+    load(path, false)
+}
+
+/// How deep module calls may nest.
+const MAX_MODULE_DEPTH: usize = 64;
+
+fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
     let mut workspace = load_any(path)?;
     let dir = match path.is_file() {
         true => path.parent().unwrap_or(Path::new(".")),
@@ -34,16 +51,198 @@ pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
         true => ".".to_string(),
         false => dir.to_string_lossy().into_owned(),
     };
-    // Nothing runs module contents yet: refuse instead of silently planning without them.
     if let Some(m) = workspace.modules.first() {
-        anyhow::bail!(
-            "module \"{}\": modules are not supported yet ({} module block(s) in the configuration)",
-            m.name,
-            workspace.modules.len()
-        );
+        if refuse_modules {
+            anyhow::bail!(
+                "module \"{}\": modules are not supported yet ({} module block(s) in the configuration)",
+                m.name,
+                workspace.modules.len()
+            );
+        }
+        if detect_mode(path) == ConfigMode::Yaml {
+            anyhow::bail!(
+                "module \"{}\": modules in YAML configurations are not supported",
+                m.name
+            );
+        }
+        let root_dir = PathBuf::from(&workspace.root_dir);
+        let root = root_dir
+            .canonicalize()
+            .with_context(|| format!("reading {}", root_dir.display()))?;
+        load_children(&mut workspace, &root_dir, "", &mut vec![root])?;
     }
+    refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
     Ok(workspace)
+}
+
+/// Load the child of every module call in `workspace` (the module at `dir` and
+/// `module_path`), recursively. `stack` holds the canonical directories being loaded, the
+/// root's first, to refuse a cycle.
+fn load_children(
+    workspace: &mut WorkspaceConfig,
+    dir: &Path,
+    module_path: &str,
+    stack: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let root_dir = workspace.root_dir.clone();
+    for m in &mut workspace.modules {
+        let addr = match module_path {
+            "" => format!("module.{}", m.name),
+            parent => format!("{parent}.module.{}", m.name),
+        };
+        m.dir = module_source::resolve_source(&m.source, m.version.as_deref(), dir, None)
+            .with_context(|| addr.clone())?;
+        let canonical = m
+            .dir
+            .canonicalize()
+            .ok()
+            .filter(|d| d.is_dir())
+            .with_context(|| {
+                format!(
+                    "{addr}: source \"{}\": no module directory at {}",
+                    m.source,
+                    m.dir.display()
+                )
+            })?;
+        if stack.contains(&canonical) {
+            anyhow::bail!(
+                "{addr}: source \"{}\": module cycle: {} is already being loaded by a caller",
+                m.source,
+                m.dir.display()
+            );
+        }
+        if stack.len() > MAX_MODULE_DEPTH {
+            anyhow::bail!("{addr}: module calls nest deeper than {MAX_MODULE_DEPTH}");
+        }
+        let mut child = crate::hcl::parse_module_dir(&m.dir).with_context(|| addr.clone())?;
+        child.root_dir = root_dir.clone();
+        stack.push(canonical);
+        load_children(&mut child, &m.dir, &addr, stack)?;
+        stack.pop();
+        m.child = Some(Box::new(child));
+    }
+    Ok(())
+}
+
+/// Refuse, in `workspace` and the modules it calls, what oxid parses but does not run yet,
+/// rather than plan without it (design 0002, section 8).
+fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<()> {
+    let at = match module_path {
+        "" => String::new(),
+        m => format!("{m}: "),
+    };
+    if !workspace.moved.is_empty() {
+        anyhow::bail!("{at}`moved` blocks are not supported yet");
+    }
+    if !workspace.removed.is_empty() {
+        anyhow::bail!("{at}`removed` blocks are not supported yet");
+    }
+    let mut exprs: Vec<(String, &Expression)> = Vec::new();
+    for (r, data) in workspace
+        .resources
+        .iter()
+        .map(|r| (r, ""))
+        .chain(workspace.data_sources.iter().map(|r| (r, "data.")))
+    {
+        let addr = format!("{data}{}.{}", r.resource_type, r.name);
+        let lc = &r.lifecycle;
+        if !lc.preconditions.is_empty() || !lc.postconditions.is_empty() {
+            anyhow::bail!(
+                "{at}{addr}: lifecycle precondition and postcondition blocks are not supported yet"
+            );
+        }
+        if !lc.replace_triggered_by.is_empty() {
+            anyhow::bail!("{at}{addr}: lifecycle.replace_triggered_by is not supported yet");
+        }
+        if let Some(p) = lc.ignore_changes.iter().find(|p| p.contains(['.', '['])) {
+            anyhow::bail!(
+                "{at}{addr}: lifecycle.ignore_changes: only top-level attribute names are supported yet, got `{p}`"
+            );
+        }
+        let attrs = r
+            .count
+            .iter()
+            .chain(&r.for_each)
+            .chain(r.attributes.values());
+        exprs.extend(attrs.map(|e| (addr.clone(), e)));
+    }
+    for p in &workspace.providers {
+        exprs.extend(
+            p.config
+                .values()
+                .map(|e| (format!("provider.{}", p.name), e)),
+        );
+    }
+    for v in &workspace.variables {
+        let rules = v.validation.iter().map(|r| &r.condition);
+        exprs.extend(
+            v.default
+                .iter()
+                .chain(rules)
+                .map(|e| (format!("var.{}", v.name), e)),
+        );
+    }
+    for o in &workspace.outputs {
+        let rules = o.preconditions.iter().map(|r| &r.condition);
+        exprs.extend(
+            std::iter::once(&o.value)
+                .chain(rules)
+                .map(|e| (format!("output.{}", o.name), e)),
+        );
+    }
+    exprs.extend(
+        workspace
+            .locals
+            .iter()
+            .map(|(n, e)| (format!("local.{n}"), e)),
+    );
+    for m in &workspace.modules {
+        let args = m
+            .count
+            .iter()
+            .chain(&m.for_each)
+            .chain(m.variables.values());
+        exprs.extend(args.map(|e| (format!("module.{}", m.name), e)));
+    }
+    for (place, expr) in exprs {
+        let mut refused = None;
+        expr.walk(&mut |e| {
+            refused = refused.take().or(match e {
+                Expression::DynamicBlocks { .. } => {
+                    Some("dynamic blocks are not supported yet".to_string())
+                }
+                Expression::Template(parts)
+                    if parts.iter().any(|p| {
+                        matches!(p, TemplatePart::If { .. } | TemplatePart::For { .. })
+                    }) =>
+                {
+                    Some("template directives (%{if} / %{for}) are not supported yet".to_string())
+                }
+                Expression::FunctionCall {
+                    name,
+                    expand_last: true,
+                    ..
+                } => Some(format!(
+                    "argument expansion (`...`) in {name}() is not supported yet"
+                )),
+                _ => None,
+            })
+        });
+        if let Some(why) = refused {
+            anyhow::bail!("{at}{place}: {why}");
+        }
+    }
+    for m in &workspace.modules {
+        if let Some(child) = &m.child {
+            let addr = match module_path {
+                "" => format!("module.{}", m.name),
+                parent => format!("{parent}.module.{}", m.name),
+            };
+            refuse_unsupported(child, &addr)?;
+        }
+    }
+    Ok(())
 }
 
 /// The OpenTofu release whose language and behaviour oxid follows.

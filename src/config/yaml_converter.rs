@@ -32,10 +32,14 @@ pub fn yaml_to_workspace(yaml: &YamlConfig) -> Result<WorkspaceConfig> {
             name: name.clone(),
             source: module.source.clone(),
             version: module.version.clone(),
+            count: None,
+            for_each: None,
             depends_on: module.depends_on.clone(),
             variables,
             providers: HashMap::new(),
             outputs: module.outputs.clone(),
+            dir: Default::default(),
+            child: None,
         });
     }
 

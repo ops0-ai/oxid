@@ -10,7 +10,50 @@ use crate::config::types::{Expression, Value, WorkspaceConfig};
 
 /// Parse all .tf, .tf.json, .tofu and .tofu.json files in a directory into a unified
 /// WorkspaceConfig. A single config file is loaded alone, with the `.tfvars` of its directory.
+/// This is the root module: it reads variable values (see [`parse_module_dir`]).
 pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
+    let mut workspace = parse_module_dir(path)?;
+    let dir = match path.is_file() {
+        true => path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+        false => path,
+    };
+
+    // Variable values, lowest to highest precedence (as in Terraform): defaults,
+    // TF_VAR_* environment variables, terraform.tfvars, terraform.tfvars.json, then
+    // *.auto.tfvars / *.auto.tfvars.json in lexical order, then -var and -var-file in
+    // command-line order.
+    let mut values = env_var_values(&workspace)?;
+    for file in tfvars_files(dir)? {
+        tracing::info!("Loading {}", file.display());
+        values.extend(parse_tfvars_file(&file)?);
+    }
+    for cli_var in CLI_VARS.get().into_iter().flatten() {
+        match cli_var {
+            CliVar::File(file) => values.extend(parse_tfvars_file(file)?),
+            CliVar::Var(arg) => {
+                let (name, raw) = arg
+                    .split_once('=')
+                    .with_context(|| format!("-var '{arg}': expected NAME=VALUE"))?;
+                let var = workspace
+                    .variables
+                    .iter()
+                    .find(|v| v.name == name)
+                    .with_context(|| format!("-var '{arg}': no variable \"{name}\" is declared"))?;
+                values.insert(name.to_string(), raw_value(var, raw, "-var")?);
+            }
+        }
+    }
+    apply_tfvars(&mut workspace, &values);
+
+    Ok(workspace)
+}
+
+/// The configuration of one module directory (or single file), without variable values:
+/// only the root module reads `.tfvars`, `TF_VAR_*` and `-var` ([`parse_directory`]).
+pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
     let mut workspace = WorkspaceConfig::default();
 
     let (dir, all_entries): (&Path, Vec<std::path::PathBuf>) = match path.is_file() {
@@ -73,34 +116,6 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
     }
 
     workspace.resolve_provider_sources();
-
-    // Variable values, lowest to highest precedence (as in Terraform): defaults,
-    // TF_VAR_* environment variables, terraform.tfvars, terraform.tfvars.json, then
-    // *.auto.tfvars / *.auto.tfvars.json in lexical order, then -var and -var-file in
-    // command-line order.
-    let mut values = env_var_values(&workspace)?;
-    for file in tfvars_files(dir)? {
-        tracing::info!("Loading {}", file.display());
-        values.extend(parse_tfvars_file(&file)?);
-    }
-    for cli_var in CLI_VARS.get().into_iter().flatten() {
-        match cli_var {
-            CliVar::File(file) => values.extend(parse_tfvars_file(file)?),
-            CliVar::Var(arg) => {
-                let (name, raw) = arg
-                    .split_once('=')
-                    .with_context(|| format!("-var '{arg}': expected NAME=VALUE"))?;
-                let var = workspace
-                    .variables
-                    .iter()
-                    .find(|v| v.name == name)
-                    .with_context(|| format!("-var '{arg}': no variable \"{name}\" is declared"))?;
-                values.insert(name.to_string(), raw_value(var, raw, "-var")?);
-            }
-        }
-    }
-    apply_tfvars(&mut workspace, &values);
-
     Ok(workspace)
 }
 
@@ -161,6 +176,12 @@ fn check_declarations(
                 "Duplicate variable declaration".into(),
                 format!("A variable named \"{n}\" was already declared"),
                 "Variable names must be unique within a module.",
+            )),
+            ("module", [n, ..]) => names.push((
+                format!("module.{n}"),
+                "Duplicate module call".into(),
+                format!("A module call named \"{n}\" was already defined"),
+                "Module calls must have unique names within a module.",
             )),
             ("output", [n, ..]) => names.push((
                 format!("output.{n}"),
@@ -390,6 +411,8 @@ fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) {
     main.variables.extend(partial.variables);
     main.outputs.extend(partial.outputs);
     main.locals.extend(partial.locals);
+    main.moved.extend(partial.moved);
+    main.removed.extend(partial.removed);
 
     if main.terraform_settings.is_none() {
         main.terraform_settings = partial.terraform_settings;

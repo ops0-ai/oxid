@@ -16,6 +16,8 @@ const BLOCK_SCHEMA: &[(&str, usize)] = &[
     ("module", 1),
     ("terraform", 0),
     ("locals", 0),
+    ("moved", 0),
+    ("removed", 0),
 ];
 
 /// Parse a `.tf.json` file into a WorkspaceConfig.
@@ -63,7 +65,7 @@ fn json_to_body(root: &serde_json::Map<String, JsonValue>, file_path: &Path) -> 
                     body_builder = body_builder.add_block(block);
                 }
             }
-        } else if matches!(key.as_str(), "moved" | "removed" | "import" | "check") {
+        } else if matches!(key.as_str(), "import" | "check") {
             anyhow::bail!(
                 "{}: `{}` blocks are not supported yet",
                 file_path.display(),
@@ -239,7 +241,13 @@ fn build_single_block(
 fn is_nested_block(parent_block_type: &str, key: &str, _value: &JsonValue) -> bool {
     // Known nested blocks by parent type
     let is_known_nested = match parent_block_type {
-        "resource" | "data" => matches!(key, "lifecycle" | "provisioner" | "connection"),
+        "resource" | "data" => {
+            matches!(key, "lifecycle" | "provisioner" | "connection" | "dynamic")
+        }
+        "provider" | "content" => key == "dynamic",
+        "dynamic" => key == "content",
+        "lifecycle" => matches!(key, "precondition" | "postcondition"),
+        "removed" => key == "lifecycle",
         "terraform" => matches!(key, "backend" | "required_providers" | "cloud"),
         "output" => key == "precondition",
         "variable" => key == "validation",
@@ -294,6 +302,17 @@ fn convert_nested_blocks(
                 Ok(Vec::new())
             }
         }
+        // A labeled block: {"ingress": {"for_each": ..., "content": {...}}} (or a list of bodies)
+        "dynamic" => {
+            let obj = value
+                .as_object()
+                .with_context(|| format!("{}: `dynamic` must be an object", file_path.display()))?;
+            let mut blocks = Vec::new();
+            for (label, body) in obj.iter().filter(|(l, _)| *l != "//") {
+                blocks.extend(convert_block_body_values(key, &[label], body, file_path)?);
+            }
+            Ok(blocks)
+        }
         "provisioner" => {
             // provisioner is a labeled block: {"local-exec": {"command": "echo hello"}}
             if let JsonValue::Object(obj) = value {
@@ -326,40 +345,18 @@ fn convert_nested_blocks(
                 Ok(Vec::new())
             }
         }
-        _ => {
-            // Generic nested block (lifecycle, connection, etc.)
-            match value {
-                JsonValue::Array(arr) => {
-                    let mut blocks = Vec::new();
-                    for item in arr {
-                        if let JsonValue::Object(obj) = item {
-                            let mut builder = hcl::Block::builder(key);
-                            for (k, v) in obj {
-                                if k == "//" {
-                                    continue;
-                                }
-                                let expr = json_value_to_expression(v);
-                                builder = builder.add_attribute((k.as_str(), expr));
-                            }
-                            blocks.push(builder.build());
-                        }
-                    }
-                    Ok(blocks)
+        // Generic nested block (lifecycle, connection, etc.), with its own nested blocks
+        _ => match value {
+            JsonValue::Array(arr) => {
+                let mut blocks = Vec::new();
+                for item in arr.iter().filter(|i| i.is_object()) {
+                    blocks.push(build_single_block(key, &[], item, file_path)?);
                 }
-                JsonValue::Object(obj) => {
-                    let mut builder = hcl::Block::builder(key);
-                    for (k, v) in obj {
-                        if k == "//" {
-                            continue;
-                        }
-                        let expr = json_value_to_expression(v);
-                        builder = builder.add_attribute((k.as_str(), expr));
-                    }
-                    Ok(vec![builder.build()])
-                }
-                _ => Ok(Vec::new()),
+                Ok(blocks)
             }
-        }
+            JsonValue::Object(_) => Ok(vec![build_single_block(key, &[], value, file_path)?]),
+            _ => Ok(Vec::new()),
+        },
     }
 }
 

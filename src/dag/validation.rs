@@ -195,14 +195,15 @@ fn check_expression(
                 check_expression(c, multi_instance, source_addr, attr_name, errors);
             }
         }
+        Expression::DynamicBlocks {
+            for_each, content, ..
+        } => {
+            check_expression(for_each, multi_instance, source_addr, attr_name, errors);
+            check_expression(content, multi_instance, source_addr, attr_name, errors);
+        }
         Expression::Template(parts) => {
-            for part in parts {
-                match part {
-                    TemplatePart::Interpolation(e) | TemplatePart::Directive(e) => {
-                        check_expression(e, multi_instance, source_addr, attr_name, errors);
-                    }
-                    TemplatePart::Literal(_) => {}
-                }
+            for e in parts.iter().flat_map(TemplatePart::expressions) {
+                check_expression(e, multi_instance, source_addr, attr_name, errors);
             }
         }
         Expression::Index { collection, key } => {

@@ -81,7 +81,13 @@ pub(crate) fn parse_hcl_body(body: hcl::Body, file_path: &Path) -> Result<Worksp
                         let locals = parse_locals_block(&block).with_context(ctx)?;
                         workspace.locals.extend(locals);
                     }
-                    "moved" | "removed" | "import" | "check" => {
+                    "moved" => workspace
+                        .moved
+                        .push(parse_moved_block(&block).with_context(ctx)?),
+                    "removed" => workspace
+                        .removed
+                        .push(parse_removed_block(&block).with_context(ctx)?),
+                    "import" | "check" => {
                         bail!("{}: `{}` blocks are not supported yet", file_str, ident);
                     }
                     other => bail!("{}: unknown top-level block type `{}`", file_str, other),
@@ -130,6 +136,9 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     "backend" => {
                         settings.backend = Some(parse_backend_block(inner_block));
                     }
+                    // Accepted and not sent: providers get the all-null value, as before. It
+                    // only feeds a provider's User-Agent.
+                    "provider_meta" => {}
                     // `encryption` and `cloud` change where and how state is kept: ignoring them
                     // would plan against the wrong (empty) state.
                     other => bail!("terraform.{other} blocks are not supported by oxid"),
@@ -139,6 +148,8 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                 "required_version" => {
                     settings.required_version = Some(expr_to_string(&attr.expr));
                 }
+                // tf.json gives `provider_meta` as an attribute (see the block form above).
+                "provider_meta" => {}
                 other => bail!("terraform.{other} is not supported by oxid"),
             },
         }
@@ -181,6 +192,7 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
 fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<RequiredProvider> {
     let mut source = String::new();
     let mut version = None;
+    let mut configuration_aliases = Vec::new();
 
     match expr {
         hcl::Expression::Object(obj) => {
@@ -189,8 +201,10 @@ fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<Require
                 match key.as_str() {
                     "source" => source = expr_to_string(value_expr),
                     "version" => version = Some(expr_to_string(value_expr)),
-                    // Only meaningful inside modules, which oxid refuses anyway.
-                    "configuration_aliases" => {}
+                    "configuration_aliases" => {
+                        configuration_aliases = expr_to_string_list(value_expr)
+                            .with_context(|| format!("required_providers.{name}"))?
+                    }
                     other => bail!("required_providers.{name}: unknown argument `{other}`"),
                 }
             }
@@ -207,7 +221,11 @@ fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<Require
         source = format!("hashicorp/{}", name);
     }
 
-    Ok(RequiredProvider { source, version })
+    Ok(RequiredProvider {
+        source,
+        version,
+        configuration_aliases,
+    })
 }
 
 fn parse_provider_block(block: &hcl::Block) -> Result<Option<ProviderConfig>> {
@@ -304,7 +322,7 @@ fn parse_resource_body(
                     "for_each" => for_each = Some(expr()?),
                     "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
                     // tf.json can deliver these as attributes rather than blocks
-                    "dynamic" => bail!("dynamic blocks are not supported yet"),
+                    "dynamic" => bail!("`dynamic` must be a block"),
                     "provisioner" => bail!("provisioner blocks are not supported yet"),
                     "connection" => bail!("connection blocks are not supported yet"),
                     _ => {
@@ -316,6 +334,13 @@ fn parse_resource_body(
                 "lifecycle" => lifecycle = parse_lifecycle_block(inner_block)?,
                 "provisioner" => bail!("provisioner blocks are not supported yet"),
                 "connection" => bail!("connection blocks are not supported yet"),
+                "dynamic"
+                    if inner_block.labels().first().is_some_and(|l| {
+                        ["lifecycle", "provisioner", "connection"].contains(&l.as_str())
+                    }) =>
+                {
+                    bail!("dynamic blocks cannot generate meta-argument blocks")
+                }
                 _ => {
                     add_nested_block(&mut attributes, inner_block)?;
                     collect_block_paths(inner_block, "", &mut block_paths);
@@ -344,10 +369,16 @@ fn parse_resource_body(
     }))
 }
 
-/// Record the dotted path of `block` and of the blocks nested in it.
+/// Record the dotted path of `block` and of the blocks nested in it; a `dynamic "x"` block
+/// counts as an `x` block with the body of its `content`.
 fn collect_block_paths(block: &hcl::Block, prefix: &str, out: &mut HashSet<String>) {
-    let path = format!("{prefix}{}", block.identifier());
-    for inner in block.body().blocks() {
+    let content = block.body().blocks().find(|b| b.identifier() == "content");
+    let (name, body) = match (block.identifier(), block.labels().first(), content) {
+        ("dynamic", Some(label), Some(content)) => (label.as_str(), content.body()),
+        (ident, _, _) => (ident, block.body()),
+    };
+    let path = format!("{prefix}{name}");
+    for inner in body.blocks() {
         collect_block_paths(inner, &format!("{path}."), out);
     }
     out.insert(path);
@@ -359,22 +390,94 @@ fn add_nested_block(
     attributes: &mut HashMap<String, Expression>,
     inner_block: &hcl::Block,
 ) -> Result<()> {
-    let ident = inner_block.identifier();
-    let nested = parse_nested_block_as_value(inner_block)?;
-    let merged = match attributes.remove(ident) {
-        None => nested,
-        Some(Expression::Literal(Value::List(mut items))) => {
-            items.push(nested);
-            Value::List(items)
-        }
-        Some(Expression::Literal(existing)) => Value::List(vec![existing, nested]),
+    let (ident, nested) = nested_block(inner_block)?;
+    let existing = match attributes.remove(&ident) {
+        None => None,
+        Some(Expression::Literal(v)) => Some(v),
+        Some(e @ Expression::DynamicBlocks { .. }) => Some(Value::Expr(Box::new(e))),
         Some(_) => bail!(
             "`{}` is set both as an attribute expression and as a block",
             ident
         ),
     };
-    attributes.insert(ident.to_string(), Expression::Literal(merged));
+    let merged = match push_block(existing, nested) {
+        Value::Expr(e) => *e,
+        v => Expression::Literal(v),
+    };
+    attributes.insert(ident, merged);
     Ok(())
+}
+
+/// A nested block as its name and value: a block's body as a map, or a `dynamic "x"` block
+/// as `x` and an [`Expression::DynamicBlocks`].
+fn nested_block(block: &hcl::Block) -> Result<(String, Value)> {
+    if block.identifier() != "dynamic" {
+        return Ok((
+            block.identifier().to_string(),
+            parse_nested_block_as_value(block)?,
+        ));
+    }
+    let name = match block.labels() {
+        [label] => label.as_str().to_string(),
+        _ => bail!("a dynamic block needs one label, the type of the blocks it generates"),
+    };
+    let what = format!("dynamic block \"{name}\"");
+    let mut for_each = None;
+    let mut iterator = name.clone();
+    let mut content = None;
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) => match attr.key.as_str() {
+                "for_each" => {
+                    for_each =
+                        Some(hcl_expr_to_expression(&attr.expr).with_context(|| what.clone())?)
+                }
+                "iterator" => iterator = expr_to_string(&attr.expr),
+                "labels" => bail!("{what}: labels are not supported"),
+                other => bail!("{what}: unknown argument `{other}`"),
+            },
+            hcl::Structure::Block(inner) if inner.identifier() == "content" => {
+                if content.is_some() || !inner.labels().is_empty() {
+                    bail!("{what}: expected one `content` block, without labels");
+                }
+                content = Some(parse_nested_block_as_value(inner).with_context(|| what.clone())?);
+            }
+            hcl::Structure::Block(inner) => {
+                bail!("{what}: unexpected `{}` block", inner.identifier())
+            }
+        }
+    }
+    if !is_identifier(&iterator) {
+        bail!("{what}: `iterator` must be a name, got `{iterator}`");
+    }
+    let dynamic = Expression::DynamicBlocks {
+        for_each: Box::new(for_each.with_context(|| format!("{what}: `for_each` is required"))?),
+        iterator,
+        content: Box::new(Expression::Literal(
+            content.with_context(|| format!("{what}: a `content` block is required"))?,
+        )),
+    };
+    Ok((name, Value::Expr(Box::new(dynamic))))
+}
+
+/// `new` after `existing`, the blocks already given under the same name: a list in source
+/// order, where a `dynamic` block is one element (see [`Expression::DynamicBlocks`]).
+fn push_block(existing: Option<Value>, new: Value) -> Value {
+    match existing {
+        None => new,
+        Some(Value::List(mut items)) => {
+            items.push(new);
+            Value::List(items)
+        }
+        Some(other) => Value::List(vec![other, new]),
+    }
+}
+
+/// An HCL identifier: a letter or `_`, then letters, digits, `_` and `-`.
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
 fn parse_lifecycle_block(block: &hcl::Block) -> Result<LifecycleConfig> {
@@ -391,19 +494,64 @@ fn parse_lifecycle_block(block: &hcl::Block) -> Result<LifecycleConfig> {
                     "prevent_destroy" => lc.prevent_destroy = literal_bool(&attr.expr, key)?,
                     "ignore_changes" => lc.ignore_changes = parse_ignore_changes(&attr.expr)?,
                     "replace_triggered_by" => {
-                        bail!("lifecycle.replace_triggered_by is not supported yet")
+                        lc.replace_triggered_by = parse_replace_triggered_by(&attr.expr)?
                     }
                     other => bail!("unknown lifecycle argument `{}`", other),
                 }
             }
-            hcl::Structure::Block(inner) => bail!(
-                "lifecycle `{}` blocks are not supported yet",
-                inner.identifier()
-            ),
+            hcl::Structure::Block(inner) => match inner.identifier() {
+                "precondition" => lc.preconditions.push(parse_condition_block(inner)?),
+                "postcondition" => lc.postconditions.push(parse_condition_block(inner)?),
+                other => bail!("unknown lifecycle block `{}`", other),
+            },
         }
     }
 
     Ok(lc)
+}
+
+/// A `precondition` or `postcondition` block: `condition` (required) and `error_message`.
+fn parse_condition_block(block: &hcl::Block) -> Result<ValidationRule> {
+    let kind = block.identifier();
+    let mut condition = None;
+    let mut error_message = String::new();
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) => match attr.key() {
+                "condition" => condition = Some(hcl_expr_to_expression(attr.expr())?),
+                "error_message" => error_message = expr_to_string(attr.expr()),
+                other => bail!("unknown {kind} argument `{other}`"),
+            },
+            hcl::Structure::Block(inner) => {
+                bail!("unexpected `{}` block in {kind}", inner.identifier())
+            }
+        }
+    }
+    Ok(ValidationRule {
+        condition: condition.with_context(|| format!("{kind} needs a `condition`"))?,
+        error_message,
+    })
+}
+
+/// `replace_triggered_by = [aws_x.a, aws_x.b.id]`: references, written bare (strings in
+/// tf.json).
+fn parse_replace_triggered_by(expr: &hcl::Expression) -> Result<Vec<Expression>> {
+    let hcl::Expression::Array(items) = expr else {
+        bail!("lifecycle.replace_triggered_by must be a list of references, got `{expr}`");
+    };
+    items
+        .iter()
+        .map(|item| {
+            let e = match item {
+                hcl::Expression::String(s) => parse_expression_str(s)?,
+                other => hcl_expr_to_expression(other)?,
+            };
+            match e {
+                Expression::Reference(_) => Ok(e),
+                _ => bail!("lifecycle.replace_triggered_by: `{item}` is not a reference"),
+            }
+        })
+        .collect()
 }
 
 fn literal_bool(expr: &hcl::Expression, key: &str) -> Result<bool> {
@@ -417,20 +565,42 @@ fn literal_bool(expr: &hcl::Expression, key: &str) -> Result<bool> {
     }
 }
 
-/// `ignore_changes = all` or `ignore_changes = [attr, ...]` (top-level attributes only).
+/// `ignore_changes = all` or `ignore_changes = [path, ...]`, each path as written (`tags`,
+/// `a[0].b`, `tags["Name"]`); tf.json gives them as strings.
 fn parse_ignore_changes(expr: &hcl::Expression) -> Result<Vec<String>> {
     match expr {
         hcl::Expression::Variable(v) if v.as_str() == "all" => Ok(vec!["all".to_string()]),
         hcl::Expression::String(s) if s == "all" => Ok(vec!["all".to_string()]),
         hcl::Expression::Array(items) => items
             .iter()
-            .map(|item| match item {
-                hcl::Expression::Variable(v) => Ok(v.as_str().to_string()),
-                hcl::Expression::String(s) if !s.contains(['.', '[']) => Ok(s.clone()),
-                other => bail!(
-                    "lifecycle.ignore_changes: only top-level attribute names are supported yet, got `{}`",
-                    other
-                ),
+            .map(|item| {
+                let (path, parsed) = match item {
+                    hcl::Expression::String(s) => (s.clone(), s.parse().ok()),
+                    other => (expr_to_string(other), Some(other.clone())),
+                };
+                // A static attribute path: a name, then names and literal keys only.
+                let static_path = match parsed {
+                    Some(hcl::Expression::Variable(_)) => true,
+                    Some(hcl::Expression::Traversal(t)) => {
+                        use hcl::expr::TraversalOperator as Op;
+                        matches!(t.expr, hcl::Expression::Variable(_))
+                            && t.operators.iter().all(|op| {
+                                matches!(
+                                    op,
+                                    Op::GetAttr(_)
+                                        | Op::LegacyIndex(_)
+                                        | Op::Index(
+                                            hcl::Expression::String(_) | hcl::Expression::Number(_)
+                                        )
+                                )
+                            })
+                    }
+                    _ => false,
+                };
+                match static_path {
+                    true => Ok(path),
+                    false => bail!("lifecycle.ignore_changes: `{item}` is not an attribute path"),
+                }
             })
             .collect(),
         other => bail!(
@@ -553,27 +723,8 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
                     other => bail!("output \"{name}\": `{other}` is not supported by oxid"),
                 }
             }
-            hcl::Structure::Block(inner) if inner.identifier() == "precondition" => {
-                let mut condition = None;
-                let mut error_message = String::new();
-                for attr in inner.body().attributes() {
-                    match attr.key() {
-                        "condition" => condition = Some(hcl_expr_to_expression(attr.expr())?),
-                        "error_message" => error_message = expr_to_string(attr.expr()),
-                        other => bail!(
-                            "output \"{}\": unknown precondition argument `{}`",
-                            name,
-                            other
-                        ),
-                    }
-                }
-                preconditions.push(ValidationRule {
-                    condition: condition.with_context(|| {
-                        format!("output \"{}\": precondition needs a `condition`", name)
-                    })?,
-                    error_message,
-                });
-            }
+            hcl::Structure::Block(inner) if inner.identifier() == "precondition" => preconditions
+                .push(parse_condition_block(inner).with_context(|| format!("output \"{name}\""))?),
             hcl::Structure::Block(inner) => bail!(
                 "output \"{}\": `{}` blocks are not supported",
                 name,
@@ -603,42 +754,159 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
     }
 
     let name = labels[0].clone();
-    let mut source = String::new();
+    let mut source = None;
     let mut version = None;
+    let mut count = None;
+    let mut for_each = None;
     let mut depends_on = Vec::new();
     let mut variables = HashMap::new();
     let mut providers = HashMap::new();
+    // OpenTofu 1.8+ evaluates variables and locals here ("early evaluation"); oxid does not.
+    let literal = |key: &str, expr: &hcl::Expression| match expr {
+        hcl::Expression::String(s) => Ok(s.clone()),
+        other => bail!(
+            "module \"{name}\": `{key}` must be a literal string, got `{other}` (variables and \
+             locals in `source` and `version`, OpenTofu's early evaluation, are not supported)"
+        ),
+    };
 
     for structure in block.body().iter() {
-        if let hcl::Structure::Attribute(attr) = structure {
-            let key: &str = &attr.key;
-            match key {
-                "source" => source = expr_to_string(&attr.expr),
-                "version" => version = Some(expr_to_string(&attr.expr)),
-                "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
-                "providers" => {
-                    if let hcl::Expression::Object(obj) = &attr.expr {
+        match structure {
+            hcl::Structure::Attribute(attr) => {
+                let key: &str = &attr.key;
+                let expr = || {
+                    hcl_expr_to_expression(&attr.expr)
+                        .with_context(|| format!("module \"{name}\": in argument `{key}`"))
+                };
+                match key {
+                    "source" => source = Some(literal(key, &attr.expr)?),
+                    "version" => version = Some(literal(key, &attr.expr)?),
+                    "count" => count = Some(expr()?),
+                    "for_each" => for_each = Some(expr()?),
+                    "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
+                    "providers" => {
+                        let hcl::Expression::Object(obj) = &attr.expr else {
+                            bail!("module \"{name}\": `providers` must be an object");
+                        };
                         for (k, v) in obj {
-                            providers.insert(object_key_to_string(k)?, expr_to_string(v));
+                            let k = match k {
+                                hcl::expr::ObjectKey::Identifier(id) => id.to_string(),
+                                hcl::expr::ObjectKey::Expression(e) => expr_to_string(e),
+                                _ => bail!("module \"{name}\": unsupported `providers` key"),
+                            };
+                            providers.insert(k, expr_to_string(v));
                         }
                     }
-                }
-                _ => {
-                    variables.insert(key.to_string(), hcl_expr_to_expression(&attr.expr)?);
+                    // Reserved, as blocks; tf.json gives blocks as attributes.
+                    "lifecycle" | "_" | "locals" => bail!(
+                        "module \"{name}\": `{key}` is reserved in a module call and is not \
+                         supported"
+                    ),
+                    _ => {
+                        variables.insert(key.to_string(), expr()?);
+                    }
                 }
             }
+            hcl::Structure::Block(inner) => match inner.identifier() {
+                "lifecycle" => bail!(
+                    "module \"{name}\": lifecycle blocks in module calls (OpenTofu 1.11's \
+                     `enabled`) are not supported"
+                ),
+                "_" => bail!("module \"{name}\": the `_` escape block is not supported"),
+                other => bail!("module \"{name}\": unexpected `{other}` block"),
+            },
         }
     }
 
     Ok(Some(ModuleRef {
+        source: source.with_context(|| format!("module \"{name}\": `source` is required"))?,
         name,
-        source,
         version,
+        count,
+        for_each,
         depends_on,
         variables,
         providers,
         outputs: Vec::new(),
+        dir: std::path::PathBuf::new(),
+        child: None,
     }))
+}
+
+/// A `moved` or `removed` address: a resource (instance) or a module call (instance),
+/// relative to the module it is declared in.
+fn parse_config_address(block: &str, key: &str, expr: &hcl::Expression) -> Result<String> {
+    use crate::config::address::{Address, Mode, ModuleInstance};
+    let s = match expr {
+        hcl::Expression::String(s) => s.clone(),
+        other => expr_to_string(other),
+    };
+    let resource = Address::parse(&s).is_ok_and(|a| {
+        a.mode == Mode::Managed
+            && !["var", "local", "each", "count", "path", "self", "terraform"]
+                .contains(&a.type_.as_str())
+    });
+    let module = ModuleInstance::parse(&s).is_ok_and(|m| !m.is_root());
+    if !resource && !module {
+        bail!("{block}.{key}: `{s}` is not a resource or module address");
+    }
+    Ok(s)
+}
+
+fn parse_moved_block(block: &hcl::Block) -> Result<MovedBlock> {
+    let (mut from, mut to) = (None, None);
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) => match attr.key() {
+                "from" => from = Some(parse_config_address("moved", "from", attr.expr())?),
+                "to" => to = Some(parse_config_address("moved", "to", attr.expr())?),
+                other => bail!("moved: unknown argument `{other}`"),
+            },
+            hcl::Structure::Block(inner) => {
+                bail!("moved: unexpected `{}` block", inner.identifier())
+            }
+        }
+    }
+    Ok(MovedBlock {
+        from: from.context("moved: `from` is required")?,
+        to: to.context("moved: `to` is required")?,
+    })
+}
+
+fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
+    let (mut from, mut destroy) = (None, None);
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) if attr.key() == "from" => {
+                from = Some(parse_config_address("removed", "from", attr.expr())?)
+            }
+            hcl::Structure::Attribute(attr) => {
+                bail!("removed: unknown argument `{}`", attr.key())
+            }
+            hcl::Structure::Block(inner) if inner.identifier() == "lifecycle" => {
+                for s in inner.body().iter() {
+                    match s {
+                        hcl::Structure::Attribute(a) if a.key() == "destroy" => {
+                            destroy = Some(literal_bool(a.expr(), "destroy")?)
+                        }
+                        hcl::Structure::Attribute(a) => {
+                            bail!("removed: unknown lifecycle argument `{}`", a.key())
+                        }
+                        hcl::Structure::Block(b) => {
+                            bail!("removed: unexpected lifecycle `{}` block", b.identifier())
+                        }
+                    }
+                }
+            }
+            hcl::Structure::Block(inner) => {
+                bail!("removed: `{}` blocks are not supported", inner.identifier())
+            }
+        }
+    }
+    Ok(RemovedBlock {
+        from: from.context("removed: `from` is required")?,
+        destroy,
+    })
 }
 
 fn parse_locals_block(block: &hcl::Block) -> Result<HashMap<String, Expression>> {
@@ -676,22 +944,88 @@ pub fn parse_template(raw: &str) -> Result<Expression> {
     let template: hcl::Template = raw
         .parse()
         .with_context(|| format!("invalid template string \"{}\"", raw))?;
-    let mut parts = Vec::new();
-    for element in template.elements() {
-        match element {
-            hcl::template::Element::Literal(s) => parts.push(TemplatePart::Literal(s.clone())),
-            hcl::template::Element::Interpolation(interp) => parts.push(
-                TemplatePart::Interpolation(Box::new(hcl_expr_to_expression(&interp.expr)?)),
-            ),
-            hcl::template::Element::Directive(_) => {
-                bail!("template directives (%{{if}} / %{{for}}) are not supported yet")
-            }
-        }
-    }
+    let parts = template_parts(&template, false, false)?;
     if let [TemplatePart::Interpolation(expr)] = parts.as_slice() {
         return Ok((**expr).clone());
     }
     Ok(Expression::Template(parts))
+}
+
+/// The parts of `template`, with `~` strip markers applied: a marker trims all whitespace
+/// from the adjacent literal (as OpenTofu does; hcl-rs's own evaluator stops at a newline).
+/// `trim_first` / `trim_last`: the enclosing directive's markers next to this template.
+fn template_parts(
+    template: &hcl::Template,
+    trim_first: bool,
+    trim_last: bool,
+) -> Result<Vec<TemplatePart>> {
+    use hcl::template::{Directive, Element};
+    // (strip before, strip after) of an element
+    let strips = |e: &Element| match e {
+        Element::Literal(_) => (false, false),
+        Element::Interpolation(i) => (i.strip.strip_start(), i.strip.strip_end()),
+        Element::Directive(d) => match &**d {
+            Directive::If(d) => (d.if_strip.strip_start(), d.endif_strip.strip_end()),
+            Directive::For(d) => (d.for_strip.strip_start(), d.endfor_strip.strip_end()),
+        },
+    };
+    let elements = template.elements();
+    let mut parts = Vec::new();
+    for (i, element) in elements.iter().enumerate() {
+        parts.push(match element {
+            Element::Literal(s) => {
+                let trim_start = match i.checked_sub(1) {
+                    Some(prev) => strips(&elements[prev]).1,
+                    None => trim_first,
+                };
+                let trim_end = match elements.get(i + 1) {
+                    Some(next) => strips(next).0,
+                    None => trim_last,
+                };
+                let s = if trim_start { s.trim_start() } else { s };
+                let s = if trim_end { s.trim_end() } else { s };
+                TemplatePart::Literal(s.to_string())
+            }
+            Element::Interpolation(interp) => {
+                TemplatePart::Interpolation(Box::new(hcl_expr_to_expression(&interp.expr)?))
+            }
+            Element::Directive(d) => match &**d {
+                Directive::If(d) => {
+                    let then_end = match &d.false_template {
+                        Some(_) => d.else_strip.strip_start(),
+                        None => d.endif_strip.strip_start(),
+                    };
+                    TemplatePart::If {
+                        condition: Box::new(hcl_expr_to_expression(&d.cond_expr)?),
+                        then_parts: template_parts(
+                            &d.true_template,
+                            d.if_strip.strip_end(),
+                            then_end,
+                        )?,
+                        else_parts: match &d.false_template {
+                            Some(t) => template_parts(
+                                t,
+                                d.else_strip.strip_end(),
+                                d.endif_strip.strip_start(),
+                            )?,
+                            None => vec![],
+                        },
+                    }
+                }
+                Directive::For(d) => TemplatePart::For {
+                    key_var: d.key_var.as_ref().map(|v| v.to_string()),
+                    value_var: d.value_var.to_string(),
+                    collection: Box::new(hcl_expr_to_expression(&d.collection_expr)?),
+                    body: template_parts(
+                        &d.template,
+                        d.for_strip.strip_end(),
+                        d.endfor_strip.strip_start(),
+                    )?,
+                },
+            },
+        });
+    }
+    Ok(parts)
 }
 
 /// Convert an hcl::Expression into our unified Expression type.
@@ -710,12 +1044,6 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
         hcl::Expression::Variable(var) => Expression::Reference(vec![var.to_string()]),
         hcl::Expression::Traversal(traversal) => traversal_to_expression(traversal)?,
         hcl::Expression::FuncCall(func_call) => {
-            if func_call.expand_final {
-                bail!(
-                    "argument expansion (`...`) in {}() is not supported yet",
-                    func_call.name
-                );
-            }
             let args = func_call
                 .args
                 .iter()
@@ -724,6 +1052,7 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
             Expression::FunctionCall {
                 name: func_call.name.to_string(),
                 args,
+                expand_last: func_call.expand_final,
             }
         }
         hcl::Expression::Conditional(cond) => Expression::Conditional {
@@ -844,10 +1173,7 @@ fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expressio
 
 /// Convert a nested block (e.g. `ingress { ... }`) to a map value.
 fn parse_nested_block_as_value(block: &hcl::Block) -> Result<Value> {
-    if block.identifier() == "dynamic" {
-        bail!("dynamic blocks are not supported yet");
-    }
-    let mut entries = Vec::new();
+    let mut entries: Vec<(String, Value)> = Vec::new();
 
     for structure in block.body().iter() {
         match structure {
@@ -857,22 +1183,13 @@ fn parse_nested_block_as_value(block: &hcl::Block) -> Result<Value> {
                 entries.push((attr.key.to_string(), value));
             }
             hcl::Structure::Block(inner) => {
-                let ident = inner.identifier();
-                let nested = parse_nested_block_as_value(inner)?;
+                let (ident, nested) = nested_block(inner)?;
                 // Repeated nested blocks collect into a list
-                if let Some(pos) = entries.iter().position(|(k, _)| k == ident) {
-                    let (_, existing) = entries.remove(pos);
-                    let list = match existing {
-                        Value::List(mut items) => {
-                            items.push(nested);
-                            items
-                        }
-                        other => vec![other, nested],
-                    };
-                    entries.push((ident.to_string(), Value::List(list)));
-                } else {
-                    entries.push((ident.to_string(), nested));
-                }
+                let existing = entries
+                    .iter()
+                    .position(|(k, _)| *k == ident)
+                    .map(|pos| entries.remove(pos).1);
+                entries.push((ident, push_block(existing, nested)));
             }
         }
     }
@@ -905,6 +1222,9 @@ fn expr_to_string(expr: &hcl::Expression) -> String {
                     }
                     hcl::expr::TraversalOperator::Index(idx) => {
                         out.push_str(&format!("[{}]", expr_to_string(idx)));
+                    }
+                    hcl::expr::TraversalOperator::LegacyIndex(n) => {
+                        out.push_str(&format!("[{n}]"));
                     }
                     _ => {}
                 }

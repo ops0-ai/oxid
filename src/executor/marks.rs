@@ -306,7 +306,15 @@ impl<'a> Marks<'a> {
         match expr {
             Expression::Reference(parts) => self.reference(parts),
             Expression::Literal(v) => self.value(v),
-            Expression::FunctionCall { name, args: exprs } => {
+            // `f(list...)`: the arguments are not the call's, so any mark marks it all.
+            Expression::FunctionCall {
+                args: exprs,
+                expand_last: true,
+                ..
+            } => whole(exprs.iter().any(|a| self.mark(a).deep())),
+            Expression::FunctionCall {
+                name, args: exprs, ..
+            } => {
                 let args: Vec<M> = exprs.iter().map(|a| self.mark(a)).collect();
                 let arg = |i: usize| args.get(i).cloned().unwrap_or(M::Clean);
                 match name.as_str() {
@@ -452,10 +460,15 @@ impl<'a> Marks<'a> {
                     false => M::elems(result),
                 }
             }
-            Expression::Template(parts) => whole(parts.iter().any(|p| match p {
-                TemplatePart::Literal(_) => false,
-                TemplatePart::Interpolation(e) | TemplatePart::Directive(e) => self.mark(e).deep(),
-            })),
+            Expression::Template(parts) => whole(
+                parts
+                    .iter()
+                    .flat_map(TemplatePart::expressions)
+                    .any(|e| self.mark(e).deep()),
+            ),
+            Expression::DynamicBlocks {
+                for_each, content, ..
+            } => whole(self.mark(for_each).deep() || self.mark(content).deep()),
             Expression::Index { collection, key } => {
                 if self.mark(key).deep() {
                     return M::Whole;
@@ -483,16 +496,22 @@ impl<'a> Marks<'a> {
             Expression::Literal(Value::List(items)) => {
                 Some(items.iter().map(|i| self.value(i)).collect())
             }
-            Expression::FunctionCall { name, args } if name == "concat" => {
+            Expression::FunctionCall {
+                name,
+                args,
+                expand_last: false,
+            } if name == "concat" => {
                 let mut out = Vec::new();
                 for a in args {
                     out.extend(self.items(a)?);
                 }
                 Some(out)
             }
-            Expression::FunctionCall { name, args } if name == "flatten" && args.len() == 1 => {
-                self.flat(&args[0])
-            }
+            Expression::FunctionCall {
+                name,
+                args,
+                expand_last: false,
+            } if name == "flatten" && args.len() == 1 => self.flat(&args[0]),
             e => self.local(e, |s, e| s.items(e))?,
         }
     }

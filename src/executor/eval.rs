@@ -323,9 +323,15 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
         Expression::Reference(parts) => resolve_reference(parts, ctx)
             .with_context(|| format!("in reference `{}`", join_ref(parts))),
         Expression::Template(parts) => eval_template(parts, ctx),
-        Expression::FunctionCall { name, args } => {
+        Expression::FunctionCall {
+            name,
+            expand_last: true,
+            ..
+        } => bail!("argument expansion (`...`) in {name}() is not supported yet"),
+        Expression::FunctionCall { name, args, .. } => {
             call_function(name, args, ctx).with_context(|| format!("in call to {}()", name))
         }
+        Expression::DynamicBlocks { .. } => bail!("dynamic blocks are not supported yet"),
         Expression::Conditional {
             condition,
             true_val,
@@ -503,7 +509,9 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
                     ),
                 }
             }
-            TemplatePart::Directive(_) => bail!("template directives are not supported yet"),
+            TemplatePart::If { .. } | TemplatePart::For { .. } => {
+                bail!("template directives (%{{if}} / %{{for}}) are not supported yet")
+            }
         }
     }
     Ok(if any_unknown {
@@ -1231,7 +1239,8 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 }
                 Ok(())
             }
-            Expression::FunctionCall { name, args } => {
+            Expression::DynamicBlocks { .. } => bail!("dynamic blocks are not supported yet"),
+            Expression::FunctionCall { name, args, .. } => {
                 if !is_builtin(name) && name != "try" && name != "can" {
                     bail!(
                         "call to unknown function `{}()` (not supported by oxid)",

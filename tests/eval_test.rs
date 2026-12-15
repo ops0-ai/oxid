@@ -36,15 +36,38 @@ fn err_of(r: anyhow::Result<impl std::fmt::Debug>) -> String {
     format!("{:#}", r.expect_err("expected an error"))
 }
 
+/// Load `src` as the `name` file of a directory, as every command does.
+fn load_file(name: &str, src: &str) -> anyhow::Result<WorkspaceConfig> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(name), src).unwrap();
+    oxid::config::loader::load_workspace(dir.path())
+}
+
+fn load(src: &str) -> anyhow::Result<WorkspaceConfig> {
+    load_file("main.tf", src)
+}
+
 // ─── Parser: unsupported constructs are errors ─────────────────────────────
 
 #[test]
 fn unsupported_top_level_blocks_error() {
-    for block in ["moved", "removed", "import", "check"] {
+    for block in ["import", "check"] {
         let src = format!("{} {{\n}}\n", block);
         let e = err_of(parse(&src));
         assert!(e.contains("not supported yet"), "{}: {}", block, e);
         assert!(e.contains(block), "{}", e);
+    }
+    // Parsed, and refused when loaded until moves and removals run.
+    for (block, src) in [
+        ("moved", "moved {\n  from = a_b.x\n  to = a_b.y\n}\n"),
+        ("removed", "removed {\n  from = a_b.x\n}\n"),
+    ] {
+        parse(src).unwrap();
+        let e = err_of(load(src));
+        assert!(
+            e.contains(&format!("`{block}` blocks are not supported yet")),
+            "{e}"
+        );
     }
     let e = err_of(parse("bogus \"x\" {\n}\n"));
     assert!(e.contains("unknown top-level block type `bogus`"), "{}", e);
@@ -52,15 +75,19 @@ fn unsupported_top_level_blocks_error() {
 
 #[test]
 fn dynamic_blocks_and_provisioners_error() {
-    let e = err_of(parse(
-        r#"resource "aws_sg" "x" {
+    let src = r#"resource "aws_sg" "x" {
   dynamic "ingress" {
     for_each = [1]
     content { from_port = ingress.value }
   }
-}"#,
-    ));
-    assert!(e.contains("dynamic blocks are not supported yet"), "{}", e);
+}"#;
+    parse(src).unwrap();
+    let e = err_of(load(src));
+    assert!(
+        e.contains("aws_sg.x: dynamic blocks are not supported yet"),
+        "{}",
+        e
+    );
 
     let e = err_of(parse(
         r#"resource "null_resource" "x" {
@@ -94,11 +121,11 @@ resource "a_b" "y" {
     assert_eq!(lc.ignore_changes, vec!["tags", "ami"]);
     assert_eq!(ws.resources[1].lifecycle.ignore_changes, vec!["all"]);
 
-    let e = err_of(parse(
-        r#"resource "a_b" "x" {
+    let src = r#"resource "a_b" "x" {
   lifecycle { replace_triggered_by = [a_b.y] }
-}"#,
-    ));
+}"#;
+    parse(src).unwrap();
+    let e = err_of(load(src));
     assert!(
         e.contains("replace_triggered_by is not supported yet"),
         "{}",
@@ -699,11 +726,36 @@ resource "c_d" "z" {}"#,
 
 #[test]
 fn tf_json_dynamic_is_rejected() {
-    let e = err_of(oxid::hcl::json_parser::parse_tf_json(
-        r#"{"resource": {"a_b": {"x": {"dynamic": {"ingress": {"for_each": [], "content": {}}}}}}}"#,
-        Path::new("t.tf.json"),
-    ));
+    let src = r#"{"resource": {"a_b": {"x": {"dynamic": {"ingress": {"for_each": [], "content": {}}}}}}}"#;
+    oxid::hcl::json_parser::parse_tf_json(src, Path::new("t.tf.json")).unwrap();
+    let e = err_of(load_file("main.tf.json", src));
     assert!(e.contains("dynamic blocks are not supported yet"), "{}", e);
+}
+
+/// Parsed syntax that evaluation does not run yet fails when evaluated (an expression read at
+/// run time, such as a map key, never passes the load-time refusals).
+#[test]
+fn new_syntax_is_refused_when_evaluated() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  t = "%{ for x in [1] }${x}%{ endfor }"
+  e = concat([[1]]...)
+  dynamic "d" {
+    for_each = [1]
+    content {}
+  }
+}"#,
+    )
+    .unwrap();
+    let c = ctx(&ws, &[]);
+    for (attr, want) in [
+        ("t", "template directives"),
+        ("e", "argument expansion (`...`) in concat()"),
+        ("d", "dynamic blocks are not supported yet"),
+    ] {
+        let e = err_of(eval_expression(&ws.resources[0].attributes[attr], &c));
+        assert!(e.contains(want), "{attr}: {e}");
+    }
 }
 
 #[test]
