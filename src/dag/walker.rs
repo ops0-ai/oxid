@@ -110,10 +110,14 @@ impl DagWalker {
             return Ok(Vec::new());
         }
 
-        // Count only resource/data nodes for progress display (skip outputs)
+        // Progress counts the nodes it shows: resources and data sources (not outputs), and
+        // with a filter only those it names, so the first completion reads [1/N].
         let resource_count = graph
             .node_indices()
             .filter(|idx| walked(idx) && !matches!(graph[*idx], DagNode::Output { .. }))
+            .filter(|idx| {
+                (changed_addresses.as_ref()).is_none_or(|c| c.contains_key(graph[*idx].address()))
+            })
             .count();
 
         // Wall clock for the entire operation — shows parallelism in timestamps
@@ -226,7 +230,7 @@ impl DagWalker {
 
                     statuses.insert(node_idx, result.status.clone());
                     completed_count += 1;
-                    if !is_output {
+                    if !is_output && node_info.is_some() {
                         resource_completed += 1;
                     }
 

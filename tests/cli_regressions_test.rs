@@ -1422,6 +1422,40 @@ resource "null_resource" "b" {{ triggers = {{ aid = null_resource.a.id }} }}
     assert!(!shown.contains(&upper), "{shown}");
 }
 
+/// Apply progress counts the resources it changes: the first completion is [1/N], and
+/// unchanged resources and outputs count for nothing.
+#[test]
+fn progress_counters_count_changed_resources_only() {
+    let config = |third: bool| {
+        format!(
+            r#"{NULL_ONLY}
+resource "null_resource" "a" {{}}
+resource "null_resource" "b" {{}}
+{}
+output "a" {{ value = null_resource.a.id }}
+"#,
+            if third {
+                r#"resource "null_resource" "c" {}"#
+            } else {
+                ""
+            }
+        )
+    };
+    let dir = project(&config(false));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        apply.contains("[1/2]") && apply.contains("[2/2]"),
+        "{apply}"
+    );
+    std::fs::write(dir.path().join("main.tf"), config(true)).unwrap();
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        apply.contains("null_resource.c: Creation complete") && apply.contains("[1/1]"),
+        "{apply}"
+    );
+}
+
 /// Map entries that do not change show without `+` in an in-place update and in `state show`,
 /// as in Terraform: they are not being added.
 #[test]
