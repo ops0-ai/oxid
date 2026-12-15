@@ -393,8 +393,13 @@ expressions resolved on demand, and graph edges pass through them.
   with an "Invalid provider source" error (T6), and `add_orphans` derives `base_address` by
   splitting at `[`, which gives `module.c` for `module.c[0].x.y` (T6).
   Rows are read again under the locks, and the command stops if what it locked changed. `state
-  rm` of a module instance deletes the locked rows one by one, not in one transaction (an error
-  in the middle leaves the rest; running it again removes them).
+  rm` deletes the locked rows in one transaction (`commit_batch`), each checked against the
+  version just read and with a `delete` history row. Both refuse while journaled operations at a
+  source address were never saved. Until T6, `plan`, `apply` and `destroy` refuse to delete any
+  row with a `module_path` (`engine::refuse_module_deletes`), since the formatter, plan JSON and
+  `-target` still read root addresses; T6 removes that refusal. `import tfstate` refuses when a
+  root row has the type and `id` of an incoming module instance (a row oxid v0.5.1 collapsed);
+  `sync` needs no such check, since it replaces that root row with the file's.
 - **`state list`.** `--filter module=PATH` exists (`src/main.rs:2548`) and now finds rows; it
   matches `module_path` exactly (`src/state/sqlite.rs:284-285`), so nested children are not
   included.
