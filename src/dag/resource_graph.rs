@@ -549,7 +549,7 @@ fn evaluate_for_each(
     match val {
         serde_json::Value::Object(map) => Ok(Some(map.into_iter().collect())),
         // Lists and sets both evaluate to arrays: only a set (unique keys) is accepted.
-        serde_json::Value::Array(_) if !is_set_expr(for_each_expr, workspace) => bail!(
+        serde_json::Value::Array(_) if !is_set_expr(for_each_expr, workspace, ctx) => bail!(
             "{}: Invalid for_each argument: The given \"for_each\" argument value is \
              unsuitable: the \"for_each\" argument must be a map, or set of strings, and you \
              have provided a value of type {}. Use toset(...) to make a set of strings.",
@@ -592,14 +592,20 @@ fn evaluate_for_each(
 /// Whether a `for_each` expression whose value is an array is a set rather than a list or
 /// tuple. Values carry no type, so this reads the expression: `toset(...)` and the other set
 /// functions, a `set(...)`-typed variable, or a local made of those. As in Terraform, a
-/// conditional, `try` or `coalesce` with any set branch unifies to a set (`c ? toset(l) : []`).
+/// conditional or `coalesce` with any set branch unifies to a set (`c ? toset(l) : []`), while
+/// `try` has the type of its first argument that evaluates without error.
 /// Attributes and elements of other values (resources, nested variable attributes) are given
 /// the benefit of the doubt; `build_dag` still refuses a duplicate instance address.
-fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig) -> bool {
+fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig, ctx: &EvalContext) -> bool {
+    let is_set = |e: &Expression| is_set_expr(e, workspace, ctx);
     match expr {
         Expression::FunctionCall { name, args } => match name.as_str() {
             "toset" | "setunion" | "setintersection" | "setsubtract" | "setproduct" => true,
-            "try" | "coalesce" => args.iter().any(|a| is_set_expr(a, workspace)),
+            "try" => args
+                .iter()
+                .find(|a| eval_expression(a, ctx).is_ok())
+                .is_some_and(is_set),
+            "coalesce" => args.iter().any(is_set),
             _ => false,
         },
         Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
@@ -610,16 +616,15 @@ fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig) -> bool {
                         .is_some_and(|t| t.trim_start().starts_with("set"))
             })
         }
-        Expression::Reference(p) if p.len() == 2 && p[0] == "local" => workspace
-            .locals
-            .get(&p[1])
-            .is_some_and(|e| is_set_expr(e, workspace)),
+        Expression::Reference(p) if p.len() == 2 && p[0] == "local" => {
+            workspace.locals.get(&p[1]).is_some_and(is_set)
+        }
         Expression::Reference(_) | Expression::GetAttr { .. } | Expression::Index { .. } => true,
         Expression::Conditional {
             true_val,
             false_val,
             ..
-        } => is_set_expr(true_val, workspace) || is_set_expr(false_val, workspace),
+        } => is_set(true_val) || is_set(false_val),
         _ => false,
     }
 }

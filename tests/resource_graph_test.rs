@@ -283,3 +283,31 @@ fn duplicate_instance_address_is_rejected() {
         "{err:#}"
     );
 }
+
+/// P1-13: `try()` has the type of its first argument that evaluates, as in Terraform: a list
+/// there is refused even when a later argument is a set, and a set there is accepted. A
+/// conditional or `coalesce` with a set branch still unifies to a set.
+#[test]
+fn for_each_try_is_judged_by_its_first_successful_argument() {
+    let build = |for_each: &str| {
+        let src = format!(
+            "variable \"l\" {{\n  type    = list(string)\n  default = [\"a\", \"a\"]\n}}\n\
+             variable \"s\" {{\n  type    = set(string)\n  default = [\"a\"]\n}}\n\
+             resource \"a_b\" \"x\" {{ for_each = {for_each} }}\n"
+        );
+        let ws = parse_hcl(&src, Path::new("test.tf")).unwrap();
+        let vars = build_variable_defaults(&ws).unwrap();
+        build_resource_dag(&ws, &build_provider_map(&ws), &vars).map(|(g, _)| g.node_count())
+    };
+    let err = build("try(var.l, toset([]))").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("must be a map, or set of strings"),
+        "{err:#}"
+    );
+    assert_eq!(build("try(var.s, [])").unwrap(), 1);
+    // The first argument fails: the set in the second is used.
+    assert_eq!(build("try(var.l[5], toset([\"b\"]))").unwrap(), 1);
+    assert!(build("try(var.l[5], var.l)").is_err());
+    assert_eq!(build("coalesce(var.l, toset([\"b\"]))").unwrap(), 1);
+    assert_eq!(build("true ? var.l : toset([])").unwrap(), 1);
+}
