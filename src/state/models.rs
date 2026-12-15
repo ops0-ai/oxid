@@ -763,8 +763,9 @@ impl TfState {
 
     /// Refuses an import into a workspace holding rows that oxid v0.5.1 or earlier imported
     /// at root addresses for what this state has in modules: an existing managed root row
-    /// (`existing`: address, type, attributes JSON) with the type and `id` of an incoming
-    /// managed module instance. Importing next to it would track one object twice.
+    /// (`existing`: address, type, attributes JSON) at the address of an incoming managed
+    /// module instance without its module path, with its `id`, unless the state has that
+    /// object at that root address too. Importing next to it would track one object twice.
     pub(crate) fn refuse_collapsed(
         &self,
         existing: &[(String, String, String)],
@@ -778,16 +779,31 @@ impl TfState {
                     .to_string(),
             )
         };
-        let incoming: std::collections::HashMap<(String, String), String> = self
-            .instances()
-            .filter(|(_, r, _)| !r.module_path().is_empty() && r.mode == "managed")
-            .filter_map(|(a, r, i)| Some(((r.resource_type.clone(), id_of(&i.attributes)?), a)))
-            .collect();
+        // (root address, type, id) of each managed instance: the module ones by the root
+        // address an older oxid stored them at.
+        let managed = self.instances().filter(|(_, r, _)| r.mode == "managed");
+        let (mut in_modules, mut at_root) = (std::collections::HashMap::new(), Vec::new());
+        for (address, r, i) in managed {
+            let Some(id) = id_of(&i.attributes) else {
+                continue;
+            };
+            let key = |root: String| (root, r.resource_type.clone(), id.clone());
+            match r.module_path() {
+                "" => at_root.push(key(address)),
+                module => {
+                    let root = address[module.len() + 1..].to_string();
+                    in_modules.insert(key(root), address);
+                }
+            }
+        }
+        for root in &at_root {
+            in_modules.remove(root);
+        }
         let mut collapsed: Vec<String> = existing
             .iter()
             .filter_map(|(address, ty, attrs)| {
                 let id = id_of(&serde_json::from_str(attrs).ok()?)?;
-                let module = incoming.get(&(ty.clone(), id))?;
+                let module = in_modules.get(&(address.clone(), ty.clone(), id))?;
                 Some(format!("{address} (the same object as {module})"))
             })
             .collect();

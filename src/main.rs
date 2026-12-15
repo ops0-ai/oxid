@@ -2618,7 +2618,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 if rows.iter().map(|r| &r.address).ne(&addresses) {
                     bail!("{}", state_changed(address));
                 }
-                refuse_pending_at(&*backend, &ws.id, &addresses).await?;
+                refuse_pending_at(&*backend, &ws.id, address, &addresses).await?;
                 // One transaction, each delete checked against the version just read, with
                 // its history row.
                 let writes: Vec<state::models::BatchWrite> = rows
@@ -2669,8 +2669,12 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 if pairs(&moves) != pairs(&planned) {
                     bail!("{}", state_changed(source));
                 }
-                let from: Vec<String> = moves.iter().map(|m| m.from.clone()).collect();
-                refuse_pending_at(&*backend, &ws.id, &from).await?;
+                let touched: Vec<String> = moves
+                    .iter()
+                    .flat_map(|m| [m.from.clone(), m.to.clone()])
+                    .collect();
+                refuse_pending_at(&*backend, &ws.id, source, &touched).await?;
+                refuse_pending_at(&*backend, &ws.id, destination, &[]).await?;
                 backend.move_resources(&ws.id, &moves).await
             }
             .await;
@@ -2952,18 +2956,30 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
     Ok(())
 }
 
-/// Refuses when operations were started but never saved at `addresses`: the rows may not match
-/// the real objects, and moving or removing them would leave the journal pointing elsewhere.
+/// Whether `address` is `source` or inside module instance `source` (with or without a row).
+fn is_under(source: &str, address: &str) -> bool {
+    use config::address::{Address, ModuleInstance};
+    let module = ModuleInstance::parse(source).ok().filter(|m| !m.is_root());
+    address == source
+        || module.is_some_and(|m| {
+            Address::parse(address).is_ok_and(|a| a.module_instance().is_within(&m))
+        })
+}
+
+/// Refuses when operations were started but never saved at `address` or under it, or at any
+/// of `also`: the rows may not match the real objects, and moving or removing them would leave
+/// the journal pointing elsewhere.
 async fn refuse_pending_at(
     backend: &dyn StateBackend,
     workspace_id: &str,
-    addresses: &[String],
+    address: &str,
+    also: &[String],
 ) -> Result<()> {
     let pending: Vec<String> = backend
         .list_pending_ops(workspace_id, state::lock::process_holder())
         .await?
         .into_iter()
-        .filter(|op| addresses.contains(&op.address))
+        .filter(|op| is_under(address, &op.address) || also.contains(&op.address))
         .map(|op| format!("{} ({})", op.address, op.action))
         .collect();
     if !pending.is_empty() {

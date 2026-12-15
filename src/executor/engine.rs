@@ -369,6 +369,8 @@ impl ResourceEngine {
             true => destroy_addresses(workspace, targets, &managed_addresses(&rows))?,
             false => Vec::new(),
         };
+        // Before the refresh, which would start a module's provider or drop a gone row.
+        refuse_module_deletes(rows.iter().filter(|r| to_destroy.contains(&r.address)))?;
         if destroy && refresh {
             refreshed = self
                 .refresh_for_destroy(workspace, &rows, &to_destroy)
@@ -978,6 +980,7 @@ impl ResourceEngine {
             .into_iter()
             .filter(|r| orphan_set.contains(&r.address))
             .collect();
+        refuse_module_deletes(orphans.iter().copied())?;
         check_orphans_prevent_destroy(workspace, &orphans)?;
         self.start_orphan_providers(workspace, &orphan_graph(&orphans, &provider_map))
             .await?;

@@ -186,6 +186,18 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
 /// object twice, so it is refused, writing nothing; sync replaces the root row with the root's
 /// own object and adds module.a's, so one row tracks each object.
 async fn check_collapsed_import(b: &dyn StateBackend) {
+    // Not refused: the same import again (the root row holds the root's own object), and a
+    // root row elsewhere sharing a module object's type and id (ids can repeat: `none`).
+    let again = b.create_workspace("again").await.unwrap();
+    b.import_tfstate(&again, &module_state()).await.unwrap();
+    let imported = b.import_tfstate(&again, &module_state()).await.unwrap();
+    assert_eq!((imported.imported, imported.skipped), (0, 7));
+    let other = b.create_workspace("other").await.unwrap();
+    let mut q = ResourceState::new(&other, "null_resource", "q", "null_resource.q");
+    q.attributes_json = r#"{"id":"a","triggers":null}"#.into();
+    b.upsert_resource_checked(&q, None).await.unwrap();
+    b.import_tfstate(&other, &module_state()).await.unwrap();
+
     let ws = b.create_workspace("old").await.unwrap();
     let mut old = ResourceState::new(&ws, "null_resource", "x", "null_resource.x");
     old.attributes_json = r#"{"id":"a","triggers":null}"#.into();
@@ -709,8 +721,9 @@ fn state_rm_takes_module_addresses() {
         assert!(out.contains("carol@elsewhere"), "{out}");
         assert_eq!(cli_rows(d).len(), 7);
     }
-    // An operation started but never saved under it: rm and mv refuse, naming it.
-    let pending = "module.d[\"k\"].null_resource.y[\"k\"]";
+    // An operation started but never saved under it (a create with no row yet): rm and mv
+    // refuse, naming it.
+    let pending = "module.d[\"k\"].module.e.null_resource.new";
     let op = journal(d, pending, true);
     for args in [
         &["state", "rm", "module.d[\"k\"]"][..],
@@ -734,7 +747,8 @@ fn state_rm_takes_module_addresses() {
         let path = d.join(".oxid/oxid.db");
         let b = oxid::state::sqlite::SqliteBackend::open(path.to_str().unwrap()).unwrap();
         let ws = b.get_workspace("default").await.unwrap().unwrap().id;
-        b.get_resource_history(&ws, pending, 10).await.unwrap()
+        let removed = "module.d[\"k\"].null_resource.y[\"k\"]";
+        b.get_resource_history(&ws, removed, 10).await.unwrap()
     });
     assert_eq!(history[0].action, "delete", "{history:?}");
     // `module.c` is the instance without a key, not `module.c[0]`: refused, naming it.
@@ -968,10 +982,13 @@ fn module_state_export_round_trips() {
         .unwrap();
     assert_eq!(b["provider"], IN_CHILD);
     // Plan stops before it would start a child module's provider, deleting nothing.
-    let out = fails(oxid_env(d, &["plan"], &env));
-    assert!(
-        out.contains("This would delete resources in modules"),
-        "{out}"
-    );
+    // `plan -destroy` too: refused before its refresh would start that provider.
+    for args in [&["plan"][..], &["plan", "-destroy"]] {
+        let out = fails(oxid_env(d, args, &env));
+        assert!(
+            out.contains("This would delete resources in modules"),
+            "{out}"
+        );
+    }
     assert!(!out.contains("will be destroyed"), "{out}");
 }
