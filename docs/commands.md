@@ -332,8 +332,8 @@ attribute), worked out from the configuration as `plan` does, without those the 
 provider schema gives: that is what Terraform saves, and Terraform 1.5 otherwise plans an update
 that only changes which attributes are sensitive. Each mark is written as the cty path the provider
 schema gives it (attributes of objects and blocks, list block elements, map keys; a mark that
-names no element of a list block holding several covers the whole block). Run it where the
-configuration is (`-c`), after `oxid init`: schemas come only from the provider versions locked in
+names no element of a list block holding several covers the whole block). Run it from the
+configuration directory (it reads `.terraform.lock.hcl` there), after `oxid init`: schemas come only from the provider versions locked in
 `.terraform.lock.hcl` and already in the provider cache (nothing is downloaded, and the lock file is
 not touched; in a fresh checkout run `oxid init` first). If the configuration
 cannot be loaded, the stored marks less the schema's are written; if a provider's schema cannot be

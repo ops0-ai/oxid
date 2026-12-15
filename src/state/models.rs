@@ -599,14 +599,15 @@ fn path_step<'a>(
             ))
         }
         // SINGLE and GROUP blocks are objects; LIST blocks lists (one written once is
-        // element 0; with more elements a step without an index ends at the block), MAP
+        // element 0; otherwise, or not known, a step without an index ends at the block), MAP
         // blocks maps of objects; SET elements have no path.
         SchemaAt::Nested(1 | 5, block) => path_step(SchemaAt::Block(block), step, None),
         SchemaAt::Nested(2, block) if step.is_u64() => {
             Some((vec![index(step)], SchemaAt::Block(block)))
         }
         SchemaAt::Nested(2, block) => {
-            if elements.is_some_and(|n| n > 1) {
+            // Only when the stored value shows a single element.
+            if elements != Some(1) {
                 return None;
             }
             let (mut steps, next) = path_step(SchemaAt::Block(block), step, None)?;
@@ -977,10 +978,8 @@ mod tests {
             json!([attr("tags"), index(json!("k"))])
         );
         assert_eq!(path(r#"obj["a"]"#), json!([attr("obj"), attr("a")]));
-        assert_eq!(
-            path(r#"subject["cn"]"#),
-            json!([attr("subject"), index(json!(0)), attr("cn")])
-        );
+        // The element count not known: the whole block.
+        assert_eq!(path(r#"subject["cn"]"#), json!([attr("subject")]));
         assert_eq!(
             path(r#"subject[1]["cn"]"#),
             json!([attr("subject"), index(json!(1)), attr("cn")])
