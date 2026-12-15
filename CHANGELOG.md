@@ -4,6 +4,8 @@
 
 ### Added
 
+- **`oxid apply <planfile>` applies a plan saved by `oxid plan -out`**, exactly as saved: no new plan and no prompt, as in Terraform. It is refused, changing nothing, if anything the plan was made from has changed since: the state rows of what it changes or reads (applying the same plan twice is refused), the configuration files, any variable value, `.terraform.lock.hcl`, the selected workspace or the oxid version. Values unknown at plan time are filled in by the provider, and each apply-time provider plan must agree with the saved one. The file carries a SHA-256 of its contents, so a damaged or edited file is refused by `apply` and `show` (integrity only: whoever can write the file can recompute it). `-target` with a saved plan, and saved destroy plans, are refused. See "Saved plans" in docs/commands.md.
+
 - **`-var NAME=VALUE` and `-var-file FILE`** (both repeatable, with one dash or two). They override `terraform.tfvars`, `*.auto.tfvars` and `TF_VAR_*`, and a later one overrides an earlier one, as in Terraform. A list, map, object, tuple or `any` variable takes an HCL value (`-var 'ids=["a","b"]'`); a `-var` for an undeclared variable is an error.
 
 ### Security
@@ -13,6 +15,10 @@
 - **Provider signatures were checked against keys from the registry being checked.** A compromised registry could send its own key with a matching signature. Official `hashicorp/*` providers from registry.terraform.io must now be signed with HashiCorp's release key built into oxid (`C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F`, from hashicorp.com/security), as Terraform does. Other providers keep the old check against the keys their registry sends, and oxid now prints a note saying so when it installs one. If HashiCorp ever signs with a different key, installing new `hashicorp/*` providers fails until oxid is updated (already-locked versions keep working). Only the key's current signing subkey (`374E C75B 4859 1360 4A83 1CC7 C820 C6D5 CD27 AB87`) is accepted, not its expired or encryption-only subkeys. An official provider already in the cache from an earlier version (verified against the registry's key) is downloaded and verified again once, so the first run after upgrading needs network access.
 - **A registry could install a different provider archive than the one asked for.** The archive was matched to its signed `SHA256SUMS` line by the file name the registry gave, so a hostile registry could serve another version or platform of a genuinely signed provider. The file name must now be `terraform-provider-<type>_<version>_<os>_<arch>.zip` (any case) for the requested version and this machine's platform. Terraform does not check this name: a private registry that serves archives under other names is now refused.
 - **State and log files were created readable by other users.** `.oxid/oxid.db` (and its `-wal`/`-shm` files), the `--log-file` file and the directories oxid creates for them followed the umask, usually 0644/0755, so another user on a shared host or CI runner could read the state's secrets. On Unix they are now created owner-only: files 0600, directories (`.oxid`, `.oxid/providers`, a missing log directory) 0700. Existing files and directories are left as they are; oxid warns when the state database or log file is readable by others (`chmod 600` it). Saved plans (`-out`) and errored-objects files were already 0600.
+
+### Changed
+
+- **Saved plans now hold sensitive values**, as Terraform's do, since `oxid apply <planfile>` needs them; before, `plan -out` left them out. The file is still written owner-only (0600); treat it as a secret. `oxid show` masks them; `oxid show -json`, like `plan -json`, includes them. Plan files written by earlier versions are refused by `show` and `apply` (re-run `oxid plan -out`).
 
 ### Fixed
 

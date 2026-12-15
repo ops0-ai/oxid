@@ -126,8 +126,8 @@ enum Commands {
         #[arg(long)]
         destroy: bool,
 
-        /// Save the plan to a file to inspect with `oxid show` (`oxid apply` makes a new plan
-        /// and cannot apply a saved one). Sensitive values are left out of the file.
+        /// Save the plan to a file, to inspect with `oxid show` and apply with
+        /// `oxid apply <file>`. The file holds sensitive values in plain text (owner-only, 0600).
         #[arg(long = "out")]
         out_file: Option<String>,
 
@@ -148,6 +148,9 @@ enum Commands {
 
     /// Apply infrastructure changes with resource-level parallelism
     Apply {
+        /// A plan saved by `oxid plan -out`: applied as it is, without a new plan or a prompt
+        plan_file: Option<String>,
+
         /// Apply only specific resource address(es)
         #[arg(short, long)]
         target: Vec<String>,
@@ -539,9 +542,10 @@ async fn main() -> Result<()> {
             json,
         } => cmd_show(plan_file, json),
         Commands::Apply {
+            ref plan_file,
             ref target,
             auto_approve,
-        } => cmd_apply(&cli, target, auto_approve).await,
+        } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref()).await,
         Commands::Destroy {
             ref target,
             auto_approve,
@@ -1079,6 +1083,8 @@ async fn cmd_plan(
     out_file: Option<&str>,
 ) -> Result<bool> {
     let workspace = load_selected_workspace(cli)?;
+    // Hashed with the configuration just loaded: an edit during the plan must not be bound to it.
+    let digests = out_file.map(|_| digests(cli, &workspace)).transpose()?;
 
     // Validate count/for_each references before planning
     let validation_errors = dag::validation::validate_count_references(&workspace);
@@ -1106,17 +1112,30 @@ async fn cmd_plan(
         .await?;
     engine.shutdown().await?;
 
-    // Save plan to file if -out is specified: owner-only, sensitive values left out
-    if let Some(path) = out_file {
-        let plan_json = serde_json::to_vec(&redacted_plan(&plan, &workspace)?)
-            .context("Failed to serialize plan")?;
-        write_private_file(Path::new(path), &plan_json)
+    // Save plan to file if -out is specified: owner-only (it holds sensitive values)
+    if let (Some(path), Some((config_sha256, lock_sha256))) = (out_file, digests) {
+        let saved = SavedPlan {
+            oxid_version: env!("CARGO_PKG_VERSION").to_string(),
+            workspace: ws.name.clone(),
+            workspace_id: ws.id.clone(),
+            config_sha256,
+            lock_sha256,
+            destroy,
+            plan: &plan,
+        };
+        let body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
+        let file = PlanFile {
+            format: PLAN_FILE_FORMAT.to_string(),
+            sha256: sha256_hex(body.as_bytes()),
+            body,
+        };
+        write_private_file(Path::new(path), &serde_json::to_vec(&file)?)
             .context(format!("Failed to write plan file: {}", path))?;
         println!(
-            "\nSaved plan to {}. To view: {} or {}",
+            "\nSaved plan to {}. To view: {}. To apply exactly this plan: {}",
             path.bold(),
             format!("oxid show {}", path).cyan(),
-            format!("oxid show -json {}", path).cyan(),
+            format!("oxid apply {}", path).cyan(),
         );
     }
 
@@ -1164,39 +1183,151 @@ impl Drop for StdoutToStderr {
     }
 }
 
-/// The plan as saved by `plan -out`: sensitive attribute values (`sensitive_attrs`),
-/// sensitive outputs and sensitive variables are replaced by null, and `redacted` is set.
-fn redacted_plan(
-    plan: &executor::engine::PlanSummary,
+const PLAN_FILE_FORMAT: &str = "oxid-plan-v1";
+
+/// A plan file: `body` (a [`SavedPlan`] as JSON) kept as the exact bytes `sha256` covers.
+/// Integrity only: anyone who can write the file can also recompute the hash.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PlanFile {
+    format: String,
+    sha256: String,
+    body: String,
+}
+
+/// What `oxid apply <file>` checks before applying `plan` (besides each row's version, in
+/// the plan): same oxid, workspace, configuration and variables, and lock file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedPlan<P> {
+    oxid_version: String,
+    workspace: String,
+    workspace_id: String,
+    config_sha256: String,
+    lock_sha256: Option<String>,
+    destroy: bool,
+    plan: P,
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(data))
+}
+
+/// SHA-256 over the configuration files (names and contents) and the resolved variable values.
+fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Result<String> {
+    use sha2::Digest;
+    let root = Path::new(&cli.config);
+    let mut files = match root.is_file() {
+        true => vec![root.to_path_buf()],
+        false => std::fs::read_dir(root)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(hcl::is_config_file)
+            })
+            .collect(),
+    };
+    files.sort();
+    let mut h = sha2::Sha256::new();
+    for file in &files {
+        let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+        // Name, length, contents: no two file sets hash the same input.
+        h.update(file.file_name().unwrap_or_default().as_encoded_bytes());
+        h.update([0]);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(&data);
+    }
+    let vars: std::collections::BTreeMap<_, _> =
+        executor::engine::build_variable_defaults(workspace)?
+            .into_iter()
+            .collect();
+    h.update(serde_json::to_vec(&vars)?);
+    Ok(hex::encode(h.finalize()))
+}
+
+/// The configuration digest and the lock file digest a saved plan is bound to.
+/// shortcut: hashed just after the configuration is loaded, not from the bytes the loader read,
+/// so an edit in that instant is missed; hash inside the loader if that ever matters.
+fn digests(
+    cli: &Cli,
     workspace: &config::types::WorkspaceConfig,
-) -> Result<serde_json::Value> {
-    let mut v = serde_json::to_value(plan)?;
-    for (i, change) in plan.changes.iter().enumerate() {
-        for key in ["planned_state", "prior_state", "user_config"] {
-            let state = &mut v["changes"][i][key];
-            executor::marks::mask(state, &change.sensitive_attrs, &serde_json::Value::Null);
-        }
+) -> Result<(String, Option<String>)> {
+    Ok((config_digest(cli, workspace)?, lock_digest()?))
+}
+
+/// SHA-256 of `.terraform.lock.hcl` (provider versions and package hashes), if there is one.
+fn lock_digest() -> Result<Option<String>> {
+    match std::fs::read(provider::lockfile::LOCK_FILE_NAME) {
+        Ok(data) => Ok(Some(sha256_hex(&data))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("reading .terraform.lock.hcl"),
     }
-    for (i, out) in plan.outputs.iter().enumerate() {
-        if out.sensitive {
-            if let Some(o) = v["outputs"][i].as_object_mut() {
-                o.remove("value");
-                o.remove("prior");
-            }
-        }
+}
+
+/// Read a plan file written by `plan -out`, refusing one modified or damaged since.
+fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>> {
+    let data = std::fs::read(path).context(format!("Failed to read plan file: {}", path))?;
+    let file: PlanFile = serde_json::from_slice(&data).with_context(|| {
+        format!(
+            "{path} is not an oxid plan file (those from older oxid versions cannot be read), \
+             or it is truncated or corrupt"
+        )
+    })?;
+    if file.format != PLAN_FILE_FORMAT {
+        bail!(
+            "{path}: unsupported plan file format {:?} (this oxid reads {PLAN_FILE_FORMAT}). Re-run `oxid plan -out`.",
+            file.format
+        );
     }
-    for var in workspace.variables.iter().filter(|v| v.sensitive) {
-        if let Some(x) = v["variables"].get_mut(&var.name) {
-            *x = serde_json::json!({ "value": null });
-        }
-        if let Some(x) = v["configuration"]["root_module"]["variables"].get_mut(&var.name) {
-            if let Some(o) = x.as_object_mut() {
-                o.remove("default");
-            }
-        }
+    if sha256_hex(file.body.as_bytes()) != file.sha256 {
+        bail!(
+            "{path}: integrity check failed: the plan file was modified or damaged after `oxid plan` wrote it. Re-run `oxid plan -out`."
+        );
     }
-    v["redacted"] = serde_json::Value::Bool(true);
-    Ok(v)
+    serde_json::from_str(&file.body).with_context(|| format!("Failed to parse plan file: {path}"))
+}
+
+/// The plan in `path`, if it was made from what is here now: the same oxid version, selected
+/// workspace, configuration and variable values, and lock file. Row versions are checked
+/// later, under the locks, as for any plan.
+fn saved_plan_for(
+    path: &str,
+    // `digests` of the configuration loaded for this apply
+    (config_sha256, lock_sha256): (String, Option<String>),
+    ws: &state::models::Workspace,
+) -> Result<executor::engine::PlanSummary> {
+    let saved = read_plan_file(path)?;
+    let stale = |what: &str| {
+        anyhow::anyhow!(
+            "Saved plan is stale: {what} changed since `oxid plan -out={path}`. Run `oxid plan -out` again."
+        )
+    };
+    if saved.oxid_version != env!("CARGO_PKG_VERSION") {
+        bail!(
+            "{path} was made by oxid {}, this is oxid {}: run `oxid plan -out` again.",
+            saved.oxid_version,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    if saved.workspace_id != ws.id {
+        bail!(
+            "{path} is a plan for workspace \"{}\", but workspace \"{}\" is selected.",
+            saved.workspace,
+            ws.name
+        );
+    }
+    if saved.destroy {
+        bail!("{path} is a destroy plan: applying saved destroy plans is not supported yet. Run `oxid destroy`.");
+    }
+    if saved.config_sha256 != config_sha256 {
+        return Err(stale("the configuration or a variable value"));
+    }
+    if saved.lock_sha256 != lock_sha256 {
+        return Err(stale("the provider lock file (.terraform.lock.hcl)"));
+    }
+    Ok(saved.plan)
 }
 
 /// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
@@ -1216,10 +1347,7 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
 fn cmd_show(plan_file: &str, json: bool) -> Result<()> {
     use executor::engine::PlanSummary;
 
-    let data =
-        std::fs::read(plan_file).context(format!("Failed to read plan file: {}", plan_file))?;
-    let plan: PlanSummary = serde_json::from_slice(&data)
-        .context(format!("Failed to parse plan file: {}", plan_file))?;
+    let plan: PlanSummary = read_plan_file(plan_file)?.plan;
 
     if json {
         output::formatter::print_plan_json(&plan);
@@ -1229,18 +1357,30 @@ fn cmd_show(plan_file: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<()> {
+async fn cmd_apply(
+    cli: &Cli,
+    targets: &[String],
+    auto_approve: bool,
+    plan_file: Option<&str>,
+) -> Result<()> {
     tracing::info!(
         event = "command.apply",
         config = %cli.config,
         auto_approve = auto_approve,
         targets = ?targets,
+        plan_file = ?plan_file,
         "Starting apply"
     );
+    if plan_file.is_some() && !targets.is_empty() {
+        bail!("-target cannot be used with a saved plan: plan with -target and -out instead.");
+    }
+    // A saved plan was approved when it was saved, as in Terraform.
+    let auto_approve = auto_approve || plan_file.is_some();
     if !auto_approve {
         require_input(cli)?;
     }
     let workspace = load_selected_workspace(cli)?;
+    let here = plan_file.map(|_| digests(cli, &workspace)).transpose()?;
 
     // Validate count/for_each references before applying
     let validation_errors = dag::validation::validate_count_references(&workspace);
@@ -1258,10 +1398,15 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     let pm = Arc::new(provider_manager(&cli.working_dir));
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
 
-    // Plan first
-    let plan = engine
-        .plan(&workspace, &*backend, &ws.id, true, targets, false)
-        .await?;
+    // Plan first, or the saved plan
+    let plan = match (plan_file, here) {
+        (Some(path), Some(here)) => saved_plan_for(path, here, &ws)?,
+        _ => {
+            engine
+                .plan(&workspace, &*backend, &ws.id, true, targets, false)
+                .await?
+        }
+    };
     // Resource versions the plan is based on (read with the states it planned from);
     // re-checked after locking so a concurrent apply between plan and lock cannot be
     // silently overwritten.

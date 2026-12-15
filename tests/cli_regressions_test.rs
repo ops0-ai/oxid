@@ -731,11 +731,11 @@ fn state_mv_updates_name_and_index() {
     assert_eq!(rows.len(), 2);
 }
 
-/// `plan -out` writes an owner-only file without sensitive values, and the help text does not
-/// promise that apply can use it.
+/// `plan -out` writes an owner-only file (it holds sensitive values, as Terraform's does), and
+/// `oxid show` masks them.
 #[cfg(unix)]
 #[test]
-fn saved_plans_are_private_and_hold_no_secrets() {
+fn saved_plans_are_private_and_show_no_secrets() {
     use std::os::unix::fs::PermissionsExt;
     let dir = project(&format!(
         r#"{NULL_ONLY}
@@ -758,13 +758,9 @@ output "o" {{
     let file = dir.path().join("p.json");
     let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    let saved = std::fs::read_to_string(&file).unwrap();
-    assert!(!saved.contains("s3cr3t-value-123"), "{saved}");
     let shown = ok(oxid(dir.path(), &["show", "p.json"]));
     assert!(shown.contains("null_resource.a"), "{shown}");
-
-    let help = ok(oxid(dir.path(), &["plan", "--help"]));
-    assert!(!help.contains("or `oxid apply`"), "{help}");
+    assert!(!shown.contains("s3cr3t-value-123"), "{shown}");
 }
 
 /// `TF_VAR_*` values of a collection type are parsed as HCL, then converted to the type.
@@ -1096,16 +1092,14 @@ resource "null_resource" "b" {
         .to_string();
     let plan = ok(oxid(dir.path(), &["plan", "--out", "p.json"]));
     assert!(!plan.contains(&password), "{plan}");
-    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
-    assert!(!saved.contains(&password), "{saved}");
     let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.b"]));
     assert!(!shown.contains(&password), "{shown}");
     assert!(shown.contains("\"x\" = (sensitive value)"), "{shown}");
 }
 
 /// A removed resource whose attributes showed a sensitive variable stays masked after the
-/// variable is gone too: in the plan (with `-` lines for what is destroyed), the saved plan
-/// file, `oxid show` and `state show`.
+/// variable is gone too: in the plan (with `-` lines for what is destroyed), `oxid show` of
+/// the saved plan and `state show`.
 #[cfg(unix)]
 #[test]
 fn removed_resources_keep_their_values_masked() {
@@ -1127,8 +1121,6 @@ resource "null_resource" "n" {{
     assert!(plan.contains("will be destroyed"), "{plan}");
     assert!(!plan.contains("SuperSecret123"), "{plan}");
     assert!(plan.contains("(sensitive value)"), "{plan}");
-    let saved = std::fs::read_to_string(dir.path().join("p.json")).unwrap();
-    assert!(!saved.contains("SuperSecret123"), "{saved}");
     let shown = ok(oxid(dir.path(), &["show", "p.json"]));
     assert!(!shown.contains("SuperSecret123"), "{shown}");
     let state = ok(oxid(dir.path(), &["state", "show", "null_resource.n"]));

@@ -155,9 +155,10 @@ oxid init                              # download providers, create state, impor
 oxid init -upgrade                     # allow provider versions other than the locked ones
 oxid plan                              # preview changes
 oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: changes
-oxid plan -out=tfplan                  # save the plan to inspect (apply cannot use it)
-oxid show tfplan                       # show a saved plan
+oxid plan -out=tfplan                  # save the plan (holds secrets: the file is 0600)
+oxid show tfplan                       # show a saved plan (sensitive values masked)
 oxid apply                             # apply changes (exit 1 if you decline)
+oxid apply tfplan                      # apply exactly the saved plan, without a prompt
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid state list                        # list managed resources
@@ -193,6 +194,32 @@ Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-de
 The global options `-c`, `-w`, `-p`/`-parallelism=N`, `-lock-timeout=<duration>` (retry a held lock
 that long; default `0s`, fail at once) and `-input=false` (never prompt: `apply` and `destroy` then
 need `-auto-approve`) go before or after the subcommand.
+
+### Saved plans
+
+`oxid plan -out=tfplan` saves the plan; `oxid apply tfplan` applies exactly that plan, without
+planning again or asking, as in Terraform. Review it first with `oxid show tfplan` (`-json` for
+machine output, which, like `plan -json`, holds sensitive values). Apply refuses the plan, changing
+nothing, when anything it was made from has changed:
+
+- a resource it changes, or one those changes read, has a newer row version in state (another run
+  applied since; applying the same plan twice is refused this way);
+- a `.tf`/`.tf.json`/`.tofu` file in the configuration directory, or the value of a variable
+  (defaults, `*.tfvars`, `TF_VAR_*`, `-var`, `-var-file`: give apply the same variables as plan);
+- `.terraform.lock.hcl` (provider versions and package hashes);
+- the selected workspace, or the oxid version.
+
+Values the plan left as `(known after apply)` are filled in by the provider at apply time, and each
+resource's apply-time plan must agree with the saved one, otherwise the run stops before that change.
+Files read by data sources are not hashed: a change there shows up in that check instead.
+`-target` cannot be combined with a saved plan (plan with `-target -out` instead), and saved destroy
+plans (`plan -destroy -out`) cannot be applied yet: use `oxid destroy`.
+
+The file carries a SHA-256 of its contents, so a truncated, damaged or edited file is refused.
+That is integrity, not authenticity: anyone who can write the file can also recompute the hash, so
+keep plan files where only the people and jobs that may apply can write them. Like Terraform's, a
+plan file holds sensitive values in plain text (planned attributes and variable values). Oxid
+writes it owner-only (0600 on Unix); treat it, and any CI artifact holding it, as a secret.
 
 The workspace a command uses is, in order: `OXID_WORKSPACE`, `TF_WORKSPACE` (both for one process,
 checked like `workspace select`, which refuses while either is set), the one `oxid workspace

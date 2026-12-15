@@ -74,9 +74,8 @@ pub struct PlannedChange {
     pub user_config: Option<serde_json::Value>,
     pub requires_replace: Vec<String>,
     pub planned_private: Vec<u8>,
-    /// Provider private data for `prior_state` (stored, or from the refresh). Not written
-    /// to plan files (opaque provider data; apply reads it from state).
-    #[serde(default, skip_serializing)]
+    /// Provider private data for `prior_state` (stored, or from the refresh).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_private: Vec<u8>,
     /// Set when the stored state's schema version was older or unknown: apply saves the
     /// prior state with this version even when nothing else changes.
@@ -91,11 +90,11 @@ pub struct PlannedChange {
     pub sensitive_attrs: Vec<String>,
     /// The marks apply saves with the new state: schema-sensitive attributes and those whose
     /// configuration references something sensitive (see `marks.rs`).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_sensitive: Vec<String>,
     /// The subset of `sensitive_attrs` the provider schema marks sensitive: values found
     /// inside these mask outputs that show them.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_sensitive: Vec<String>,
     /// Schema marks an unchanged stored row lacks (imported from state written without
     /// `sensitive_attributes`): apply saves them, as OpenTofu does.
@@ -107,7 +106,7 @@ pub struct PlannedChange {
     pub prior_version: Option<i64>,
     /// Fingerprint of the stored object this change was planned from (see
     /// [`StoredInstance::fingerprint`]).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_fingerprint: Option<u64>,
     /// Stored address this instance moves from (Terraform's implied move between `x` and
     /// `x[0]` when `count` is added or removed); apply rewrites it first.
@@ -787,6 +786,8 @@ impl ResourceEngine {
         // The run its history rows belong to
         run_id: Option<&str>,
     ) -> Result<ApplySummary> {
+        // Already running after a plan in this process; a saved plan starts them here.
+        self.initialize_providers(workspace).await?;
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         let (mut graph, node_map) =
@@ -973,6 +974,8 @@ impl ResourceEngine {
             .filter(|r| orphan_set.contains(&r.address))
             .collect();
         check_orphans_prevent_destroy(workspace, &orphans)?;
+        self.start_orphan_providers(workspace, &orphan_graph(&orphans, &provider_map))
+            .await?;
         add_orphans(
             &mut graph,
             &orphans,

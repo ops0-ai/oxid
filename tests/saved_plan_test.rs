@@ -1,0 +1,263 @@
+//! `oxid apply <planfile>`: a plan saved by `plan -out` is applied as it is, without a new plan
+//! or a prompt, and refused when it was damaged or anything it was made from has changed.
+//! Uses the real hashicorp/null and random providers (downloaded on first use). The Postgres
+//! variants run only with `OXID_TEST_PG_URL`.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn oxid_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+    cmd.current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .env_remove("OXID_WORKSPACE")
+        .env_remove("TF_WORKSPACE")
+        .env_remove("TF_VAR_v")
+        .stdin(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[track_caller]
+fn ok(o: Output) -> String {
+    let t = text(&o);
+    assert!(o.status.success(), "command failed:\n{t}");
+    t
+}
+
+#[track_caller]
+fn fails(o: Output, needle: &str) -> String {
+    let t = text(&o);
+    assert!(!o.status.success(), "command succeeded:\n{t}");
+    assert!(t.contains(needle), "expected {needle:?} in:\n{t}");
+    t
+}
+
+const CONFIG: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "v" {
+  type    = string
+  default = "one"
+}
+resource "random_id" "r" {
+  byte_length = 4
+}
+resource "null_resource" "a" {
+  triggers = { v = var.v, r = random_id.r.hex }
+}
+"#;
+
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.tf"), CONFIG).unwrap();
+    dir
+}
+
+/// Rewrite the plan file's body with `edit` and, with `rehash`, store the body's new hash.
+fn edit_plan(file: &Path, edit: impl Fn(&str) -> String, rehash: bool) {
+    use sha2::Digest;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let body = edit(v["body"].as_str().unwrap());
+    if rehash {
+        v["sha256"] = hex::encode(sha2::Sha256::digest(body.as_bytes())).into();
+    }
+    v["body"] = body.into();
+    std::fs::write(file, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+/// Applies a saved plan, with unknown values filled in by the provider, and refuses one whose
+/// state, configuration, variables, lock file or workspace changed since it was made.
+fn saved_plans_apply_once_and_only_while_current(env: &[(&str, &str)]) {
+    let dir = project();
+    let d = dir.path();
+    let run = |args: &[&str]| oxid_env(d, args, env);
+    ok(run(&["init"]));
+
+    // Two plans from the same state: the first applies (no prompt: stdin is closed), the
+    // second is then stale.
+    let plan = ok(run(&["plan", "-out=p1"]));
+    assert!(plan.contains("known after apply"), "{plan}");
+    ok(run(&["plan", "-out=p2"]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("p1"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let applied = ok(run(&["apply", "p1"]));
+    assert!(applied.contains("2 added"), "{applied}");
+    let plan = ok(run(&["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    fails(
+        run(&["apply", "p2"]),
+        "changed in state after this plan was made",
+    );
+
+    // The configuration changed.
+    ok(run(&["plan", "-out=p"]));
+    std::fs::write(d.join("extra.tf"), "resource \"null_resource\" \"b\" {}\n").unwrap();
+    fails(
+        run(&["apply", "p"]),
+        "Saved plan is stale: the configuration",
+    );
+    std::fs::remove_file(d.join("extra.tf")).unwrap();
+
+    // A variable value changed (here: was set for the plan, not for the apply).
+    ok(oxid_env(
+        d,
+        &["plan", "-out=p"],
+        &[env, &[("TF_VAR_v", "two")]].concat(),
+    ));
+    fails(run(&["apply", "p"]), "or a variable value");
+
+    // The lock file changed.
+    ok(run(&["plan", "-out=p"]));
+    let lock = d.join(".terraform.lock.hcl");
+    let locked = std::fs::read_to_string(&lock).unwrap();
+    std::fs::write(&lock, format!("{locked}\n# edited\n")).unwrap();
+    fails(run(&["apply", "p"]), "the provider lock file");
+    std::fs::write(&lock, locked).unwrap();
+
+    // Another workspace is selected.
+    ok(run(&["workspace", "new", "other"]));
+    fails(run(&["apply", "p"]), "is a plan for workspace \"default\"");
+    ok(run(&["workspace", "select", "default"]));
+
+    // Nothing above changed what the first apply saved.
+    let plan = ok(run(&["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    ok(run(&["apply", "p"]));
+}
+
+#[test]
+fn saved_plans_apply_once_and_only_while_current_sqlite() {
+    saved_plans_apply_once_and_only_while_current(&[]);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_plans_apply_once_and_only_while_current_postgres() {
+    let Ok(url) = std::env::var("OXID_TEST_PG_URL") else {
+        eprintln!("OXID_TEST_PG_URL not set; skipping");
+        return;
+    };
+    let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+    let (u, s) = (url.clone(), schema.clone());
+    tokio::task::spawn_blocking(move || {
+        saved_plans_apply_once_and_only_while_current(&[
+            ("OXID_DATABASE_URL", u.as_str()),
+            ("OXID_DATABASE_SCHEMA", s.as_str()),
+        ])
+    })
+    .await
+    .unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// A modified or truncated plan file is refused by `apply` and `show`. The hash is integrity,
+/// not authenticity: a body edited and re-hashed passes it, and the apply-time provider plan
+/// (checked against the saved one) refuses the change instead, before it is made.
+#[test]
+fn damaged_plan_files_are_refused() {
+    let dir = project();
+    let d = dir.path();
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(d, &["plan", "-out=p"], &[]));
+    let file = d.join("p");
+    let saved = std::fs::read(&file).unwrap();
+    let shown = ok(oxid_env(d, &["show", "p"], &[]));
+    assert!(shown.contains("null_resource.a will be created"), "{shown}");
+
+    edit_plan(&file, |b| b.replace("\"one\"", "\"two\""), false);
+    for cmd in ["apply", "show"] {
+        fails(oxid_env(d, &[cmd, "p"], &[]), "integrity check failed");
+    }
+
+    std::fs::write(&file, &saved[..saved.len() / 2]).unwrap();
+    fails(oxid_env(d, &["apply", "p"], &[]), "truncated or corrupt");
+
+    std::fs::write(&file, &saved).unwrap();
+    edit_plan(&file, |b| b.replace("\"one\"", "\"two\""), true);
+    fails(
+        oxid_env(d, &["apply", "p"], &[]),
+        "null_resource.a: the change differs from the approved plan",
+    );
+    let plan = ok(oxid_env(d, &["plan"], &[]));
+    assert!(plan.contains("null_resource.a will be created"), "{plan}");
+}
+
+/// Saved destroy plans and `-target` with a saved plan are refused, not half-applied.
+#[test]
+fn saved_destroy_plans_and_targets_are_refused() {
+    let dir = project();
+    let d = dir.path();
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(d, &["plan", "-out=p"], &[]));
+    fails(
+        oxid_env(d, &["apply", "p", "-target=null_resource.a"], &[]),
+        "-target cannot be used with a saved plan",
+    );
+    ok(oxid_env(d, &["apply", "p"], &[]));
+    ok(oxid_env(d, &["plan", "-destroy", "-out=p"], &[]));
+    fails(oxid_env(d, &["apply", "p"], &[]), "is a destroy plan");
+}
+
+/// Applying a saved plan saves the marks it planned: an attribute set from a sensitive
+/// variable stays masked in state, and `oxid show` masks it in the plan.
+#[test]
+fn saved_plans_keep_sensitive_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("main.tf"),
+        r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  default   = "SuperSecret123"
+  sensitive = true
+}
+resource "null_resource" "n" {
+  triggers = { p = var.pw }
+}
+"#,
+    )
+    .unwrap();
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(d, &["plan", "-out=p"], &[]));
+    let shown = ok(oxid_env(d, &["show", "p"], &[]));
+    assert!(!shown.contains("SuperSecret123"), "{shown}");
+    ok(oxid_env(d, &["apply", "p"], &[]));
+    let state = ok(oxid_env(d, &["state", "show", "null_resource.n"], &[]));
+    assert!(!state.contains("SuperSecret123"), "{state}");
+    assert!(state.contains("(sensitive value)"), "{state}");
+}
