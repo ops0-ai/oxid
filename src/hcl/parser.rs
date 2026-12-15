@@ -138,7 +138,7 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     }
                     // Accepted and not sent: providers get the all-null value, as before. It
                     // only feeds a provider's User-Agent.
-                    "provider_meta" => {}
+                    "provider_meta" => settings.provider_meta = true,
                     // `encryption` and `cloud` change where and how state is kept: ignoring them
                     // would plan against the wrong (empty) state.
                     other => bail!("terraform.{other} blocks are not supported by oxid"),
@@ -149,7 +149,7 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     settings.required_version = Some(expr_to_string(&attr.expr));
                 }
                 // tf.json gives `provider_meta` as an attribute (see the block form above).
-                "provider_meta" => {}
+                "provider_meta" => settings.provider_meta = true,
                 other => bail!("terraform.{other} is not supported by oxid"),
             },
         }
@@ -1257,6 +1257,10 @@ fn expr_to_string(expr: &hcl::Expression) -> String {
                     }
                     hcl::expr::TraversalOperator::Index(idx) => {
                         out.push_str(&format!("[{}]", expr_to_string(idx)));
+                    }
+                    // A legacy `a.0` index is `a[0]`, as in OpenTofu.
+                    hcl::expr::TraversalOperator::LegacyIndex(n) => {
+                        out.push_str(&format!("[{n}]"));
                     }
                     _ => {}
                 }

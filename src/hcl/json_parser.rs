@@ -226,12 +226,32 @@ fn build_single_block(
                 builder = builder.add_block(nested);
             }
         } else {
+            // A nested block is an object here, so `dynamic` inside one cannot be told from a
+            // map key without the schema: refuse it rather than send it as an argument.
+            if matches!(block_type, "resource" | "data" | "provider" | "content")
+                && has_dynamic_key(val)
+            {
+                anyhow::bail!(
+                    "{}: `{key}` holds a `dynamic` key: dynamic blocks inside nested blocks are \
+                     not supported yet in .tf.json",
+                    file_path.display()
+                );
+            }
             let expr = json_value_to_expression(val);
             builder = builder.add_attribute((key.as_str(), expr));
         }
     }
 
     Ok(builder.build())
+}
+
+/// Whether an object at any depth in `value` has a `dynamic` key.
+fn has_dynamic_key(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Object(obj) => obj.contains_key("dynamic") || obj.values().any(has_dynamic_key),
+        JsonValue::Array(items) => items.iter().any(has_dynamic_key),
+        _ => false,
+    }
 }
 
 /// Determine if a key within a block body represents a nested block.

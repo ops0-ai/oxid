@@ -110,6 +110,8 @@ pub struct TerraformSettings {
     pub required_providers: HashMap<String, RequiredProvider>,
     pub required_version: Option<String>,
     pub backend: Option<BackendConfig>,
+    /// A `provider_meta` block was given; it is not sent to providers (a warning says so).
+    pub provider_meta: bool,
 }
 
 /// Terraform backend configuration parsed from `terraform { backend "..." { ... } }`.

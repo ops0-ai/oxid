@@ -623,9 +623,9 @@ resource "a_b" "x" {
     let ws = hcl("resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a.0.b]\n  }\n}")
         .unwrap();
     assert_eq!(ws.resources[0].lifecycle.ignore_changes, ["a[0].b"]);
-    // Only there: `depends_on` keeps reading a legacy index as the whole resource, as before.
-    let ws = hcl("resource \"a_b\" \"x\" {\n  depends_on = [a_b.y.0]\n}").unwrap();
-    assert_eq!(ws.resources[0].depends_on, ["a_b.y"]);
+    // In `depends_on` too: `a_b.y.0` is `a_b.y[0]`, as in OpenTofu (before, `a_b.y`).
+    let ws = hcl("resource \"a_b\" \"x\" {\n  depends_on = [a_b.y.0, a_b.z[1]]\n}").unwrap();
+    assert_eq!(ws.resources[0].depends_on, ["a_b.y[0]", "a_b.z[1]"]);
     let ws = json(r#"{"resource": {"a_b": {"x": {"lifecycle": {"ignore_changes": ["a.0.b"]}}}}}"#)
         .unwrap();
     assert_eq!(ws.resources[0].lifecycle.ignore_changes, ["a[0].b"]);
@@ -774,10 +774,16 @@ terraform {
   }
 }"#)
     .unwrap();
-    let aws = &ws.terraform_settings.unwrap().required_providers["aws"];
-    assert_eq!(aws.configuration_aliases, ["aws.west", "aws.east"]);
+    let tf = ws.terraform_settings.unwrap();
+    assert_eq!(
+        tf.required_providers["aws"].configuration_aliases,
+        ["aws.west", "aws.east"]
+    );
+    // Flagged, so loading warns that it is ignored.
+    assert!(tf.provider_meta);
 
-    json(r#"{"terraform": {"provider_meta": {"google": {"module_name": "m"}}}}"#).unwrap();
+    let ws = json(r#"{"terraform": {"provider_meta": {"google": {"module_name": "m"}}}}"#).unwrap();
+    assert!(ws.terraform_settings.unwrap().provider_meta);
     let ws = json(
         r#"{"terraform": {"required_providers": {"aws": {"source": "hashicorp/aws", "configuration_aliases": ["aws.west"]}}}}"#,
     )
@@ -821,6 +827,15 @@ fn test_new_constructs_are_refused_at_load() {
             "resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a[0].b]\n  }\n}",
             "only top-level attribute names are supported yet, got `a[0].b`",
         ),
+        // Map keys are templates parsed at evaluation; refused at load all the same.
+        (
+            "locals {\n  a = try({ \"%{ if true }a%{ endif }\" = 1 }, {})\n}",
+            "local.a: template directives",
+        ),
+        (
+            "locals {\n  b = can({ (concat([\"k\"]...)[0]) = 1 })\n}",
+            "local.b: argument expansion",
+        ),
     ];
     for (src, want) in cases {
         hcl(src).unwrap();
@@ -828,6 +843,24 @@ fn test_new_constructs_are_refused_at_load() {
         let e = err_of(load_workspace(dir.path()));
         assert!(e.contains(want), "{src}\n{e}");
     }
+    // A directive arriving through a .tfvars value.
+    let dir = dir_with(&[
+        ("main.tf", "variable \"v\" {}\n"),
+        ("terraform.tfvars", "v = \"%{ if true }x%{ endif }\"\n"),
+    ]);
+    let e = err_of(load_workspace(dir.path()));
+    assert!(e.contains("var.v: template directives"), "{e}");
+    // A dynamic block nested in a static nested block.
+    let dir = dir_with(&[(
+        "main.tf",
+        "resource \"a_b\" \"x\" {\n  outer {\n    dynamic \"d\" {\n      for_each = []\n      content {}\n    }\n  }\n}",
+    )]);
+    let e = err_of(load_workspace(dir.path()));
+    assert!(
+        e.contains("a_b.x: dynamic blocks are not supported yet"),
+        "{e}"
+    );
+
     // Top-level `ignore_changes` names still load.
     let dir = dir_with(&[(
         "main.tf",
@@ -876,6 +909,19 @@ fn test_new_constructs_are_refused_at_load() {
         let dir = dir_with(&files);
         let e = err_of(load_tree(dir.path()));
         assert!(e.contains(want), "{files:?}\n{e}");
+    }
+}
+
+#[test]
+fn test_tf_json_dynamic_inside_a_nested_block_is_refused() {
+    // Without the schema a nested block is an object, so `dynamic` there would be sent as an
+    // argument (and dropped for providers).
+    for src in [
+        r#"{"provider": {"azurerm": {"features": {"dynamic": {"key_vault": {"for_each": [], "content": {}}}}}}}"#,
+        r#"{"resource": {"a_b": {"x": {"ingress": [{"dynamic": {"c": {"for_each": [], "content": {}}}}]}}}}"#,
+    ] {
+        let e = err_of(json(src));
+        assert!(e.contains("holds a `dynamic` key"), "{src}\n{e}");
     }
 }
 

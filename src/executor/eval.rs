@@ -1240,6 +1240,12 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 Ok(())
             }
             Expression::DynamicBlocks { .. } => bail!("dynamic blocks are not supported yet"),
+            // Refused here too, so `try`/`can` do not take them for an ordinary failure.
+            Expression::FunctionCall {
+                name,
+                expand_last: true,
+                ..
+            } => bail!("argument expansion (`...`) in {name}() is not supported yet"),
             Expression::FunctionCall { name, args, .. } => {
                 if !is_builtin(name) && name != "try" && name != "can" {
                     bail!(
@@ -1252,7 +1258,10 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
             Expression::Literal(v) => walk_value(v, ctx, bound),
             Expression::Template(parts) => parts.iter().try_for_each(|p| match p {
                 TemplatePart::Interpolation(e) => walk(e, ctx, bound),
-                _ => Ok(()),
+                TemplatePart::If { .. } | TemplatePart::For { .. } => {
+                    bail!("template directives (%{{if}} / %{{for}}) are not supported yet")
+                }
+                TemplatePart::Literal(_) => Ok(()),
             }),
             Expression::Conditional {
                 condition,

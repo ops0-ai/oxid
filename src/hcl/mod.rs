@@ -427,6 +427,7 @@ fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) {
             if main_tf.backend.is_none() {
                 main_tf.backend = partial_tf.backend;
             }
+            main_tf.provider_meta |= partial_tf.provider_meta;
         }
     }
 }

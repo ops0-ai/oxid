@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::config::module_source;
-use crate::config::types::{Expression, TemplatePart, WorkspaceConfig};
+use crate::config::types::{Expression, TemplatePart, Value, WorkspaceConfig};
 
 /// Detection result for config format.
 #[derive(Debug, PartialEq)]
@@ -73,6 +73,7 @@ fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
     }
     refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
+    warn_provider_meta(&workspace, "");
     Ok(workspace)
 }
 
@@ -206,30 +207,7 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
         exprs.extend(args.map(|e| (format!("module.{}", m.name), e)));
     }
     for (place, expr) in exprs {
-        let mut refused = None;
-        expr.walk(&mut |e| {
-            refused = refused.take().or(match e {
-                Expression::DynamicBlocks { .. } => {
-                    Some("dynamic blocks are not supported yet".to_string())
-                }
-                Expression::Template(parts)
-                    if parts.iter().any(|p| {
-                        matches!(p, TemplatePart::If { .. } | TemplatePart::For { .. })
-                    }) =>
-                {
-                    Some("template directives (%{if} / %{for}) are not supported yet".to_string())
-                }
-                Expression::FunctionCall {
-                    name,
-                    expand_last: true,
-                    ..
-                } => Some(format!(
-                    "argument expansion (`...`) in {name}() is not supported yet"
-                )),
-                _ => None,
-            })
-        });
-        if let Some(why) = refused {
+        if let Some(why) = refused(expr)? {
             anyhow::bail!("{at}{place}: {why}");
         }
     }
@@ -243,6 +221,89 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
         }
     }
     Ok(())
+}
+
+/// Why `expr`, or an expression nested in it, cannot run yet. Map keys written as templates
+/// (`{ "%{ if c }k%{ endif }" = 1 }`, `{ (f(l...)) = 1 }`) are kept as template source and
+/// parsed at evaluation, so they are parsed here to be checked too.
+fn refused(expr: &Expression) -> Result<Option<String>> {
+    let mut why = None;
+    let mut keys = Vec::new();
+    expr.walk(&mut |e| {
+        why = why.take().or(match e {
+            Expression::DynamicBlocks { .. } => {
+                Some("dynamic blocks are not supported yet".to_string())
+            }
+            Expression::Template(parts)
+                if parts
+                    .iter()
+                    .any(|p| matches!(p, TemplatePart::If { .. } | TemplatePart::For { .. })) =>
+            {
+                Some("template directives (%{if} / %{for}) are not supported yet".to_string())
+            }
+            Expression::FunctionCall {
+                name,
+                expand_last: true,
+                ..
+            } => Some(format!(
+                "argument expansion (`...`) in {name}() is not supported yet"
+            )),
+            Expression::Literal(v) => {
+                template_keys(v, &mut keys);
+                None
+            }
+            _ => None,
+        })
+    });
+    for key in keys {
+        if why.is_some() {
+            break;
+        }
+        why = refused(&crate::hcl::parser::parse_template(&key)?)?;
+    }
+    Ok(why)
+}
+
+/// The map keys in `v` (not inside nested expressions, which `walk` reaches) that are templates.
+fn template_keys(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::List(items) => items.iter().for_each(|i| template_keys(i, out)),
+        Value::Map(entries) => {
+            for (k, i) in entries {
+                if k.contains("${") || k.contains("%{") {
+                    out.push(k.clone());
+                }
+                template_keys(i, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `provider_meta` is accepted but its values are not sent to providers: say so, once per module.
+fn warn_provider_meta(workspace: &WorkspaceConfig, module_path: &str) {
+    if workspace
+        .terraform_settings
+        .as_ref()
+        .is_some_and(|t| t.provider_meta)
+    {
+        let at = match module_path {
+            "" => String::new(),
+            m => format!("{m}: "),
+        };
+        eprintln!(
+            "warning: {at}terraform.provider_meta is ignored: oxid does not send it to providers"
+        );
+    }
+    for m in &workspace.modules {
+        if let Some(child) = &m.child {
+            let addr = match module_path {
+                "" => format!("module.{}", m.name),
+                parent => format!("{parent}.module.{}", m.name),
+            };
+            warn_provider_meta(child, &addr);
+        }
+    }
 }
 
 /// The OpenTofu release whose language and behaviour oxid follows.

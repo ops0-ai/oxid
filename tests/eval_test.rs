@@ -748,6 +748,23 @@ fn new_syntax_is_refused_when_evaluated() {
     )
     .unwrap();
     let c = ctx(&ws, &[]);
+    // In a map key they are parsed at evaluation only: `try`/`can` must not take the refusal
+    // for an ordinary failure (OpenTofu gives `{a = 1}` and `true`).
+    let keys = parse(
+        r#"resource "a_b" "x" {
+  t = try({ "%{ if true }a%{ endif }" = 1 }, {})
+  e = can({ (concat(["k"]...)[0]) = 1 })
+}"#,
+    )
+    .unwrap();
+    let kc = ctx(&keys, &[]);
+    for (attr, want) in [
+        ("t", "template directives"),
+        ("e", "argument expansion (`...`) in concat()"),
+    ] {
+        let e = err_of(eval_expression(&keys.resources[0].attributes[attr], &kc));
+        assert!(e.contains(want), "map key {attr}: {e}");
+    }
     for (attr, want) in [
         ("t", "template directives"),
         ("e", "argument expansion (`...`) in concat()"),
