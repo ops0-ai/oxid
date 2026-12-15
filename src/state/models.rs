@@ -312,17 +312,17 @@ pub mod run_status {
 
 // ─── Intent journal ─────────────────────────────────────────────────────────
 
-/// A provider operation that may create or delete a real object, written (`pending_ops`)
-/// before the request is sent and removed in the transaction that saves its outcome. A row
-/// left behind means the process died in between: the object may exist without being in
-/// state (or be gone while still in it).
+/// A provider operation that may create, change or delete a real object, written
+/// (`pending_ops`) before the request is sent and removed in the transaction that saves its
+/// outcome. A row left behind means the process died in between: the object may exist without
+/// being in state (or be gone, or changed, while still in it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingOp {
     pub id: String,
     pub workspace_id: String,
     pub run_id: Option<String>,
     pub address: String,
-    /// `create`, `replace-create` or `delete`.
+    /// `create`, `update`, `replace-create`, `delete` or `replace-destroy`.
     pub action: String,
     /// The planned object (create) or the object being deleted, as JSON.
     pub planned_json: Option<String>,
@@ -347,7 +347,7 @@ pub enum JournalClear<'a> {
     Op(&'a str),
     /// Every row of the address (import, recover: the address is resolved).
     Address,
-    /// None (a change that was not journaled, e.g. an in-place update).
+    /// None (a change that was not journaled, e.g. saved without a provider call).
     Nothing,
 }
 

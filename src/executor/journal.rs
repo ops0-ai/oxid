@@ -1,4 +1,4 @@
-//! How apply and destroy save what providers do: each create or delete is journaled
+//! How apply and destroy save what providers do: each create, update or delete is journaled
 //! (`pending_ops`) before the provider is asked, and its outcome saved with the resource row
 //! and history in one transaction that clears the journal. A save that fails stops the run
 //! (no new operations start) and keeps the object for `.oxid/errored-<run_id>.json`.
@@ -466,8 +466,9 @@ impl StateWriter {
         }
     }
 
-    /// Run the provider apply `op` (a `create`, `replace-create`, `delete`, or `replace-destroy`
-    /// of a create_before_destroy replacement's old object, `object`), journaled first (a
+    /// Run the provider apply `op` (a `create`, `update`, `replace-create`, `delete`, or
+    /// `replace-destroy` of a create_before_destroy replacement's old object, `object`),
+    /// journaled first (a
     /// `replace-destroy` already is, by the replacement's commit). When the provider answers
     /// with an error that leaves nothing to record (a create with no object, a delete whose
     /// object stays in state), the journal row goes.

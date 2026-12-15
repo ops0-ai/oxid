@@ -1355,7 +1355,19 @@ impl ResourceEngine {
                                     &plan_result.planned_private,
                                 );
                                 let applied = match prior_state {
-                                    Some(_) => ("update", apply.await),
+                                    // Journaled too: an update whose outcome is never saved
+                                    // (a crash) is reported by the next run.
+                                    Some(_) => (
+                                        "update",
+                                        writer
+                                            .provider_apply(
+                                                address,
+                                                "update",
+                                                prior_state.as_ref(),
+                                                apply,
+                                            )
+                                            .await,
+                                    ),
                                     None => (
                                         "create",
                                         writer

@@ -1542,6 +1542,13 @@ fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
                  the next refresh shows which. Then run `oxid state pending clear {}`.",
                 p.address, p.created_at, p.address
             );
+        } else if p.action == "update" {
+            eprintln!(
+                "  - {} (update, run {run}, {}): it may have been changed while state still holds \
+                 its old attributes; the next refresh (`oxid plan`) shows it as it is. Then run \
+                 `oxid state pending clear {}`.",
+                p.address, p.created_at, p.address
+            );
         } else if p.action == "replace-destroy" {
             eprintln!(
                 "  - {} (replace-destroy, run {run}, {}): the old object (id {old_id}) of a \

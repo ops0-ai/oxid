@@ -311,6 +311,40 @@ fn apply_killed_after(dir: &Path, address: &str) -> String {
     text(&o)
 }
 
+/// An in-place update is journaled like a create: killed after the provider applied it but
+/// before its outcome was saved, the next run reports it (before, nothing recorded it, and
+/// state silently kept the old attributes).
+#[test]
+fn kill_9_after_an_update_is_reported() {
+    let config = |d: &str| {
+        format!("{PROVIDERS}\nresource \"time_sleep\" \"s\" {{ destroy_duration = \"{d}\" }}\n")
+    };
+    let dir = project(&config("1s"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), config("2s")).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("will be updated in-place"), "{plan}");
+
+    apply_killed_after(dir.path(), "time_sleep.s");
+    let pending = query(dir.path(), "SELECT action FROM pending_ops");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["action"], "update");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("time_sleep.s (update, run")
+            && plan.contains("oxid state pending clear time_sleep.s"),
+        "{plan}"
+    );
+    // Cleared as the report says, the update is applied again.
+    ok(oxid(
+        dir.path(),
+        &["state", "pending", "clear", "time_sleep.s"],
+    ));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(count(dir.path(), "pending_ops"), 0);
+}
+
 /// Items 3 and 4: after kill -9 right after a create: the next run reports the object that may
 /// exist but is not in state and refuses to create it again until the pending row is cleared
 /// (or the object imported); the dead run's locks are reclaimed and the run marked crashed;

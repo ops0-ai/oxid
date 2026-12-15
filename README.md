@@ -21,7 +21,7 @@
 
 Oxid runs your existing Terraform and OpenTofu configurations with the same providers, without a Terraform or OpenTofu binary. Its state lives in SQLite or PostgreSQL as one versioned row per resource.
 
-- **State as a database.** Runs lock only the resources they change, stale plans are refused, every create and delete is journaled first so after a crash the next run lists what may exist but isn't in state, and you can query state with SQL.
+- **State as a database.** Runs lock only the resources they change, stale plans are refused, every create, update and delete is journaled first so after a crash the next run lists what may exist but isn't in state, and you can query state with SQL.
 - **Low overhead.** Oxid starts each provider once per command and makes fewer provider calls per resource, so its own overhead per command is smaller than Terraform's and OpenTofu's. Against a real cloud, the cloud's API time dominates. See [Speed](#speed).
 - **Fails closed.** Provider downloads are signature-checked, secrets are masked, and anything Oxid can't evaluate stops the run with an error instead of a guess.
 
