@@ -435,6 +435,27 @@ fn config_is_checked_against_the_schema() {
     }
 }
 
+/// A provider's warn/error log line (go-hclog JSON) is shown as oxid's own log lines are, its
+/// message then its fields as `key=value`, not as raw JSON.
+#[test]
+fn hclog_lines_show_as_message_and_fields() {
+    use oxid::provider::protocol::hclog_text;
+    let line = serde_json::json!({
+        "@caller": ".../customdiff/force_new.go:32",
+        "@level": "warn",
+        "@message": "unable to require attribute replacement",
+        "@module": "sdk.helper_schema",
+        "attribute": "metadata_startup_script",
+        "count": 2,
+    });
+    assert_eq!(
+        hclog_text(&line).as_deref(),
+        Some("unable to require attribute replacement attribute=metadata_startup_script count=2")
+    );
+    assert_eq!(hclog_text(&serde_json::json!({"@level": "warn"})), None);
+    assert_eq!(hclog_text(&serde_json::json!("text")), None);
+}
+
 /// Provider stderr: the level of go-hclog lines is read without a JSON parse, so only
 /// warn/error/fatal lines are parsed.
 #[test]

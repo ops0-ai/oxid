@@ -7,7 +7,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tonic::transport::Channel;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::tfplugin5::provider_client::ProviderClient as V5Client;
 use super::tfplugin6::provider_client::ProviderClient as V6Client;
@@ -271,6 +271,20 @@ pub fn hclog_level(line: &str) -> Option<&str> {
     rest.get(..rest.find('"')?)
 }
 
+/// A go-hclog JSON log line as oxid's own log lines read: its message, then its own fields
+/// (not hclog's `@` ones) as `key=value`. `None` when it is not such a line.
+pub fn hclog_text(line: &serde_json::Value) -> Option<String> {
+    let obj = line.as_object()?;
+    let mut out = obj.get("@message")?.as_str()?.to_string();
+    for (k, v) in obj.iter().filter(|(k, _)| !k.starts_with('@')) {
+        match v {
+            serde_json::Value::String(s) => out.push_str(&format!(" {k}={s}")),
+            v => out.push_str(&format!(" {k}={v}")),
+        }
+    }
+    Some(out)
+}
+
 /// Grace on top of a configured `timeouts` value before oxid stops waiting for the provider.
 const APPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// How long oxid waits for an operation with no configured `timeouts` value.
@@ -372,15 +386,18 @@ impl ProviderConnection {
                             // (a full parse of each was about half of plan CPU).
                             let quiet = hclog_level(trimmed)
                                 .is_some_and(|l| !matches!(l, "warn" | "error" | "fatal"));
+                            let parsed = match quiet {
+                                true => None,
+                                false => serde_json::from_str::<serde_json::Value>(trimmed).ok(),
+                            };
+                            let level = parsed
+                                .as_ref()
+                                .and_then(|p| p.get("@level"))
+                                .and_then(|l| l.as_str());
                             let is_important = if quiet {
                                 false
-                            } else if let Ok(parsed) =
-                                serde_json::from_str::<serde_json::Value>(trimmed)
-                            {
-                                matches!(
-                                    parsed.get("@level").and_then(|l| l.as_str()),
-                                    Some("warn" | "error" | "fatal")
-                                )
+                            } else if parsed.is_some() {
+                                matches!(level, Some("warn" | "error" | "fatal"))
                             } else {
                                 // Non-JSON output — only show lines that look like actual
                                 // errors (panic, fatal, stack traces). Provider startup
@@ -392,8 +409,13 @@ impl ProviderConnection {
                                     || upper.starts_with("[ERROR]")
                                     || upper.starts_with("[WARN]")
                             };
-                            if is_important {
-                                warn!(target: "provider_stderr", "{}", trimmed);
+                            // A JSON line as oxid's own log lines read, not raw JSON.
+                            let text = parsed.as_ref().and_then(hclog_text);
+                            let text = text.as_deref().unwrap_or(trimmed);
+                            if is_important && matches!(level, Some("error" | "fatal")) {
+                                error!(target: "provider_stderr", "{}", text);
+                            } else if is_important {
+                                warn!(target: "provider_stderr", "{}", text);
                             } else {
                                 debug!(target: "provider_stderr", "{}", trimmed);
                             }
