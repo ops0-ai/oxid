@@ -382,7 +382,11 @@ expressions resolved on demand, and graph edges pass through them.
   move, so its `resource_name` and `index_key` arguments are unused (they always equal what `to`
   gives). A module instance prefix covers that instance and the modules it calls, not other
   instances of the call (`module.a` is not `module.a[0]`). Mode and type must match. As in
-  Terraform, a module instance moves only to one with no rows in state and never into itself.
+  Terraform, a module instance moves only to one with no rows in state (counting the modules it
+  calls, which may be stricter than Terraform) and never into itself. Moves (also apply's implied
+  moves, through `move_resource`) and export now need an address the parser reads: a row whose
+  name is not an identifier (possible only from YAML configurations) or whose key holds `"]` is
+  refused rather than written wrongly.
   Rows are read again under the locks, and the command stops if what it locked changed. `state
   rm` of a module instance deletes the locked rows one by one, not in one transaction (an error
   in the middle leaves the rest; running it again removes them).
