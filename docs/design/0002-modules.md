@@ -194,7 +194,12 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   interpolations, and plan JSON's reference collectors in `src/executor/engine.rs`
   (`expr_to_config_json`, `collect_expr_refs`, T6's) skip directives and `DynamicBlocks`. Map keys
   and reference index strings (`a[f(l...)]`) are parsed again at evaluation, so the loader never
-  sees them; `eval_expr` and `eval_template` refuse them there.
+  sees them; `eval_expr` and `eval_template` refuse them there. In tf.json, a `dynamic` key inside
+  a static nested block (`"ingress": [{"dynamic": ...}]`) is read as an argument named `dynamic`,
+  as before T2 (only the schema tells it from a map key); T4 decides it with the schema. A child's
+  `workspace_name` is empty: T4 gives `terraform.workspace` the root's in every module.
+  `removed.from` with an instance key, labels on `moved`/`removed` and a second `lifecycle` in
+  `removed` are refused at parse.
 - **Instance keys stay unescaped** (the question T1 left to T2): escaping would change state
   addresses, which are T1's and T6's; T1's import refusal of keys holding `"` or `\` stands.
 
