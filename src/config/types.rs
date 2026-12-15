@@ -396,6 +396,15 @@ impl Expression {
     }
 }
 
+/// The index expressions of a reference's parts (`[local.k]` gives `local.k`), kept as text and
+/// parsed when evaluated; splats and number literals are left out.
+pub fn reference_indexes(parts: &[String]) -> impl Iterator<Item = &str> {
+    parts
+        .iter()
+        .filter_map(|p| p.strip_prefix('[')?.strip_suffix(']'))
+        .filter(|i| *i != "*" && i.parse::<u64>().is_err())
+}
+
 /// The concrete value types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {

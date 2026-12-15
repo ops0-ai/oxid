@@ -229,11 +229,16 @@ fn build_single_block(
             // A nested block is an object here, so `dynamic` inside one cannot be told from a
             // map key without the schema: refuse it rather than send it as an argument.
             if matches!(block_type, "resource" | "data" | "provider" | "content")
+                && !matches!(
+                    key.as_str(),
+                    "count" | "for_each" | "depends_on" | "provider"
+                )
                 && has_dynamic_key(val)
             {
                 anyhow::bail!(
-                    "{}: `{key}` holds a `dynamic` key: dynamic blocks inside nested blocks are \
-                     not supported yet in .tf.json",
+                    "{}: `{key}` holds an object with a `dynamic` key: a dynamic block inside a \
+                     nested block (or a map argument with that key) is not supported yet in \
+                     .tf.json",
                     file_path.display()
                 );
             }

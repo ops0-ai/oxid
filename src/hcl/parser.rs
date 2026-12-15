@@ -1298,7 +1298,7 @@ fn expr_to_string_list(expr: &hcl::Expression) -> Result<Vec<String>> {
 
 /// Map keys are stored as template source, so a literal `${` / `%{`
 /// (written `$${` / `%%{` in HCL) must be re-escaped.
-fn escape_template(s: &str) -> String {
+pub(crate) fn escape_template(s: &str) -> String {
     s.replace("${", "$${").replace("%{", "%%{")
 }
 

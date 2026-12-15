@@ -334,7 +334,12 @@ fn json_to_value(v: serde_json::Value) -> Value {
         serde_json::Value::String(s) => Value::String(s),
         serde_json::Value::Array(a) => Value::List(a.into_iter().map(json_to_value).collect()),
         serde_json::Value::Object(o) => {
-            Value::Map(o.into_iter().map(|(k, v)| (k, json_to_value(v))).collect())
+            // Map keys are kept as template source; a JSON key is literal.
+            Value::Map(
+                o.into_iter()
+                    .map(|(k, v)| (parser::escape_template(&k), json_to_value(v)))
+                    .collect(),
+            )
         }
     }
 }

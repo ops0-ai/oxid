@@ -396,6 +396,11 @@ fn resolve_dep_indices(
     if let Some(indices) = base_to_indices.get(dep) {
         return indices.clone();
     }
+    // An instance that is not configured (`x[0]` of a resource without `count`): wait for the
+    // whole resource rather than for nothing.
+    if let Some((base, _)) = dep.strip_suffix(']').and_then(|d| d.rsplit_once('[')) {
+        return resolve_dep_indices(base, node_map, base_to_indices);
+    }
     vec![]
 }
 

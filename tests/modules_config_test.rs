@@ -836,6 +836,11 @@ fn test_new_constructs_are_refused_at_load() {
             "locals {\n  b = can({ (concat([\"k\"]...)[0]) = 1 })\n}",
             "local.b: argument expansion",
         ),
+        // So are reference indexes, kept as text too.
+        (
+            "locals {\n  m = {}\n  c = try(local.m[concat([\"k\"]...)[0]], 1)\n}",
+            "local.c: argument expansion",
+        ),
     ];
     for (src, want) in cases {
         hcl(src).unwrap();
@@ -921,8 +926,30 @@ fn test_tf_json_dynamic_inside_a_nested_block_is_refused() {
         r#"{"resource": {"a_b": {"x": {"ingress": [{"dynamic": {"c": {"for_each": [], "content": {}}}}]}}}}"#,
     ] {
         let e = err_of(json(src));
-        assert!(e.contains("holds a `dynamic` key"), "{src}\n{e}");
+        assert!(
+            e.contains("holds an object with a `dynamic` key"),
+            "{src}\n{e}"
+        );
     }
+    // Meta-arguments are never blocks.
+    json(r#"{"resource": {"a_b": {"x": {"for_each": {"dynamic": "a", "static": "b"}}}}}"#).unwrap();
+}
+
+#[test]
+fn test_tfvars_json_map_keys_are_literal() {
+    // A JSON key is not a template, so it is no directive to refuse.
+    let dir = dir_with(&[
+        ("main.tf", "variable \"m\" {}\n"),
+        (
+            "terraform.tfvars.json",
+            r#"{"m": {"%{ if x }literal%{ endif }": "v"}}"#,
+        ),
+    ]);
+    let ws = load_workspace(dir.path()).unwrap();
+    let Some(Expression::Literal(Value::Map(entries))) = &ws.variables[0].default else {
+        panic!("{:?}", ws.variables[0].default);
+    };
+    assert_eq!(entries[0].0, "%%{ if x }literal%%{ endif }");
 }
 
 #[test]

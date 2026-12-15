@@ -1206,6 +1206,14 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
     fn walk(e: &Expression, ctx: &EvalContext, bound: &mut Vec<String>) -> Result<()> {
         match e {
             Expression::Reference(parts) => {
+                // Index expressions are kept as text and parsed at evaluation (`eval_index`).
+                for index in crate::config::types::reference_indexes(parts) {
+                    walk(
+                        &crate::hcl::parser::parse_expression_str(index)?,
+                        ctx,
+                        bound,
+                    )?;
+                }
                 let head = parts[0].as_str();
                 let name = parts.get(1).filter(|n| !n.starts_with('['));
                 if bound.iter().any(|b| b == head) || ctx.bindings.contains_key(head) {
@@ -1280,7 +1288,10 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 walk(right, ctx, bound)
             }
             Expression::UnaryOp { operand, .. } => walk(operand, ctx, bound),
-            Expression::Splat { source, .. } => walk(source, ctx, bound),
+            Expression::Splat { source, each } => {
+                walk(source, ctx, bound)?;
+                walk(each, ctx, bound)
+            }
             Expression::ForExpr {
                 collection,
                 key_var,

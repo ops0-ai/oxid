@@ -481,6 +481,33 @@ resource "aws_subnet" "a" { vpc_id = local.wrapped.id }"#,
     );
 }
 
+/// `depends_on` with an index (`.0` or `[0]`) waits for that instance, or for the whole
+/// resource when it has no such instance, never for nothing.
+#[test]
+fn depends_on_index_falls_back_to_the_resource() {
+    let ws = parse(
+        r#"resource "c_d" "y" {}
+resource "c_d" "z" { count = 2 }
+resource "a_b" "x" { depends_on = [c_d.y.0, c_d.z.1] }"#,
+    )
+    .unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let (graph, nodes) = build_resource_dag(&ws, &HashMap::new(), &vars).unwrap();
+    let x = nodes["a_b.x"];
+    assert!(
+        graph.contains_edge(nodes["c_d.y"], x),
+        "c_d.y.0: whole resource"
+    );
+    assert!(
+        graph.contains_edge(nodes["c_d.z[1]"], x),
+        "c_d.z.1: that instance"
+    );
+    assert!(
+        !graph.contains_edge(nodes["c_d.z[0]"], x),
+        "c_d.z.1: not the others"
+    );
+}
+
 #[test]
 fn count_on_unknown_value_errors() {
     let ws = parse(
@@ -751,9 +778,15 @@ fn new_syntax_is_refused_when_evaluated() {
     // In a map key they are parsed at evaluation only: `try`/`can` must not take the refusal
     // for an ordinary failure (OpenTofu gives `{a = 1}` and `true`).
     let keys = parse(
-        r#"resource "a_b" "x" {
-  t = try({ "%{ if true }a%{ endif }" = 1 }, {})
-  e = can({ (concat(["k"]...)[0]) = 1 })
+        r#"locals {
+  m = { k = "v", a = "v" }
+}
+resource "a_b" "x" {
+  t  = try({ "%{ if true }a%{ endif }" = 1 }, {})
+  e  = can({ (concat(["k"]...)[0]) = 1 })
+  ie = try(local.m[concat(["k"]...)[0]], "swallowed")
+  it = can(local.m["%{ if true }a%{ endif }"])
+  ik = try({ (local.m[concat(["k"]...)[0]]) = 1 }, "swallowed")
 }"#,
     )
     .unwrap();
@@ -761,6 +794,9 @@ fn new_syntax_is_refused_when_evaluated() {
     for (attr, want) in [
         ("t", "template directives"),
         ("e", "argument expansion (`...`) in concat()"),
+        ("ie", "argument expansion (`...`) in concat()"),
+        ("it", "template directives"),
+        ("ik", "argument expansion (`...`) in concat()"),
     ] {
         let e = err_of(eval_expression(&keys.resources[0].attributes[attr], &kc));
         assert!(e.contains(want), "map key {attr}: {e}");

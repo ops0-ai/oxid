@@ -224,11 +224,13 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
 }
 
 /// Why `expr`, or an expression nested in it, cannot run yet. Map keys written as templates
-/// (`{ "%{ if c }k%{ endif }" = 1 }`, `{ (f(l...)) = 1 }`) are kept as template source and
-/// parsed at evaluation, so they are parsed here to be checked too.
+/// (`{ "%{ if c }k%{ endif }" = 1 }`, `{ (f(l...)) = 1 }`) and reference indexes
+/// (`local.m[f(l...)]`) are kept as text and parsed at evaluation, so they are parsed here to be
+/// checked too.
 fn refused(expr: &Expression) -> Result<Option<String>> {
     let mut why = None;
     let mut keys = Vec::new();
+    let mut indexes = Vec::new();
     expr.walk(&mut |e| {
         why = why.take().or(match e {
             Expression::DynamicBlocks { .. } => {
@@ -252,6 +254,10 @@ fn refused(expr: &Expression) -> Result<Option<String>> {
                 template_keys(v, &mut keys);
                 None
             }
+            Expression::Reference(parts) => {
+                indexes.extend(crate::config::types::reference_indexes(parts).map(String::from));
+                None
+            }
             _ => None,
         })
     });
@@ -260,6 +266,12 @@ fn refused(expr: &Expression) -> Result<Option<String>> {
             break;
         }
         why = refused(&crate::hcl::parser::parse_template(&key)?)?;
+    }
+    for index in indexes {
+        if why.is_some() {
+            break;
+        }
+        why = refused(&crate::hcl::parser::parse_expression_str(&index)?)?;
     }
     Ok(why)
 }
