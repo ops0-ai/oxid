@@ -43,7 +43,7 @@ impl ResourceState {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: workspace_id.to_string(),
-            module_path: String::new(),
+            module_path: crate::config::address::module_of(address),
             resource_type: resource_type.to_string(),
             resource_name: resource_name.to_string(),
             resource_mode: "managed".to_string(),
@@ -340,6 +340,15 @@ pub enum RowWrite<'a> {
     Keep,
 }
 
+/// One row move of [`crate::state::backend::StateBackend::move_resources`]: the row at
+/// `from`, if it still has `expected_version`, to the free address `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    pub from: String,
+    pub to: String,
+    pub expected_version: i64,
+}
+
 /// Which `pending_ops` rows a [`ChangeCommit`] removes.
 #[derive(Debug, Clone, Copy)]
 pub enum JournalClear<'a> {
@@ -536,8 +545,13 @@ pub fn cty_type(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// A stored provider (`hashicorp/aws[.alias]`, or as imported) as Terraform state writes it:
-/// `provider["registry.terraform.io/hashicorp/aws"][.alias]`. `None` when there is none.
+/// `provider["registry.terraform.io/hashicorp/aws"][.alias]`; one configured in a child
+/// module (`module.x.provider["…"]`, as imported) verbatim. `None` when there is none.
 fn tfstate_provider(stored: &str) -> Option<String> {
+    let stored = stored.trim();
+    if stored.starts_with("module.") && stored.contains(".provider[\"") {
+        return Some(stored.to_string());
+    }
     let instance = provider_instance(stored);
     if instance.is_empty() {
         return None;
@@ -677,8 +691,8 @@ pub fn mark_path(
 impl TfState {
     /// Parse a Terraform state file, refusing what oxid would import wrongly: a format other
     /// than version 4 (Terraform 0.12+; older ones hold no `resources`, so nothing would be
-    /// imported), resources in modules (stored at root addresses, where copies of one name
-    /// collapse into one row), and deposed objects (one would replace the current object).
+    /// imported), a module path it cannot read, and deposed objects (one would replace the
+    /// current object).
     pub(crate) fn parse(state_json: &str) -> anyhow::Result<Self> {
         use anyhow::Context;
         let state: TfState =
@@ -693,22 +707,17 @@ impl TfState {
                     .map_or_else(|| "(none)".to_string(), |v| v.to_string())
             );
         }
-        let mut in_modules: Vec<String> = state
-            .resources
-            .iter()
-            .filter_map(|r| {
-                let module = r.module.as_deref().filter(|m| !m.is_empty())?;
-                Some(format!("{module}.{}", r.address(None)))
-            })
-            .collect();
-        in_modules.sort();
-        in_modules.dedup();
-        if !in_modules.is_empty() {
-            anyhow::bail!(
-                "The state has resources in modules, which oxid does not support yet: {}. \
-                 They would be stored at root addresses. Nothing was imported.",
-                in_modules.join(", ")
-            );
+        // Module paths become part of addresses and `module_path`: only ones read back the same.
+        for r in &state.resources {
+            let module = r.module_path();
+            let canonical = crate::config::address::ModuleInstance::parse(module)
+                .is_ok_and(|m| m.to_string() == module);
+            if !canonical {
+                anyhow::bail!(
+                    "The state has a resource in module `{module}`, a module address oxid does \
+                     not understand. Nothing was imported."
+                );
+            }
         }
         let deposed: Vec<String> = state
             .resources
@@ -750,8 +759,9 @@ impl TfState {
     }
 
     /// The Terraform state of a workspace's rows and root outputs, as Terraform writes it.
-    /// Refuses, naming every row, what it cannot write faithfully: a row in a module, in a
-    /// status other than created or tainted, without a provider or a recorded schema version.
+    /// Refuses, naming every row, what it cannot write faithfully: a row in a status other than
+    /// created or tainted, without a provider or a recorded schema version, or whose address
+    /// disagrees with its columns.
     /// Sensitive values are written in plain text (as in Terraform state); an output that
     /// could not be decrypted is refused. `sensitive_paths` holds, by address, the
     /// `sensitive_attributes` to write instead of the stored marks (Terraform saves only those
@@ -778,10 +788,6 @@ impl TfState {
                     continue;
                 }
             };
-            if !r.module_path.is_empty() {
-                problems.push(format!("{}: in module {}", r.address, r.module_path));
-                continue;
-            }
             let Some(provider) = tfstate_provider(&r.provider_source) else {
                 problems.push(format!("{}: no provider recorded", r.address));
                 continue;
@@ -793,25 +799,25 @@ impl TfState {
                 ));
                 continue;
             };
-            // `name["k"]` is a for_each key (a string), `name[0]` a count index (a number).
-            let base = tfstate_address(&r.resource_mode, &r.resource_type, &r.resource_name, None);
-            let index_key = match &r.index_key {
-                None => None,
-                Some(k)
-                    if r.address
-                        .strip_prefix(&base)
-                        .is_some_and(|s| s.starts_with("[\"")) =>
-                {
-                    Some(serde_json::Value::String(k.clone()))
-                }
-                Some(k) => match k.parse::<u64>() {
-                    Ok(n) => Some(n.into()),
-                    Err(_) => {
-                        problems.push(format!("{}: index key `{k}` not understood", r.address));
-                        continue;
-                    }
-                },
+            // The address gives the key (`name["k"]` a for_each string, `name[0]` a count
+            // number) and must agree with the row's module, mode, type and name.
+            let parsed = crate::config::address::Address::parse(&r.address).ok();
+            let Some(parsed) = parsed.filter(|a| {
+                a.module == r.module_path
+                    && a.mode.as_str() == r.resource_mode
+                    && a.type_ == r.resource_type
+                    && a.name == r.resource_name
+            }) else {
+                problems.push(format!(
+                    "{}: the address does not match the row's module, mode, type and name",
+                    r.address
+                ));
+                continue;
             };
+            let index_key = parsed.key.map(|k| match k {
+                crate::config::address::Key::Int(n) => serde_json::Value::from(n),
+                crate::config::address::Key::Str(k) => serde_json::Value::String(k),
+            });
             let attributes = serde_json::from_str(&r.attributes_json)
                 .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
             let instance = TfInstance {
@@ -832,6 +838,7 @@ impl TfState {
                     .then(|| base64::engine::general_purpose::STANDARD.encode(&r.private)),
             };
             let key = (
+                r.module_path.clone(),
                 r.resource_mode.clone(),
                 r.resource_type.clone(),
                 r.resource_name.clone(),
@@ -886,13 +893,15 @@ impl TfState {
             resources: grouped
                 .into_iter()
                 .map(
-                    |((mode, resource_type, name), (provider, instances))| TfStateResource {
-                        module: None,
-                        mode,
-                        resource_type,
-                        name,
-                        provider,
-                        instances,
+                    |((module, mode, resource_type, name), (provider, instances))| {
+                        TfStateResource {
+                            module: (!module.is_empty()).then_some(module),
+                            mode,
+                            resource_type,
+                            name,
+                            provider,
+                            instances,
+                        }
                     },
                 )
                 .collect(),
@@ -909,10 +918,34 @@ pub(crate) fn fail_tfstate_row(address: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Debug builds only: `OXID_TEST_FAULT=fail-move-row:<from address>` fails that row's move
+/// (the regression tests' way to break a multi-row move in the middle).
+pub(crate) fn fail_move_row(address: &str) -> anyhow::Result<()> {
+    if crate::executor::test_fault("fail-move-row", address) {
+        anyhow::bail!("{address}: injected state move failure");
+    }
+    Ok(())
+}
+
+/// What a move writes to the row at `to`: its module path, name and index key, from `to`.
+pub(crate) fn move_target(to: &str) -> anyhow::Result<(String, String, Option<String>)> {
+    let to = crate::config::address::Address::parse(to)?;
+    Ok((to.module, to.name, to.key.map(|k| k.stored())))
+}
+
 impl TfStateResource {
-    /// The address of this resource's instance with index key `key`.
+    /// The address of this resource's instance with index key `key`, with its module path.
     pub fn address(&self, key: Option<&serde_json::Value>) -> String {
-        tfstate_address(&self.mode, &self.resource_type, &self.name, key)
+        let address = tfstate_address(&self.mode, &self.resource_type, &self.name, key);
+        match self.module_path() {
+            "" => address,
+            module => format!("{module}.{address}"),
+        }
+    }
+
+    /// The module instance path (`module.a[0]`), `""` at the root.
+    pub fn module_path(&self) -> &str {
+        self.module.as_deref().unwrap_or_default()
     }
 }
 

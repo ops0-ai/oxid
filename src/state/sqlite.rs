@@ -608,52 +608,59 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
-    async fn move_resource(
-        &self,
-        workspace_id: &str,
-        from: &str,
-        to: &str,
-        resource_name: &str,
-        index_key: Option<&str>,
-        expected_version: i64,
-    ) -> Result<i64> {
+    async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(actual) = resource_version(&tx, workspace_id, to)? {
-            return Err(StateError::StaleResource {
-                address: to.to_string(),
-                expected: None,
-                actual: Some(actual),
+        let mut versions = Vec::with_capacity(moves.len());
+        for m in moves {
+            let (module_path, resource_name, index_key) = move_target(&m.to)?;
+            fail_move_row(&m.from)?;
+            if let Some(actual) = resource_version(&tx, workspace_id, &m.to)? {
+                return Err(StateError::StaleResource {
+                    address: m.to.clone(),
+                    expected: None,
+                    actual: Some(actual),
+                }
+                .into());
             }
-            .into());
+            // A new version above the serial: versions never repeat for an address.
+            let version: Option<i64> = tx
+                .query_row(
+                    "UPDATE resources SET address = ?1, module_path = ?2, resource_name = ?3, index_key = ?4,
+                        updated_at = ?5, version = COALESCE((SELECT serial FROM workspaces WHERE id = ?6), 0) + 1
+                     WHERE workspace_id = ?6 AND address = ?7 AND version = ?8
+                     RETURNING version",
+                    params![
+                        m.to,
+                        module_path,
+                        resource_name,
+                        index_key,
+                        Self::now(),
+                        workspace_id,
+                        m.from,
+                        m.expected_version
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(version) = version else {
+                let actual = resource_version(&tx, workspace_id, &m.from)?;
+                return Err(StateError::StaleResource {
+                    address: m.from.clone(),
+                    expected: Some(m.expected_version),
+                    actual,
+                }
+                .into());
+            };
+            tx.execute(
+                "UPDATE resource_history SET address = ?1 WHERE workspace_id = ?2 AND address = ?3",
+                params![m.to, workspace_id, m.from],
+            )?;
+            versions.push(version);
         }
-        // A new version above the serial: versions never repeat for an address.
-        let version: Option<i64> = tx
-            .query_row(
-                "UPDATE resources SET address = ?1, resource_name = ?2, index_key = ?3, updated_at = ?4,
-                    version = COALESCE((SELECT serial FROM workspaces WHERE id = ?5), 0) + 1
-                 WHERE workspace_id = ?5 AND address = ?6 AND version = ?7
-                 RETURNING version",
-                params![to, resource_name, index_key, Self::now(), workspace_id, from, expected_version],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(version) = version else {
-            let actual = resource_version(&tx, workspace_id, from)?;
-            return Err(StateError::StaleResource {
-                address: from.to_string(),
-                expected: Some(expected_version),
-                actual,
-            }
-            .into());
-        };
-        tx.execute(
-            "UPDATE resource_history SET address = ?1 WHERE workspace_id = ?2 AND address = ?3",
-            params![to, workspace_id, from],
-        )?;
         bump_serial(&tx, workspace_id)?;
         tx.commit()?;
-        Ok(version)
+        Ok(versions)
     }
 
     // ─── Intent journal ─────────────────────────────────────────────────────
@@ -1060,7 +1067,7 @@ impl StateBackend for SqliteBackend {
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
                         attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                     VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
                      ON CONFLICT(workspace_id, address) DO NOTHING",
                     params![
                         uuid::Uuid::new_v4().to_string(),
@@ -1077,6 +1084,7 @@ impl StateBackend for SqliteBackend {
                         now,
                         instance.private_bytes(),
                         instance.row_status(),
+                        r.module_path(),
                     ],
                 )
                 .with_context(|| format!("Failed to import {address}"))?;
@@ -1154,7 +1162,7 @@ impl StateBackend for SqliteBackend {
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                 VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
                  ON CONFLICT(workspace_id, address) DO UPDATE SET
                     attributes_json = excluded.attributes_json,
                     sensitive_attrs = excluded.sensitive_attrs,
@@ -1179,6 +1187,7 @@ impl StateBackend for SqliteBackend {
                     now,
                     instance.private_bytes(),
                     instance.row_status(),
+                    r.module_path(),
                 ],
             )
             .with_context(|| format!("Failed to sync {address}"))?;

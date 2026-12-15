@@ -164,8 +164,8 @@ oxid destroy -refresh=false            # destroy from stored state, without refr
 oxid state list                        # list managed resources
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
-oxid state rm <address>                # forget a resource without destroying it
-oxid state mv <from> <to>              # move a resource to a new address
+oxid state rm <address>                # forget a resource (or every one in a module instance) without destroying it
+oxid state mv <from> <to>              # move a resource, or a module instance (module.a module.b), in one transaction
 oxid state unlock <address>            # release a lock left by a crashed run
 oxid state unlock --run <id>           # release every lock of a run (`oxid query "SELECT id, status, holder FROM runs"`)
 oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
@@ -346,8 +346,8 @@ It refuses, writing nothing:
 
 - while operations were started but never saved (`oxid plan` lists them): the state may not match
   the real objects. Resolve them with `oxid apply` or `oxid state pending clear <address>` first;
-- a resource in a module, in a status other than created or tainted, without a provider, or without
-  a recorded schema version (rows an older oxid wrote; `oxid apply` records it);
+- a resource in a status other than created or tainted, without a provider, or without a recorded
+  schema version (rows an older oxid wrote; `oxid apply` records it);
 - on PostgreSQL, a sensitive output that cannot be decrypted (wrong or missing key).
 
 Known limits: oxid does not store `dependencies`, so none are written (Terraform reads the

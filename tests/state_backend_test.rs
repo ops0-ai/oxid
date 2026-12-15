@@ -214,9 +214,9 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
 }
 
 /// A Terraform state oxid would import wrongly is refused by import and sync, writing
-/// nothing: resources in modules (stored at root addresses, where `module.m.x` and `x`
-/// collapse into one row), a deposed object (it would replace the current one), and a format
-/// other than 4 (a pre-0.12 state has no `resources`, so nothing would be imported).
+/// nothing: a module path it cannot read (it would become part of addresses), a deposed
+/// object (it would replace the current one, also in a module), and a format other than 4 (a
+/// pre-0.12 state has no `resources`, so nothing would be imported).
 async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     let root = r#"{"mode":"managed","type":"random_id","name":"x","instances":[{"attributes":{"id":"root"}}]}"#;
@@ -224,10 +224,19 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
         (
             format!(
                 r#"{{"version":4,"resources":[{root},
-                {{"module":"module.m","mode":"managed","type":"random_id","name":"x",
+                {{"module":"module.m[x]","mode":"managed","type":"random_id","name":"x",
                   "instances":[{{"attributes":{{"id":"in-module"}}}}]}}]}}"#
             ),
-            "module.m.random_id.x",
+            "module `module.m[x]`",
+        ),
+        (
+            format!(
+                r#"{{"version":4,"resources":[{root},
+                {{"module":"module.m","mode":"managed","type":"random_id","name":"x",
+                  "instances":[{{"attributes":{{"id":"1"}}}},
+                               {{"deposed":"00000002","attributes":{{"id":"2"}}}}]}}]}}"#
+            ),
+            "module.m.random_id.x (deposed 00000002)",
         ),
         (
             r#"{"version":4,"resources":[{"mode":"managed","type":"random_id","name":"x",

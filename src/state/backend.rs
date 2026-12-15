@@ -3,8 +3,9 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::models::{
-    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, OutputValue, PendingOp, ResourceFilter,
-    ResourceHistory, ResourceResult, ResourceState, RunRecord, SyncResult, Workspace,
+    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, OutputValue, PendingOp,
+    ResourceFilter, ResourceHistory, ResourceResult, ResourceState, RunRecord, SyncResult,
+    Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -155,19 +156,34 @@ pub trait StateBackend: Send + Sync {
         expected_version: i64,
     ) -> Result<()>;
 
-    /// Move the resource at `from`, only if it currently has `expected_version`, to `to`
-    /// (with its new name and index key) in one transaction; its history moves with it.
-    /// Locks stay where they are (the caller holds both addresses). Fails with
-    /// `StateError::StaleResource` if `from` changed or `to` is taken. Returns the new version.
+    /// Move the resource at `from`, only if it currently has `expected_version`, to `to`,
+    /// as [`Self::move_resources`] with one move. `resource_name` and `index_key` are those
+    /// of `to`, from which the row's are derived.
     async fn move_resource(
         &self,
         workspace_id: &str,
         from: &str,
         to: &str,
-        resource_name: &str,
-        index_key: Option<&str>,
+        _resource_name: &str,
+        _index_key: Option<&str>,
         expected_version: i64,
-    ) -> Result<i64>;
+    ) -> Result<i64> {
+        let moves = [Move {
+            from: from.to_string(),
+            to: to.to_string(),
+            expected_version,
+        }];
+        let versions = self.move_resources(workspace_id, &moves).await?;
+        Ok(versions[0])
+    }
+
+    /// Move rows in one transaction, all or none, in order: each row at `from`, only if it
+    /// currently has `expected_version`, to `to`, taking `to`'s module path, name and index
+    /// key; its history moves with it. Locks stay where they are (the caller holds every
+    /// address). Fails with `StateError::StaleResource` if a `from` changed or a `to` is taken
+    /// (also by an earlier move), and on a `to` that is not an address. Returns each row's
+    /// new version.
+    async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>>;
 
     // ─── Intent journal ─────────────────────────────────────────────────────
 

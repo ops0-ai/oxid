@@ -1342,58 +1342,57 @@ impl StateBackend for PostgresBackend {
         delete_checked(&mut conn, workspace_id, address, expected_version).await
     }
 
-    async fn move_resource(
-        &self,
-        workspace_id: &str,
-        from: &str,
-        to: &str,
-        resource_name: &str,
-        index_key: Option<&str>,
-        expected_version: i64,
-    ) -> Result<i64> {
+    async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>> {
         let mut tx = self.pool.begin().await?;
-        if let Some(actual) = resource_version(&mut *tx, workspace_id, to).await? {
-            return Err(StateError::StaleResource {
-                address: to.to_string(),
-                expected: None,
-                actual: Some(actual),
+        let mut versions = Vec::with_capacity(moves.len());
+        for m in moves {
+            let (module_path, resource_name, index_key) = move_target(&m.to)?;
+            fail_move_row(&m.from)?;
+            if let Some(actual) = resource_version(&mut *tx, workspace_id, &m.to).await? {
+                return Err(StateError::StaleResource {
+                    address: m.to.clone(),
+                    expected: None,
+                    actual: Some(actual),
+                }
+                .into());
             }
-            .into());
+            // A new version above the serial: versions never repeat for an address.
+            let version: Option<i64> = sqlx::query_scalar(
+                "UPDATE resources SET address = $1, module_path = $2, resource_name = $3, index_key = $4,
+                    updated_at = now(), version = COALESCE((SELECT serial FROM workspaces WHERE id = $5), 0) + 1
+                 WHERE workspace_id = $5 AND address = $6 AND version = $7
+                 RETURNING version",
+            )
+            .bind(&m.to)
+            .bind(&module_path)
+            .bind(&resource_name)
+            .bind(&index_key)
+            .bind(workspace_id)
+            .bind(&m.from)
+            .bind(m.expected_version)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(version) = version else {
+                return Err(StateError::StaleResource {
+                    address: m.from.clone(),
+                    expected: Some(m.expected_version),
+                    actual: resource_version(&mut *tx, workspace_id, &m.from).await?,
+                }
+                .into());
+            };
+            sqlx::query(
+                "UPDATE resource_history SET address = $1 WHERE workspace_id = $2 AND address = $3",
+            )
+            .bind(&m.to)
+            .bind(workspace_id)
+            .bind(&m.from)
+            .execute(&mut *tx)
+            .await?;
+            versions.push(version);
         }
-        // A new version above the serial: versions never repeat for an address.
-        let version: Option<i64> = sqlx::query_scalar(
-            "UPDATE resources SET address = $1, resource_name = $2, index_key = $3, updated_at = now(),
-                version = COALESCE((SELECT serial FROM workspaces WHERE id = $4), 0) + 1
-             WHERE workspace_id = $4 AND address = $5 AND version = $6
-             RETURNING version",
-        )
-        .bind(to)
-        .bind(resource_name)
-        .bind(index_key)
-        .bind(workspace_id)
-        .bind(from)
-        .bind(expected_version)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(version) = version else {
-            return Err(StateError::StaleResource {
-                address: from.to_string(),
-                expected: Some(expected_version),
-                actual: resource_version(&mut *tx, workspace_id, from).await?,
-            }
-            .into());
-        };
-        sqlx::query(
-            "UPDATE resource_history SET address = $1 WHERE workspace_id = $2 AND address = $3",
-        )
-        .bind(to)
-        .bind(workspace_id)
-        .bind(from)
-        .execute(&mut *tx)
-        .await?;
         bump_serial(&mut *tx, workspace_id).await?;
         tx.commit().await?;
-        Ok(version)
+        Ok(versions)
     }
 
     // ─── Intent journal ─────────────────────────────────────────────────────
@@ -1961,7 +1960,7 @@ impl StateBackend for PostgresBackend {
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES ($1, $2, '', $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
+                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
                  ON CONFLICT(workspace_id, address) DO NOTHING",
             )
             .bind(uuid::Uuid::new_v4().to_string())
@@ -1978,6 +1977,7 @@ impl StateBackend for PostgresBackend {
             .bind(now)
             .bind(instance.private_bytes())
             .bind(instance.row_status())
+            .bind(r.module_path())
             .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to import {address}"))?
@@ -2060,7 +2060,7 @@ impl StateBackend for PostgresBackend {
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES ($1, $2, '', $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
+                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
                  ON CONFLICT(workspace_id, address) DO UPDATE SET
                     attributes_json = EXCLUDED.attributes_json,
                     sensitive_attrs = EXCLUDED.sensitive_attrs,
@@ -2085,6 +2085,7 @@ impl StateBackend for PostgresBackend {
             .bind(now)
             .bind(instance.private_bytes())
             .bind(instance.row_status())
+            .bind(r.module_path())
             .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to sync {address}"))?;

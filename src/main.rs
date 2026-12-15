@@ -299,17 +299,17 @@ enum StateCommands {
         address: String,
     },
 
-    /// Remove a resource from state without destroying it
+    /// Remove a resource, or every resource in a module instance, from state without destroying it
     Rm {
-        /// Resource address to remove
+        /// Resource address, or module instance (`module.a`, `module.a[0]`), to remove
         address: String,
     },
 
-    /// Move a resource to a new address in state
+    /// Move a resource, or every resource in a module instance, to a new address in state
     Mv {
-        /// Source resource address
+        /// Source resource address, or module instance
         source: String,
-        /// Destination resource address
+        /// Destination resource address, or module instance
         destination: String,
     },
 
@@ -2404,12 +2404,23 @@ async fn export_tfstate(
         ));
     }
     // (base address, provider instance, type, data source) of what may be marked.
-    let base =
-        |mode: &str, ty: &str, name: &str| state::models::tfstate_address(mode, ty, name, None);
+    // With its module path: a module's `x.y` is not the root's.
+    let base = |module: &str, mode: &str, ty: &str, name: &str| {
+        let b = state::models::tfstate_address(mode, ty, name, None);
+        match module {
+            "" => b,
+            module => format!("{module}.{b}"),
+        }
+    };
     let mut wanted: Vec<(String, String, String, bool)> = resources
         .iter()
         .map(|r| {
-            let b = base(&r.resource_mode, &r.resource_type, &r.resource_name);
+            let b = base(
+                &r.module_path,
+                &r.resource_mode,
+                &r.resource_type,
+                &r.resource_name,
+            );
             let instance = state::models::provider_instance(&r.provider_source);
             let data = r.resource_mode == "data";
             (b, instance, r.resource_type.clone(), data)
@@ -2421,7 +2432,7 @@ async fn export_tfstate(
         for (r, data) in configured.chain(w.data_sources.iter().map(|d| (d, true))) {
             let mode = if data { "data" } else { "managed" };
             let source = dag::resource_graph::resolve_provider_source(r, &provider_map);
-            let b = base(mode, &r.resource_type, &r.name);
+            let b = base("", mode, &r.resource_type, &r.name);
             wanted.push((b, source, r.resource_type.clone(), data));
         }
     }
@@ -2466,7 +2477,12 @@ async fn export_tfstate(
     });
     let mut paths = std::collections::HashMap::new();
     for r in &resources {
-        let b = base(&r.resource_mode, &r.resource_type, &r.resource_name);
+        let b = base(
+            &r.module_path,
+            &r.resource_mode,
+            &r.resource_type,
+            &r.resource_name,
+        );
         // A for_each key (`name["k"]`); a count index does not change the marks.
         let key = r
             .index_key
@@ -2580,23 +2596,29 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Rm { address } => {
-            let resource = backend.get_resource(&ws.id, address).await?;
-            if resource.is_none() {
-                bail!("Resource '{}' not found in state.", address);
+            let planned = state_rows_at(&*backend, &ws.id, address).await?;
+            if planned.is_empty() {
+                return Err(not_found(address));
             }
-            let locks = acquire_run_locks(
-                &*backend,
-                &ws.id,
-                std::slice::from_ref(address),
-                cli.lock_timeout,
-            )
-            .await?;
-            let removed = backend.delete_resource(&ws.id, address).await;
+            let addresses: Vec<String> = planned.iter().map(|r| r.address.clone()).collect();
+            let locks = acquire_run_locks(&*backend, &ws.id, &addresses, cli.lock_timeout).await?;
+            // Read again under the locks: a row added meanwhile would be left behind unlocked.
+            let removed = async {
+                let rows = state_rows_at(&*backend, &ws.id, address).await?;
+                if rows.iter().map(|r| &r.address).ne(&addresses) {
+                    bail!("{}", state_changed(address));
+                }
+                for a in &addresses {
+                    backend.delete_resource(&ws.id, a).await?;
+                }
+                Ok(())
+            }
+            .await;
             release_run_locks(&*backend, &locks).await;
             removed?;
             output::formatter::print_success(&format!(
                 "Removed {} from state (infrastructure unchanged).",
-                address
+                addresses.join(", ")
             ));
         }
 
@@ -2604,49 +2626,30 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             source,
             destination,
         } => {
-            let (dest_type, dest_name, dest_index) = parse_instance_address(destination)?;
-            let locks = acquire_run_locks(
-                &*backend,
-                &ws.id,
-                &[source.clone(), destination.clone()],
-                cli.lock_timeout,
-            )
-            .await?;
-            // Read under the locks; both writes are version-checked.
+            let planned = state_moves(&*backend, &ws.id, source, destination).await?;
+            let addresses: Vec<String> = planned
+                .iter()
+                .flat_map(|m| [m.from.clone(), m.to.clone()])
+                .collect();
+            let locks = acquire_run_locks(&*backend, &ws.id, &addresses, cli.lock_timeout).await?;
+            // Read again under the locks; the writes are version-checked, all in one.
             let moved_result = async {
-                let resource = backend
-                    .get_resource(&ws.id, source)
-                    .await?
-                    .context(format!("Source resource '{}' not found in state.", source))?;
-                if backend.get_resource(&ws.id, destination).await?.is_some() {
-                    bail!(
-                        "Destination resource '{}' already exists in state.",
-                        destination
-                    );
+                let moves = state_moves(&*backend, &ws.id, source, destination).await?;
+                let pairs = |m: &[state::models::Move]| -> Vec<(String, String)> {
+                    m.iter().map(|m| (m.from.clone(), m.to.clone())).collect()
+                };
+                if pairs(&moves) != pairs(&planned) {
+                    bail!("{}", state_changed(source));
                 }
-                if resource.resource_type != dest_type {
-                    bail!(
-                        "Cannot move {} to {}: the resource types differ",
-                        source,
-                        destination
-                    );
-                }
-                backend
-                    .move_resource(
-                        &ws.id,
-                        source,
-                        destination,
-                        &dest_name,
-                        dest_index.as_deref(),
-                        resource.version,
-                    )
-                    .await
+                backend.move_resources(&ws.id, &moves).await
             }
             .await;
             release_run_locks(&*backend, &locks).await;
             moved_result?;
 
-            output::formatter::print_success(&format!("Moved {} → {}", source, destination));
+            for m in &planned {
+                output::formatter::print_success(&format!("Moved {} → {}", m.from, m.to));
+            }
         }
 
         StateCommands::Unlock { address, run } => {
@@ -2919,28 +2922,118 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
     Ok(())
 }
 
-/// `type.name`, `type.name[0]`, `type.name["key"]` (or `data.`...) as (type, name, index key).
-fn parse_instance_address(address: &str) -> Result<(String, String, Option<String>)> {
-    let (base, index) = match address.split_once('[') {
-        Some((base, rest)) => {
-            let key = rest
-                .strip_suffix(']')
-                .with_context(|| format!("invalid resource address `{address}`"))?;
-            (base, Some(key.trim_matches('"').to_string()))
-        }
-        None => (address, None),
-    };
-    let parts: Vec<&str> = base
-        .strip_prefix("data.")
-        .unwrap_or(base)
-        .split('.')
-        .collect();
-    match parts[..] {
-        [t, n] if !t.is_empty() && !n.is_empty() => Ok((t.to_string(), n.to_string(), index)),
-        _ => bail!(
-            "invalid resource address `{address}` (expected TYPE.NAME, optionally with [index])"
-        ),
+fn state_changed(address: &str) -> String {
+    format!("The state under {address} changed while oxid waited for its locks; nothing was changed. Run the command again.")
+}
+
+/// The rows `address` names in `oxid state rm`/`mv`: the object at that address, or every
+/// object in a module instance (`module.a`, `module.a[0]`, with the modules it calls), sorted
+/// by address.
+async fn state_rows_at(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    address: &str,
+) -> Result<Vec<ResourceState>> {
+    use config::address::ModuleInstance;
+    if let Some(row) = backend.get_resource(workspace_id, address).await? {
+        return Ok(vec![row]);
     }
+    let module = ModuleInstance::parse(address).ok().filter(|m| !m.is_root());
+    let mut rows = match module {
+        Some(module) => backend
+            .list_resources(workspace_id, &ResourceFilter::default())
+            .await?
+            .into_iter()
+            .filter(|r| ModuleInstance::parse(&r.module_path).is_ok_and(|m| m.is_within(&module)))
+            .collect(),
+        None => Vec::new(),
+    };
+    rows.sort_by(|a, b| a.address.cmp(&b.address));
+    Ok(rows)
+}
+
+fn not_found(address: &str) -> anyhow::Error {
+    anyhow::anyhow!("Resource '{address}' not found in state.")
+}
+
+/// The row moves of `oxid state mv source destination`: one object to an address of the same
+/// mode and type, or every object in module instance `source` to the same place under module
+/// instance `destination`. Every destination must be free.
+async fn state_moves(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    source: &str,
+    destination: &str,
+) -> Result<Vec<state::models::Move>> {
+    use config::address::{Address, ModuleInstance};
+    let rows = state_rows_at(backend, workspace_id, source).await?;
+    if rows.is_empty() {
+        return Err(not_found(source));
+    }
+    // A module instance: (source, destination) module instances.
+    let modules = match ModuleInstance::parse(source).ok().filter(|m| !m.is_root()) {
+        Some(from) => {
+            let into = ModuleInstance::parse(destination)
+                .ok()
+                .filter(|m| !m.is_root())
+                .with_context(|| {
+                    format!(
+                        "Cannot move {source} to {destination}: a module instance moves to a \
+                         module instance (module.NAME, module.NAME[KEY])"
+                    )
+                })?;
+            if into.is_within(&from) {
+                bail!("Cannot move {source} to {destination}: it is inside {source}");
+            }
+            // As Terraform: only to a module instance that has nothing in state yet.
+            if !state_rows_at(backend, workspace_id, destination)
+                .await?
+                .is_empty()
+            {
+                bail!(
+                    "Cannot move {source} to {destination}: {destination} already exists in state"
+                );
+            }
+            Some((from, into))
+        }
+        None => None,
+    };
+    let mut moves = Vec::new();
+    for row in rows {
+        let to = match &modules {
+            // The same path below the destination's.
+            Some((from, into)) => {
+                let mut a = Address::parse(&row.address)?;
+                if a.module != row.module_path {
+                    bail!(
+                        "Cannot move {}: its address and module path ({}) disagree",
+                        row.address,
+                        row.module_path
+                    );
+                }
+                let mut module = a.module_instance();
+                module.0.splice(..from.0.len(), into.0.iter().cloned());
+                a.module = module.to_string();
+                a.to_string()
+            }
+            None => {
+                let to = Address::parse(destination)?;
+                if to.type_ != row.resource_type || to.mode.as_str() != row.resource_mode {
+                    bail!("Cannot move {source} to {destination}: the resource types differ");
+                }
+                to.to_string()
+            }
+        };
+        if backend.get_resource(workspace_id, &to).await?.is_some() {
+            bail!("Destination resource '{}' already exists in state.", to);
+        }
+        moves.push(state::models::Move {
+            from: row.address,
+            to,
+            expected_version: row.version,
+        });
+    }
+    Ok(moves)
 }
 
 async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
