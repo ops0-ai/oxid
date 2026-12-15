@@ -295,3 +295,52 @@ fn test_export_marks_keep_stored_marks_inside_blocks() {
         [r#"attached_disk[0]["key"]"#, "password"]
     );
 }
+
+/// A mark into a set by position covers the whole set: the provider orders set elements, so
+/// `excludes[1]` of the configuration may hold the secret at position 0 in state, and masking
+/// position 1 would show it. Lists and maps keep their precise marks; without a schema, a
+/// mark ends before any position.
+#[test]
+fn test_set_safe_marks_end_at_sets() {
+    use oxid::state::models::set_safe_marks;
+    use serde_json::json;
+    let schema = json!({"block": {
+        "attributes": [
+            {"name": "excludes", "type": ["set", "string"]},
+            {"name": "l", "type": ["list", "string"]},
+            {"name": "m", "type": ["map", "string"]}
+        ],
+        "block_types": [
+            {"type_name": "source", "nesting": 3, "block": {"attributes": [
+                {"name": "content", "type": "string"}]}},
+            {"type_name": "disk", "nesting": 2, "block": {"attributes": [
+                {"name": "key", "type": "string"}]}}
+        ]
+    }});
+    let attributes = json!({
+        "excludes": ["secret", "~plain"], "l": ["a", "b"], "m": {"k": "v"},
+        "source": [{"content": "secret"}, {"content": "b"}],
+        "disk": [{"key": "k"}, {"key": "k2"}]
+    });
+    let marks = [
+        "excludes[1]".to_string(),
+        r#"source[1]["content"]"#.to_string(),
+        "l[1]".to_string(),
+        r#"m["k"]"#.to_string(),
+        r#"disk[1]["key"]"#.to_string(),
+    ];
+    assert_eq!(
+        set_safe_marks(&marks, Some(&schema), Some(&attributes)),
+        [
+            r#"disk[1]["key"]"#,
+            "excludes",
+            "l[1]",
+            r#"m["k"]"#,
+            "source"
+        ]
+    );
+    assert_eq!(
+        set_safe_marks(&marks, None, Some(&attributes)),
+        ["disk", "excludes", "l", r#"m["k"]"#, "source"]
+    );
+}

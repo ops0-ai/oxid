@@ -688,6 +688,45 @@ pub fn mark_path(
     serde_json::Value::Array(path)
 }
 
+/// `marks` with each path ended where the `schema` cannot follow it, at a set above all: a
+/// set's elements have no stable position (the provider orders them), so a mark on one by
+/// position would mask another element and show the secret. Such a mark covers the set.
+pub fn set_safe_marks(
+    marks: &[String],
+    schema: Option<&serde_json::Value>,
+    attributes: Option<&serde_json::Value>,
+) -> Vec<String> {
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    // Without a schema any list may be a set: a mark ends before its first position.
+    let Some(schema) = schema else {
+        let mut out: Vec<String> = marks
+            .iter()
+            .map(|m| {
+                let (top, steps) = crate::executor::marks::path_steps(m);
+                let mut mark = top.to_string();
+                for step in steps.into_iter().flatten() {
+                    if !step.is_string() {
+                        break;
+                    }
+                    mark.push_str(&format!("[{step}]"));
+                }
+                mark
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        return out;
+    };
+    let paths = marks.iter().map(|m| mark_path(m, Some(schema), attributes));
+    let none = serde_json::json!({});
+    stored_marks(
+        &serde_json::Value::Array(paths.collect()),
+        attributes.unwrap_or(&none),
+    )
+}
+
 impl TfState {
     /// Parse a Terraform state file, refusing what oxid would import wrongly: a format other
     /// than version 4 (Terraform 0.12+; older ones hold no `resources`, so nothing would be

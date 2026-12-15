@@ -271,14 +271,25 @@ pub fn hclog_level(line: &str) -> Option<&str> {
     rest.get(..rest.find('"')?)
 }
 
-/// `s` with control characters (newlines, the ESC of terminal sequences) escaped.
+/// A provider's text shown with control characters (newlines, the ESC of terminal sequences)
+/// escaped; formatted only when shown, so debug lines cost nothing unless logged.
+struct Escaped<'a>(&'a str);
+
+impl std::fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for c in self.0.chars() {
+            match c.is_control() {
+                true => write!(f, "{}", c.escape_debug())?,
+                false => f.write_char(c)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 fn escape_controls(s: &str) -> String {
-    s.chars()
-        .map(|c| match c.is_control() {
-            true => c.escape_debug().to_string(),
-            false => c.to_string(),
-        })
-        .collect()
+    Escaped(s).to_string()
 }
 
 /// A go-hclog JSON log line as oxid's own log lines read: its message, then its own fields
@@ -433,7 +444,7 @@ impl ProviderConnection {
                                     _ => warn!(target: "provider_stderr", "{}", text),
                                 }
                             } else {
-                                debug!(target: "provider_stderr", "{}", trimmed);
+                                debug!(target: "provider_stderr", "{}", Escaped(trimmed));
                             }
                         }
                     }

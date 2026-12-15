@@ -2375,26 +2375,31 @@ fn row_provider_instance(provider_source: &str) -> String {
     state::models::provider_instance(stored)
 }
 
-/// The marks the provider schema gives `r`, from its locked and cached provider only (never a
-/// download), as `state export` loads schemas. Rows imported from Terraform 1.5 state have
-/// none until the next apply; without the schema, none are added.
-async fn cached_schema_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
+/// The marks `state show` and `history` mask `r` by: its stored ones and those its provider
+/// schema gives (rows imported from Terraform 1.5 state have none until the next apply),
+/// each ended at a set (see `set_safe_marks`). The schema comes from the locked, cached
+/// provider only, never a download, as `state export` loads it; without it no schema marks
+/// are added and marks end before any list position.
+async fn shown_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
     let instance = row_provider_instance(&r.provider_source);
     let source = provider::manager::split_instance(&instance).0.to_string();
     let pm = provider_manager(&cli.working_dir).cache_only();
-    if source.is_empty() || !pm.is_locked(&source).unwrap_or(false) {
-        return Vec::new();
+    let schemas = match !source.is_empty() && pm.is_locked(&source).unwrap_or(false) {
+        true => pm.load_schema(&source, ">= 0.0.0").await.ok(),
+        false => None,
+    };
+    let schema = schemas
+        .as_ref()
+        .and_then(|s| match r.resource_mode.as_str() {
+            "data" => s.data_source(&r.resource_type),
+            _ => s.resource(&r.resource_type),
+        });
+    let mut marks = r.sensitive_attrs.clone();
+    if let Some(ref schema) = schema {
+        marks.extend(executor::engine::schema_sensitive_keys(schema));
     }
-    let Ok(schemas) = pm.load_schema(&source, ">= 0.0.0").await else {
-        return Vec::new();
-    };
-    let schema = match r.resource_mode.as_str() {
-        "data" => schemas.data_source(&r.resource_type),
-        _ => schemas.resource(&r.resource_type),
-    };
-    schema
-        .map(|s| executor::engine::schema_sensitive_keys(&s))
-        .unwrap_or_default()
+    let attributes = serde_json::from_str(&r.attributes_json).ok();
+    state::models::set_safe_marks(&marks, schema.as_deref(), attributes.as_ref())
 }
 
 /// The workspace's state as Terraform state JSON (`oxid state export`).
@@ -2632,11 +2637,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 .get_resource(&ws.id, address)
                 .await?
                 .context(format!("Resource '{}' not found in state.", address))?;
-            // The schema's marks too: a row imported from Terraform 1.5 state has none yet.
-            let schema_marks = cached_schema_marks(cli, &resource).await;
-            resource.sensitive_attrs.extend(schema_marks);
-            resource.sensitive_attrs.sort();
-            resource.sensitive_attrs.dedup();
+            resource.sensitive_attrs = shown_marks(cli, &resource).await;
             output::formatter::print_resource_detail(&resource);
         }
 
@@ -3865,11 +3866,7 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     let (marks, secrets) = match backend.get_resource(&ws.id, address).await? {
         // The schema's marks too: a row imported from Terraform 1.5 state has none yet.
         Some(r) => (
-            [
-                r.sensitive_attrs.clone(),
-                cached_schema_marks(cli, &r).await,
-            ]
-            .concat(),
+            shown_marks(cli, &r).await,
             executor::engine::Secrets::new(&[])?,
         ),
         None => (Vec::new(), state_secrets(&*backend, &ws.id).await?),
@@ -4579,12 +4576,18 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                         &stored.private,
                     )
                     .await?;
-                // Masked as the schema marks them too: rows imported without marks.
-                let schema_marks = schema
-                    .as_deref()
-                    .map(executor::engine::schema_sensitive_keys)
-                    .unwrap_or_default();
-                anyhow::Ok((stored_state, read.new_state, schema_marks))
+                // Masked as the schema marks them too (rows imported without marks), each
+                // mark ended at a set (see `set_safe_marks`).
+                let mut marks = resource.sensitive_attrs.clone();
+                marks.extend(
+                    schema
+                        .as_deref()
+                        .map(executor::engine::schema_sensitive_keys)
+                        .unwrap_or_default(),
+                );
+                let marks =
+                    state::models::set_safe_marks(&marks, schema.as_deref(), Some(&stored_state));
+                anyhow::Ok((stored_state, read.new_state, marks))
             }
             .await;
             (resource, read)
@@ -4602,11 +4605,11 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         let secrets = executor::engine::Secrets::new(&secrets)?;
         for (resource, read) in reads {
             match read {
-                Ok((stored_state, Some(cloud_state), schema_marks)) => {
+                Ok((stored_state, Some(cloud_state), marks)) => {
                     // Compare stored state vs cloud state — read-only, don't update DB
                     let mut changed_attrs = diff_attributes(&stored_state, &cloud_state);
                     // Sensitive values are shown masked, as in `state show`.
-                    let marks = &[resource.sensitive_attrs.clone(), schema_marks].concat();
+                    let marks = &marks;
                     for (attr, stored_val, cloud_val) in &mut changed_attrs {
                         let masked = |state| {
                             executor::engine::masked_at(state, attr, marks, &secrets)

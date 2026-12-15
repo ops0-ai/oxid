@@ -593,6 +593,7 @@ impl ResourceEngine {
 
         // Per address: blocks counted whole by the schema, and the paths of their sensitive parts.
         let mut nested_parts = HashMap::new();
+        let mut schemas = HashMap::new();
         for change in &mut changes {
             change.moved_from = moves.get(&change.address).cloned();
             let schema = if change.address.starts_with("data.") {
@@ -620,6 +621,7 @@ impl ResourceEngine {
                     nested_parts.insert(change.address.clone(), parts);
                 }
             }
+            schemas.insert(change.address.clone(), schema);
         }
         // Sensitive variables' values are masked wherever they show in resource attributes (a
         // display safety net: it never marks an output, plans an update or saves a mark).
@@ -636,8 +638,17 @@ impl ResourceEngine {
                 };
                 (graph[i].base_address(), key)
             });
+            // Marks into a set cover the set: its elements have no stable position.
+            let schema = schemas.get(&change.address).and_then(|s| s.as_deref());
+            let set_safe = |marks: &[String]| {
+                let attributes = change
+                    .planned_state
+                    .as_ref()
+                    .or(change.prior_state.as_ref());
+                crate::state::models::set_safe_marks(marks, schema, attributes)
+            };
             change.new_sensitive = match instance {
-                Some((base, key)) => marks.of(base, key),
+                Some((base, key)) => set_safe(&marks.of(base, key)),
                 None => Vec::new(),
             };
             // An unchanged resource whose marks differ from its stored ones is updated in
@@ -695,9 +706,7 @@ impl ResourceEngine {
                 keys.extend(paths.iter().cloned());
                 keys.extend(config);
             }
-            keys.sort();
-            keys.dedup();
-            change.sensitive_attrs = keys;
+            change.sensitive_attrs = set_safe(&keys);
         }
         // An output is sensitive only as declared: referencing a marked value without
         // `sensitive = true` failed above, and an equal value elsewhere is no reference.
