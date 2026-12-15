@@ -2365,6 +2365,39 @@ async fn cmd_destroy(
 }
 
 /// The workspace's state as Terraform state JSON (`oxid state export`).
+/// A row's provider instance; one configured in a child module (`module.x.provider["…"]`)
+/// is the same provider, with the same schema.
+fn row_provider_instance(provider_source: &str) -> String {
+    let stored = provider_source.trim();
+    let stored = match stored.find("provider[\"") {
+        Some(at) if stored.starts_with("module.") => &stored[at..],
+        _ => stored,
+    };
+    state::models::provider_instance(stored)
+}
+
+/// The marks the provider schema gives `r`, from its locked and cached provider only (never a
+/// download), as `state export` loads schemas. Rows imported from Terraform 1.5 state have
+/// none until the next apply; without the schema, none are added.
+async fn cached_schema_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
+    let instance = row_provider_instance(&r.provider_source);
+    let source = provider::manager::split_instance(&instance).0.to_string();
+    let pm = provider_manager(&cli.working_dir).cache_only();
+    if source.is_empty() || !pm.is_locked(&source).unwrap_or(false) {
+        return Vec::new();
+    }
+    let Ok(schemas) = pm.load_schema(&source, ">= 0.0.0").await else {
+        return Vec::new();
+    };
+    let schema = match r.resource_mode.as_str() {
+        "data" => schemas.data_source(&r.resource_type),
+        _ => schemas.resource(&r.resource_type),
+    };
+    schema
+        .map(|s| executor::engine::schema_sensitive_keys(&s))
+        .unwrap_or_default()
+}
+
 async fn export_tfstate(
     cli: &Cli,
     backend: &dyn StateBackend,
@@ -2441,14 +2474,7 @@ async fn export_tfstate(
                 &r.resource_type,
                 &r.resource_name,
             );
-            // A provider configured in a child module (`module.x.provider["…"]`): the same
-            // provider's schema.
-            let stored = r.provider_source.trim();
-            let stored = match stored.find("provider[\"") {
-                Some(at) if stored.starts_with("module.") => &stored[at..],
-                _ => stored,
-            };
-            let instance = state::models::provider_instance(stored);
+            let instance = row_provider_instance(&r.provider_source);
             let data = r.resource_mode == "data";
             (b, instance, r.resource_type.clone(), data)
         })
@@ -2622,10 +2648,15 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Show { address } => {
-            let resource = backend
+            let mut resource = backend
                 .get_resource(&ws.id, address)
                 .await?
                 .context(format!("Resource '{}' not found in state.", address))?;
+            // The schema's marks too: a row imported from Terraform 1.5 state has none yet.
+            let schema_marks = cached_schema_marks(cli, &resource).await;
+            resource.sensitive_attrs.extend(schema_marks);
+            resource.sensitive_attrs.sort();
+            resource.sensitive_attrs.dedup();
             output::formatter::print_resource_detail(&resource);
         }
 
@@ -3852,7 +3883,15 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     // state (no marks left) a value of any resource's sensitive attribute is masked where it
     // shows, as a safety net that only hides text.
     let (marks, secrets) = match backend.get_resource(&ws.id, address).await? {
-        Some(r) => (r.sensitive_attrs, executor::engine::Secrets::new(&[])?),
+        // The schema's marks too: a row imported from Terraform 1.5 state has none yet.
+        Some(r) => (
+            [
+                r.sensitive_attrs.clone(),
+                cached_schema_marks(cli, &r).await,
+            ]
+            .concat(),
+            executor::engine::Secrets::new(&[])?,
+        ),
         None => (Vec::new(), state_secrets(&*backend, &ws.id).await?),
     };
     for entry in &mut entries {

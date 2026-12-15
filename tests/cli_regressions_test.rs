@@ -1342,6 +1342,41 @@ output "bucket" {{ value = null_resource.b.triggers.name }}
     assert_eq!(rows[0]["sensitive"], serde_json::json!(1), "{rows:?}");
 }
 
+/// A resource imported from Terraform 1.5 state (no schema marks in `sensitive_attributes`)
+/// shows its schema-sensitive values masked in `state show` and `history` before any apply.
+#[test]
+fn imported_rows_without_schema_marks_stay_masked() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+resource "random_password" "p" {{ length = 16 }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(oxid(dir.path(), &["state", "export", "-out=tf15.tfstate"]));
+    let file = dir.path().join("tf15.tfstate");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    // As Terraform 1.5 saves it: no marks the provider schema gives.
+    for r in state["resources"].as_array_mut().unwrap() {
+        for i in r["instances"].as_array_mut().unwrap() {
+            i["sensitive_attributes"] = serde_json::json!([]);
+        }
+    }
+    std::fs::write(&file, serde_json::to_string(&state).unwrap()).unwrap();
+    ok(oxid(dir.path(), &["workspace", "new", "b"]));
+    ok(oxid(dir.path(), &["import", "tfstate", "tf15.tfstate"]));
+    let shown = ok(oxid(dir.path(), &["state", "show", "random_password.p"]));
+    assert!(!shown.contains(&password), "{shown}");
+    let history = ok(oxid(dir.path(), &["history", "random_password.p"]));
+    assert!(history.contains("random_password.p"), "{history}");
+    assert!(!history.contains(&password), "{history}");
+}
+
 /// A removed resource stored without marks (as `import tfstate` of Terraform 1.5 state saves
 /// it) still shows its schema-sensitive attributes masked when its deletion is planned.
 #[test]
