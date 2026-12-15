@@ -3,6 +3,9 @@
 //! Uses the real hashicorp/null and random providers (downloaded on first use). The Postgres
 //! variants run only with `OXID_TEST_PG_URL`.
 
+#[cfg(feature = "postgres")]
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -159,8 +162,7 @@ fn saved_plans_apply_once_and_only_while_current_sqlite() {
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_plans_apply_once_and_only_while_current_postgres() {
-    let Ok(url) = std::env::var("OXID_TEST_PG_URL") else {
-        eprintln!("OXID_TEST_PG_URL not set; skipping");
+    let Some(url) = common::pg_url() else {
         return;
     };
     let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
