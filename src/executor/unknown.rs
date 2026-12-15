@@ -46,9 +46,11 @@ pub fn known_values_match(approved: &Value, now: &Value) -> bool {
 }
 
 /// [`known_values_match`] for the attribute or nested block `name` of a schema block
-/// (`{"attributes", "block_types"}`), guided by its type: lists, tuples, maps and objects are
-/// compared element by element, so an unknown in one element does not let the others change.
-/// Only sets (whose unknown elements can merge or reorder once known) keep the loose rule.
+/// (`{"attributes", "block_types"}`), guided by its type, as Terraform's `AssertObjectCompatible`:
+/// lists and tuples element by element, so an unknown in one element does not let the others
+/// change; sets both ways (each approved element matches one now and each element now matches
+/// an approved one, as unknown elements can merge once known). A null or unknown list, set or
+/// map nested block is not compared, as in Terraform.
 pub fn known_attr_matches(block: &Value, name: &str, approved: &Value, now: &Value) -> bool {
     let find = |key: &str, field: &str| {
         block
@@ -65,6 +67,10 @@ pub fn known_attr_matches(block: &Value, name: &str, approved: &Value, now: &Val
         };
     }
     if let Some(bt) = find("block_types", "type_name") {
+        let collection = matches!(bt.get("nesting").and_then(Value::as_i64), Some(2..=4));
+        if collection && (approved.is_null() || now.is_null() || is_unknown(now)) {
+            return true;
+        }
         let nested = bt.get("block").unwrap_or(&Value::Null);
         return nested_match(bt, nested, approved, now);
     }
@@ -97,7 +103,12 @@ fn nested_match(mode: &Value, block: &Value, approved: &Value, now: &Value) -> b
                 && a.iter()
                     .all(|(k, v)| b.get(k).is_some_and(|w| block_match(block, v, w)))
         }
+        (Some(3), Value::Array(a), Value::Array(b)) => {
+            set_match(a, b, |x, y| block_match(block, x, y))
+        }
         (Some(1 | 5), Value::Object(_), Value::Object(_)) => block_match(block, approved, now),
+        // A list or set holding an unknown is no wildcard for another shape.
+        (Some(2 | 3), Value::Array(_), _) => false,
         _ => known_values_match(approved, now),
     }
 }
@@ -133,9 +144,20 @@ fn typed_match(ty: &Value, approved: &Value, now: &Value) -> bool {
                     })
                 })
         }
-        // Sets, primitives, `dynamic`
+        (Some("set"), Some(t), Value::Array(a), Value::Array(b)) => {
+            set_match(a, b, |x, y| typed_match(t, x, y))
+        }
+        (Some("list" | "tuple" | "set"), _, Value::Array(_), _) => false,
+        // Primitives, `dynamic`
         _ => known_values_match(approved, now),
     }
+}
+
+/// Terraform's set rule: every approved element matches an element now and every element now
+/// matches an approved one (not one to one: unknown elements may merge once known).
+fn set_match(approved: &[Value], now: &[Value], m: impl Fn(&Value, &Value) -> bool) -> bool {
+    approved.iter().all(|x| now.iter().any(|y| m(x, y)))
+        && now.iter().all(|y| approved.iter().any(|x| m(x, y)))
 }
 
 /// Replace every unknown with null (Terraform JSON plan format puts unknowns in `after_unknown`).

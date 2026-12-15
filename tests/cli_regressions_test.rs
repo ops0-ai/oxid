@@ -3751,7 +3751,7 @@ fn known_values_match_ignores_values_unknown_at_plan_time() {
 }
 
 /// Guided by the schema, an unknown in one list element (attribute or nested block) does not
-/// let the other elements change; only a set keeps the loose rule.
+/// let the other elements change; sets match both ways; a null list block is not compared.
 #[test]
 fn known_attr_matches_compares_lists_element_by_element() {
     use oxid::executor::unknown::{known_attr_matches, unknown};
@@ -3781,13 +3781,28 @@ fn known_attr_matches_compares_lists_element_by_element() {
             "{name}"
         );
     }
-    // Unknown set elements may merge or reorder once known.
-    assert!(known_attr_matches(
+    // Sets: every element must match one on the other side, in any order; unknown elements
+    // may merge once known.
+    assert!(!known_attr_matches(
         &block,
         "set_ingress",
         &approved,
         &widened
     ));
+    let set = json!([{"cidr": "a", "sg": unknown()}, {"cidr": "b", "sg": "x"}]);
+    let reordered = json!([{"cidr": "b", "sg": "x"}, {"cidr": "a", "sg": "y"}]);
+    assert!(known_attr_matches(&block, "set_ingress", &set, &reordered));
+    let merged = json!([{"cidr": "a", "sg": unknown()}, {"cidr": "a", "sg": unknown()}]);
+    let one = json!([{"cidr": "a", "sg": "y"}]);
+    assert!(known_attr_matches(&block, "set_ingress", &merged, &one));
+    // A list holding an unknown is no wildcard for null; a null list block is skipped.
+    assert!(!known_attr_matches(
+        &block,
+        "ingress",
+        &approved,
+        &json!(null)
+    ));
+    assert!(known_attr_matches(&block, "rule", &approved, &json!(null)));
     let tags = json!({"k": ["a", unknown()]});
     assert!(known_attr_matches(
         &block,
