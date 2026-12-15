@@ -4594,8 +4594,10 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .await;
 
         let mut refreshed = 0;
-        // Masked by marks only: an equal value elsewhere is no reference to a secret.
-        let secrets = executor::engine::Secrets::new(&[])?;
+        // Masked by marks, and, as in plans, wherever a sensitive variable's value shows.
+        let vars = executor::engine::build_variable_defaults(&workspace)?;
+        let secrets = executor::engine::sensitive_values(&workspace, &vars);
+        let secrets = executor::engine::Secrets::new(&secrets)?;
         for (resource, read) in reads {
             match read {
                 Ok((stored_state, Some(cloud_state), schema_marks)) => {
