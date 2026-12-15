@@ -225,7 +225,18 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   `check_static`. A `depends_on` entry must parse as a resource address (a literal key, nothing
   after it). In tf.json, object keys holding `${` or `%{` are templates, as in OpenTofu, and the
   `dynamic` refusal matches only a value shaped like dynamic blocks (labels to bodies with
-  `for_each` or `content`).
+  `for_each` or `content`, also as a list of label objects). A tf.json variable `default` is
+  literal (no templates in values or keys), as in OpenTofu. `InvalidReference` also covers a
+  name with no attribute (`try(foo, ...)`, `try(var, ...)`) and a cycle between locals;
+  `path.x` and `terraform.workspace` traverse what follows them. Still open, for the tracks
+  that own the code: an attribute a provider schema does not define is a plain (catchable)
+  error, where OpenTofu checks it against the schema before evaluating (T6); builtins oxid
+  implements only partly give `try` fallbacks where OpenTofu gives values (`element` with a
+  negative index, negative or zero-padded CIDR numbers, RE2-only regex syntax, `%v` of null,
+  a bool index into a map, numbers beyond f64) and two give values where OpenTofu errors
+  (`" 5" + 1`, `split("", s)`): T3 implements or raises `Unsupported` for each; and
+  `check_workspace_static` runs only in `oxid validate`, so an undeclared name on a branch
+  plan never takes (`true || var.nope`) is not reported by `plan` (T4/T6).
 - **Instance keys stay unescaped** (the question T1 left to T2): escaping would change state
   addresses, which are T1's and T6's; T1's import refusal of keys holding `"` or `\` stands.
 
