@@ -33,6 +33,7 @@ mod executor;
 mod hcl;
 mod output;
 mod planner;
+mod private_fs;
 mod provider;
 mod state;
 
@@ -480,7 +481,14 @@ async fn main() -> Result<()> {
             .file_name()
             .unwrap_or(std::ffi::OsStr::new("oxid.log"));
 
-        let file_appender = tracing_appender::rolling::never(log_dir, log_name);
+        // Owner-only: logs can hold resource values.
+        let file_appender = private_fs::create_dir(log_dir)
+            .and_then(|_| private_fs::open_append(&log_dir.join(log_name)))
+            .map(std::sync::Mutex::new)
+            .unwrap_or_else(|e| {
+                eprintln!("Error: cannot open log file {log_path}: {e}");
+                std::process::exit(1)
+            });
 
         let file_layer = tracing_subscriber::fmt::layer()
             .json()
@@ -783,8 +791,8 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
     let working_dir = &cli.working_dir;
 
     // Create working directory structure
-    std::fs::create_dir_all(working_dir)?;
-    std::fs::create_dir_all(format!("{}/providers", working_dir))?;
+    private_fs::create_dir(Path::new(working_dir))?;
+    private_fs::create_dir(&Path::new(working_dir).join("providers"))?;
 
     // Initialize state database
     let backend = open_backend(working_dir).await?;

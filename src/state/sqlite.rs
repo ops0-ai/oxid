@@ -23,9 +23,13 @@ impl SqliteBackend {
         let parent = Path::new(db_path).parent();
         if let Some(dir) = parent {
             if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir)?;
+                crate::private_fs::create_dir(dir)?;
             }
         }
+        // Created owner-only (0600) before SQLite opens it; its -wal and -shm files take the
+        // same mode.
+        crate::private_fs::open_append(Path::new(db_path))
+            .with_context(|| format!("Failed to create state database at {}", db_path))?;
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open state database at {}", db_path))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;

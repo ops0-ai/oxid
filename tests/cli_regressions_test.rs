@@ -3126,6 +3126,54 @@ fn history_masks_sensitive_attributes() {
     check(dir.path());
 }
 
+/// State and log files are created owner-only (0600, directories 0700) whatever the umask;
+/// an existing file others can read is left as it is, with a warning.
+#[cfg(unix)]
+#[test]
+fn state_and_log_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project("variable \"v\" { default = \"x\" }\n");
+    let mode = |p: &str| {
+        std::fs::metadata(dir.path().join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    ok(oxid(dir.path(), &["init", "--log-file", "logs/oxid.log"]));
+    ok(oxid(dir.path(), &["plan", "--log-file", "logs/oxid.log"]));
+    for (path, want) in [
+        (".oxid", 0o700),
+        (".oxid/providers", 0o700),
+        (".oxid/oxid.db", 0o600),
+        ("logs", 0o700),
+        ("logs/oxid.log", 0o600),
+    ] {
+        assert_eq!(mode(path), want, "{path}");
+    }
+    for wal in [".oxid/oxid.db-wal", ".oxid/oxid.db-shm"] {
+        if dir.path().join(wal).exists() {
+            assert_eq!(mode(wal), 0o600, "{wal}");
+        }
+    }
+
+    for path in [".oxid/oxid.db", "logs/oxid.log"] {
+        std::fs::set_permissions(
+            dir.path().join(path),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    let out = ok(oxid(dir.path(), &["plan", "--log-file", "logs/oxid.log"]));
+    for path in [".oxid/oxid.db", "logs/oxid.log"] {
+        assert!(
+            out.contains(&format!("{path} is readable by other users")),
+            "{path}: {out}"
+        );
+        assert_eq!(mode(path), 0o644, "{path} left as it was");
+    }
+}
+
 /// Global options work before or after the subcommand, `-name` spelling included.
 #[test]
 fn global_options_work_after_the_subcommand() {
