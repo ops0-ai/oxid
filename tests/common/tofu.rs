@@ -111,7 +111,11 @@ pub fn plans_no_changes(
             && plan_text.contains("Plan: 0 to add, ")
             && plan_text.contains(" to change, 0 to destroy.")
             && !plan_text.contains(" -> ")
-            && !plan_text.contains("Changes to Outputs");
+            && !plan_text.contains("Changes to Outputs")
+            && !plan_text.lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with("+ ") || l.starts_with("- ")
+            });
         assert!(
             plan.status.code() == Some(0) || marks_only,
             "{version} plans changes ({refresh}) with the exported state:\n{plan_text}"

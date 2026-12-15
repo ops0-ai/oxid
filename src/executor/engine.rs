@@ -677,14 +677,18 @@ impl ResourceEngine {
             ];
             let mut keys = sensitive_attrs(&change.new_sensitive, &states, &hidden);
             keys.extend(stored.into_iter().flat_map(|s| s.sensitive_attrs.clone()));
+            // The schema's marks too: a removed resource has no new marks, and a row imported
+            // from Terraform 1.5 state stored none.
+            keys.extend(change.schema_sensitive.iter().cloned());
             // A block the schema counts whole for a sensitive part shows with only its
-            // sensitive parts masked, as in Terraform, unless the configuration marks it whole.
+            // sensitive parts masked, as in Terraform, plus what the configuration marks in it.
             if let Some((whole, paths)) = nested_parts.get(&change.address) {
                 let config = instance
                     .and_then(|(base, key)| marks.config_of(base, key))
                     .unwrap_or_default();
-                keys.retain(|k| !whole.contains(k) || config.contains(k));
+                keys.retain(|k| !whole.contains(k));
                 keys.extend(paths.iter().cloned());
+                keys.extend(config);
             }
             keys.sort();
             keys.dedup();

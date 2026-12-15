@@ -309,7 +309,7 @@ fn print_resource_change(change: &PlannedChange) {
                     _ if matches!(
                         change.action,
                         ResourceAction::Update | ResourceAction::Replace
-                    ) =>
+                    ) && prior_obj.and_then(|p| p.get(key.as_str())) == Some(value) =>
                     {
                         format_value(value, ' ')
                     }

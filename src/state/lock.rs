@@ -407,8 +407,8 @@ pub async fn hold_locks<T>(
                 eprintln!(
                     "\nInterrupt received: nothing new starts, and providers are asked to stop the \
                      operations in progress (they usually cancel them). What they report is saved; \
-                     an object left half-made is kept as tainted. Press Ctrl-C again to stop now, \
-                     which can leave resources that exist but are not in state."
+                     an object a create left half-made is kept as tainted. Press Ctrl-C again to \
+                     stop now, which can leave resources that exist but are not in state."
                 );
             }
         }

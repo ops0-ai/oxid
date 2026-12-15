@@ -242,7 +242,7 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
             [{"type": "get_attr", "value": "bcrypt_hash"}],
             [{"type": "get_attr", "value": "result"}]
         ]),
-        "the marks the provider schema gives, as OpenTofu 1.11 and Terraform 1.6+ save them"
+        "the marks the provider schema gives, as OpenTofu 1.11 saves them"
     );
     assert_eq!(
         resource("random_pet")["provider"],

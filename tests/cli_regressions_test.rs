@@ -1299,6 +1299,45 @@ output "bucket" {{ value = null_resource.b.triggers.name }}
     assert!(plan.contains("No changes"), "{plan}");
 }
 
+/// A removed resource stored without marks (as `import tfstate` of Terraform 1.5 state saves
+/// it) still shows its schema-sensitive attributes masked when its deletion is planned.
+#[test]
+fn removed_resources_without_stored_marks_stay_masked() {
+    let config = |with_pw: bool| {
+        format!(
+            r#"{NULL_RANDOM_LOCAL}
+resource "null_resource" "n" {{}}
+{}
+"#,
+            if with_pw {
+                r#"resource "random_password" "p" { length = 16 }"#
+            } else {
+                ""
+            }
+        )
+    };
+    let dir = project(&config(true));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET sensitive_attrs = '[]' WHERE address = 'random_password.p'",
+        [],
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("main.tf"), config(false)).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("random_password.p will be destroyed"),
+        "{plan}"
+    );
+    assert!(!plan.contains(&password), "{plan}");
+}
+
 /// A sensitive value not known until apply (a new random_password) does not mask the other
 /// unknown values, and a stored mark on an `id` does not hide values containing that id.
 #[test]
