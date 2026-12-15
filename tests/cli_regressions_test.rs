@@ -3750,6 +3750,59 @@ fn known_values_match_ignores_values_unknown_at_plan_time() {
     assert!(!known_values_match(&json!([1, 2]), &json!([1])));
 }
 
+/// Guided by the schema, an unknown in one list element (attribute or nested block) does not
+/// let the other elements change; only a set keeps the loose rule.
+#[test]
+fn known_attr_matches_compares_lists_element_by_element() {
+    use oxid::executor::unknown::{known_attr_matches, unknown};
+    use serde_json::json;
+    let elem = json!(["object", {"cidr": "string", "sg": "string"}]);
+    let block = json!({
+        "attributes": [
+            {"name": "ingress", "type": ["list", elem]},
+            {"name": "set_ingress", "type": ["set", elem]},
+            {"name": "tags", "type": ["map", ["list", "string"]]},
+        ],
+        "block_types": [{"type_name": "rule", "nesting": 2, "block": {
+            "attributes": [{"name": "cidr", "type": "string"}, {"name": "sg", "type": "string"}]
+        }}],
+    });
+    let approved = json!([{"cidr": "10.0.0.0/8", "sg": unknown()}]);
+    let same = json!([{"cidr": "10.0.0.0/8", "sg": "sg-1"}]);
+    let widened = json!([{"cidr": "0.0.0.0/0", "sg": "sg-1"}]);
+    for name in ["ingress", "rule"] {
+        assert!(known_attr_matches(&block, name, &approved, &same), "{name}");
+        assert!(
+            !known_attr_matches(&block, name, &approved, &widened),
+            "{name}"
+        );
+        assert!(
+            !known_attr_matches(&block, name, &approved, &json!([])),
+            "{name}"
+        );
+    }
+    // Unknown set elements may merge or reorder once known.
+    assert!(known_attr_matches(
+        &block,
+        "set_ingress",
+        &approved,
+        &widened
+    ));
+    let tags = json!({"k": ["a", unknown()]});
+    assert!(known_attr_matches(
+        &block,
+        "tags",
+        &tags,
+        &json!({"k": ["a", "b"]})
+    ));
+    assert!(!known_attr_matches(
+        &block,
+        "tags",
+        &tags,
+        &json!({"k": ["z", "b"]})
+    ));
+}
+
 /// Evaluation errors quote the value they fail on; a sensitive one (a variable's, or a stored
 /// sensitive attribute's) shows as "(sensitive value)".
 #[test]

@@ -1241,7 +1241,8 @@ impl ResourceEngine {
                                 }
                                 _ => plan_result.planned_state.clone(),
                             };
-                            check_approved(address, approved, &action, planned.as_ref())?;
+                            let block = schema.as_deref().and_then(|s| s.get("block"));
+                            check_approved(address, approved, &action, planned.as_ref(), block)?;
                         }
 
                         // `oxid state show` and later plans mask these.
@@ -4603,8 +4604,10 @@ fn check_approved(
     approved: &PlannedChange,
     action: &ResourceAction,
     planned: Option<&serde_json::Value>,
+    // The resource schema's block: lists are then compared element by element
+    block: Option<&serde_json::Value>,
 ) -> Result<()> {
-    use super::unknown::known_values_match;
+    use super::unknown::{known_attr_matches, known_values_match};
     // As OpenTofu's checkPlannedChange: only Update -> NoOp is allowed (a planned replace that
     // is now an update is an error), and value mismatches are errors for legacy-SDK providers
     // too (their leniency is in other checks).
@@ -4615,7 +4618,12 @@ fn check_approved(
     let differing: Vec<String> = match (approved.planned_state.as_ref(), planned) {
         (Some(serde_json::Value::Object(a)), Some(serde_json::Value::Object(b))) => a
             .iter()
-            .filter(|(k, v)| !b.get(*k).is_some_and(|w| known_values_match(v, w)))
+            .filter(|(k, v)| {
+                !b.get(*k).is_some_and(|w| match block {
+                    Some(block) => known_attr_matches(block, k, v, w),
+                    None => known_values_match(v, w),
+                })
+            })
             .map(|(k, _)| k.clone())
             .collect(),
         (Some(a), Some(b)) if known_values_match(a, b) => Vec::new(),

@@ -45,6 +45,99 @@ pub fn known_values_match(approved: &Value, now: &Value) -> bool {
     }
 }
 
+/// [`known_values_match`] for the attribute or nested block `name` of a schema block
+/// (`{"attributes", "block_types"}`), guided by its type: lists, tuples, maps and objects are
+/// compared element by element, so an unknown in one element does not let the others change.
+/// Only sets (whose unknown elements can merge or reorder once known) keep the loose rule.
+pub fn known_attr_matches(block: &Value, name: &str, approved: &Value, now: &Value) -> bool {
+    let find = |key: &str, field: &str| {
+        block
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|x| x.get(field).and_then(Value::as_str) == Some(name))
+    };
+    if let Some(attr) = find("attributes", "name") {
+        return match attr.get("nested_type").filter(|n| n.is_object()) {
+            Some(nt) => nested_match(nt, nt, approved, now),
+            None => typed_match(attr.get("type").unwrap_or(&Value::Null), approved, now),
+        };
+    }
+    if let Some(bt) = find("block_types", "type_name") {
+        let nested = bt.get("block").unwrap_or(&Value::Null);
+        return nested_match(bt, nested, approved, now);
+    }
+    known_values_match(approved, now)
+}
+
+/// An object of schema block `block`, attribute by attribute.
+fn block_match(block: &Value, approved: &Value, now: &Value) -> bool {
+    match (approved, now) {
+        _ if is_unknown(approved) => true,
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| known_attr_matches(block, k, v, w)))
+        }
+        _ => known_values_match(approved, now),
+    }
+}
+
+/// A nested block or nested attribute (`nesting` in `mode`: 1 single, 2 list, 3 set, 4 map,
+/// 5 group) whose objects follow `block`.
+fn nested_match(mode: &Value, block: &Value, approved: &Value, now: &Value) -> bool {
+    match (mode.get("nesting").and_then(Value::as_i64), approved, now) {
+        _ if is_unknown(approved) => true,
+        (Some(2), Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| block_match(block, x, y))
+        }
+        (Some(4), Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| block_match(block, v, w)))
+        }
+        (Some(1 | 5), Value::Object(_), Value::Object(_)) => block_match(block, approved, now),
+        _ => known_values_match(approved, now),
+    }
+}
+
+/// A value of cty type `ty` (`"string"`, `["list", t]`, `["set", t]`, `["map", t]`,
+/// `["object", {..}]`, `["tuple", [..]]`, `"dynamic"`).
+fn typed_match(ty: &Value, approved: &Value, now: &Value) -> bool {
+    let kind = ty.get(0).and_then(Value::as_str);
+    match (kind, ty.get(1), approved, now) {
+        _ if is_unknown(approved) => true,
+        (Some("list"), Some(t), Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| typed_match(t, x, y))
+        }
+        (Some("tuple"), Some(Value::Array(ts)), Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.len() == ts.len()
+                && ts
+                    .iter()
+                    .zip(a.iter().zip(b))
+                    .all(|(t, (x, y))| typed_match(t, x, y))
+        }
+        (Some("map"), Some(t), Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| typed_match(t, v, w)))
+        }
+        (Some("object"), Some(Value::Object(ts)), Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| {
+                    b.get(k).is_some_and(|w| match ts.get(k) {
+                        Some(t) => typed_match(t, v, w),
+                        None => known_values_match(v, w),
+                    })
+                })
+        }
+        // Sets, primitives, `dynamic`
+        _ => known_values_match(approved, now),
+    }
+}
+
 /// Replace every unknown with null (Terraform JSON plan format puts unknowns in `after_unknown`).
 pub fn strip_unknowns(v: &Value) -> Value {
     match v {
