@@ -346,7 +346,7 @@ names no element of a list block holding several covers the whole block). Run it
 configuration directory (it reads `.terraform.lock.hcl` there), after `oxid init`: schemas come only from the provider versions locked in
 `.terraform.lock.hcl` and already in the provider cache (nothing is downloaded, and the lock file is
 not touched; in a fresh checkout run `oxid init` first). If the configuration
-cannot be loaded, the stored marks less the schema's are written, with the schema's; if a provider's schema cannot be
+cannot be loaded, the stored marks stand in for the configuration's; if a provider's schema cannot be
 loaded, its resources keep their stored marks; either way with a warning. It also warns about
 `.oxid/errored-*.json` files: objects a failed run could not save are missing from the export
 until `oxid state recover` saves them.
