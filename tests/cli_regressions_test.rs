@@ -300,12 +300,13 @@ resource "random_password" "p" { length = 20 }
     assert!(!shown.contains("imp0rted-s3cret"), "{shown}");
 }
 
-/// Ctrl-C (to the whole process group, as a terminal sends it) lets the operation in progress
-/// finish and be saved, starts nothing new, releases the run's locks and exits 130 with no
+/// Ctrl-C (to the whole process group, as a terminal sends it) asks providers to stop the
+/// operation in progress, as Terraform does, saves what they report (this time_sleep
+/// finishes anyway), starts nothing new, releases the run's locks and exits 130 with no
 /// provider process left behind.
 #[cfg(unix)]
 #[test]
-fn ctrl_c_finishes_in_flight_work_releases_locks_and_exits_130() {
+fn ctrl_c_stops_in_flight_work_releases_locks_and_exits_130() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::CommandExt;
 
@@ -337,6 +338,12 @@ resource "time_sleep" "second" {
         .spawn()
         .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
+    let mut stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut all = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut all).unwrap();
+        all
+    });
     let stdout = child.stdout.take().unwrap();
     // Keep reading to the end: a closed pipe would kill oxid with SIGPIPE.
     let reader = std::thread::spawn(move || {
@@ -359,6 +366,13 @@ resource "time_sleep" "second" {
     let status = child.wait().unwrap();
     let out = reader.join().unwrap();
     assert_eq!(status.code(), Some(130), "{status:?}\n{out}");
+    // The message says what happens: providers are asked to stop, not left to finish.
+    let errors = errors.join().unwrap();
+    assert!(
+        errors.contains("providers are asked to stop the operations in progress")
+            && !errors.contains("letting them finish"),
+        "{errors}"
+    );
     // No provider process outlives oxid (they share its process group).
     std::thread::sleep(std::time::Duration::from_millis(500));
     let group_alive = unsafe { libc::kill(-(child.id() as i32), 0) } == 0;

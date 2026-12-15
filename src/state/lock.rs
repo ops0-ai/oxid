@@ -302,8 +302,9 @@ pub fn request_stop() {
 /// their expiry is moved `ttl_secs` ahead, so a long run keeps them while a crashed one still
 /// loses them after the TTL. Releasing the locks stays with the caller, on every path.
 ///
-/// The first Ctrl-C (or SIGTERM) stops new operations, lets the ones in progress finish and
-/// save their state, then returns [`Interrupted`]; a second one returns it at once. If the
+/// The first Ctrl-C (or SIGTERM) stops new operations and has providers asked to stop the
+/// ones in progress (see [`interrupted`]); once those answer and what they report is saved,
+/// it returns [`Interrupted`]; a second one returns it at once. If the
 /// locks cannot be renewed (lost, or the database refuses or hangs until the next renewal is
 /// due), new operations stop and that error is returned after the rest finish.
 pub async fn hold_locks<T>(
@@ -404,9 +405,10 @@ pub async fn hold_locks<T>(
                 INTERRUPTED.store(true, Ordering::SeqCst);
                 INTERRUPT.notify_waiters();
                 eprintln!(
-                    "\nInterrupt received: asking providers to stop operations in progress, and letting \
-                     them finish (nothing new starts). Press Ctrl-C again to stop now, which can leave \
-                     resources that exist but are not in state."
+                    "\nInterrupt received: nothing new starts, and providers are asked to stop the \
+                     operations in progress (they usually cancel them). What they report is saved; \
+                     an object left half-made is kept as tainted. Press Ctrl-C again to stop now, \
+                     which can leave resources that exist but are not in state."
                 );
             }
         }
