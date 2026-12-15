@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`-var NAME=VALUE` and `-var-file FILE`** (both repeatable, with one dash or two). They override `terraform.tfvars`, `*.auto.tfvars` and `TF_VAR_*`, and a later one overrides an earlier one, as in Terraform. A list, map, object, tuple or `any` variable takes an HCL value (`-var 'ids=["a","b"]'`); a `-var` for an undeclared variable is an error.
+
 ## v0.5.1 (2026-12-14)
 
 ### Fixed

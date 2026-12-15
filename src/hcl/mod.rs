@@ -58,11 +58,28 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
 
     // Variable values, lowest to highest precedence (as in Terraform): defaults,
     // TF_VAR_* environment variables, terraform.tfvars, terraform.tfvars.json, then
-    // *.auto.tfvars / *.auto.tfvars.json in lexical order. Oxid has no -var/-var-file.
+    // *.auto.tfvars / *.auto.tfvars.json in lexical order, then -var and -var-file in
+    // command-line order.
     let mut values = env_var_values(&workspace)?;
     for file in tfvars_files(dir)? {
         tracing::info!("Loading {}", file.display());
         values.extend(parse_tfvars_file(&file)?);
+    }
+    for cli_var in CLI_VARS.get().into_iter().flatten() {
+        match cli_var {
+            CliVar::File(file) => values.extend(parse_tfvars_file(file)?),
+            CliVar::Var(arg) => {
+                let (name, raw) = arg
+                    .split_once('=')
+                    .with_context(|| format!("-var '{arg}': expected NAME=VALUE"))?;
+                let var = workspace
+                    .variables
+                    .iter()
+                    .find(|v| v.name == name)
+                    .with_context(|| format!("-var '{arg}': no variable \"{name}\" is declared"))?;
+                values.insert(name.to_string(), raw_value(var, raw, "-var")?);
+            }
+        }
     }
     apply_tfvars(&mut workspace, &values);
 
@@ -189,6 +206,39 @@ fn apply_tfvars(workspace: &mut WorkspaceConfig, tfvars: &HashMap<String, Expres
     }
 }
 
+/// A `-var` or `-var-file` from the command line.
+#[derive(Debug, Clone)]
+pub enum CliVar {
+    Var(String),
+    File(std::path::PathBuf),
+}
+
+static CLI_VARS: std::sync::OnceLock<Vec<CliVar>> = std::sync::OnceLock::new();
+
+/// Set once by the CLI before any configuration is loaded; library callers and tests leave it unset.
+pub fn set_cli_vars(vars: Vec<CliVar>) {
+    let _ = CLI_VARS.set(vars);
+}
+
+/// A raw string from the command line or environment: a string, unless the variable has a
+/// collection, structural or `any` type, when it is parsed as an HCL expression, as in Terraform.
+fn raw_value(
+    var: &crate::config::types::VariableConfig,
+    raw: &str,
+    from: &str,
+) -> Result<Expression> {
+    let structural = var.var_type.as_deref().is_some_and(|t| {
+        ["list", "set", "map", "object", "tuple", "any"]
+            .iter()
+            .any(|k| t.trim_start().starts_with(k))
+    });
+    Ok(if structural {
+        parser::parse_expression_str(raw).with_context(|| format!("{from}: invalid value"))?
+    } else {
+        Expression::Literal(Value::String(raw.to_string()))
+    })
+}
+
 /// Values of `TF_VAR_*` environment variables. As in Terraform, the value is a raw string
 /// unless the variable has a collection, structural or `any` type, when it is parsed as an
 /// HCL expression (`TF_VAR_ids='["a","b"]'`).
@@ -197,18 +247,7 @@ fn env_var_values(workspace: &WorkspaceConfig) -> Result<HashMap<String, Express
     for var in &workspace.variables {
         let env_key = format!("TF_VAR_{}", var.name);
         if let Ok(env_val) = std::env::var(&env_key) {
-            let structural = var.var_type.as_deref().is_some_and(|t| {
-                ["list", "set", "map", "object", "tuple", "any"]
-                    .iter()
-                    .any(|k| t.trim_start().starts_with(k))
-            });
-            let value = if structural {
-                parser::parse_expression_str(&env_val)
-                    .with_context(|| format!("{}: invalid value", env_key))?
-            } else {
-                Expression::Literal(Value::String(env_val))
-            };
-            values.insert(var.name.clone(), value);
+            values.insert(var.name.clone(), raw_value(var, &env_val, &env_key)?);
         }
     }
     Ok(values)

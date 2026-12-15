@@ -4420,3 +4420,43 @@ fn validate_refuses_unknown_functions() {
     let o = oxid(dir.path(), &["validate"]);
     assert!(!o.status.success(), "{}", text(&o));
 }
+
+/// `-var` and `-var-file` override .tfvars files, and a later one overrides an earlier one, as in
+/// Terraform; list-typed variables take an HCL value; an undeclared name is an error.
+#[test]
+fn var_and_var_file_apply_in_command_line_order() {
+    let dir = project(
+        "variable \"name\" { default = \"def\" }\n\
+         variable \"ids\" {\n  type    = list(string)\n  default = []\n}\n\
+         output \"name\" { value = var.name }\n\
+         output \"ids\" { value = length(var.ids) }\n",
+    );
+    std::fs::write(dir.path().join("terraform.tfvars"), "name = \"tfvars\"\n").unwrap();
+    std::fs::write(dir.path().join("a.tfvars"), "name = \"file\"\n").unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(
+        dir.path(),
+        &[
+            "plan",
+            "-var-file=a.tfvars",
+            "-var",
+            "name=cli",
+            "-var",
+            "ids=[\"x\",\"y\"]",
+        ],
+    ));
+    assert!(out.contains("name = \"cli\""), "{out}");
+    assert!(out.contains("ids  = 2"), "{out}");
+    let out = ok(oxid(
+        dir.path(),
+        &["plan", "-var", "name=cli", "--var-file", "a.tfvars"],
+    ));
+    assert!(out.contains("name = \"file\""), "{out}");
+    let o = oxid(dir.path(), &["plan", "-var", "nope=1"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("no variable \"nope\" is declared"),
+        "{}",
+        text(&o)
+    );
+}

@@ -85,6 +85,14 @@ struct Cli {
     #[arg(long, global = true)]
     allow_empty_state: bool,
 
+    /// Set a variable, as `NAME=VALUE` (repeatable; overrides .tfvars files and TF_VAR_*)
+    #[arg(long = "var", global = true, value_name = "NAME=VALUE")]
+    var: Vec<String>,
+
+    /// Load variables from a .tfvars or .tfvars.json file (repeatable)
+    #[arg(long = "var-file", global = true, value_name = "FILE")]
+    var_file: Vec<std::path::PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -383,6 +391,30 @@ enum WorkspaceCommands {
 
 const DEFAULT_WORKSPACE: &str = "default";
 
+/// `-var` and `-var-file` in command-line order: as in Terraform, a later one overrides an earlier.
+fn cli_vars_in_order(matches: &clap::ArgMatches) -> Vec<crate::hcl::CliVar> {
+    // Global args land on the subcommand's matches.
+    let m = matches.subcommand().map_or(matches, |(_, sub)| sub);
+    let mut out: Vec<(usize, crate::hcl::CliVar)> = Vec::new();
+    if let (Some(idx), Some(vals)) = (m.indices_of("var"), m.get_many::<String>("var")) {
+        out.extend(
+            idx.zip(vals)
+                .map(|(i, v)| (i, crate::hcl::CliVar::Var(v.clone()))),
+        );
+    }
+    if let (Some(idx), Some(vals)) = (
+        m.indices_of("var_file"),
+        m.get_many::<std::path::PathBuf>("var_file"),
+    ) {
+        out.extend(
+            idx.zip(vals)
+                .map(|(i, f)| (i, crate::hcl::CliVar::File(f.clone()))),
+        );
+    }
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
 fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, String> {
     state::lock::parse_duration(s).map_err(|e| e.to_string())
 }
@@ -407,10 +439,12 @@ async fn main() -> Result<()> {
         "refresh",
         "target",
         "upgrade",
+        "var",
+        "var-file",
     ];
     // Arguments after `--` are values, left as they are.
     let mut after_dashes = false;
-    let cli = Cli::parse_from(std::env::args_os().map(|a| {
+    let args = std::env::args_os().map(|a| {
         after_dashes |= a == "--";
         if after_dashes {
             return a;
@@ -421,7 +455,11 @@ async fn main() -> Result<()> {
             Some(n) if TF_STYLE_FLAGS.contains(&n) => format!("-{s}").into(),
             _ => a,
         }
-    }));
+    });
+    let matches = <Cli as clap::CommandFactory>::command().get_matches_from(args);
+    let cli =
+        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
 
     let console_filter = if cli.verbose {
         EnvFilter::new("debug")
