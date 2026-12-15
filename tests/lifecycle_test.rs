@@ -638,7 +638,7 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(130), "{stderr}\n{rest:?}");
     assert!(
-        stderr.contains("asking providers to stop operations in progress"),
+        stderr.contains("providers are asked to stop the operations in progress"),
         "{stderr}"
     );
     let logged = std::fs::read_to_string(&log).unwrap();
