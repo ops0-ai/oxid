@@ -351,8 +351,35 @@ fn build_dag(
     if petgraph::algo::is_cyclic_directed(&graph) {
         bail!("Circular dependency detected in resource graph");
     }
+    propagate_create_before_destroy(&mut graph);
 
     Ok((graph, node_map))
+}
+
+/// As Terraform does, every resource a `create_before_destroy` resource depends on,
+/// transitively, is create_before_destroy too: an old dependency must outlive the
+/// replacement of what uses it, or its destroy would wait on its own replacement (a cycle).
+fn propagate_create_before_destroy(graph: &mut ResourceGraph) {
+    let mut stack: Vec<NodeIndex> = graph
+        .node_indices()
+        .filter(|&i| {
+            matches!(&graph[i], DagNode::Resource { config, .. }
+                if config.lifecycle.create_before_destroy)
+        })
+        .collect();
+    let mut deps = HashSet::new();
+    while let Some(i) = stack.pop() {
+        for dep in graph.neighbors_directed(i, petgraph::Direction::Incoming) {
+            if deps.insert(dep) {
+                stack.push(dep);
+            }
+        }
+    }
+    for i in deps {
+        if let DagNode::Resource { config, .. } = &mut graph[i] {
+            config.lifecycle.create_before_destroy = true;
+        }
+    }
 }
 
 /// Resolve a dependency address to node indices. Tries exact match first, then base_address.
