@@ -830,8 +830,11 @@ pub fn marked_value<'v>(state: &'v serde_json::Value, mark: &str) -> Option<&'v 
 }
 
 /// Replaces what each saved mark points to in `state` by `with` (its whole top-level
-/// attribute when the path is not found there).
+/// attribute when the path is not found there). Nothing is masked where the path names no
+/// element of a list or object that is there (a block another state has more of), or meets
+/// a value not yet known: nothing shows there.
 pub fn mask(state: &mut serde_json::Value, marks: &[String], with: &serde_json::Value) {
+    use crate::executor::unknown::UNKNOWN_SENTINEL;
     for mark in marks {
         let (top, steps) = path_steps(mark);
         let Some(attr) = state.get_mut(top) else {
@@ -840,6 +843,21 @@ pub fn mask(state: &mut serde_json::Value, marks: &[String], with: &serde_json::
         let found = steps.is_some_and(|steps| {
             let mut v = &mut *attr;
             for s in &steps {
+                if v.as_str() == Some(UNKNOWN_SENTINEL) {
+                    return true;
+                }
+                // Right kind of container, but no such element: nothing to mask.
+                let absent = match s {
+                    serde_json::Value::String(k) => {
+                        v.as_object().is_some_and(|o| !o.contains_key(k))
+                    }
+                    n => v
+                        .as_array()
+                        .is_some_and(|a| n.as_u64().is_some_and(|i| i as usize >= a.len())),
+                };
+                if absent {
+                    return true;
+                }
                 let next = match s {
                     serde_json::Value::String(k) => v.get_mut(k.as_str()),
                     n => n.as_u64().and_then(|i| v.get_mut(i as usize)),
@@ -888,5 +906,23 @@ mod tests {
             &serde_json::Value::Null,
         );
         assert_eq!(state, serde_json::json!({"t": null, "u": null}));
+    }
+
+    /// A block's leaf mark masks only that leaf in each state: a state with fewer blocks
+    /// (one added or removed) or a block not yet known is left as it is, not masked whole.
+    #[test]
+    fn missing_elements_are_not_masked_whole() {
+        let marks = [r#"d[0]["k"]"#.to_string(), r#"d[1]["k"]"#.to_string()];
+        let m = serde_json::Value::from("*");
+        let mut one = serde_json::json!({"d": [{"k": "s", "src": "a"}]});
+        mask(&mut one, &marks, &m);
+        assert_eq!(one, serde_json::json!({"d": [{"k": "*", "src": "a"}]}));
+        let unknown = crate::executor::unknown::UNKNOWN_SENTINEL;
+        let mut later = serde_json::json!({ "d": unknown });
+        mask(&mut later, &marks, &m);
+        assert_eq!(later, serde_json::json!({ "d": unknown }));
+        let mut no_key = serde_json::json!({"d": [{"src": "a"}]});
+        mask(&mut no_key, &marks, &m);
+        assert_eq!(no_key, serde_json::json!({"d": [{"src": "a"}]}));
     }
 }

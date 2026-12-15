@@ -312,8 +312,8 @@ both). `terraform apply` of that plan settles it.
 
 ```bash
 oxid state export -out=terraform.tfstate   # in the configuration directory
-terraform init                             # or: tofu init
-terraform plan                             # No changes.
+tofu init                                  # or: terraform init
+tofu plan                                  # No changes.
 ```
 
 `-out` writes the whole file to a temporary file next to it and links it into place, so it never

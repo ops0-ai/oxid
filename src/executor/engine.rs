@@ -84,16 +84,17 @@ pub struct PlannedChange {
     /// Count index (0, 1, ...) or for_each key for indexed resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
-    /// Top-level attributes shown as "(sensitive value)": the new marks, the stored ones,
-    /// and those whose value shows a secret (a display safety net only).
+    /// Saved-mark paths shown as "(sensitive value)": the new marks, the stored ones, the
+    /// schema's (a block's sensitive attributes each by its path), and values showing a
+    /// sensitive variable's value (a display safety net only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sensitive_attrs: Vec<String>,
     /// The marks apply saves with the new state: schema-sensitive attributes and those whose
     /// configuration references something sensitive (see `marks.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_sensitive: Vec<String>,
-    /// The subset of `sensitive_attrs` the provider schema marks sensitive: values found
-    /// inside these mask outputs that show them.
+    /// The top-level attributes the provider schema marks sensitive (a block or nested
+    /// attribute with any sensitive part counts whole).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_sensitive: Vec<String>,
     /// Schema marks an unchanged stored row lacks (imported from state written without
@@ -686,7 +687,11 @@ impl ResourceEngine {
                 let config = instance
                     .and_then(|(base, key)| marks.config_of(base, key))
                     .unwrap_or_default();
-                keys.retain(|k| !whole.contains(k));
+                // A removed resource has no configuration to tell what it marked inside the
+                // block (stored marks hold it whole): it stays masked whole.
+                if instance.is_some() {
+                    keys.retain(|k| !whole.contains(k));
+                }
                 keys.extend(paths.iter().cloned());
                 keys.extend(config);
             }

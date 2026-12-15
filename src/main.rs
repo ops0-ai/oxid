@@ -740,8 +740,8 @@ async fn selected_workspace(
     }
 }
 
-/// The sensitive values of every resource in the workspace: any attribute showing one is
-/// masked wherever state or history is shown.
+/// The sensitive values of every resource in the workspace: `history` masks them where they
+/// show in old rows of a resource no longer in state.
 async fn state_secrets(
     backend: &dyn StateBackend,
     workspace_id: &str,
@@ -2530,14 +2530,18 @@ async fn export_tfstate(
         written.extend(parts);
         written.sort();
         written.dedup();
-        let written = written
-            .iter()
-            .map(|m| state::models::mark_path(m, Some(schema), attributes.as_ref()))
-            .collect();
-        paths.insert(r.address.clone(), written);
+        let mut cty: Vec<serde_json::Value> = Vec::new();
+        for m in &written {
+            // Set elements have no cty path step: several marks can shorten to one path.
+            let p = state::models::mark_path(m, Some(schema), attributes.as_ref());
+            if !cty.contains(&p) {
+                cty.push(p);
+            }
+        }
+        paths.insert(r.address.clone(), cty);
     }
-    // Sensitive as the configuration declares (the stored flag is also set for a value that
-    // shows a secret, which Terraform does not do).
+    // Sensitive as the configuration declares (the stored flag was also set, by earlier
+    // versions, for a value that showed a secret, which Terraform does not do).
     let sensitive_outputs = match config {
         Ok((ref w, _)) => w
             .outputs
