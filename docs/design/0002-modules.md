@@ -190,21 +190,24 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   arguments, this refuses `"ingress": [...]` beside `"dynamic": {"ingress": ...}`, which OpenTofu
   accepts with the schema; write them all under `dynamic` (T4 may lift it with the schema). A
   second `lifecycle` block is refused, since it replaced the first and its conditions.
-- **Left for T4** when it lifts the refusals: `check_static` (`src/executor/eval.rs`) walks only
-  interpolations, and plan JSON's reference collectors in `src/executor/engine.rs`
-  (`expr_to_config_json`, `collect_expr_refs`, T6's) skip directives and `DynamicBlocks`. Map keys
-  and reference index strings (`a[f(l...)]`) are parsed again at evaluation, so the loader never
-  sees them; `eval_expr` and `eval_template` refuse them there. In tf.json, an object key `dynamic`
+- **Left for T4** when it lifts the refusals: `check_static` (`src/executor/eval.rs`) refuses
+  directives, argument expansion and `DynamicBlocks` (so `try`/`can`, which run it first, never
+  take those refusals for an ordinary failure) and must walk them instead; plan JSON's reference
+  collectors in `src/executor/engine.rs` (`expr_to_config_json`, `collect_expr_refs`, T6's) skip
+  directives and `DynamicBlocks`. Map keys and reference index strings (`a[f(l...)]`) are kept as
+  text and parsed again at evaluation; the loader (`refused`) and `check_static` parse them too
+  (`types::reference_indexes`), and `eval_expr`/`eval_template` refuse them there as well. In tf.json, an object key `dynamic`
   anywhere below a resource, data source, provider or `content` body
   (`"features": {"dynamic": ...}`) is refused: only the schema tells a nested block from a map
   argument, so it was sent as an argument (and dropped for providers); T4 decides it with the
-  schema. `check_static` refuses directives and argument expansion, and the loader parses
-  template map keys, so `try`/`can` never take those refusals for an ordinary failure. A child's
+  schema; meta-arguments (`count`, `for_each`, `depends_on`, `provider`) are not checked. Keys in
+  `.tfvars.json` are escaped, as JSON keys are literal. A child's
   `workspace_name` is empty: T4 gives `terraform.workspace` the root's in every module.
   `removed.from` with an instance key, labels on `moved`/`removed` and a second `lifecycle` in
   `removed` are refused at parse. A legacy index `a.0` is written `a[0]` wherever an address
-  is read from an expression (`depends_on`, `ignore_changes`, `moved`), as OpenTofu reads it;
-  before T2 `depends_on = [x.a.0]` meant all of `x.a`. `provider_meta` is accepted with a warning
+  is read from an expression in `.tf` (`depends_on`, `ignore_changes`, `moved`); before T2
+  `depends_on = [x.a.0]` meant all of `x.a`. A `depends_on` index waits for that instance, or for
+  the whole resource when it has no such instance (before, it then waited for nothing). `provider_meta` is accepted with a warning
   that it is ignored.
 - **Notes for T4:** `error_message` in variable validations and conditions is kept as template
   source (`expr_to_string`) and must be evaluated as a template, as OpenTofu does. The tree has
