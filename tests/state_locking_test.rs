@@ -3,6 +3,8 @@
 //! once its locks are gone (fencing), and the rest of the lock protocol. Faults are injected
 //! with `OXID_TEST_FAULT`, honoured by debug builds only (see `executor::test_fault`).
 
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -366,8 +368,7 @@ resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
 /// with `OXID_TEST_PG_URL`, in a schema of its own.
 #[tokio::test]
 async fn pg_lock_expiry_follows_the_database_clock() {
-    let Ok(url) = std::env::var("OXID_TEST_PG_URL") else {
-        eprintln!("OXID_TEST_PG_URL not set; skipping");
+    let Some(url) = common::pg_url() else {
         return;
     };
     let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());

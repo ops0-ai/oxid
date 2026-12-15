@@ -3892,12 +3892,25 @@ resource "random_password" "p" {
 /// refreshes from the live object.
 #[test]
 fn apply_uses_refreshed_values_of_unchanged_dependencies() {
-    if !Command::new("docker")
+    // `docker info` hangs while the daemon is down: give it 10s.
+    let docker_up = Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        eprintln!("docker not available; skipping");
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok_and(|mut c| {
+            for _ in 0..100 {
+                if let Ok(Some(s)) = c.try_wait() {
+                    return s.success();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+            false
+        });
+    if !docker_up {
+        eprintln!("skipped: docker unavailable");
         return;
     }
     struct Network(String);

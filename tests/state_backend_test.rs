@@ -2,6 +2,9 @@
 //! read-only queries. Postgres variants run only when OXID_TEST_PG_URL is set;
 //! each uses its own schema so tests can run in parallel.
 
+#[cfg(feature = "postgres")]
+mod common;
+
 use oxid::state::backend::StateBackend;
 use oxid::state::error::{redact_url, StateError};
 use oxid::state::models::{ResourceState, WORKSPACE_LOCK_ADDRESS};
@@ -1640,7 +1643,7 @@ mod pg {
 
     impl TestSchema {
         fn new() -> Option<Self> {
-            let url = std::env::var("OXID_TEST_PG_URL").ok()?;
+            let url = crate::common::pg_url()?;
             let name = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
             Some(Self {
                 url,
@@ -1697,10 +1700,7 @@ mod pg {
         () => {
             match TestSchema::new() {
                 Some(t) => t,
-                None => {
-                    eprintln!("OXID_TEST_PG_URL not set; skipping");
-                    return;
-                }
+                None => return,
             }
         };
     }

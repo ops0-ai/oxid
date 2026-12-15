@@ -3,6 +3,9 @@
 //! others in its batch still save, each with its history). Its own binary: a failed write
 //! asks the whole process to stop. Postgres runs only when OXID_TEST_PG_URL is set.
 
+#[cfg(feature = "postgres")]
+mod common;
+
 use std::sync::Arc;
 
 use oxid::executor::journal::StateWriter;
@@ -79,8 +82,7 @@ async fn sqlite_writer_batches_and_isolates_a_failed_write() {
 #[tokio::test]
 async fn pg_writer_batches_and_isolates_a_failed_write() {
     use oxid::state::postgres::PostgresBackend;
-    let Ok(url) = std::env::var("OXID_TEST_PG_URL") else {
-        eprintln!("OXID_TEST_PG_URL not set; skipping");
+    let Some(url) = common::pg_url() else {
         return;
     };
     let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
