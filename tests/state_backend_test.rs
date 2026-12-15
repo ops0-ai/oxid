@@ -2455,6 +2455,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         prior_version: Some(1),
         prior_fingerprint: None,
         moved_from: None,
+        create_before_destroy: false,
     };
     let plan = PlanSummary {
         changes: vec![change("t.a"), change("t.b"), change("t.c")],

@@ -58,9 +58,11 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         let has_deletes = actionable
             .iter()
             .any(|c| c.action == ResourceAction::Delete);
-        let has_replaces = actionable
-            .iter()
-            .any(|c| c.action == ResourceAction::Replace);
+        let has_replaces = |cbd: bool| {
+            actionable
+                .iter()
+                .any(|c| c.action == ResourceAction::Replace && c.create_before_destroy == cbd)
+        };
         let has_reads = actionable.iter().any(|c| c.action == ResourceAction::Read);
 
         if has_creates {
@@ -69,10 +71,16 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         if has_updates {
             println!("  {} update in-place", "~".yellow().bold());
         }
-        if has_replaces {
+        if has_replaces(false) {
             println!(
                 "  {} destroy and then create replacement",
                 "-/+".magenta().bold()
+            );
+        }
+        if has_replaces(true) {
+            println!(
+                "  {} create replacement and then destroy",
+                "+/-".magenta().bold()
             );
         }
         if has_deletes {
@@ -159,6 +167,7 @@ fn print_resource_change(change: &PlannedChange) {
         ResourceAction::Create => ("+", |s: &str| s.green()),
         ResourceAction::Update => ("~", |s: &str| s.yellow()),
         ResourceAction::Delete => ("-", |s: &str| s.red()),
+        ResourceAction::Replace if change.create_before_destroy => ("+/-", |s: &str| s.magenta()),
         ResourceAction::Replace => ("-/+", |s: &str| s.magenta()),
         ResourceAction::Read => ("<=", |s: &str| s.cyan()),
         ResourceAction::NoOp => return,
@@ -816,7 +825,10 @@ pub fn print_plan_json(plan: &PlanSummary) {
             } else {
                 "managed"
             };
-            let actions = action_to_tf_actions(&c.action);
+            let actions = match c.action {
+                ResourceAction::Replace if c.create_before_destroy => vec!["create", "delete"],
+                _ => action_to_tf_actions(&c.action),
+            };
             let provider_name = normalize_provider_name(&c.provider_source);
 
             let mark = |state: Option<&serde_json::Value>| match state {

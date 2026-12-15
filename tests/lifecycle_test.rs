@@ -272,3 +272,67 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
         "{again}"
     );
 }
+
+/// P1-5: a create_before_destroy replacement (set or propagated) is shown as Terraform shows
+/// it: `+/-` ("create replacement and then destroy"), JSON actions `["create", "delete"]`.
+#[test]
+fn cbd_replacements_are_planned_as_create_then_delete() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "random_id" "dep" {{
+  byte_length = 4
+  keepers     = {{ k = var.k }}
+}}
+resource "random_id" "user" {{
+  byte_length = 4
+  keepers     = {{ dep = random_id.dep.id }}
+  lifecycle {{ create_before_destroy = true }}
+}}
+resource "random_id" "plain" {{
+  byte_length = 4
+  keepers     = {{ k = var.k }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let env = [("TF_VAR_k", "two")];
+    let plan = ok(oxid_env(dir.path(), &["plan"], &env));
+    assert!(
+        plan.contains("+/- create replacement and then destroy"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("-/+ destroy and then create replacement"),
+        "{plan}"
+    );
+    for (name, symbol) in [("dep", "+/-"), ("user", "+/-"), ("plain", "-/+")] {
+        let line = format!("{symbol} resource \"random_id\" \"{name}\"");
+        assert!(plan.contains(&line), "{line}\n{plan}");
+    }
+
+    let o = oxid_env(dir.path(), &["plan", "--json"], &env);
+    let json: serde_json::Value =
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", text(&o)));
+    let actions = |address: &str| {
+        json["resource_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["address"] == address)
+            .unwrap()["change"]["actions"]
+            .clone()
+    };
+    assert_eq!(
+        actions("random_id.dep"),
+        serde_json::json!(["create", "delete"])
+    );
+    assert_eq!(
+        actions("random_id.user"),
+        serde_json::json!(["create", "delete"])
+    );
+    assert_eq!(
+        actions("random_id.plain"),
+        serde_json::json!(["delete", "create"])
+    );
+}

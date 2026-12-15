@@ -113,6 +113,10 @@ pub struct PlannedChange {
     /// `x[0]` when `count` is added or removed); apply rewrites it first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
+    /// A replacement made create-new-then-destroy-old (`create_before_destroy`, set or
+    /// propagated from a dependent): shown as `+/-`, JSON actions `["create", "delete"]`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_before_destroy: bool,
 }
 
 /// A planned output change.
@@ -569,6 +573,7 @@ impl ResourceEngine {
                 prior_version: Some(stored.version),
                 prior_fingerprint: Some(stored.fingerprint),
                 moved_from: None,
+                create_before_destroy: false,
             });
         }
 
@@ -2513,6 +2518,8 @@ impl NodePlanner {
                     }
                 }
 
+                let create_before_destroy =
+                    action == ResourceAction::Replace && config.lifecycle.create_before_destroy;
                 Ok(Some(PlannedChange {
                     address: address.clone(),
                     action,
@@ -2533,6 +2540,7 @@ impl NodePlanner {
                     prior_version: stored.map(|s| s.version),
                     prior_fingerprint: stored.map(|s| s.fingerprint),
                     moved_from: None,
+                    create_before_destroy,
                 }))
             }
             DagNode::DataSource {
@@ -2563,6 +2571,7 @@ impl NodePlanner {
                     prior_version: None,
                     prior_fingerprint: None,
                     moved_from: None,
+                    create_before_destroy: false,
                 };
 
                 // --refresh=false: skip data source cloud reads, use cached state
