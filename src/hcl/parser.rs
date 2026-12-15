@@ -590,30 +590,34 @@ fn parse_ignore_changes(expr: &hcl::Expression) -> Result<Vec<String>> {
                     hcl::Expression::String(s) => s.parse().ok(),
                     other => Some(other.clone()),
                 };
-                let path = parsed.as_ref().map(expr_to_string).unwrap_or_default();
-                // A static attribute path: a name, then names and literal keys only.
-                let static_path = match parsed {
-                    Some(hcl::Expression::Variable(_)) => true,
-                    Some(hcl::Expression::Traversal(t)) => {
-                        use hcl::expr::TraversalOperator as Op;
-                        matches!(t.expr, hcl::Expression::Variable(_))
-                            && t.operators.iter().all(|op| {
-                                matches!(
-                                    op,
-                                    Op::GetAttr(_)
-                                        | Op::LegacyIndex(_)
-                                        | Op::Index(
-                                            hcl::Expression::String(_) | hcl::Expression::Number(_)
-                                        )
-                                )
-                            })
-                    }
-                    _ => false,
+                // A static attribute path: a name, then names and literal keys only, written
+                // with `[n]` for a legacy `.n` index.
+                use hcl::expr::TraversalOperator as Op;
+                let path = match parsed {
+                    Some(hcl::Expression::Variable(v)) => Some(v.to_string()),
+                    Some(hcl::Expression::Traversal(t)) => match &t.expr {
+                        hcl::Expression::Variable(v) => {
+                            t.operators
+                                .iter()
+                                .try_fold(v.to_string(), |p, op| match op {
+                                    Op::GetAttr(n) => Some(format!("{p}.{n}")),
+                                    Op::LegacyIndex(n) => Some(format!("{p}[{n}]")),
+                                    Op::Index(hcl::Expression::Number(n)) => {
+                                        Some(format!("{p}[{n}]"))
+                                    }
+                                    Op::Index(hcl::Expression::String(k)) => {
+                                        Some(format!("{p}[{}]", hcl::Expression::String(k.clone())))
+                                    }
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
                 };
-                match static_path {
-                    true => Ok(path),
-                    false => bail!("lifecycle.ignore_changes: `{item}` is not an attribute path"),
-                }
+                path.with_context(|| {
+                    format!("lifecycle.ignore_changes: `{item}` is not an attribute path")
+                })
             })
             .collect(),
         other => bail!(
@@ -867,6 +871,9 @@ fn parse_config_address(block: &str, key: &str, expr: &hcl::Expression) -> Resul
 }
 
 fn parse_moved_block(block: &hcl::Block) -> Result<MovedBlock> {
+    if !block.labels().is_empty() {
+        bail!("moved blocks take no labels");
+    }
     let (mut from, mut to) = (None, None);
     for structure in block.body().iter() {
         match structure {
@@ -887,16 +894,28 @@ fn parse_moved_block(block: &hcl::Block) -> Result<MovedBlock> {
 }
 
 fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
+    if !block.labels().is_empty() {
+        bail!("removed blocks take no labels");
+    }
     let (mut from, mut destroy) = (None, None);
+    let mut seen_lifecycle = false;
     for structure in block.body().iter() {
         match structure {
             hcl::Structure::Attribute(attr) if attr.key() == "from" => {
-                from = Some(parse_config_address("removed", "from", attr.expr())?)
+                let address = parse_config_address("removed", "from", attr.expr())?;
+                // A resource or module call, not one of its instances (as OpenTofu).
+                if address.contains('[') {
+                    bail!("removed.from: `{address}` names an instance; give the resource or module without a key");
+                }
+                from = Some(address)
             }
             hcl::Structure::Attribute(attr) => {
                 bail!("removed: unknown argument `{}`", attr.key())
             }
             hcl::Structure::Block(inner) if inner.identifier() == "lifecycle" => {
+                if std::mem::replace(&mut seen_lifecycle, true) {
+                    bail!("removed: only one lifecycle block is allowed");
+                }
                 for s in inner.body().iter() {
                     match s {
                         hcl::Structure::Attribute(a) if a.key() == "destroy" => {
@@ -1238,9 +1257,6 @@ fn expr_to_string(expr: &hcl::Expression) -> String {
                     }
                     hcl::expr::TraversalOperator::Index(idx) => {
                         out.push_str(&format!("[{}]", expr_to_string(idx)));
-                    }
-                    hcl::expr::TraversalOperator::LegacyIndex(n) => {
-                        out.push_str(&format!("[{n}]"));
                     }
                     _ => {}
                 }

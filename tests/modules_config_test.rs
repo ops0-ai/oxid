@@ -623,6 +623,9 @@ resource "a_b" "x" {
     let ws = hcl("resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a.0.b]\n  }\n}")
         .unwrap();
     assert_eq!(ws.resources[0].lifecycle.ignore_changes, ["a[0].b"]);
+    // Only there: `depends_on` keeps reading a legacy index as the whole resource, as before.
+    let ws = hcl("resource \"a_b\" \"x\" {\n  depends_on = [a_b.y.0]\n}").unwrap();
+    assert_eq!(ws.resources[0].depends_on, ["a_b.y"]);
     let ws = json(r#"{"resource": {"a_b": {"x": {"lifecycle": {"ignore_changes": ["a.0.b"]}}}}}"#)
         .unwrap();
     assert_eq!(ws.resources[0].lifecycle.ignore_changes, ["a[0].b"]);
@@ -671,7 +674,7 @@ moved {
   to   = module.gcr[0]
 }
 removed {
-  from = module.old["k"].aws_x.y
+  from = module.old.aws_x.y
   lifecycle {
     destroy = false
   }
@@ -683,7 +686,7 @@ removed {
     let json_ws = json(
         r#"{"moved": [{"from": "aws_s3_bucket.b", "to": "module.s3.aws_s3_bucket.b"},
                      {"from": "module.gcr", "to": "module.gcr[0]"}],
-           "removed": [{"from": "module.old[\"k\"].aws_x.y", "lifecycle": {"destroy": false}},
+           "removed": [{"from": "module.old.aws_x.y", "lifecycle": {"destroy": false}},
                        {"from": "aws_x.z"}]}"#,
     )
     .unwrap();
@@ -705,7 +708,7 @@ removed {
             ws.removed,
             [
                 RemovedBlock {
-                    from: "module.old[\"k\"].aws_x.y".into(),
+                    from: "module.old.aws_x.y".into(),
                     destroy: Some(false)
                 },
                 RemovedBlock {
@@ -721,6 +724,18 @@ removed {
         (
             "moved {\n  from = var.x\n  to = aws_x.b\n}",
             "is not a resource or module address",
+        ),
+        (
+            "removed {\n  from = module.a[\"k\"].aws_x.y\n}",
+            "names an instance",
+        ),
+        (
+            "removed {\n  from = aws_x.a\n  lifecycle {\n    destroy = true\n  }\n  lifecycle {\n    destroy = false\n  }\n}",
+            "only one lifecycle block",
+        ),
+        (
+            "moved \"x\" {\n  from = aws_x.a\n  to = aws_x.b\n}",
+            "take no labels",
         ),
         (
             "moved {\n  from = data.aws_x.a\n  to = data.aws_x.b\n}",
