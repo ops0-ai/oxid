@@ -271,14 +271,27 @@ pub fn hclog_level(line: &str) -> Option<&str> {
     rest.get(..rest.find('"')?)
 }
 
+/// `s` with control characters (newlines, the ESC of terminal sequences) escaped.
+fn escape_controls(s: &str) -> String {
+    s.chars()
+        .map(|c| match c.is_control() {
+            true => c.escape_debug().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
 /// A go-hclog JSON log line as oxid's own log lines read: its message, then its own fields
-/// (not hclog's `@` ones) as `key=value`. `None` when it is not such a line.
+/// (not hclog's `@` ones) as `key=value`. `None` when it is not such a line. The provider's
+/// text is escaped: a newline or terminal control sequence never reaches the terminal raw.
 pub fn hclog_text(line: &serde_json::Value) -> Option<String> {
     let obj = line.as_object()?;
-    let mut out = obj.get("@message")?.as_str()?.to_string();
+    let mut out = escape_controls(obj.get("@message")?.as_str()?);
     for (k, v) in obj.iter().filter(|(k, _)| !k.starts_with('@')) {
+        let k = escape_controls(k);
         match v {
-            serde_json::Value::String(s) => out.push_str(&format!(" {k}={s}")),
+            serde_json::Value::String(s) => out.push_str(&format!(" {k}={s:?}")),
+            // serde_json escapes control characters in what it writes.
             v => out.push_str(&format!(" {k}={v}")),
         }
     }
@@ -409,13 +422,16 @@ impl ProviderConnection {
                                     || upper.starts_with("[ERROR]")
                                     || upper.starts_with("[WARN]")
                             };
-                            // A JSON line as oxid's own log lines read, not raw JSON.
-                            let text = parsed.as_ref().and_then(hclog_text);
-                            let text = text.as_deref().unwrap_or(trimmed);
-                            if is_important && matches!(level, Some("error" | "fatal")) {
-                                error!(target: "provider_stderr", "{}", text);
-                            } else if is_important {
-                                warn!(target: "provider_stderr", "{}", text);
+                            if is_important {
+                                // As oxid's own log lines read: not raw JSON, and escaped.
+                                let text = parsed.as_ref().and_then(hclog_text);
+                                let text = text.unwrap_or_else(|| escape_controls(trimmed));
+                                match level {
+                                    Some("error" | "fatal") => {
+                                        error!(target: "provider_stderr", "{}", text)
+                                    }
+                                    _ => warn!(target: "provider_stderr", "{}", text),
+                                }
                             } else {
                                 debug!(target: "provider_stderr", "{}", trimmed);
                             }

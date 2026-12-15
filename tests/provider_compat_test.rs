@@ -450,7 +450,18 @@ fn hclog_lines_show_as_message_and_fields() {
     });
     assert_eq!(
         hclog_text(&line).as_deref(),
-        Some("unable to require attribute replacement attribute=metadata_startup_script count=2")
+        Some(
+            r#"unable to require attribute replacement attribute="metadata_startup_script" count=2"#
+        )
+    );
+    // A provider's newlines and terminal escapes are shown escaped, never raw.
+    let line = serde_json::json!({
+        "@message": "two\nlines \u{1b}[31mred",
+        "v": "a\r\n\u{1b}[2J",
+    });
+    assert_eq!(
+        hclog_text(&line).as_deref(),
+        Some(r#"two\nlines \u{1b}[31mred v="a\r\n\u{1b}[2J""#)
     );
     assert_eq!(hclog_text(&serde_json::json!({"@level": "warn"})), None);
     assert_eq!(hclog_text(&serde_json::json!("text")), None);
