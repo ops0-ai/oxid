@@ -1377,6 +1377,39 @@ resource "random_password" "p" {{ length = 16 }}
     assert!(!history.contains(&password), "{history}");
 }
 
+/// `plan --json` marks sensitive attributes in `planned_values` as in `resource_changes`, so a
+/// tool reading planned values knows which ones hold secrets.
+#[test]
+fn json_plan_marks_sensitive_planned_values() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+variable "s" {{
+  default   = "HuntEr2Secret"
+  sensitive = true
+}}
+resource "random_password" "p" {{ length = 16 }}
+resource "null_resource" "n" {{ triggers = {{ s = var.s }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan", "--json"]);
+    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+    ok(o);
+    let plan: serde_json::Value =
+        serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    let planned = |address: &str| {
+        plan["planned_values"]["root_module"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == address)
+            .unwrap()["sensitive_values"]
+            .clone()
+    };
+    assert_eq!(planned("random_password.p")["result"], true, "{stdout}");
+    assert_eq!(planned("null_resource.n")["triggers"], true, "{stdout}");
+}
+
 /// A removed resource stored without marks (as `import tfstate` of Terraform 1.5 state saves
 /// it) still shows its schema-sensitive attributes masked when its deletion is planned.
 #[test]

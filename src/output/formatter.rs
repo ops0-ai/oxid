@@ -851,20 +851,8 @@ pub fn print_plan_json(plan: &PlanSummary) {
             };
             let provider_name = normalize_provider_name(&c.provider_source);
 
-            let mark = |state: Option<&serde_json::Value>| match state {
-                None => serde_json::json!(false),
-                Some(_) => {
-                    let mut marks = build_sensitive_values(state);
-                    // A marked part marks its whole top-level attribute here.
-                    for k in &c.sensitive_attrs {
-                        let (top, _) = crate::executor::marks::path_steps(k);
-                        marks[top] = serde_json::json!(true);
-                    }
-                    marks
-                }
-            };
-            let before_sensitive = mark(c.prior_state.as_ref());
-            let after_sensitive = mark(c.planned_state.as_ref());
+            let before_sensitive = marked_sensitive_values(c.prior_state.as_ref(), c);
+            let after_sensitive = marked_sensitive_values(c.planned_state.as_ref(), c);
 
             let mut entry = serde_json::json!({
                 "address": c.address,
@@ -916,7 +904,7 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 "provider_name": provider_name,
                 "schema_version": 0,
                 "values": c.planned_state.as_ref().map(strip_unknowns),
-                "sensitive_values": build_sensitive_values(c.planned_state.as_ref()),
+                "sensitive_values": marked_sensitive_values(c.planned_state.as_ref(), c),
             });
             if let Some(ref idx) = c.index {
                 entry["index"] = idx.clone();
@@ -978,6 +966,23 @@ pub fn print_plan_json(plan: &PlanSummary) {
         "{}",
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
+}
+
+/// [`build_sensitive_values`] of `state` with `c`'s marks set: a marked part marks its whole
+/// top-level attribute here. `false` for no state.
+fn marked_sensitive_values(
+    state: Option<&serde_json::Value>,
+    c: &PlannedChange,
+) -> serde_json::Value {
+    if state.is_none() {
+        return serde_json::json!(false);
+    }
+    let mut marks = build_sensitive_values(state);
+    for k in &c.sensitive_attrs {
+        let (top, _) = crate::executor::marks::path_steps(k);
+        marks[top] = serde_json::json!(true);
+    }
+    marks
 }
 
 /// Build sensitive_values structure matching Terraform format.
