@@ -229,6 +229,23 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
             ),
             "module `module.m[x]`",
         ),
+        // Keys holding `"` or `\` (oxid writes keys unescaped, so they would not read back).
+        (
+            format!(
+                r#"{{"version":4,"resources":[{root},
+                {{"mode":"managed","type":"random_id","name":"k",
+                  "instances":[{{"index_key":"p\"]q","attributes":{{"id":"1"}}}}]}}]}}"#
+            ),
+            "cannot store: random_id.k[\"p\"]q\"]",
+        ),
+        (
+            format!(
+                r#"{{"version":4,"resources":[{root},
+                {{"module":"module.s[\"a\\\"b\"]","mode":"managed","type":"random_id","name":"x",
+                  "instances":[{{"attributes":{{"id":"1"}}}}]}}]}}"#
+            ),
+            "cannot store: module.s[\"a\\\"b\"].random_id.x",
+        ),
         (
             format!(
                 r#"{{"version":4,"resources":[{root},

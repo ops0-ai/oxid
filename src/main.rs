@@ -2605,7 +2605,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         StateCommands::Rm { address } => {
             let planned = state_rows_at(&*backend, &ws.id, address).await?;
             if planned.is_empty() {
-                return Err(not_found(address));
+                return Err(not_found(&*backend, &ws.id, address).await);
             }
             let addresses: Vec<String> = planned.iter().map(|r| r.address.clone()).collect();
             let locks = acquire_run_locks(&*backend, &ws.id, &addresses, cli.lock_timeout).await?;
@@ -2959,8 +2959,34 @@ async fn state_rows_at(
     Ok(rows)
 }
 
-fn not_found(address: &str) -> anyhow::Error {
-    anyhow::anyhow!("Resource '{address}' not found in state.")
+/// Nothing at `address`; for a module instance without rows, the keyed instances of that call
+/// that have some (`module.c` names only the instance without a key, not `module.c[0]`).
+async fn not_found(backend: &dyn StateBackend, workspace_id: &str, address: &str) -> anyhow::Error {
+    let prefix = format!("{address}[");
+    let mut instances: Vec<String> = match backend
+        .list_resources(workspace_id, &ResourceFilter::default())
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| r.module_path.starts_with(&prefix))
+            .filter_map(|r| {
+                let end = r.module_path[prefix.len()..].find(']')? + prefix.len() + 1;
+                Some(r.module_path[..end].to_string())
+            })
+            .collect(),
+        Err(e) => return e,
+    };
+    instances.sort();
+    instances.dedup();
+    match instances.is_empty() {
+        true => anyhow::anyhow!("Resource '{address}' not found in state."),
+        false => anyhow::anyhow!(
+            "Nothing in state at {address}, which names only the instance without a key; name \
+             each instance: {}",
+            instances.join(", ")
+        ),
+    }
 }
 
 /// The row moves of `oxid state mv source destination`: one object to an address of the same
@@ -2975,7 +3001,7 @@ async fn state_moves(
     use config::address::{Address, ModuleInstance};
     let rows = state_rows_at(backend, workspace_id, source).await?;
     if rows.is_empty() {
-        return Err(not_found(source));
+        return Err(not_found(backend, workspace_id, source).await);
     }
     // A module instance: (source, destination) module instances.
     let modules = match ModuleInstance::parse(source).ok().filter(|m| !m.is_root()) {

@@ -707,7 +707,8 @@ impl TfState {
                     .map_or_else(|| "(none)".to_string(), |v| v.to_string())
             );
         }
-        // Module paths become part of addresses and `module_path`: only ones read back the same.
+        // Addresses (module paths included) are keys of every row: only ones that read back the
+        // same. Keys are written unescaped, so a key holding `"` or `\` is refused too.
         for r in &state.resources {
             let module = r.module_path();
             let canonical = crate::config::address::ModuleInstance::parse(module)
@@ -716,6 +717,16 @@ impl TfState {
                 anyhow::bail!(
                     "The state has a resource in module `{module}`, a module address oxid does \
                      not understand. Nothing was imported."
+                );
+            }
+        }
+        for (address, _, _) in state.instances() {
+            let bare = address.replace("[\"", "[").replace("\"]", "]");
+            let parsed = crate::config::address::Address::parse(&address);
+            if !parsed.is_ok_and(|a| a.to_string() == address) || bare.contains(['"', '\\']) {
+                anyhow::bail!(
+                    "The state has an address oxid cannot store: {address} (instance keys \
+                     holding `\"` or `\\` are not supported). Nothing was imported."
                 );
             }
         }

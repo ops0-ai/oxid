@@ -347,7 +347,8 @@ It refuses, writing nothing:
 - while operations were started but never saved (`oxid plan` lists them): the state may not match
   the real objects. Resolve them with `oxid apply` or `oxid state pending clear <address>` first;
 - a resource in a status other than created or tainted, without a provider, or without a recorded
-  schema version (rows an older oxid wrote; `oxid apply` records it);
+  schema version (rows an older oxid wrote; `oxid apply` records it), or whose address disagrees
+  with its module, mode, type or name;
 - on PostgreSQL, a sensitive output that cannot be decrypted (wrong or missing key).
 
 Known limits: oxid does not store `dependencies`, so none are written (Terraform reads the

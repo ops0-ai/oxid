@@ -170,6 +170,12 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
         .copied()
         .collect();
     assert_rows(&rows_of(b, &ws).await, &rest);
+
+    // Synced into an empty workspace, every row is inserted with its module path.
+    let fresh = b.create_workspace("synced").await.unwrap();
+    let synced = b.sync_tfstate(&fresh, &state, None).await.unwrap();
+    assert_eq!((synced.added, synced.removed), (7, 0));
+    assert_rows(&rows_of(b, &fresh).await, &ROWS);
 }
 
 /// `move_resources` moves rows in one transaction: each takes its destination's module path,
@@ -225,6 +231,20 @@ async fn check_move_resources(b: &dyn StateBackend) {
             Some("0"),
         ),
     ];
+    assert_rows(&rows_of(b, &ws).await, &before);
+    // A destination an earlier move of the batch took: nothing moves either.
+    let taken = [
+        mv("module.a.null_resource.x", "module.b.null_resource.x", x),
+        mv("module.a.null_resource.y[0]", "module.b.null_resource.x", y),
+    ];
+    let e = b.move_resources(&ws, &taken).await.unwrap_err();
+    assert!(
+        matches!(
+            e.downcast_ref::<StateError>(),
+            Some(StateError::StaleResource { .. })
+        ),
+        "{e:#}"
+    );
     assert_rows(&rows_of(b, &ws).await, &before);
     let unchanged = b.get_workspace("moves").await.unwrap().unwrap().serial;
     assert_eq!(unchanged, serial, "nothing written");
@@ -619,6 +639,10 @@ fn state_rm_takes_module_addresses() {
         out.contains("module.d[\"k\"].module.e.null_resource.x"),
         "{out}"
     );
+    // `module.c` is the instance without a key, not `module.c[0]`: refused, naming it.
+    let out = fails(oxid(d, &["state", "rm", "module.c"]));
+    assert!(out.contains("name each instance: module.c[0]"), "{out}");
+    assert_eq!(cli_rows(d).len(), 5);
     ok(oxid(d, &["state", "rm", "module.c[0].null_resource.x"]));
     let want: Vec<&str> = ROWS
         .iter()
@@ -819,5 +843,7 @@ fn module_state_export_round_trips() {
         .unwrap();
     assert_eq!(b["provider"], IN_CHILD);
     // Running a child module's provider is not supported yet: plan stops, deleting nothing.
-    fails(oxid_env(d, &["plan"], &env));
+    let out = fails(oxid_env(d, &["plan"], &env));
+    assert!(out.contains("module.b.provider["), "{out}");
+    assert!(!out.contains("will be destroyed"), "{out}");
 }
