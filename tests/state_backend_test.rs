@@ -1546,6 +1546,55 @@ async fn sqlite_refuses_newer_schema() {
     ));
 }
 
+/// A remote PostgreSQL server gets verified TLS unless the URL chooses a mode; local servers
+/// (loopback, unix sockets) keep sqlx's default; a chosen weaker mode is warned about while an
+/// encryption key crosses the connection.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_tls_is_verified_by_default() {
+    use oxid::state::postgres::connect_options;
+    use sqlx::postgres::PgSslMode;
+    if std::env::var_os("PGSSLMODE").is_some() {
+        eprintln!("PGSSLMODE is set; skipping");
+        return;
+    }
+    let mode = |url: &str, key: bool| {
+        let (options, warning) = connect_options(url, key).unwrap();
+        (format!("{:?}", options.get_ssl_mode()), warning.is_some())
+    };
+    for url in [
+        "postgres://u:p@db.example.com/oxid",
+        "postgres://u:p@10.0.0.5:5432/oxid?options=-c%20search_path%3Dx",
+        "postgres://u:p@[2001:db8::1]/oxid",
+    ] {
+        assert_eq!(mode(url, true), ("VerifyFull".into(), false), "{url}");
+    }
+    for url in [
+        "postgres://u:p@localhost/oxid",
+        "postgres://u:p@127.0.0.1:5433/oxid",
+        "postgres://u:p@[::1]/oxid",
+        "postgres:///oxid?host=/var/run/postgresql",
+    ] {
+        assert_eq!(mode(url, true), ("Prefer".into(), false), "{url}");
+    }
+    let weak = "postgres://u:p@db.example.com/oxid?sslmode=require";
+    assert_eq!(mode(weak, true), ("Require".into(), true));
+    assert_eq!(mode(weak, false), ("Require".into(), false));
+    let (_, warning) = connect_options(weak, true).unwrap();
+    assert!(!warning.unwrap().contains(":p@"), "password shown");
+    let full = "postgres://u:p@db.example.com/oxid?sslmode=verify-full";
+    assert_eq!(mode(full, true), ("VerifyFull".into(), false));
+    let local_disable = "postgres://u:p@localhost/oxid?sslmode=disable";
+    assert_eq!(mode(local_disable, true), ("Disable".into(), false));
+    assert!(matches!(
+        connect_options("postgres://u:p@db.example.com/oxid?sslmode=disable", false)
+            .unwrap()
+            .0
+            .get_ssl_mode(),
+        PgSslMode::Disable
+    ));
+}
+
 #[test]
 fn redacts_database_urls() {
     assert_eq!(

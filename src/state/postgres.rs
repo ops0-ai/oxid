@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use colored::Colorize;
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Column, PgPool, Row};
 use std::collections::HashMap;
 
@@ -114,6 +115,57 @@ fn query_view_column(views: &str, schema: &str, table: &str, column: &str) -> St
     format!("{expr} AS {quoted}")
 }
 
+/// Said when a connection with TLS verified fails.
+const TLS_HINT: &str = " (TLS is verified: sslmode=verify-full unless the URL sets sslmode; \
+     for a server whose certificate a private CA signs, such as Amazon RDS, add \
+     sslrootcert=<CA bundle file> to the URL)";
+
+/// Connection options for `url`, with TLS verified by default. When neither the URL
+/// (`sslmode=`) nor `PGSSLMODE` chooses a mode, a server that is not local (loopback or a unix
+/// socket) gets `verify-full`: TLS required, the certificate checked against the Mozilla roots
+/// plus any `sslrootcert`, and the host name checked. A local server keeps sqlx's `prefer`
+/// (TLS if offered, unverified). The second value is a warning to show when a chosen mode
+/// weaker than `verify-full` is used for a non-local server while `key_in_use`
+/// (`OXID_STATE_ENCRYPTION_KEY` is sent over the connection).
+pub fn connect_options(url: &str, key_in_use: bool) -> Result<(PgConnectOptions, Option<String>)> {
+    use std::str::FromStr;
+    let options = PgConnectOptions::from_str(url)
+        .with_context(|| format!("Invalid PostgreSQL URL {}", redact_url(url)))?;
+    let in_url = url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|p| p.starts_with("sslmode=") || p.starts_with("ssl-mode="))
+    });
+    let chosen = in_url || std::env::var_os("PGSSLMODE").is_some();
+    let host = options.get_host();
+    let local = options.get_socket().is_some()
+        || host.starts_with('/')
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if local {
+        return Ok((options, None));
+    }
+    if !chosen {
+        return Ok((options.ssl_mode(PgSslMode::VerifyFull), None));
+    }
+    let weak = !matches!(options.get_ssl_mode(), PgSslMode::VerifyFull);
+    let warning = (weak && key_in_use).then(|| {
+        format!(
+            "WARNING: the PostgreSQL connection to {} does not verify the server ({:?}), and \
+             {ENCRYPTION_KEY_ENV} is sent over it: anyone on the network path can read the key \
+             and the whole state. Use sslmode=verify-full (with sslrootcert=<CA bundle> if a \
+             private CA signs the server's certificate).",
+            redact_url(url),
+            options.get_ssl_mode()
+        )
+    });
+    Ok((options, warning))
+}
+
 /// `url` with oxid's schema as the search path, so every pooled connection uses it.
 fn with_search_path(url: &str, schema: &str) -> String {
     if schema == "public" || schema.is_empty() {
@@ -157,6 +209,12 @@ impl PostgresBackend {
         .filter(|(k, _)| !conn_str.contains(k))
         .map(|(k, v)| format!("SET {k} = {v}"))
         .collect();
+        let key_in_use = std::env::var(ENCRYPTION_KEY_ENV).is_ok_and(|k| !k.is_empty());
+        let (options, warning) = connect_options(&conn_str, key_in_use)?;
+        if let Some(warning) = warning {
+            eprintln!("{}", warning.red().bold());
+        }
+        let verified = matches!(options.get_ssl_mode(), PgSslMode::VerifyFull);
         let pool = PgPoolOptions::new()
             .max_connections(10)
             .after_connect(move |conn, _| {
@@ -168,12 +226,13 @@ impl PostgresBackend {
                     Ok(())
                 })
             })
-            .connect(&conn_str)
+            .connect_with(options)
             .await
             .with_context(|| {
                 format!(
-                    "Failed to connect to PostgreSQL at {}",
-                    redact_url(connection_string)
+                    "Failed to connect to PostgreSQL at {}{}",
+                    redact_url(connection_string),
+                    if verified { TLS_HINT } else { "" }
                 )
             })?;
 
@@ -1709,10 +1768,9 @@ impl StateBackend for PostgresBackend {
         // run SQL text (the session user stays oxid's), so results are discarded when it
         // did. Never oxid's own user: it can read other schemas and the server catalogs.
         let mut conn = match &self.query_url {
-            Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect(&with_search_path(
-                url,
-                &self.schema,
-            ))
+            Some(url) => <sqlx::PgConnection as sqlx::Connection>::connect_with(
+                &connect_options(&with_search_path(url, &self.schema), false)?.0,
+            )
             .await
             .with_context(|| {
                 format!(

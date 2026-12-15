@@ -12,6 +12,18 @@ oxid init   # tables created automatically
 Tables go in the `public` schema unless `OXID_DATABASE_SCHEMA` names another, so several states
 can share one database.
 
+TLS is verified by default. For a server that is not local, oxid connects with
+`sslmode=verify-full` unless the URL (or `PGSSLMODE`) sets `sslmode`: TLS is required and the
+server's certificate and host name are checked against the Mozilla root certificates plus any
+`sslrootcert=<file>` in the URL. Managed databases whose certificates a private CA signs need
+that CA bundle, e.g. Amazon RDS:
+`postgres://user:pass@db.xxxx.rds.amazonaws.com/dbname?sslrootcert=/path/global-bundle.pem`.
+`localhost`, loopback addresses and unix sockets keep the old default (`prefer`: TLS if the
+server offers it, unverified). An explicit weaker `sslmode` (`disable`, `prefer`, `require`,
+`verify-ca`) is honoured, with a warning when `OXID_STATE_ENCRYPTION_KEY` is set and the server
+is not local, since the key is sent over that connection. The same applies to
+`OXID_QUERY_DATABASE_URL`.
+
 Sensitive outputs are stored encrypted with pgcrypto (`pgp_sym_encrypt`, AES-256) under the
 passphrase in `OXID_STATE_ENCRYPTION_KEY`. Set it to a long random secret (e.g.
 `openssl rand -hex 32`), the same for everyone who applies to this state, and keep it out of the
