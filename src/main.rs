@@ -1387,6 +1387,21 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
         backend
             .complete_run(&run_id, status, total_succeeded, summary.failed as i32)
             .await?;
+        println!();
+        println!("{}", summary);
+
+        // Outputs (and dropping those no longer configured) still under the locks, from the
+        // state this run saved: not once another run may hold them. Not after a failure, an
+        // interrupt or lost locks (the run stopped).
+        if summary.failed == 0 && !state::lock::stop_requested() {
+            let data_states: Vec<(String, serde_json::Value)> = summary
+                .results
+                .iter()
+                .filter(|r| r.address.starts_with("data."))
+                .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
+                .collect();
+            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan).await?;
+        }
         Ok(summary)
     })
     .await;
@@ -1398,21 +1413,6 @@ async fn cmd_apply(cli: &Cli, targets: &[String], auto_approve: bool) -> Result<
     let summary = applied?;
 
     engine.shutdown().await?;
-
-    // Print summary
-    println!();
-    println!("{}", summary);
-
-    // Evaluate and print outputs (and drop those no longer configured)
-    if summary.failed == 0 {
-        let data_states: Vec<(String, serde_json::Value)> = summary
-            .results
-            .iter()
-            .filter(|r| r.address.starts_with("data."))
-            .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
-            .collect();
-        store_outputs(&workspace, &backend, &ws.id, &data_states, &plan).await?;
-    }
 
     if summary.failed > 0 {
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
@@ -1770,6 +1770,9 @@ async fn store_outputs(
     // plan leaves out those depending on something untargeted, as in OpenTofu)
     plan: &executor::engine::PlanSummary,
 ) -> Result<()> {
+    if executor::test_fault("pause-before-outputs", "run") {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
     let changes = &plan.changes;
     let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
         Arc::new(dashmap::DashMap::new());

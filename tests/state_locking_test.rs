@@ -528,3 +528,37 @@ async fn import_resource_leaves_a_live_runs_journal_alone() {
     );
     assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
 }
+
+/// Apply stores outputs while it still holds its locks (before, it released them first, so
+/// another run could change the resources in between and the outputs were stored from a state
+/// that was no longer current, or race another apply's).
+#[test]
+fn outputs_are_stored_under_the_runs_locks() {
+    let dir = project(&format!(
+        "{PROVIDERS}\nresource \"null_resource\" \"a\" {{}}\noutput \"id\" {{ value = null_resource.a.id }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = oxid_cmd(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "pause-before-outputs:run")],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    // The run is done and saved; its outputs are not stored yet.
+    wait_for(dir.path(), "SELECT 1 FROM runs WHERE status = 'succeeded'");
+    assert!(query(dir.path(), "SELECT 1 FROM resource_outputs").is_empty());
+    let locks = query(dir.path(), "SELECT resource_address FROM resource_locks");
+    assert_eq!(
+        locks.len(),
+        1,
+        "the run's lock is held while it stores outputs"
+    );
+    assert_eq!(locks[0]["resource_address"], "null_resource.a");
+
+    ok(apply.wait_with_output().unwrap());
+    assert_eq!(query(dir.path(), "SELECT 1 FROM resource_outputs").len(), 1);
+    assert!(query(dir.path(), "SELECT 1 FROM resource_locks").is_empty());
+}
