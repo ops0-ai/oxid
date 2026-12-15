@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Oxid is a standalone infrastructure-as-code engine (Apache-2.0) — an alternative to Terraform/OpenTofu. It parses HCL (.tf) files natively and communicates directly with Terraform providers via gRPC (tfplugin5/6). No Terraform binary required.
 
-**Key differentiators from Terraform:** event-driven per-resource parallelism (not wave-based), SQLite local state with SQL query support, optional PostgreSQL for teams.
+**Key differentiators from Terraform:** per-resource state rows and locks, SQLite local state with SQL query support, optional PostgreSQL for teams.
 
 ## Development Setup
 
