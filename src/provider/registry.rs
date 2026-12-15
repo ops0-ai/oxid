@@ -24,7 +24,8 @@ pub const HASHICORP_SIGNING_KEY: &str = include_str!("hashicorp_signing_key.asc"
 const HASHICORP_REGISTRY: &str = "registry.terraform.io";
 
 /// The one subkey of [`HASHICORP_SIGNING_KEY`] accepted for signatures: its current signing
-/// subkey (created 2021-04-21, expires 2030-03-01). The key also holds an encryption-only
+/// subkey (created 2021-04-21; its 2030-03-01 expiry is not enforced, as the pgp crate does not
+/// check it). The key also holds an encryption-only
 /// subkey (E091 216D ... 2379 BA9A) and a signing subkey that expired 2022-04-20
 /// (B36C BA91 ... 7685 B676); neither may sign. Update this with the key when HashiCorp
 /// rotates its signing subkey.
@@ -480,7 +481,11 @@ impl RegistryClient {
             "terraform-provider-{}_{}_{os}_{arch}.zip",
             source.provider_type, source.version
         );
-        if source.filename != expected || source.os != os || source.arch != arch {
+        // Case-insensitive: Terraform lowercases provider names (`hashicorp/AWS` is `aws`).
+        if !source.filename.eq_ignore_ascii_case(&expected)
+            || source.os != os
+            || source.arch != arch
+        {
             bail!(
                 "Refusing provider {}: the registry offered {} ({}/{}), expected {}",
                 label,

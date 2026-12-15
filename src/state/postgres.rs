@@ -1871,13 +1871,14 @@ impl StateBackend for PostgresBackend {
             }
             // Queries read the redacted views under the tables' names. A role that can still
             // read an oxid table, in this schema or any other holding oxid's tables (set up by
-            // an earlier version), would see secrets: refused.
+            // an earlier version), would see secrets: refused. (A `_redacted` schema holds views,
+            // so its `resource_history` is not a table.)
             let views = query_view_schema(&self.schema)?;
             let ready: bool = sqlx::query_scalar(
                 "SELECT to_regnamespace($1) IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE c.relname::text = ANY($2) AND n.nspname NOT LIKE '%\\_redacted'
+                        WHERE c.relname::text = ANY($2)
                           AND EXISTS (SELECT 1 FROM pg_class h WHERE h.relnamespace = n.oid
                               AND h.relname = 'resource_history' AND h.relkind = 'r')
                           AND has_any_column_privilege(c.oid, 'SELECT'))

@@ -558,6 +558,14 @@ async fn official_providers_need_hashicorp_key_not_registry_key() {
             Some("HashiCorp's release key"),
         ),
         (source("acme", &filename, &os), None),
+        // Terraform lowercases provider names: `acme/NULL` is `acme/null`.
+        (
+            ProviderSource {
+                provider_type: "NULL".into(),
+                ..source("acme", &filename, &os)
+            },
+            None,
+        ),
         // Another version's (or platform's) archive under this version's name is refused.
         (
             source("acme", &older, &os),

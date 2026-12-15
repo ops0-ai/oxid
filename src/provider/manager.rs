@@ -192,7 +192,9 @@ impl ProviderManager {
 
         // An official provider cached before oxid pinned HashiCorp's key was verified against
         // the registry's own key: it is downloaded and verified again, once.
-        let needs_pin = registry.pins_hashicorp_key(&namespace);
+        // With signature checks explicitly skipped nothing is pinned, so the cache is used as is.
+        let needs_pin = registry.pins_hashicorp_key(&namespace)
+            && std::env::var(crate::provider::registry::SKIP_SIGNATURE_ENV).as_deref() != Ok("1");
         // Hashing a cached package reads the whole binary: keep it off the async workers.
         let lookup = |version: Option<String>| {
             let cache = cache.clone();
