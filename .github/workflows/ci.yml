@@ -86,7 +86,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U oxid -d oxid"
+          --health-cmd "pg_isready -h localhost -U oxid -d oxid"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -118,7 +118,7 @@ jobs:
 
       - name: Run tests
         # Debug build: the crash-safety tests inject faults through OXID_TEST_FAULT, which
-        # release builds compile out. Docker is up on the runner, so the Docker test runs too.
+        # release builds compile out.
         run: cargo test --all-features
 
   build:
