@@ -1242,25 +1242,11 @@ impl ProviderConnection {
         self.schema.as_ref()?.data_source(type_name)
     }
 
-    /// Build the provider_meta DynamicValue from the stored schema.
-    /// Populates all attributes with null values.
+    /// The provider_meta value sent with resource RPCs: a null of the meta schema's type, as
+    /// Terraform sends when the configuration has no `provider_meta` block. An object of null
+    /// attributes is not the same value: the Google provider refuses it at apply.
     fn build_provider_meta(&self) -> serde_json::Value {
-        if let Some(schema) = self.schema.as_ref().and_then(|s| s.provider_meta.as_ref()) {
-            if let Some(block) = schema.get("block") {
-                let mut meta = serde_json::Map::new();
-                if let Some(attrs) = block.get("attributes").and_then(|a| a.as_array()) {
-                    for attr in attrs {
-                        if let Some(name) = attr.get("name").and_then(|n| n.as_str()) {
-                            meta.insert(name.to_string(), serde_json::Value::Null);
-                        }
-                    }
-                }
-                if !meta.is_empty() {
-                    return serde_json::Value::Object(meta);
-                }
-            }
-        }
-        serde_json::json!({})
+        serde_json::Value::Null
     }
 }
 
