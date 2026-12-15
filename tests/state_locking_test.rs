@@ -250,3 +250,107 @@ fn a_failed_row_fails_the_import_and_records_nothing() {
         [r#"null_resource.a="1""#, r#"null_resource.b="2""#]
     );
 }
+
+const PROVIDERS: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+"#;
+
+/// Wait until `sql` returns a row (another process got there), for up to 60s.
+fn wait_for(dir: &Path, sql: &str) {
+    let start = std::time::Instant::now();
+    while query(dir, sql).is_empty() {
+        assert!(
+            start.elapsed().as_secs() < 60,
+            "timed out waiting for {sql}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn errored_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir.join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("errored-")
+        })
+        .collect()
+}
+
+/// Fencing: a run whose lock was unlocked (`oxid state unlock`) while its create was in flight
+/// saves nothing more. The object it created goes to the errored file instead of over a row
+/// the next lock holder may be writing (before, the run saved it, as only versions were
+/// checked).
+#[test]
+fn an_unlocked_run_saves_nothing_more() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "time_sleep" "slow" {{ create_duration = "4s" }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let apply = oxid_cmd(dir.path(), &["apply", "--auto-approve"], &[])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Journaled: the create is in flight.
+    wait_for(dir.path(), "SELECT 1 FROM pending_ops");
+    let out = ok(oxid(dir.path(), &["state", "unlock", "time_sleep.slow"]));
+    assert!(out.contains("Released lock on time_sleep.slow"), "{out}");
+
+    let out = fails(apply.wait_with_output().unwrap());
+    assert!(
+        out.contains("the state lock on time_sleep.slow is gone"),
+        "{out}"
+    );
+    assert!(rows(dir.path()).is_empty(), "{out}");
+    let files = errored_files(dir.path());
+    assert_eq!(files.len(), 1, "{out}");
+    let saved = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(saved.contains("time_sleep.slow"), "{saved}");
+}
+
+/// Lock renewal that fails (the database refuses, or hangs past the next renewal) stops the
+/// run: what is in flight finishes, nothing new starts, and the command fails saying state
+/// may need reconciling (before, a failed renewal was only logged, and a hung one never ended,
+/// while the leases ran out).
+#[test]
+fn a_failed_lock_renewal_stops_the_run() {
+    for (fault, says) in [
+        ("fail-renew:run", "injected renewal failure"),
+        ("hang-renew:run", "renewing them timed out"),
+    ] {
+        let dir = project(&format!(
+            r#"{PROVIDERS}
+resource "time_sleep" "slow" {{ create_duration = "6s" }}
+resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
+"#
+        ));
+        ok(oxid(dir.path(), &["init"]));
+        // Renewed every 2s: the first renewal fails while time_sleep.slow is in flight.
+        let env = [("OXID_TEST_LOCK_TTL_SECS", "8"), ("OXID_TEST_FAULT", fault)];
+        let out = fails(oxid_env(dir.path(), &["apply", "--auto-approve"], &env));
+        assert!(
+            out.contains("could not be renewed") && out.contains(says),
+            "{fault}: {out}"
+        );
+        assert!(out.contains("oxid plan"), "{out}");
+        // In flight: finished and saved. Not started: never started.
+        assert_eq!(rows(dir.path()).len(), 1, "{fault}: {out}");
+        assert!(rows(dir.path())[0].starts_with("time_sleep.slow="), "{out}");
+        assert!(
+            !out.contains("null_resource.after: Creating"),
+            "{fault}: {out}"
+        );
+    }
+}

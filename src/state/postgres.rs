@@ -1016,9 +1016,14 @@ impl StateBackend for PostgresBackend {
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
         let renewed =
-            sqlx::query("UPDATE resource_locks SET expires_at = $1 WHERE lock_id = ANY($2)")
+            // An expired lock stays lost: the run's writes were fenced off meanwhile.
+            sqlx::query(
+                "UPDATE resource_locks SET expires_at = $1
+                 WHERE lock_id = ANY($2) AND (expires_at IS NULL OR expires_at >= $3)",
+            )
                 .bind(lock_expiry(Self::now_dt(), Some(ttl_secs)))
                 .bind(lock_ids)
+                .bind(Self::now_dt())
                 .execute(&self.pool)
                 .await?
                 .rows_affected() as usize;
@@ -1225,15 +1230,25 @@ impl StateBackend for PostgresBackend {
         )
     }
 
-    async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+    async fn commit_change(
+        &self,
+        c: &ChangeCommit<'_>,
+        fence: Option<&str>,
+    ) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
+        check_fence(&mut tx, fence, [(c.workspace_id, c.address)]).await?;
         let version = write_change(&mut tx, c).await?;
         tx.commit().await?;
         Ok(version)
     }
 
-    async fn commit_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<Option<i64>>> {
+    async fn commit_batch(
+        &self,
+        writes: &[BatchWrite<'_>],
+        fence: Option<&str>,
+    ) -> Result<Vec<Option<i64>>> {
         let mut tx = self.pool.begin().await?;
+        check_fence(&mut tx, fence, writes.iter().map(BatchWrite::target)).await?;
         let out = match journal_order_free(writes) {
             true => write_batch_by_set(&mut tx, writes).await?,
             false => {
@@ -2318,6 +2333,50 @@ async fn write_batch_by_set(
             .await?;
     }
     Ok(out)
+}
+
+/// The fence of `commit_change` / `commit_batch`, first in their transaction. The holder's
+/// lock rows are locked FOR KEY SHARE (in address order) until the commit: a concurrent
+/// unlock or reclaim (a DELETE) waits for it, while renewal (an UPDATE of `expires_at`, no key)
+/// does not.
+async fn check_fence<'a>(
+    conn: &mut sqlx::PgConnection,
+    holder: Option<&str>,
+    targets: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let Some(holder) = holder else {
+        return Ok(());
+    };
+    let mut by_ws: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (ws, address) in targets {
+        by_ws.entry(ws).or_default().push(address);
+    }
+    for (ws, addresses) in by_ws {
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT resource_address FROM resource_locks
+             WHERE workspace_id = $1 AND locked_by = $2
+               AND (resource_address = ANY($3) OR resource_address = $4)
+               AND (expires_at IS NULL OR expires_at >= $5)
+             ORDER BY resource_address FOR KEY SHARE",
+        )
+        .bind(ws)
+        .bind(holder)
+        .bind(&addresses)
+        .bind(WORKSPACE_LOCK_ADDRESS)
+        .bind(PostgresBackend::now_dt())
+        .fetch_all(&mut *conn)
+        .await?;
+        if held.iter().any(|a| a == WORKSPACE_LOCK_ADDRESS) {
+            continue;
+        }
+        if let Some(lost) = addresses.iter().find(|a| !held.iter().any(|h| h == *a)) {
+            return Err(StateError::NotLocked {
+                address: lost.to_string(),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 async fn insert_history(

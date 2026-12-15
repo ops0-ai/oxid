@@ -217,6 +217,7 @@ async fn save_queued(
     backend: Arc<dyn StateBackend>,
     ws_id: String,
     run_id: Option<String>,
+    fence: Option<&'static str>,
     mut queue: tokio::sync::mpsc::UnboundedReceiver<(Queued, Reply)>,
 ) {
     let run_id = run_id.as_deref();
@@ -232,7 +233,7 @@ async fn save_queued(
         if batch.len() > 1 && !fault("fail-save") {
             let writes: Vec<BatchWrite<'_>> =
                 batch.iter().map(|(q, _)| q.write(&ws_id, run_id)).collect();
-            let committed = match backend.commit_batch(&writes).await {
+            let committed = match backend.commit_batch(&writes, fence).await {
                 Ok(_) if fault("fail-commit") => Err(anyhow::Error::new(CommitUnknown)),
                 committed => committed,
             };
@@ -264,11 +265,15 @@ async fn save_queued(
         for (q, reply) in batch {
             let saved = match q.write(&ws_id, run_id) {
                 _ if q.faulted("fail-save") => Err(anyhow::anyhow!("injected state write failure")),
-                BatchWrite::Change(c) => match backend.commit_change(&c).await {
+                BatchWrite::Change(c) => match backend.commit_change(&c, fence).await {
                     Ok(_) if q.faulted("fail-commit") => Err(anyhow::Error::new(CommitUnknown)),
                     saved => saved,
                 },
-                BatchWrite::Journal(op) => backend.add_pending_op(op).await.map(|()| None),
+                // A batch of one: fenced like the rest.
+                w @ BatchWrite::Journal(_) => backend
+                    .commit_batch(std::slice::from_ref(&w), fence)
+                    .await
+                    .map(|_| None),
             };
             let _ = reply.send(saved);
         }
@@ -289,13 +294,17 @@ pub struct StateWriter {
 }
 
 impl StateWriter {
-    /// Starts the writer task, so it must be called within a Tokio runtime.
+    /// Starts the writer task, so it must be called within a Tokio runtime. A run's writes
+    /// (`run_id` given) are fenced by this process's locks (see `StateBackend::commit_change`):
+    /// once the run's lock on an address is gone, nothing more is written there, and its
+    /// journal writes fail, so no new operation is sent.
     pub fn new(backend: Arc<dyn StateBackend>, ws_id: &str, run_id: Option<&str>) -> Self {
         let (queue, queued) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(save_queued(
             Arc::clone(&backend),
             ws_id.to_string(),
             run_id.map(str::to_string),
+            run_id.map(|_| crate::state::lock::process_holder()),
             queued,
         ));
         Self {

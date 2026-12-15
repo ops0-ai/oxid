@@ -95,6 +95,19 @@ pub(crate) fn lock_expiry(
 /// stops by itself (`StateError::LocksLost`).
 pub const RUN_LOCK_TTL_SECS: u64 = 10 * 60;
 
+/// [`RUN_LOCK_TTL_SECS`], or in debug builds `OXID_TEST_LOCK_TTL_SECS` (the regression tests'
+/// way to see leases expire and renew within seconds).
+pub fn run_lock_ttl_secs() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(ttl) = std::env::var("OXID_TEST_LOCK_TTL_SECS")
+        .ok()
+        .and_then(|t| t.parse().ok())
+    {
+        return ttl;
+    }
+    RUN_LOCK_TTL_SECS
+}
+
 /// This process as a lock holder and run owner:
 /// `<user>@<hostname> pid=<pid> host=<host id> id=<random>[ agent=<OXID_AGENT_ID>]`. The host
 /// id tells machines (and PID namespaces) that share a hostname apart; the random id tells
@@ -274,7 +287,8 @@ pub fn request_stop() {
 ///
 /// The first Ctrl-C (or SIGTERM) stops new operations, lets the ones in progress finish and
 /// save their state, then returns [`Interrupted`]; a second one returns it at once. If the
-/// locks are lost, new operations stop and the lock error is returned after the rest finish.
+/// locks cannot be renewed (lost, or the database refuses or hangs until the next renewal is
+/// due), new operations stop and that error is returned after the rest finish.
 pub async fn hold_locks<T>(
     backend: &dyn super::backend::StateBackend,
     lock_ids: &[String],
@@ -284,23 +298,50 @@ pub async fn hold_locks<T>(
     use std::sync::atomic::Ordering;
 
     let lost = std::sync::Mutex::new(None::<anyhow::Error>);
+    let period = std::time::Duration::from_millis(ttl_secs.saturating_mul(250).max(1));
     let heartbeat = async {
-        let mut every = tokio::time::interval(std::time::Duration::from_millis(
-            ttl_secs.saturating_mul(250).max(1),
-        ));
+        let mut every = tokio::time::interval(period);
         every.tick().await; // the first tick is immediate
         loop {
             every.tick().await;
-            match backend.renew_locks(lock_ids, ttl_secs).await {
-                Ok(()) => {}
-                Err(e) if e.downcast_ref::<super::error::StateError>().is_some() => {
-                    tracing::error!("{e:#}; no new operations will start");
-                    STOP.store(true, Ordering::SeqCst);
-                    *lost.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                    std::future::pending::<()>().await;
+            // Retried (a database blip) until the next renewal is due, with at least 3/4 of
+            // the TTL still left; then the run stops rather than run on unprotected.
+            let deadline = tokio::time::Instant::now() + period;
+            let failed = loop {
+                let renew = async {
+                    // Test hooks (debug builds): the database hangs, or refuses.
+                    if crate::executor::test_fault("hang-renew", "run") {
+                        std::future::pending::<()>().await;
+                    }
+                    if crate::executor::test_fault("fail-renew", "run") {
+                        anyhow::bail!("injected renewal failure");
+                    }
+                    backend.renew_locks(lock_ids, ttl_secs).await
+                };
+                let retry = std::time::Duration::from_secs(1).min(period / 4);
+                match tokio::time::timeout_at(deadline, renew).await {
+                    Ok(Ok(())) => break None,
+                    Ok(Err(e)) if e.downcast_ref::<super::error::StateError>().is_some() => {
+                        break Some(e)
+                    }
+                    Ok(Err(e)) if tokio::time::Instant::now() + retry < deadline => {
+                        tracing::warn!("failed to renew state locks (retrying): {e:#}");
+                        tokio::time::sleep(retry).await;
+                    }
+                    Ok(Err(e)) => break Some(e),
+                    Err(_) => break Some(anyhow::anyhow!("renewing them timed out")),
                 }
-                // Transient (e.g. the database briefly unreachable): retried next tick.
-                Err(e) => tracing::warn!("failed to renew state locks: {e:#}"),
+            };
+            if let Some(e) = failed {
+                let e = e.context(
+                    "the state locks could not be renewed, so other runs may take them over; no new \
+                     operations start. Operations already sent to providers finish, but their outcome may \
+                     not be saved: run `oxid plan` to reconcile state with reality",
+                );
+                tracing::error!("{e:#}");
+                STOP.store(true, Ordering::SeqCst);
+                *lost.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                std::future::pending::<()>().await;
             }
         }
     };

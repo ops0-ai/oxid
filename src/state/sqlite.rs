@@ -435,11 +435,14 @@ impl StateBackend for SqliteBackend {
         let expires_at = lock_expiry(chrono::Utc::now(), Some(ttl_secs)).map(|t| t.to_rfc3339());
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let now = Self::now();
         let mut renewed = 0;
         for id in lock_ids {
+            // An expired lock stays lost: the run's writes were fenced off meanwhile.
             renewed += tx.execute(
-                "UPDATE resource_locks SET expires_at = ?1 WHERE lock_id = ?2",
-                params![expires_at, id],
+                "UPDATE resource_locks SET expires_at = ?1
+                 WHERE lock_id = ?2 AND (expires_at IS NULL OR expires_at >= ?3)",
+                params![expires_at, id, now],
             )?;
         }
         tx.commit()?;
@@ -667,17 +670,27 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
-    async fn commit_change(&self, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
+    async fn commit_change(
+        &self,
+        c: &ChangeCommit<'_>,
+        fence: Option<&str>,
+    ) -> Result<Option<i64>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_fence(&tx, fence, [(c.workspace_id, c.address)])?;
         let version = write_change(&tx, c)?;
         tx.commit()?;
         Ok(version)
     }
 
-    async fn commit_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<Option<i64>>> {
+    async fn commit_batch(
+        &self,
+        writes: &[BatchWrite<'_>],
+        fence: Option<&str>,
+    ) -> Result<Vec<Option<i64>>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_fence(&tx, fence, writes.iter().map(BatchWrite::target))?;
         let mut out = Vec::with_capacity(writes.len());
         for w in writes {
             out.push(match w {
@@ -1417,6 +1430,34 @@ fn write_change(tx: &Connection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
         insert_pending_op(tx, op)?;
     }
     Ok(version)
+}
+
+/// The fence of `commit_change` / `commit_batch`, inside their `BEGIN IMMEDIATE` transaction
+/// (which excludes every other writer until it commits).
+fn check_fence<'a>(
+    tx: &Connection,
+    holder: Option<&str>,
+    targets: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let Some(holder) = holder else {
+        return Ok(());
+    };
+    let now = SqliteBackend::now();
+    let mut stmt = tx.prepare_cached(
+        "SELECT 1 FROM resource_locks
+         WHERE workspace_id = ?1 AND locked_by = ?2 AND resource_address IN (?3, ?4)
+           AND (expires_at IS NULL OR expires_at >= ?5)",
+    )?;
+    for (ws, address) in targets {
+        let params = params![ws, holder, address, WORKSPACE_LOCK_ADDRESS, now];
+        if !stmt.exists(params)? {
+            return Err(StateError::NotLocked {
+                address: address.to_string(),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn insert_history(

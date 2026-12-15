@@ -106,7 +106,8 @@ pub trait StateBackend: Send + Sync {
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()>;
 
     /// Move the expiry of the given locks to `ttl_secs` from now (a running command's
-    /// heartbeat). Fails if any of them no longer exists (expired and reclaimed, or unlocked).
+    /// heartbeat). Fails with `StateError::LocksLost` if any of them no longer exists or has
+    /// expired (a run's writes are fenced off from then on, see `commit_change`).
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()>;
 
     /// The distinct holders of the workspace's unexpired locks.
@@ -188,12 +189,26 @@ pub trait StateBackend: Send + Sync {
     /// the row write is checked as `upsert_resource_checked` / `delete_resource_checked`
     /// (failing with `StateError::StaleResource` and writing nothing). Returns the new row
     /// version of an upsert.
-    async fn commit_change(&self, change: &ChangeCommit<'_>) -> Result<Option<i64>>;
+    ///
+    /// With `fence` (a lock holder, see `lock::process_holder`), the same transaction first
+    /// checks that an unexpired lock of that holder covers the address (its own lock, or the
+    /// workspace's), and otherwise fails with `StateError::NotLocked`, writing nothing: a run
+    /// whose locks expired or were unlocked must not write over another's.
+    async fn commit_change(
+        &self,
+        change: &ChangeCommit<'_>,
+        fence: Option<&str>,
+    ) -> Result<Option<i64>>;
 
     /// Several writes in one transaction, all or none: each change as `commit_change` (a
-    /// stale one fails the batch), each journal row as `add_pending_op`. Returns each
-    /// write's result in order (a change's new row version, `None` for the rest).
-    async fn commit_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<Option<i64>>>;
+    /// stale one fails the batch), each journal row as `add_pending_op`, every address
+    /// fenced as `commit_change`'s. Returns each write's result in order (a change's new row
+    /// version, `None` for the rest).
+    async fn commit_batch(
+        &self,
+        writes: &[BatchWrite<'_>],
+        fence: Option<&str>,
+    ) -> Result<Vec<Option<i64>>>;
 
     // ─── Outputs ────────────────────────────────────────────────────────────
 

@@ -375,6 +375,16 @@ pub enum BatchWrite<'a> {
     Journal(&'a PendingOp),
 }
 
+impl BatchWrite<'_> {
+    /// The (workspace, address) it writes.
+    pub fn target(&self) -> (&str, &str) {
+        match self {
+            BatchWrite::Change(c) => (c.workspace_id, c.address),
+            BatchWrite::Journal(op) => (&op.workspace_id, &op.address),
+        }
+    }
+}
+
 // ─── Query Results ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]

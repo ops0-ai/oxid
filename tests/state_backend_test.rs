@@ -603,7 +603,7 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
         journal: None,
     };
     let v = b
-        .commit_change(&commit(RowWrite::Upsert(&r, None), "create"))
+        .commit_change(&commit(RowWrite::Upsert(&r, None), "create"), None)
         .await
         .unwrap()
         .unwrap();
@@ -617,7 +617,7 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     // A stale write saves nothing: no history, the journal stays.
     b.add_pending_op(&op("a")).await.unwrap();
     let e = b
-        .commit_change(&commit(RowWrite::Upsert(&r, Some(v + 100)), "update"))
+        .commit_change(&commit(RowWrite::Upsert(&r, Some(v + 100)), "update"), None)
         .await
         .unwrap_err();
     assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
@@ -625,19 +625,19 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(pending_addresses(b, &ws).await, ["a"]);
 
     let e = b
-        .commit_change(&commit(RowWrite::Delete(v + 1), "delete"))
+        .commit_change(&commit(RowWrite::Delete(v + 1), "delete"), None)
         .await
         .unwrap_err();
     assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
     assert_eq!(
-        b.commit_change(&commit(RowWrite::Delete(v), "delete"))
+        b.commit_change(&commit(RowWrite::Delete(v), "delete"), None)
             .await
             .unwrap(),
         None
     );
     assert!(b.get_resource(&ws, "a").await.unwrap().is_none());
     assert!(pending_addresses(b, &ws).await.is_empty());
-    b.commit_change(&commit(RowWrite::Keep, "replace-destroy"))
+    b.commit_change(&commit(RowWrite::Keep, "replace-destroy"), None)
         .await
         .unwrap();
     assert_eq!(b.get_resource_history(&ws, "a", 10).await.unwrap().len(), 3);
@@ -647,12 +647,15 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     let (first, second, next) = (op("c"), op("c"), op("c"));
     b.add_pending_op(&first).await.unwrap();
     b.add_pending_op(&second).await.unwrap();
-    b.commit_change(&ChangeCommit {
-        address: "c",
-        clears: JournalClear::Op(&first.id),
-        journal: Some(&next),
-        ..commit(RowWrite::Keep, "create")
-    })
+    b.commit_change(
+        &ChangeCommit {
+            address: "c",
+            clears: JournalClear::Op(&first.id),
+            journal: Some(&next),
+            ..commit(RowWrite::Keep, "create")
+        },
+        None,
+    )
     .await
     .unwrap();
     let ids = |ops: Vec<PendingOp>| {
@@ -663,11 +666,14 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     let mut want = vec![second.id.clone(), next.id.clone()];
     want.sort();
     assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
-    b.commit_change(&ChangeCommit {
-        address: "c",
-        clears: JournalClear::Nothing,
-        ..commit(RowWrite::Keep, "update")
-    })
+    b.commit_change(
+        &ChangeCommit {
+            address: "c",
+            clears: JournalClear::Nothing,
+            ..commit(RowWrite::Keep, "update")
+        },
+        None,
+    )
     .await
     .unwrap();
     assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
@@ -761,7 +767,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
             JournalClear::Nothing,
         )),
     ];
-    let e = b.commit_batch(&stale).await.unwrap_err();
+    let e = b.commit_batch(&stale, None).await.unwrap_err();
     assert!(
         matches!(
             e.downcast_ref::<StateError>(),
@@ -783,7 +789,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
             JournalClear::Nothing,
         )),
     ];
-    let versions = b.commit_batch(&good).await.unwrap();
+    let versions = b.commit_batch(&good, None).await.unwrap();
     assert_eq!(versions.len(), 3);
     assert_eq!(versions[0], None);
     let va = b.get_resource(&ws, "a").await.unwrap().unwrap().version;
@@ -803,7 +809,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
         BatchWrite::Change(change("c", RowWrite::Keep, JournalClear::Address)),
         BatchWrite::Journal(&op_c2),
     ];
-    b.commit_batch(&ordered).await.unwrap();
+    b.commit_batch(&ordered, None).await.unwrap();
     let pending = b.list_pending_ops(&ws, "me").await.unwrap();
     let ids: Vec<&str> = pending.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, [op_c2.id.as_str()]);
@@ -864,6 +870,127 @@ async fn sqlite_run_results() {
 #[tokio::test]
 async fn sqlite_commit_batch() {
     check_commit_batch(&sqlite().await, "ws").await;
+}
+
+/// Fencing: a run writes only while its lock on the address (or the workspace) is alive. `a`
+/// and `b` are two connections to one database, as two processes have.
+async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name: &str) {
+    use oxid::state::models::{BatchWrite, ChangeCommit, JournalClear, PendingOp, RowWrite};
+    let ws = a.create_workspace(ws_name).await.unwrap();
+    let ids = |locks: Vec<oxid::state::models::Lock>| -> Vec<String> {
+        locks.into_iter().map(|l| l.lock_id).collect()
+    };
+    let row = |id: &str| {
+        let mut r = ResourceState::new(&ws, "t", "x", "x");
+        r.attributes_json = format!(r#"{{"id":"{id}"}}"#);
+        r
+    };
+    let [r1, r2, r3, r4, r5] = ["1", "2", "3", "4", "5"].map(row);
+    let change = |r, expected| ChangeCommit {
+        workspace_id: &ws,
+        address: "x",
+        run_id: None,
+        write: RowWrite::Upsert(r, expected),
+        history_action: "update",
+        history_attributes: None,
+        clears: JournalClear::Nothing,
+        journal: None,
+    };
+    let op = PendingOp {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        run_id: None,
+        address: "x".into(),
+        action: "create".into(),
+        planned_json: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let not_locked = |e: anyhow::Error| match state_err(&e) {
+        StateError::NotLocked { address } => assert_eq!(address, "x"),
+        other => panic!("expected NotLocked, got {other:?}"),
+    };
+
+    // Unlocked (or another holder's lock): refused, nothing written.
+    not_locked(
+        a.commit_change(&change(&r1, None), Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    a.acquire_locks(&ws, &s(&["x"]), "A", 600).await.unwrap();
+    let v = a
+        .commit_change(&change(&r1, None), Some("A"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A's lock is unlocked and B takes it: A writes nothing more, rows nor journal.
+    assert!(b.force_unlock("x", &ws).await.unwrap());
+    let b_locks = ids(b.acquire_locks(&ws, &s(&["x"]), "B", 600).await.unwrap());
+    not_locked(
+        a.commit_change(&change(&r2, Some(v)), Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    not_locked(
+        a.commit_batch(&[BatchWrite::Journal(&op)], Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(b.get_resource(&ws, "x").await.unwrap().unwrap().version, v);
+    assert!(b.list_pending_ops(&ws, "B").await.unwrap().is_empty());
+    let v2 = b
+        .commit_change(&change(&r3, Some(v)), Some("B"))
+        .await
+        .unwrap()
+        .unwrap();
+    b.release_locks(&b_locks).await.unwrap();
+
+    // An expired lock fences too, even before another run reclaims it, and cannot be renewed.
+    let a_locks = ids(a.acquire_locks(&ws, &s(&["x"]), "A", 1).await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    not_locked(
+        a.commit_change(&change(&r4, Some(v2)), Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    let e = a.renew_locks(&a_locks, 600).await.unwrap_err();
+    assert!(
+        matches!(state_err(&e), StateError::LocksLost { lost: 1, held: 1 }),
+        "{e:#}"
+    );
+    a.release_locks(&a_locks).await.unwrap();
+
+    // The workspace lock covers every address.
+    a.acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "A", 600)
+        .await
+        .unwrap();
+    a.commit_batch(
+        &[
+            BatchWrite::Journal(&op),
+            BatchWrite::Change(change(&r5, Some(v2))),
+        ],
+        Some("A"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.get_resource(&ws, "x")
+            .await
+            .unwrap()
+            .unwrap()
+            .attributes_json,
+        r#"{"id":"5"}"#
+    );
+}
+
+#[tokio::test]
+async fn sqlite_commit_fence() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let a = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    a.initialize().await.unwrap();
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    check_commit_fence(&a, &b, "ws").await;
 }
 
 async fn sqlite() -> SqliteBackend {
@@ -1484,6 +1611,52 @@ mod pg {
     async fn pg_commit_batch() {
         let t = pg_or_skip!();
         check_commit_batch(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_commit_fence() {
+        let t = pg_or_skip!();
+        check_commit_fence(&t.backend().await, &t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    /// A run's commit races an unlock-and-take-over of its lock: never may both the takeover
+    /// and the commit succeed (the fence holds the lock row until its commit).
+    #[tokio::test]
+    async fn pg_commit_fence_race() {
+        use oxid::state::models::{ChangeCommit, JournalClear, RowWrite};
+        let t = pg_or_skip!();
+        let (a, b) = (t.backend().await, t.backend().await);
+        let ws = a.create_workspace("ws").await.unwrap();
+        for round in 0..50 {
+            let address = format!("x{round}");
+            a.acquire_locks(&ws, std::slice::from_ref(&address), "A", 600)
+                .await
+                .unwrap();
+            let r = ResourceState::new(&ws, "t", &address, &address);
+            let change = ChangeCommit {
+                workspace_id: &ws,
+                address: &address,
+                run_id: None,
+                write: RowWrite::Upsert(&r, None),
+                history_action: "create",
+                history_attributes: None,
+                clears: JournalClear::Nothing,
+                journal: None,
+            };
+            let takeover = async {
+                b.force_unlock(&address, &ws).await.unwrap();
+                b.acquire_locks(&ws, std::slice::from_ref(&address), "B", 600)
+                    .await
+                    .unwrap();
+                // What B sees once it holds the lock: A's row only if A committed first.
+                b.get_resource(&ws, &address).await.unwrap().is_some()
+            };
+            let (committed, seen) = tokio::join!(a.commit_change(&change, Some("A")), takeover);
+            // A's commit either landed before the takeover (B sees it) or was refused.
+            assert_eq!(committed.is_ok(), seen, "round {round}: {committed:?}");
+        }
         t.drop().await;
     }
 

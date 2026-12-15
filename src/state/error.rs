@@ -31,6 +31,12 @@ pub enum StateError {
         "{lost} of {held} state locks were lost (expired and taken by another run, or unlocked)"
     )]
     LocksLost { lost: usize, held: usize },
+
+    /// A run's write whose address its lock no longer covers (fencing): nothing was written.
+    #[error(
+        "the state lock on {address} is gone (expired, taken by another run, or unlocked); nothing was written"
+    )]
+    NotLocked { address: String },
 }
 
 /// A transaction's COMMIT failed, so whether its writes were saved is unknown: they must not

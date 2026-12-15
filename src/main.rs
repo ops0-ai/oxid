@@ -1631,7 +1631,7 @@ async fn save_upgraded_states(
     }
 }
 
-use state::lock::RUN_LOCK_TTL_SECS;
+use state::lock::run_lock_ttl_secs;
 
 /// Locks and `running` runs of oxid processes of this host that died (killed, crashed):
 /// released and marked crashed, with a warning. Other hosts' locks wait for their TTL.
@@ -1678,7 +1678,7 @@ async fn acquire_run_locks(
                 workspace_id,
                 addresses,
                 state::lock::process_holder(),
-                RUN_LOCK_TTL_SECS,
+                run_lock_ttl_secs(),
             )
             .await
         {
@@ -1721,7 +1721,7 @@ async fn hold_run_locks<T>(
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     let ids: Vec<String> = locks.iter().map(|l| l.lock_id.clone()).collect();
-    state::lock::hold_locks(backend, &ids, RUN_LOCK_TTL_SECS, work).await
+    state::lock::hold_locks(backend, &ids, run_lock_ttl_secs(), work).await
 }
 
 /// Run `work` holding the whole-workspace lock (as [`hold_run_locks`]): for commands that
@@ -1748,7 +1748,7 @@ async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::L
         eprintln!(
             "{} failed to release state locks: {e:#}. They expire after {} minutes (at once for the next run on this host), or run `oxid state unlock --run <id>`.",
             "warning:".yellow().bold(),
-            RUN_LOCK_TTL_SECS / 60
+            run_lock_ttl_secs() / 60
         );
     }
 }
@@ -2390,16 +2390,19 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                     let state = serde_json::from_str(&row.attributes_json)?;
                     let attrs = executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
                     backend
-                        .commit_change(&state::models::ChangeCommit {
-                            workspace_id: ws_id,
-                            address: &o.address,
-                            run_id: data.run_id.as_deref(),
-                            write: RowWrite::Upsert(&row, found),
-                            history_action: "recover",
-                            history_attributes: Some(&attrs),
-                            clears: state::models::JournalClear::Address,
-                            journal: old_op.as_ref(),
-                        })
+                        .commit_change(
+                            &state::models::ChangeCommit {
+                                workspace_id: ws_id,
+                                address: &o.address,
+                                run_id: data.run_id.as_deref(),
+                                write: RowWrite::Upsert(&row, found),
+                                history_action: "recover",
+                                history_attributes: Some(&attrs),
+                                clears: state::models::JournalClear::Address,
+                                journal: old_op.as_ref(),
+                            },
+                            Some(state::lock::process_holder()),
+                        )
                         .await?;
                     saved += 1;
                 }
@@ -2409,16 +2412,19 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                         continue;
                     }
                     backend
-                        .commit_change(&state::models::ChangeCommit {
-                            workspace_id: ws_id,
-                            address: &o.address,
-                            run_id: data.run_id.as_deref(),
-                            write: RowWrite::Delete(cur.version),
-                            history_action: "recover",
-                            history_attributes: None,
-                            clears: state::models::JournalClear::Address,
-                            journal: None,
-                        })
+                        .commit_change(
+                            &state::models::ChangeCommit {
+                                workspace_id: ws_id,
+                                address: &o.address,
+                                run_id: data.run_id.as_deref(),
+                                write: RowWrite::Delete(cur.version),
+                                history_action: "recover",
+                                history_attributes: None,
+                                clears: state::models::JournalClear::Address,
+                                journal: None,
+                            },
+                            Some(state::lock::process_holder()),
+                        )
                         .await?;
                     saved += 1;
                 }
@@ -2614,19 +2620,32 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 Some(config::types::ResourceIndex::ForEach(k, _)) => Some(k.clone()),
                 None => None,
             };
+            // Under the address's lock: a live run's journal row there is not ours to clear.
             // Fails if another run stored the address meanwhile; clears its pending operations.
-            backend
-                .commit_change(&state::models::ChangeCommit {
-                    workspace_id: &ws.id,
-                    address,
-                    run_id: None,
-                    write: state::models::RowWrite::Upsert(&resource, None),
-                    history_action: "import",
-                    history_attributes: Some(&resource.attributes_json),
-                    clears: state::models::JournalClear::Address,
-                    journal: None,
-                })
-                .await?;
+            let locks = acquire_run_locks(
+                &*backend,
+                &ws.id,
+                std::slice::from_ref(address),
+                cli.lock_timeout,
+            )
+            .await?;
+            let saved = backend
+                .commit_change(
+                    &state::models::ChangeCommit {
+                        workspace_id: &ws.id,
+                        address,
+                        run_id: None,
+                        write: state::models::RowWrite::Upsert(&resource, None),
+                        history_action: "import",
+                        history_attributes: Some(&resource.attributes_json),
+                        clears: state::models::JournalClear::Address,
+                        journal: None,
+                    },
+                    Some(state::lock::process_holder()),
+                )
+                .await;
+            release_run_locks(&*backend, &locks).await;
+            saved?;
 
             output::formatter::print_success(&format!("Imported {} (id: {}).", address, id));
         }

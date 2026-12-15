@@ -135,6 +135,16 @@ async fn plan_is_identical_at_any_parallelism() {
         .plan(&workspace(), &*backend, &ws_id, true, &[], false)
         .await
         .unwrap();
+    // A run's writes are fenced by this process's locks, as the CLI holds them.
+    backend
+        .acquire_locks(
+            &ws_id,
+            &[oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()],
+            oxid::state::lock::process_holder(),
+            0,
+        )
+        .await
+        .unwrap();
     let apply_run = backend
         .start_run(&ws_id, "apply", 20, "test")
         .await
