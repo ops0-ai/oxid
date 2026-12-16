@@ -657,7 +657,8 @@ impl<'a> Marks<'a> {
                     M::Whole => match (self.configs.get(&base).copied(), rest) {
                         (Some(c), [attr]) if c.count.is_none() && c.for_each.is_none() => {
                             match c.attributes.get(attr) {
-                                Some(x) => self.inner(x),
+                                // The caller's `for` variables do not reach that configuration.
+                                Some(x) => self.scoped(M::Clean, |s| s.inner(x)),
                                 None => M::Whole,
                             }
                         }

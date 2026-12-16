@@ -4796,6 +4796,7 @@ variable "extra" { default = { z = "1" } }
 variable "c" { default = false }
 variable "l" { default = ["a", "b", "c"] }
 resource "null_resource" "r" {}
+resource "null_resource" "q" { triggers = sensitive({ a = var.pw, b = "pub" }) }
 resource "random_shuffle" "s" { input = ["a"] }
 "#;
     const SECRET: &str = "hunter2secretXYZ";
@@ -4817,6 +4818,9 @@ resource "random_shuffle" "s" { input = ["a"] }
         "[for k, v in null_resource.r : var.pw if k == \"id\"]",
         "[for k, v in random_shuffle.s : var.pw if k == \"result_count\"]",
         "[for var in [sensitive([\"a\", var.pw])] : nonsensitive(var)]",
+        // A `for` variable does not shadow the roots of another resource's configuration.
+        "[for var in [{ pw = \"x\" }] : nonsensitive(null_resource.q.triggers)]",
+        "[for var in [{ pw = \"x\" }] : nonsensitive(null_resource.q.triggers)[\"a\"]]",
     ] {
         let (ok_, t) = plan_with(
             dir.path(),
