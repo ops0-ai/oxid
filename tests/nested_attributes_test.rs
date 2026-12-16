@@ -1,6 +1,9 @@
 //! Protocol 6 nested attributes: schema parsing, padding, proposed new state, encoding.
 
-use oxid::executor::engine::{build_full_resource_config, schema_version_of};
+use std::collections::HashSet;
+
+use oxid::cty::Type;
+use oxid::executor::engine::{decode_config, schema_version_of};
 use oxid::executor::objchange::proposed_new;
 use oxid::provider::protocol::{decode_msgpack_json, encode_json_msgpack, ProviderSchema};
 use oxid::provider::tfplugin6::schema::{object::NestingMode, Attribute, Block, Object};
@@ -36,6 +39,15 @@ fn nested(name: &str, nesting: NestingMode, attributes: Vec<Attribute>) -> Attri
 /// A resource schema as a plugin-framework provider serves it, through the same decode path
 /// as the on-disk schema cache.
 fn schema() -> Value {
+    (*provider_schema().resource("x_thing").unwrap()).clone()
+}
+
+/// The implied type of `x_thing`, as the codec encodes it with.
+fn implied() -> Type {
+    provider_schema().resource_type("x_thing").unwrap()
+}
+
+fn provider_schema() -> ProviderSchema {
     let kv = || {
         vec![
             attr("key", "\"string\"", true, false),
@@ -78,8 +90,11 @@ fn schema() -> Value {
         resource_schemas: [("x_thing".to_string(), resource)].into(),
         ..Default::default()
     };
-    let schema = ProviderSchema::decode(ProtocolVersion::V6, &response.encode_to_vec()).unwrap();
-    (*schema.resource("x_thing").unwrap()).clone()
+    ProviderSchema::decode(ProtocolVersion::V6, &response.encode_to_vec()).unwrap()
+}
+
+fn decode(config: &Value) -> anyhow::Result<Value> {
+    decode_config(config, &schema(), Some(&HashSet::new()))
 }
 
 fn attribute<'a>(schema: &'a Value, name: &str) -> &'a Value {
@@ -116,14 +131,27 @@ fn nested_attributes_get_their_implied_cty_type() {
 }
 
 #[test]
-fn config_inside_nested_attributes_is_padded_and_coerced() {
+fn nested_attributes_imply_object_types() {
+    let kv = "[\"object\",{\"key\":\"string\",\"value\":\"string\"}]";
+    let rule = "[\"object\",{\"port\":\"number\",\"rule_id\":\"string\"}]";
+    let settings = "[\"object\",{\"arn\":\"string\",\"limits\":[\"map\",[\"object\",{\"max\":\"number\"}]],\"mode\":\"string\"}]";
+    assert_eq!(
+        implied().to_json().to_string(),
+        format!(
+            "[\"object\",{{\"id\":\"string\",\"name\":\"string\",\"rules\":[\"set\",{rule}],\"settings\":{settings},\"tags\":[\"list\",{kv}]}}]"
+        )
+    );
+}
+
+#[test]
+fn config_inside_nested_attributes_is_padded_and_converted() {
     let config = json!({
         "name": "a",
         "tags": [{"key": "env", "value": "prod"}],
         "settings": {"mode": "fast", "limits": {"cpu": {"max": "2"}}},
         "rules": [{"port": "443"}]
     });
-    let full = build_full_resource_config(&config, &schema());
+    let full = decode(&config).unwrap();
     assert_eq!(
         full,
         json!({
@@ -135,13 +163,13 @@ fn config_inside_nested_attributes_is_padded_and_coerced() {
         })
     );
     // Unset nested attributes are null (not empty collections: they are attributes)
-    let full = build_full_resource_config(&json!({"name": "a"}), &schema());
-    assert_eq!(full["tags"], Value::Null);
-    assert_eq!(full["settings"], Value::Null);
+    let unset = decode(&json!({"name": "a"})).unwrap();
+    assert_eq!(unset["tags"], Value::Null);
+    assert_eq!(unset["settings"], Value::Null);
 
     // Encoded as msgpack maps/arrays with every attribute key, which cty decodes with the
     // implied object/list/set/map types.
-    let bytes = encode_json_msgpack(&build_full_resource_config(&config, &schema())).unwrap();
+    let bytes = encode_json_msgpack(&full, &implied()).unwrap();
     let raw: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
     let settings = raw
         .as_map()
@@ -155,9 +183,28 @@ fn config_inside_nested_attributes_is_padded_and_coerced() {
     let keys: Vec<_> = settings.iter().filter_map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys.len(), 3);
     assert!(["mode", "arn", "limits"].iter().all(|k| keys.contains(k)));
+    assert_eq!(decode_msgpack_json(&bytes, &implied()).unwrap(), full);
+}
+
+#[test]
+fn nested_attributes_need_their_required_attributes() {
+    // `key` and `value` are required inside `tags`; optional and computed ones may be left out
+    let e = decode(&json!({"name": "a", "tags": [{"key": "env"}]})).unwrap_err();
     assert_eq!(
-        decode_msgpack_json(&bytes).unwrap(),
-        build_full_resource_config(&config, &schema())
+        format!("{e:#}"),
+        "Inappropriate value for attribute \"tags\": element 0: attribute \"value\" is required."
+    );
+    // A block is not an element of a nested attribute (no blocktoattr)
+    let blocks: HashSet<String> = ["tags".to_string()].into();
+    let e = decode_config(
+        &json!({"name": "a", "tags": {"key": "env", "value": "prod"}}),
+        &schema(),
+        Some(&blocks),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("list of object required"),
+        "{e:#}"
     );
 }
 

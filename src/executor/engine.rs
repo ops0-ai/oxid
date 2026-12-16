@@ -1148,13 +1148,19 @@ impl ResourceEngine {
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
 
-                        // Pad config and prior state with all schema attributes (cty msgpack
-                        // needs every key)
+                        // Pad the prior state with all schema attributes (cty msgpack
+                        // needs every key); the configuration is decoded against the schema
                         let pad = |v: &serde_json::Value| match schema {
                             Some(ref s) => build_full_resource_config(v, s),
                             None => v.clone(),
                         };
-                        let config_json = pad(&user_config);
+                        let config_json = match schema {
+                            Some(ref s) => {
+                                decode_config(&user_config, s, written_blocks(config))
+                                    .with_context(|| format!("{address}: invalid configuration"))?
+                            }
+                            None => user_config.clone(),
+                        };
 
                         // A planned create ignores any stale row (the object vanished
                         // during refresh); the upsert below overwrites it.
@@ -1620,12 +1626,13 @@ impl ResourceEngine {
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
 
-                        // Build full config with all schema attributes
+                        // The configuration decoded against the schema
                         let config_json = if let Ok(Some(schema)) = pm
                             .get_data_source_schema(provider_source, resource_type)
                             .await
                         {
-                            build_full_resource_config(&user_config, &schema)
+                            decode_config(&user_config, &schema, written_blocks(config))
+                                .with_context(|| format!("{address}: invalid configuration"))?
                         } else {
                             user_config
                         };
@@ -2445,7 +2452,11 @@ impl NodePlanner {
                     Some(ref s) => build_full_resource_config(v, s),
                     None => v.clone(),
                 };
-                let config_json = pad(&user_config);
+                let config_json = match schema {
+                    Some(ref s) => decode_config(&user_config, s, written_blocks(config))
+                        .with_context(|| format!("{address}: invalid configuration"))?,
+                    None => user_config.clone(),
+                };
                 let stored = self.prior_states.get(address);
                 let mut prior_private = stored.map(|s| s.private.clone()).unwrap_or_default();
                 let mut upgraded_schema_version = None;
@@ -2711,9 +2722,10 @@ impl NodePlanner {
 
                 println!("{}: {}", address, "Reading...".cyan());
 
-                // Build full config with all schema attributes
+                // The configuration decoded against the schema
                 let config_json = match schema {
-                    Some(ref schema) => build_full_resource_config(&user_config, schema),
+                    Some(ref schema) => decode_config(&user_config, schema, written_blocks(config))
+                        .with_context(|| format!("{address}: invalid configuration"))?,
                     None => user_config.clone(),
                 };
 
@@ -3105,8 +3117,9 @@ fn build_full_provider_config(
             anyhow::bail!("unsupported provider argument or block `{}`", bad);
         }
     }
-    // Same padding as resources, so nested blocks (assume_role, default_tags) are kept
-    Ok(build_full_resource_config(user_config, provider_schema))
+    // Decoded as resources are, so nested blocks (assume_role, default_tags) are kept; provider
+    // blocks do not record which keys were written as blocks
+    decode_config(user_config, provider_schema, None)
 }
 
 /// String values of `sensitive = true` variables: anything showing one is masked in output.
@@ -3609,9 +3622,10 @@ pub fn check_config_against_schema(
     }
 }
 
-/// Build a full resource config with all schema attributes.
-/// Similar to `build_full_provider_config`, but for resource types.
-/// cty msgpack requires ALL attributes to be present (null for unset/computed).
+/// A stored or upgraded state padded with every schema attribute (null when missing) and
+/// nested block (empty when missing), leniently: these values came from providers, and the
+/// provider codec decodes them with the schema type. Configuration goes through
+/// [`decode_config`] instead.
 pub fn build_full_resource_config(
     user_config: &serde_json::Value,
     schema: &serde_json::Value,
@@ -3635,20 +3649,14 @@ fn populate_block_attributes(
     block: &serde_json::Value,
     user_config: &serde_json::Value,
 ) {
-    // Add all attributes from schema, handling cty type coercion
+    // Add all attributes from schema
     if let Some(attrs) = block.get("attributes").and_then(|a| a.as_array()) {
         for attr in attrs {
             if let Some(name) = attr.get("name").and_then(|n| n.as_str()) {
-                let mut value = user_config
+                let value = user_config
                     .get(name)
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-
-                // If the cty type is list/set of objects and user provided a single object, wrap it
-                if let Some(cty_type) = attr.get("type") {
-                    value = coerce_value_to_cty_type(value, cty_type);
-                }
-
                 full.insert(name.to_string(), value);
             }
         }
@@ -3727,154 +3735,192 @@ fn populate_nested_object(
     serde_json::Value::Object(nested)
 }
 
-/// Coerce a JSON value to match the expected cty type.
-/// cty types are JSON-encoded, e.g.:
-///   "string", "number", "bool"
-///   ["list", "string"]
-///   ["set", ["object", {"attr1": "string", "attr2": "number"}]]
-///   ["object", {"attr1": "string"}]
-///   ["map", "string"]
-pub fn coerce_value_to_cty_type(
-    value: serde_json::Value,
-    cty_type: &serde_json::Value,
-) -> serde_json::Value {
-    if value.is_null() {
-        return value;
-    }
+/// The keys of `config` written as blocks, for [`decode_config`]; `None` for `.tf.json` and
+/// YAML, which do not tell a block from an attribute.
+pub fn written_blocks(config: &crate::config::types::ResourceConfig) -> Option<&HashSet<String>> {
+    config
+        .source_location
+        .as_ref()
+        .filter(|l| {
+            l.config_type == crate::config::types::ConfigType::Hcl && !l.file.ends_with(".json")
+        })
+        .map(|_| &config.block_paths)
+}
 
-    match cty_type {
-        // Collection types: ["list", elem], ["set", elem], ["map", elem], ["object", attrs]
-        serde_json::Value::Array(arr) if arr.len() == 2 => {
-            let type_name = arr[0].as_str().unwrap_or("");
-            let elem_type = &arr[1];
-            match type_name {
-                "list" | "set" => match value {
-                    // Single object → coerce and wrap in array
-                    serde_json::Value::Object(_) => {
-                        let coerced = coerce_value_to_cty_type(value, elem_type);
-                        serde_json::Value::Array(vec![coerced])
-                    }
-                    // Already an array → coerce each element recursively
-                    serde_json::Value::Array(items) => {
-                        let coerced: Vec<serde_json::Value> = items
-                            .into_iter()
-                            .map(|item| coerce_value_to_cty_type(item, elem_type))
-                            .collect();
-                        serde_json::Value::Array(coerced)
-                    }
-                    _ => coerce_value_to_cty_type(value, elem_type),
-                },
-                "map" => {
-                    if let serde_json::Value::Object(map) = value {
-                        let coerced: serde_json::Map<String, serde_json::Value> = map
-                            .into_iter()
-                            .map(|(k, v)| (k, coerce_value_to_cty_type(v, elem_type)))
-                            .collect();
-                        serde_json::Value::Object(coerced)
-                    } else {
-                        value
-                    }
-                }
-                "object" => {
-                    // elem_type is the attribute map: {"attr1": "string", ...}
-                    if let Some(attr_map) = elem_type.as_object() {
-                        if let serde_json::Value::Object(mut obj) = value {
-                            for (attr_name, attr_type) in attr_map {
-                                if let Some(existing) = obj.remove(attr_name) {
-                                    obj.insert(
-                                        attr_name.clone(),
-                                        coerce_value_to_cty_type(existing, attr_type),
-                                    );
-                                } else {
-                                    obj.insert(attr_name.clone(), serde_json::Value::Null);
-                                }
-                            }
-                            serde_json::Value::Object(obj)
-                        } else {
-                            value
-                        }
-                    } else {
-                        value
-                    }
-                }
-                _ => value,
-            }
-        }
-        // Scalar types: "string", "number", "bool"
-        serde_json::Value::String(expected) => match expected.as_str() {
-            "string" => match &value {
-                serde_json::Value::Number(n) => {
-                    serde_json::Value::String(crate::executor::eval::number_string(n))
-                }
-                serde_json::Value::Bool(b) => serde_json::Value::String(b.to_string()),
-                _ => value,
-            },
-            "number" => match &value {
-                serde_json::Value::String(s) => {
-                    if let Ok(n) = s.parse::<i64>() {
-                        serde_json::Value::Number(n.into())
-                    } else if let Ok(n) = s.parse::<u64>() {
-                        serde_json::Value::Number(n.into())
-                    } else if let Ok(n) = s.parse::<f64>() {
-                        serde_json::Number::from_f64(n)
-                            .map(serde_json::Value::Number)
-                            .unwrap_or(value)
-                    } else {
-                        value
-                    }
-                }
-                serde_json::Value::Bool(b) => {
-                    serde_json::Value::Number(if *b { 1 } else { 0 }.into())
-                }
-                _ => value,
-            },
-            "bool" => match &value {
-                serde_json::Value::String(s) => match s.as_str() {
-                    "true" | "1" => serde_json::Value::Bool(true),
-                    "false" | "0" => serde_json::Value::Bool(false),
-                    _ => value,
-                },
-                serde_json::Value::Number(n) => {
-                    serde_json::Value::Bool(n.as_f64().is_some_and(|v| v != 0.0))
-                }
-                _ => value,
-            },
-            _ => value, // Unknown scalar type (e.g., "dynamic")
-        },
-        _ => value,
+/// The configuration `config` decoded against `schema` (`{"block": ...}`) as OpenTofu decodes
+/// a block (its `DecoderSpec`), as oxid's JSON: each attribute converted to its type with cty's
+/// conversions (a nested attribute to its spec type, where optional and computed attributes
+/// may be left out), every attribute present (null when unset), nested blocks from oxid's
+/// block maps (a block written once is a list of one for a list or set block; an unset one is
+/// null, empty, or for a group block an empty block). OpenTofu's "blocktoattr" fix-up is kept:
+/// blocks written for an attribute of type list or set of objects are its elements, their
+/// unset attributes null. `blocks` names the keys written as blocks (see [`written_blocks`]);
+/// without it an object or a list of objects is taken as blocks, as OpenTofu's JSON syntax
+/// does. Keys the schema does not have are left out (plan refuses them first). Errors are
+/// OpenTofu's ("Inappropriate value for attribute \"x\": a number is required."), masked like
+/// provider errors since they may name a map key.
+pub fn decode_config(
+    config: &serde_json::Value,
+    schema: &serde_json::Value,
+    blocks: Option<&HashSet<String>>,
+) -> Result<serde_json::Value> {
+    match schema.get("block").filter(|b| !b.is_null()) {
+        Some(block) => decode_block(config, block, "", blocks)
+            .map_err(|e| anyhow::anyhow!(super::eval::mask_run_secrets(&format!("{e:#}")))),
+        None => Ok(config.clone()),
     }
 }
 
-/// Populate a JSON object with all attributes from a cty object type definition,
-/// coercing existing attribute values to match their declared types.
-/// cty object type is ["object", {"attr1": "string", "attr2": "number", ...}]
-/// The second element is a map of attribute names to their types.
-pub fn populate_object_from_cty(
-    value: serde_json::Value,
-    cty_elem_type: &serde_json::Value,
-) -> serde_json::Value {
-    // If the element type is ["object", {attr_map}], populate missing attrs as null
-    // and coerce existing attribute values to their declared types
-    if let serde_json::Value::Array(arr) = cty_elem_type {
-        if arr.len() == 2 && arr[0].as_str() == Some("object") {
-            if let Some(attr_map) = arr[1].as_object() {
-                if let serde_json::Value::Object(mut obj) = value {
-                    for (attr_name, attr_type) in attr_map {
-                        if let Some(existing) = obj.remove(attr_name) {
-                            obj.insert(
-                                attr_name.clone(),
-                                coerce_value_to_cty_type(existing, attr_type),
-                            );
-                        } else {
-                            obj.insert(attr_name.clone(), serde_json::Value::Null);
-                        }
-                    }
-                    return serde_json::Value::Object(obj);
-                }
-            }
-        }
+fn decode_block(
+    config: &serde_json::Value,
+    block: &serde_json::Value,
+    within: &str,
+    blocks: Option<&HashSet<String>>,
+) -> Result<serde_json::Value> {
+    use crate::cty::Type;
+    let items = |key: &str| {
+        block
+            .get(key)
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+    };
+    let null = serde_json::Value::Null;
+    let mut out = serde_json::Map::new();
+    for attr in items("attributes") {
+        let Some(name) = attr.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let path = format!("{within}{name}");
+        let (ty, blocks_ok) = match attr.get("nested_type").filter(|n| !n.is_null()) {
+            Some(n) => (crate::cty::types::nested_attribute_type(n, true)?, false),
+            None => (Type::from_json(attr.get("type").unwrap_or(&null))?, true),
+        };
+        let raw = config.get(name).unwrap_or(&null);
+        out.insert(
+            name.to_string(),
+            decode_attribute(raw, &ty, &path, blocks, blocks_ok)?,
+        );
     }
-    value
+    // Nesting modes (tfplugin5.proto): SINGLE=1, LIST=2, SET=3, MAP=4, GROUP=5
+    let empty = serde_json::json!({});
+    for bt in items("block_types") {
+        let Some(name) = bt.get("type_name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let path = format!("{within}{name}");
+        let inner = bt.get("block").filter(|b| !b.is_null()).unwrap_or(&empty);
+        let one = |v: &serde_json::Value| match v {
+            serde_json::Value::Object(_) => decode_block(v, inner, &format!("{path}."), blocks),
+            v if super::unknown::is_unknown(v) => Ok(v.clone()),
+            _ => anyhow::bail!(
+                "Unsupported argument: An argument named \"{path}\" is not expected here. \
+                 Did you mean to define a block of type \"{name}\"?"
+            ),
+        };
+        let raw = config.get(name).filter(|v| !v.is_null());
+        let value = match (bt.get("nesting").and_then(|n| n.as_i64()), raw) {
+            (_, Some(v)) if super::unknown::is_unknown(v) => v.clone(),
+            (Some(1), None) => null.clone(),
+            (Some(5), None) => decode_block(&empty, inner, &format!("{path}."), blocks)?,
+            (Some(1 | 5), Some(v)) => one(v)?,
+            (Some(2 | 3), None) => serde_json::json!([]),
+            (Some(2 | 3), Some(serde_json::Value::Array(vs))) => {
+                serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
+            }
+            (Some(2 | 3), Some(v)) => serde_json::Value::Array(vec![one(v)?]),
+            (Some(4), None) => empty.clone(),
+            (Some(4), Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
+                m.iter()
+                    .map(|(k, v)| Ok((k.clone(), one(v)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            (Some(4), Some(v)) => one(v)?,
+            // OpenTofu leaves a block of unknown nesting out of the decoder spec.
+            _ => continue,
+        };
+        out.insert(name.to_string(), value);
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// One attribute, as hcldec's `AttrSpec` decodes it: the value converted to `ty`. With
+/// `blocks_ok`, blocks written for a list or set of objects are its elements (blocktoattr).
+fn decode_attribute(
+    raw: &serde_json::Value,
+    ty: &crate::cty::Type,
+    path: &str,
+    blocks: Option<&HashSet<String>>,
+    blocks_ok: bool,
+) -> Result<serde_json::Value> {
+    use crate::cty::Type;
+    let element = match ty {
+        Type::List(e) | Type::Set(e) if blocks_ok => match &**e {
+            Type::Object(o) => Some(o),
+            _ => None,
+        },
+        _ => None,
+    };
+    let as_blocks = match blocks {
+        Some(b) => b.contains(path),
+        None => match raw {
+            serde_json::Value::Object(_) => true,
+            serde_json::Value::Array(vs) => !vs.is_empty() && vs.iter().all(|v| v.is_object()),
+            _ => false,
+        },
+    };
+    let filled;
+    let raw = match element {
+        Some(o) if as_blocks => {
+            filled = blocks_as_elements(raw, o, path, blocks)?;
+            &filled
+        }
+        _ => raw,
+    };
+    let value = crate::cty::json::from_oxid_json(raw, &Type::Dynamic)?;
+    let value = crate::cty::convert(&value, ty)
+        .map_err(|e| anyhow::anyhow!("Inappropriate value for attribute \"{path}\": {e}."))?;
+    Ok(crate::cty::json::to_oxid_json(&value, &ty.without_optional_attrs_deep())?.0)
+}
+
+/// Blocks written for an attribute of a list or set of `element` objects, as the list of
+/// objects blocktoattr makes of them: each block's attributes decoded, unset ones null.
+fn blocks_as_elements(
+    raw: &serde_json::Value,
+    element: &crate::cty::ObjectType,
+    path: &str,
+    blocks: Option<&HashSet<String>>,
+) -> Result<serde_json::Value> {
+    let one = |v: &serde_json::Value| -> Result<serde_json::Value> {
+        let Some(m) = v.as_object() else {
+            return Ok(v.clone());
+        };
+        if let Some(k) = m.keys().find(|k| !element.attrs.contains_key(*k)) {
+            anyhow::bail!(
+                "Unsupported argument: An argument named \"{path}.{k}\" is not expected here."
+            );
+        }
+        let null = serde_json::Value::Null;
+        element
+            .attrs
+            .iter()
+            .map(|(k, t)| {
+                let raw = m.get(k).unwrap_or(&null);
+                Ok((
+                    k.clone(),
+                    decode_attribute(raw, t, &format!("{path}.{k}"), blocks, true)?,
+                ))
+            })
+            .collect::<Result<_>>()
+            .map(serde_json::Value::Object)
+    };
+    Ok(match raw {
+        serde_json::Value::Array(vs) => {
+            serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
+        }
+        v @ serde_json::Value::Object(_) => serde_json::Value::Array(vec![one(v)?]),
+        v => v.clone(),
+    })
 }
 
 /// The nodes `targets` name (by address or base address) and everything reachable from them in
@@ -4076,9 +4122,10 @@ fn destroy_executor(
                     .with_context(|| format!("{}: invalid configuration", address))?,
             );
 
-            // Build full config with all schema attributes for msgpack encoding
+            // The configuration decoded against the schema
             let config_json = match schema {
-                Some(ref schema) => build_full_resource_config(&user_config, schema),
+                Some(ref schema) => decode_config(&user_config, schema, written_blocks(config))
+                    .with_context(|| format!("{address}: invalid configuration"))?,
                 None => user_config,
             };
 

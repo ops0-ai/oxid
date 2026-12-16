@@ -551,6 +551,36 @@ that does not conform to the schema type is an error naming the attribute. Strin
 normalized to NFC as cty's `StringVal` does, which `rmpv_to_json` does not do today; the same
 holds for strings read from state JSON.
 
+### 6.2a As built in step 2
+
+- `ProviderSchema::{resource_type, data_source_type, provider_type}` give the implied types,
+  computed once and cached beside the JSON memos. No provider_meta type is kept: oxid always
+  sends provider_meta null (`build_provider_meta` returned `Null`), and a null is msgpack nil
+  whatever its type, so it is written as nil directly.
+- The codec is `to_msgpack` = `from_oxid_json(&json, &ty)` then `cty::msgpack::encode`, and
+  `from_msgpack` = `cty::msgpack::decode` (or `cty::json::decode` for a JSON-only
+  `DynamicValue`) then `to_oxid_json`. Every RPC needs the schema type; a type the schema does
+  not have is an error. Errors from both are masked with `RUN_SECRETS`, as provider errors are.
+  `encode_json_msgpack`/`decode_msgpack_json` take the type. `rmp-serde` is no longer used and
+  was removed.
+- `decode_config(&Json, &schema, Option<&HashSet<String>>) -> Result<Json>` (in `engine.rs`)
+  returns oxid's JSON, since the engine still holds JSON. `None` (no `block_paths`) is chosen
+  by `written_blocks` for a `.tf.json` or YAML resource and for provider blocks, whose
+  `ProviderConfig` keeps no `block_paths`. A nested attribute converts to its spec type
+  (`configschema.Object.specType`: optional and computed attributes optional), so its required
+  attributes are required; blocktoattr does not apply to it. A blocktoattr block's argument the
+  element type lacks is "Unsupported argument". An unset group block is decoded as an empty
+  block (hcldec's `DefaultSpec` with `EmptyValue`). An attribute in a nested block is named by
+  its dotted path (`rule.port`) where OpenTofu names it alone and shows the source range, which
+  oxid does not have. hcldec's "Missing required argument" and block `min_items`/`max_items`
+  are not checked here: the provider reports them, as before. Keys the schema lacks are left
+  out (plan refuses them first, `check_config_against_schema`).
+- `build_full_resource_config` keeps only padding (no conversions): stored and upgraded states
+  come from providers, and `from_oxid_json` does the scalar conversions a stored state may need.
+- A value of a `Dynamic` attribute crosses the JSON boundary as plain JSON, so it is re-read
+  with its JSON's implied type: a list or map a provider returned there is sent back on the
+  next RPC as a tuple or object. Step 3 removes this when `resource_states` is typed.
+
 ### 6.3 Marks on provider values
 
 Planned, applied, refreshed and read values come back unmarked. As OpenTofu does, the engine

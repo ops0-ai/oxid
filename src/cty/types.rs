@@ -248,7 +248,7 @@ impl Type {
                 .and_then(Json::as_str)
                 .context("attribute without a name")?;
             let ty = match a.get("nested_type").filter(|n| !n.is_null()) {
-                Some(n) => nested_attribute_type(n)?,
+                Some(n) => nested_attribute_type(n, false)?,
                 None => Type::from_json(a.get("type").unwrap_or(&Json::Null))
                     .with_context(|| format!("attribute \"{name}\""))?,
             };
@@ -284,11 +284,34 @@ impl Type {
 }
 
 /// The type of a nested attribute (`{"nesting", "attributes"}`): an object of its attributes,
-/// or a list, set or map of one (OpenTofu's `configschema.Object.ImpliedType`).
-fn nested_attribute_type(nested: &Json) -> Result<Type> {
-    let object = Type::implied_by_block(&serde_json::json!({
-        "attributes": nested.get("attributes").cloned().unwrap_or_default(),
-    }))?;
+/// or a list, set or map of one (OpenTofu's `configschema.Object.ImpliedType`). With `spec`,
+/// the type its configuration converts to (`specType`): each optional or computed attribute
+/// is optional, at every depth.
+pub fn nested_attribute_type(nested: &Json, spec: bool) -> Result<Type> {
+    let mut attrs = BTreeMap::new();
+    let mut optional = BTreeSet::new();
+    for a in nested
+        .get("attributes")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = a
+            .get("name")
+            .and_then(Json::as_str)
+            .context("attribute without a name")?;
+        let ty = match a.get("nested_type").filter(|n| !n.is_null()) {
+            Some(n) => nested_attribute_type(n, spec)?,
+            None => Type::from_json(a.get("type").unwrap_or(&Json::Null))
+                .with_context(|| format!("attribute \"{name}\""))?,
+        };
+        let flag = |k: &str| a.get(k).and_then(Json::as_bool).unwrap_or(false);
+        if spec && (flag("optional") || flag("computed")) {
+            optional.insert(name.to_string());
+        }
+        attrs.insert(name.to_string(), ty);
+    }
+    let object = Type::object_with_optional(attrs, optional);
     Ok(match nested.get("nesting").and_then(Json::as_i64) {
         Some(1) => object,
         Some(2) => Type::list(object),

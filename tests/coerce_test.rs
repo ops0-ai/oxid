@@ -1,259 +1,301 @@
-use oxid::executor::engine::{coerce_value_to_cty_type, populate_object_from_cty};
-use serde_json::json;
+//! Configuration values converted to the provider schema's types, as OpenTofu decodes a block
+//! (`decode_config`): cty's conversions, and its errors where cty refuses.
 
-// ─── Scalar coercion: "string" ───────────────────────────────────────────────
+use std::collections::HashSet;
+
+use oxid::executor::engine::decode_config;
+use serde_json::{json, Value};
+
+/// `value` given for an attribute `x` of type `ty`; `blocks` names the keys written as blocks
+/// (`None`: .tf.json or YAML).
+fn decode(value: Value, ty: Value, blocks: Option<&HashSet<String>>) -> Result<Value, String> {
+    let schema = json!({"block": {"attributes": [{"name": "x", "type": ty, "optional": true}]}});
+    decode_config(&json!({ "x": value }), &schema, blocks)
+        .map(|v| v["x"].clone())
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// As written with attribute syntax in a .tf file.
+fn ok(value: Value, ty: Value) -> Value {
+    decode(value, ty, Some(&HashSet::new())).unwrap()
+}
+
+fn err(value: Value, ty: Value) -> String {
+    decode(value, ty, Some(&HashSet::new())).unwrap_err()
+}
+
+fn inappropriate(msg: &str) -> String {
+    format!("Inappropriate value for attribute \"x\": {msg}.")
+}
+
+// ─── Primitives ──────────────────────────────────────────────────────────────
 
 #[test]
-fn test_coerce_integer_to_string() {
-    let result = coerce_value_to_cty_type(json!(8497), &json!("string"));
-    assert_eq!(result, json!("8497"));
+fn test_decode_numbers_and_bools_to_string() {
+    assert_eq!(ok(json!(8497), json!("string")), json!("8497"));
+    assert_eq!(ok(json!(2.75), json!("string")), json!("2.75"));
+    assert_eq!(ok(json!(true), json!("string")), json!("true"));
+    assert_eq!(ok(json!(false), json!("string")), json!("false"));
+    assert_eq!(ok(json!("hello"), json!("string")), json!("hello"));
 }
 
 #[test]
-fn test_coerce_float_to_string() {
-    let result = coerce_value_to_cty_type(json!(2.75), &json!("string"));
-    assert_eq!(result, json!("2.75"));
+fn test_decode_strings_to_number() {
+    assert_eq!(ok(json!("8497"), json!("number")), json!(8497));
+    assert_eq!(ok(json!("2.75"), json!("number")), json!(2.75));
+    assert_eq!(ok(json!(42), json!("number")), json!(42));
 }
 
 #[test]
-fn test_coerce_bool_true_to_string() {
-    let result = coerce_value_to_cty_type(json!(true), &json!("string"));
-    assert_eq!(result, json!("true"));
+fn test_decode_string_to_number_keeps_every_digit() {
+    // Too many digits for a JSON (f64) number: kept as its text, which the codec sends exactly
+    assert_eq!(
+        ok(json!("123456789012345678901234567890"), json!("number")),
+        json!("123456789012345678901234567890")
+    );
 }
 
 #[test]
-fn test_coerce_bool_false_to_string() {
-    let result = coerce_value_to_cty_type(json!(false), &json!("string"));
-    assert_eq!(result, json!("false"));
+fn test_decode_unparseable_string_to_number_is_an_error() {
+    assert_eq!(
+        err(json!("not_a_number"), json!("number")),
+        inappropriate("a number is required")
+    );
 }
 
 #[test]
-fn test_coerce_string_to_string_noop() {
-    let result = coerce_value_to_cty_type(json!("hello"), &json!("string"));
-    assert_eq!(result, json!("hello"));
-}
-
-// ─── Scalar coercion: "number" ───────────────────────────────────────────────
-
-#[test]
-fn test_coerce_string_integer_to_number() {
-    let result = coerce_value_to_cty_type(json!("8497"), &json!("number"));
-    assert_eq!(result, json!(8497));
+fn test_decode_bool_to_number_is_an_error() {
+    // Before, true became 1: cty has no such conversion
+    assert_eq!(
+        err(json!(true), json!("number")),
+        inappropriate("number required, but have bool")
+    );
 }
 
 #[test]
-fn test_coerce_string_float_to_number() {
-    let result = coerce_value_to_cty_type(json!("2.75"), &json!("number"));
-    assert_eq!(result, json!(2.75));
+fn test_decode_strings_to_bool() {
+    assert_eq!(ok(json!("true"), json!("bool")), json!(true));
+    assert_eq!(ok(json!("false"), json!("bool")), json!(false));
+    assert_eq!(ok(json!("1"), json!("bool")), json!(true));
+    assert_eq!(ok(json!("0"), json!("bool")), json!(false));
+    assert_eq!(ok(json!(true), json!("bool")), json!(true));
+    assert_eq!(
+        err(json!("yes"), json!("bool")),
+        inappropriate("a bool is required")
+    );
 }
 
 #[test]
-fn test_coerce_unparseable_string_to_number_unchanged() {
-    let result = coerce_value_to_cty_type(json!("not_a_number"), &json!("number"));
-    assert_eq!(result, json!("not_a_number"));
+fn test_decode_number_to_bool_is_an_error() {
+    // Before, 1 became true and 0 false
+    assert_eq!(
+        err(json!(1), json!("bool")),
+        inappropriate("bool required, but have number")
+    );
+    assert_eq!(
+        err(json!(0), json!("bool")),
+        inappropriate("bool required, but have number")
+    );
 }
 
 #[test]
-fn test_coerce_number_to_number_noop() {
-    let result = coerce_value_to_cty_type(json!(42), &json!("number"));
-    assert_eq!(result, json!(42));
+fn test_decode_null_stays_null() {
+    assert_eq!(ok(json!(null), json!("string")), json!(null));
+    assert_eq!(ok(json!(null), json!(["map", "string"])), json!(null));
+}
+
+// ─── Collections ─────────────────────────────────────────────────────────────
+
+#[test]
+fn test_decode_map_elements() {
+    let ms = json!(["map", "string"]);
+    assert_eq!(
+        ok(json!({"port": 8497, "name": "web"}), ms.clone()),
+        json!({"port": "8497", "name": "web"})
+    );
+    assert_eq!(
+        ok(json!({"enabled": true, "name": "test"}), ms.clone()),
+        json!({"enabled": "true", "name": "test"})
+    );
+    assert_eq!(ok(json!({}), ms), json!({}));
+    assert_eq!(
+        ok(
+            json!({"port": "8080", "count": 3}),
+            json!(["map", "number"])
+        ),
+        json!({"port": 8080, "count": 3})
+    );
 }
 
 #[test]
-fn test_coerce_bool_true_to_number() {
-    let result = coerce_value_to_cty_type(json!(true), &json!("number"));
-    assert_eq!(result, json!(1));
+fn test_decode_map_of_list_for_map_of_string_is_an_error() {
+    // `triggers = {x = ["a", "b"]}` reached the provider and failed there with
+    // "msgpack: invalid code=92 decoding string/bytes length"
+    assert_eq!(
+        err(json!({"x": ["a", "b"]}), json!(["map", "string"])),
+        inappropriate("element \"x\": string required, but have tuple")
+    );
 }
 
 #[test]
-fn test_coerce_bool_false_to_number() {
-    let result = coerce_value_to_cty_type(json!(false), &json!("number"));
-    assert_eq!(result, json!(0));
-}
-
-// ─── Scalar coercion: "bool" ─────────────────────────────────────────────────
-
-#[test]
-fn test_coerce_string_true_to_bool() {
-    let result = coerce_value_to_cty_type(json!("true"), &json!("bool"));
-    assert_eq!(result, json!(true));
-}
-
-#[test]
-fn test_coerce_string_false_to_bool() {
-    let result = coerce_value_to_cty_type(json!("false"), &json!("bool"));
-    assert_eq!(result, json!(false));
+fn test_decode_list_and_set_elements() {
+    assert_eq!(
+        ok(json!([1, 2, 3]), json!(["list", "string"])),
+        json!(["1", "2", "3"])
+    );
+    assert_eq!(
+        ok(json!(["1", "2", "3"]), json!(["list", "number"])),
+        json!([1, 2, 3])
+    );
+    // A set is a set: cty's order, no duplicates
+    assert_eq!(
+        ok(json!([true, 42, "42"]), json!(["set", "string"])),
+        json!(["42", "true"])
+    );
 }
 
 #[test]
-fn test_coerce_string_one_to_bool() {
-    let result = coerce_value_to_cty_type(json!("1"), &json!("bool"));
-    assert_eq!(result, json!(true));
+fn test_decode_nested_collections() {
+    assert_eq!(
+        ok(
+            json!([{"port": 8080}, {"port": 9090}]),
+            json!(["list", ["map", "string"]])
+        ),
+        json!([{"port": "8080"}, {"port": "9090"}])
+    );
 }
 
 #[test]
-fn test_coerce_string_zero_to_bool() {
-    let result = coerce_value_to_cty_type(json!("0"), &json!("bool"));
-    assert_eq!(result, json!(false));
+fn test_decode_scalar_for_list_is_an_error() {
+    // Before, 42 passed as "42"
+    assert_eq!(
+        err(json!(42), json!(["list", "string"])),
+        inappropriate("list of string required, but have number")
+    );
 }
 
 #[test]
-fn test_coerce_nonzero_number_to_bool_true() {
-    let result = coerce_value_to_cty_type(json!(1), &json!("bool"));
-    assert_eq!(result, json!(true));
+fn test_decode_dynamic_keeps_the_value() {
+    assert_eq!(ok(json!(42), json!("dynamic")), json!(42));
+    assert_eq!(ok(json!({"a": [1]}), json!("dynamic")), json!({"a": [1]}));
+}
+
+// ─── Objects ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_decode_object_attributes() {
+    let ty = json!(["object", {"name": "string", "port": "number"}]);
+    assert_eq!(
+        ok(json!({"name": "web", "port": "8080"}), ty),
+        json!({"name": "web", "port": 8080})
+    );
 }
 
 #[test]
-fn test_coerce_zero_to_bool_false() {
-    let result = coerce_value_to_cty_type(json!(0), &json!("bool"));
-    assert_eq!(result, json!(false));
+fn test_decode_object_missing_attribute_is_an_error() {
+    // Before, missing attributes became null
+    let ty = json!(["object", {"name": "string", "port": "number", "enabled": "bool"}]);
+    assert_eq!(
+        err(json!({"name": 42, "port": "8080"}), ty),
+        inappropriate("attribute \"enabled\" is required")
+    );
+}
+
+// ─── Blocks written for a list of objects (blocktoattr) ──────────────────────
+
+#[test]
+fn test_decode_block_for_list_of_objects() {
+    let ty = json!(["list", ["object", {"a": "string", "b": "number"}]]);
+    let blocks: HashSet<String> = ["x".to_string()].into();
+    // One block: a list of one, its unset attributes null
+    assert_eq!(
+        decode(json!({"a": "x"}), ty.clone(), Some(&blocks)).unwrap(),
+        json!([{"a": "x", "b": null}])
+    );
+    // Repeated blocks
+    assert_eq!(
+        decode(json!([{"a": "x"}, {"b": "2"}]), ty.clone(), Some(&blocks)).unwrap(),
+        json!([{"a": "x", "b": null}, {"a": null, "b": 2}])
+    );
+    // An attribute the element type does not have
+    assert_eq!(
+        decode(json!({"c": 1}), ty.clone(), Some(&blocks)).unwrap_err(),
+        "Unsupported argument: An argument named \"x.c\" is not expected here."
+    );
+    // Attribute syntax gets no such help, as in OpenTofu
+    assert_eq!(
+        err(json!({"a": "x"}), ty.clone()),
+        inappropriate("list of object required")
+    );
+    assert_eq!(
+        err(json!([{"a": "x"}]), ty.clone()),
+        inappropriate("element 0: attribute \"b\" is required")
+    );
+    // .tf.json and YAML do not tell blocks from attributes: objects are taken as blocks
+    assert_eq!(
+        decode(json!({"a": "x"}), ty, None).unwrap(),
+        json!([{"a": "x", "b": null}])
+    );
+}
+
+// ─── Nested blocks ───────────────────────────────────────────────────────────
+
+#[test]
+fn test_decode_nested_blocks_by_nesting_mode() {
+    let inner = json!({"attributes": [{"name": "v", "type": "number", "optional": true}]});
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "single", "nesting": 1, "block": inner},
+        {"type_name": "list", "nesting": 2, "block": inner},
+        {"type_name": "set", "nesting": 3, "block": inner},
+        {"type_name": "map", "nesting": 4, "block": inner},
+        {"type_name": "group", "nesting": 5, "block": inner}
+    ]}});
+    let blocks = HashSet::new();
+    assert_eq!(
+        decode_config(&json!({}), &schema, Some(&blocks)).unwrap(),
+        json!({"single": null, "list": [], "set": [], "map": {}, "group": {"v": null}})
+    );
+    let config = json!({
+        "single": {"v": "1"}, "list": {"v": 2}, "set": [{"v": 3}, {}],
+        "map": {"k": {"v": 4}}, "group": {"v": 5}
+    });
+    assert_eq!(
+        decode_config(&config, &schema, Some(&blocks)).unwrap(),
+        json!({
+            "single": {"v": 1}, "list": [{"v": 2}], "set": [{"v": 3}, {"v": null}],
+            "map": {"k": {"v": 4}}, "group": {"v": 5}
+        })
+    );
+    let bad = json!({"list": {"v": true}});
+    assert_eq!(
+        format!(
+            "{:#}",
+            decode_config(&bad, &schema, Some(&blocks)).unwrap_err()
+        ),
+        "Inappropriate value for attribute \"list.v\": number required, but have bool."
+    );
 }
 
 #[test]
-fn test_coerce_bool_to_bool_noop() {
-    let result = coerce_value_to_cty_type(json!(true), &json!("bool"));
-    assert_eq!(result, json!(true));
-}
-
-// ─── Null passthrough ────────────────────────────────────────────────────────
-
-#[test]
-fn test_coerce_null_stays_null_for_string() {
-    let result = coerce_value_to_cty_type(json!(null), &json!("string"));
-    assert_eq!(result, json!(null));
-}
-
-#[test]
-fn test_coerce_null_stays_null_for_map() {
-    let result = coerce_value_to_cty_type(json!(null), &json!(["map", "string"]));
-    assert_eq!(result, json!(null));
-}
-
-// ─── Map coercion: ["map", "string"] ─────────────────────────────────────────
-
-#[test]
-fn test_coerce_map_string_coerces_integer_values() {
-    let cty = json!(["map", "string"]);
-    let value = json!({"port": 8497, "name": "web"});
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!({"port": "8497", "name": "web"}));
+fn test_decode_value_for_a_block_is_an_error() {
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "rule", "nesting": 2, "block": {}}
+    ]}});
+    let e = decode_config(&json!({"rule": "x"}), &schema, None).unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "Unsupported argument: An argument named \"rule\" is not expected here. \
+         Did you mean to define a block of type \"rule\"?"
+    );
 }
 
 #[test]
-fn test_coerce_map_string_coerces_bool_values() {
-    let cty = json!(["map", "string"]);
-    let value = json!({"enabled": true, "name": "test"});
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!({"enabled": "true", "name": "test"}));
-}
-
-#[test]
-fn test_coerce_map_number_coerces_string_values() {
-    let cty = json!(["map", "number"]);
-    let value = json!({"port": "8080", "count": 3});
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!({"port": 8080, "count": 3}));
-}
-
-#[test]
-fn test_coerce_empty_map_unchanged() {
-    let cty = json!(["map", "string"]);
-    let result = coerce_value_to_cty_type(json!({}), &cty);
-    assert_eq!(result, json!({}));
-}
-
-// ─── List/set coercion ───────────────────────────────────────────────────────
-
-#[test]
-fn test_coerce_list_string_coerces_integer_elements() {
-    let cty = json!(["list", "string"]);
-    let value = json!([1, 2, 3]);
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!(["1", "2", "3"]));
-}
-
-#[test]
-fn test_coerce_set_string_coerces_mixed_elements() {
-    let cty = json!(["set", "string"]);
-    let value = json!([true, 42]);
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!(["true", "42"]));
-}
-
-#[test]
-fn test_coerce_list_number_coerces_string_elements() {
-    let cty = json!(["list", "number"]);
-    let value = json!(["1", "2", "3"]);
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!([1, 2, 3]));
-}
-
-// ─── Nested collection coercion ──────────────────────────────────────────────
-
-#[test]
-fn test_coerce_list_of_map_string_deep_coercion() {
-    let cty = json!(["list", ["map", "string"]]);
-    let value = json!([{"port": 8080}, {"port": 9090}]);
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!([{"port": "8080"}, {"port": "9090"}]));
-}
-
-// ─── Object coercion with per-attribute types ────────────────────────────────
-
-#[test]
-fn test_coerce_object_coerces_attribute_types() {
-    let cty = json!(["object", {"name": "string", "port": "number"}]);
-    let value = json!({"name": "web", "port": "8080"});
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!({"name": "web", "port": 8080}));
-}
-
-#[test]
-fn test_coerce_object_populates_missing_and_coerces() {
-    let cty = json!(["object", {"name": "string", "port": "number", "enabled": "bool"}]);
-    let value = json!({"name": 42, "port": "8080"});
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!({"name": "42", "port": 8080, "enabled": null}));
-}
-
-#[test]
-fn test_populate_object_from_cty_coerces_values() {
-    let cty = json!(["object", {"id": "string", "count": "number"}]);
-    let value = json!({"id": 123, "count": "5"});
-    let result = populate_object_from_cty(value, &cty);
-    assert_eq!(result, json!({"id": "123", "count": 5}));
-}
-
-// ─── Regression: existing structural behavior ────────────────────────────────
-
-#[test]
-fn test_coerce_single_object_wrapped_in_list() {
-    let cty = json!(["list", ["object", {"name": "string"}]]);
-    let value = json!({"name": "test"});
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!([{"name": "test"}]));
-}
-
-#[test]
-fn test_coerce_list_of_objects_populates_missing() {
-    let cty = json!(["list", ["object", {"a": "string", "b": "number"}]]);
-    let value = json!([{"a": "x"}]);
-    let result = coerce_value_to_cty_type(value, &cty);
-    assert_eq!(result, json!([{"a": "x", "b": null}]));
-}
-
-#[test]
-fn test_coerce_dynamic_type_passthrough() {
-    let result = coerce_value_to_cty_type(json!(42), &json!("dynamic"));
-    assert_eq!(result, json!(42));
-}
-
-// ─── Scalar in list/set context (non-array, non-object) ──────────────────────
-
-#[test]
-fn test_coerce_scalar_in_list_string_context() {
-    // A bare integer in a ["list", "string"] context should be coerced to string
-    let cty = json!(["list", "string"]);
-    let result = coerce_value_to_cty_type(json!(42), &cty);
-    assert_eq!(result, json!("42"));
+fn test_decode_errors_mask_run_secrets() {
+    oxid::executor::eval::note_run_secrets(&["s3cr3t-key-for-coerce-test".to_string()]);
+    let e = err(
+        json!({"s3cr3t-key-for-coerce-test": ["a"]}),
+        json!(["map", "string"]),
+    );
+    assert!(!e.contains("s3cr3t-key-for-coerce-test"), "{e}");
+    assert!(e.contains("(sensitive value)"), "{e}");
 }

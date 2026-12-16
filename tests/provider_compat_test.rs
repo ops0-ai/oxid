@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use oxid::dag::resource_graph::{build_resource_dag, resolve_provider_source};
 use oxid::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus, WalkMode};
-use oxid::executor::engine::{build_full_resource_config, build_provider_map, proposed_state};
+use oxid::executor::engine::{
+    build_full_resource_config, build_provider_map, decode_config, proposed_state,
+};
 use oxid::executor::objchange::{normalize_blocks, proposed_new};
 use oxid::hcl::parser::parse_hcl;
 use oxid::provider::cache::ProviderCache;
@@ -117,13 +119,112 @@ fn config_values_convert_to_schema_primitive_types() {
         "ports": [80, 443]
     });
     assert_eq!(
-        build_full_resource_config(&cfg, &schema),
+        decode_config(&cfg, &schema, None).unwrap(),
         json!({
             "skip_metadata_api_check": "true",
             "max_retries": 5,
             "insecure": false,
             "ports": ["80", "443"]
         })
+    );
+}
+
+// ─── Provider codec ────────────────────────────────────────────────────────
+
+fn object(attrs: &[(&str, oxid::cty::Type)]) -> oxid::cty::Type {
+    oxid::cty::Type::object(
+        attrs
+            .iter()
+            .map(|(k, t)| (k.to_string(), t.clone()))
+            .collect(),
+    )
+}
+
+fn msgpack(v: rmpv::Value) -> Vec<u8> {
+    let mut buf = Vec::new();
+    rmpv::encode::write_value(&mut buf, &v).unwrap();
+    buf
+}
+
+#[test]
+fn values_that_do_not_fit_the_schema_are_encoding_errors() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::encode_json_msgpack;
+    // Before, such a value was sent as empty msgpack, or as it was
+    let ty = object(&[("n", Type::Number)]);
+    let e = encode_json_msgpack(&json!({"n": true}), &ty).unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "encoding the value for the provider failed: .n: number is required"
+    );
+    let e = encode_json_msgpack(&json!({"n": 1, "x": 2}), &ty).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("unsupported attribute \"x\""),
+        "{e:#}"
+    );
+}
+
+#[test]
+fn provider_numbers_keep_every_digit_through_oxid() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::{decode_msgpack_json, encode_json_msgpack};
+    let ty = object(&[
+        ("big", Type::Number),
+        ("f", Type::Number),
+        ("u", Type::Number),
+    ]);
+    let bytes = msgpack(rmpv::Value::Map(vec![
+        ("big".into(), "123456789012345678901234567890.5".into()),
+        ("f".into(), rmpv::Value::F64(0.1)),
+        ("u".into(), u64::MAX.into()),
+    ]));
+    let json = decode_msgpack_json(&bytes, &ty).unwrap();
+    // A number JSON cannot hold is kept as its text
+    assert_eq!(
+        json,
+        json!({"big": "123456789012345678901234567890.5", "f": 0.1, "u": u64::MAX})
+    );
+    // ... and sent back as the same number
+    let back = encode_json_msgpack(&json, &ty).unwrap();
+    assert_eq!(decode_msgpack_json(&back, &ty).unwrap(), json);
+    let raw = rmpv::decode::read_value(&mut &back[..]).unwrap();
+    assert_eq!(
+        raw.as_map().unwrap()[0].1.as_str(),
+        Some("123456789012345678901234567890.5")
+    );
+}
+
+#[test]
+fn dynamic_attributes_are_sent_in_cty_dynamic_form() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::{decode_msgpack_json, encode_json_msgpack};
+    let ty = object(&[("body", Type::Dynamic)]);
+    let v = json!({"body": {"a": [1, "x"]}});
+    let bytes = encode_json_msgpack(&v, &ty).unwrap();
+    let raw = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+    let body = &raw.as_map().unwrap()[0].1;
+    let pair = body.as_array().expect("[type, value]");
+    assert_eq!(
+        pair[0].as_slice(),
+        Some(br#"["object",{"a":["tuple",["number","string"]]}]"#.as_slice())
+    );
+    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), v);
+    // A null stays a plain nil
+    let null = encode_json_msgpack(&json!({"body": null}), &ty).unwrap();
+    assert_eq!(
+        null,
+        msgpack(rmpv::Value::Map(vec![("body".into(), rmpv::Value::Nil)]))
+    );
+}
+
+#[test]
+fn provider_strings_are_normalized_to_nfc() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::decode_msgpack_json;
+    let bytes = msgpack(rmpv::Value::Map(vec![("s".into(), "e\u{301}".into())]));
+    assert_eq!(
+        decode_msgpack_json(&bytes, &object(&[("s", Type::String)])).unwrap(),
+        json!({"s": "\u{e9}"})
     );
 }
 

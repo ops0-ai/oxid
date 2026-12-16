@@ -696,22 +696,50 @@ fn unknown_helpers_and_msgpack_codec() {
     let v = json!({"a": UNKNOWN_SENTINEL, "b": [1, "x"], "c": null});
     assert!(contains_unknown(&v) && !is_unknown(&v) && is_unknown(&unknown()));
 
-    let bytes = oxid::provider::protocol::encode_json_msgpack(&v).unwrap();
+    use oxid::cty::Type;
+    use oxid::provider::protocol::{decode_msgpack_json, encode_json_msgpack};
+    let ty = Type::object(
+        [
+            ("a".to_string(), Type::String),
+            (
+                "b".to_string(),
+                Type::tuple(vec![Type::Number, Type::String]),
+            ),
+            ("c".to_string(), Type::String),
+        ]
+        .into(),
+    );
+    let bytes = encode_json_msgpack(&v, &ty).unwrap();
     // cty unknown: fixext1 (0xd4), ext type 0, one data byte
     assert!(
         bytes.windows(3).any(|w| w == [0xd4, 0x00, 0x00]),
         "{:?}",
         bytes
     );
-    let back = oxid::provider::protocol::decode_msgpack_json(&bytes).unwrap();
+    let back = decode_msgpack_json(&bytes, &ty).unwrap();
     assert_eq!(back, v, "unknown survives the round trip; null stays null");
 
-    // Values without unknowns encode exactly as before
+    // Values without unknowns: keys in order, integers as integers, floats as float64
     let plain = json!({"n": 1, "s": "x", "f": 1.5});
-    assert_eq!(
-        oxid::provider::protocol::encode_json_msgpack(&plain).unwrap(),
-        rmp_serde::to_vec_named(&plain).unwrap()
+    let ty = Type::object(
+        [
+            ("n".to_string(), Type::Number),
+            ("s".to_string(), Type::String),
+            ("f".to_string(), Type::Number),
+        ]
+        .into(),
     );
+    let mut want = Vec::new();
+    rmpv::encode::write_value(
+        &mut want,
+        &rmpv::Value::Map(vec![
+            ("f".into(), rmpv::Value::F64(1.5)),
+            ("n".into(), 1.into()),
+            ("s".into(), "x".into()),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(encode_json_msgpack(&plain, &ty).unwrap(), want);
 }
 
 #[test]

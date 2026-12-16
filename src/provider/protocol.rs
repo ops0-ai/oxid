@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 use super::tfplugin5::provider_client::ProviderClient as V5Client;
 use super::tfplugin6::provider_client::ProviderClient as V6Client;
 use super::ProtocolVersion;
+use crate::cty::Type;
 
 /// The go-plugin handshake magic cookie.
 const MAGIC_COOKIE_KEY: &str = "TF_PLUGIN_MAGIC_COOKIE";
@@ -136,6 +137,8 @@ pub struct ProviderSchema {
     provider_meta: Option<serde_json::Value>,
     resources: SchemaMemo,
     data_sources: SchemaMemo,
+    /// Implied cty types, by `resource.<type>`, `data.<type>` and `provider`.
+    types: std::sync::Mutex<std::collections::HashMap<String, Type>>,
 }
 
 enum RawSchema {
@@ -175,6 +178,7 @@ impl ProviderSchema {
             provider_meta,
             resources: Default::default(),
             data_sources: Default::default(),
+            types: Default::default(),
         })
     }
 
@@ -238,6 +242,54 @@ impl ProviderSchema {
             RawSchema::V5(r) => r.data_source_schemas.get(type_name).map(schema_to_json_v5),
             RawSchema::V6(r) => r.data_source_schemas.get(type_name).map(schema_to_json_v6),
         })
+    }
+
+    /// The type of a resource's objects: its block's implied type (OpenTofu's
+    /// `Block.ImpliedType`), computed once per type.
+    pub fn resource_type(&self, type_name: &str) -> Result<Type> {
+        self.implied(format!("resource.{type_name}"), || self.resource(type_name))?
+            .with_context(|| format!("the provider has no resource type {type_name}"))
+    }
+
+    /// The type of a data source's objects, as [`ProviderSchema::resource_type`].
+    pub fn data_source_type(&self, type_name: &str) -> Result<Type> {
+        self.implied(format!("data.{type_name}"), || self.data_source(type_name))?
+            .with_context(|| format!("the provider has no data source {type_name}"))
+    }
+
+    /// The type of the provider's configuration; an empty object without a config schema.
+    pub fn provider_type(&self) -> Result<Type> {
+        let schema = || {
+            let provider = self.summary.get("provider").filter(|p| !p.is_null());
+            provider.cloned().map(std::sync::Arc::new)
+        };
+        Ok(self
+            .implied("provider".into(), schema)?
+            .unwrap_or_else(|| Type::object(Default::default())))
+    }
+
+    fn implied(
+        &self,
+        key: String,
+        schema: impl FnOnce() -> Option<std::sync::Arc<serde_json::Value>>,
+    ) -> Result<Option<Type>> {
+        let lock = || {
+            self.types
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if let Some(t) = lock().get(&key) {
+            return Ok(Some(t.clone()));
+        }
+        let Some(schema) = schema() else {
+            return Ok(None);
+        };
+        let ty = match schema.get("block").filter(|b| !b.is_null()) {
+            Some(block) => Type::implied_by_block(block)
+                .with_context(|| format!("invalid provider schema for {key}"))?,
+            None => Type::object(Default::default()),
+        };
+        Ok(Some(lock().entry(key).or_insert(ty).clone()))
     }
 }
 
@@ -606,11 +658,12 @@ impl ProviderConnection {
     ) -> Result<()> {
         info!("Sending Configure RPC...");
         let timeout_dur = std::time::Duration::from_secs(30);
+        let config_msgpack = to_msgpack(config, &self.schema()?.provider_type()?, "configuration")
+            .context("provider configuration")?;
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 let client = self.v5_client.as_mut().context("No v5 client")?;
-                let config_msgpack = json_to_msgpack(config)?;
                 let request = super::tfplugin5::configure::Request {
                     terraform_version: terraform_version.to_string(),
                     config: Some(super::tfplugin5::DynamicValue {
@@ -627,7 +680,6 @@ impl ProviderConnection {
             }
             ProtocolVersion::V6 => {
                 let client = self.v6_client.as_mut().context("No v6 client")?;
-                let config_msgpack = json_to_msgpack(config)?;
                 let request = super::tfplugin6::configure_provider::Request {
                     terraform_version: terraform_version.to_string(),
                     config: Some(super::tfplugin6::DynamicValue {
@@ -665,23 +717,27 @@ impl ProviderConnection {
 
         let timeout_dur = std::time::Duration::from_secs(30);
 
-        // Build provider_meta from schema (populate all attrs as null)
-        let provider_meta_val = self.build_provider_meta();
+        let ty = self.schema()?.resource_type(type_name)?;
+        let null_val = serde_json::Value::Null;
+        let prior = to_msgpack(prior_state.unwrap_or(&null_val), &ty, "prior state")?;
+        let proposed = to_msgpack(
+            proposed_new_state.unwrap_or(&null_val),
+            &ty,
+            "proposed new state",
+        )?;
+        let config = to_msgpack(config, &ty, "configuration")?;
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 // Clone is cheap — shares the underlying HTTP/2 channel
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
-                let null_val = serde_json::Value::Null;
                 let request = super::tfplugin5::plan_resource_change::Request {
                     type_name: type_name.to_string(),
-                    prior_state: Some(json_to_dynamic_v5(prior_state.unwrap_or(&null_val))),
-                    proposed_new_state: Some(json_to_dynamic_v5(
-                        proposed_new_state.unwrap_or(&null_val),
-                    )),
-                    config: Some(json_to_dynamic_v5(config)),
+                    prior_state: Some(dynamic_v5(prior)),
+                    proposed_new_state: Some(dynamic_v5(proposed)),
+                    config: Some(dynamic_v5(config)),
                     prior_private: prior_private.to_vec(),
-                    provider_meta: Some(json_to_dynamic_v5(&provider_meta_val)),
+                    provider_meta: Some(null_dynamic_v5()),
                     client_capabilities: None,
                     prior_identity: None,
                 };
@@ -731,7 +787,7 @@ impl ProviderConnection {
                     type_name,
                     inner
                         .planned_state
-                        .map(|dv| dynamic_to_json_v5(&dv))
+                        .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "planned state"))
                         .transpose()?,
                 );
                 let requires_replace: Vec<String> = inner
@@ -747,14 +803,11 @@ impl ProviderConnection {
             }
             ProtocolVersion::V6 => {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
-                let null_val = serde_json::Value::Null;
                 let request = super::tfplugin6::plan_resource_change::Request {
                     type_name: type_name.to_string(),
-                    prior_state: Some(json_to_dynamic_v6(prior_state.unwrap_or(&null_val))),
-                    proposed_new_state: Some(json_to_dynamic_v6(
-                        proposed_new_state.unwrap_or(&null_val),
-                    )),
-                    config: Some(json_to_dynamic_v6(config)),
+                    prior_state: Some(dynamic_v6(prior)),
+                    proposed_new_state: Some(dynamic_v6(proposed)),
+                    config: Some(dynamic_v6(config)),
                     prior_private: prior_private.to_vec(),
                     provider_meta: None,
                     client_capabilities: None,
@@ -782,7 +835,7 @@ impl ProviderConnection {
                     type_name,
                     inner
                         .planned_state
-                        .map(|dv| dynamic_to_json_v6(&dv))
+                        .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "planned state"))
                         .transpose()?,
                 );
                 let requires_replace: Vec<String> = inner
@@ -810,21 +863,22 @@ impl ProviderConnection {
     ) -> Result<ApplyResult> {
         let timeout_dur = apply_deadline(type_name, prior_state, planned_state, config);
 
-        // Build provider_meta from schema (required by framework-based resources)
-        let provider_meta_val = self.build_provider_meta();
-
+        let ty = self.schema()?.resource_type(type_name)?;
         let null_val = serde_json::Value::Null;
+        let prior = to_msgpack(prior_state.unwrap_or(&null_val), &ty, "prior state")?;
+        let planned = to_msgpack(planned_state.unwrap_or(&null_val), &ty, "planned state")?;
+        let config_mp = to_msgpack(config, &ty, "configuration")?;
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
                 let request = super::tfplugin5::apply_resource_change::Request {
                     type_name: type_name.to_string(),
-                    prior_state: Some(json_to_dynamic_v5(prior_state.unwrap_or(&null_val))),
-                    planned_state: Some(json_to_dynamic_v5(planned_state.unwrap_or(&null_val))),
-                    config: Some(json_to_dynamic_v5(config)),
+                    prior_state: Some(dynamic_v5(prior)),
+                    planned_state: Some(dynamic_v5(planned)),
+                    config: Some(dynamic_v5(config_mp)),
                     planned_private: planned_private.to_vec(),
-                    provider_meta: Some(json_to_dynamic_v5(&provider_meta_val)),
+                    provider_meta: Some(null_dynamic_v5()),
                     planned_identity: None,
                 };
                 let response =
@@ -872,7 +926,7 @@ impl ProviderConnection {
                 // The new state first: with errors it is what the provider did in part.
                 let decoded = inner
                     .new_state
-                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "new state"))
                     .transpose();
                 let diagnostics = check_diagnostics_v5(&inner.diagnostics);
                 let new_state = match decoded {
@@ -891,11 +945,11 @@ impl ProviderConnection {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
                 let request = super::tfplugin6::apply_resource_change::Request {
                     type_name: type_name.to_string(),
-                    prior_state: Some(json_to_dynamic_v6(prior_state.unwrap_or(&null_val))),
-                    planned_state: Some(json_to_dynamic_v6(planned_state.unwrap_or(&null_val))),
-                    config: Some(json_to_dynamic_v6(config)),
+                    prior_state: Some(dynamic_v6(prior)),
+                    planned_state: Some(dynamic_v6(planned)),
+                    config: Some(dynamic_v6(config_mp)),
                     planned_private: planned_private.to_vec(),
-                    provider_meta: Some(json_to_dynamic_v6(&provider_meta_val)),
+                    provider_meta: Some(null_dynamic_v6()),
                     planned_identity: None,
                 };
                 let response =
@@ -920,7 +974,7 @@ impl ProviderConnection {
                 // The new state first: with errors it is what the provider did in part.
                 let decoded = inner
                     .new_state
-                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "new state"))
                     .transpose();
                 let diagnostics = check_diagnostics_v6(&inner.diagnostics);
                 let new_state = match decoded {
@@ -946,16 +1000,17 @@ impl ProviderConnection {
         private: &[u8],
     ) -> Result<ReadResult> {
         let timeout_dur = std::time::Duration::from_secs(30);
-        let provider_meta_val = self.build_provider_meta();
+        let ty = self.schema()?.resource_type(type_name)?;
+        let current = to_msgpack(current_state, &ty, "current state")?;
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
                 let request = super::tfplugin5::read_resource::Request {
                     type_name: type_name.to_string(),
-                    current_state: Some(json_to_dynamic_v5(current_state)),
+                    current_state: Some(dynamic_v5(current)),
                     private: private.to_vec(),
-                    provider_meta: Some(json_to_dynamic_v5(&provider_meta_val)),
+                    provider_meta: Some(null_dynamic_v5()),
                     client_capabilities: None,
                     current_identity: None,
                 };
@@ -971,7 +1026,7 @@ impl ProviderConnection {
                 check_diagnostics_v5(&inner.diagnostics)?;
                 let new_state = inner
                     .new_state
-                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "refreshed state"))
                     .transpose()?;
                 Ok(ReadResult {
                     new_state: self.normalize_state(type_name, new_state.filter(|v| !v.is_null())),
@@ -982,9 +1037,9 @@ impl ProviderConnection {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
                 let request = super::tfplugin6::read_resource::Request {
                     type_name: type_name.to_string(),
-                    current_state: Some(json_to_dynamic_v6(current_state)),
+                    current_state: Some(dynamic_v6(current)),
                     private: private.to_vec(),
-                    provider_meta: Some(json_to_dynamic_v6(&provider_meta_val)),
+                    provider_meta: Some(null_dynamic_v6()),
                     client_capabilities: None,
                     current_identity: None,
                 };
@@ -1000,7 +1055,7 @@ impl ProviderConnection {
                 check_diagnostics_v6(&inner.diagnostics)?;
                 let new_state = inner
                     .new_state
-                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "refreshed state"))
                     .transpose()?;
                 Ok(ReadResult {
                     new_state: self.normalize_state(type_name, new_state.filter(|v| !v.is_null())),
@@ -1027,6 +1082,7 @@ impl ProviderConnection {
         };
         let failed =
             |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
+        let ty = self.schema()?.resource_type(type_name)?;
         let upgraded = match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
@@ -1047,7 +1103,7 @@ impl ProviderConnection {
                 check_diagnostics_v5(&inner.diagnostics)?;
                 inner
                     .upgraded_state
-                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "upgraded state"))
                     .transpose()?
             }
             ProtocolVersion::V6 => {
@@ -1069,7 +1125,7 @@ impl ProviderConnection {
                 check_diagnostics_v6(&inner.diagnostics)?;
                 inner
                     .upgraded_state
-                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "upgraded state"))
                     .transpose()?
             }
         };
@@ -1087,14 +1143,15 @@ impl ProviderConnection {
         type_name: &str,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let provider_meta_val = self.build_provider_meta();
+        let ty = self.schema()?.data_source_type(type_name)?;
+        let config = to_msgpack(config, &ty, "configuration")?;
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
                 let request = super::tfplugin5::read_data_source::Request {
                     type_name: type_name.to_string(),
-                    config: Some(json_to_dynamic_v5(config)),
-                    provider_meta: Some(json_to_dynamic_v5(&provider_meta_val)),
+                    config: Some(dynamic_v5(config)),
+                    provider_meta: Some(null_dynamic_v5()),
                     client_capabilities: None,
                 };
                 let response = client.read_data_source(request).await.map_err(|e| {
@@ -1104,7 +1161,7 @@ impl ProviderConnection {
                 check_diagnostics_v5(&inner.diagnostics)?;
                 inner
                     .state
-                    .map(|dv| dynamic_to_json_v5(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "data source state"))
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("Data source returned no state"))
             }
@@ -1112,7 +1169,7 @@ impl ProviderConnection {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
                 let request = super::tfplugin6::read_data_source::Request {
                     type_name: type_name.to_string(),
-                    config: Some(json_to_dynamic_v6(config)),
+                    config: Some(dynamic_v6(config)),
                     provider_meta: None,
                     client_capabilities: None,
                 };
@@ -1123,7 +1180,7 @@ impl ProviderConnection {
                 check_diagnostics_v6(&inner.diagnostics)?;
                 inner
                     .state
-                    .map(|dv| dynamic_to_json_v6(&dv))
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "data source state"))
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("Data source returned no state"))
             }
@@ -1152,9 +1209,10 @@ impl ProviderConnection {
                 check_diagnostics_v5(&inner.diagnostics)?;
                 let mut results = Vec::new();
                 for imported in inner.imported_resources {
+                    let ty = self.schema()?.resource_type(&imported.type_name)?;
                     let state = imported
                         .state
-                        .map(|dv| dynamic_to_json_v5(&dv))
+                        .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "imported state"))
                         .transpose()?;
                     let state = self.normalize_state(&imported.type_name, state);
                     results.push(ImportedResource {
@@ -1180,9 +1238,10 @@ impl ProviderConnection {
                 check_diagnostics_v6(&inner.diagnostics)?;
                 let mut results = Vec::new();
                 for imported in inner.imported_resources {
+                    let ty = self.schema()?.resource_type(&imported.type_name)?;
                     let state = imported
                         .state
-                        .map(|dv| dynamic_to_json_v6(&dv))
+                        .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "imported state"))
                         .transpose()?;
                     let state = self.normalize_state(&imported.type_name, state);
                     results.push(ImportedResource {
@@ -1202,12 +1261,14 @@ impl ProviderConnection {
         type_name: &str,
         config: &serde_json::Value,
     ) -> Result<()> {
+        let ty = self.schema()?.resource_type(type_name)?;
+        let config = to_msgpack(config, &ty, "configuration")?;
         match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
                 let request = super::tfplugin5::validate_resource_type_config::Request {
                     type_name: type_name.to_string(),
-                    config: Some(json_to_dynamic_v5(config)),
+                    config: Some(dynamic_v5(config)),
                     client_capabilities: None,
                 };
                 let response = client
@@ -1226,7 +1287,7 @@ impl ProviderConnection {
                 let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
                 let request = super::tfplugin6::validate_resource_config::Request {
                     type_name: type_name.to_string(),
-                    config: Some(json_to_dynamic_v6(config)),
+                    config: Some(dynamic_v6(config)),
                     client_capabilities: None,
                 };
                 let response = client
@@ -1310,11 +1371,11 @@ impl ProviderConnection {
         self.schema.as_ref()?.data_source(type_name)
     }
 
-    /// The provider_meta value sent with resource RPCs: a null of the meta schema's type, as
-    /// Terraform sends when the configuration has no `provider_meta` block. An object of null
-    /// attributes is not the same value: the Google provider refuses it at apply.
-    fn build_provider_meta(&self) -> serde_json::Value {
-        serde_json::Value::Null
+    /// The schema this connection encodes and decodes values with.
+    fn schema(&self) -> Result<&ProviderSchema> {
+        self.schema
+            .as_deref()
+            .context("the provider schema is not loaded")
     }
 }
 
@@ -1418,145 +1479,68 @@ fn parse_handshake(line: &str) -> Result<Handshake> {
 
 // ─── Msgpack/cty Helpers ─────────────────────────────────────────────────────
 
-/// Convert rmpv::Value to serde_json::Value, handling cty extension types.
-/// cty uses msgpack extension type 0 for "unknown" values (computed at apply time).
-fn rmpv_to_json(val: rmpv::Value) -> serde_json::Value {
-    match val {
-        rmpv::Value::Nil => serde_json::Value::Null,
-        rmpv::Value::Boolean(b) => serde_json::Value::Bool(b),
-        rmpv::Value::Integer(i) => {
-            if let Some(n) = i.as_i64() {
-                serde_json::Value::Number(n.into())
-            } else if let Some(n) = i.as_u64() {
-                serde_json::Value::Number(n.into())
-            } else {
-                serde_json::Value::Null
-            }
-        }
-        rmpv::Value::F32(f) => serde_json::Number::from_f64(f as f64)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        rmpv::Value::F64(f) => serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        rmpv::Value::String(s) => {
-            serde_json::Value::String(s.into_str().unwrap_or_default().to_string())
-        }
-        rmpv::Value::Binary(b) => serde_json::Value::String(base64_encode(&b)),
-        rmpv::Value::Array(arr) => {
-            serde_json::Value::Array(arr.into_iter().map(rmpv_to_json).collect())
-        }
-        rmpv::Value::Map(entries) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in entries {
-                let key = match k {
-                    rmpv::Value::String(s) => s.into_str().unwrap_or_default().to_string(),
-                    other => format!("{}", other),
-                };
-                map.insert(key, rmpv_to_json(v));
-            }
-            serde_json::Value::Object(map)
-        }
-        // cty uses ext 0 for unknown and ext 12 for refined unknown; cty defines no others.
-        rmpv::Value::Ext(_type_id, _data) => crate::executor::unknown::unknown(),
-    }
+/// `value`, oxid's JSON (design 0003, 7.2), as msgpack of `ty`, as go-cty's `msgpack.Marshal`
+/// writes it for the provider. A value that does not conform to `ty` is an error, never empty
+/// msgpack; its text is masked like provider errors, since a path may show a map key.
+fn to_msgpack(value: &serde_json::Value, ty: &Type, what: &str) -> Result<Vec<u8>> {
+    crate::cty::json::from_oxid_json(value, ty)
+        .and_then(|v| crate::cty::msgpack::encode(&v, ty))
+        .map_err(|e| {
+            anyhow::anyhow!(crate::executor::eval::mask_run_secrets(&format!(
+                "encoding the {what} for the provider failed: {e:#}"
+            )))
+        })
 }
 
-/// Encode JSON as msgpack for the provider, mapping the unknown sentinel to the cty
-/// unknown extension (fixext1, type 0, data [0]).
-fn json_to_msgpack(value: &serde_json::Value) -> Result<Vec<u8>> {
-    if !crate::executor::unknown::contains_unknown(value) {
-        return rmp_serde::to_vec_named(value).context("Failed to encode value as msgpack");
-    }
-    let mut buf = Vec::new();
-    rmpv::encode::write_value(&mut buf, &json_to_rmpv(value))
-        .context("Failed to encode value as msgpack")?;
-    Ok(buf)
+/// A provider's value (msgpack, or JSON if that is all it sent) of type `ty`, decoded as
+/// go-cty does, as oxid's JSON: numbers keep every digit (a string where JSON cannot hold
+/// them), unknowns are the sentinel. Nothing sent is null.
+fn from_msgpack(msgpack: &[u8], json: &[u8], ty: &Type, what: &str) -> Result<serde_json::Value> {
+    let value = if !msgpack.is_empty() {
+        crate::cty::msgpack::decode(msgpack, ty)
+    } else if !json.is_empty() {
+        std::str::from_utf8(json)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| crate::cty::json::decode(text, ty))
+    } else {
+        return Ok(serde_json::Value::Null);
+    };
+    value
+        .and_then(|v| crate::cty::json::to_oxid_json(&v, ty))
+        .map(|(json, _)| json)
+        .map_err(|e| {
+            anyhow::anyhow!(crate::executor::eval::mask_run_secrets(&format!(
+                "decoding the provider's {what} failed: {e:#}"
+            )))
+        })
 }
 
-fn json_to_rmpv(value: &serde_json::Value) -> rmpv::Value {
-    match value {
-        serde_json::Value::Null => rmpv::Value::Nil,
-        serde_json::Value::Bool(b) => rmpv::Value::Boolean(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                rmpv::Value::from(i)
-            } else if let Some(u) = n.as_u64() {
-                rmpv::Value::from(u)
-            } else {
-                rmpv::Value::F64(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        v if crate::executor::unknown::is_unknown(v) => rmpv::Value::Ext(0, vec![0]),
-        serde_json::Value::String(s) => rmpv::Value::from(s.as_str()),
-        serde_json::Value::Array(items) => {
-            rmpv::Value::Array(items.iter().map(json_to_rmpv).collect())
-        }
-        serde_json::Value::Object(map) => rmpv::Value::Map(
-            map.iter()
-                .map(|(k, v)| (rmpv::Value::from(k.as_str()), json_to_rmpv(v)))
-                .collect(),
-        ),
-    }
+/// [`to_msgpack`], for tests of the codec.
+pub fn encode_json_msgpack(value: &serde_json::Value, ty: &Type) -> Result<Vec<u8>> {
+    to_msgpack(value, ty, "value")
 }
 
-/// Round-trip helpers exposed for tests of the unknown-value codec.
-pub fn encode_json_msgpack(value: &serde_json::Value) -> Result<Vec<u8>> {
-    json_to_msgpack(value)
+/// [`from_msgpack`], for tests of the codec.
+pub fn decode_msgpack_json(bytes: &[u8], ty: &Type) -> Result<serde_json::Value> {
+    from_msgpack(bytes, &[], ty, "value")
 }
 
-pub fn decode_msgpack_json(bytes: &[u8]) -> Result<serde_json::Value> {
-    let raw: rmpv::Value =
-        rmpv::decode::read_value(&mut &bytes[..]).context("Failed to decode msgpack")?;
-    Ok(rmpv_to_json(raw))
-}
-
-/// Simple base64 encoding for binary msgpack values.
-fn base64_encode(data: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(data.len() * 4 / 3 + 4);
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        let _ = write!(s, "{}", CHARS[(n >> 18 & 63) as usize] as char);
-        let _ = write!(s, "{}", CHARS[(n >> 12 & 63) as usize] as char);
-        if chunk.len() > 1 {
-            let _ = write!(s, "{}", CHARS[(n >> 6 & 63) as usize] as char);
-        } else {
-            s.push('=');
-        }
-        if chunk.len() > 2 {
-            let _ = write!(s, "{}", CHARS[(n & 63) as usize] as char);
-        } else {
-            s.push('=');
-        }
-    }
-    s
-}
+/// msgpack nil: a null of any type. provider_meta is always null, as Terraform sends it when
+/// the configuration has no `provider_meta` block (an object of null attributes is not the
+/// same value: the Google provider refuses it at apply).
+const NIL: u8 = 0xc0;
 
 // ─── v5 Helpers ──────────────────────────────────────────────────────────────
 
-fn json_to_dynamic_v5(value: &serde_json::Value) -> super::tfplugin5::DynamicValue {
+fn dynamic_v5(msgpack: Vec<u8>) -> super::tfplugin5::DynamicValue {
     super::tfplugin5::DynamicValue {
-        msgpack: json_to_msgpack(value).unwrap_or_default(),
+        msgpack,
         json: vec![],
     }
 }
 
-fn dynamic_to_json_v5(dv: &super::tfplugin5::DynamicValue) -> Result<serde_json::Value> {
-    if !dv.msgpack.is_empty() {
-        // Use rmpv to handle cty extension types (e.g., unknown values = ext type 0)
-        let raw: rmpv::Value =
-            rmpv::decode::read_value(&mut &dv.msgpack[..]).context("Failed to decode msgpack")?;
-        Ok(rmpv_to_json(raw))
-    } else if !dv.json.is_empty() {
-        Ok(serde_json::from_slice(&dv.json)?)
-    } else {
-        Ok(serde_json::Value::Null)
-    }
+fn null_dynamic_v5() -> super::tfplugin5::DynamicValue {
+    dynamic_v5(vec![NIL])
 }
 
 /// A path as `attr["key"][0]["nested"]`, the form `executor::marks::path_steps` reads.
@@ -1608,23 +1592,15 @@ fn check_diagnostics_v5(diagnostics: &[super::tfplugin5::Diagnostic]) -> Result<
 
 // ─── v6 Helpers ──────────────────────────────────────────────────────────────
 
-fn json_to_dynamic_v6(value: &serde_json::Value) -> super::tfplugin6::DynamicValue {
+fn dynamic_v6(msgpack: Vec<u8>) -> super::tfplugin6::DynamicValue {
     super::tfplugin6::DynamicValue {
-        msgpack: json_to_msgpack(value).unwrap_or_default(),
+        msgpack,
         json: vec![],
     }
 }
 
-fn dynamic_to_json_v6(dv: &super::tfplugin6::DynamicValue) -> Result<serde_json::Value> {
-    if !dv.msgpack.is_empty() {
-        let raw: rmpv::Value =
-            rmpv::decode::read_value(&mut &dv.msgpack[..]).context("Failed to decode msgpack")?;
-        Ok(rmpv_to_json(raw))
-    } else if !dv.json.is_empty() {
-        Ok(serde_json::from_slice(&dv.json)?)
-    } else {
-        Ok(serde_json::Value::Null)
-    }
+fn null_dynamic_v6() -> super::tfplugin6::DynamicValue {
+    dynamic_v6(vec![NIL])
 }
 
 /// A path as `attr["key"][0]["nested"]`, the form `executor::marks::path_steps` reads.
@@ -1733,7 +1709,9 @@ fn attribute_to_json_v6(a: &super::tfplugin6::schema::Attribute) -> serde_json::
         })
     });
     let cty_type = match nested_type {
-        Some(ref nt) => Some(nested_cty_type(nt)),
+        Some(ref nt) => crate::cty::types::nested_attribute_type(nt, false)
+            .ok()
+            .map(|t| t.to_json()),
         None if !a.r#type.is_empty() => serde_json::from_slice::<serde_json::Value>(&a.r#type).ok(),
         None => None,
     };
@@ -1747,28 +1725,6 @@ fn attribute_to_json_v6(a: &super::tfplugin6::schema::Attribute) -> serde_json::
         "sensitive": a.sensitive,
         "description": a.description,
     })
-}
-
-/// The cty type of a nested attribute: an object of its attributes; for LIST, SET and MAP
-/// nesting a list, set or map of that object.
-pub fn nested_cty_type(nested_type: &serde_json::Value) -> serde_json::Value {
-    let attrs: serde_json::Map<String, serde_json::Value> = nested_type
-        .get("attributes")
-        .and_then(|a| a.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            let name = a.get("name")?.as_str()?;
-            Some((name.to_string(), a.get("type").cloned().unwrap_or_default()))
-        })
-        .collect();
-    let object = serde_json::json!(["object", attrs]);
-    match nested_type.get("nesting").and_then(|n| n.as_i64()) {
-        Some(2) => serde_json::json!(["list", object]),
-        Some(3) => serde_json::json!(["set", object]),
-        Some(4) => serde_json::json!(["map", object]),
-        _ => object,
-    }
 }
 
 fn block_to_json_v6(block: &super::tfplugin6::schema::Block) -> serde_json::Value {
