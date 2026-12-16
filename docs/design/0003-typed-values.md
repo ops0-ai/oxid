@@ -616,8 +616,11 @@ holds for strings read from state JSON.
   `ProviderConnection::upgrade_resource_state` first removes the attributes the schema no
   longer has at any depth (`strip_removed_attributes`, OpenTofu's `removeRemovedAttrs`,
   dynamic values left alone) and sends the state as cty's JSON of the implied type, as
-  OpenTofu's state holds it; at an older version the stored JSON goes as it is. The bench
-  (N=1000) did not move.
+  OpenTofu's state holds it; at an older version the stored JSON goes as it is. It costs one RPC per
+  stored object read: at N=1000 (two runs each, against the same build with same-version
+  calls skipped) no-op plan with refresh off 0.28 s to 0.31-0.32 s, with refresh on 0.38-0.39 s
+  to 0.42 s, destroy 0.39-0.40 s to 0.47-0.49 s, first apply unchanged: past section 12's
+  gate for refresh off and destroy. OpenTofu pays the same call.
 - `decode_config`'s parsed schema (`ConfigSpec`: attribute types, spec types, `skipFixup`) is
   built once per resource and data source type and cached in `ProviderSchema`
   (`config_spec`), as the implied types are.
