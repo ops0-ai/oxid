@@ -1106,20 +1106,6 @@ impl ProviderConnection {
         let failed =
             |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
         let ty = self.schema()?.resource_type(type_name)?;
-        let current = self
-            .get_resource_schema(type_name)
-            .and_then(|s| s.get("version").and_then(|v| v.as_i64()));
-        // At the current version the stored state has the schema's type: sent as cty's JSON
-        // (dynamic values with their type), without attributes the schema no longer has.
-        let typed;
-        let raw_json = match current == Some(version) {
-            true => {
-                typed = current_state_json(raw_json, &ty)
-                    .with_context(|| format!("the stored state of {type_name}"))?;
-                &typed[..]
-            }
-            false => raw_json,
-        };
         let upgraded = match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
@@ -1392,6 +1378,11 @@ impl ProviderConnection {
         }
     }
 
+    /// See [`ProviderSchema::resource_type`].
+    pub fn resource_type(&self, type_name: &str) -> Result<Type> {
+        self.schema()?.resource_type(type_name)
+    }
+
     /// See [`ProviderSchema::config_spec`].
     pub fn config_spec(
         &self,
@@ -1591,15 +1582,6 @@ pub fn strip_removed_attributes(state: &mut serde_json::Value, ty: &Type) -> boo
         }
         _ => false,
     }
-}
-
-/// A stored state (oxid's JSON) written at the current schema version, as the cty JSON of
-/// `ty` OpenTofu's state holds, removed attributes left out.
-fn current_state_json(raw: &[u8], ty: &Type) -> Result<Vec<u8>> {
-    let mut state: serde_json::Value = serde_json::from_slice(raw)?;
-    strip_removed_attributes(&mut state, ty);
-    let value = crate::cty::json::from_oxid_json(&state, ty)?;
-    Ok(crate::cty::json::encode(&value, ty)?.into_bytes())
 }
 
 /// [`to_msgpack`], for tests of the codec.

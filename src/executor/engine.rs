@@ -5061,8 +5061,16 @@ pub async fn upgrade_stored(
             current
         );
     }
-    // Always, as OpenTofu does: at the same version the provider may still fix the state up,
-    // and attributes the schema no longer has are removed first (`ProviderConnection`).
+    // shortcut: OpenTofu calls UpgradeResourceState at the same version too (the provider may
+    // fix the state up); oxid only removes what the schema no longer has, as OpenTofu does
+    // first, since one call per stored object costs past the speed gate (design 0003, 6.2a).
+    if from == current {
+        let mut state = stored.state.clone();
+        if let Ok(ty) = pm.resource_type(provider_source, resource_type).await {
+            crate::provider::protocol::strip_removed_attributes(&mut state, &ty);
+        }
+        return Ok((state, record));
+    }
     let raw = serde_json::to_vec(&stored.state)?;
     let upgraded = pm
         .upgrade_resource_state(provider_source, resource_type, from.into(), &raw)

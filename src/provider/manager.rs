@@ -528,6 +528,16 @@ impl ProviderManager {
         Ok(conn.get_resource_schema(type_name))
     }
 
+    /// The implied type of a resource's objects (cached per type).
+    pub async fn resource_type(&self, source: &str, type_name: &str) -> Result<crate::cty::Type> {
+        let key = self.instance_key(source)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        conn.resource_type(type_name)
+    }
+
     /// How a resource's (`data`: data source's) configuration is decoded (cached per type).
     pub async fn config_spec(
         &self,
