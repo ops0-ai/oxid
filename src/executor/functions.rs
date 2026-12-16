@@ -23,6 +23,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::eval::{type_name, Unsupported};
 use super::number::{self, Dec};
 use super::unknown::unknown;
+use crate::cty::json::json_text;
+use crate::cty::number::{dyadic, float_text};
+pub(crate) use crate::cty::set::{check_unicode15, set_order};
 
 fn unsupported(msg: impl Into<String>) -> anyhow::Error {
     Unsupported(msg.into()).into()
@@ -448,71 +451,6 @@ fn chomp(s: &str) -> String {
     s.trim_end_matches(['\r', '\n']).to_string()
 }
 
-// ─── JSON ───────────────────────────────────────────────────────────────────
-
-/// `jsonencode`, as cty writes JSON: keys sorted, `<`, `>`, `&`, U+2028 and U+2029 escaped (as
-/// Go's encoder does), numbers in plain decimal.
-pub(crate) fn json_text(v: &Json) -> Result<String> {
-    let mut out = String::new();
-    write_json(v, &mut out)?;
-    Ok(out)
-}
-
-fn write_json(v: &Json, out: &mut String) -> Result<()> {
-    match v {
-        Json::Null => out.push_str("null"),
-        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Number(n) => out.push_str(&number::to_text(n)?),
-        Json::String(s) => write_json_string(s, out),
-        Json::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_json(item, out)?;
-            }
-            out.push(']');
-        }
-        Json::Object(m) => {
-            out.push('{');
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_json_string(k, out);
-                out.push(':');
-                write_json(&m[k], out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
-            }
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 // ─── format ─────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -816,119 +754,6 @@ fn go_float(v: &Verb, negative: bool, text: &str) -> String {
     }
 }
 
-/// Whether `d` is a binary fraction: then cty holds it exactly, and a halfway case at a rounding
-/// position is a true tie (rounded to even) rather than decided by digits past 512 bits.
-fn dyadic(d: &Dec) -> bool {
-    number::held_exactly(d)
-}
-
-/// Go's `big.Float.Text(mode, prec)` of a non-negative number for `e`, `f` and `g`; `prec: None`
-/// is the shortest form.
-fn float_text(d: &Dec, mode: char, prec: Option<usize>) -> Result<String> {
-    let (mut mant, mut exp) = number::decimal_parts(&d.abs());
-    let shortest = prec.is_none();
-    let mut prec = prec.map_or(-1i64, |p| p as i64);
-    if shortest {
-        prec = match mode {
-            'e' => mant.len() as i64 - 1,
-            'f' => (mant.len() as i64 - exp).max(0),
-            _ => mant.len() as i64,
-        };
-    } else {
-        let n = match mode {
-            'e' => 1 + prec,
-            'f' => exp + prec,
-            _ => {
-                if prec == 0 {
-                    prec = 1;
-                }
-                prec
-            }
-        };
-        // cty holds a number that is not a binary fraction to 512 bits: past its decimal digits
-        // come digits oxid does not have. They decide a halfway rounding and show past them.
-        let exact = mant.is_empty() || dyadic(d);
-        if n >= 0 && (n as usize) < mant.len() {
-            let tie = mant[n as usize] == b'5' && n as usize + 1 == mant.len();
-            if tie && !exact {
-                return Err(unsupported(
-                    "format: rounding this number here depends on digits oxid does not hold",
-                ));
-            }
-            number::round_digits(&mut mant, &mut exp, n as usize, None);
-        } else if n > 100 && !exact {
-            return Err(unsupported(
-                "format: this many digits of the number are not held by oxid",
-            ));
-        }
-    }
-    Ok(match mode {
-        'e' => fmt_e(&mant, exp, prec),
-        'f' => fmt_f(&mant, exp, prec),
-        _ => {
-            let mut eprec = prec;
-            if eprec > mant.len() as i64 && mant.len() as i64 >= exp {
-                eprec = mant.len() as i64;
-            }
-            if shortest {
-                eprec = 6;
-            }
-            let e = exp - 1;
-            if e < -4 || e >= eprec {
-                let p = prec.min(mant.len() as i64);
-                fmt_e(&mant, exp, p - 1)
-            } else {
-                let p = if prec > exp { mant.len() as i64 } else { prec };
-                fmt_f(&mant, exp, (p - exp).max(0))
-            }
-        }
-    })
-}
-
-fn fmt_e(mant: &[u8], exp: i64, prec: i64) -> String {
-    let mut out = String::new();
-    out.push(mant.first().map_or('0', |c| *c as char));
-    if prec > 0 {
-        out.push('.');
-        let m = mant.len().min(prec as usize + 1);
-        if m > 1 {
-            out.push_str(std::str::from_utf8(&mant[1..m]).unwrap_or_default());
-        }
-        for _ in m.max(1)..=prec as usize {
-            out.push('0');
-        }
-    }
-    out.push('e');
-    let x = if mant.is_empty() { 0 } else { exp - 1 };
-    out.push(if x < 0 { '-' } else { '+' });
-    out.push_str(&format!("{:02}", x.abs()));
-    out
-}
-
-fn fmt_f(mant: &[u8], exp: i64, prec: i64) -> String {
-    let at = |i: i64| -> char {
-        match usize::try_from(i).ok().and_then(|i| mant.get(i)) {
-            Some(c) => *c as char,
-            None => '0',
-        }
-    };
-    let mut out = String::new();
-    if exp > 0 {
-        for i in 0..exp {
-            out.push(at(i));
-        }
-    } else {
-        out.push('0');
-    }
-    if prec > 0 {
-        out.push('.');
-        for i in 0..prec {
-            out.push(at(exp + i));
-        }
-    }
-    out
-}
-
 /// cty's `formatlist`.
 fn formatlist(fmt: &str, args: &[Json]) -> Result<Json> {
     if args.is_empty() {
@@ -968,169 +793,6 @@ fn formatlist(fmt: &str, args: &[Json]) -> Result<Json> {
 }
 
 // ─── Sets ───────────────────────────────────────────────────────────────────
-
-/// Refuses text holding a code point Unicode 15.0 does not assign: Go 1.24 (OpenTofu's) knows
-/// Unicode 15.0, oxid's libraries a newer one, so case mapping, classes and clusters of such
-/// text may differ.
-pub(crate) fn check_unicode15(s: &str) -> Result<()> {
-    match s
-        .chars()
-        .find(|&c| !c.is_ascii() && !super::unicode15::contains(super::unicode15::ASSIGNED, c))
-    {
-        Some(c) => Err(unsupported(format!(
-            "text with U+{:04X}, which Unicode 15.0 (OpenTofu's) does not assign, is not supported",
-            c as u32
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Go's `strconv.Quote`.
-fn go_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if !c.is_ascii() && !super::unicode15::contains(super::unicode15::PRINTABLE, c) => {
-                if (c as u32) < 0x10000 {
-                    out.push_str(&format!("\\u{:04x}", c as u32))
-                } else {
-                    out.push_str(&format!("\\U{:08x}", c as u32))
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// cty's set hash text of a value of type `ty` (lists `[..]`, tuples and objects `<..>` of
-/// values, maps `{key:value;}`). Sets of other than strings, numbers and bools iterate in its
-/// byte order.
-fn set_hash(v: &Json, ty: &super::eval::Ty, out: &mut String) -> Result<()> {
-    use super::eval::Ty;
-    let ty = match ty {
-        Ty::Null => super::eval::ty_of(v),
-        t => t.clone(),
-    };
-    match (v, &ty) {
-        (Json::Null, _) => out.push('~'),
-        (Json::Bool(b), _) => out.push(if *b { 'T' } else { 'F' }),
-        (Json::Number(n), _) => {
-            let d = number::exact(n)?;
-            let t = float_text(&d.abs(), 'g', Some(10))?;
-            if d.is_negative() {
-                out.push('-');
-            }
-            out.push_str(&t);
-        }
-        (Json::String(s), _) => {
-            check_unicode15(s)?;
-            out.push_str(&go_quote(s))
-        }
-        (Json::Array(items), Ty::List(e)) => {
-            out.push('[');
-            for i in items {
-                set_hash(i, e, out)?;
-                out.push(';');
-            }
-            out.push(']');
-        }
-        (Json::Array(items), _) => {
-            let tys = match &ty {
-                Ty::Tuple(ts) => ts.clone(),
-                _ => Vec::new(),
-            };
-            out.push('<');
-            for (k, i) in items.iter().enumerate() {
-                set_hash(i, tys.get(k).unwrap_or(&Ty::Null), out)?;
-                out.push(';');
-            }
-            out.push('>');
-        }
-        (Json::Object(m), Ty::Map(e)) => {
-            out.push('{');
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            for k in keys {
-                out.push_str(&go_quote(k));
-                out.push(':');
-                set_hash(&m[k], e, out)?;
-                out.push(';');
-            }
-            out.push('}');
-        }
-        (Json::Object(m), _) => {
-            let tys = match &ty {
-                Ty::Obj(ts) => ts.clone(),
-                _ => Default::default(),
-            };
-            out.push('<');
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            for k in keys {
-                set_hash(&m[k], tys.get(k).unwrap_or(&Ty::Null), out)?;
-                out.push(';');
-            }
-            out.push('>');
-        }
-    }
-    Ok(())
-}
-
-/// The elements of a set in cty's order: duplicates dropped; strings, numbers and bools sorted;
-/// others by their hash text; nulls last.
-pub(crate) fn set_order(items: Vec<Json>, ty: Option<&super::eval::Ty>) -> Result<Vec<Json>> {
-    let mut out: Vec<Json> = Vec::new();
-    for i in items {
-        if !out.iter().any(|o| super::eval::values_equal(o, &i)) {
-            out.push(i);
-        }
-    }
-    let (mut vals, nulls): (Vec<Json>, Vec<Json>) = out.into_iter().partition(|v| !v.is_null());
-    if vals.iter().all(Json::is_string) {
-        vals.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    } else if vals.iter().all(Json::is_boolean) {
-        vals.sort_by_key(Json::as_bool);
-    } else if vals.iter().all(Json::is_number) {
-        vals.sort_by(|a, b| match (a, b) {
-            (Json::Number(x), Json::Number(y)) => number::compare(x, y),
-            _ => Ordering::Equal,
-        });
-    } else {
-        // The set's element type: each tuple its own (setproduct), else the unified one.
-        let unified = match ty {
-            Some(t) => t.clone(),
-            None => {
-                super::eval::unify_types(&vals.iter().map(super::eval::ty_of).collect::<Vec<_>>())?
-            }
-        };
-        let mut keyed = vals
-            .into_iter()
-            .map(|v| {
-                let mut h = String::new();
-                set_hash(&v, &unified, &mut h)?;
-                Ok((h, v))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        keyed.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        vals = keyed.into_iter().map(|(_, v)| v).collect();
-    }
-    vals.extend(nulls);
-    Ok(vals)
-}
 
 /// The arguments of a set function, unified to one element type as cty converts them.
 fn set_args(name: &str, a: &[Json]) -> Result<Vec<Vec<Json>>> {
@@ -3893,7 +3555,7 @@ fn strict_equal(a: &Json, b: &Json) -> bool {
 /// nothing); a `$` that starts no valid name is itself. Each reference becomes `${index}` (or
 /// nothing), so Rust's own name rules never apply.
 pub(crate) fn go_template(t: &str, re: &regex::Regex) -> String {
-    use super::unicode15::{contains, DIGIT, LETTER};
+    use crate::cty::unicode15::{contains, DIGIT, LETTER};
     let c: Vec<char> = t.chars().collect();
     let word = |ch: char| ch == '_' || contains(LETTER, ch) || contains(DIGIT, ch);
     let mut out = String::new();

@@ -7,8 +7,7 @@
 
 use serde_json::Value;
 
-/// The reserved string used to mark an unknown value.
-pub const UNKNOWN_SENTINEL: &str = "\u{0}oxid:unknown\u{0}";
+pub use crate::cty::json::UNKNOWN_SENTINEL;
 
 /// A fresh unknown value.
 pub fn unknown() -> Value {

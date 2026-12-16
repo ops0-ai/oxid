@@ -15,6 +15,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub use crate::cty::path::{marked_value, mask, mask_leaves, path_steps};
+
 use crate::config::types::{
     BinOp, Expression, ResourceConfig, TemplatePart, UnaryOp, Value, WorkspaceConfig,
 };
@@ -1049,106 +1051,6 @@ fn fold(e: &Expression, k: &str, key: &Const) -> Option<Const> {
             _ => None,
         },
         e => constant(e),
-    }
-}
-
-/// The top-level attribute of a saved mark and the `["key"]` / `[0]` steps into it (`None`
-/// steps: not a path this version writes; it then counts as the whole attribute).
-pub fn path_steps(mark: &str) -> (&str, Option<Vec<serde_json::Value>>) {
-    let (top, mut rest) = mark.split_at(mark.find('[').unwrap_or(mark.len()));
-    let mut steps = Vec::new();
-    while let Some(r) = rest.strip_prefix('[') {
-        let mut it = serde_json::Deserializer::from_str(r).into_iter::<serde_json::Value>();
-        let Some(Ok(step)) = it.next() else {
-            return (top, None);
-        };
-        let Some(r) = r[it.byte_offset()..].strip_prefix(']') else {
-            return (top, None);
-        };
-        steps.push(step);
-        rest = r;
-    }
-    (top, Some(steps))
-}
-
-/// The value a saved mark points to in `state`, or its whole top-level attribute when the
-/// path is not found there.
-pub fn marked_value<'v>(state: &'v serde_json::Value, mark: &str) -> Option<&'v serde_json::Value> {
-    let (top, steps) = path_steps(mark);
-    let attr = state.get(top)?;
-    let mut v = attr;
-    for s in steps.iter().flatten() {
-        let next = match s {
-            serde_json::Value::String(k) => v.get(k.as_str()),
-            n => n.as_u64().and_then(|i| v.get(i as usize)),
-        };
-        match next {
-            Some(n) => v = n,
-            None => return Some(attr),
-        }
-    }
-    Some(v)
-}
-
-/// Replaces what each saved mark points to in `state` by `with` (its whole top-level
-/// attribute when the path is not found there, e.g. an old history row whose key was
-/// renamed since).
-pub fn mask(state: &mut serde_json::Value, marks: &[String], with: &serde_json::Value) {
-    mask_paths(state, marks, with, false)
-}
-
-/// [`mask`] for a plan's states, which share marks: nothing is masked where the path names
-/// no element of a list or object that is there (a block another state has more of), or
-/// meets a value not yet known, since nothing shows there.
-pub fn mask_leaves(state: &mut serde_json::Value, marks: &[String], with: &serde_json::Value) {
-    mask_paths(state, marks, with, true)
-}
-
-fn mask_paths(
-    state: &mut serde_json::Value,
-    marks: &[String],
-    with: &serde_json::Value,
-    leaves: bool,
-) {
-    use crate::executor::unknown::UNKNOWN_SENTINEL;
-    for mark in marks {
-        let (top, steps) = path_steps(mark);
-        let Some(attr) = state.get_mut(top) else {
-            continue;
-        };
-        let found = steps.is_some_and(|steps| {
-            let mut v = &mut *attr;
-            for s in &steps {
-                if leaves && v.as_str() == Some(UNKNOWN_SENTINEL) {
-                    return true;
-                }
-                // Right kind of container, but no such element: nothing to mask.
-                let absent = match s {
-                    serde_json::Value::String(k) => {
-                        v.as_object().is_some_and(|o| !o.contains_key(k))
-                    }
-                    n => v
-                        .as_array()
-                        .is_some_and(|a| n.as_u64().is_some_and(|i| i as usize >= a.len())),
-                };
-                if leaves && absent {
-                    return true;
-                }
-                let next = match s {
-                    serde_json::Value::String(k) => v.get_mut(k.as_str()),
-                    n => n.as_u64().and_then(|i| v.get_mut(i as usize)),
-                };
-                match next {
-                    Some(n) => v = n,
-                    None => return false,
-                }
-            }
-            *v = with.clone();
-            true
-        });
-        if !found {
-            *attr = with.clone();
-        }
     }
 }
 

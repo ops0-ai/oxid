@@ -1,5 +1,8 @@
 //! Numbers as OpenTofu computes with them.
 //!
+//! [`Number`] holds a number as go-cty does: a binary float with its precision. The functions
+//! on JSON numbers below serve the evaluator until it computes on typed values:
+//!
 //! cty parses numbers to 512-bit binary floats and computes with them. Oxid does the same
 //! arithmetic (`Bf`) and stores the result in JSON as its shortest decimal: an integer, or an
 //! f64 that prints the same digits. A JSON f64 is read back as the decimal it prints as ([`Dec`]).
@@ -16,7 +19,7 @@ use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::Value as Json;
 
-use super::eval::Unsupported;
+use super::Unsupported;
 
 /// Significant digits up to which every decimal survives a round trip through f64.
 const F64_DIGITS: usize = 15;
@@ -434,6 +437,147 @@ pub fn compare(a: &serde_json::Number, b: &serde_json::Number) -> Ordering {
     Dec::from_json(a).cmp(&Dec::from_json(b))
 }
 
+/// A number as OpenTofu writes it as a string: all digits, never an exponent (`1e20` is
+/// `100000000000000000000`).
+pub fn number_string(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(f) if n.is_f64() => {
+            let shortest = f.to_string();
+            // Whole numbers print their exact value (2^64 is 18446744073709551616, not
+            // ...552000). Up to 15 significant digits a float is that decimal exactly as
+            // written (1e23), which OpenTofu keeps, so it prints those digits instead.
+            let digits = shortest.trim_start_matches('-').trim_end_matches('0').len();
+            if f.fract() == 0.0 && digits > 15 {
+                format!("{f:.0}")
+            } else {
+                shortest
+            }
+        }
+        _ => n.to_string(),
+    }
+}
+
+/// A number parsed from a string as cty converts one (decimal only, no spaces): `None` when the
+/// string is no number; an error when oxid cannot hold it.
+pub(crate) fn parse_number(s: &str) -> Result<Option<Json>> {
+    parse_text(s)?.map(|d| d.to_json()).transpose()
+}
+
+// ─── Go's big.Float.Text ────────────────────────────────────────────────────
+
+/// Whether `d` is a binary fraction: then cty holds it exactly, and a halfway case at a rounding
+/// position is a true tie (rounded to even) rather than decided by digits past 512 bits.
+pub(crate) fn dyadic(d: &Dec) -> bool {
+    held_exactly(d)
+}
+
+/// Go's `big.Float.Text(mode, prec)` of a non-negative number for `e`, `f` and `g`; `prec: None`
+/// is the shortest form.
+pub(crate) fn float_text(d: &Dec, mode: char, prec: Option<usize>) -> Result<String> {
+    let (mut mant, mut exp) = decimal_parts(&d.abs());
+    let shortest = prec.is_none();
+    let mut prec = prec.map_or(-1i64, |p| p as i64);
+    if shortest {
+        prec = match mode {
+            'e' => mant.len() as i64 - 1,
+            'f' => (mant.len() as i64 - exp).max(0),
+            _ => mant.len() as i64,
+        };
+    } else {
+        let n = match mode {
+            'e' => 1 + prec,
+            'f' => exp + prec,
+            _ => {
+                if prec == 0 {
+                    prec = 1;
+                }
+                prec
+            }
+        };
+        // cty holds a number that is not a binary fraction to 512 bits: past its decimal digits
+        // come digits oxid does not have. They decide a halfway rounding and show past them.
+        let exact = mant.is_empty() || dyadic(d);
+        if n >= 0 && (n as usize) < mant.len() {
+            let tie = mant[n as usize] == b'5' && n as usize + 1 == mant.len();
+            if tie && !exact {
+                return Err(unsupported(
+                    "format: rounding this number here depends on digits oxid does not hold",
+                ));
+            }
+            round_digits(&mut mant, &mut exp, n as usize, None);
+        } else if n > 100 && !exact {
+            return Err(unsupported(
+                "format: this many digits of the number are not held by oxid",
+            ));
+        }
+    }
+    Ok(match mode {
+        'e' => fmt_e(&mant, exp, prec),
+        'f' => fmt_f(&mant, exp, prec),
+        _ => {
+            let mut eprec = prec;
+            if eprec > mant.len() as i64 && mant.len() as i64 >= exp {
+                eprec = mant.len() as i64;
+            }
+            if shortest {
+                eprec = 6;
+            }
+            let e = exp - 1;
+            if e < -4 || e >= eprec {
+                let p = prec.min(mant.len() as i64);
+                fmt_e(&mant, exp, p - 1)
+            } else {
+                let p = if prec > exp { mant.len() as i64 } else { prec };
+                fmt_f(&mant, exp, (p - exp).max(0))
+            }
+        }
+    })
+}
+
+fn fmt_e(mant: &[u8], exp: i64, prec: i64) -> String {
+    let mut out = String::new();
+    out.push(mant.first().map_or('0', |c| *c as char));
+    if prec > 0 {
+        out.push('.');
+        let m = mant.len().min(prec as usize + 1);
+        if m > 1 {
+            out.push_str(std::str::from_utf8(&mant[1..m]).unwrap_or_default());
+        }
+        for _ in m.max(1)..=prec as usize {
+            out.push('0');
+        }
+    }
+    out.push('e');
+    let x = if mant.is_empty() { 0 } else { exp - 1 };
+    out.push(if x < 0 { '-' } else { '+' });
+    out.push_str(&format!("{:02}", x.abs()));
+    out
+}
+
+fn fmt_f(mant: &[u8], exp: i64, prec: i64) -> String {
+    let at = |i: i64| -> char {
+        match usize::try_from(i).ok().and_then(|i| mant.get(i)) {
+            Some(c) => *c as char,
+            None => '0',
+        }
+    };
+    let mut out = String::new();
+    if exp > 0 {
+        for i in 0..exp {
+            out.push(at(i));
+        }
+    } else {
+        out.push('0');
+    }
+    if prec > 0 {
+        out.push('.');
+        for i in 0..prec {
+            out.push(at(exp + i));
+        }
+    }
+    out
+}
+
 // ─── cty's 512-bit binary floats ────────────────────────────────────────────
 
 /// cty parses numbers to, and computes with, 512-bit binary floats.
@@ -450,13 +594,18 @@ impl Bf {
     /// `m * 2^e` (plus a nonzero remainder below its last bit when `sticky`), rounded to
     /// [`PREC`] bits, to nearest, ties to even. A sticky caller gives `m` more than PREC bits.
     fn round(m: BigInt, e: i64, sticky: bool) -> Bf {
+        Bf::round_to(m, e, sticky, PREC)
+    }
+
+    /// [`Bf::round`] to `prec` bits.
+    fn round_to(m: BigInt, e: i64, sticky: bool, prec: usize) -> Bf {
         let neg = m.is_negative();
         let mag = m.abs();
         let bits = mag.bits();
-        if bits <= PREC {
+        if bits <= prec {
             return Bf { m, e };
         }
-        let shift = bits - PREC;
+        let shift = bits - prec;
         let q: BigInt = &mag >> shift;
         let rem: BigInt = &mag - (&q << shift);
         let half: BigInt = BigInt::one() << (shift - 1);
@@ -467,7 +616,7 @@ impl Bf {
         };
         let mut q = if up { q + BigInt::one() } else { q };
         let mut e = e + shift as i64;
-        if q.bits() > PREC {
+        if q.bits() > prec {
             q >>= 1;
             e += 1;
         }
@@ -487,9 +636,14 @@ impl Bf {
 
     /// `n / den * 2^e`, rounded.
     fn quotient(n: BigInt, den: BigInt, e: i64) -> Bf {
-        let s = (PREC as i64 + 2 + den.abs().bits() as i64 - n.abs().bits() as i64).max(0);
+        Bf::quotient_to(n, den, e, PREC)
+    }
+
+    /// [`Bf::quotient`] rounded to `prec` bits.
+    fn quotient_to(n: BigInt, den: BigInt, e: i64, prec: usize) -> Bf {
+        let s = (prec as i64 + 2 + den.abs().bits() as i64 - n.abs().bits() as i64).max(0);
         let (q, r) = (n << s as usize).div_rem(&den);
-        Bf::round(q, e - s, !r.is_zero())
+        Bf::round_to(q, e - s, !r.is_zero(), prec)
     }
 
     fn add(&self, o: &Bf) -> Bf {
@@ -546,13 +700,18 @@ impl Bf {
     /// The shortest decimal that rounds back to this float (`big.Float.Text('f', -1)`, Go's
     /// `roundShortest` over the half-ulp interval at [`PREC`] bits).
     fn shortest(&self) -> Dec {
+        self.shortest_at(PREC)
+    }
+
+    /// [`Bf::shortest`] for a float of `prec` bits.
+    fn shortest_at(&self, prec: usize) -> Dec {
         if self.m.is_zero() {
             return Dec::zero();
         }
         let neg = self.m.is_negative();
         let mag = self.m.abs();
-        // Normalized to PREC+1 bits, so its last bit is half an ulp.
-        let s = PREC as i64 + 1 - mag.bits() as i64;
+        // Normalized to prec+1 bits, so its last bit is half an ulp.
+        let s = prec as i64 + 1 - mag.bits() as i64;
         let (mant, exp) = if s >= 0 {
             (&mag << s as usize, self.e - s)
         } else {
@@ -764,5 +923,457 @@ impl Sum {
         // As cty compares: with the bound rounded to 512 bits too.
         let b = Bf::from_dec(d);
         Bf::exact(&self.0.m, self.0.e).cmp(&Bf::exact(&b.m, b.e))
+    }
+}
+
+// ─── Numbers with their precision ───────────────────────────────────────────
+
+/// Integers of smaller magnitude are exact at every precision cty gives a number (53 bits or
+/// more).
+const SMALL: i64 = 1 << 53;
+
+/// A cty number: a binary float and its precision in bits, as go-cty holds a `big.Float`. The
+/// precision decides how results round and how the number prints: 512 bits for what is parsed
+/// from text, 64 for integers and 53 for floats from functions and providers, and what
+/// arithmetic makes of them (docs/design/0003-typed-values.md, 4.5). Equality and order compare
+/// values only, with `-0` equal to `0`.
+#[derive(Clone, Debug)]
+pub struct Number {
+    prec: u32,
+    kind: Kind,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    /// An integer of magnitude below 2^53, zero included: no `BigInt` for the common case.
+    Small(i64),
+    NegZero,
+    Inf {
+        neg: bool,
+    },
+    /// Any other finite value, `m * 2^e` with `m` odd and of at most `prec` bits.
+    Big(Bf),
+}
+
+/// A finite or infinite value apart from its precision, for arithmetic.
+enum Parts {
+    Zero { neg: bool },
+    Inf { neg: bool },
+    Fin(Bf),
+}
+
+impl Number {
+    /// cty's `NumberIntVal`: 64 bits.
+    pub fn int(i: i64) -> Number {
+        Number::exact(Parts::Fin(Bf { m: i.into(), e: 0 }), 64)
+    }
+
+    /// cty's `NumberUIntVal`: 64 bits.
+    pub fn uint(u: u64) -> Number {
+        Number::exact(Parts::Fin(Bf { m: u.into(), e: 0 }), 64)
+    }
+
+    /// `big.Float.SetInt` on a new float (`parseint`): as many bits as the integer has, and at
+    /// least 64.
+    pub fn big_int(i: BigInt) -> Number {
+        let prec = (i.bits() as u32).max(64);
+        Number::exact(Parts::Fin(Bf { m: i, e: 0 }), prec)
+    }
+
+    /// cty's `NumberFloatVal`: 53 bits. `None` for NaN, which cty has no value for.
+    pub fn float(f: f64) -> Option<Number> {
+        if f.is_nan() {
+            return None;
+        }
+        let neg = f.is_sign_negative();
+        let parts = if f.is_infinite() {
+            Parts::Inf { neg }
+        } else if f == 0.0 {
+            Parts::Zero { neg }
+        } else {
+            let bits = f.to_bits();
+            let exp = ((bits >> 52) & 0x7ff) as i64;
+            let frac = bits & ((1 << 52) - 1);
+            let (m, e) = match exp {
+                0 => (frac, -1074),
+                _ => (frac | 1 << 52, exp - 1075),
+            };
+            let m = BigInt::from(m);
+            Parts::Fin(Bf {
+                m: if neg { -m } else { m },
+                e,
+            })
+        };
+        Some(Number::exact(parts, 53))
+    }
+
+    /// cty's `ParseNumberVal`: `big.ParseFloat(s, 10, 512, ToNearestEven)`. A sign, then
+    /// `inf` or `Inf`, or decimal digits with an optional point and an optional exponent
+    /// (`e` for a power of ten, `p` for a power of two); nothing else, no spaces.
+    pub fn parse(s: &str) -> Option<Number> {
+        let (neg, body) = match s.as_bytes().first() {
+            Some(b'-') => (true, &s[1..]),
+            Some(b'+') => (false, &s[1..]),
+            _ => (false, s),
+        };
+        if body == "inf" || body == "Inf" {
+            return Some(Number::exact(Parts::Inf { neg }, 512));
+        }
+        if body.starts_with(['+', '-']) {
+            return None;
+        }
+        let (mant, shift) = match body.find(['p', 'P']) {
+            Some(i) if !body[..i].contains(['e', 'E']) => {
+                let x = &body[i + 1..];
+                let digits = x.strip_prefix(['+', '-']).unwrap_or(x);
+                if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                (
+                    &body[..i],
+                    x.parse::<i64>().ok().filter(|x| x.abs() < 1 << 30)?,
+                )
+            }
+            Some(_) => return None,
+            None => (body, 0),
+        };
+        let d = Dec::parse(mant)?;
+        if d.is_zero() {
+            return Some(Number::exact(Parts::Zero { neg }, 512));
+        }
+        let mut b = Bf::from_dec(&if neg { d.neg() } else { d });
+        b.e += shift;
+        Some(Number::exact(Parts::Fin(b), 512))
+    }
+
+    /// `parts`, already held in `prec` bits.
+    fn exact(parts: Parts, prec: u32) -> Number {
+        let kind = match parts {
+            Parts::Zero { neg: false } => Kind::Small(0),
+            Parts::Zero { neg: true } => Kind::NegZero,
+            Parts::Inf { neg } => Kind::Inf { neg },
+            Parts::Fin(Bf { mut m, mut e }) => {
+                let tz = m.trailing_zeros().unwrap_or(0);
+                m >>= tz;
+                e += tz as i64;
+                if e >= 0 && m.bits() as i64 + e <= 53 {
+                    // At most 53 bits: always an i64.
+                    Kind::Small((m << e as usize).to_i64().unwrap_or_default())
+                } else {
+                    Kind::Big(Bf { m, e })
+                }
+            }
+        };
+        Number { prec, kind }
+    }
+
+    /// `parts` rounded to `prec` bits.
+    fn rounded(parts: Parts, prec: u32) -> Number {
+        match parts {
+            Parts::Fin(b) => Number::exact(
+                Parts::Fin(Bf::round_to(b.m, b.e, false, prec as usize)),
+                prec,
+            ),
+            p => Number::exact(p, prec),
+        }
+    }
+
+    fn parts(&self) -> Parts {
+        match &self.kind {
+            Kind::Small(0) => Parts::Zero { neg: false },
+            Kind::Small(n) => Parts::Fin(Bf {
+                m: (*n).into(),
+                e: 0,
+            }),
+            Kind::NegZero => Parts::Zero { neg: true },
+            Kind::Inf { neg } => Parts::Inf { neg: *neg },
+            Kind::Big(b) => Parts::Fin(b.clone()),
+        }
+    }
+
+    /// The precision in bits.
+    pub fn prec(&self) -> u32 {
+        self.prec
+    }
+
+    pub fn is_infinite(&self) -> bool {
+        matches!(self.kind, Kind::Inf { .. })
+    }
+
+    /// Whether the sign is negative (`-0` included).
+    pub fn is_negative(&self) -> bool {
+        match &self.kind {
+            Kind::Small(n) => *n < 0,
+            Kind::NegZero => true,
+            Kind::Inf { neg } => *neg,
+            Kind::Big(b) => b.m.is_negative(),
+        }
+    }
+
+    pub fn is_int(&self) -> bool {
+        match &self.kind {
+            Kind::Small(_) | Kind::NegZero => true,
+            Kind::Inf { .. } => false,
+            Kind::Big(b) => b.e >= 0,
+        }
+    }
+
+    /// The value as an `i64`, when it is an integer in range.
+    pub fn as_i64(&self) -> Option<i64> {
+        match &self.kind {
+            Kind::Small(n) => Some(*n),
+            Kind::NegZero => Some(0),
+            Kind::Inf { .. } => None,
+            Kind::Big(b) if b.e >= 0 => (&b.m << b.e as usize).to_i64(),
+            Kind::Big(_) => None,
+        }
+    }
+
+    /// The value as an `f64`, when an `f64` holds it exactly (`big.Float.Float64` with
+    /// `big.Exact`).
+    pub fn as_f64(&self) -> Option<f64> {
+        let f = match &self.kind {
+            Kind::Small(n) => return Some(*n as f64),
+            Kind::NegZero => return Some(-0.0),
+            Kind::Inf { neg } => {
+                return Some(if *neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                })
+            }
+            Kind::Big(b) if b.m.bits() <= 53 => {
+                // Two steps, so a subnormal result is not lost to an intermediate underflow.
+                let half = b.e / 2;
+                b.m.to_f64()? * 2f64.powi(half as i32) * 2f64.powi((b.e - half) as i32)
+            }
+            Kind::Big(_) => return None,
+        };
+        (Number::float(f)? == *self).then_some(f)
+    }
+
+    /// The exact decimal value (`None` for an infinity; `-0` is zero).
+    pub fn to_dec(&self) -> Option<Dec> {
+        match &self.kind {
+            Kind::Small(n) => Some(Dec::from_i128((*n).into())),
+            Kind::NegZero => Some(Dec::zero()),
+            Kind::Inf { .. } => None,
+            Kind::Big(b) => Some(Bf::exact(&b.m, b.e)),
+        }
+    }
+
+    /// `big.Float.Text('f', -1)`: the shortest decimal that reads back as this number at its
+    /// precision, never an exponent; `-0`, `+Inf`, `-Inf`.
+    pub fn text(&self) -> String {
+        match &self.kind {
+            Kind::Small(n) => n.to_string(),
+            Kind::NegZero => "-0".into(),
+            Kind::Inf { neg: true } => "-Inf".into(),
+            Kind::Inf { neg: false } => "+Inf".into(),
+            Kind::Big(b) => b.shortest_at(self.prec as usize).text(),
+        }
+    }
+
+    /// `big.Float.Text('g', 10)`, which cty hashes set elements by.
+    pub(crate) fn hash_text(&self) -> Result<String> {
+        let Some(d) = self.to_dec() else {
+            return Ok(self.text());
+        };
+        let sign = if self.is_negative() { "-" } else { "" };
+        Ok(format!("{sign}{}", float_text(&d.abs(), 'g', Some(10))?))
+    }
+
+    pub fn neg(&self) -> Number {
+        let kind = match &self.kind {
+            Kind::Small(0) => Kind::NegZero,
+            Kind::Small(n) => Kind::Small(-n),
+            Kind::NegZero => Kind::Small(0),
+            Kind::Inf { neg } => Kind::Inf { neg: !neg },
+            Kind::Big(b) => Kind::Big(b.neg()),
+        };
+        Number {
+            prec: self.prec,
+            kind,
+        }
+    }
+
+    /// `a + b` (cty's `Add`): rounded to the larger precision.
+    pub fn add(&self, o: &Number) -> Result<Number> {
+        self.add_at(
+            o,
+            self.prec.max(o.prec),
+            "can't compute sum of opposing infinities",
+        )
+    }
+
+    /// `a - b` (cty's `Subtract`).
+    pub fn sub(&self, o: &Number) -> Result<Number> {
+        self.add_at(
+            &o.neg(),
+            self.prec.max(o.prec),
+            "can't subtract infinity from itself",
+        )
+    }
+
+    /// `big.Float.Add` into a float of `prec` bits.
+    fn add_at(&self, o: &Number, prec: u32, nan: &str) -> Result<Number> {
+        if let (Kind::Small(a), Kind::Small(b)) = (&self.kind, &o.kind) {
+            let s = a + b;
+            if s != 0 && s.abs() < SMALL {
+                return Ok(Number {
+                    prec,
+                    kind: Kind::Small(s),
+                });
+            }
+        }
+        let parts = match (self.parts(), o.parts()) {
+            (Parts::Inf { neg: a }, Parts::Inf { neg: b }) if a != b => bail!("{nan}"),
+            (Parts::Inf { neg }, _) | (_, Parts::Inf { neg }) => Parts::Inf { neg },
+            (Parts::Zero { neg: a }, Parts::Zero { neg: b }) => Parts::Zero { neg: a && b },
+            (Parts::Zero { .. }, x) | (x, Parts::Zero { .. }) => x,
+            (Parts::Fin(a), Parts::Fin(b)) => {
+                let e = a.e.min(b.e);
+                let m = (a.m << (a.e - e) as usize) + (b.m << (b.e - e) as usize);
+                // A sum that cancels is +0 when rounding to nearest, as in big.Float.
+                match m.is_zero() {
+                    true => Parts::Zero { neg: false },
+                    false => Parts::Fin(Bf { m, e }),
+                }
+            }
+        };
+        Ok(Number::rounded(parts, prec))
+    }
+
+    /// `a * b` (cty's `Multiply`): the 512-bit product, at the larger precision or more if the
+    /// product needs more bits.
+    pub fn mul(&self, o: &Number) -> Result<Number> {
+        let prec = self.prec.max(o.prec);
+        if let (Kind::Small(a), Kind::Small(b)) = (&self.kind, &o.kind) {
+            let p = i128::from(*a) * i128::from(*b);
+            if p != 0 && p.abs() < i128::from(SMALL) {
+                return Ok(Number {
+                    prec,
+                    kind: Kind::Small(p as i64),
+                });
+            }
+        }
+        let r = self.mul_at(o, PREC as u32)?;
+        let min_prec = match &r.kind {
+            Kind::Big(b) => b.m.bits() as u32,
+            Kind::Small(n) if *n != 0 => 64 - n.unsigned_abs().leading_zeros() - n.trailing_zeros(),
+            _ => 0,
+        };
+        Ok(Number {
+            prec: prec.max(min_prec),
+            kind: r.kind,
+        })
+    }
+
+    /// `big.Float.Mul` into a float of `prec` bits.
+    fn mul_at(&self, o: &Number, prec: u32) -> Result<Number> {
+        let neg = self.is_negative() != o.is_negative();
+        let parts = match (self.parts(), o.parts()) {
+            (Parts::Zero { .. }, Parts::Inf { .. }) | (Parts::Inf { .. }, Parts::Zero { .. }) => {
+                bail!("can't multiply zero by infinity")
+            }
+            (Parts::Inf { .. }, _) | (_, Parts::Inf { .. }) => Parts::Inf { neg },
+            (Parts::Zero { .. }, _) | (_, Parts::Zero { .. }) => Parts::Zero { neg },
+            (Parts::Fin(a), Parts::Fin(b)) => Parts::Fin(Bf {
+                m: a.m * b.m,
+                e: a.e + b.e,
+            }),
+        };
+        Ok(Number::rounded(parts, prec))
+    }
+
+    /// `a / b` (cty's `Divide`): rounded to the larger precision; `x / 0` is an infinity.
+    pub fn div(&self, o: &Number) -> Result<Number> {
+        let prec = self.prec.max(o.prec);
+        let neg = self.is_negative() != o.is_negative();
+        let parts = match (self.parts(), o.parts()) {
+            (Parts::Zero { .. }, Parts::Zero { .. }) | (Parts::Inf { .. }, Parts::Inf { .. }) => {
+                bail!("can't divide zero by zero or infinity by infinity")
+            }
+            (Parts::Inf { .. }, _) | (_, Parts::Zero { .. }) => Parts::Inf { neg },
+            (Parts::Zero { .. }, _) | (_, Parts::Inf { .. }) => Parts::Zero { neg },
+            (Parts::Fin(a), Parts::Fin(b)) => {
+                let q = Bf::quotient_to(a.m.abs(), b.m.abs(), a.e - b.e, prec as usize);
+                Parts::Fin(if neg { q.neg() } else { q })
+            }
+        };
+        Ok(Number::exact(parts, prec))
+    }
+
+    /// `a % b` (cty's `Modulo`): `a - b * trunc(a / b)`, each step at `a`'s precision; `a % 0`
+    /// is `a`.
+    pub fn rem(&self, o: &Number) -> Result<Number> {
+        if matches!(o.kind, Kind::Small(0) | Kind::NegZero) {
+            return Ok(self.clone());
+        }
+        if self.is_infinite() || o.is_infinite() {
+            bail!("can't use modulo with zero and infinity");
+        }
+        let q = match self.div(o)?.parts() {
+            Parts::Fin(b) => b.trunc(),
+            _ => BigInt::zero(),
+        };
+        let q = match q.is_zero() {
+            true => Number::exact(Parts::Zero { neg: false }, self.prec),
+            false => Number::rounded(Parts::Fin(Bf { m: q, e: 0 }), self.prec),
+        };
+        let p = o.mul_at(&q, self.prec)?;
+        self.add_at(
+            &p.neg(),
+            self.prec,
+            "can't use modulo with zero and infinity",
+        )
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, o: &Number) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+
+impl Eq for Number {}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, o: &Number) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Number {
+    fn cmp(&self, o: &Number) -> Ordering {
+        if let (Kind::Small(a), Kind::Small(b)) = (&self.kind, &o.kind) {
+            return a.cmp(b);
+        }
+        let rank = |p: &Parts| match p {
+            Parts::Inf { neg: true } => 0,
+            Parts::Inf { neg: false } => 2,
+            _ => 1,
+        };
+        match (self.parts(), o.parts()) {
+            (a, b) if rank(&a) != rank(&b) || rank(&a) != 1 => rank(&a).cmp(&rank(&b)),
+            (a, b) => {
+                let fin = |p: Parts| match p {
+                    Parts::Fin(b) => b,
+                    _ => Bf {
+                        m: BigInt::zero(),
+                        e: 0,
+                    },
+                };
+                let (a, b) = (fin(a), fin(b));
+                let e = a.e.min(b.e);
+                (a.m << (a.e - e) as usize).cmp(&(b.m << (b.e - e) as usize))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
     }
 }

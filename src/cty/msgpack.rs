@@ -1,0 +1,240 @@
+//! cty's msgpack encoding, as providers exchange values (go-cty's `msgpack` package).
+
+use std::collections::BTreeMap;
+
+use anyhow::{anyhow, Context, Result};
+use rmpv::Value as Mp;
+
+use super::{convert, Number, Path, Step, Type, Value};
+
+fn at(path: &Path, msg: impl std::fmt::Display) -> anyhow::Error {
+    match path.0.is_empty() {
+        true => anyhow!("{msg}"),
+        false => anyhow!("{path}: {msg}"),
+    }
+}
+
+/// `v` as msgpack of type `ty`, as go-cty's `msgpack.Marshal` writes it: converted to `ty`
+/// first; a number as an integer when it is one in 64 bits, a float when a float64 holds it
+/// exactly, else its decimal text; an unknown as extension 0; a value in a `Dynamic` position
+/// as `[type JSON, value]`. A marked value is refused: the caller unmarks it.
+pub fn encode(v: &Value, ty: &Type) -> Result<Vec<u8>> {
+    let v = match v.ty().conforms_to(ty) {
+        true => v.clone(),
+        false => convert(v, ty)?,
+    };
+    let mp = marshal(&v, ty, &mut Path::default())?;
+    let mut buf = Vec::new();
+    rmpv::encode::write_value(&mut buf, &mp).context("Failed to encode value as msgpack")?;
+    Ok(buf)
+}
+
+fn marshal(v: &Value, ty: &Type, path: &mut Path) -> Result<Mp> {
+    if let Value::Marked(..) = v {
+        return Err(at(path, "value has marks, so it cannot be serialized"));
+    }
+    let vty = v.ty();
+    if *ty == Type::Dynamic && vty != Type::Dynamic {
+        let type_json = vty.to_json().to_string().into_bytes();
+        return Ok(Mp::Array(vec![
+            Mp::Binary(type_json),
+            marshal(v, &vty, path)?,
+        ]));
+    }
+    let mut child = |step: Step, v: &Value, t: &Type| {
+        path.0.push(step);
+        let r = marshal(v, t, path);
+        path.0.pop();
+        r
+    };
+    Ok(match v {
+        Value::Unknown(..) => Mp::Ext(0, vec![0]),
+        Value::Null(_) => Mp::Nil,
+        Value::Bool(b) => Mp::Boolean(*b),
+        Value::String(s) => Mp::from(&**s),
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => Mp::from(i),
+            (None, Some(f)) => Mp::F64(f),
+            (None, None) => Mp::from(n.text()),
+        },
+        Value::List(e, items) | Value::Set(e, items) => {
+            let e = ty.element_type().unwrap_or(e);
+            Mp::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| child(Step::Index(i as u64), x, e))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        Value::Tuple(items) => {
+            let ts: Vec<Type> = match ty {
+                Type::Tuple(ts) => ts.to_vec(),
+                _ => items.iter().map(Value::ty).collect(),
+            };
+            Mp::Array(
+                items
+                    .iter()
+                    .zip(ts.iter())
+                    .enumerate()
+                    .map(|(i, (x, t))| child(Step::Index(i as u64), x, t))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        Value::Map(e, m) => {
+            let e = ty.element_type().unwrap_or(e);
+            Mp::Map(
+                m.iter()
+                    .map(|(k, x)| Ok((Mp::from(k.as_str()), child(Step::Key(k.clone()), x, e)?)))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        Value::Object(m) => Mp::Map(
+            m.iter()
+                .map(|(k, x)| {
+                    let t = match ty {
+                        Type::Object(o) => o.attrs.get(k).cloned().unwrap_or(Type::Dynamic),
+                        _ => x.ty(),
+                    };
+                    Ok((Mp::from(k.as_str()), child(Step::Attr(k.clone()), x, &t)?))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Value::Marked(..) => return Err(at(path, "value has marks, so it cannot be serialized")),
+    })
+}
+
+/// msgpack of type `ty` as a value, as go-cty's `msgpack.Unmarshal` reads it: any extension
+/// is an unknown of the expected type (refinements are not read yet); integers are 64-bit
+/// numbers, floats 53-bit, numbers sent as text 512-bit; a `Dynamic` position holds
+/// `[type JSON, value]`.
+pub fn decode(bytes: &[u8], ty: &Type) -> Result<Value> {
+    let mp = rmpv::decode::read_value(&mut &bytes[..]).context("Failed to decode msgpack")?;
+    unmarshal(&mp, ty, &mut Path::default())
+}
+
+/// A list, set or map of `elems`; with dynamic parts in `ety`, of the type the elements
+/// turned out to have, as cty's `ListVal` infers it.
+fn element_type(ety: &Type, first: Option<&Value>) -> Type {
+    match (ety.has_dynamic(), first) {
+        (true, Some(v)) => v.ty(),
+        _ => ety.clone(),
+    }
+}
+
+fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
+    if let Mp::Ext(..) = mp {
+        return Ok(Value::unknown(ty.clone()));
+    }
+    if *ty == Type::Dynamic {
+        return match mp {
+            Mp::Nil => Ok(Value::null(Type::Dynamic)),
+            Mp::Array(pair) if pair.len() == 2 => {
+                let type_json = match &pair[0] {
+                    Mp::Binary(b) => b.as_slice(),
+                    Mp::String(s) => s.as_bytes(),
+                    _ => return Err(at(path, "invalid dynamic type")),
+                };
+                let t = serde_json::from_slice(type_json)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|j| Type::from_json(&j))
+                    .map_err(|e| at(path, e))?;
+                unmarshal(&pair[1], &t, path)
+            }
+            _ => Err(at(
+                path,
+                "dynamic value array must have exactly two elements",
+            )),
+        };
+    }
+    if let Mp::Nil = mp {
+        return Ok(Value::null(ty.clone()));
+    }
+    let mut child = |step: Step, mp: &Mp, t: &Type| {
+        path.0.push(step);
+        let r = unmarshal(mp, t, path);
+        path.0.pop();
+        r
+    };
+    Ok(match (ty, mp) {
+        (Type::Bool, Mp::Boolean(b)) => Value::Bool(*b),
+        (Type::Number, Mp::Integer(i)) => match (i.as_i64(), i.as_u64()) {
+            (Some(i), _) => Value::Number(Number::int(i)),
+            (None, Some(u)) => Value::Number(Number::uint(u)),
+            _ => return Err(at(path, "number is required")),
+        },
+        (Type::Number, Mp::F32(f)) => float(f64::from(*f), path)?,
+        (Type::Number, Mp::F64(f)) => float(*f, path)?,
+        (Type::Number, Mp::String(s)) => match s.as_str().and_then(Number::parse) {
+            Some(n) => Value::Number(n),
+            None => return Err(at(path, "number is required")),
+        },
+        (Type::String, Mp::String(s)) => match s.as_str() {
+            Some(s) => Value::string(s),
+            None => return Err(at(path, "string is required")),
+        },
+        (Type::List(e) | Type::Set(e), Mp::Array(items)) => {
+            let elems = items
+                .iter()
+                .enumerate()
+                .map(|(i, x)| child(Step::Index(i as u64), x, e))
+                .collect::<Result<Vec<_>>>()?;
+            let t = element_type(e, elems.first());
+            match ty {
+                Type::Set(_) => Value::set(t, elems),
+                _ => Value::list(t, elems),
+            }
+            .map_err(|e| at(path, e))?
+        }
+        (Type::Map(e), Mp::Map(entries)) => {
+            let mut m = BTreeMap::new();
+            for (k, x) in entries {
+                let Some(k) = k.as_str() else {
+                    return Err(at(path, "map key must be a string"));
+                };
+                m.insert(k.to_string(), child(Step::Key(k.to_string()), x, e)?);
+            }
+            let t = element_type(e, m.values().next());
+            Value::map(t, m).map_err(|e| at(path, e))?
+        }
+        (Type::Tuple(ts), Mp::Array(items)) => {
+            if items.len() != ts.len() {
+                return Err(at(path, format!("must have exactly {} elements", ts.len())));
+            }
+            Value::tuple(
+                items
+                    .iter()
+                    .zip(ts.iter())
+                    .enumerate()
+                    .map(|(i, (x, t))| child(Step::Index(i as u64), x, t))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        (Type::Object(o), Mp::Map(entries)) => {
+            if entries.len() != o.attrs.len() {
+                return Err(at(
+                    path,
+                    format!("must have exactly {} attributes", o.attrs.len()),
+                ));
+            }
+            let mut m = BTreeMap::new();
+            for (k, x) in entries {
+                let Some(k) = k.as_str() else {
+                    return Err(at(path, "invalid attribute name"));
+                };
+                let Some(t) = o.attrs.get(k) else {
+                    return Err(at(path, format!("unsupported attribute \"{k}\"")));
+                };
+                m.insert(k.to_string(), child(Step::Attr(k.to_string()), x, t)?);
+            }
+            Value::object(m)
+        }
+        (t, _) => return Err(at(path, format!("{} is required", t.friendly_name()))),
+    })
+}
+
+fn float(f: f64, path: &Path) -> Result<Value> {
+    Number::float(f)
+        .map(Value::Number)
+        .ok_or_else(|| at(path, "number is required"))
+}

@@ -11,11 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use dashmap::DashMap;
 use serde_json::Value as Json;
 
-/// A feature oxid does not evaluate yet, where OpenTofu would give a value. `try` and `can`
-/// re-raise it: falling back would silently give a different value than OpenTofu.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct Unsupported(pub String);
+pub use crate::cty::Unsupported;
 
 /// A reference OpenTofu rejects before evaluating (`count.index` without `count`,
 /// `terraform.x`): an error in the configuration, which `try` and `can` re-raise.
@@ -41,6 +37,11 @@ use super::unknown::{contains_unknown, is_unknown, unknown};
 use crate::config::types::{
     BinOp, Expression, ResourceIndex, TemplatePart, UnaryOp, Value, WorkspaceConfig,
 };
+pub(crate) use crate::cty::convert::{ty_of, unify_elements, unify_json as unify, unify_types, Ty};
+pub use crate::cty::number::number_string;
+use crate::cty::number::parse_number;
+pub(crate) use crate::cty::set::values_equal;
+use crate::cty::typeexpr::parse_type;
 
 /// Names declared in the configuration. Used to tell "declared but not known yet"
 /// (unknown) apart from "does not exist" (error).
@@ -1306,26 +1307,6 @@ fn normalize_numbers(v: Json) -> Result<Json> {
     })
 }
 
-/// A number as OpenTofu writes it as a string: all digits, never an exponent (`1e20` is
-/// `100000000000000000000`).
-pub fn number_string(n: &serde_json::Number) -> String {
-    match n.as_f64() {
-        Some(f) if n.is_f64() => {
-            let shortest = f.to_string();
-            // Whole numbers print their exact value (2^64 is 18446744073709551616, not
-            // ...552000). Up to 15 significant digits a float is that decimal exactly as
-            // written (1e23), which OpenTofu keeps, so it prints those digits instead.
-            let digits = shortest.trim_start_matches('-').trim_end_matches('0').len();
-            if f.fract() == 0.0 && digits > 15 {
-                format!("{f:.0}")
-            } else {
-                shortest
-            }
-        }
-        _ => n.to_string(),
-    }
-}
-
 fn scalar_to_string(v: &Json) -> Result<String> {
     match v {
         Json::String(s) => Ok(s.clone()),
@@ -1333,31 +1314,6 @@ fn scalar_to_string(v: &Json) -> Result<String> {
         Json::Bool(b) => Ok(b.to_string()),
         other => bail!("expected a string, got {}", type_name(other)),
     }
-}
-
-pub(crate) fn values_equal(l: &Json, r: &Json) -> bool {
-    match (l, r) {
-        (Json::Number(a), Json::Number(b)) => {
-            super::number::compare(a, b) == std::cmp::Ordering::Equal
-        }
-        (Json::Array(a), Json::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equal(x, y))
-        }
-        (Json::Object(a), Json::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, x)| b.get(k).is_some_and(|y| values_equal(x, y)))
-        }
-        _ => l == r,
-    }
-}
-
-/// A number parsed from a string as cty converts one (decimal only, no spaces): `None` when the
-/// string is no number; an error when oxid cannot hold it.
-fn parse_number(s: &str) -> Result<Option<Json>> {
-    super::number::parse_text(s)?
-        .map(|d| d.to_json())
-        .transpose()
 }
 
 fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
@@ -1742,168 +1698,6 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
     out
 }
 
-/// A value's type, as cty unifies types (`null` fits any).
-#[derive(Clone, PartialEq)]
-pub(crate) enum Ty {
-    Null,
-    Str,
-    Num,
-    Bool,
-    Tuple(Vec<Ty>),
-    Obj(std::collections::BTreeMap<String, Ty>),
-    List(Box<Ty>),
-    Map(Box<Ty>),
-}
-
-pub(crate) fn ty_of(v: &Json) -> Ty {
-    match v {
-        Json::Null => Ty::Null,
-        Json::String(_) => Ty::Str,
-        Json::Number(_) => Ty::Num,
-        Json::Bool(_) => Ty::Bool,
-        Json::Array(a) => Ty::Tuple(a.iter().map(ty_of).collect()),
-        Json::Object(m) => Ty::Obj(m.iter().map(|(k, v)| (k.clone(), ty_of(v))).collect()),
-    }
-}
-
-/// cty's `UnifyUnsafe`: the one type all of `tys` convert to.
-pub(crate) fn unify_types(tys: &[Ty]) -> Result<Ty> {
-    unify_types_with(tys, false)
-}
-
-/// [`unify_types`]; `null_ok`: a bare `null` may stand beside lists and objects here (the
-/// values of a map, as `tomap` takes them). Below the top it never may, as in cty.
-fn unify_types_with(tys: &[Ty], null_ok: bool) -> Result<Ty> {
-    let structured = |t: &Ty| matches!(t, Ty::Tuple(_) | Ty::Obj(_) | Ty::List(_) | Ty::Map(_));
-    if !null_ok && tys.contains(&Ty::Null) && tys.iter().any(structured) {
-        bail!("cannot convert null and a list or object to one type");
-    }
-    let tys: Vec<&Ty> = tys.iter().filter(|t| **t != Ty::Null).collect();
-    let Some(first) = tys.first() else {
-        return Ok(Ty::Null);
-    };
-    if tys.iter().all(|t| t == first) {
-        return Ok((*first).clone());
-    }
-    let prim = |t: &Ty| matches!(t, Ty::Str | Ty::Num | Ty::Bool);
-    if tys.iter().all(|t| prim(t)) {
-        if tys.iter().any(|t| **t == Ty::Str) {
-            return Ok(Ty::Str);
-        }
-        bail!("cannot convert numbers and bools to one type");
-    }
-    let elems = |t: &Ty| -> Option<Vec<Ty>> {
-        match t {
-            Ty::Tuple(v) => Some(v.clone()),
-            Ty::List(e) => Some(vec![(**e).clone()]),
-            _ => None,
-        }
-    };
-    // Tuples of one length unify element by element; otherwise into a list.
-    let tuples: Option<Vec<&Vec<Ty>>> = tys
-        .iter()
-        .map(|t| match t {
-            Ty::Tuple(v) => Some(v),
-            _ => None,
-        })
-        .collect();
-    if let Some(tuples) = tuples {
-        if tuples.iter().all(|t| t.len() == tuples[0].len()) {
-            return (0..tuples[0].len())
-                .map(|k| unify_types(&tuples.iter().map(|t| t[k].clone()).collect::<Vec<_>>()))
-                .collect::<Result<Vec<_>>>()
-                .map(Ty::Tuple);
-        }
-    }
-    if let Some(all) = tys.iter().map(|t| elems(t)).collect::<Option<Vec<_>>>() {
-        let flat: Vec<Ty> = all.into_iter().flatten().collect();
-        return Ok(Ty::List(Box::new(unify_types(&flat)?)));
-    }
-    let objs: Option<Vec<&std::collections::BTreeMap<String, Ty>>> = tys
-        .iter()
-        .map(|t| match t {
-            Ty::Obj(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    if let Some(objs) = objs {
-        if objs.iter().all(|m| m.keys().eq(objs[0].keys())) {
-            let mut out = std::collections::BTreeMap::new();
-            for k in objs[0].keys() {
-                let attr: Vec<Ty> = objs.iter().map(|m| m[k].clone()).collect();
-                out.insert(k.clone(), unify_types(&attr)?);
-            }
-            return Ok(Ty::Obj(out));
-        }
-    }
-    let values = |t: &Ty| -> Option<Vec<Ty>> {
-        match t {
-            Ty::Obj(m) => Some(m.values().cloned().collect()),
-            Ty::Map(e) => Some(vec![(**e).clone()]),
-            _ => None,
-        }
-    };
-    if let Some(all) = tys.iter().map(|t| values(t)).collect::<Option<Vec<_>>>() {
-        let flat: Vec<Ty> = all.into_iter().flatten().collect();
-        return Ok(Ty::Map(Box::new(unify_types(&flat)?)));
-    }
-    bail!("the values have no common type")
-}
-
-/// `v` converted to `ty` (one `unify_types` gave).
-fn convert_value(v: &Json, ty: &Ty) -> Result<Json> {
-    Ok(match (v, ty) {
-        (Json::Null, _) | (_, Ty::Null) => v.clone(),
-        (Json::Number(n), Ty::Str) => Json::String(super::number::to_text(n)?),
-        (Json::Bool(b), Ty::Str) => Json::String(b.to_string()),
-        (Json::Array(a), Ty::List(e)) => Json::Array(
-            a.iter()
-                .map(|x| convert_value(x, e))
-                .collect::<Result<_>>()?,
-        ),
-        (Json::Array(a), Ty::Tuple(ts)) => Json::Array(
-            a.iter()
-                .zip(ts)
-                .map(|(x, t)| convert_value(x, t))
-                .collect::<Result<_>>()?,
-        ),
-        (Json::Object(m), Ty::Map(e)) => Json::Object(
-            m.iter()
-                .map(|(k, x)| Ok((k.clone(), convert_value(x, e)?)))
-                .collect::<Result<_>>()?,
-        ),
-        (Json::Object(m), Ty::Obj(ts)) => Json::Object(
-            m.iter()
-                .map(|(k, x)| {
-                    Ok((
-                        k.clone(),
-                        ts.get(k).map_or(Ok(x.clone()), |t| convert_value(x, t))?,
-                    ))
-                })
-                .collect::<Result<_>>()?,
-        ),
-        _ => v.clone(),
-    })
-}
-
-/// Elements of a list or set have one type: cty unifies them (`toset(["b", 1])` is
-/// `["1", "b"]`, `tolist([[1], ["a"]])` is `[["1"], ["a"]]`).
-/// The elements of a list or set (`tolist`, `toset`, `distinct`, the set functions): as
-/// [`unify`], and a bare `null` beside a list or object has no common type, as in cty.
-pub(crate) fn unify_elements(items: &[Json]) -> Result<Vec<Json>> {
-    let ty = unify_types(&items.iter().map(ty_of).collect::<Vec<_>>())
-        .context("cannot convert the values to a list or set of any single type")?;
-    items.iter().map(|v| convert_value(v, &ty)).collect()
-}
-
-/// Values unified as a map's (`tomap`) or arguments' (`coalesce`): a top-level `null` may
-/// stand beside lists and objects.
-pub(crate) fn unify(items: &[Json]) -> Result<Vec<Json>> {
-    let ty = unify_types_with(&items.iter().map(ty_of).collect::<Vec<_>>(), true)
-        .context("cannot convert the values to a list or set of any single type")?;
-    items.iter().map(|v| convert_value(v, &ty)).collect()
-}
-
 /// A set's elements in cty's order (see `functions::set_order`).
 fn set_elements(items: &[Json]) -> Result<Vec<Json>> {
     super::functions::set_order(items.to_vec(), None)
@@ -2015,7 +1809,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         }
         "jsonencode" => {
             arity(1)?;
-            Json::String(super::functions::json_text(&a[0])?)
+            Json::String(crate::cty::json::json_text(&a[0])?)
         }
         "jsondecode" => {
             arity(1)?;
@@ -2471,159 +2265,11 @@ pub fn check_output_preconditions(
     Ok(())
 }
 
-/// A variable's `type` (as written, e.g. `list(object({ a = string }))`) as an HCL expression.
-fn parse_type(ty: &str) -> Result<hcl::Expression> {
-    let body: hcl::Body =
-        hcl::from_str(&format!("t = {ty}")).with_context(|| format!("invalid type `{ty}`"))?;
-    Ok(body
-        .attributes()
-        .next()
-        .with_context(|| format!("invalid type `{ty}`"))?
-        .expr()
-        .clone())
-}
-
-/// Convert a variable value to its type constraint, as Terraform does: strings, numbers and
-/// bools convert to each other where the value allows, collections convert their elements,
-/// objects take the declared attributes (missing `optional(...)` ones get their default or
-/// null). Anything else is an error naming the path (`[0].port`).
+/// [`crate::cty::typeexpr::convert_to_type`], evaluating `optional` defaults here.
 fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
-    use hcl::Expression as E;
-    if v.is_null() {
-        return Ok(v);
-    }
-    let at = |what: &str| match path {
-        "" => anyhow!("{what} is required"),
-        p => anyhow!("{p}: {what} is required"),
-    };
-    let simple = match ty {
-        E::Variable(name) => Some(name.as_str()),
-        E::String(name) => Some(name.as_str()),
-        _ => None,
-    };
-    if let Some(name) = simple {
-        return match name {
-            "any" => Ok(v),
-            "string" => match v {
-                Json::String(_) => Ok(v),
-                Json::Number(n) => Ok(Json::String(number_string(&n))),
-                Json::Bool(b) => Ok(Json::String(b.to_string())),
-                _ => Err(at("a string")),
-            },
-            "number" => match &v {
-                Json::Number(_) => Ok(v),
-                Json::String(s) => parse_number(s)?.ok_or_else(|| at("a number")),
-                _ => Err(at("a number")),
-            },
-            "bool" => match v.as_str() {
-                Some("true" | "1") => Ok(Json::Bool(true)),
-                Some("false" | "0") => Ok(Json::Bool(false)),
-                _ if v.is_boolean() => Ok(v),
-                _ => Err(at("a bool")),
-            },
-            // Legacy bare collection types: of any element type
-            "list" | "set" | "map" => {
-                convert_to_type(v, &parse_type(&format!("{name}(any)"))?, path)
-            }
-            other => bail!("unknown type `{other}`"),
-        };
-    }
-    let E::FuncCall(f) = ty else {
-        bail!("invalid type constraint `{ty}`");
-    };
-    let kind = f.name.name.as_str();
-    let arg = match f.args.as_slice() {
-        [a] => a,
-        _ => bail!("invalid type constraint `{ty}`"),
-    };
-    let item = |i: &dyn std::fmt::Display| match path {
-        "" => format!("[{i}]"),
-        p => format!("{p}[{i}]"),
-    };
-    Ok(match (kind, v) {
-        ("list" | "set", Json::Array(items)) => {
-            let items = items
-                .into_iter()
-                .enumerate()
-                .map(|(i, x)| convert_to_type(x, arg, &item(&i)))
-                .collect::<Result<Vec<_>>>()?;
-            Json::Array(if kind == "set" {
-                set_elements(&items)?
-            } else {
-                items
-            })
-        }
-        ("list" | "set", _) => return Err(at(&format!("a {kind}"))),
-        ("map", Json::Object(m)) => Json::Object(
-            m.into_iter()
-                .map(|(k, x)| {
-                    let p = item(&format!("\"{k}\""));
-                    Ok((k, convert_to_type(x, arg, &p)?))
-                })
-                .collect::<Result<_>>()?,
-        ),
-        ("map", _) => return Err(at("a map")),
-        ("tuple", Json::Array(items)) => {
-            let E::Array(types) = arg else {
-                bail!("invalid type constraint `{ty}`");
-            };
-            if items.len() != types.len() {
-                return Err(at(&format!("a tuple of {} elements", types.len())));
-            }
-            Json::Array(
-                items
-                    .into_iter()
-                    .zip(types)
-                    .enumerate()
-                    .map(|(i, (x, t))| convert_to_type(x, t, &item(&i)))
-                    .collect::<Result<_>>()?,
-            )
-        }
-        ("tuple", _) => return Err(at("a tuple")),
-        ("object", Json::Object(mut m)) => {
-            let E::Object(attrs) = arg else {
-                bail!("invalid type constraint `{ty}`");
-            };
-            let mut out = serde_json::Map::new();
-            for (key, attr_ty) in attrs.iter() {
-                let name = match key {
-                    hcl::ObjectKey::Identifier(id) => id.to_string(),
-                    hcl::ObjectKey::Expression(E::String(s)) => s.clone(),
-                    hcl::ObjectKey::Expression(E::Variable(v)) => v.to_string(),
-                    other => bail!("invalid attribute name `{other:?}` in type `{ty}`"),
-                };
-                let p = match path {
-                    "" => name.clone(),
-                    p => format!("{p}.{name}"),
-                };
-                // optional(type) / optional(type, default)
-                let (attr_ty, default, optional) = match attr_ty {
-                    E::FuncCall(o) if o.name.name.as_str() == "optional" => match o.args.as_slice()
-                    {
-                        [t] => (t, None, true),
-                        [t, d] => (t, Some(d), true),
-                        _ => bail!("invalid `optional` in type `{ty}`"),
-                    },
-                    t => (t, None, false),
-                };
-                let value = match m.remove(&name) {
-                    Some(x) if !x.is_null() => x,
-                    _ if optional => match default {
-                        Some(d) => {
-                            let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
-                            eval_expr(&d, &EvalContext::plan_only(HashMap::new()))?
-                        }
-                        None => Json::Null,
-                    },
-                    Some(x) => x,
-                    None => bail!("{p}: attribute is required"),
-                };
-                out.insert(name, convert_to_type(value, attr_ty, &p)?);
-            }
-            Json::Object(out)
-        }
-        ("object", _) => return Err(at("an object")),
-        _ => bail!("unsupported type constraint `{ty}`"),
+    crate::cty::typeexpr::convert_to_type(v, ty, path, &|d| {
+        let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
+        eval_expr(&d, &EvalContext::plan_only(HashMap::new()))
     })
 }
 

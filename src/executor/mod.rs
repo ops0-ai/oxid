@@ -4,14 +4,13 @@ pub mod functions;
 pub mod journal;
 mod libyaml;
 pub mod marks;
-pub mod number;
+pub use crate::cty::number;
 pub mod objchange;
 pub mod output_parser;
 pub mod parallel;
 mod regexp_classes;
 pub mod retry;
 pub mod terraform;
-mod unicode15;
 pub mod unknown;
 
 /// Debug builds only (the regression tests' binary): whether `OXID_TEST_FAULT`, a
