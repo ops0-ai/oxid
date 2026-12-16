@@ -1159,8 +1159,15 @@ fn test_json_decode_keeps_digits_and_types() {
 #[test]
 fn test_json_implied_type() {
     assert_eq!(
-        json::implied_type(r#"{"a":[1,"x",null],"b":{},"c":true,"a":2}"#).unwrap(),
-        obj_ty(&[("a", Type::Number), ("b", obj_ty(&[])), ("c", Type::Bool)])
+        json::implied_type(r#"{"a":[1,"x",null],"b":{},"c":true}"#).unwrap(),
+        obj_ty(&[
+            (
+                "a",
+                Type::tuple(vec![Type::Number, Type::String, Type::Dynamic])
+            ),
+            ("b", obj_ty(&[])),
+            ("c", Type::Bool)
+        ])
     );
     assert_eq!(json::implied_type("[]").unwrap(), Type::tuple(vec![]));
     assert_eq!(json::implied_type("null").unwrap(), Type::Dynamic);
@@ -1492,4 +1499,73 @@ fn test_type_constraints_are_read_as_opentofu_reads_them() {
             obj(&[("a", s("y")), ("b", int(1))])
         ])
     );
+}
+
+/// What the second cold review found against go-cty's source and `tofu console`.
+#[test]
+fn test_dynamic_elements_take_the_collection_type() {
+    // `tomap({a = null, b = {x = 1}})` is a map of objects.
+    let o = obj(&[
+        ("a", Value::null(Type::Dynamic)),
+        ("b", obj(&[("x", int(1))])),
+    ]);
+    let x = obj_ty(&[("x", Type::Number)]);
+    let m = convert(&o, &Type::map(Type::Dynamic)).unwrap();
+    assert_eq!(m.ty(), Type::map(x.clone()));
+    assert_eq!(m.index(&s("a")).unwrap(), Value::null(x));
+    // A list of dynamic decoded from msgpack takes its elements' type.
+    let mp = rmp_bytes(rmpv::Value::Array(vec![
+        rmpv::Value::Nil,
+        rmpv::Value::Array(vec![
+            rmpv::Value::Binary(b"\"string\"".to_vec()),
+            "a".into(),
+        ]),
+    ]));
+    let l = msgpack::decode(&mp, &Type::list(Type::Dynamic)).unwrap();
+    assert_eq!(
+        l,
+        list(Type::String, vec![Value::null(Type::String), s("a")])
+    );
+    assert_eq!(convert(&l, &Type::list(Type::Dynamic)).unwrap(), l);
+}
+
+#[test]
+fn test_second_review_edge_cases() {
+    // `toset([0]) == toset([-0])` is false: sets compare within a hash bucket.
+    let z = set(Type::Number, vec![n("0")]);
+    assert_eq!(
+        z.equals(&set(Type::Number, vec![n("-0")])),
+        Value::Bool(false)
+    );
+    // `jsondecode("{\"a\":1,\"a\":\"x\"}")` fails; a repeat of one type keeps the last.
+    assert_eq!(
+        json::implied_type(r#"{"a":1,"a":"x"}"#)
+            .unwrap_err()
+            .to_string(),
+        "duplicate \"a\" property in JSON object"
+    );
+    assert_eq!(
+        json::implied_type(r#"{"a":1,"a":2}"#).unwrap(),
+        obj_ty(&[("a", Type::Number)])
+    );
+    // Names in messages are quoted as Go quotes them.
+    let msg = convert(&obj(&[]), &obj_ty(&[("a\"b", Type::Number)])).unwrap_err();
+    assert_eq!(msg.to_string(), r#"attribute "a\"b" is required"#);
+    // msgpack strings may come as binary.
+    let b = rmp_bytes(rmpv::Value::Binary(b"x".to_vec()));
+    assert_eq!(msgpack::decode(&b, &Type::String).unwrap(), s("x"));
+    // A binary exponent is capped as decimal ones are.
+    assert!(Number::parse("1p-1000000").is_none());
+    // Optional names that are not attributes are dropped.
+    let t = Type::object_with_optional(BTreeMap::new(), ["x".to_string()].into());
+    assert_eq!(t, obj_ty(&[]));
+    // Type constraint errors are hcl's.
+    let none = |_: &hcl::Expression| Ok(s("x"));
+    let err = |ty: &str| typeexpr::parse(ty, &none).unwrap_err().to_string();
+    assert_eq!(
+        err("string(1)"),
+        "Primitive type keyword \"string\" does not expect arguments."
+    );
+    assert!(err("object").starts_with("The object type constructor requires one argument"));
+    assert!(err("\"number\"").starts_with("Invalid legacy variable type hint"));
 }

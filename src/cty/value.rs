@@ -85,6 +85,18 @@ fn check_elements<'a>(
     Ok(())
 }
 
+/// `v` as an element of type `elem`: a null or unknown of dynamic type takes the element type,
+/// as it does in go-cty, where a collection keeps the raw value and reads it back typed.
+fn as_element(v: Value, elem: &Type) -> Value {
+    let (inner, marks) = v.unmark();
+    match inner {
+        Value::Null(Type::Dynamic) => Value::null(elem.clone()),
+        Value::Unknown(Type::Dynamic, r) => Value::Unknown(elem.clone(), r),
+        v => v,
+    }
+    .mark(marks)
+}
+
 impl Value {
     pub fn null(ty: Type) -> Value {
         Value::Null(ty)
@@ -102,7 +114,8 @@ impl Value {
     /// elements.
     pub fn list(elem: Type, items: Vec<Value>) -> Result<Value> {
         check_elements("list", &elem, items.iter())?;
-        Ok(Value::List(elem, items.into()))
+        let items = items.into_iter().map(|v| as_element(v, &elem));
+        Ok(Value::List(elem.clone(), items.collect()))
     }
 
     /// A set (cty's `SetVal`): duplicates dropped, in cty's order, and the elements' marks moved
@@ -113,7 +126,7 @@ impl Value {
         let items = items
             .into_iter()
             .map(|v| {
-                let (v, m) = v.unmark_deep();
+                let (v, m) = as_element(v, &elem).unmark_deep();
                 marks = marks.union(m);
                 v
             })
@@ -124,6 +137,10 @@ impl Value {
     /// A map (cty's `MapVal`): every element of type `elem`, keys in normal form C.
     pub fn map(elem: Type, items: BTreeMap<String, Value>) -> Result<Value> {
         check_elements("map", &elem, items.values())?;
+        let items = items
+            .into_iter()
+            .map(|(k, v)| (k, as_element(v, &elem)))
+            .collect();
         Ok(Value::Map(elem, Arc::new(nfc_keys(items))))
     }
 
@@ -528,7 +545,13 @@ fn equal(a: &Value, b: &Value) -> Option<bool> {
             if !x.iter().chain(y.iter()).all(Value::is_known) {
                 return None;
             }
-            let has = |s: &[Value], v: &Value| s.iter().any(|w| equal(v, w) == Some(true));
+            // Only within one hash bucket, as go-cty's `Set.Has` looks: `toset([0]) ==
+            // toset([-0])` is false.
+            let key = |v: &Value| set::bucket_key(v).ok();
+            let has = |s: &[Value], v: &Value| {
+                s.iter()
+                    .any(|w| key(v) == key(w) && equal(v, w) == Some(true))
+            };
             Some(x.iter().all(|v| has(y, v)) && y.iter().all(|v| has(x, v)))
         }
         _ => Some(false),

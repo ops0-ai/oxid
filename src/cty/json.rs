@@ -317,25 +317,39 @@ pub fn decode(text: &str, ty: &Type) -> Result<Value> {
 /// The type cty gives JSON text (go-cty's `json.ImpliedType`): arrays are tuples, objects
 /// objects, `null` dynamic.
 pub fn implied_type(text: &str) -> Result<Type> {
-    Ok(implied(&parse_text(text)?, false))
+    implied(&parse_text(text)?, false)
 }
 
-/// `oxid`: the unknown sentinel is of no known type.
-fn implied(t: &Tok, oxid: bool) -> Type {
-    match t {
+/// `oxid`: the unknown sentinel is of no known type. A key repeated with another type is an
+/// error, as in go-cty; repeated with the same type, the last wins.
+fn implied(t: &Tok, oxid: bool) -> Result<Type> {
+    Ok(match t {
         Tok::Null => Type::Dynamic,
         Tok::Str(s) if oxid && s == UNKNOWN_SENTINEL => Type::Dynamic,
         Tok::Bool(_) => Type::Bool,
         Tok::Num(_) => Type::Number,
         Tok::Str(_) => Type::String,
-        Tok::Arr(items) => Type::tuple(items.iter().map(|i| implied(i, oxid)).collect()),
-        Tok::Obj(entries) => Type::object(
-            entries
+        Tok::Arr(items) => Type::tuple(
+            items
                 .iter()
-                .map(|(k, v)| (k.clone(), implied(v, oxid)))
-                .collect(),
+                .map(|i| implied(i, oxid))
+                .collect::<Result<_>>()?,
         ),
-    }
+        Tok::Obj(entries) => {
+            let mut attrs = BTreeMap::new();
+            for (k, v) in entries {
+                let t = implied(v, oxid)?;
+                if attrs.get(k).is_some_and(|old| *old != t) {
+                    bail!(
+                        "duplicate {} property in JSON object",
+                        super::set::go_quote(k)
+                    );
+                }
+                attrs.insert(k.clone(), t);
+            }
+            Type::object(attrs)
+        }
+    })
 }
 
 /// A list, set or map of `elems` whose element type is `ety`; with dynamic parts in `ety`, the
@@ -368,7 +382,10 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
         v
     };
     Ok(match (ty, t) {
-        (Type::Dynamic, t) if oxid => from_tok(t, &implied(t, true), path, oxid)?,
+        (Type::Dynamic, t) if oxid => {
+            let ty = implied(t, true).map_err(|e| at(path, e))?;
+            from_tok(t, &ty, path, oxid)?
+        }
         (Type::Dynamic, Tok::Obj(entries)) => {
             let get = |k: &str| entries.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v);
             if let Some((k, _)) = entries.iter().find(|(k, _)| k != "type" && k != "value") {
@@ -438,7 +455,10 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
             let mut m = BTreeMap::new();
             for (k, t) in entries {
                 let Some(aty) = o.attrs.get(k) else {
-                    return Err(at(path, format!("unsupported attribute \"{k}\"")));
+                    return Err(at(
+                        path,
+                        format!("unsupported attribute {}", super::set::go_quote(k)),
+                    ));
                 };
                 m.insert(k.clone(), child(Step::Attr(k.clone()), t, aty)?);
             }

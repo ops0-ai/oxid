@@ -198,14 +198,11 @@ pub(crate) fn set_order(items: Vec<Json>, ty: Option<&Ty>) -> Result<Vec<Json>> 
 /// compare equal keep their order, as cty's do within a hash bucket.
 pub(crate) fn build(items: Vec<Value>) -> Result<Vec<Value>> {
     // Elements are compared only within a bucket of one key, as cty compares within its hash
-    // buckets; a string is its own key (its hash text refuses what Unicode 15 lacks).
+    // buckets.
     let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
     let mut kept: Vec<(String, Value)> = Vec::with_capacity(items.len());
     for v in items {
-        let key = match &v {
-            Value::String(s) => s.to_string(),
-            v => hash_text(v)?,
-        };
+        let key = bucket_key(&v)?;
         let bucket = buckets.entry(key.clone()).or_default();
         // Equal only when known to be: unknowns never merge (cty's `setRules.Equivalent`).
         if bucket
@@ -236,6 +233,15 @@ pub(crate) fn build(items: Vec<Value>) -> Result<Vec<Value>> {
         })
     });
     Ok(kept.into_iter().map(|(_, v)| v).collect())
+}
+
+/// The key of the hash bucket cty puts a set element in: its hash text, or for a string the
+/// string itself (equal either way; the hash text refuses what Unicode 15 lacks).
+pub(crate) fn bucket_key(v: &Value) -> Result<String> {
+    match v.unmarked() {
+        Value::String(s) => Ok(s.to_string()),
+        v => hash_text(v),
+    }
 }
 
 /// cty's set hash text of a value (`appendSetHashBytes`): `?` unknown, `~` null, numbers as

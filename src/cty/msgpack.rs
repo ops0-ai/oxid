@@ -157,11 +157,11 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
         },
         (Type::Number, Mp::F32(f)) => float(f64::from(*f), path)?,
         (Type::Number, Mp::F64(f)) => float(*f, path)?,
-        (Type::Number, Mp::String(s)) => match s.as_str().and_then(Number::parse) {
+        (Type::Number, Mp::String(_) | Mp::Binary(_)) => match text(mp).and_then(Number::parse) {
             Some(n) => Value::Number(n),
             None => return Err(at(path, "number is required")),
         },
-        (Type::String, Mp::String(s)) => match s.as_str() {
+        (Type::String, Mp::String(_) | Mp::Binary(_)) => match text(mp) {
             Some(s) => Value::string(s),
             None => return Err(at(path, "string is required")),
         },
@@ -219,7 +219,10 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
                     return Err(at(path, "all keys must be strings"));
                 };
                 let Some(t) = o.attrs.get(k) else {
-                    return Err(at(path, format!("unsupported attribute \"{k}\"")));
+                    return Err(at(
+                        path,
+                        format!("unsupported attribute {}", super::set::go_quote(k)),
+                    ));
                 };
                 m.insert(k.to_string(), child(Step::Attr(k.to_string()), x, t)?);
             }
@@ -239,6 +242,15 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
             return Err(at(path, format!("{what} is required")));
         }
     })
+}
+
+/// A msgpack string, or binary holding UTF-8, as the Go decoder's `DecodeString` reads both.
+fn text(mp: &Mp) -> Option<&str> {
+    match mp {
+        Mp::String(s) => s.as_str(),
+        Mp::Binary(b) => std::str::from_utf8(b).ok(),
+        _ => None,
+    }
 }
 
 fn float(f: f64, path: &Path) -> Result<Value> {

@@ -200,9 +200,14 @@ pub fn parse(
     let (ty, defaults) = match &expr {
         E::Variable(v) if v.as_str() == "list" => (Type::list(Type::Dynamic), None),
         E::Variable(v) if v.as_str() == "map" => (Type::map(Type::Dynamic), None),
-        E::String(s) => bail!(
-            "Invalid quoted type constraints: remove the quotes around \"{s}\" and give the \
-             type expression directly"
+        E::String(s) if matches!(s.as_str(), "string" | "list" | "map") => bail!(
+            "Invalid quoted type constraints: OpenTofu 0.11 and earlier required type \
+             constraints to be given in quotes, but that form is now deprecated and will be \
+             removed in a future version of OpenTofu. Remove the quotes around \"{s}\"."
+        ),
+        E::String(_) => bail!(
+            "Invalid legacy variable type hint: To provide a full type expression, remove the \
+             surrounding quotes and give the type expression directly."
         ),
         e => type_of(e, eval_default)?,
     };
@@ -221,9 +226,7 @@ fn type_of(
             "string" => Type::String,
             "number" => Type::Number,
             "bool" => Type::Bool,
-            k @ ("list" | "set" | "map") => {
-                bail!("The {k} type constructor requires one argument specifying the element type.")
-            }
+            k @ ("list" | "set" | "map" | "object" | "tuple") => bail!("{}", one_argument(k)),
             k => bail!("The keyword \"{k}\" is not a valid type specification."),
         };
         return Ok((ty, None));
@@ -235,11 +238,18 @@ fn type_of(
         );
     };
     let kind = f.name.name.as_str();
-    if kind == "optional" {
-        bail!("Keyword \"optional\" is valid only as a modifier for object type attributes.");
+    match kind {
+        "bool" | "string" | "number" => {
+            bail!("Primitive type keyword \"{kind}\" does not expect arguments.")
+        }
+        "any" => bail!("Type constraint keyword \"any\" does not expect arguments."),
+        "optional" => {
+            bail!("Keyword \"optional\" is valid only as a modifier for object type attributes.")
+        }
+        _ => {}
     }
     let [arg] = f.args.as_slice() else {
-        bail!("The {kind} type constructor requires one argument.");
+        bail!("{}", one_argument(kind));
     };
     let collection = |make: fn(Type) -> Type| -> Result<(Type, Option<Defaults>)> {
         let (t, d) = type_of(arg, eval_default)?;
@@ -279,6 +289,10 @@ fn type_of(
                     E::FuncCall(o) if o.name.name.as_str() == "optional" => {
                         optional.insert(name.clone());
                         match o.args.as_slice() {
+                            [] => bail!(
+                                "Optional attribute modifier requires the attribute type as its \
+                                 argument."
+                            ),
                             [t] => (t, None),
                             [t, d] => (t, Some(d)),
                             _ => bail!(
@@ -307,7 +321,30 @@ fn type_of(
             let ty = Type::object_with_optional(tys, optional);
             Ok((ty.clone(), defaults(ty, values, children)))
         }
+        ("object", _) => bail!(
+            "Object type constructor requires a map whose keys are attribute names and whose \
+             values are the corresponding attribute types."
+        ),
+        ("tuple", _) => bail!("Tuple type constructor requires a list of element types."),
         _ => bail!("Keyword \"{kind}\" is not a valid type constructor."),
+    }
+}
+
+/// hcl's message for a type constructor without its one argument.
+fn one_argument(kind: &str) -> String {
+    match kind {
+        "object" => "The object type constructor requires one argument specifying the attribute \
+                     types and values as a map."
+            .into(),
+        "tuple" => "The tuple type constructor requires one argument specifying the element \
+                    types as a list."
+            .into(),
+        "list" | "set" | "map" => {
+            format!(
+                "The {kind} type constructor requires one argument specifying the element type."
+            )
+        }
+        _ => format!("Keyword \"{kind}\" is not a valid type constructor."),
     }
 }
 

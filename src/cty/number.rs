@@ -1031,7 +1031,8 @@ impl Number {
                 }
                 (
                     &body[..i],
-                    x.parse::<i64>().ok().filter(|x| x.abs() < 1 << 30)?,
+                    // As `Dec::parse` caps decimal exponents (10^100000 is about 2^332193).
+                    x.parse::<i64>().ok().filter(|x| x.abs() < 332_193)?,
                 )
             }
             Some(_) => return None,

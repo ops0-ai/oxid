@@ -51,7 +51,11 @@ impl Type {
         Type::object_with_optional(attrs, BTreeSet::new())
     }
 
-    pub fn object_with_optional(attrs: BTreeMap<String, Type>, optional: BTreeSet<String>) -> Type {
+    pub fn object_with_optional(
+        attrs: BTreeMap<String, Type>,
+        mut optional: BTreeSet<String>,
+    ) -> Type {
+        optional.retain(|k| attrs.contains_key(k));
         Type::Object(Arc::new(ObjectType { attrs, optional }))
     }
 
@@ -286,9 +290,10 @@ fn nested_attribute_type(nested: &Json) -> Result<Type> {
         "attributes": nested.get("attributes").cloned().unwrap_or_default(),
     }))?;
     Ok(match nested.get("nesting").and_then(Json::as_i64) {
+        Some(1) => object,
         Some(2) => Type::list(object),
         Some(3) => Type::set(object),
         Some(4) => Type::map(object),
-        _ => object,
+        _ => Type::object(BTreeMap::new()),
     })
 }

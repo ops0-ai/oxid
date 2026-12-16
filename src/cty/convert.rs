@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Context, Result};
 use serde_json::Value as Json;
 
+use super::set::go_quote;
+use super::value::element_type_of;
 use super::{number, Number, Path, Step, Type, Value};
 
 // ─── JSON values ────────────────────────────────────────────────────────────
@@ -322,7 +324,11 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                 if !out.contains_key(k) {
                     out.insert(
                         k.clone(),
-                        Value::null(w.attrs[k].without_optional_attrs_deep()),
+                        Value::null(
+                            w.attrs
+                                .get(k)
+                                .map_or(Type::Dynamic, Type::without_optional_attrs_deep),
+                        ),
                     );
                 }
             }
@@ -399,13 +405,11 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                 let unified = unify_elements_typed(out.into_values().collect(), path)?;
                 out = keys.into_iter().zip(unified).collect();
             }
-            let ty = match out.values().next() {
-                Some(first) => first.ty(),
-                None => match (from_ety, &ety) {
-                    (Some(e), Type::Dynamic) => e,
-                    _ => ety.without_optional_attrs_deep(),
-                },
+            let empty = match (from_ety, &ety) {
+                (Some(e), Type::Dynamic) => e,
+                _ => ety.without_optional_attrs_deep(),
             };
+            let ty = element_type_of(&empty, out.values());
             match Value::map(ty, out) {
                 Ok(m) => m,
                 Err(_) => {
@@ -429,9 +433,10 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                 };
                 if !(*t == e || convertible(&e, t)) {
                     let why = mismatch_message(&x.ty(), t);
+                    let k = go_quote(k);
                     return fail(
                         path,
-                        format!("map element type is incompatible with attribute \"{k}\": {why}"),
+                        format!("map element type is incompatible with attribute {k}: {why}"),
                     );
                 }
                 out.insert(k.clone(), at(Step::Key(k.clone()), x, t)?);
@@ -441,7 +446,7 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                     if !w.optional.contains(k) {
                         return fail(
                             path,
-                            format!("map has no element for required attribute \"{k}\""),
+                            format!("map has no element for required attribute {}", go_quote(k)),
                         );
                     }
                     out.insert(k.clone(), Value::null(t.without_optional_attrs_deep()));
@@ -461,7 +466,7 @@ fn collection(
     items: Vec<Value>,
     path: &Path,
 ) -> Result<Value, ConvertError> {
-    let ety = items.first().map_or(empty, Value::ty);
+    let ety = element_type_of(&empty, items.iter());
     let made = match to_set {
         true => Value::set(ety, items),
         false => Value::list(ety, items),
@@ -815,20 +820,28 @@ pub fn mismatch_message(got: &Type, want: &Type) -> String {
                 .collect();
             match missing.as_slice() {
                 [] => {}
-                [a] => return format!("attribute \"{a}\" is required"),
-                [a, b] => return format!("attributes \"{a}\" and \"{b}\" are required"),
-                [rest @ .., last] => {
-                    let rest: Vec<String> = rest.iter().map(|a| format!("\"{a}\"")).collect();
+                [a] => return format!("attribute {} is required", go_quote(a)),
+                [a, b] => {
                     return format!(
-                        "attributes {}, and \"{last}\" are required",
-                        rest.join(", ")
+                        "attributes {} and {} are required",
+                        go_quote(a),
+                        go_quote(b)
+                    )
+                }
+                [rest @ .., last] => {
+                    let rest: Vec<String> = rest.iter().map(|a| go_quote(a)).collect();
+                    return format!(
+                        "attributes {}, and {} are required",
+                        rest.join(", "),
+                        go_quote(last)
                     );
                 }
             }
             for (k, wt) in w.attrs.iter() {
                 if let Some(gt) = g.attrs.get(k) {
                     if gt != wt && !convertible(gt, wt) {
-                        return format!("attribute \"{k}\": {}", mismatch_message(gt, wt));
+                        let why = mismatch_message(gt, wt);
+                        return format!("attribute {}: {why}", go_quote(k));
                     }
                 }
             }
@@ -863,7 +876,7 @@ pub fn mismatch_message(got: &Type, want: &Type) -> String {
                     .iter()
                     .find(|(_, t)| **t != ety && !convertible(t, &ety))
                     .map_or(all_elements, |(k, t)| {
-                        format!("element \"{k}\": {}", mismatch_message(t, &ety))
+                        format!("element {}: {}", go_quote(k), mismatch_message(t, &ety))
                     }),
                 _ => required,
             }
