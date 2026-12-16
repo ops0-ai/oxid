@@ -328,7 +328,12 @@ impl<'a> Marks<'a> {
                 match name.strip_prefix("core::").unwrap_or(name) {
                     // Whether the argument evaluates is not secret (`issensitive` is not
                     // supported yet, so it fails as unsupported rather than as marked).
-                    "nonsensitive" | "can" | "issensitive" => M::Clean,
+                    "can" | "issensitive" => M::Clean,
+                    // The mark on the value itself goes; marks inside it stay.
+                    "nonsensitive" => match (exprs.first(), arg(0)) {
+                        (Some(e), M::Whole) => self.inner(e),
+                        (_, m) => m,
+                    },
                     "sensitive" => M::Whole,
                     // A marked argument marks the result, as OpenTofu unmarks it for the call.
                     _ if args.contains(&M::Whole) => M::Whole,
@@ -534,6 +539,67 @@ impl<'a> Marks<'a> {
             Expression::Splat { source, each } => {
                 M::elems(self.mark(source).any().join(&self.mark(each)))
             }
+        }
+    }
+
+    /// The marks inside `e`'s value, under a mark on the whole value (what `nonsensitive` leaves).
+    /// Where the configuration does not show them, the whole value stays marked.
+    fn inner(&mut self, e: &Expression) -> M {
+        match e {
+            Expression::FunctionCall {
+                name,
+                args,
+                expand_last: false,
+            } => match (name.strip_prefix("core::").unwrap_or(name), args.as_slice()) {
+                ("sensitive", [x]) => self.mark(x),
+                ("nonsensitive", [x]) => match self.mark(x) {
+                    M::Whole => self.inner(x),
+                    m => m,
+                },
+                // Functions that keep their arguments' structure: what is inside is not shown.
+                (
+                    "try" | "merge" | "tomap" | "tolist" | "toset" | "concat" | "flatten"
+                    | "lookup" | "element" | "values" | "reverse" | "slice" | "one" | "zipmap"
+                    | "coalesce" | "coalescelist" | "distinct" | "compact" | "chunklist"
+                    | "setproduct" | "setunion" | "setintersection" | "setsubtract" | "transpose"
+                    | "jsondecode" | "yamldecode" | "csvdecode",
+                    _,
+                ) => M::Whole,
+                // Any other function marks only its result.
+                _ => M::Clean,
+            },
+            // A sensitive variable or a schema-sensitive attribute is marked as a whole.
+            Expression::Reference(p) if p[0] == "var" => M::Clean,
+            Expression::Reference(p) if p[0] == "local" => {
+                self.local(e, |s, x| s.inner(x)).unwrap_or(M::Whole)
+            }
+            // A `for` variable or `each.value`: what is inside is not shown.
+            Expression::Reference(p)
+                if p[0] == "each" || self.bound.iter().any(|(n, _)| *n == p[0]) =>
+            {
+                M::Whole
+            }
+            // A resource or data source attribute the schema marks is marked as a whole.
+            Expression::Reference(_) => M::Clean,
+            Expression::Template(_) | Expression::BinaryOp { .. } | Expression::UnaryOp { .. } => {
+                M::Clean
+            }
+            Expression::Conditional {
+                true_val,
+                false_val,
+                ..
+            } => {
+                let t = match self.mark(true_val) {
+                    M::Whole => self.inner(true_val),
+                    m => m,
+                };
+                let f = match self.mark(false_val) {
+                    M::Whole => self.inner(false_val),
+                    m => m,
+                };
+                t.join(&f)
+            }
+            _ => M::Whole,
         }
     }
 

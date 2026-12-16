@@ -1293,6 +1293,12 @@ fn object_key_to_string(key: &hcl::expr::ObjectKey) -> Result<String> {
         hcl::expr::ObjectKey::Expression(hcl::Expression::TemplateExpr(t)) => t.to_string(),
         // Bare identifiers are literal keys in HCL (`{ foo = 1 }`)
         hcl::expr::ObjectKey::Expression(hcl::Expression::Variable(v)) => v.to_string(),
+        // `{ local.k = 1 }`: HCL refuses a reference as a key unless it is parenthesized.
+        hcl::expr::ObjectKey::Expression(hcl::Expression::Traversal(t)) => bail!(
+            "Ambiguous attribute key: if `{}` is intended to be a reference, wrap it in \
+             parentheses; for a literal key, use quotes",
+            hcl::Expression::Traversal(t.clone())
+        ),
         // Any other key expression is evaluated later as an interpolation
         hcl::expr::ObjectKey::Expression(e) => format!("${{{}}}", e),
         _ => bail!("unsupported object key"),

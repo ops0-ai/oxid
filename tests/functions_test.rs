@@ -147,6 +147,25 @@ fn test_functions_match_opentofu_corpus() {
         }
     );
 
+    // An error from an expression that reads a sensitive value never quotes it, or anything
+    // derived from it (OpenTofu shows no such value).
+    for (src, secret) in [
+        ("tonumber(strrev(var.s))", "terces"),
+        ("{a = 1}[upper(var.s)]", "SECRET"),
+        ("file(upper(var.s))", "SECRET"),
+        ("tonumber(base64encode(var.s))", "c2VjcmV0"),
+        ("tonumber(substr(var.s, 0, 3))", "sec"),
+        (r#"tonumber(sensitive("hunter2x"))"#, "hunter2x"),
+        ("tonumber(var.short)", "ab"),
+        ("file(var.n + 1)", "42"),
+        ("tonumber(local.m.a)", "secret"),
+    ] {
+        let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
+        assert!(!format!("{e:#}").contains(secret), "{src}: {e:#}");
+    }
+    // The error is still an ordinary one, which try() catches.
+    assert_eq!(eval(r#"try(tonumber(strrev(var.s)), "x")"#), json!("x"));
+
     // abspath keeps a symlinked working directory as $PWD names it, as Go's os.Getwd does
     // (here, since this test owns the process's working directory).
     #[cfg(unix)]

@@ -15,3 +15,19 @@ variable "sl" {
   default   = ["a", "b"]
   sensitive = true
 }
+
+variable "n" {
+  default   = 41
+  sensitive = true
+}
+
+variable "short" {
+  default   = "ab"
+  sensitive = true
+}
+
+locals {
+  m = { a = var.s, b = "pub" }
+  l = ["pub", var.s]
+  k = "x"
+}

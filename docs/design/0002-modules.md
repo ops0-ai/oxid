@@ -323,7 +323,16 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   variable's `lookup` with a string default gives the default unconverted, `list(number)`
   compared with `[1, 2]`, a `set(string)` passed to `element`, `concat`, `slice` or `index`
   (OpenTofu errors on `element`/`slice`/`index` of a set), and a conditional's arms are not
-  unified (`true ? 1 : "a"` is `"1"` in OpenTofu).
+  unified (`true ? 1 : "a"` is `"1"` in OpenTofu). **Release blocker for modules:** sets are
+  not tracked as sets, so `for i, v in toset(...)` binds indexes instead of the values,
+  `toset([...]) == [...]` is true, and list functions accept sets; `for` over a set is common
+  in modules, so this needs the typed value model before T10. Also for T4/T6: a function whose
+  argument holds an unknown is wholly unknown even where OpenTofu knows the result
+  (`keys({a = u})`, `coalesce("a", u)`, `anytrue([u, true])`, `startswith(u, "")`). For T2:
+  a number literal that underflows f64 (`1e-400`) becomes 0, and an object literal with a
+  repeated key (`{a = var.s, a = "pub"}`, which OpenTofu accepts with the later value) fails to
+  parse in hcl-rs. For T7: the plan display does not escape control characters as OpenTofu
+  does, and renders `jsonencode(...)` values differently.
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

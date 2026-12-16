@@ -345,8 +345,82 @@ pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
     }
 }
 
+/// What an error from an expression that involves a sensitive value says instead of its text,
+/// which may quote the value (or one derived from it), as OpenTofu shows no such value.
+const SENSITIVE_ERROR: &str =
+    "evaluation failed on a (sensitive value): the error, which may quote it, is not shown";
+
 /// Evaluate an expression to a JSON value (errors not masked: see [`eval_expression`]).
 fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+    eval_node(expr, ctx).map_err(|e| {
+        if format!("{e:#}").contains(SENSITIVE_ERROR)
+            || !involves_sensitive(expr, ctx, &mut Vec::new())
+        {
+            return e;
+        }
+        // Keep the type `try`/`can` look for.
+        if e.downcast_ref::<Unsupported>().is_some() {
+            Unsupported(SENSITIVE_ERROR.into()).into()
+        } else if e.downcast_ref::<InvalidReference>().is_some() {
+            InvalidReference(SENSITIVE_ERROR.into()).into()
+        } else {
+            anyhow!(SENSITIVE_ERROR)
+        }
+    })
+}
+
+/// Whether `expr` reads something sensitive: a `sensitive` variable, `sensitive(...)`, a
+/// local that does, a data source with sensitive attributes, or a resource attribute whose
+/// value holds a stored secret.
+fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<String>) -> bool {
+    let mut found = false;
+    expr.walk(&mut |e| {
+        if found {
+            return;
+        }
+        match e {
+            Expression::FunctionCall { name, .. } if name.ends_with("sensitive") => {
+                found |= name.strip_prefix("core::").unwrap_or(name) == "sensitive";
+            }
+            Expression::Reference(parts) => {
+                for index in crate::config::types::reference_indexes(parts) {
+                    if let Ok(i) = crate::hcl::parser::parse_expression_str(index) {
+                        found |= involves_sensitive(&i, ctx, seen);
+                    }
+                }
+                let name = parts.get(1).map(String::as_str).unwrap_or_default();
+                found |= match parts[0].as_str() {
+                    "var" => ctx.scope.sensitive_vars.contains(name),
+                    // Each local once (a cycle is reported elsewhere).
+                    "local" if seen.iter().any(|s| s == name) => false,
+                    "local" => {
+                        seen.push(name.to_string());
+                        ctx.scope
+                            .locals
+                            .get(name)
+                            .is_some_and(|l| involves_sensitive(l, ctx, seen))
+                    }
+                    "data" => parts.get(1..3).is_some_and(|p| {
+                        ctx.scope
+                            .data_marks
+                            .get(&format!("data.{}", p.join(".")))
+                            .is_some_and(|m| !m.is_empty())
+                    }),
+                    _ if ctx.scope.secrets.is_empty() => false,
+                    _ => resolve_reference(parts, ctx).is_ok_and(|v| {
+                        let mut leaves = Vec::new();
+                        string_leaves(&v, &mut leaves);
+                        leaves.iter().any(|l| ctx.scope.secrets.contains(l))
+                    }),
+                };
+            }
+            _ => {}
+        }
+    });
+    found
+}
+
+fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
     match expr {
         Expression::Literal(val) => resolve_value_json(val, ctx),
         Expression::Reference(parts) => resolve_reference(parts, ctx)
@@ -570,7 +644,7 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
     Ok(if any_unknown {
         unknown()
     } else {
-        Json::String(nfc(out))
+        Json::String(not_marker(nfc(out))?)
     })
 }
 
@@ -592,6 +666,16 @@ fn check_nfc_keys(v: &Json) -> Result<()> {
         Json::Array(a) => a.iter().try_for_each(check_nfc_keys),
         _ => Ok(()),
     }
+}
+
+/// Refuses text holding oxid's unknown-value marker, which would read as unknown.
+fn not_marker(s: String) -> Result<String> {
+    if s.contains(super::unknown::UNKNOWN_SENTINEL) {
+        return Err(unsupported(
+            "text holding oxid's unknown-value marker is not supported".into(),
+        ));
+    }
+    Ok(s)
 }
 
 /// `s` in Unicode NFC, as cty holds every string.
@@ -1005,7 +1089,7 @@ fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(i) => serde_json::Number::from_i128(*i).map_or(Json::Null, Json::Number),
         Value::Float(f) => super::number::float_json(*f)?,
-        Value::String(s) => Json::String(nfc(s.clone())),
+        Value::String(s) => Json::String(not_marker(nfc(s.clone()))?),
         Value::Expr(expr) => eval_expr(expr, ctx)?,
         Value::List(items) => Json::Array(
             items
@@ -1060,8 +1144,8 @@ fn to_number(v: &Json) -> Result<f64> {
 fn to_bool(v: &Json) -> Result<bool> {
     match v {
         Json::Bool(b) => Ok(*b),
-        Json::String(s) if s == "true" => Ok(true),
-        Json::String(s) if s == "false" => Ok(false),
+        Json::String(s) if s == "true" || s == "1" => Ok(true),
+        Json::String(s) if s == "false" || s == "0" => Ok(false),
         other => bail!("expected a bool, got {} {}", type_name(other), other),
     }
 }
@@ -2279,8 +2363,8 @@ fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
                 _ => Err(at("a number")),
             },
             "bool" => match v.as_str() {
-                Some("true") => Ok(Json::Bool(true)),
-                Some("false") => Ok(Json::Bool(false)),
+                Some("true" | "1") => Ok(Json::Bool(true)),
+                Some("false" | "0") => Ok(Json::Bool(false)),
                 _ if v.is_boolean() => Ok(v),
                 _ => Err(at("a bool")),
             },

@@ -1501,3 +1501,46 @@ can(alltrue(["true", null]))
 can(contains(null, "a"))
 can(keys({a=null}))
 can(lookup({a=null}, "a"))
+
+# ─── Release review 4 ───
+nonsensitive({a = var.s})
+nonsensitive([var.s])
+nonsensitive(local.m)
+nonsensitive(local.l)[1]
+nonsensitive(local.l)[0]
+nonsensitive(merge(local.m, {}))
+nonsensitive(concat(local.l, []))
+nonsensitive(try(local.m, {}))
+nonsensitive(sensitive({a = var.s}))
+nonsensitive(sensitive({a = "x"}))
+nonsensitive(upper(var.s))
+nonsensitive(var.n)
+nonsensitive(jsonencode(local.m))
+tobool("1")
+tobool("0")
+tobool("01")
+tobool("True")
+!"1"
+"1" ? "a" : "b"
+"0" ? "a" : "b"
+alltrue(["1"])
+anytrue(["0"])
+regex("a{01}", "a{01}")
+regex("a{1,02}", "a{1,02}")
+regex("a{00}", "a{00}")
+regex("a{0}b", "b")
+regex("\\é", "é")
+regex("(a{2}){501}", "a")
+regex("(?:a{2,}){501}", "a")
+regex("(a|b{40}){30}", "a")
+regex("(((a{10}){10}){10}){10}", "a")
+regex("(a{2}){5}", "aaaaaaaaaa")
+regex("(a*){1000}", "a")
+regex("(a{2})*{3}", "a")
+@unsupported "\u0000oxid:unknown\u0000"
+@unsupported "${"\u0000oxid"}:unknown\u0000"
+@unsupported "a\u0000oxid:unknown\u0000"
+format("%[18446744073709551617]d", 1)
+{local.k = 1}
+{(local.k) = 1}
+local.m["a"]

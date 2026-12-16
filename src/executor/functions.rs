@@ -217,8 +217,8 @@ fn big_int_arg(v: &Json, what: &str) -> Result<i128> {
 pub(crate) fn bool_arg(v: &Json, what: &str) -> Result<bool> {
     match not_null(v, what)? {
         Json::Bool(b) => Ok(*b),
-        Json::String(s) if s == "true" => Ok(true),
-        Json::String(s) if s == "false" => Ok(false),
+        Json::String(s) if s == "true" || s == "1" => Ok(true),
+        Json::String(s) if s == "false" || s == "0" => Ok(false),
         _ => bail!("invalid value for \"{what}\": bool required"),
     }
 }
@@ -583,7 +583,18 @@ pub(crate) fn format(fmt: &str, args: &[Json]) -> Result<String> {
         if i < b.len() && b[i] == b'[' {
             i += 1;
             if i < b.len() && (b'1'..=b'9').contains(&b[i]) {
-                v.arg = digits(&mut i);
+                // cty accumulates the index in a Go int, which wraps.
+                let mut n: i64 = 0;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    n = n.wrapping_mul(10).wrapping_add(i64::from(b[i] - b'0'));
+                    i += 1;
+                }
+                if n < 1 {
+                    return Err(unsupported(
+                        "format: an argument index that wraps past Go's int range",
+                    ));
+                }
+                v.arg = n as usize;
             } else if i < b.len() {
                 return Err(bad_char(fmt, i));
             }
@@ -3955,11 +3966,60 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
     let mut class_start = 0;
     // After a repetition operator: 1, or 2 once its lazy `?` follows.
     let mut after_rep = 0u8;
-    let counted = regex::Regex::new(r"^\{([0-9]+)(,([0-9]*))?\}")?;
+    // Go reads a count only without leading zeros (`a{01}` is literal text).
+    let counted = regex::Regex::new(r"^\{(0|[1-9][0-9]*)(,(0|[1-9][0-9]*)?)?\}")?;
     let mut names: Vec<String> = Vec::new();
+    // regexp/syntax's repeatIsValid: nested counted repetitions may not exceed 1000 copies.
+    // Per open group: the largest need of its finished items, and the need of the last item
+    // (what a repetition would repeat), where a repetition {m} of an item of need k needs
+    // max(m, k * m).
+    let mut frames: Vec<(u64, u64)> = vec![(0, 0)];
     while i < c.len() {
         let ch = c[i];
         if !in_class {
+            let top = frames.len() - 1;
+            let fold = |f: &mut (u64, u64)| {
+                f.0 = f.0.max(f.1);
+                f.1 = 0;
+            };
+            match ch {
+                '(' => {
+                    fold(&mut frames[top]);
+                    frames.push((0, 0));
+                }
+                ')' if frames.len() > 1 => {
+                    let f = frames.pop().unwrap_or_default();
+                    let t = frames.len() - 1;
+                    frames[t].1 = f.0.max(f.1);
+                }
+                '|' => fold(&mut frames[top]),
+                '*' | '+' | '?' => {}
+                '{' => {
+                    let rest: String = c[i..].iter().take(30).collect();
+                    match counted.captures(&rest) {
+                        Some(m) => {
+                            let num =
+                                |g: usize| m.get(g).and_then(|x| x.as_str().parse::<u64>().ok());
+                            let lo = num(1).unwrap_or(0);
+                            let hi = match m.get(2) {
+                                None => Some(lo),
+                                Some(_) => num(3),
+                            };
+                            let eff = hi.unwrap_or(lo);
+                            let need = match eff {
+                                0 if hi == Some(0) => 0,
+                                e => e.max(frames[top].1.saturating_mul(e)),
+                            };
+                            if (lo >= 2 || hi.unwrap_or(0) >= 2) && need > 1000 {
+                                return Err(invalid("invalid repeat count"));
+                            }
+                            frames[top].1 = need;
+                        }
+                        None => fold(&mut frames[top]),
+                    }
+                }
+                _ => fold(&mut frames[top]),
+            }
             let rep_op = matches!(ch, '*' | '+' | '?')
                 || ch == '{' && counted.is_match(&c[i..].iter().take(30).collect::<String>());
             after_rep = match (rep_op, after_rep, ch) {
@@ -4091,6 +4151,10 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
                     out.push(e);
                 }
                 e if e.is_ascii_alphanumeric() => {
+                    return Err(invalid(&format!("invalid escape sequence: `\\{e}`")))
+                }
+                // Go escapes only ASCII punctuation.
+                e if !e.is_ascii() => {
                     return Err(invalid(&format!("invalid escape sequence: `\\{e}`")))
                 }
                 // Any other character escaped is itself (Rust reads `\<` and `\>` as word
