@@ -282,8 +282,9 @@ fn test_decode_nested_blocks_by_nesting_mode() {
         "single": {"v": "1"}, "list": {"v": 2}, "set": [{"v": 3}, {}],
         "map": {"k": {"v": 4}}, "group": {"v": 5}
     });
+    // Map blocks are read from .tf.json only (native ones need labels, test_decode_map_blocks)
     assert_eq!(
-        decode_config(&config, &schema, Some(&blocks)).unwrap(),
+        decode_config(&config, &schema, None).unwrap(),
         json!({
             "single": {"v": 1}, "list": [{"v": 2}], "set": [{"v": 3}, {"v": null}],
             "map": {"k": {"v": 4}}, "group": {"v": 5}
@@ -357,6 +358,26 @@ fn test_decode_json_lists_of_blocks() {
     assert_eq!(
         decode_config(&config, &schema, None).unwrap(),
         json!({"single": null, "group": {"v": null}, "map": {"k": {"v": 1}}})
+    );
+}
+
+#[test]
+fn test_decode_map_blocks() {
+    let inner = json!({"attributes": [{"name": "v", "type": "number", "optional": true}]});
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "rule", "nesting": 4, "block": inner}
+    ]}});
+    // Native syntax: a map block needs its label (hclsyntax's message)
+    let blocks: HashSet<String> = ["rule".to_string()].into();
+    let e = decode_config(&json!({"rule": {"v": 1}}), &schema, Some(&blocks)).unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "Missing key for rule: All rule blocks must have 1 labels (key)."
+    );
+    // .tf.json: a null body is no block (hcl's JSON syntax)
+    assert_eq!(
+        decode_config(&json!({"rule": {"k": null, "j": {"v": 2}}}), &schema, None).unwrap(),
+        json!({"rule": {"j": {"v": 2}}})
     );
 }
 

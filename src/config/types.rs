@@ -153,6 +153,9 @@ pub struct ProviderConfig {
     pub version_constraint: Option<String>,
     pub alias: Option<String>,
     pub config: HashMap<String, Expression>,
+    /// As `ResourceConfig::block_paths`, for a block in native syntax; `None` in `.tf.json`,
+    /// whose syntax does not tell a block from an attribute.
+    pub block_paths: Option<HashSet<String>>,
 }
 
 // ─── Resource ───────────────────────────────────────────────────────────────

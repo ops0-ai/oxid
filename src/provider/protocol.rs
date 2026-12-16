@@ -13,6 +13,7 @@ use super::tfplugin5::provider_client::ProviderClient as V5Client;
 use super::tfplugin6::provider_client::ProviderClient as V6Client;
 use super::ProtocolVersion;
 use crate::cty::Type;
+use crate::executor::engine::ConfigSpec;
 
 /// The go-plugin handshake magic cookie.
 const MAGIC_COOKIE_KEY: &str = "TF_PLUGIN_MAGIC_COOKIE";
@@ -138,6 +139,8 @@ pub struct ProviderSchema {
     data_sources: SchemaMemo,
     /// Implied cty types, by `resource.<type>`, `data.<type>` and `provider`.
     types: std::sync::Mutex<std::collections::HashMap<String, Type>>,
+    /// Configuration decoding specs, by `resource.<type>` and `data.<type>`.
+    specs: std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<ConfigSpec>>>>,
 }
 
 enum RawSchema {
@@ -171,6 +174,7 @@ impl ProviderSchema {
             resources: Default::default(),
             data_sources: Default::default(),
             types: Default::default(),
+            specs: Default::default(),
         })
     }
 
@@ -258,6 +262,33 @@ impl ProviderSchema {
         Ok(self
             .implied("provider".into(), schema)?
             .unwrap_or_else(|| Type::object(Default::default())))
+    }
+
+    /// How a resource's (`data`: data source's) configuration is decoded, parsed once per
+    /// type; `None` for a type the provider does not have or a schema without a block.
+    pub fn config_spec(
+        &self,
+        type_name: &str,
+        data: bool,
+    ) -> Result<Option<std::sync::Arc<ConfigSpec>>> {
+        let key = format!("{}.{type_name}", if data { "data" } else { "resource" });
+        let lock = || {
+            self.specs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if let Some(spec) = lock().get(&key) {
+            return Ok(spec.clone());
+        }
+        let schema = match data {
+            true => self.data_source(type_name),
+            false => self.resource(type_name),
+        };
+        let spec = match schema {
+            Some(s) => ConfigSpec::new(&s)?.map(std::sync::Arc::new),
+            None => None,
+        };
+        Ok(lock().entry(key).or_insert(spec).clone())
     }
 
     fn implied(
@@ -1075,6 +1106,20 @@ impl ProviderConnection {
         let failed =
             |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
         let ty = self.schema()?.resource_type(type_name)?;
+        let current = self
+            .get_resource_schema(type_name)
+            .and_then(|s| s.get("version").and_then(|v| v.as_i64()));
+        // At the current version the stored state has the schema's type: sent as cty's JSON
+        // (dynamic values with their type), without attributes the schema no longer has.
+        let typed;
+        let raw_json = match current == Some(version) {
+            true => {
+                typed = current_state_json(raw_json, &ty)
+                    .with_context(|| format!("the stored state of {type_name}"))?;
+                &typed[..]
+            }
+            false => raw_json,
+        };
         let upgraded = match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
@@ -1347,6 +1392,15 @@ impl ProviderConnection {
         }
     }
 
+    /// See [`ProviderSchema::config_spec`].
+    pub fn config_spec(
+        &self,
+        type_name: &str,
+        data: bool,
+    ) -> Result<Option<std::sync::Arc<ConfigSpec>>> {
+        self.schema()?.config_spec(type_name, data)
+    }
+
     /// Get the schema for a specific resource type.
     pub fn get_resource_schema(
         &self,
@@ -1505,6 +1559,47 @@ fn from_msgpack(msgpack: &[u8], json: &[u8], ty: &Type, what: &str) -> Result<se
                 "decoding the provider's {what} failed: {e:#}"
             )))
         })
+}
+
+/// `state` without the attributes `ty` no longer has, at any depth, as OpenTofu's
+/// `removeRemovedAttrs` does before UpgradeResourceState at the same schema version. Whether
+/// any was removed.
+pub fn strip_removed_attributes(state: &mut serde_json::Value, ty: &Type) -> bool {
+    match (state, ty) {
+        (serde_json::Value::Array(items), Type::List(e) | Type::Set(e)) => {
+            items
+                .iter_mut()
+                .map(|x| strip_removed_attributes(x, e))
+                .filter(|removed| *removed)
+                .count()
+                > 0
+        }
+        (serde_json::Value::Object(m), Type::Map(e)) => {
+            m.values_mut()
+                .map(|x| strip_removed_attributes(x, e))
+                .filter(|removed| *removed)
+                .count()
+                > 0
+        }
+        (serde_json::Value::Object(m), Type::Object(o)) => {
+            let before = m.len();
+            m.retain(|k, _| o.attrs.contains_key(k));
+            let removed = m.len() != before;
+            m.iter_mut().fold(removed, |acc, (k, x)| {
+                strip_removed_attributes(x, &o.attrs[k]) || acc
+            })
+        }
+        _ => false,
+    }
+}
+
+/// A stored state (oxid's JSON) written at the current schema version, as the cty JSON of
+/// `ty` OpenTofu's state holds, removed attributes left out.
+fn current_state_json(raw: &[u8], ty: &Type) -> Result<Vec<u8>> {
+    let mut state: serde_json::Value = serde_json::from_slice(raw)?;
+    strip_removed_attributes(&mut state, ty);
+    let value = crate::cty::json::from_oxid_json(&state, ty)?;
+    Ok(crate::cty::json::encode(&value, ty)?.into_bytes())
 }
 
 /// [`to_msgpack`], for tests of the codec.

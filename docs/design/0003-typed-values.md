@@ -571,8 +571,8 @@ holds for strings read from state JSON.
   "Unsupported argument" (hcl's messages), except blocktoattr's blocks for a list or set of
   objects, which apply unless OpenTofu's `skipFixup` holds for the schema (a nested attribute,
   or a tuple, object, map of objects or nested non-primitive collection anywhere). `None` is
-  JSON syntax, chosen by `written_blocks` for `.tf.json` and used for provider blocks, whose
-  `ProviderConfig` keeps no `block_paths`: there an attribute is always decoded as an
+  JSON syntax, chosen by `written_blocks` for `.tf.json` (provider blocks keep their
+  `block_paths` in `ProviderConfig` too, `None` in `.tf.json`, and decode the same way): there an attribute is always decoded as an
   attribute (OpenTofu's blocktoattr prefers the attribute reading in JSON, `effectiveSchema`;
   section 6.1's statement that JSON syntax accepts an object for a list of objects was wrong),
   and a block type takes an object or a list of them (a single block, a list of one).
@@ -590,9 +590,9 @@ holds for strings read from state JSON.
   checked here: the provider reports them, as before. Keys the schema lacks are left out
   (plan refuses them first, `check_config_against_schema`). Map-nested blocks cannot be
   written in `.tf` yet: the HCL parser dropped block labels (`parse_nested_block_as_value`), an
-  older gap; it now refuses a labelled nested block. Provider blocks are decoded in JSON
-  syntax in `.tf` too, so OpenTofu's native-syntax checks (a block for an attribute and the
-  reverse) and blocktoattr do not apply to them yet. A destroy still sends the decoded
+  older gap; it now refuses a labelled nested block. In native syntax a map block written
+  without a label is hclsyntax's "Missing key for rule"; in JSON syntax a null body is no
+  block. A destroy still sends the decoded
   configuration, where OpenTofu sends null; an invalid configuration refuses a destroy in both
   (OpenTofu validates first). The v6 plan and read-data-source calls leave provider_meta
   absent, as OpenTofu does for a provider without a meta schema.
@@ -603,10 +603,24 @@ holds for strings read from state JSON.
   implied type: a list, set or map a provider returned there, or one of the block's typed
   attributes, is sent back on the next RPC as a tuple or object, and a typed null as a
   dynamic null. Step 3 removes this when `resource_states` is typed. Rows saved by earlier
-  versions for a dynamic attribute hold `[base64 type, value]` and are not repaired.
-- A stored state that still holds an attribute the provider removed without a schema version
-  change fails to encode ("unsupported attribute"); OpenTofu removes such attributes
-  (`removeRemovedAttrs`). Before, the provider refused the same value.
+  versions for a dynamic attribute hold `[base64 of the type's JSON, value]`: `from_oxid_json`
+  reads that pair in a `Dynamic` position as the value of that type (a two-element list whose
+  first element is not such base64 stays a list).
+- A value in a `Dynamic` position holding a number a JSON number cannot hold (more digits than
+  an f64 keeps) cannot be written as oxid's JSON (7.2), so decoding a provider response with
+  one fails. After ApplyResourceChange that is `undecodable_state`: no `ApplyFailed`, so the
+  intent journal keeps the operation and the next run reports it for recovery, as for any
+  undecodable response. Step 3, with typed `resource_states` and plans, removes the limit.
+- `upgrade_stored` calls UpgradeResourceState for every stored object, as OpenTofu does
+  (`upgradeResourceStateTransform`), not only after a version change. At the current version
+  `ProviderConnection::upgrade_resource_state` first removes the attributes the schema no
+  longer has at any depth (`strip_removed_attributes`, OpenTofu's `removeRemovedAttrs`,
+  dynamic values left alone) and sends the state as cty's JSON of the implied type, as
+  OpenTofu's state holds it; at an older version the stored JSON goes as it is. The bench
+  (N=1000) did not move.
+- `decode_config`'s parsed schema (`ConfigSpec`: attribute types, spec types, `skipFixup`) is
+  built once per resource and data source type and cached in `ProviderSchema`
+  (`config_spec`), as the implied types are.
 
 ### 6.3 Marks on provider values
 

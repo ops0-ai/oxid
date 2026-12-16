@@ -46,7 +46,9 @@ pub(crate) fn parse_hcl_body(body: hcl::Body, file_path: &Path) -> Result<Worksp
                             Some(parse_terraform_block(&block).with_context(ctx)?);
                     }
                     "provider" => {
-                        if let Some(provider) = parse_provider_block(&block).with_context(ctx)? {
+                        if let Some(provider) =
+                            parse_provider_block(&block, &file_str).with_context(ctx)?
+                        {
                             workspace.providers.push(provider);
                         }
                     }
@@ -228,7 +230,7 @@ fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<Require
     })
 }
 
-fn parse_provider_block(block: &hcl::Block) -> Result<Option<ProviderConfig>> {
+fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<ProviderConfig>> {
     let labels: Vec<String> = block
         .labels()
         .iter()
@@ -241,6 +243,7 @@ fn parse_provider_block(block: &hcl::Block) -> Result<Option<ProviderConfig>> {
     let name = labels[0].clone();
     let mut alias = None;
     let mut config = HashMap::new();
+    let mut block_paths = HashSet::new();
 
     for structure in block.body().iter() {
         match structure {
@@ -255,6 +258,7 @@ fn parse_provider_block(block: &hcl::Block) -> Result<Option<ProviderConfig>> {
             // Nested provider blocks (e.g. aws `default_tags {}`, `assume_role {}`)
             hcl::Structure::Block(inner) => {
                 add_nested_block(&mut config, inner, block.body())?;
+                collect_block_paths(inner, "", &mut block_paths);
             }
         }
     }
@@ -265,6 +269,7 @@ fn parse_provider_block(block: &hcl::Block) -> Result<Option<ProviderConfig>> {
         version_constraint: None,
         alias,
         config,
+        block_paths: (!file.ends_with(".json")).then_some(block_paths),
     }))
 }
 

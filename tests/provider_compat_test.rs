@@ -228,6 +228,101 @@ fn provider_strings_are_normalized_to_nfc() {
     );
 }
 
+#[test]
+fn removed_attributes_are_stripped_at_any_depth() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::strip_removed_attributes;
+    let ty = object(&[
+        ("a", Type::list(object(&[("x", Type::String)]))),
+        ("m", Type::map(object(&[("y", Type::Number)]))),
+        ("d", Type::Dynamic),
+    ]);
+    let mut state = json!({
+        "a": [{"x": "1", "old": 2}],
+        "m": {"k": {"y": 1, "old": true}},
+        "d": {"kept": 1},
+        "gone": 3
+    });
+    assert!(strip_removed_attributes(&mut state, &ty));
+    // A dynamic value is left alone, as OpenTofu's removeRemovedAttrs does
+    assert_eq!(
+        state,
+        json!({"a": [{"x": "1"}], "m": {"k": {"y": 1}}, "d": {"kept": 1}})
+    );
+    assert!(!strip_removed_attributes(&mut state, &ty));
+}
+
+#[test]
+fn old_dynamic_rows_read_back_with_their_type() {
+    use base64::Engine;
+    use oxid::cty::Type;
+    use oxid::provider::protocol::{decode_msgpack_json, encode_json_msgpack};
+    // As the previous version stored a provider's `[type, value]` pair
+    let ty_json = r#"["object",{"a":"number"}]"#;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(ty_json);
+    let ty = object(&[("body", Type::Dynamic)]);
+    let bytes = encode_json_msgpack(&json!({"body": [b64, {"a": 1}]}), &ty).unwrap();
+    let raw = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+    let pair = raw.as_map().unwrap()[0].1.as_array().unwrap().clone();
+    assert_eq!(pair[0].as_slice(), Some(ty_json.as_bytes()));
+    assert_eq!(
+        decode_msgpack_json(&bytes, &ty).unwrap(),
+        json!({"body": {"a": 1}})
+    );
+    // A two-element list that is no such pair stays a list
+    let plain = json!({"body": ["not base64 of a type", 1]});
+    let bytes = encode_json_msgpack(&plain, &ty).unwrap();
+    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), plain);
+}
+
+#[test]
+fn null_list_block_rows_pad_and_encode() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::encode_json_msgpack;
+    let schema = json!({"block": block_schema()});
+    let padded = build_full_resource_config(&json!({"name": "a", "rule": null}), &schema);
+    let ty = Type::implied_by_block(&schema["block"]).unwrap();
+    encode_json_msgpack(&padded, &ty).unwrap();
+}
+
+#[test]
+fn provider_blocks_decode_like_resources() {
+    use oxid::executor::engine::build_full_provider_config;
+    let ws = parse(
+        r#"provider "p" {
+  region = "x"
+  endpoint { a = "1" }
+  endpoint { b = "2" }
+}"#,
+    );
+    let p = &ws.providers[0];
+    let blocks = p.block_paths.as_ref().expect("native syntax");
+    assert!(blocks.contains("endpoint"));
+    let schema = json!({"provider": {"block": {"attributes": [
+        {"name": "region", "type": "string", "optional": true},
+        {"name": "endpoint", "type": ["list", ["object", {"a": "string", "b": "string"}]],
+         "optional": true}
+    ]}}});
+    let config = json!({"region": "x", "endpoint": [{"a": "1"}, {"b": "2"}]});
+    // blocktoattr, as OpenTofu applies it to provider blocks: unset attributes null
+    assert_eq!(
+        build_full_provider_config(&config, &schema, Some(blocks)).unwrap(),
+        json!({"region": "x", "endpoint": [{"a": "1", "b": null}, {"a": null, "b": "2"}]})
+    );
+    // In .tf.json the value is the value
+    let e = build_full_provider_config(&config, &schema, None).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("attribute \"b\" is required"),
+        "{e:#}"
+    );
+    let json_ws = oxid::hcl::json_parser::parse_tf_json(
+        r#"{"provider": {"p": [{"region": "x"}]}}"#,
+        Path::new("main.tf.json"),
+    )
+    .unwrap();
+    assert!(json_ws.providers[0].block_paths.is_none());
+}
+
 // ─── Proposed new state ────────────────────────────────────────────────────
 
 fn block_schema() -> Value {

@@ -1154,13 +1154,16 @@ impl ResourceEngine {
                             Some(ref s) => build_full_resource_config(v, s),
                             None => v.clone(),
                         };
-                        let config_json = match schema {
-                            Some(ref s) => {
-                                decode_config(&user_config, s, written_blocks(config))
-                                    .with_context(|| format!("{address}: invalid configuration"))?
-                            }
-                            None => user_config.clone(),
-                        };
+                        let config_json = decode_for(
+                            &pm,
+                            provider_source,
+                            resource_type,
+                            false,
+                            &user_config,
+                            written_blocks(config),
+                        )
+                        .await
+                        .with_context(|| format!("{address}: invalid configuration"))?;
 
                         // A planned create ignores any stale row (the object vanished
                         // during refresh); the upsert below overwrites it.
@@ -1627,15 +1630,16 @@ impl ResourceEngine {
                         ensure_known(address, "configuration", &user_config)?;
 
                         // The configuration decoded against the schema
-                        let config_json = if let Ok(Some(schema)) = pm
-                            .get_data_source_schema(provider_source, resource_type)
-                            .await
-                        {
-                            decode_config(&user_config, &schema, written_blocks(config))
-                                .with_context(|| format!("{address}: invalid configuration"))?
-                        } else {
-                            user_config
-                        };
+                        let config_json = decode_for(
+                            &pm,
+                            provider_source,
+                            resource_type,
+                            true,
+                            &user_config,
+                            written_blocks(config),
+                        )
+                        .await
+                        .with_context(|| format!("{address}: invalid configuration"))?;
 
                         let state = pm
                             .read_data_source(provider_source, resource_type, &config_json)
@@ -2061,7 +2065,7 @@ impl ResourceEngine {
                 .unwrap_or_else(|| ">= 0.0.0".to_string());
             info!(provider = %source, version = %version, "Initializing provider for orphaned resources");
             pm.start_provider(source, &version, |schema| {
-                build_full_provider_config(&serde_json::json!({}), schema)
+                build_full_provider_config(&serde_json::json!({}), schema, None)
             })
             .await
             .with_context(|| {
@@ -2084,8 +2088,15 @@ impl ResourceEngine {
         let ctx = EvalContext::plan_only(var_defaults)
             .with_scope(Arc::new(EvalScope::from_workspace(workspace)));
 
-        // (instance source, version constraint, label for errors, user config)
-        let mut instances: Vec<(String, String, String, serde_json::Value)> = Vec::new();
+        // (instance source, version constraint, label for errors, user config, block paths)
+        type Instance<'w> = (
+            String,
+            String,
+            String,
+            serde_json::Value,
+            Option<&'w HashSet<String>>,
+        );
+        let mut instances: Vec<Instance> = Vec::new();
         // Connection keys, so `hashicorp/aws` and `registry.terraform.io/hashicorp/aws` match
         let mut keys = std::collections::HashSet::new();
         let pm = &self.provider_manager;
@@ -2108,7 +2119,13 @@ impl ResourceEngine {
                 .version_constraint
                 .clone()
                 .unwrap_or_else(|| ">= 0.0.0".to_string());
-            instances.push((instance, version, label, user_config));
+            instances.push((
+                instance,
+                version,
+                label,
+                user_config,
+                provider.block_paths.as_ref(),
+            ));
         }
 
         // Providers used by resources but without a `provider` block get an empty config;
@@ -2160,19 +2177,22 @@ impl ResourceEngine {
                         .and_then(|r| r.version.clone())
                 })
                 .unwrap_or_else(|| ">= 0.0.0".to_string());
-            instances.push((source.clone(), version, source, serde_json::json!({})));
+            instances.push((source.clone(), version, source, serde_json::json!({}), None));
         }
 
         futures::stream::iter(&instances)
-            .map(|(instance, version, label, user_config)| async move {
-                info!(provider = %label, version = %version, "Initializing provider");
-                pm.start_provider(instance, version, |schema| {
-                    build_full_provider_config(user_config, schema)
-                        .with_context(|| format!("provider \"{}\": invalid configuration", label))
-                })
-                .await
-                .with_context(|| format!("Failed to initialize provider {}", label))
-            })
+            .map(
+                |(instance, version, label, user_config, blocks)| async move {
+                    info!(provider = %label, version = %version, "Initializing provider");
+                    pm.start_provider(instance, version, |schema| {
+                        build_full_provider_config(user_config, schema, *blocks).with_context(
+                            || format!("provider \"{}\": invalid configuration", label),
+                        )
+                    })
+                    .await
+                    .with_context(|| format!("Failed to initialize provider {}", label))
+                },
+            )
             // Each instance is a provider process (hundreds of MB for AWS): start a few at a time.
             .buffer_unordered(self.parallelism.clamp(1, 4))
             .try_collect::<Vec<()>>()
@@ -2452,11 +2472,16 @@ impl NodePlanner {
                     Some(ref s) => build_full_resource_config(v, s),
                     None => v.clone(),
                 };
-                let config_json = match schema {
-                    Some(ref s) => decode_config(&user_config, s, written_blocks(config))
-                        .with_context(|| format!("{address}: invalid configuration"))?,
-                    None => user_config.clone(),
-                };
+                let config_json = decode_for(
+                    pm,
+                    provider_source,
+                    resource_type,
+                    false,
+                    &user_config,
+                    written_blocks(config),
+                )
+                .await
+                .with_context(|| format!("{address}: invalid configuration"))?;
                 let stored = self.prior_states.get(address);
                 let mut prior_private = stored.map(|s| s.private.clone()).unwrap_or_default();
                 let mut upgraded_schema_version = None;
@@ -2723,11 +2748,16 @@ impl NodePlanner {
                 println!("{}: {}", address, "Reading...".cyan());
 
                 // The configuration decoded against the schema
-                let config_json = match schema {
-                    Some(ref schema) => decode_config(&user_config, schema, written_blocks(config))
-                        .with_context(|| format!("{address}: invalid configuration"))?,
-                    None => user_config.clone(),
-                };
+                let config_json = decode_for(
+                    pm,
+                    provider_source,
+                    resource_type,
+                    true,
+                    &user_config,
+                    written_blocks(config),
+                )
+                .await
+                .with_context(|| format!("{address}: invalid configuration"))?;
 
                 let read_start = std::time::Instant::now();
                 let data_state = pm
@@ -3090,9 +3120,10 @@ fn collect_expr_refs(expr: &crate::config::types::Expression, refs: &mut Vec<Str
 
 /// Build the full provider config object with all schema attributes.
 /// cty msgpack requires ALL attributes to be present (null for unset ones).
-fn build_full_provider_config(
+pub fn build_full_provider_config(
     user_config: &serde_json::Value,
     schema: &serde_json::Value,
+    blocks: Option<&HashSet<String>>,
 ) -> Result<serde_json::Value> {
     let Some(provider_schema) = schema.get("provider").filter(|p| p.get("block").is_some()) else {
         return Ok(user_config.clone());
@@ -3117,9 +3148,8 @@ fn build_full_provider_config(
             anyhow::bail!("unsupported provider argument or block `{}`", bad);
         }
     }
-    // Decoded as resources are, so nested blocks (assume_role, default_tags) are kept; provider
-    // blocks do not record which keys were written as blocks
-    decode_config(user_config, provider_schema, None)
+    // Decoded as resources are, so nested blocks (assume_role, default_tags) are kept
+    decode_config(user_config, provider_schema, blocks)
 }
 
 /// String values of `sensitive = true` variables: anything showing one is masked in output.
@@ -3768,53 +3798,138 @@ pub fn decode_config(
     schema: &serde_json::Value,
     blocks: Option<&HashSet<String>>,
 ) -> Result<serde_json::Value> {
-    let Some(block) = schema.get("block").filter(|b| !b.is_null()) else {
-        return Ok(config.clone());
-    };
-    let decoder = Decoder {
-        blocks,
-        fixup: blocks.is_some() && !skip_fixup(block)?,
-    };
-    decoder
-        .block(config, block, "")
-        .map_err(|e| anyhow::anyhow!(super::eval::mask_run_secrets(&format!("{e:#}"))))
+    match ConfigSpec::new(schema)? {
+        Some(spec) => spec.decode(config, blocks),
+        None => Ok(config.clone()),
+    }
 }
 
-/// The type of a schema attribute (`nested`: its spec type, for decoding configuration).
-fn attribute_type(attr: &serde_json::Value, nested: bool) -> Result<crate::cty::Type> {
-    let name = attr.get("name").and_then(|n| n.as_str()).unwrap_or("");
-    match attr.get("nested_type").filter(|n| !n.is_null()) {
-        Some(n) => crate::cty::types::nested_attribute_type(n, nested),
-        None => crate::cty::Type::from_json(attr.get("type").unwrap_or(&serde_json::Value::Null)),
+/// [`decode_config`] with the resource's (`data`: data source's) spec the provider schema
+/// caches; the configuration unchanged without one, as without a schema.
+async fn decode_for(
+    pm: &ProviderManager,
+    source: &str,
+    type_name: &str,
+    data: bool,
+    config: &serde_json::Value,
+    blocks: Option<&HashSet<String>>,
+) -> Result<serde_json::Value> {
+    match pm.config_spec(source, type_name, data).await.ok().flatten() {
+        Some(spec) => spec.decode(config, blocks),
+        None => Ok(config.clone()),
     }
-    .with_context(|| format!("invalid provider schema for attribute \"{name}\""))
 }
 
-/// Whether OpenTofu skips blocktoattr for `block` (`skipFixup`): an attribute anywhere in it
-/// is nested or of a type the legacy SDK could not make.
-fn skip_fixup(block: &serde_json::Value) -> Result<bool> {
-    let items = |key: &str| {
-        block
-            .get(key)
-            .and_then(|a| a.as_array())
-            .into_iter()
-            .flatten()
-    };
-    for attr in items("attributes") {
-        if attr.get("nested_type").is_some_and(|n| !n.is_null())
-            || type_skips_fixup(&attribute_type(attr, false)?)
-        {
-            return Ok(true);
-        }
+/// A schema block as [`decode_config`] reads it, its types parsed once: `ProviderSchema`
+/// keeps one per resource and data source type.
+pub struct ConfigSpec {
+    root: BlockSpec,
+    /// OpenTofu's `skipFixup` for the whole schema
+    skip_fixup: bool,
+}
+
+struct BlockSpec {
+    attrs: Vec<AttrSpec>,
+    /// (type name, nesting, block); nesting modes (tfplugin5.proto): SINGLE=1, LIST=2,
+    /// SET=3, MAP=4, GROUP=5. A block of another nesting is left out, as OpenTofu does.
+    blocks: Vec<(String, i64, BlockSpec)>,
+}
+
+struct AttrSpec {
+    name: String,
+    /// The type configuration converts to (a nested attribute's spec type)
+    ty: crate::cty::Type,
+    /// The type of the value (without optional attributes)
+    implied: crate::cty::Type,
+    nested: bool,
+}
+
+impl ConfigSpec {
+    /// The spec of `schema` (`{"block": ...}`); `None` when it has no block.
+    pub fn new(schema: &serde_json::Value) -> Result<Option<ConfigSpec>> {
+        let Some(block) = schema.get("block").filter(|b| !b.is_null()) else {
+            return Ok(None);
+        };
+        let root = BlockSpec::new(block)?;
+        Ok(Some(ConfigSpec {
+            skip_fixup: root.skips_fixup(),
+            root,
+        }))
     }
-    for bt in items("block_types") {
-        if let Some(inner) = bt.get("block").filter(|b| !b.is_null()) {
-            if skip_fixup(inner)? {
-                return Ok(true);
+
+    /// The configuration decoded, as [`decode_config`].
+    pub fn decode(
+        &self,
+        config: &serde_json::Value,
+        blocks: Option<&HashSet<String>>,
+    ) -> Result<serde_json::Value> {
+        let decoder = Decoder {
+            blocks,
+            fixup: blocks.is_some() && !self.skip_fixup,
+        };
+        decoder
+            .block(config, &self.root, "")
+            .map_err(|e| anyhow::anyhow!(super::eval::mask_run_secrets(&format!("{e:#}"))))
+    }
+}
+
+impl BlockSpec {
+    fn new(block: &serde_json::Value) -> Result<BlockSpec> {
+        let items = |key: &str| {
+            block
+                .get(key)
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten()
+        };
+        let mut attrs = Vec::new();
+        for attr in items("attributes") {
+            let Some(name) = attr.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let nested = attr.get("nested_type").filter(|n| !n.is_null());
+            let ty = match nested {
+                Some(n) => crate::cty::types::nested_attribute_type(n, true),
+                None => crate::cty::Type::from_json(
+                    attr.get("type").unwrap_or(&serde_json::Value::Null),
+                ),
             }
+            .with_context(|| format!("invalid provider schema for attribute \"{name}\""))?;
+            attrs.push(AttrSpec {
+                name: name.to_string(),
+                implied: ty.without_optional_attrs_deep(),
+                ty,
+                nested: nested.is_some(),
+            });
         }
+        let mut blocks = Vec::new();
+        for bt in items("block_types") {
+            let Some(name) = bt.get("type_name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let Some(nesting @ 1..=5) = bt.get("nesting").and_then(|n| n.as_i64()) else {
+                continue;
+            };
+            let inner = match bt.get("block").filter(|b| !b.is_null()) {
+                Some(b) => BlockSpec::new(b)?,
+                None => BlockSpec {
+                    attrs: Vec::new(),
+                    blocks: Vec::new(),
+                },
+            };
+            blocks.push((name.to_string(), nesting, inner));
+        }
+        Ok(BlockSpec { attrs, blocks })
     }
-    Ok(false)
+
+    /// OpenTofu's `skipFixup`: an attribute anywhere in the block is nested or of a type the
+    /// legacy SDK could not make.
+    fn skips_fixup(&self) -> bool {
+        self.attrs
+            .iter()
+            .any(|a| a.nested || type_skips_fixup(&a.implied))
+            || self.blocks.iter().any(|(_, _, b)| b.skips_fixup())
+    }
 }
 
 fn type_skips_fixup(ty: &crate::cty::Type) -> bool {
@@ -3843,36 +3958,20 @@ impl Decoder<'_> {
     fn block(
         &self,
         config: &serde_json::Value,
-        block: &serde_json::Value,
+        spec: &BlockSpec,
         within: &str,
     ) -> Result<serde_json::Value> {
-        let items = |key: &str| {
-            block
-                .get(key)
-                .and_then(|a| a.as_array())
-                .into_iter()
-                .flatten()
-        };
         let null = serde_json::Value::Null;
         let mut out = serde_json::Map::new();
-        for attr in items("attributes") {
-            let Some(name) = attr.get("name").and_then(|n| n.as_str()) else {
-                continue;
-            };
-            let ty = attribute_type(attr, true)?;
-            let raw = config.get(name).unwrap_or(&null);
-            let fixup = self.fixup && attr.get("nested_type").is_none_or(|n| n.is_null());
-            let value = self.attribute(raw, &ty, within, name, fixup)?;
-            out.insert(name.to_string(), value);
+        for a in &spec.attrs {
+            let raw = config.get(&a.name).unwrap_or(&null);
+            let fixup = self.fixup && !a.nested;
+            let value = self.attribute(raw, &a.ty, &a.implied, within, &a.name, fixup)?;
+            out.insert(a.name.clone(), value);
         }
-        // Nesting modes (tfplugin5.proto): SINGLE=1, LIST=2, SET=3, MAP=4, GROUP=5
         let empty = serde_json::json!({});
-        for bt in items("block_types") {
-            let Some(name) = bt.get("type_name").and_then(|n| n.as_str()) else {
-                continue;
-            };
+        for (name, nesting, inner) in &spec.blocks {
             let path = format!("{within}{name}");
-            let inner = bt.get("block").filter(|b| !b.is_null()).unwrap_or(&empty);
             let given = config.get(name);
             let not_a_block = || match self.blocks {
                 Some(_) => anyhow::anyhow!(
@@ -3893,48 +3992,54 @@ impl Decoder<'_> {
                 v if super::unknown::is_unknown(v) => Ok(v.clone()),
                 _ => Err(not_a_block()),
             };
-            // .tf.json may give blocks as a list of bodies: none, one, or (an error) more
+            // .tf.json may give blocks as a list of bodies: none, one, or (an error) more; a
+            // null is no block (hcl's JSON `unpackBlock`)
             let single = |v: &serde_json::Value| match v {
+                serde_json::Value::Null => Ok(None),
                 serde_json::Value::Array(vs) if vs.len() > 1 => anyhow::bail!(
                     "Duplicate {path} block: Only one block of type \"{name}\" is allowed."
                 ),
                 serde_json::Value::Array(vs) => vs.first().map(one).transpose(),
                 v => one(v).map(Some),
             };
-            let value = match (bt.get("nesting").and_then(|n| n.as_i64()), raw) {
+            let value = match (*nesting, raw) {
                 (_, Some(v)) if super::unknown::is_unknown(v) => v.clone(),
-                (Some(nesting @ (1 | 5)), raw) => match raw.map(single).transpose()?.flatten() {
+                (1 | 5, raw) => match raw.map(single).transpose()?.flatten() {
                     Some(v) => v,
-                    None if nesting == 1 => null.clone(),
+                    None if *nesting == 1 => null.clone(),
                     None => self.block(&empty, inner, &format!("{path}."))?,
                 },
-                (Some(2 | 3), None) => serde_json::json!([]),
-                (Some(2 | 3), Some(serde_json::Value::Array(vs))) => {
+                (2 | 3, None) => serde_json::json!([]),
+                (2 | 3, Some(serde_json::Value::Array(vs))) => {
                     serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
                 }
-                (Some(2 | 3), Some(v)) => serde_json::Value::Array(vec![one(v)?]),
-                (Some(4), None) => empty.clone(),
-                (Some(4), Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
+                (2 | 3, Some(v)) => serde_json::Value::Array(vec![one(v)?]),
+                (_, None) => empty.clone(),
+                // Native syntax: oxid's parser refuses labelled nested blocks, so a map block
+                // there has no label (hclsyntax's message)
+                (_, Some(_)) if self.blocks.is_some() => anyhow::bail!(
+                    "Missing key for {path}: All {name} blocks must have 1 labels (key)."
+                ),
+                (_, Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
                     m.iter()
                         .filter_map(|(k, v)| single(v).transpose().map(|v| Ok((k.clone(), v?))))
                         .collect::<Result<_>>()?,
                 ),
-                (Some(4), Some(v)) => one(v)?,
-                // OpenTofu leaves a block of unknown nesting out of the decoder spec.
-                _ => continue,
+                (_, Some(v)) => one(v)?,
             };
-            out.insert(name.to_string(), value);
+            out.insert(name.clone(), value);
         }
         Ok(serde_json::Value::Object(out))
     }
 
     /// One attribute `name` in the block at `within`, as hcldec's `AttrSpec` decodes it: the
-    /// value converted to `ty`. With `fixup`, blocks written for a list or set of objects are
-    /// its elements (blocktoattr).
+    /// value converted to `ty`, written as JSON of its `implied` type. With `fixup`, blocks
+    /// written for a list or set of objects are its elements (blocktoattr).
     fn attribute(
         &self,
         raw: &serde_json::Value,
         ty: &crate::cty::Type,
+        implied: &crate::cty::Type,
         within: &str,
         name: &str,
         fixup: bool,
@@ -3964,7 +4069,7 @@ impl Decoder<'_> {
         let value = crate::cty::json::from_oxid_json(raw, &Type::Dynamic)?;
         let value = crate::cty::convert(&value, ty)
             .map_err(|e| anyhow::anyhow!("Inappropriate value for attribute \"{path}\": {e}."))?;
-        Ok(crate::cty::json::to_oxid_json(&value, &ty.without_optional_attrs_deep())?.0)
+        Ok(crate::cty::json::to_oxid_json(&value, implied)?.0)
     }
 
     /// Blocks written for an attribute of a list or set of `element` objects, as the list of
@@ -3994,7 +4099,7 @@ impl Decoder<'_> {
                 .iter()
                 .map(|(k, t)| {
                     let raw = m.get(k).unwrap_or(&null);
-                    Ok((k.clone(), self.attribute(raw, t, &within, k, fixup)?))
+                    Ok((k.clone(), self.attribute(raw, t, t, &within, k, fixup)?))
                 })
                 .collect::<Result<_>>()
                 .map(serde_json::Value::Object)
@@ -4209,11 +4314,16 @@ fn destroy_executor(
             );
 
             // The configuration decoded against the schema
-            let config_json = match schema {
-                Some(ref schema) => decode_config(&user_config, schema, written_blocks(config))
-                    .with_context(|| format!("{address}: invalid configuration"))?,
-                None => user_config,
-            };
+            let config_json = decode_for(
+                &pm,
+                provider_source,
+                resource_type,
+                false,
+                &user_config,
+                written_blocks(config),
+            )
+            .await
+            .with_context(|| format!("{address}: invalid configuration"))?;
 
             // Plan destroy (proposed_new_state = null)
             let plan_result = pm
@@ -4939,12 +5049,10 @@ pub async fn upgrade_stored(
         return Ok((stored.state.clone(), None));
     };
     // Unknown (written before oxid recorded versions): taken as current, recorded once saved
-    let Some(from) = stored.schema_version else {
-        return Ok((stored.state.clone(), Some(current)));
+    let (from, record) = match stored.schema_version {
+        Some(from) => (from, (from != current).then_some(current)),
+        None => (current, Some(current)),
     };
-    if from == current {
-        return Ok((stored.state.clone(), None));
-    }
     if from > current {
         anyhow::bail!(
             "the state was written by a newer version of the provider (resource schema version {}, \
@@ -4953,12 +5061,14 @@ pub async fn upgrade_stored(
             current
         );
     }
+    // Always, as OpenTofu does: at the same version the provider may still fix the state up,
+    // and attributes the schema no longer has are removed first (`ProviderConnection`).
     let raw = serde_json::to_vec(&stored.state)?;
     let upgraded = pm
         .upgrade_resource_state(provider_source, resource_type, from.into(), &raw)
         .await?;
     debug!(resource_type, from, to = current, "Upgraded stored state");
-    Ok((upgraded, Some(current)))
+    Ok((upgraded, record))
 }
 
 /// Refuse an apply-time provider plan that differs from the approved one: another action, or
