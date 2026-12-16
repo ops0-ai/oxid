@@ -4250,6 +4250,72 @@ resource "random_password" "p" {
     }
 }
 
+/// A value made from a provider-sensitive one (`upper(...)` of a sensitive data source's content,
+/// or of a password the apply creates or replaces) and stored in another resource is sensitive
+/// too: an error reading it shows it nowhere, nor does the log file.
+#[test]
+fn errors_mask_secrets_derived_through_resources() {
+    const PROVIDERS: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+    local  = { source = "hashicorp/local", version = "2.5.2" }
+  }
+}
+"#;
+    let shown = |dir: &Path, o: &std::process::Output, secret: &str| {
+        let log = std::fs::read_to_string(dir.join("oxid.log")).unwrap_or_default();
+        let t = text(o);
+        assert!(!o.status.success(), "{t}");
+        assert!(!log.is_empty(), "no log file written");
+        assert!(
+            !t.to_lowercase().contains(&secret.to_lowercase())
+                && !log.to_lowercase().contains(&secret.to_lowercase()),
+            "secret shown:\n{t}\n{log}"
+        );
+    };
+    // A: at plan, through a sensitive data source.
+    for read in [
+        "tonumber(null_resource.y2.triggers.a)",
+        "{a = 1}[null_resource.y2.triggers.a]",
+        "file(null_resource.y2.triggers.a)",
+    ] {
+        let dir = project(&format!(
+            "{PROVIDERS}\ndata \"local_sensitive_file\" \"st\" {{ filename = \"${{path.module}}/static.txt\" }}\n\
+             resource \"null_resource\" \"y2\" {{ triggers = {{ a = upper(data.local_sensitive_file.st.content) }} }}\n\
+             resource \"null_resource\" \"w\" {{ triggers = {{ a = {read} }} }}\n"
+        ));
+        std::fs::write(dir.path().join("static.txt"), "staticDsSecret").unwrap();
+        ok(oxid(dir.path(), &["init"]));
+        let o = oxid(dir.path(), &["plan", "--log-file", "oxid.log"]);
+        shown(dir.path(), &o, "staticDsSecret");
+    }
+    // B: at apply, through a password created, then replaced.
+    let config = |length: u32| {
+        format!(
+            "{PROVIDERS}\nresource \"random_password\" \"p\" {{\n  length = {length}\n  special = false\n}}\n\
+             resource \"null_resource\" \"y\" {{ triggers = {{ a = upper(random_password.p.result) }} }}\n\
+             resource \"null_resource\" \"w\" {{ triggers = {{ a = tonumber(null_resource.y.triggers.a) }} }}\n"
+        )
+    };
+    let dir = project(&config(16));
+    ok(oxid(dir.path(), &["init"]));
+    for length in [16, 20] {
+        std::fs::write(dir.path().join("main.tf"), config(length)).unwrap();
+        let _ = std::fs::remove_file(dir.path().join("oxid.log"));
+        let o = oxid(
+            dir.path(),
+            &["apply", "--auto-approve", "--log-file", "oxid.log"],
+        );
+        let password = attributes(dir.path(), "random_password.p")["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        shown(dir.path(), &o, &password);
+    }
+}
+
 /// `count` errors are OpenTofu's, for each kind of unsuitable value.
 #[test]
 fn count_errors_match_opentofu() {

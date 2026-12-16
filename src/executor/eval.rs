@@ -73,7 +73,8 @@ pub struct EvalScope {
     /// data source base addresses with any marked attribute, and `each` / `count` when a
     /// `for_each` / `count` value holds a mark. Errors from expressions reading them are hidden.
     pub marked: HashSet<String>,
-    /// Schema-sensitive attributes of resources and data sources, by base address: their values
+    /// Marked attributes of resources and data sources, by base address (schema-sensitive ones
+    /// and those made from something sensitive, as `Marks::of` gives them): their values
     /// in the states errors are evaluated against are secrets too (objects created or read
     /// during the run are not in the stored secrets the scope is made with).
     pub schema_marks: HashMap<String, Vec<String>>,
@@ -115,7 +116,7 @@ impl EvalScope {
                 .collect(),
             secrets: Vec::new(),
             schema_marks: HashMap::new(),
-            marked: configured_marks(workspace),
+            marked: configured_marks(workspace, HashMap::new()).0,
         }
     }
 
@@ -128,8 +129,16 @@ impl EvalScope {
     }
 
     /// See [`EvalScope::schema_marks`].
-    pub fn with_schema_marks(mut self, marks: HashMap<String, Vec<String>>) -> Self {
-        self.schema_marks = marks;
+    /// With the schema marks, what the configuration marks is worked out again: they spread to
+    /// the resources and locals made from them (`upper(random_password.p.result)`).
+    pub fn with_schema_marks(
+        mut self,
+        workspace: &WorkspaceConfig,
+        marks: HashMap<String, Vec<String>>,
+    ) -> Self {
+        let (marked, paths) = configured_marks(workspace, marks);
+        self.marked = marked;
+        self.schema_marks = paths;
         self
     }
 
@@ -280,12 +289,18 @@ impl EvalContext {
     }
 }
 
-/// See [`EvalScope::marked`]. Variable values do not change what is marked, but for `flatten`'s
-/// shape, where an unknown shape counts as marked.
-fn configured_marks(workspace: &WorkspaceConfig) -> HashSet<String> {
+/// See [`EvalScope::marked`], and the marked paths of each resource and data source (`schema`:
+/// their schema-sensitive attributes, which spread to what is made from them). Variable values
+/// do not change what is marked, but for `flatten`'s shape, where an unknown shape counts as
+/// marked.
+fn configured_marks(
+    workspace: &WorkspaceConfig,
+    schema: HashMap<String, Vec<String>>,
+) -> (HashSet<String>, HashMap<String, Vec<String>>) {
     let vars = HashMap::new();
-    let mut marks = super::marks::Marks::new(workspace, HashMap::new(), &vars, &HashSet::new());
+    let mut marks = super::marks::Marks::new(workspace, schema, &vars, &HashSet::new());
     let mut marked = HashSet::new();
+    let mut paths = HashMap::new();
     for name in workspace.locals.keys() {
         if marks.expr(&Expression::Reference(vec!["local".into(), name.clone()])) {
             marked.insert(format!("local.{name}"));
@@ -300,9 +315,11 @@ fn configured_marks(workspace: &WorkspaceConfig) -> HashSet<String> {
         .iter()
         .map(|d| (format!("data.{}.{}", d.resource_type, d.name), d));
     for (base, r) in resources.chain(data) {
-        if !marks.of(&base, None).is_empty() {
-            marked.insert(base);
+        let of = marks.of(&base, None);
+        if !of.is_empty() {
+            marked.insert(base.clone());
         }
+        paths.insert(base, of);
         if r.for_each.as_ref().is_some_and(|e| marks.expr(e)) {
             marked.insert("each".into());
         }
@@ -310,7 +327,7 @@ fn configured_marks(workspace: &WorkspaceConfig) -> HashSet<String> {
             marked.insert("count".into());
         }
     }
-    marked
+    (marked, paths)
 }
 
 /// Secret values known to this run (sensitive variables', stored sensitive attributes'), which

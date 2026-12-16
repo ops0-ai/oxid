@@ -373,7 +373,7 @@ impl ResourceEngine {
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&prior_states))
-                .with_schema_marks(schema_keys.clone()),
+                .with_schema_marks(workspace, schema_keys.clone()),
         );
         // As destroy refuses: those gone outside oxid are only forgotten.
         let in_state = managed_addresses(&rows);
@@ -831,7 +831,7 @@ impl ResourceEngine {
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(self.schema_marks(workspace, &provider_map).await),
+                .with_schema_marks(workspace, self.schema_marks(workspace, &provider_map).await),
         );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
@@ -1785,7 +1785,7 @@ impl ResourceEngine {
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(self.schema_marks(workspace, &provider_map).await),
+                .with_schema_marks(workspace, self.schema_marks(workspace, &provider_map).await),
         );
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
@@ -2590,6 +2590,13 @@ impl NodePlanner {
                 if !self.destroy {
                     if let Some(ref planned) = plan_result.planned_state {
                         resource_states.insert(address.clone(), planned.clone());
+                        // Its marked values mask provider text and log lines.
+                        let base = address.split('[').next().unwrap_or_default();
+                        if let Some(keys) = eval_ctx.scope.schema_marks.get(base) {
+                            let mut secrets = Vec::new();
+                            masked_strings(keys, planned, &mut secrets);
+                            super::eval::note_run_secrets(&secrets);
+                        }
                     }
                 }
 

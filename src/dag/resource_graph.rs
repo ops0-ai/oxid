@@ -613,6 +613,10 @@ fn evaluate_for_each(
             .into_iter()
             .map(|v| match &v {
                 serde_json::Value::String(s) => Ok((s.clone(), v.clone())),
+                serde_json::Value::Null => bail!(
+                    "{addr}: Invalid for_each argument: The given \"for_each\" argument value \
+                     is unsuitable: \"for_each\" sets must not contain null values."
+                ),
                 _ => bail!("{}: for_each over a set needs string elements", addr),
             })
             .collect::<Result<Vec<_>>>()
