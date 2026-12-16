@@ -231,10 +231,31 @@ fn test_decode_block_for_list_of_objects() {
         err(json!([{"a": "x"}]), ty.clone()),
         inappropriate("element 0: attribute \"b\" is required")
     );
-    // .tf.json and YAML do not tell blocks from attributes: objects are taken as blocks
+    // .tf.json: an attribute is an attribute, as OpenTofu prefers there
     assert_eq!(
-        decode(json!({"a": "x"}), ty, None).unwrap(),
-        json!([{"a": "x", "b": null}])
+        decode(json!({"a": "x"}), ty.clone(), None).unwrap_err(),
+        inappropriate("list of object required")
+    );
+    // Not where the schema has a type the legacy SDK could not make (OpenTofu's skipFixup)
+    let schema = json!({"block": {"attributes": [
+        {"name": "x", "type": ty, "optional": true},
+        {"name": "o", "type": ["object", {"a": "string"}], "optional": true}
+    ]}});
+    let e = decode_config(&json!({"x": {"a": "x"}}), &schema, Some(&blocks)).unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "Unsupported block type: Blocks of type \"x\" are not expected here. Did you mean \
+         to define argument \"x\"? If so, use the equals sign to assign it a value."
+    );
+}
+
+#[test]
+fn test_decode_block_for_other_attribute_types_is_an_error() {
+    let blocks: HashSet<String> = ["x".to_string()].into();
+    let e = decode(json!({"a": "b"}), json!(["map", "string"]), Some(&blocks)).unwrap_err();
+    assert!(
+        e.starts_with("Unsupported block type: Blocks of type \"x\""),
+        "{e}"
     );
 }
 
@@ -250,7 +271,9 @@ fn test_decode_nested_blocks_by_nesting_mode() {
         {"type_name": "map", "nesting": 4, "block": inner},
         {"type_name": "group", "nesting": 5, "block": inner}
     ]}});
-    let blocks = HashSet::new();
+    let blocks: HashSet<String> = ["single", "list", "set", "map", "group"]
+        .map(String::from)
+        .into();
     assert_eq!(
         decode_config(&json!({}), &schema, Some(&blocks)).unwrap(),
         json!({"single": null, "list": [], "set": [], "map": {}, "group": {"v": null}})
@@ -273,6 +296,38 @@ fn test_decode_nested_blocks_by_nesting_mode() {
             decode_config(&bad, &schema, Some(&blocks)).unwrap_err()
         ),
         "Inappropriate value for attribute \"list.v\": number required, but have bool."
+    );
+}
+
+#[test]
+fn test_decode_single_blocks() {
+    let inner = json!({"attributes": [{"name": "v", "type": "number", "optional": true}]});
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "timeouts", "nesting": 1, "block": inner}
+    ]}});
+    // .tf.json may give one block as a list of one
+    assert_eq!(
+        decode_config(&json!({"timeouts": [{"v": 1}]}), &schema, None).unwrap(),
+        json!({"timeouts": {"v": 1}})
+    );
+    // Written twice
+    let blocks: HashSet<String> = ["timeouts".to_string()].into();
+    let e = decode_config(&json!({"timeouts": [{}, {}]}), &schema, Some(&blocks)).unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "Duplicate timeouts block: Only one timeouts block is allowed here."
+    );
+    // Attribute syntax for a block type, in native syntax
+    let e = decode_config(
+        &json!({"timeouts": {"v": 1}}),
+        &schema,
+        Some(&HashSet::new()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "Unsupported argument: An argument named \"timeouts\" is not expected here. Did you \
+         mean to define a block of type \"timeouts\"?"
     );
 }
 

@@ -134,7 +134,6 @@ pub struct ProviderSchema {
     raw: RawSchema,
     /// Provider config schema plus the resource and data source type names.
     summary: serde_json::Value,
-    provider_meta: Option<serde_json::Value>,
     resources: SchemaMemo,
     data_sources: SchemaMemo,
     /// Implied cty types, by `resource.<type>`, `data.<type>` and `provider`.
@@ -148,34 +147,27 @@ enum RawSchema {
 
 impl ProviderSchema {
     fn new(raw: RawSchema) -> Result<Self> {
-        let (summary, provider_meta) = match &raw {
+        let summary = match &raw {
             RawSchema::V5(r) => {
                 check_diagnostics_v5(&r.diagnostics)?;
-                (
-                    serde_json::json!({
-                        "provider": r.provider.as_ref().map(schema_to_json_v5),
-                        "resource_types": r.resource_schemas.keys().collect::<Vec<_>>(),
-                        "data_source_types": r.data_source_schemas.keys().collect::<Vec<_>>(),
-                    }),
-                    r.provider_meta.as_ref().map(schema_to_json_v5),
-                )
+                serde_json::json!({
+                    "provider": r.provider.as_ref().map(schema_to_json_v5),
+                    "resource_types": r.resource_schemas.keys().collect::<Vec<_>>(),
+                    "data_source_types": r.data_source_schemas.keys().collect::<Vec<_>>(),
+                })
             }
             RawSchema::V6(r) => {
                 check_diagnostics_v6(&r.diagnostics)?;
-                (
-                    serde_json::json!({
-                        "provider": r.provider.as_ref().map(schema_to_json_v6),
-                        "resource_types": r.resource_schemas.keys().collect::<Vec<_>>(),
-                        "data_source_types": r.data_source_schemas.keys().collect::<Vec<_>>(),
-                    }),
-                    r.provider_meta.as_ref().map(schema_to_json_v6),
-                )
+                serde_json::json!({
+                    "provider": r.provider.as_ref().map(schema_to_json_v6),
+                    "resource_types": r.resource_schemas.keys().collect::<Vec<_>>(),
+                    "data_source_types": r.data_source_schemas.keys().collect::<Vec<_>>(),
+                })
             }
         };
         Ok(Self {
             raw,
             summary,
-            provider_meta,
             resources: Default::default(),
             data_sources: Default::default(),
             types: Default::default(),

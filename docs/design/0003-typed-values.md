@@ -538,7 +538,7 @@ block, computed once per type and cached beside the JSON (`memo`, `:244`). Every
   lenient behaviour: those values come from providers and are decoded typed at the boundary.
   Decoding configuration (the `pad` of `plan_node`, `:2445`, and apply's) moves to the new
   `decode_config(&Value, &Block, &block_paths) -> Result<Value>`. Each call is classified in
-  step 2; `tests/nested_attributes_test.rs` and `tests/provider_compat_test.rs` test both; `encode_json_msgpack` and
+  step 2; `tests/nested_attributes_test.rs` and `tests/provider_compat_test.rs` test both (as built, `nested_attributes_test.rs` tests decoding and `provider_compat_test.rs` both); `encode_json_msgpack` and
   `decode_msgpack_json` (`protocol.rs:1504-1513`, used by `tests/eval_test.rs:699-712` and
   `tests/nested_attributes_test.rs:144`) take a type.
 
@@ -556,7 +556,7 @@ holds for strings read from state JSON.
 - `ProviderSchema::{resource_type, data_source_type, provider_type}` give the implied types,
   computed once and cached beside the JSON memos. No provider_meta type is kept: oxid always
   sends provider_meta null (`build_provider_meta` returned `Null`), and a null is msgpack nil
-  whatever its type, so it is written as nil directly.
+  whatever its type, so it is written as nil directly. `ProviderSchema`'s unused `provider_meta` JSON field was removed.
 - The codec is `to_msgpack` = `from_oxid_json(&json, &ty)` then `cty::msgpack::encode`, and
   `from_msgpack` = `cty::msgpack::decode` (or `cty::json::decode` for a JSON-only
   `DynamicValue`) then `to_oxid_json`. Every RPC needs the schema type; a type the schema does
@@ -564,22 +564,39 @@ holds for strings read from state JSON.
   `encode_json_msgpack`/`decode_msgpack_json` take the type. `rmp-serde` is no longer used and
   was removed.
 - `decode_config(&Json, &schema, Option<&HashSet<String>>) -> Result<Json>` (in `engine.rs`)
-  returns oxid's JSON, since the engine still holds JSON. `None` (no `block_paths`) is chosen
-  by `written_blocks` for a `.tf.json` or YAML resource and for provider blocks, whose
-  `ProviderConfig` keeps no `block_paths`. A nested attribute converts to its spec type
-  (`configschema.Object.specType`: optional and computed attributes optional), so its required
-  attributes are required; blocktoattr does not apply to it. A blocktoattr block's argument the
-  element type lacks is "Unsupported argument". An unset group block is decoded as an empty
-  block (hcldec's `DefaultSpec` with `EmptyValue`). An attribute in a nested block is named by
-  its dotted path (`rule.port`) where OpenTofu names it alone and shows the source range, which
-  oxid does not have. hcldec's "Missing required argument" and block `min_items`/`max_items`
-  are not checked here: the provider reports them, as before. Keys the schema lacks are left
-  out (plan refuses them first, `check_config_against_schema`).
+  returns oxid's JSON, since the engine still holds JSON. `Some(block_paths)` is native syntax:
+  a block written for an attribute is "Unsupported block type" and a block type set with `=`
+  "Unsupported argument" (hcl's messages), except blocktoattr's blocks for a list or set of
+  objects, which apply unless OpenTofu's `skipFixup` holds for the schema (a nested attribute,
+  or a tuple, object, map of objects or nested non-primitive collection anywhere). `None` is
+  JSON syntax, chosen by `written_blocks` for `.tf.json` and used for provider blocks, whose
+  `ProviderConfig` keeps no `block_paths`: there an attribute is always decoded as an
+  attribute (OpenTofu's blocktoattr prefers the attribute reading in JSON, `effectiveSchema`;
+  section 6.1's statement that JSON syntax accepts an object for a list of objects was wrong),
+  and a block type takes an object or a list of them (a single block, a list of one).
+  YAML configurations make no resources (`yaml_to_workspace`), so they need no case. A
+  nested attribute converts to its spec type (`configschema.Object.specType`: optional and
+  computed attributes optional), so its required attributes are required. A blocktoattr
+  block's argument the element type lacks is "Unsupported argument". An unset group block is
+  decoded as an empty block (hcldec's `DefaultSpec` with `EmptyValue`); a single block
+  written twice is "Duplicate X block". An attribute in a nested block is named by its dotted
+  path (`rule.port`) where OpenTofu names it alone and shows the source range, which oxid does
+  not have. hcldec's "Missing required argument" and block `min_items`/`max_items` are not
+  checked here: the provider reports them, as before. Keys the schema lacks are left out
+  (plan refuses them first, `check_config_against_schema`). Map-nested blocks cannot be
+  written in `.tf` yet: the HCL parser drops block labels (`parse_nested_block_as_value`), an
+  older gap.
 - `build_full_resource_config` keeps only padding (no conversions): stored and upgraded states
   come from providers, and `from_oxid_json` does the scalar conversions a stored state may need.
-- A value of a `Dynamic` attribute crosses the JSON boundary as plain JSON, so it is re-read
-  with its JSON's implied type: a list or map a provider returned there is sent back on the
-  next RPC as a tuple or object. Step 3 removes this when `resource_states` is typed.
+- A value of a `Dynamic` attribute, and a list or map block holding one (whose implied type
+  is `Dynamic`), crosses the JSON boundary as plain JSON, so it is re-read with its JSON's
+  implied type: a list, set or map a provider returned there, or one of the block's typed
+  attributes, is sent back on the next RPC as a tuple or object, and a typed null as a
+  dynamic null. Step 3 removes this when `resource_states` is typed. Rows saved by earlier
+  versions for a dynamic attribute hold `[base64 type, value]` and are not repaired.
+- A stored state that still holds an attribute the provider removed without a schema version
+  change fails to encode ("unsupported attribute"); OpenTofu removes such attributes
+  (`removeRemovedAttrs`). Before, the provider refused the same value.
 
 ### 6.3 Marks on provider values
 

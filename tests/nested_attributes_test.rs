@@ -203,7 +203,7 @@ fn nested_attributes_need_their_required_attributes() {
     )
     .unwrap_err();
     assert!(
-        format!("{e:#}").contains("list of object required"),
+        format!("{e:#}").starts_with("Unsupported block type"),
         "{e:#}"
     );
 }

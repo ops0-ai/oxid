@@ -3735,8 +3735,8 @@ fn populate_nested_object(
     serde_json::Value::Object(nested)
 }
 
-/// The keys of `config` written as blocks, for [`decode_config`]; `None` for `.tf.json` and
-/// YAML, which do not tell a block from an attribute.
+/// The keys of `config` written as blocks, for [`decode_config`]; `None` for `.tf.json`, whose
+/// syntax does not tell a block from an attribute.
 pub fn written_blocks(config: &crate::config::types::ResourceConfig) -> Option<&HashSet<String>> {
     config
         .source_location
@@ -3752,32 +3752,47 @@ pub fn written_blocks(config: &crate::config::types::ResourceConfig) -> Option<&
 /// conversions (a nested attribute to its spec type, where optional and computed attributes
 /// may be left out), every attribute present (null when unset), nested blocks from oxid's
 /// block maps (a block written once is a list of one for a list or set block; an unset one is
-/// null, empty, or for a group block an empty block). OpenTofu's "blocktoattr" fix-up is kept:
-/// blocks written for an attribute of type list or set of objects are its elements, their
-/// unset attributes null. `blocks` names the keys written as blocks (see [`written_blocks`]);
-/// without it an object or a list of objects is taken as blocks, as OpenTofu's JSON syntax
-/// does. Keys the schema does not have are left out (plan refuses them first). Errors are
-/// OpenTofu's ("Inappropriate value for attribute \"x\": a number is required."), masked like
-/// provider errors since they may name a map key.
+/// null, empty, or for a group block an empty block). Errors are OpenTofu's ("Inappropriate
+/// value for attribute \"x\": a number is required."), masked like provider errors since they
+/// may name a map key. Keys the schema does not have are left out (plan refuses them first).
+///
+/// `blocks` names the keys written as blocks in native syntax (see [`written_blocks`]): a block
+/// for an attribute, or an attribute for a block type, is refused, except that OpenTofu's
+/// "blocktoattr" fix-up is kept: blocks written for an attribute of type list or set of
+/// objects are its elements, their unset attributes null, unless the schema has a type the
+/// legacy SDK could not make (`skipFixup`). `None` is JSON syntax (`.tf.json`, and provider
+/// blocks, which keep no block paths): an attribute's value is always its value, as OpenTofu
+/// prefers there, and a block type takes an object or a list of them.
 pub fn decode_config(
     config: &serde_json::Value,
     schema: &serde_json::Value,
     blocks: Option<&HashSet<String>>,
 ) -> Result<serde_json::Value> {
-    match schema.get("block").filter(|b| !b.is_null()) {
-        Some(block) => decode_block(config, block, "", blocks)
-            .map_err(|e| anyhow::anyhow!(super::eval::mask_run_secrets(&format!("{e:#}")))),
-        None => Ok(config.clone()),
-    }
+    let Some(block) = schema.get("block").filter(|b| !b.is_null()) else {
+        return Ok(config.clone());
+    };
+    let decoder = Decoder {
+        blocks,
+        fixup: blocks.is_some() && !skip_fixup(block)?,
+    };
+    decoder
+        .block(config, block, "")
+        .map_err(|e| anyhow::anyhow!(super::eval::mask_run_secrets(&format!("{e:#}"))))
 }
 
-fn decode_block(
-    config: &serde_json::Value,
-    block: &serde_json::Value,
-    within: &str,
-    blocks: Option<&HashSet<String>>,
-) -> Result<serde_json::Value> {
-    use crate::cty::Type;
+/// The type of a schema attribute (`nested`: its spec type, for decoding configuration).
+fn attribute_type(attr: &serde_json::Value, nested: bool) -> Result<crate::cty::Type> {
+    let name = attr.get("name").and_then(|n| n.as_str()).unwrap_or("");
+    match attr.get("nested_type").filter(|n| !n.is_null()) {
+        Some(n) => crate::cty::types::nested_attribute_type(n, nested),
+        None => crate::cty::Type::from_json(attr.get("type").unwrap_or(&serde_json::Value::Null)),
+    }
+    .with_context(|| format!("invalid provider schema for attribute \"{name}\""))
+}
+
+/// Whether OpenTofu skips blocktoattr for `block` (`skipFixup`): an attribute anywhere in it
+/// is nested or of a type the legacy SDK could not make.
+fn skip_fixup(block: &serde_json::Value) -> Result<bool> {
     let items = |key: &str| {
         block
             .get(key)
@@ -3785,142 +3800,199 @@ fn decode_block(
             .into_iter()
             .flatten()
     };
-    let null = serde_json::Value::Null;
-    let mut out = serde_json::Map::new();
     for attr in items("attributes") {
-        let Some(name) = attr.get("name").and_then(|n| n.as_str()) else {
-            continue;
-        };
-        let path = format!("{within}{name}");
-        let (ty, blocks_ok) = match attr.get("nested_type").filter(|n| !n.is_null()) {
-            Some(n) => (crate::cty::types::nested_attribute_type(n, true)?, false),
-            None => (Type::from_json(attr.get("type").unwrap_or(&null))?, true),
-        };
-        let raw = config.get(name).unwrap_or(&null);
-        out.insert(
-            name.to_string(),
-            decode_attribute(raw, &ty, &path, blocks, blocks_ok)?,
-        );
+        if attr.get("nested_type").is_some_and(|n| !n.is_null())
+            || type_skips_fixup(&attribute_type(attr, false)?)
+        {
+            return Ok(true);
+        }
     }
-    // Nesting modes (tfplugin5.proto): SINGLE=1, LIST=2, SET=3, MAP=4, GROUP=5
-    let empty = serde_json::json!({});
     for bt in items("block_types") {
-        let Some(name) = bt.get("type_name").and_then(|n| n.as_str()) else {
-            continue;
+        if let Some(inner) = bt.get("block").filter(|b| !b.is_null()) {
+            if skip_fixup(inner)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn type_skips_fixup(ty: &crate::cty::Type) -> bool {
+    use crate::cty::Type;
+    match ty {
+        Type::Tuple(_) | Type::Object(_) => true,
+        Type::Map(e) if matches!(**e, Type::Object(_)) => true,
+        Type::List(e) | Type::Set(e) | Type::Map(e) => {
+            e.element_type().is_some_and(|ee| !ee.is_primitive())
+        }
+        _ => false,
+    }
+}
+
+struct Decoder<'a> {
+    blocks: Option<&'a HashSet<String>>,
+    /// blocktoattr applies (native syntax, and not skipped for the schema)
+    fixup: bool,
+}
+
+impl Decoder<'_> {
+    fn written_as_block(&self, path: &str) -> bool {
+        self.blocks.is_some_and(|b| b.contains(path))
+    }
+
+    fn block(
+        &self,
+        config: &serde_json::Value,
+        block: &serde_json::Value,
+        within: &str,
+    ) -> Result<serde_json::Value> {
+        let items = |key: &str| {
+            block
+                .get(key)
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten()
         };
+        let null = serde_json::Value::Null;
+        let mut out = serde_json::Map::new();
+        for attr in items("attributes") {
+            let Some(name) = attr.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let ty = attribute_type(attr, true)?;
+            let raw = config.get(name).unwrap_or(&null);
+            let fixup = self.fixup && attr.get("nested_type").is_none_or(|n| n.is_null());
+            let value = self.attribute(raw, &ty, within, name, fixup)?;
+            out.insert(name.to_string(), value);
+        }
+        // Nesting modes (tfplugin5.proto): SINGLE=1, LIST=2, SET=3, MAP=4, GROUP=5
+        let empty = serde_json::json!({});
+        for bt in items("block_types") {
+            let Some(name) = bt.get("type_name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let path = format!("{within}{name}");
+            let inner = bt.get("block").filter(|b| !b.is_null()).unwrap_or(&empty);
+            let raw = config.get(name).filter(|v| !v.is_null());
+            let not_a_block = || {
+                anyhow::anyhow!(
+                    "Unsupported argument: An argument named \"{path}\" is not expected here. \
+                     Did you mean to define a block of type \"{name}\"?"
+                )
+            };
+            if raw.is_some() && self.blocks.is_some() && !self.written_as_block(&path) {
+                return Err(not_a_block());
+            }
+            let one = |v: &serde_json::Value| match v {
+                serde_json::Value::Object(_) => self.block(v, inner, &format!("{path}.")),
+                v if super::unknown::is_unknown(v) => Ok(v.clone()),
+                _ => Err(not_a_block()),
+            };
+            let value = match (bt.get("nesting").and_then(|n| n.as_i64()), raw) {
+                (_, Some(v)) if super::unknown::is_unknown(v) => v.clone(),
+                (Some(1), None) => null.clone(),
+                (Some(5), None) => self.block(&empty, inner, &format!("{path}."))?,
+                // .tf.json may give a single block as a list of one
+                (Some(1 | 5), Some(serde_json::Value::Array(vs))) if vs.len() == 1 => one(&vs[0])?,
+                (Some(1 | 5), Some(serde_json::Value::Array(vs))) if vs.len() > 1 => {
+                    anyhow::bail!("Duplicate {path} block: Only one {name} block is allowed here.")
+                }
+                (Some(1 | 5), Some(v)) => one(v)?,
+                (Some(2 | 3), None) => serde_json::json!([]),
+                (Some(2 | 3), Some(serde_json::Value::Array(vs))) => {
+                    serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
+                }
+                (Some(2 | 3), Some(v)) => serde_json::Value::Array(vec![one(v)?]),
+                (Some(4), None) => empty.clone(),
+                (Some(4), Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
+                    m.iter()
+                        .map(|(k, v)| Ok((k.clone(), one(v)?)))
+                        .collect::<Result<_>>()?,
+                ),
+                (Some(4), Some(v)) => one(v)?,
+                // OpenTofu leaves a block of unknown nesting out of the decoder spec.
+                _ => continue,
+            };
+            out.insert(name.to_string(), value);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    /// One attribute `name` in the block at `within`, as hcldec's `AttrSpec` decodes it: the
+    /// value converted to `ty`. With `fixup`, blocks written for a list or set of objects are
+    /// its elements (blocktoattr).
+    fn attribute(
+        &self,
+        raw: &serde_json::Value,
+        ty: &crate::cty::Type,
+        within: &str,
+        name: &str,
+        fixup: bool,
+    ) -> Result<serde_json::Value> {
+        use crate::cty::Type;
         let path = format!("{within}{name}");
-        let inner = bt.get("block").filter(|b| !b.is_null()).unwrap_or(&empty);
-        let one = |v: &serde_json::Value| match v {
-            serde_json::Value::Object(_) => decode_block(v, inner, &format!("{path}."), blocks),
-            v if super::unknown::is_unknown(v) => Ok(v.clone()),
+        let filled;
+        let raw = match ty {
+            _ if !self.written_as_block(&path) => raw,
+            Type::List(e) | Type::Set(e) if fixup => match &**e {
+                Type::Object(o) => {
+                    filled = self.blocks_as_elements(raw, o, &path)?;
+                    &filled
+                }
+                _ => raw,
+            },
             _ => anyhow::bail!(
-                "Unsupported argument: An argument named \"{path}\" is not expected here. \
-                 Did you mean to define a block of type \"{name}\"?"
+                "Unsupported block type: Blocks of type \"{path}\" are not expected here. Did \
+                 you mean to define argument \"{name}\"? If so, use the equals sign to assign \
+                 it a value."
             ),
         };
-        let raw = config.get(name).filter(|v| !v.is_null());
-        let value = match (bt.get("nesting").and_then(|n| n.as_i64()), raw) {
-            (_, Some(v)) if super::unknown::is_unknown(v) => v.clone(),
-            (Some(1), None) => null.clone(),
-            (Some(5), None) => decode_block(&empty, inner, &format!("{path}."), blocks)?,
-            (Some(1 | 5), Some(v)) => one(v)?,
-            (Some(2 | 3), None) => serde_json::json!([]),
-            (Some(2 | 3), Some(serde_json::Value::Array(vs))) => {
+        let value = crate::cty::json::from_oxid_json(raw, &Type::Dynamic)?;
+        let value = crate::cty::convert(&value, ty)
+            .map_err(|e| anyhow::anyhow!("Inappropriate value for attribute \"{path}\": {e}."))?;
+        Ok(crate::cty::json::to_oxid_json(&value, &ty.without_optional_attrs_deep())?.0)
+    }
+
+    /// Blocks written for an attribute of a list or set of `element` objects, as the list of
+    /// objects blocktoattr makes of them: each block's attributes decoded, unset ones null.
+    fn blocks_as_elements(
+        &self,
+        raw: &serde_json::Value,
+        element: &crate::cty::ObjectType,
+        path: &str,
+    ) -> Result<serde_json::Value> {
+        let fixup = !element.attrs.values().any(type_skips_fixup);
+        let within = format!("{path}.");
+        let one = |v: &serde_json::Value| -> Result<serde_json::Value> {
+            let Some(m) = v.as_object() else {
+                return Ok(v.clone());
+            };
+            if let Some(k) = m.keys().find(|k| !element.attrs.contains_key(*k)) {
+                let what = match self.written_as_block(&format!("{within}{k}")) {
+                    true => "Unsupported block type: Blocks of type",
+                    false => "Unsupported argument: An argument named",
+                };
+                anyhow::bail!("{what} \"{within}{k}\" is not expected here.");
+            }
+            let null = serde_json::Value::Null;
+            element
+                .attrs
+                .iter()
+                .map(|(k, t)| {
+                    let raw = m.get(k).unwrap_or(&null);
+                    Ok((k.clone(), self.attribute(raw, t, &within, k, fixup)?))
+                })
+                .collect::<Result<_>>()
+                .map(serde_json::Value::Object)
+        };
+        Ok(match raw {
+            serde_json::Value::Array(vs) => {
                 serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
             }
-            (Some(2 | 3), Some(v)) => serde_json::Value::Array(vec![one(v)?]),
-            (Some(4), None) => empty.clone(),
-            (Some(4), Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
-                m.iter()
-                    .map(|(k, v)| Ok((k.clone(), one(v)?)))
-                    .collect::<Result<_>>()?,
-            ),
-            (Some(4), Some(v)) => one(v)?,
-            // OpenTofu leaves a block of unknown nesting out of the decoder spec.
-            _ => continue,
-        };
-        out.insert(name.to_string(), value);
+            v @ serde_json::Value::Object(_) => serde_json::Value::Array(vec![one(v)?]),
+            v => v.clone(),
+        })
     }
-    Ok(serde_json::Value::Object(out))
-}
-
-/// One attribute, as hcldec's `AttrSpec` decodes it: the value converted to `ty`. With
-/// `blocks_ok`, blocks written for a list or set of objects are its elements (blocktoattr).
-fn decode_attribute(
-    raw: &serde_json::Value,
-    ty: &crate::cty::Type,
-    path: &str,
-    blocks: Option<&HashSet<String>>,
-    blocks_ok: bool,
-) -> Result<serde_json::Value> {
-    use crate::cty::Type;
-    let element = match ty {
-        Type::List(e) | Type::Set(e) if blocks_ok => match &**e {
-            Type::Object(o) => Some(o),
-            _ => None,
-        },
-        _ => None,
-    };
-    let as_blocks = match blocks {
-        Some(b) => b.contains(path),
-        None => match raw {
-            serde_json::Value::Object(_) => true,
-            serde_json::Value::Array(vs) => !vs.is_empty() && vs.iter().all(|v| v.is_object()),
-            _ => false,
-        },
-    };
-    let filled;
-    let raw = match element {
-        Some(o) if as_blocks => {
-            filled = blocks_as_elements(raw, o, path, blocks)?;
-            &filled
-        }
-        _ => raw,
-    };
-    let value = crate::cty::json::from_oxid_json(raw, &Type::Dynamic)?;
-    let value = crate::cty::convert(&value, ty)
-        .map_err(|e| anyhow::anyhow!("Inappropriate value for attribute \"{path}\": {e}."))?;
-    Ok(crate::cty::json::to_oxid_json(&value, &ty.without_optional_attrs_deep())?.0)
-}
-
-/// Blocks written for an attribute of a list or set of `element` objects, as the list of
-/// objects blocktoattr makes of them: each block's attributes decoded, unset ones null.
-fn blocks_as_elements(
-    raw: &serde_json::Value,
-    element: &crate::cty::ObjectType,
-    path: &str,
-    blocks: Option<&HashSet<String>>,
-) -> Result<serde_json::Value> {
-    let one = |v: &serde_json::Value| -> Result<serde_json::Value> {
-        let Some(m) = v.as_object() else {
-            return Ok(v.clone());
-        };
-        if let Some(k) = m.keys().find(|k| !element.attrs.contains_key(*k)) {
-            anyhow::bail!(
-                "Unsupported argument: An argument named \"{path}.{k}\" is not expected here."
-            );
-        }
-        let null = serde_json::Value::Null;
-        element
-            .attrs
-            .iter()
-            .map(|(k, t)| {
-                let raw = m.get(k).unwrap_or(&null);
-                Ok((
-                    k.clone(),
-                    decode_attribute(raw, t, &format!("{path}.{k}"), blocks, true)?,
-                ))
-            })
-            .collect::<Result<_>>()
-            .map(serde_json::Value::Object)
-    };
-    Ok(match raw {
-        serde_json::Value::Array(vs) => {
-            serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
-        }
-        v @ serde_json::Value::Object(_) => serde_json::Value::Array(vec![one(v)?]),
-        v => v.clone(),
-    })
 }
 
 /// The nodes `targets` name (by address or base address) and everything reachable from them in

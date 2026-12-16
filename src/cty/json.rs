@@ -669,7 +669,8 @@ fn oxid_json(v: &Value, ty: &Type, dynamic: bool) -> Result<Json> {
             Some(j) => Json::Number(j),
             None if dynamic => {
                 return Err(Unsupported(format!(
-                    "the number {} in a value of no fixed type is not supported in a saved plan",
+                    "the number {} in a value of no fixed type is not supported (oxid keeps such \
+                     values as JSON)",
                     n.text()
                 ))
                 .into())
