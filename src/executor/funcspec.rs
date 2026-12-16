@@ -173,14 +173,12 @@ pub(crate) fn call(
     if let Some(v) = native(name, args)? {
         return Ok(v);
     }
-    let ret = match name {
-        // The arguments' unified type (`coalesce(var.list, toset([]))` is a set).
-        "coalesce" => {
-            let types: Vec<Type> = args.iter().map(Value::ty).collect();
-            crate::cty::unify(&types).unwrap_or(Type::Dynamic)
-        }
-        _ => return_type(name),
-    };
+    // `coalesce`: its arguments' unified type (a list and a set give a list); `None` when
+    // they have none, which the implementation refuses.
+    let unified = (name == "coalesce")
+        .then(|| crate::cty::unify(&args.iter().map(Value::ty).collect::<Vec<_>>()))
+        .flatten();
+    let ret = unified.clone().unwrap_or_else(|| return_type(name));
     let mut marks = Marks::NONE;
     let unmarked: Vec<Value> = args
         .iter()
@@ -202,6 +200,17 @@ pub(crate) fn call(
             }
         }
         return Ok(Value::unknown(ret).mark(marks));
+    }
+    // Arguments of no common type each keep their own (go-cty converts them to dynamic): the
+    // first that is neither null nor "" is the result, as it is.
+    if unified == Some(Type::Dynamic) {
+        let first = unmarked
+            .iter()
+            .find(|v| !v.is_null() && **v != Value::string(""));
+        return match first {
+            Some(v) => Ok(v.clone().mark(marks)),
+            None => bail!("no non-null, non-empty-string arguments"),
+        };
     }
     let json = unmarked
         .iter()
@@ -260,7 +269,7 @@ fn inexact_number(v: &Value) -> Option<&Number> {
 /// and `log` (`NumberFloatVal`), as many bits as `parseint`'s integer has (at least 64), else
 /// 512, as JSON reads.
 fn result(name: &str, out: &Json, ret: &Type) -> Result<Value> {
-    let v = crate::cty::json::from_oxid_json(out, &Type::Dynamic)?;
+    let v = crate::cty::json::from_plain_json(out, &Type::Dynamic)?;
     // A result the return type does not take keeps its JSON's type (an implementation that
     // answers more loosely than OpenTofu's), rather than failing a call that works today.
     let v = match ret {

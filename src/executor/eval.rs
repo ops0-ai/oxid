@@ -948,67 +948,21 @@ fn describe_mismatch(t: &Type, f: &Type) -> String {
 
 /// A binary operator, as hclsyntax evaluates it with go-cty's operator functions: operands
 /// converted to the operator's type, unmarked deeply, and the result marked with both; an
-/// unknown operand gives an unknown result. `||` and `&&` short-circuit, as in Terraform 1.12+:
-/// the right side is not evaluated when the left one decides (`var.x == null || length(var.x) >
-/// 0`).
+/// unknown operand gives an unknown result. `||` and `&&` short-circuit (see [`logic`]).
 fn binary(op: BinOp, left: &Expression, right: &Expression, ctx: &EvalContext) -> Result<Value> {
-    let l = eval_expr(left, ctx)?;
-    if matches!(op, BinOp::Or | BinOp::And) && l.is_wholly_known() {
-        let is_or = op == BinOp::Or;
-        if logic_value(&l).context("left operand")? == Some(is_or) {
-            // Errors on the right are ignored, but a known value must be a bool, and
-            // an unsupported feature or invalid reference is not an ordinary error.
-            let mut marks = l.clone().unmark_deep().1;
-            match eval_expr(right, ctx) {
-                Ok(r) if r.is_wholly_known() => {
-                    logic_value(&r).context("right operand")?;
-                    marks = marks.union(r.unmark_deep().1);
-                }
-                Err(e) if is_uncatchable(&e) => return Err(e),
-                _ => {}
-            }
-            return Ok(Value::Bool(is_or).mark(marks));
-        }
+    if matches!(op, BinOp::Or | BinOp::And) {
+        return logic(op == BinOp::Or, left, right, ctx);
     }
+    let l = eval_expr(left, ctx)?;
     let r = eval_expr(right, ctx)?;
-    match op {
-        BinOp::Eq | BinOp::NotEq => {
-            let eq = l.equals(&r);
-            let marks = eq.marks();
-            return Ok(match eq.unmark().0 {
-                Value::Bool(b) => Value::Bool(b == (op == BinOp::Eq)),
-                v => v,
-            }
-            .mark(marks));
+    if matches!(op, BinOp::Eq | BinOp::NotEq) {
+        let eq = l.equals(&r);
+        let marks = eq.marks();
+        return Ok(match eq.unmark().0 {
+            Value::Bool(b) => Value::Bool(b == (op == BinOp::Eq)),
+            v => v,
         }
-        BinOp::And | BinOp::Or => {
-            let (lm, rm) = (l.clone().unmark_deep().1, r.clone().unmark_deep().1);
-            let marks = lm.union(rm);
-            if !l.is_wholly_known() || !r.is_wholly_known() {
-                // A known operand that cannot be a bool fails even so.
-                if l.is_wholly_known() {
-                    logic_value(&l).context("left operand")?;
-                }
-                if r.is_wholly_known() {
-                    logic_value(&r).context("right operand")?;
-                }
-                return Ok(Value::unknown(Type::Bool).mark(marks));
-            }
-            let a = logic_value(&l).context("left operand")?;
-            let b = logic_value(&r).context("right operand")?;
-            // A null operand: `null || true` is true, `x && null` false, `null || false` an
-            // error, as in Terraform.
-            let v = match op {
-                BinOp::And => a == Some(true) && b == Some(true),
-                _ => match (a, b) {
-                    (Some(true), _) | (_, Some(true)) => true,
-                    (Some(false), Some(false)) => false,
-                    _ => bail!("an operand of `||` must not be null"),
-                },
-            };
-            return Ok(Value::Bool(v).mark(marks));
-        }
-        _ => {}
+        .mark(marks));
     }
     let (a, ma) = operand_value(&l, &Type::Number, "Unsuitable value for left operand")?;
     let (b, mb) = operand_value(&r, &Type::Number, "Unsuitable value for right operand")?;
@@ -1033,6 +987,51 @@ fn binary(op: BinOp, left: &Expression, right: &Expression, ctx: &EvalContext) -
         _ => unreachable!("handled above"),
     };
     Ok(v.mark(marks))
+}
+
+/// `||` (`or`) or `&&`, as hclsyntax's short-circuit evaluates them: both operands are
+/// evaluated, and one that decides (`true` for `||`, `false` for `&&`) gives the result alone,
+/// unmarked, even when the other failed or is unknown (`u || true` is true); an unknown beside
+/// the other value is unknown. A known operand that is not a bool, an unsupported feature or
+/// an invalid reference fails even so. A null operand: `null || true` is true, `x && null`
+/// false, `null || false` an error, as in Terraform.
+fn logic(or: bool, left: &Expression, right: &Expression, ctx: &EvalContext) -> Result<Value> {
+    // An operand: known (a bool or null), unknown, or failed (hcl takes it as unknown).
+    let side = |e: &Expression, which: &str| -> Result<(Option<Option<bool>>, Result<Value>)> {
+        let r = match eval_expr(e, ctx) {
+            Err(e) if is_uncatchable(&e) => return Err(e),
+            r => r,
+        };
+        let known = match &r {
+            Ok(v) if v.is_wholly_known() => {
+                Some(logic_value(v).with_context(|| format!("{which} operand"))?)
+            }
+            _ => None,
+        };
+        Ok((known, r))
+    };
+    let (lk, l) = side(left, "left")?;
+    let (rk, r) = side(right, "right")?;
+    if lk == Some(Some(or)) || rk == Some(Some(or)) {
+        return Ok(Value::Bool(or));
+    }
+    match (lk, rk) {
+        // An unknown decides beside a value that does not; a failed one fails.
+        (None, Some(Some(_))) | (None, None) if l.is_ok() => return Ok(Value::unknown(Type::Bool)),
+        (Some(Some(_)), None) if r.is_ok() => return Ok(Value::unknown(Type::Bool)),
+        _ => {}
+    }
+    let (l, r) = (l?, r?);
+    let marks = l.clone().unmark_deep().1.union(r.clone().unmark_deep().1);
+    let (Some(a), Some(b)) = (lk, rk) else {
+        return Ok(Value::unknown(Type::Bool).mark(marks));
+    };
+    let v = match (or, a, b) {
+        (false, a, b) => a == Some(true) && b == Some(true),
+        (true, Some(false), Some(false)) => false,
+        (true, _, _) => bail!("an operand of `||` must not be null"),
+    };
+    Ok(Value::Bool(v).mark(marks))
 }
 
 /// An operand of `||` / `&&`: a bool, or `None` for null.
@@ -1221,8 +1220,12 @@ fn splat(source: Value, each: &dyn Fn(Value) -> Result<Value>) -> Result<Value> 
                     .map(|t| Ok(each(Value::unknown(t.clone()))?.ty()))
                     .collect::<Result<_>>()?,
             )),
-            // Upgraded to a tuple of one, it could still be null (an empty tuple).
-            _ => Value::unknown(Type::Dynamic),
+            // Upgraded to a tuple of one, it could still be null (an empty tuple); `each` is
+            // still evaluated, for its errors.
+            t => {
+                each(Value::unknown(t.clone()))?;
+                Value::unknown(Type::Dynamic)
+            }
         },
         Value::Tuple(items) => Value::tuple(
             items
@@ -1730,7 +1733,24 @@ fn index_value(coll: &Value, key: &Value) -> Result<Value> {
     let kind = match c {
         Value::List(e, _) => Kind::Seq(e.clone()),
         Value::Unknown(Type::List(e), _) => Kind::Seq((**e).clone()),
-        Value::Tuple(_) | Value::Unknown(Type::Tuple(_), _) => Kind::Seq(Type::Dynamic),
+        Value::Tuple(_) => Kind::Seq(Type::Dynamic),
+        // Its length and element types are known: an index out of range fails.
+        Value::Unknown(Type::Tuple(ts), _) => {
+            let k = convert(k, &Type::Number).map_err(|e| invalid(&format!(": {e}")))?;
+            let Value::Number(n) = &k else {
+                return Ok(Value::unknown(Type::Dynamic).mark(marks));
+            };
+            return match n
+                .as_i64()
+                .filter(|_| n.is_int())
+                .and_then(|i| usize::try_from(i).ok())
+            {
+                Some(i) if i < ts.len() => Ok(Value::unknown(ts[i].clone()).mark(marks)),
+                _ => Err(invalid(
+                    ": the given index is greater than or equal to the length of the collection",
+                )),
+            };
+        }
         Value::Map(e, _) => Kind::Map(e.clone()),
         Value::Unknown(Type::Map(e), _) => Kind::Map((**e).clone()),
         Value::Object(_) | Value::Unknown(Type::Object(_), _) => Kind::Object,

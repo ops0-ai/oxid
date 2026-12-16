@@ -81,6 +81,34 @@ variable "ln" {
         ev(r#"ceil(length(["a", "b"]) / 3)"#),
         Value::Number(Number::int(1))
     );
+    // Arguments of no common type keep their own (`tofu console`: `list(string)`).
+    assert_eq!(
+        ev(r#"coalesce(tolist(["a"]), null)"#).ty(),
+        Type::list(Type::String)
+    );
+    // A wrapper-shaped object from a function is an object.
+    assert_eq!(
+        ev(r#"jsondecode("{\"type\":\"string\",\"value\":\"x\"}").value"#),
+        s("x")
+    );
+}
+
+#[test]
+fn logic_operators_short_circuit_as_hcl() {
+    let w = ws("resource \"x_thing\" \"u\" {}\n");
+    let ctx = EvalContext::for_workspace(&w, HashMap::new(), Arc::default());
+    let ev = |src: &str| eval_in(&ctx, src);
+    // `tofu console`: true, false, false; an error beside a deciding value is dropped.
+    assert_eq!(ev("x_thing.u.id || true").unwrap(), Value::Bool(true));
+    assert_eq!(ev("false && x_thing.u.id").unwrap(), Value::Bool(false));
+    assert_eq!(ev("x_thing.u.id && false").unwrap(), Value::Bool(false));
+    assert_eq!(ev("[1][5] || true").unwrap(), Value::Bool(true));
+    assert_eq!(
+        ev("x_thing.u.id || false").unwrap(),
+        Value::unknown(Type::Bool)
+    );
+    // A known operand that is not a bool fails (`true || 1`, as `tofu console`).
+    assert!(ev("true || 1").is_err());
 }
 
 #[test]
@@ -138,7 +166,8 @@ resource "x_thing" "fe" {
     // The set stays a set, so it can be a `for_each`.
     assert_eq!(ev("x_thing.a.names").unwrap().ty(), Type::set(Type::String));
     // A `for_each` resource is an object of instances: a splat over it is one element.
-    assert!(ev("x_thing.fe[*].id").is_err());
+    let e = format!("{:#}", ev("x_thing.fe[*].id").unwrap_err());
+    assert!(e.contains("unsupported attribute `id`"), "{e}");
     assert_eq!(ev(r#"x_thing.fe["k"].id"#).unwrap(), s("i-2"));
 }
 
@@ -168,8 +197,6 @@ fn dynamic_values_keep_their_types_in_oxids_json() {
         )
         .unwrap(),
         Value::set(Type::String, vec![s("a")]).unwrap(),
-        Value::null(Type::list(Type::String)),
-        Value::unknown(Type::map(Type::String)),
         big,
         ambiguous,
         Value::tuple(vec![s("plain")]),
@@ -177,9 +204,46 @@ fn dynamic_values_keep_their_types_in_oxids_json() {
         let (j, _) = to_oxid_json(&obj(v.clone()), &ty).unwrap();
         assert_eq!(from_oxid_json(&j, &ty).unwrap(), obj(v.clone()), "{j}");
     }
-    // Values whose JSON is their type stay plain.
-    let (j, _) = to_oxid_json(&obj(Value::tuple(vec![s("plain")])), &ty).unwrap();
-    assert_eq!(j, json!({"input": ["plain"]}));
+    // Values whose JSON is their type stay plain, and so do nulls and unknowns (read back as
+    // of dynamic type: looser, never another value), so plans and approvals do not depend on
+    // whether a value is known.
+    for (v, want) in [
+        (Value::tuple(vec![s("plain")]), json!(["plain"])),
+        (Value::null(Type::list(Type::String)), json!(null)),
+        (
+            Value::unknown(Type::map(Type::String)),
+            json!(oxid::cty::json::UNKNOWN_SENTINEL),
+        ),
+    ] {
+        let (j, _) = to_oxid_json(&obj(v), &ty).unwrap();
+        assert_eq!(j, json!({ "input": want }));
+    }
+    // Read without a schema (outputs after apply), a wrapped value at any depth has its type.
+    let row = json!({"input": {"value": {"k": ["a"]}, "type": ["map", ["list", "string"]]}});
+    let v = oxid::executor::eval::typed_state(&row, None, std::iter::empty());
+    assert_eq!(
+        v.get_attr("input").unwrap().ty(),
+        Type::map(Type::list(Type::String))
+    );
+    // Shown as Terraform shows a dynamic value.
+    let mut shown = row.clone();
+    oxid::cty::json::strip_wrappers(&mut shown);
+    assert_eq!(shown, json!({"input": {"k": ["a"]}}));
+    // Plain JSON (a configuration, a function's result) is never unwrapped.
+    let plain = json!({"type": "string", "value": "x"});
+    assert_eq!(
+        oxid::cty::json::from_plain_json(&plain, &Type::Dynamic)
+            .unwrap()
+            .ty(),
+        Type::object(
+            [
+                ("type".to_string(), Type::String),
+                ("value".to_string(), Type::String)
+            ]
+            .into_iter()
+            .collect()
+        )
+    );
     // A row an earlier version stored with a `[type, value]` pair keeps its type.
     use base64::Engine;
     let pair = base64::engine::general_purpose::STANDARD.encode(r#"["list","string"]"#);

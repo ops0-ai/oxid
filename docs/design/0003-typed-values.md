@@ -549,16 +549,36 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
 - `is_set_expr` is deleted: `for_each` is judged by the value's type, as OpenTofu's
   `performTypeAndValueChecks` does (a set of dynamic element type, `toset([])`, is accepted;
   a set of another element type names it). Known keys with unknown values are still refused.
-- In oxid's JSON (7.2) a value at a `Dynamic` position is plain JSON when the JSON's implied
-  type is the value's own type, and otherwise cty's `{"value": .., "type": ..}` form, which
-  `from_oxid_json` reads back (a plain object with exactly those two keys, a type cty reads, is
-  written wrapped too, so nothing is misread). So a list, set or map a provider returns for a
-  dynamic attribute, a typed null or unknown, and a number JSON cannot hold keep their type
-  through plans, journals and rows; `current_stored_state` writes an old `[type, value]` pair
-  in that form when needed. This replaces 6.2a's refusal of such numbers. Plans show the
-  wrapped form. `from_oxid_json` refuses JSON nested more than `MAX_DEPTH`, as the decoders do
-  (`jsondecode` of 101 levels), and the evaluator at that depth runs on a 2 MiB thread
-  (`tests/typed_eval_test.rs`).
+- In oxid's JSON (7.2) a value at a `Dynamic` position is plain JSON when that JSON reads
+  back as the value's own type, counting a null or an unknown as fitting any type (it reads
+  back as of dynamic type: looser, never another value, so whether a value is wrapped does not
+  depend on whether it is known), and otherwise cty's `{"value": .., "type": ..}` form; a value
+  holding an object of that shape anywhere is wrapped too. `from_oxid_json` unwraps such a
+  value wherever a value of its type or any type goes, so a reader without a schema
+  (`store_outputs`) finds wrappers at any depth; `from_plain_json` reads plain JSON (the
+  configuration in `decode_config`, a function's result) without unwrapping. So a list, set or
+  map a provider returns for a dynamic attribute and a number JSON cannot hold keep their type
+  through plans, journals and rows (a typed null or unknown there reads back as of dynamic
+  type, as before this step); `current_stored_state` writes an old `[type, value]` pair in
+  that form when needed. This replaces 6.2a's refusal of such numbers. The plan display, plan
+  JSON (`before`, `after`, `planned_values`) and `state show` strip the wrappers
+  (`strip_wrappers`), as Terraform shows a dynamic value, before masking; `history`, `oxid
+  query` and `state export` show what is stored. `from_oxid_json` refuses JSON nested more
+  than `MAX_DEPTH`, as the decoders do (`jsondecode` of 101 levels), and the evaluator at that
+  depth runs on a 2 MiB thread (`tests/typed_eval_test.rs`).
+- `||` and `&&` follow hclsyntax's short-circuit: both operands are evaluated, and one that
+  decides gives the result alone, unmarked, even beside an unknown or a failed one
+  (`u || true` is true, `[1][5] || true` true); a known non-bool operand, an unsupported
+  feature or an invalid reference fails. Null operands keep oxid's earlier rule.
+- An unknown tuple indexed by a known number checks the index against its type's length and
+  gives that element's type; a splat on an unknown non-sequence evaluates what follows `[*]`
+  on an unknown of its type, for its errors. `coalesce` of arguments whose types unify only to
+  dynamic returns the first non-null, non-empty argument as it is (go-cty converts each to
+  dynamic). A schema whose implied type cannot be had still gives its sensitive attributes
+  (the type is then dynamic). Locals are not cached, so a local used in both results of a
+  conditional is evaluated twice (as it already is per reference).
+- `config_digest` hashes each variable's cty JSON with its type, so a plan saved by an earlier
+  version is refused as made from another configuration.
 - Still JSON at the provider boundary: the configuration is evaluated typed, written with
   `to_json` and decoded by `decode_config` (6.2a). A number JSON cannot hold in a
   configuration value reaches a dynamic attribute as the string of its digits (a number or

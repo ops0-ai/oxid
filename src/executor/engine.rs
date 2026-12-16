@@ -3284,11 +3284,12 @@ impl ResourceEngine {
                 true => pm.data_source_type(&source, &r.resource_type).await,
                 false => pm.resource_type(&source, &r.resource_type).await,
             };
-            if let Ok(ty) = ty {
+            // Without a type the states keep their JSON's, but the schema's marks still apply.
+            if ty.is_ok() || !keys.is_empty() {
                 types.insert(
                     base.clone(),
                     StateType {
-                        ty,
+                        ty: ty.unwrap_or(crate::cty::Type::Dynamic),
                         sensitive: keys.clone(),
                     },
                 );
@@ -4176,7 +4177,7 @@ impl Decoder<'_> {
                  it a value."
             ),
         };
-        let value = crate::cty::json::from_oxid_json(raw, &Type::Dynamic)?;
+        let value = crate::cty::json::from_plain_json(raw, &Type::Dynamic)?;
         let value = crate::cty::convert(&value, ty)
             .map_err(|e| anyhow::anyhow!("Inappropriate value for attribute \"{path}\": {e}."))?;
         Ok(crate::cty::json::to_oxid_json(&value, implied)?.0)

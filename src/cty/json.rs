@@ -321,7 +321,7 @@ fn at(path: &Path, msg: impl std::fmt::Display) -> anyhow::Error {
 /// Text after the first value is ignored, as Go's streaming decoder leaves it (`"1 2"` is 1).
 pub fn decode(text: &str, ty: &Type) -> Result<Value> {
     let (t, _) = parse_first(text, MAX_DEPTH)?;
-    from_tok(&t, ty, &mut Path::default(), false)
+    from_tok(&t, ty, &mut Path::default(), Mode::Cty)
 }
 
 /// The type cty gives JSON text (go-cty's `json.ImpliedType`): arrays are tuples, objects
@@ -334,28 +334,47 @@ pub fn implied_type(text: &str) -> Result<Type> {
     if !(rest.is_empty() || rest.starts_with([']', '}'])) {
         bail!("extraneous data after JSON object");
     }
-    implied(&t, false)
+    implied(&t, Mode::Cty)
 }
 
-/// `oxid`: the unknown sentinel is of no known type. A key repeated with another type is an
-/// error, as in go-cty; repeated with the same type, the last wins.
-fn implied(t: &Tok, oxid: bool) -> Result<Type> {
+/// Which JSON a reader reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// cty's JSON: a dynamic value is always `{"value", "type"}`.
+    Cty,
+    /// oxid's JSON ([`to_oxid_json`]): the unknown sentinel is an unknown, a dynamic value is
+    /// plain JSON or `{"value", "type"}` where it was written so.
+    Oxid,
+    /// Plain JSON with the unknown sentinel (a configuration or a function's result): nothing
+    /// is unwrapped.
+    Plain,
+}
+
+/// Outside cty's JSON the unknown sentinel is of no known type, and in oxid's a wrapped value
+/// has its type. A key repeated with another type is an error, as in go-cty; repeated with the
+/// same type, the last wins.
+fn implied(t: &Tok, mode: Mode) -> Result<Type> {
+    if mode == Mode::Oxid {
+        if let Some((ty, _)) = wrapped(t) {
+            return Ok(ty);
+        }
+    }
     Ok(match t {
         Tok::Null => Type::Dynamic,
-        Tok::Str(s) if oxid && s == UNKNOWN_SENTINEL => Type::Dynamic,
+        Tok::Str(s) if mode != Mode::Cty && s == UNKNOWN_SENTINEL => Type::Dynamic,
         Tok::Bool(_) => Type::Bool,
         Tok::Num(_) => Type::Number,
         Tok::Str(_) => Type::String,
         Tok::Arr(items) => Type::tuple(
             items
                 .iter()
-                .map(|i| implied(i, oxid))
+                .map(|i| implied(i, mode))
                 .collect::<Result<_>>()?,
         ),
         Tok::Obj(entries) => {
             let mut attrs = BTreeMap::new();
             for (k, v) in entries {
-                let t = implied(v, oxid)?;
+                let t = implied(v, mode)?;
                 if attrs.get(k).is_some_and(|old| *old != t) {
                     bail!(
                         "duplicate {} property in JSON object",
@@ -379,10 +398,17 @@ fn collection(
     kind(element_type_of(ety, elems.iter()), elems)
 }
 
-/// `oxid`: oxid's own JSON (7.2 of the design): the unknown sentinel is an unknown, and a
-/// dynamic value is plain JSON with its implied type.
-fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
-    if oxid {
+/// See [`Mode`]. In oxid's JSON a wrapped value is read with its type wherever a value of
+/// that type (or any type) goes: the reader without a schema finds wrappers at any depth.
+fn from_tok(t: &Tok, ty: &Type, path: &mut Path, mode: Mode) -> Result<Value> {
+    if mode == Mode::Oxid {
+        if let Some((wty, v)) = wrapped(t) {
+            if *ty == Type::Dynamic || *ty == wty {
+                return from_tok(v, &wty, path, mode);
+            }
+        }
+    }
+    if mode != Mode::Cty {
         if let Tok::Str(s) = t {
             if s == UNKNOWN_SENTINEL {
                 return Ok(Value::unknown(ty.clone()));
@@ -394,19 +420,15 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
     }
     let mut child = |step: Step, t: &Tok, ty: &Type| {
         path.0.push(step);
-        let v = from_tok(t, ty, path, oxid);
+        let v = from_tok(t, ty, path, mode);
         path.0.pop();
         v
     };
     Ok(match (ty, t) {
-        (Type::Dynamic, t) if oxid => match wrapped(t) {
-            // A value [`to_oxid_json`] wrote with its type.
-            Some((ty, v)) => from_tok(v, &ty, path, oxid)?,
-            None => {
-                let ty = implied(t, true).map_err(|e| at(path, e))?;
-                from_tok(t, &ty, path, oxid)?
-            }
-        },
+        (Type::Dynamic, t) if mode != Mode::Cty => {
+            let ty = implied(t, mode).map_err(|e| at(path, e))?;
+            from_tok(t, &ty, path, mode)?
+        }
         (Type::Dynamic, Tok::Obj(entries)) => {
             let get = |k: &str| entries.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v);
             if let Some((k, _)) = entries.iter().find(|(k, _)| k != "type" && k != "value") {
@@ -420,7 +442,7 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
                 .and_then(|t| Type::from_json(&to_serde(t)).map_err(|e| at(path, e)))?;
             let v =
                 get("value").ok_or_else(|| at(path, "missing value in dynamically-typed value"))?;
-            from_tok(v, &ty, path, oxid)?
+            from_tok(v, &ty, path, mode)?
         }
         (Type::Bool, Tok::Bool(b)) => Value::Bool(*b),
         (Type::Bool, Tok::Str(s)) => {
@@ -661,10 +683,10 @@ fn write_typed(v: &Value, ty: &Type, path: &mut Path, out: &mut String) -> Resul
 /// 7.2), with the paths of its marked parts: an unknown is [`UNKNOWN_SENTINEL`]; a number is a
 /// JSON number when `serde_json` writes the same value as cty's text, else a string of that
 /// text, which [`from_oxid_json`] reads back where `ty` has a number. A value in a `Dynamic`
-/// position of `ty` is plain JSON when its JSON's implied type is its own, else cty's
-/// `{"value": .., "type": ..}` form, so that a list, set, map, typed null or such a number
-/// there reads back as it was (design 0003, "As built in step 3"). A known string equal to
-/// the sentinel is refused.
+/// position of `ty` is plain JSON when its JSON reads back as its own type (where it holds a
+/// null or an unknown, as of dynamic type: looser, never another value), else cty's
+/// `{"value": .., "type": ..}` form, so that a list, set, map or such a number there reads back
+/// as it was (design 0003, 5.5). A known string equal to the sentinel is refused.
 pub fn to_oxid_json(v: &Value, ty: &Type) -> Result<(Json, Vec<Path>)> {
     let paths = v.marked_paths().into_iter().map(|(p, _)| p).collect();
     let (v, _) = v.clone().unmark_deep();
@@ -731,13 +753,42 @@ fn dynamic_json(v: &Value) -> Result<Json> {
     }
     let plain = oxid_json_known_type(v, &own)?;
     let tok = from_serde(&plain);
-    if wrapped(&tok).is_none() && implied(&tok, true).is_ok_and(|t| t == own) {
+    if !has_wrapper_shape(&tok) && implied(&tok, Mode::Plain).is_ok_and(|t| fits(&t, &own)) {
         return Ok(plain);
     }
     let mut m = serde_json::Map::new();
     m.insert("value".into(), plain);
     m.insert("type".into(), own.to_json());
     Ok(Json::Object(m))
+}
+
+/// Whether JSON of implied type `implied` reads back as a value of type `own`, but where it
+/// holds a null or an unknown (of dynamic type there: a looser type, never another value).
+fn fits(implied: &Type, own: &Type) -> bool {
+    match (implied, own) {
+        (Type::Dynamic, _) => true,
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| fits(x, y))
+        }
+        (Type::Object(a), Type::Object(b)) => {
+            a.attrs.len() == b.attrs.len()
+                && a.attrs
+                    .iter()
+                    .all(|(k, x)| b.attrs.get(k).is_some_and(|y| fits(x, y)))
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Whether some object in `t` has the shape of a wrapped value, which must not be read so.
+fn has_wrapper_shape(t: &Tok) -> bool {
+    match t {
+        Tok::Arr(items) => items.iter().any(has_wrapper_shape),
+        Tok::Obj(entries) => {
+            wrapped(t).is_some() || entries.iter().any(|(_, v)| has_wrapper_shape(v))
+        }
+        _ => false,
+    }
 }
 
 /// [`oxid_json`] of `v` at its own type, whose only dynamic parts are nulls and unknowns.
@@ -775,6 +826,10 @@ pub(crate) fn json_number(n: &Number) -> Option<serde_json::Number> {
 ///
 /// JSON nested more than [`MAX_DEPTH`] levels is refused, as the decoders refuse it.
 pub fn from_oxid_json(j: &Json, ty: &Type) -> Result<Value> {
+    from_serde_checked(j, ty, Mode::Oxid)
+}
+
+fn from_serde_checked(j: &Json, ty: &Type, mode: Mode) -> Result<Value> {
     fn depth(j: &Json) -> usize {
         match j {
             Json::Array(a) => 1 + a.iter().map(depth).max().unwrap_or(0),
@@ -785,5 +840,31 @@ pub fn from_oxid_json(j: &Json, ty: &Type) -> Result<Value> {
     if depth(j) > MAX_DEPTH {
         bail!("JSON value nested more than {MAX_DEPTH} levels deep");
     }
-    from_tok(&from_serde(j), ty, &mut Path::default(), true)
+    from_tok(&from_serde(j), ty, &mut Path::default(), mode)
+}
+
+/// oxid's JSON as plain JSON, for display and Terraform's plan JSON: each wrapped value
+/// (`{"value", "type"}`, see [`to_oxid_json`]) replaced by its value, as Terraform shows a
+/// dynamic value.
+pub fn strip_wrappers(j: &mut Json) {
+    if let Some((_, v)) = wrapped(&from_serde(j)) {
+        *j = to_serde(v);
+        // Its value is shown as it is, but what it holds may be wrapped.
+        return match j {
+            Json::Array(a) => a.iter_mut().for_each(strip_wrappers),
+            Json::Object(m) => m.values_mut().for_each(strip_wrappers),
+            _ => {}
+        };
+    }
+    match j {
+        Json::Array(a) => a.iter_mut().for_each(strip_wrappers),
+        Json::Object(m) => m.values_mut().for_each(strip_wrappers),
+        _ => {}
+    }
+}
+
+/// Plain JSON (a configuration, a function's result) as a value of type `ty`: as
+/// [`from_oxid_json`] reads it, but an object shaped like a wrapped value is an object.
+pub fn from_plain_json(j: &Json, ty: &Type) -> Result<Value> {
+    from_serde_checked(j, ty, Mode::Plain)
 }

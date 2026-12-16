@@ -184,6 +184,14 @@ fn print_resource_change(change: &PlannedChange) {
     // Marked parts of an attribute show as "(sensitive value)", one that changes as another
     // marker so the change shows (marked attributes are masked whole below).
     let mut shown = change.clone();
+    for state in [
+        &mut shown.prior_state,
+        &mut shown.planned_state,
+        &mut shown.user_config,
+    ] {
+        state.iter_mut().for_each(crate::cty::json::strip_wrappers);
+    }
+    let change = &shown.clone();
     for part in change.sensitive_attrs.iter().filter(|k| k.contains('[')) {
         use crate::executor::marks::{marked_value, mask_leaves};
         let at = |s: Option<&serde_json::Value>| s.and_then(|s| marked_value(s, part).cloned());
@@ -839,6 +847,12 @@ pub fn print_plan_json(plan: &PlanSummary) {
         .iter()
         .filter(|c| c.action != ResourceAction::Read || c.address.starts_with("data."))
         .map(|c| {
+            // Dynamic values as Terraform shows them, without oxid's type wrapper.
+            let mut c = c.clone();
+            for state in [&mut c.prior_state, &mut c.planned_state, &mut c.user_config] {
+                state.iter_mut().for_each(crate::cty::json::strip_wrappers);
+            }
+            let c = &c;
             let (resource_type, name) = parse_address(&c.address);
             let mode = if c.address.starts_with("data.") {
                 "data"
@@ -894,6 +908,11 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 )
         })
         .map(|c| {
+            let mut c = c.clone();
+            c.planned_state
+                .iter_mut()
+                .for_each(crate::cty::json::strip_wrappers);
+            let c = &c;
             let (resource_type, name) = parse_address(&c.address);
             let provider_name = normalize_provider_name(&c.provider_source);
             let mut entry = serde_json::json!({
@@ -1104,6 +1123,7 @@ pub fn print_resource_detail(resource: &ResourceState) {
 
         if let Ok(mut attrs) = serde_json::from_str::<serde_json::Value>(&resource.attributes_json)
         {
+            crate::cty::json::strip_wrappers(&mut attrs);
             let marker = serde_json::Value::from(MASKED);
             crate::executor::marks::mask(&mut attrs, &resource.sensitive_attrs, &marker);
             if let Some(obj) = attrs.as_object() {
