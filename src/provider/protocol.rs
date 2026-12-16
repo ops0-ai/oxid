@@ -437,6 +437,7 @@ impl ProviderConnection {
                                 // As oxid's own log lines read: not raw JSON, and escaped.
                                 let text = parsed.as_ref().and_then(hclog_text);
                                 let text = text.unwrap_or_else(|| escape_controls(trimmed));
+                                let text = crate::executor::eval::mask_run_secrets(&text);
                                 match level {
                                     Some("error" | "fatal") => {
                                         error!(target: "provider_stderr", "{}", text)
@@ -706,13 +707,22 @@ impl ProviderConnection {
                     if d.severity == super::tfplugin5::diagnostic::Severity::Error as i32 {
                         if let Some(ref attr) = d.attribute {
                             info!(
-                                "Diagnostic error at {:?}: {} - {}",
-                                attribute_path_to_string_v5(attr),
-                                d.summary,
-                                d.detail
+                                "{}",
+                                crate::executor::eval::mask_run_secrets(&format!(
+                                    "Diagnostic error at {:?}: {} - {}",
+                                    attribute_path_to_string_v5(attr),
+                                    d.summary,
+                                    d.detail
+                                ))
                             );
                         } else {
-                            info!("Diagnostic error: {} - {}", d.summary, d.detail);
+                            info!(
+                                "{}",
+                                crate::executor::eval::mask_run_secrets(&format!(
+                                    "Diagnostic error: {} - {}",
+                                    d.summary, d.detail
+                                ))
+                            );
                         }
                     }
                 }
@@ -840,13 +850,22 @@ impl ProviderConnection {
                     if d.severity == super::tfplugin5::diagnostic::Severity::Error as i32 {
                         if let Some(ref attr) = d.attribute {
                             info!(
-                                "Apply diagnostic error at {:?}: {} - {}",
-                                attribute_path_to_string_v5(attr),
-                                d.summary,
-                                d.detail
+                                "{}",
+                                crate::executor::eval::mask_run_secrets(&format!(
+                                    "Apply diagnostic error at {:?}: {} - {}",
+                                    attribute_path_to_string_v5(attr),
+                                    d.summary,
+                                    d.detail
+                                ))
                             );
                         } else {
-                            info!("Apply diagnostic error: {} - {}", d.summary, d.detail);
+                            info!(
+                                "{}",
+                                crate::executor::eval::mask_run_secrets(&format!(
+                                    "Apply diagnostic error: {} - {}",
+                                    d.summary, d.detail
+                                ))
+                            );
                         }
                     }
                 }
@@ -1564,18 +1583,21 @@ fn check_diagnostics_v5(diagnostics: &[super::tfplugin5::Diagnostic]) -> Result<
         .iter()
         .filter(|d| d.severity == super::tfplugin5::diagnostic::Severity::Error as i32)
         .map(|d| {
-            if d.detail.is_empty() {
+            crate::executor::eval::mask_run_secrets(&if d.detail.is_empty() {
                 d.summary.clone()
             } else {
                 format!("{}: {}", d.summary, d.detail)
-            }
+            })
         })
         .collect();
 
     if errors.is_empty() {
         for d in diagnostics {
             if d.severity == super::tfplugin5::diagnostic::Severity::Warning as i32 {
-                warn!("Provider warning: {}", d.summary);
+                warn!(
+                    "Provider warning: {}",
+                    crate::executor::eval::mask_run_secrets(&d.summary)
+                );
             }
         }
         Ok(())
@@ -1629,18 +1651,21 @@ fn check_diagnostics_v6(diagnostics: &[super::tfplugin6::Diagnostic]) -> Result<
         .iter()
         .filter(|d| d.severity == super::tfplugin6::diagnostic::Severity::Error as i32)
         .map(|d| {
-            if d.detail.is_empty() {
+            crate::executor::eval::mask_run_secrets(&if d.detail.is_empty() {
                 d.summary.clone()
             } else {
                 format!("{}: {}", d.summary, d.detail)
-            }
+            })
         })
         .collect();
 
     if errors.is_empty() {
         for d in diagnostics {
             if d.severity == super::tfplugin6::diagnostic::Severity::Warning as i32 {
-                warn!("Provider warning: {}", d.summary);
+                warn!(
+                    "Provider warning: {}",
+                    crate::executor::eval::mask_run_secrets(&d.summary)
+                );
             }
         }
         Ok(())

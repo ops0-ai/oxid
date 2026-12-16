@@ -335,7 +335,12 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   does, and renders `jsonencode(...)` values differently. For T4: `error_message` in validations and preconditions
   is printed as written, not interpolated (OpenTofu interpolates it, and hides it when it is
   sensitive), and an attribute name written with a combining accent (`local.m.é` in NFD) does
-  not resolve.
+  not resolve. Also typed-value gaps: `oxid output -json` types a `keys()`
+  result as `tuple` where OpenTofu says `list`, and a map element of the wrong type reaches
+  the provider (whose diagnostic is masked with the run's secrets) instead of failing the
+  conversion first. Over-refusals: `for_each = nonsensitive(toset(var.l))` is refused as
+  sensitive, and a template directive in an input value (`TF_VAR_x='["%{ for ... }"]'`) is
+  refused as a reference.
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

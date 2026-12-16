@@ -510,8 +510,13 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
     }
     match count_number(&val) {
         Some(n) => {
+            // The value is not shown: it may be sensitive.
             let count = n.as_u64().ok_or_else(|| {
-                anyhow::anyhow!("{}: count must be a non-negative integer, got {}", addr, n)
+                anyhow::anyhow!(
+                    "{}: Invalid count argument: The given \"count\" argument value is \
+                     unsuitable: must be greater than or equal to zero.",
+                    addr
+                )
             })?;
             Ok(Some(count as usize))
         }

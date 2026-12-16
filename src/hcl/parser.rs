@@ -1306,20 +1306,48 @@ fn object_key_to_string(key: &hcl::expr::ObjectKey) -> Result<String> {
     })
 }
 
+/// Refuses what OpenTofu does not allow where it evaluates without a context (`sensitive`,
+/// input variable values): references ("Variables not allowed"), but to the variables of an
+/// enclosing `for`, and function calls ("Function calls not allowed").
+pub(crate) fn check_constant(e: &Expression) -> Result<()> {
+    let mut bound = HashSet::new();
+    e.walk(&mut |x| {
+        if let Expression::ForExpr {
+            key_var, val_var, ..
+        } = x
+        {
+            bound.extend(key_var.clone());
+            bound.insert(val_var.clone());
+        }
+    });
+    let (mut why, mut nested) = (None, Vec::new());
+    e.walk(&mut |x| match x {
+        Expression::Reference(p) if !bound.contains(&p[0]) => {
+            why = why.or(Some("Variables not allowed"))
+        }
+        Expression::Reference(p) => {
+            nested.extend(reference_indexes(p).filter_map(|i| parse_expression_str(i).ok()))
+        }
+        Expression::FunctionCall { .. } => why = why.or(Some("Function calls not allowed")),
+        Expression::Literal(v) => {
+            let mut keys = Vec::new();
+            crate::config::loader::template_keys(v, &mut keys);
+            nested.extend(keys.iter().filter_map(|k| parse_template(k).ok()));
+        }
+        _ => {}
+    });
+    if let Some(why) = why {
+        bail!("{why}: the value must be a constant");
+    }
+    nested.iter().try_for_each(check_constant)
+}
+
 /// `sensitive = ...`: as in OpenTofu, an expression without references or function calls
 /// (`"true"`, `!false`, `1 == 1`), converted to bool the cty way.
 fn constant_bool(expr: &hcl::Expression, block: &str) -> Result<bool> {
     use crate::executor::engine::{eval_expression, EvalContext};
     let e = hcl_expr_to_expression(expr)?;
-    let mut why = None;
-    e.walk(&mut |x| match x {
-        Expression::Reference(_) => why = why.or(Some("Variables not allowed")),
-        Expression::FunctionCall { .. } => why = why.or(Some("Function calls not allowed")),
-        _ => {}
-    });
-    if let Some(why) = why {
-        bail!("\"{block}\": `sensitive`: {why}: the value must be a constant");
-    }
+    check_constant(&e).with_context(|| format!("\"{block}\": `sensitive`"))?;
     let v = eval_expression(&e, &EvalContext::plan_only(HashMap::new()))
         .with_context(|| format!("\"{block}\": `sensitive`"))?;
     match v {

@@ -314,6 +314,7 @@ fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
     for attr in body.attributes() {
         let name = attr.key().to_string();
         let expr = parser::hcl_expr_to_expression(attr.expr())
+            .and_then(|e| parser::check_constant(&e).map(|_| e))
             .with_context(|| format!("{}: variable `{}`", path.display(), name))?;
         values.insert(name, expr);
     }
@@ -388,7 +389,21 @@ fn raw_value(
             .any(|k| t.trim_start().starts_with(k))
     });
     Ok(if structural {
-        parser::parse_expression_str(raw).with_context(|| format!("{from}: invalid value"))?
+        let parsed = parser::parse_expression_str(raw);
+        // OpenTofu shows no source of a sensitive value, only what is wrong with it.
+        let parsed = match (parsed, var.sensitive) {
+            (Err(e), true) => anyhow::bail!(
+                "{from}: Invalid expression for var.{} (source code not available): {}",
+                var.name,
+                match e.downcast_ref::<hcl::Error>() {
+                    Some(hcl::Error::Parse(p)) => p.message().to_string(),
+                    _ => "invalid syntax".to_string(),
+                }
+            ),
+            (parsed, _) => parsed.with_context(|| format!("{from}: invalid value"))?,
+        };
+        parser::check_constant(&parsed).with_context(|| format!("{from}: invalid value"))?;
+        parsed
     } else {
         Expression::Literal(Value::String(raw.to_string()))
     })

@@ -345,6 +345,140 @@ fn test_errors_never_quote_secrets_in_keys_conditions_or_input_paths() {
 }
 
 #[test]
+fn test_errors_hide_values_derived_from_marked_resources_and_each() {
+    let ws = workspace(&[(
+        "main.tf",
+        "variable \"s\" {\n  default = \"hunter2\"\n  sensitive = true\n}\n\
+         resource \"null_resource\" \"a\" {\n  triggers = { y = sensitive(\"topsecret\"), w = \"clear\" }\n}\n\
+         resource \"null_resource\" \"u\" {\n  triggers = { y = upper(var.s) }\n}\n\
+         resource \"null_resource\" \"e\" {\n  for_each = { a = upper(var.s) }\n}\n",
+    )]);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let states = Arc::new(dashmap::DashMap::new());
+    states.insert(
+        "null_resource.a".to_string(),
+        json!({"triggers": {"y": "topsecret", "w": "clear"}}),
+    );
+    states.insert(
+        "null_resource.u".to_string(),
+        json!({"triggers": {"y": "HUNTER2"}}),
+    );
+    let ctx = EvalContext::for_workspace(&ws, vars.clone(), states);
+    for (src, secret) in [
+        (
+            "tostring(tonumber(null_resource.a.triggers.y))",
+            "topsecret",
+        ),
+        ("{k = 1}[null_resource.a.triggers.y]", "topsecret"),
+        ("tonumber(null_resource.u.triggers.y)", "HUNTER2"),
+        ("{k = 1}[null_resource.u.triggers.y]", "HUNTER2"),
+    ] {
+        let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
+        assert!(!format!("{e:#}").contains(secret), "{src}: {e:#}");
+    }
+    let index = oxid::config::types::ResourceIndex::ForEach("a".into(), "\"HUNTER2\"".into());
+    let ctx = EvalContext::for_workspace(&ws, vars, Arc::default()).with_index(Some(&index));
+    for src in ["tonumber(each.value)", "{k = 1}[each.value]"] {
+        let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
+        assert!(!format!("{e:#}").contains("HUNTER2"), "{src}: {e:#}");
+    }
+
+    // A negative sensitive count: OpenTofu's message, without the value.
+    let ws = workspace(&[(
+        "main.tf",
+        "variable \"n\" {\n  default = -7\n  sensitive = true\n}\n\
+         resource \"null_resource\" \"r\" {\n  count = var.n\n}\n",
+    )]);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let e = oxid::dag::resource_graph::build_resource_dag(&ws, &HashMap::new(), &vars).unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        !e.contains("-7") && e.contains("must be greater than or equal to zero"),
+        "{e}"
+    );
+}
+
+#[test]
+fn test_input_values_are_constant_and_sensitive_ones_are_not_echoed() {
+    let decl = "variable \"r6s\" {\n  type = map(string)\n  sensitive = true\n}\n";
+    // Function calls and references are refused in .tfvars.
+    for (tfvars, why) in [
+        (
+            "r6s = { a = tonumber(\"1\") }\n",
+            "Function calls not allowed",
+        ),
+        ("r6s = { a = local.x }\n", "Variables not allowed"),
+        (
+            "r6s = { (upper(\"k\")) = \"v\" }\n",
+            "Function calls not allowed",
+        ),
+    ] {
+        let e = load_err(&[("main.tf", decl), ("terraform.tfvars", tfvars)]);
+        assert!(e.contains(why), "{tfvars}: {e}");
+    }
+    // A `for` variable is not a reference to refuse.
+    let ws = workspace(&[
+        ("main.tf", decl),
+        (
+            "terraform.tfvars",
+            "r6s = { for k in [\"a\"] : k => \"v\" }\n",
+        ),
+    ]);
+    assert_eq!(
+        build_variable_defaults(&ws).unwrap()["r6s"],
+        json!({"a": "v"})
+    );
+    // An index that fails keeps its error, without the value.
+    let e = load_err(&[
+        ("main.tf", decl),
+        (
+            "terraform.tfvars",
+            "r6s = { k = { a = \"b\" }[\"hunter2\"] }\n",
+        ),
+    ]);
+    assert!(!e.contains("hunter2") && e.contains("var.r6s"), "{e}");
+
+    // TF_VAR_*: a syntax error does not echo the source; a function call is refused.
+    std::env::set_var("TF_VAR_r6s", "{a=\"hunter2\"");
+    let e = load_err(&[("main.tf", decl)]);
+    assert!(
+        !e.contains("hunter2") && e.contains("source code not available"),
+        "{e}"
+    );
+    std::env::set_var("TF_VAR_r6s", "{a = upper(\"x\")}");
+    let e = load_err(&[("main.tf", decl)]);
+    std::env::remove_var("TF_VAR_r6s");
+    assert!(e.contains("Function calls not allowed"), "{e}");
+
+    // `sensitive`: a `for` variable is allowed; a JSON string is not a template.
+    let ws = workspace(&[(
+        "main.tf",
+        "variable \"s\" {\n  sensitive = [for x in [true] : x][0]\n}\n",
+    )]);
+    assert!(ws.variables[0].sensitive);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.tf.json"),
+        r#"{"variable": {"s": {"sensitive": "${true}"}}}"#,
+    )
+    .unwrap();
+    assert!(load_workspace(dir.path()).is_err());
+}
+
+#[test]
+fn test_provider_text_is_masked_with_the_run_secrets() {
+    let ws = workspace(&[(
+        "main.tf",
+        "variable \"s\" {\n  type = string\n  default = \"r6-provider-secret\"\n  sensitive = true\n}\n",
+    )]);
+    build_variable_defaults(&ws).unwrap();
+    let text = oxid::executor::eval::mask_run_secrets(
+        "Incorrect attribute value type: ElementKeyString(\"r6-provider-secret\")",
+    );
+    assert!(!text.contains("r6-provider-secret"), "{text}");
+}
+
+#[test]
 fn test_nonsensitive_keeps_configured_marks_under_a_schema_mark() {
     let ws = workspace(&[(
         "main.tf",

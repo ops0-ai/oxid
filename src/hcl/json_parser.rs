@@ -243,7 +243,9 @@ fn build_single_block(
             }
             // A variable's default is a literal value in JSON, as in OpenTofu: no templates.
             let expr = match (block_type, key.as_str()) {
-                ("variable", "default") => json_value_to_literal(val),
+                ("variable", "default") | ("variable" | "output", "sensitive") => {
+                    json_value_to_literal(val)
+                }
                 _ => json_value_to_expression(val),
             };
             builder = builder.add_attribute((key.as_str(), expr));

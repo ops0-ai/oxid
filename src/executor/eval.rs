@@ -69,6 +69,10 @@ pub struct EvalScope {
     pub sensitive_vars: HashSet<String>,
     /// See [`EvalScope::with_secrets`].
     pub secrets: Vec<String>,
+    /// What the configuration marks sensitive, by the marks engine: `local.NAME`, resource and
+    /// data source base addresses with any marked attribute, and `each` / `count` when a
+    /// `for_each` / `count` value holds a mark. Errors from expressions reading them are hidden.
+    pub marked: HashSet<String>,
     /// Schema-sensitive attributes of data sources, by base address (`data.x.y`): their values
     /// in the states errors are evaluated against are secrets too (data sources are read
     /// during the run, after the scope is made).
@@ -111,12 +115,14 @@ impl EvalScope {
                 .collect(),
             secrets: Vec::new(),
             data_marks: HashMap::new(),
+            marked: configured_marks(workspace),
         }
     }
 
     /// Values errors must not show besides sensitive variables': those of stored sensitive
     /// attributes (see `masked_strings`).
     pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
+        note_run_secrets(&secrets);
         self.secrets = secrets;
         self
     }
@@ -274,6 +280,66 @@ impl EvalContext {
     }
 }
 
+/// See [`EvalScope::marked`]. Variable values do not change what is marked, but for `flatten`'s
+/// shape, where an unknown shape counts as marked.
+fn configured_marks(workspace: &WorkspaceConfig) -> HashSet<String> {
+    let vars = HashMap::new();
+    let mut marks = super::marks::Marks::new(workspace, HashMap::new(), &vars, &HashSet::new());
+    let mut marked = HashSet::new();
+    for name in workspace.locals.keys() {
+        if marks.expr(&Expression::Reference(vec!["local".into(), name.clone()])) {
+            marked.insert(format!("local.{name}"));
+        }
+    }
+    let resources = workspace
+        .resources
+        .iter()
+        .map(|r| (format!("{}.{}", r.resource_type, r.name), r));
+    let data = workspace
+        .data_sources
+        .iter()
+        .map(|d| (format!("data.{}.{}", d.resource_type, d.name), d));
+    for (base, r) in resources.chain(data) {
+        if !marks.of(&base, None).is_empty() {
+            marked.insert(base);
+        }
+        if r.for_each.as_ref().is_some_and(|e| marks.expr(e)) {
+            marked.insert("each".into());
+        }
+        if r.count.as_ref().is_some_and(|e| marks.expr(e)) {
+            marked.insert("count".into());
+        }
+    }
+    marked
+}
+
+/// Secret values known to this run (sensitive variables', stored sensitive attributes'), which
+/// provider diagnostics and log lines are masked with.
+static RUN_SECRETS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Add `secrets` to [`RUN_SECRETS`].
+pub fn note_run_secrets(secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    if let Ok(mut all) = RUN_SECRETS.write() {
+        for s in secrets {
+            if !all.contains(s) {
+                all.push(s.clone());
+            }
+        }
+    }
+}
+
+/// `text` with each secret of this run it shows replaced by "(sensitive value)".
+pub fn mask_run_secrets(text: &str) -> String {
+    let secrets = match RUN_SECRETS.read() {
+        Ok(s) if !s.is_empty() => s.clone(),
+        _ => return text.to_string(),
+    };
+    mask_text(text, &secrets).unwrap_or_else(|| text.to_string())
+}
+
 /// The non-empty string leaves of `v` (numbers too, as errors show them).
 fn string_leaves(v: &Json, out: &mut Vec<String>) {
     match v {
@@ -307,8 +373,21 @@ pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
 /// quote the values they fail on (`cannot convert "..." to a number`). Secrets under 4
 /// characters are masked only where quoted, so that they do not mangle the message.
 pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
+    match mask_text(&format!("{e:#}"), secrets) {
+        // Keep the type `try`/`can` look for.
+        Some(text) if e.downcast_ref::<Unsupported>().is_some() => Unsupported(text).into(),
+        Some(text) if e.downcast_ref::<InvalidReference>().is_some() => {
+            InvalidReference(text).into()
+        }
+        Some(text) => anyhow!(text),
+        None => e,
+    }
+}
+
+/// `text` with each of `secrets` it shows masked (see [`mask_error`]); `None` when none is.
+fn mask_text(text: &str, secrets: &[String]) -> Option<String> {
     use super::engine::SENSITIVE_VALUE;
-    let mut text = format!("{e:#}");
+    let mut text = text.to_string();
     let mut masked = false;
     // Each secret as shown and JSON-escaped (errors quote values that way), longest first, so
     // that a secret containing a shorter one is masked whole.
@@ -336,13 +415,7 @@ pub fn mask_error(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
             masked = true;
         }
     }
-    match masked {
-        // Keep the type `try`/`can` look for.
-        true if e.downcast_ref::<Unsupported>().is_some() => Unsupported(text).into(),
-        true if e.downcast_ref::<InvalidReference>().is_some() => InvalidReference(text).into(),
-        true => anyhow!(text),
-        false => e,
-    }
+    masked.then_some(text)
 }
 
 /// What an error from an expression that involves a sensitive value says instead of its text,
@@ -399,8 +472,11 @@ fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<Strin
                     }
                 }
                 let name = parts.get(1).map(String::as_str).unwrap_or_default();
+                let marked = |base: String| ctx.scope.marked.contains(&base);
                 found |= match parts[0].as_str() {
                     "var" => ctx.scope.sensitive_vars.contains(name),
+                    "each" | "count" => marked(parts[0].clone()),
+                    "local" if marked(format!("local.{name}")) => true,
                     // Each local once (a cycle is reported elsewhere).
                     "local" if seen.iter().any(|s| s == name) => false,
                     "local" => {
@@ -411,11 +487,14 @@ fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<Strin
                             .is_some_and(|l| involves_sensitive(l, ctx, seen))
                     }
                     "data" => parts.get(1..3).is_some_and(|p| {
+                        let base = format!("data.{}", p.join("."));
                         ctx.scope
                             .data_marks
-                            .get(&format!("data.{}", p.join(".")))
+                            .get(&base)
                             .is_some_and(|m| !m.is_empty())
+                            || marked(base)
                     }),
+                    head if marked(format!("{head}.{name}")) => true,
                     _ if ctx.scope.secrets.is_empty() => false,
                     _ => resolve_reference(parts, ctx).is_ok_and(|v| {
                         let mut leaves = Vec::new();
@@ -2249,12 +2328,26 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
     let mut defaults = HashMap::new();
     for var in &workspace.variables {
         if let Some(ref default) = var.default {
-            let mut value = eval_expr(default, &empty_ctx)
-                .with_context(|| format!("in value of variable `{}`", var.name))?;
+            let value = eval_expr(default, &empty_ctx);
+            if let (Err(e), true) = (&value, var.sensitive && var.from_input) {
+                // The value is the error's subject: a key it fails to find, say.
+                bail!(
+                    "Invalid value for input variable var.{}, which is sensitive: the value \
+                     does not evaluate{}",
+                    var.name,
+                    match e.downcast_ref::<Unsupported>() {
+                        Some(_) => " (unsupported)",
+                        None => "",
+                    }
+                );
+            }
+            let mut value =
+                value.with_context(|| format!("in value of variable `{}`", var.name))?;
             if let Some(ref ty) = var.var_type {
                 let mut secrets = Vec::new();
                 if var.sensitive {
                     string_leaves(&value, &mut secrets);
+                    note_run_secrets(&secrets);
                 }
                 let converted = convert_to_type(value, &parse_type(ty)?, "");
                 // The path names map keys, which may be secret too.
