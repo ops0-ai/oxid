@@ -1,5 +1,6 @@
 //! Built-in functions against OpenTofu: every case of tests/fixtures/functions/corpus.json
-//! (captured from `tofu console` by scripts/gen-function-corpus.py) evaluated by oxid.
+//! (captured from `tofu console` by scripts/gen-function-corpus.py) evaluated by oxid. The cases
+//! oxid gets wrong today are listed in tests/fixtures/functions/gaps.txt.
 //!
 //! The corpus test changes the working directory (file functions read relative to it), so it is
 //! the only test in this binary that evaluates the corpus; the others do not touch files.
@@ -48,7 +49,8 @@ fn test_functions_match_opentofu_corpus() {
     let vars = build_variable_defaults(&ws).unwrap();
     let ctx = EvalContext::for_workspace(&ws, vars.clone(), Arc::default());
     let cases = corpus["cases"].as_array().unwrap();
-    let mut failures = Vec::new();
+    // `expr` -> why oxid differs from OpenTofu.
+    let mut failures: Vec<(&str, String)> = Vec::new();
     let mut unsupported = 0;
     for case in cases {
         let expr_text = case["expr"].as_str().unwrap();
@@ -57,7 +59,7 @@ fn test_functions_match_opentofu_corpus() {
             let mut marks = Marks::new(&ws, HashMap::new(), &vars, &HashSet::new());
             Ok((v, marks.expr_paths(&e)))
         });
-        let fail = |why: String| format!("{expr_text}: {why}");
+        let fail = |why: String| (expr_text, why);
         if case["unsupported"] == json!(true) {
             unsupported += 1;
             match &result {
@@ -94,7 +96,8 @@ fn test_functions_match_opentofu_corpus() {
             [m] if m.is_empty() => "whole",
             _ => "part",
         };
-        if tofu_marks != oxid_marks {
+        // `unknown`: a wholly unknown result, whose marks `tofu console` cannot show.
+        if tofu_marks != "unknown" && tofu_marks != oxid_marks {
             failures.push(fail(format!(
                 "sensitivity: OpenTofu {tofu_marks}, oxid {oxid_marks} ({marks:?})"
             )));
@@ -105,35 +108,48 @@ fn test_functions_match_opentofu_corpus() {
             }
             continue;
         }
-        let Some(text) = case.get("json").and_then(Value::as_str) else {
-            continue; // partly sensitive: the value is not recorded
-        };
+        let text = case["json"].as_str().unwrap();
         let Ok(want) = serde_json::from_str::<Value>(text) else {
             // A number past f64 (1e400): oxid must have refused it, which it did not.
             failures.push(fail(format!("OpenTofu {text}, beyond f64, oxid {v}")));
             continue;
         };
         let want = &want;
-        // A function of an unknown argument is unknown in oxid even where OpenTofu can tell
-        // the result (`length([unknown, 1])`): later, at apply, the values agree.
-        if is_unknown(&v) && expr_text.contains("terraform_data.u") {
-            continue;
-        }
         if !same(want, &v) {
             failures.push(fail(format!("OpenTofu {want}, oxid {v}")));
         }
     }
+    let gaps = read_gaps(&dir.join("gaps.txt"));
+    let exprs: HashSet<&str> = cases.iter().map(|c| c["expr"].as_str().unwrap()).collect();
+    let failed: HashSet<&str> = failures.iter().map(|(e, _)| *e).collect();
+    let mut problems: Vec<String> = failures
+        .iter()
+        .filter(|(e, _)| !gaps.contains_key(*e))
+        .map(|(e, why)| format!("{e}: {why}"))
+        .collect();
+    for (e, step) in &gaps {
+        if !exprs.contains(e.as_str()) {
+            problems.push(format!(
+                "{e}: in gaps.txt (step {step}) but not in the corpus"
+            ));
+        } else if !failed.contains(e.as_str()) {
+            problems.push(format!(
+                "{e}: passes; remove it from gaps.txt (step {step})"
+            ));
+        }
+    }
     println!(
-        "{} corpus cases, {} expected unsupported, {} failures",
+        "{} corpus cases, {} expected unsupported, {} known gaps, {} problems",
         cases.len(),
         unsupported,
-        failures.len()
+        gaps.len(),
+        problems.len()
     );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     let eval = |src: &str| eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap();
-    // A list with an unknown element may be a set whose unknowns merge: its length is unknown.
-    // A map's is not.
+    // oxid today: a list with an unknown element may be a set whose unknowns merge, so its
+    // length is unknown (OpenTofu gives 2; gaps.txt, step 4). A map's is known.
     assert!(is_unknown(&eval("length([terraform_data.u.output, 1])")));
     assert_eq!(eval("length({a = terraform_data.u.output})"), json!(1));
     // A literal fileset pattern is a path checked as written: on a case-insensitive file
@@ -170,6 +186,27 @@ fn test_functions_match_opentofu_corpus() {
     // (here, since this test owns the process's working directory).
     #[cfg(unix)]
     check_abspath_keeps_symlinked_pwd(&dir);
+}
+
+/// gaps.txt: one `<step> <expr>` per line (`#` comments), each a corpus case oxid gets wrong
+/// today and the T4a step (docs/design/0003-typed-values.md section 9) expected to fix it.
+fn read_gaps(path: &Path) -> HashMap<String, u8> {
+    let mut gaps = HashMap::new();
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (step, expr) = line
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("gaps.txt: {line}"));
+        let step: u8 = step.parse().unwrap_or_else(|_| panic!("gaps.txt: {line}"));
+        assert!((1..=8).contains(&step), "gaps.txt: step {step}: {line}");
+        assert!(
+            gaps.insert(expr.to_string(), step).is_none(),
+            "gaps.txt: duplicate {expr}"
+        );
+    }
+    gaps
 }
 
 #[cfg(unix)]

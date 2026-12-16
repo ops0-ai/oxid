@@ -1,0 +1,69 @@
+# Corpus cases (tests/fixtures/functions/cases.txt) oxid gets wrong today, one `<step> <expr>`
+# per line: the step of docs/design/0003-typed-values.md section 9 expected to fix the case.
+# tests/functions_test.rs fails on a listed case that passes and on an unlisted one that fails,
+# so this list only shrinks.
+
+# Step 3, typed evaluation: typed variables, sets, conditionals, `for`, splats and number
+# precision on values.
+3 var.ln == [1, 2]
+3 var.ss == ["a", "b"]
+3 var.mn == {a = 1, b = 2}
+3 var.ss[0]
+3 var.obj.c[*]
+3 [terraform_data.u.output][*]
+3 [{a = terraform_data.u.output}][*].a
+3 true ? 1 : "a"
+3 true ? 1.5 : "a"
+3 true ? true : "a"
+3 false ? "a" : true
+3 true ? [1] : ["a"]
+3 true ? {a = 1} : {a = "b"}
+3 true ? {a = 1} : tomap({a = "b"})
+3 true ? var.ln : ["a"]
+3 true ? var.mn : {a = "x"}
+3 [for k, v in toset(["b", "a"]) : k]
+3 {for k, v in toset(["b", "a"]) : k => v}
+3 [for i, v in toset(["a"]) : i]
+3 {for k, v in var.ss : k => length(v)}
+3 ceil(length(local.l) / 3)
+3 ceil(length(["a", "b"]) / 3)
+3 floor(length(["a", "b"]) / 3)
+3 length(["a", "b"]) / 3
+3 tostring(length(["a", "b"]) / 3)
+3 length(["a", "b"]) / 3 * 3
+3 length(["a", "b"]) / 3 == 2 / 3
+3 1 / 3 * 3
+3 2 / 3 + 1 / 3
+
+# Step 4, native functions: known parts of partly unknown arguments, sets refused by list
+# functions, and the corpus reading sensitivity from values.
+4 length([terraform_data.u.output, 1])
+4 length([terraform_data.u.output, terraform_data.u.output])
+4 anytrue([terraform_data.u.output, true])
+4 coalesce("a", terraform_data.u.output)
+4 contains(["a", terraform_data.u.output], "a")
+4 element(["a", terraform_data.u.output], 0)
+4 index(["a", terraform_data.u.output], "a")
+4 keys({a = terraform_data.u.output, b = 1})
+4 lookup({a = "x", b = terraform_data.u.output}, "a", "d")
+4 matchkeys(["x", "y"], ["a", "b"], [terraform_data.u.output])
+4 slice(["a", terraform_data.u.output, "c"], 0, 1)
+4 startswith(terraform_data.u.output, "")
+4 element(var.ss, 0)
+4 index(var.ss, "a")
+4 slice(var.ss, 0, 1)
+4 [for v in local.l : v]
+4 {for k, v in local.m : k => v}
+4 local.l[*]
+4 [{a = var.s}, {a = "x"}][*].a
+4 lookup(var.mn, "z", "3")
+
+# Step 6, number literals read from their source text.
+6 tostring(-0)
+6 tostring(1.0000000000000001)
+6 1.0000000000000001 == 1
+6 tostring(1e-400)
+6 1e-400 == 0
+
+# Step 8, refinements: a known prefix of an unknown string.
+8 startswith("ab${terraform_data.u.output}", "a")

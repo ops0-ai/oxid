@@ -33,3 +33,34 @@ locals {
   nl = [{ a = ["x", "y"] }, { a = ["z", "w"] }]
   no = [{ a = { b = "x" } }, { a = { b = "z" } }]
 }
+
+# Typed variables: the default is converted to the type, with `optional` defaults applied.
+variable "ln" {
+  type    = list(number)
+  default = [1, "2"]
+}
+
+variable "ss" {
+  type    = set(string)
+  default = ["b", "a", "b"]
+}
+
+variable "mn" {
+  type    = map(number)
+  default = { a = 1, b = "2" }
+}
+
+variable "obj" {
+  type = object({
+    a = string
+    b = optional(number, 7)
+    c = optional(list(string))
+    d = optional(object({ e = optional(string, "x") }), {})
+  })
+  default = { a = "x" }
+}
+
+variable "objs" {
+  type    = list(object({ name = string, size = optional(number, 1) }))
+  default = [{ name = "a" }, { name = "b", size = 3 }]
+}

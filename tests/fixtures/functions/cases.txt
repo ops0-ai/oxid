@@ -1553,3 +1553,430 @@ local.no.*.a.b
 local.no.*.a["b"]
 local.nl.*.a[0][1]
 local.nl.*.a[1][0]
+
+# ─── Typed values (design 0003, step 0) ───
+# Each function with an unknown argument (`terraform_data.u.output`, of dynamic type; `tostring(...)`
+# and the like make one of a known type) and with a sensitive one, partly unknown and partly
+# sensitive collections, typed variables (main.tf), conditional unification, `for` over sets and
+# number precision. `templatefile` and `templatestring` (T4) and the argument-less `timestamp`,
+# `uuid` and `plantimestamp` are left out.
+
+# Unknown arguments
+abspath(terraform_data.u.output)
+alltrue(terraform_data.u.output)
+alltrue([terraform_data.u.output, false])
+alltrue([terraform_data.u.output, true])
+anytrue(terraform_data.u.output)
+anytrue([terraform_data.u.output, true])
+anytrue([terraform_data.u.output, false])
+base64decode(terraform_data.u.output)
+base64gunzip(terraform_data.u.output)
+base64gzip(terraform_data.u.output)
+base64sha256(terraform_data.u.output)
+base64sha512(terraform_data.u.output)
+basename(terraform_data.u.output)
+bcrypt(terraform_data.u.output)
+ceil(terraform_data.u.output)
+chomp(terraform_data.u.output)
+chunklist(terraform_data.u.output, 2)
+chunklist([terraform_data.u.output, "a", "b"], 2)
+chunklist(["a", "b"], terraform_data.u.output)
+cidrcontains(terraform_data.u.output, "10.0.0.1")
+cidrhost(terraform_data.u.output, 1)
+cidrhost("10.0.0.0/8", terraform_data.u.output)
+cidrnetmask(terraform_data.u.output)
+cidrsubnet(terraform_data.u.output, 8, 1)
+cidrsubnet("10.0.0.0/8", 8, terraform_data.u.output)
+cidrsubnets(terraform_data.u.output, 8, 8)
+cidrsubnets("10.0.0.0/8", terraform_data.u.output, 8)
+coalesce(terraform_data.u.output, "a")
+coalesce("a", terraform_data.u.output)
+compact(terraform_data.u.output)
+compact([terraform_data.u.output, "", "a"])
+concat(terraform_data.u.output, ["a"])
+concat([terraform_data.u.output], ["a"])
+contains(terraform_data.u.output, "a")
+contains(["a", terraform_data.u.output], "a")
+contains(["a", "b"], terraform_data.u.output)
+csvdecode(terraform_data.u.output)
+dirname(terraform_data.u.output)
+distinct(terraform_data.u.output)
+distinct([terraform_data.u.output, "a", "a"])
+element(terraform_data.u.output, 0)
+element(["a", terraform_data.u.output], 0)
+element(["a", "b"], terraform_data.u.output)
+endswith(terraform_data.u.output, "")
+endswith("ab", terraform_data.u.output)
+ephemeralasnull(terraform_data.u.output)
+file(terraform_data.u.output)
+filebase64(terraform_data.u.output)
+filebase64sha256(terraform_data.u.output)
+filebase64sha512(terraform_data.u.output)
+fileexists(terraform_data.u.output)
+filemd5(terraform_data.u.output)
+fileset(terraform_data.u.output, "*")
+fileset("files", terraform_data.u.output)
+filesha1(terraform_data.u.output)
+filesha256(terraform_data.u.output)
+filesha512(terraform_data.u.output)
+flatten(terraform_data.u.output)
+flatten([[terraform_data.u.output], ["a"]])
+floor(terraform_data.u.output)
+formatdate(terraform_data.u.output, "2024-01-01T00:00:00Z")
+formatdate("YYYY", terraform_data.u.output)
+indent(terraform_data.u.output, "a\nb")
+indent(2, terraform_data.u.output)
+index(terraform_data.u.output, "a")
+index(["a", terraform_data.u.output], "a")
+issensitive(terraform_data.u.output)
+join(terraform_data.u.output, ["a", "b"])
+join(",", [terraform_data.u.output, "b"])
+jsondecode(terraform_data.u.output)
+jsonencode(terraform_data.u.output)
+jsonencode([terraform_data.u.output, 1])
+keys(terraform_data.u.output)
+keys({a = terraform_data.u.output, b = 1})
+log(terraform_data.u.output, 10)
+lookup(terraform_data.u.output, "a", "d")
+lookup({a = terraform_data.u.output}, "a", "d")
+lookup({a = "x", b = terraform_data.u.output}, "a", "d")
+lookup({a = "x"}, terraform_data.u.output, "d")
+lower(terraform_data.u.output)
+matchkeys(terraform_data.u.output, ["a"], ["a"])
+matchkeys(["x", "y"], ["a", "b"], [terraform_data.u.output])
+max(terraform_data.u.output, 1)
+md5(terraform_data.u.output)
+merge(terraform_data.u.output, {a = 1})
+merge({a = terraform_data.u.output}, {b = 1})
+min(terraform_data.u.output, 1)
+nonsensitive(terraform_data.u.output)
+one(terraform_data.u.output)
+one([terraform_data.u.output])
+parseint(terraform_data.u.output, 10)
+parseint("10", terraform_data.u.output)
+pathexpand(terraform_data.u.output)
+pow(terraform_data.u.output, 2)
+pow(2, terraform_data.u.output)
+regex(terraform_data.u.output, "abc")
+regex("b", terraform_data.u.output)
+regexall(terraform_data.u.output, "abc")
+regexall("b", terraform_data.u.output)
+replace(terraform_data.u.output, "a", "b")
+replace("abc", terraform_data.u.output, "b")
+reverse(terraform_data.u.output)
+reverse([terraform_data.u.output, "a"])
+rsadecrypt(terraform_data.u.output, file("files/rsa.pem"))
+sensitive(terraform_data.u.output)
+setintersection(terraform_data.u.output, ["a"])
+setintersection([terraform_data.u.output], ["a"])
+setproduct(terraform_data.u.output, ["a"])
+setproduct([terraform_data.u.output], ["a"])
+setsubtract(terraform_data.u.output, ["a"])
+setsubtract(["a", "b"], [terraform_data.u.output])
+setunion(terraform_data.u.output, ["a"])
+setunion([terraform_data.u.output], ["a"])
+sha1(terraform_data.u.output)
+sha512(terraform_data.u.output)
+signum(terraform_data.u.output)
+slice(terraform_data.u.output, 0, 1)
+slice(["a", terraform_data.u.output, "c"], 0, 1)
+slice(["a", "b"], 0, terraform_data.u.output)
+sort(terraform_data.u.output)
+sort(["b", terraform_data.u.output])
+split(terraform_data.u.output, "a,b")
+split(",", terraform_data.u.output)
+startswith(terraform_data.u.output, "")
+startswith("ab", terraform_data.u.output)
+startswith("ab${terraform_data.u.output}", "a")
+strcontains(terraform_data.u.output, "a")
+strcontains("ab", terraform_data.u.output)
+strrev(terraform_data.u.output)
+substr(terraform_data.u.output, 0, 1)
+substr("abc", terraform_data.u.output, 1)
+sum(terraform_data.u.output)
+sum([terraform_data.u.output, 1])
+textdecodebase64(terraform_data.u.output, "UTF-8")
+textdecodebase64("YQ==", terraform_data.u.output)
+textencodebase64(terraform_data.u.output, "UTF-8")
+timecmp(terraform_data.u.output, "2024-01-01T00:00:00Z")
+title(terraform_data.u.output)
+tobool(terraform_data.u.output)
+tolist(terraform_data.u.output)
+tolist([terraform_data.u.output, "a"])
+tomap(terraform_data.u.output)
+tomap({a = terraform_data.u.output, b = "x"})
+tonumber(terraform_data.u.output)
+toset(terraform_data.u.output)
+toset([terraform_data.u.output, "a"])
+tostring(terraform_data.u.output)
+transpose(terraform_data.u.output)
+transpose({a = [terraform_data.u.output]})
+trim(terraform_data.u.output, "a")
+trim("aba", terraform_data.u.output)
+trimprefix(terraform_data.u.output, "a")
+trimprefix("ab", terraform_data.u.output)
+trimspace(terraform_data.u.output)
+trimsuffix(terraform_data.u.output, "a")
+try(terraform_data.u.output)
+try(terraform_data.u.output, "a")
+urldecode(terraform_data.u.output)
+urlencode(terraform_data.u.output)
+uuidv5(terraform_data.u.output, "a")
+uuidv5("dns", terraform_data.u.output)
+values(terraform_data.u.output)
+values({a = terraform_data.u.output, b = "x"})
+yamldecode(terraform_data.u.output)
+yamlencode(terraform_data.u.output)
+yamlencode([terraform_data.u.output])
+zipmap(terraform_data.u.output, ["a"])
+zipmap(["a", "b"], [terraform_data.u.output, "x"])
+zipmap(["a", terraform_data.u.output], ["x", "y"])
+
+# Unknowns of a known type
+tostring(terraform_data.u.output) == "x"
+upper(tostring(terraform_data.u.output))
+[tostring(terraform_data.u.output)]
+tonumber(terraform_data.u.output) + 1
+tolist(terraform_data.u.output)[0]
+tomap(terraform_data.u.output)["a"]
+length(tolist(terraform_data.u.output))
+length(tostring(terraform_data.u.output))
+tobool(terraform_data.u.output) ? 1 : 2
+"${terraform_data.u.output}-a"
+{a = terraform_data.u.output}.a
+[terraform_data.u.output, 1][1]
+{a = terraform_data.u.output, b = 1}.b
+[for v in [terraform_data.u.output, "a"] : v]
+[for v in terraform_data.u.output : v]
+{for k, v in {a = terraform_data.u.output} : k => v}
+terraform_data.u.output == null
+[terraform_data.u.output][*]
+[{a = terraform_data.u.output}][*].a
+
+# Sensitive arguments
+endswith(abspath(var.s), "/tests/fixtures/functions/secret")
+alltrue(sensitive([true, false]))
+alltrue([sensitive(true), true])
+anytrue([sensitive(false), true])
+base64decode(sensitive("YQ=="))
+@unsupported base64gunzip(base64gzip(var.s))
+@unsupported base64gzip(var.s)
+base64sha256(var.s)
+base64sha512(var.s)
+basename(var.s)
+@unsupported bcrypt(var.s)
+ceil(var.n)
+chomp(var.s)
+cidrcontains(sensitive("10.0.0.0/8"), "10.0.0.1")
+cidrhost(sensitive("10.0.0.0/8"), 1)
+cidrnetmask(sensitive("10.0.0.0/8"))
+cidrsubnet(sensitive("10.0.0.0/8"), 8, 1)
+contains(var.sl, "a")
+contains(["a", var.s], "a")
+dirname(var.s)
+endswith(var.s, "t")
+file(sensitive("files/hello.txt"))
+filebase64(sensitive("files/hello.txt"))
+filebase64sha256(sensitive("files/hello.txt"))
+filebase64sha512(sensitive("files/hello.txt"))
+fileexists(sensitive("files/hello.txt"))
+filemd5(sensitive("files/hello.txt"))
+filesha1(sensitive("files/hello.txt"))
+filesha256(sensitive("files/hello.txt"))
+filesha512(sensitive("files/hello.txt"))
+floor(var.n)
+formatdate(sensitive("YYYY"), "2024-01-01T00:00:00Z")
+indent(2, var.s)
+join(",", var.sl)
+join(",", [var.s, "a"])
+jsondecode(sensitive("{\"a\":1}"))
+log(sensitive(1), 10)
+lower(var.s)
+max(var.n, 1)
+min(var.n, 1)
+parseint(sensitive("ff"), 16)
+pathexpand(var.s)
+pow(var.n, 2)
+regex("s.c", var.s)
+regexall("e", var.s)
+replace(var.s, "e", "3")
+rsadecrypt(sensitive(file("files/rsa-ciphertext.txt")), file("files/rsa.pem"))
+setsubtract(var.sl, ["a"])
+sha256(var.s)
+sha512(var.s)
+signum(var.n)
+split("e", var.s)
+startswith(var.s, "s")
+strcontains(var.s, "cr")
+strrev(var.s)
+substr(var.s, 0, 3)
+textdecodebase64(sensitive("YQ=="), "UTF-8")
+textencodebase64(var.s, "UTF-8")
+timeadd(sensitive("2024-01-01T00:00:00Z"), "1h")
+timecmp(sensitive("2024-01-01T00:00:00Z"), "2024-01-01T00:00:00Z")
+title(var.s)
+tobool(sensitive("true"))
+tonumber(sensitive("5"))
+toset(var.sl)
+toset([var.s, "a"])
+tostring(var.n)
+trim(var.s, "st")
+trimprefix(var.s, "se")
+trimspace(var.s)
+trimsuffix(var.s, "et")
+urldecode(var.s)
+urlencode(var.s)
+uuidv5("dns", var.s)
+yamldecode(sensitive("a: 1"))
+
+# Partly sensitive collections
+{a = var.s, b = [var.s, "x"]}
+local.m["b"]
+local.m.a
+local.l[0]
+local.l[1]
+[for v in local.l : v]
+{for k, v in local.m : k => v}
+[for v in local.l : v if v == "pub"]
+length(local.l)
+length(local.m)
+keys(local.m)
+values(local.m)
+lookup(local.m, "b")
+element(local.l, 0)
+index(local.l, "pub")
+jsonencode(local.m)
+sort(local.l)
+tomap(local.m)
+toset(local.l)
+coalescelist(local.l)
+flatten([local.l])
+slice(local.l, 0, 1)
+distinct(local.l)
+contains(local.l, "pub")
+merge(local.m, {c = "x"})
+zipmap(["x", "y"], local.l)
+transpose({a = local.l})
+matchkeys(local.l, ["a", "b"], ["a"])
+reverse(local.l)
+compact(local.l)
+concat(local.l, ["x"])
+chunklist(local.l, 1)
+setproduct(local.l, ["a"])
+[local.m, local.l]
+local.l[*]
+[{a = var.s}, {a = "x"}][*].a
+tolist(local.l)
+[var.s, terraform_data.u.output]
+{a = var.s, b = terraform_data.u.output}
+concat([var.s], [terraform_data.u.output])
+
+# Typed variables
+var.ln
+var.ss
+var.mn
+var.obj
+var.objs
+var.ln == [1, 2]
+var.ln == tolist([1, 2])
+var.ln[1] + 1
+var.mn.b
+var.mn["b"] + 1
+lookup(var.mn, "z", "3")
+lookup(var.mn, "a", "3")
+var.ss == toset(["a", "b"])
+var.ss == ["a", "b"]
+tolist(var.ss)
+length(var.ss)
+contains(var.ss, "a")
+var.ss[0]
+element(var.ss, 0)
+index(var.ss, "a")
+slice(var.ss, 0, 1)
+concat(var.ln, ["a"])
+merge(var.mn, {c = "x"})
+keys(var.mn)
+values(var.mn)
+sum(var.ln)
+jsonencode(var.ln)
+jsonencode(var.ss)
+jsonencode(var.mn)
+jsonencode(var.obj)
+var.obj.b
+var.obj.c
+var.obj.c == null
+var.obj.d.e
+var.objs[*].size
+var.objs[*].name
+[for o in var.objs : o.size * 2]
+{for o in var.objs : o.name => o.size}
+var.objs[0]
+var.obj.c[*]
+length(var.objs)
+var.mn == {a = 1, b = 2}
+var.mn == tomap({a = 1, b = 2})
+
+# Conditional unification
+true ? 1 : "a"
+false ? 1 : "a"
+true ? 1.5 : "a"
+true ? true : "a"
+false ? "a" : true
+true ? [1] : ["a"]
+true ? {a = 1} : {a = "b"}
+true ? {a = 1} : {b = 2}
+true ? {a = 1} : tomap({a = "b"})
+true ? null : 1
+true ? 1 : null
+true ? ["a"] : []
+true ? tolist(["a"]) : ["b", "c"]
+true ? toset(["a"]) : ["b"]
+true ? [1] : [1, 2]
+true ? [1, 2] : tolist([3])
+true ? var.ln : ["a"]
+true ? var.mn : {a = "x"}
+true ? var.s : "a"
+false ? var.s : "a"
+var.s == "" ? 1 : "a"
+terraform_data.u.output == "" ? 1 : "a"
+true ? terraform_data.u.output : "a"
+false ? terraform_data.u.output : 1
+true ? [terraform_data.u.output] : ["a"]
+true ? local.m : {a = "x", b = "y"}
+
+# `for` over sets
+[for v in toset(["b", "a"]) : v]
+[for k, v in toset(["b", "a"]) : k]
+{for k, v in toset(["b", "a"]) : k => v}
+[for v in toset([3, 1, 2]) : v]
+[for v in toset([10, 9, 1.5]) : v]
+[for v in var.ss : upper(v)]
+[for i, v in toset(["a"]) : i]
+[for v in toset([{a = 1}, {a = 0}]) : v.a]
+{for v in toset(["a", "b"]) : v => v}
+[for v in toset([]) : v]
+[for v in toset(var.sl) : v]
+[for v in toset([terraform_data.u.output, "a"]) : v]
+[for v in toset(["a", "b"]) : v if v != "a"]
+{for k, v in var.ss : k => length(v)}
+
+# Number precision
+ceil(length(local.l) / 3)
+ceil(length(["a", "b"]) / 3)
+floor(length(["a", "b"]) / 3)
+length(["a", "b"]) / 3
+tostring(length(["a", "b"]) / 3)
+length(["a", "b"]) / 3 * 3
+length(["a", "b"]) / 3 == 2 / 3
+1 / 3 * 3
+2 / 3 + 1 / 3
+ceil(5 / 2)
+-0
+tostring(-0)
+-0 == 0
+1.0000000000000001
+tostring(1.0000000000000001)
+1.0000000000000001 == 1
+1e-400
+tostring(1e-400)
+1e-400 == 0

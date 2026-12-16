@@ -13,8 +13,12 @@ change or OpenTofu is upgraded (the version used is recorded in the corpus).
 Each entry has `expr` and one of: `json` (the result as jsonencode writes it, so numbers keep
 every digit), `unknown: true` (the result is not known until apply, wholly or in part) or
 `error` (OpenTofu's message).
-`sensitive` is `whole` or `part` when the result is marked; the value of a partly marked
-result is not recorded.
+`sensitive` is `whole` or `part` when the result is marked, and `sensitive_paths` lists each
+marked path (`[]` the result itself, then keys and indexes: `["a", 0]`); `json` is then the
+value with its marks removed. `sensitive` is `unknown` for a wholly unknown result, whose marks
+`tofu console` does not show (`issensitive` of an unknown is unknown). `type` is the result's
+type, `type(expr)`, in cty's JSON form (`["list", "string"]`); for an unknown result, the
+unknown's type.
 """
 
 import base64
@@ -31,6 +35,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIR = os.path.join(ROOT, "tests", "fixtures", "functions")
 STATE_DIR = tempfile.mkdtemp(prefix="oxid-corpus-")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+MARKED = "(sensitive value)"
+UNKNOWN = "(known after apply)"
 
 
 def console(expr):
@@ -51,6 +57,8 @@ def console(expr):
 
 
 def error_text(out):
+    # A Go panic's stack holds addresses that change on every run.
+    out = out.split("goroutine ", 1)[0]
     lines = [l.strip(" │╷╵") for l in out.splitlines()]
     lines = [l.strip() for l in lines if l.strip() and "console-input" not in l]
     lines = [l for l in lines if l != "(source code not available)"]
@@ -62,30 +70,133 @@ def decode(out):
     return base64.b64decode(json.loads(out)).decode()
 
 
+TYPE_START = re.compile(r"string|number|bool|dynamic|(list|set|map|tuple|object)\(")
+
+
+def parse_type(text):
+    """cty's JSON type form of a type as `tofu console` prints it (`object({\n    a: string,\n})`)."""
+
+    def ws(i):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        return i
+
+    def expect(i, token):
+        i = ws(i)
+        if not text.startswith(token, i):
+            raise ValueError(f"expected {token!r} at {i}: {text!r}")
+        return i + len(token)
+
+    def ty(i):
+        i = ws(i)
+        for prim in ("string", "number", "bool", "dynamic"):
+            if text.startswith(prim, i):
+                return prim, i + len(prim)
+        for kind in ("list", "set", "map"):
+            if text.startswith(kind + "(", i):
+                elem, i = ty(i + len(kind) + 1)
+                if text.startswith(",", ws(i)):
+                    i = ws(i) + 1
+                return [kind, elem], expect(i, ")")
+        if text.startswith("tuple([", i):
+            i, elems = i + len("tuple(["), []
+            while text[ws(i)] != "]":
+                elem, i = ty(i)
+                elems.append(elem)
+                i = expect(i, ",")
+            return ["tuple", elems], expect(i, "])")
+        if text.startswith("object({", i):
+            i, attrs = i + len("object({"), {}
+            while text[ws(i)] != "}":
+                i = j = ws(i)
+                # Keys are printed unquoted: the first ": " followed by a type ends the key.
+                # shortcut: a key holding ": <type>" or a newline is misread; none in the corpus.
+                while not (text.startswith(": ", j) and TYPE_START.match(text, j + 2)):
+                    j += 1
+                attrs[text[i:j]], i = ty(j + 2)
+                i = expect(i, ",")
+            return ["object", attrs], expect(i, "})")
+        raise ValueError(f"no type at {i}: {text!r}")
+
+    t, i = ty(0)
+    if ws(i) != len(text):
+        raise ValueError(f"trailing text at {i}: {text!r}")
+    return t
+
+
+def hcl_string(s):
+    return json.dumps(s, ensure_ascii=False).replace("${", "$${").replace("%{", "%%{")
+
+
+def marked_paths(expr, ty, path=()):
+    """Every marked path in the value of `expr`, of type `ty`, walked with (shallow) nonsensitive;
+    None when the value is wholly unknown (so a marked unknown element is not listed)."""
+    ok, marked = console(f"issensitive({expr})")
+    if not ok:
+        raise RuntimeError(f"issensitive({expr}): {marked}")
+    if marked == UNKNOWN:
+        return None
+    paths = [list(path)] if marked == "true" else []
+    inner = f"nonsensitive({expr})"
+    kind = ty[0] if isinstance(ty, list) else None
+    if kind == "tuple":
+        children = list(enumerate(ty[1]))
+    elif kind == "object":
+        children = list(ty[1].items())
+    elif kind == "list":
+        ok, n = console(f"nonsensitive(length({inner}))")
+        children = [(i, ty[1]) for i in range(int(n))] if ok and n.isdigit() else []
+    elif kind == "map":
+        ok, keys = console(f"nonsensitive(jsonencode(keys({inner})))")
+        known = ok and keys != UNKNOWN
+        children = [(k, ty[1]) for k in json.loads(json.loads(keys))] if known else []
+    else:
+        children = []  # primitives; a set holds no marks (cty moves its elements' marks to it)
+    if kind in ("list", "map") and not ok and console(f"{inner} == null")[1] != "true":
+        raise RuntimeError(f"cannot walk {expr}")
+    for key, elem in children:
+        step = key if isinstance(key, int) else hcl_string(key)
+        paths += marked_paths(f"{inner}[{step}]", elem, path + (key,)) or []
+    return paths
+
+
 def evaluate(expr):
     ok, out = console(f"base64encode(jsonencode({expr}))")
     if not ok:
         # The error may be jsonencode's own (it never fails on a known value) or the case's.
         ok2, out2 = console(expr)
         return {"error": error_text(out2 if not ok2 else out)}
-    if out == "(known after apply)":
-        return {"unknown": True}
-    if out == "(sensitive value)":
-        _, whole = console(f"issensitive({expr})")
-        if whole == "true":
-            ok, out = console(f"base64encode(jsonencode(nonsensitive({expr})))")
-            if out == "(known after apply)":
-                return {"unknown": True, "sensitive": "whole"}
-            return {"json": decode(out), "sensitive": "whole"}
-        _, raw = console(expr)
-        entry = {"sensitive": "part"}
-        if "(known after apply)" in raw:
-            entry["unknown"] = True
-        return entry
-    return {"json": decode(out)}
+    _, ty = console(f"type({expr})")
+    entry = {"type": parse_type(ty)}
+    paths = marked_paths(expr, entry["type"]) if out in (MARKED, UNKNOWN) else []
+    if paths is None:
+        entry["sensitive"] = "unknown"
+    elif paths or out == MARKED:
+        entry["sensitive"] = "whole" if [] in paths else "part"
+        entry["sensitive_paths"] = paths
+    if out == MARKED:
+        # jsonencode removes every mark and marks its result with them; nonsensitive removes that.
+        _, out = console(f"nonsensitive(base64encode(jsonencode({expr})))")
+    if out == UNKNOWN:
+        entry["unknown"] = True
+    else:
+        entry["json"] = decode(out)
+    return entry
+
+
+def self_check():
+    assert parse_type("string") == "string"
+    assert parse_type("map(\n    tuple([\n        number,\n    ]),\n)") == ["map", ["tuple", ["number"]]]
+    assert parse_type("object({\n    a b: list(string),\n    c: object({}),\n})") == [
+        "object",
+        {"a b": ["list", "string"], "c": ["object", {}]},
+    ]
+    assert parse_type("tuple([])") == ["tuple", []]
+    assert hcl_string("${x}") == '"$${x}"'
 
 
 def main():
+    self_check()
     cases = []
     with open(os.path.join(DIR, "cases.txt"), encoding="utf-8") as f:
         for line in f:
