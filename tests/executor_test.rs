@@ -289,10 +289,15 @@ fn test_export_marks_keep_stored_marks_inside_blocks() {
             "password"
         ]
     );
-    // With a configuration, its marks stand instead of the stored ones.
+    // With a configuration, its marks are added: never fewer than are stored.
     assert_eq!(
-        export_marks(&schema, &attributes, Some(vec![]), &stored),
-        [r#"attached_disk[0]["key"]"#, "password"]
+        export_marks(&schema, &attributes, Some(vec!["name".into()]), &stored),
+        [
+            r#"attached_disk[0]["key"]"#,
+            r#"attached_disk[0]["source"]"#,
+            "name",
+            "password"
+        ]
     );
 }
 

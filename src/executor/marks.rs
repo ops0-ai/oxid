@@ -544,7 +544,7 @@ impl<'a> Marks<'a> {
             }
             Expression::UnaryOp { operand, .. } => whole(self.mark(operand).deep()),
             Expression::Splat { source, each } => {
-                M::elems(self.mark(source).any().join(&self.mark(each)))
+                M::elems(splat_element(self.mark(source)).join(&self.mark(each)))
             }
         }
     }
@@ -890,6 +890,16 @@ fn at_path(steps: &[serde_json::Value]) -> M {
     }
 }
 
+/// The marks of an element of a splat over a value marked `m`: any element of a list, or the
+/// value itself when it is not a list (a resource without `count`/`for_each`, an object),
+/// which the splat makes the only element.
+fn splat_element(m: M) -> M {
+    match m {
+        M::Obj(_) => m,
+        m => m.any(),
+    }
+}
+
 /// Follows reference parts (names and `[...]` indexes) into `m`.
 fn steps(mut m: M, parts: &[String]) -> M {
     for (i, p) in parts.iter().enumerate() {
@@ -897,7 +907,7 @@ fn steps(mut m: M, parts: &[String]) -> M {
             break;
         }
         if p == "[*]" {
-            return M::elems(steps(m.any(), &parts[i + 1..]));
+            return M::elems(steps(splat_element(m), &parts[i + 1..]));
         }
         m = match p.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
             Some(index) => match crate::hcl::parser::parse_expression_str(index)

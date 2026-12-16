@@ -4415,6 +4415,120 @@ resource "random_password" "p" {
     check_state(dir.path(), &password);
 }
 
+/// A splat over a resource without `count`/`for_each` is a one-element tuple of the instance:
+/// its marks are the instance's, so an output of a marked value through it must be sensitive.
+#[test]
+fn splat_over_a_single_resource_keeps_its_marks() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+resource "null_resource" "a" { triggers = { v = var.pw } }
+resource "null_resource" "c" {
+  count    = 2
+  triggers = { v = var.pw }
+}
+"#;
+    let refused = |dir: &Path, value: &str| {
+        std::fs::write(
+            dir.join("main.tf"),
+            format!("{BASE}output \"x\" {{ value = {value} }}\n"),
+        )
+        .unwrap();
+        let o = oxid(dir, &["plan"]);
+        let t = text(&o);
+        assert!(!o.status.success(), "{value}:\n{t}");
+        assert!(
+            t.contains("Output refers to sensitive values"),
+            "{value}:\n{t}"
+        );
+        assert!(
+            !t.contains("hunter2secretXYZ"),
+            "{value}: secret shown:\n{t}"
+        );
+    };
+    let dir = project(BASE);
+    ok(oxid(dir.path(), &["init"]));
+    for value in [
+        "null_resource.a[*].triggers.v",
+        "null_resource.a[*].triggers",
+        "null_resource.a.*.triggers.v",
+        "one(null_resource.a[*].triggers.v)",
+        "[for r in null_resource.a[*] : r.triggers.v]",
+        "null_resource.a[*].triggers[\"v\"]",
+        "null_resource.c[*].triggers.v",
+    ] {
+        refused(dir.path(), value);
+    }
+    // A value `ignore_changes` keeps, through a splat.
+    std::fs::write(dir.path().join("main.tf"), BASE).unwrap();
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let kept = BASE.replace(
+        "resource \"null_resource\" \"a\" { triggers = { v = var.pw } }",
+        "resource \"null_resource\" \"a\" {\n  triggers = { v = \"plain\" }\n  \
+         lifecycle {\n    ignore_changes = [triggers]\n  }\n}",
+    );
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{kept}output \"x\" {{ value = null_resource.a[*].triggers.v }}\n"),
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(
+        !o.status.success() && t.contains("Output refers to sensitive values"),
+        "{t}"
+    );
+    assert!(!t.contains("hunter2secretXYZ"), "secret shown:\n{t}");
+}
+
+/// `state export` writes every stored mark (a value `ignore_changes` kept has its marks only
+/// there), plus what the configuration marks.
+#[test]
+fn state_export_keeps_the_stored_marks() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+"#;
+    let dir = project(&format!(
+        "{BASE}resource \"null_resource\" \"a\" {{ triggers = {{ v = var.pw }} }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{BASE}resource \"null_resource\" \"a\" {{\n  triggers = {{ v = \"plain\" }}\n  \
+             lifecycle {{\n    ignore_changes = [triggers]\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["state", "export", "-out=x.tfstate"]));
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("x.tfstate")).unwrap())
+            .unwrap();
+    let marks = &state["resources"][0]["instances"][0]["sensitive_attributes"];
+    assert!(
+        marks.to_string().contains("triggers"),
+        "marks not exported: {marks}"
+    );
+}
+
 /// `count` errors are OpenTofu's, for each kind of unsuitable value.
 #[test]
 fn count_errors_match_opentofu() {

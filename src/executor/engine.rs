@@ -3479,9 +3479,8 @@ pub fn schema_sensitive_parts(
     (keys, paths)
 }
 
-/// The marks `state export` writes for a resource: those the configuration gives
-/// (`configured`; without a configuration the `stored` ones stand in, less the schema's
-/// top-level keys) and those its provider `schema` gives, a block's sensitive attributes each
+/// The marks `state export` writes for a resource: the `stored` ones (less the schema's
+/// top-level keys, written below), those the configuration gives (`configured`), and those its provider `schema` gives, a block's sensitive attributes each
 /// by its own path, as OpenTofu 1.11 saves them: without them its `plan -refresh=false`
 /// plans an update. (Terraform 1.5 saves none and plans a marks-only update instead.)
 pub fn export_marks(
@@ -3493,13 +3492,14 @@ pub fn export_marks(
     let keys = schema_sensitive_keys(schema);
     // A stored mark inside a block (`attached_disk[0]["source"]`, from the configuration) is
     // kept: only the schema's own whole-block and attribute marks are replaced below.
-    let mut out = configured.unwrap_or_else(|| {
-        stored
-            .iter()
-            .filter(|m| !keys.contains(m))
-            .cloned()
-            .collect()
-    });
+    // The stored marks are the record (a value `ignore_changes` kept has its marks only
+    // there): what the configuration marks is added, never fewer marks than are stored.
+    let mut out: Vec<String> = stored
+        .iter()
+        .filter(|m| !keys.contains(m))
+        .cloned()
+        .collect();
+    out.extend(configured.unwrap_or_default());
     let (nested, parts) = schema_sensitive_parts(schema, &[attributes]);
     out.extend(keys.into_iter().filter(|k| !nested.contains(k)));
     out.extend(parts);
