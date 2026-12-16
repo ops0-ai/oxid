@@ -653,7 +653,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                     "type" => var_type = Some(expr_to_string(&attr.expr)),
                     "default" => default = Some(hcl_expr_to_expression(&attr.expr)?),
                     "description" => description = Some(expr_to_string(&attr.expr)),
-                    "sensitive" => sensitive = expr_to_bool(&attr.expr),
+                    "sensitive" => sensitive = constant_bool(&attr.expr, &name)?,
                     "nullable" => match attr.expr {
                         hcl::Expression::Bool(b) => nullable = b,
                         ref other => bail!(
@@ -706,6 +706,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
         sensitive,
         validation,
         nullable,
+        from_input: false,
     }))
 }
 
@@ -733,7 +734,7 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
                 match key {
                     "value" => value = hcl_expr_to_expression(&attr.expr)?,
                     "description" => description = Some(expr_to_string(&attr.expr)),
-                    "sensitive" => sensitive = expr_to_bool(&attr.expr),
+                    "sensitive" => sensitive = constant_bool(&attr.expr, &name)?,
                     "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
                     // Only a warning for callers of a module, in OpenTofu.
                     "deprecated" => {}
@@ -1305,8 +1306,28 @@ fn object_key_to_string(key: &hcl::expr::ObjectKey) -> Result<String> {
     })
 }
 
-fn expr_to_bool(expr: &hcl::Expression) -> bool {
-    matches!(expr, hcl::Expression::Bool(true))
+/// `sensitive = ...`: as in OpenTofu, an expression without references or function calls
+/// (`"true"`, `!false`, `1 == 1`), converted to bool the cty way.
+fn constant_bool(expr: &hcl::Expression, block: &str) -> Result<bool> {
+    use crate::executor::engine::{eval_expression, EvalContext};
+    let e = hcl_expr_to_expression(expr)?;
+    let mut why = None;
+    e.walk(&mut |x| match x {
+        Expression::Reference(_) => why = why.or(Some("Variables not allowed")),
+        Expression::FunctionCall { .. } => why = why.or(Some("Function calls not allowed")),
+        _ => {}
+    });
+    if let Some(why) = why {
+        bail!("\"{block}\": `sensitive`: {why}: the value must be a constant");
+    }
+    let v = eval_expression(&e, &EvalContext::plan_only(HashMap::new()))
+        .with_context(|| format!("\"{block}\": `sensitive`"))?;
+    match v {
+        serde_json::Value::Bool(b) => Ok(b),
+        serde_json::Value::String(s) if s == "true" || s == "1" => Ok(true),
+        serde_json::Value::String(s) if s == "false" || s == "0" => Ok(false),
+        _ => bail!("\"{block}\": `sensitive`: Unsuitable value type: a bool is required"),
+    }
 }
 
 fn expr_to_string_list(expr: &hcl::Expression) -> Result<Vec<String>> {

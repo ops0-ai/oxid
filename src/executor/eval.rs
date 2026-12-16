@@ -382,6 +382,16 @@ fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<Strin
             Expression::FunctionCall { name, .. } if name.ends_with("sensitive") => {
                 found |= name.strip_prefix("core::").unwrap_or(name) == "sensitive";
             }
+            // Keys written as expressions are kept as templates (`{(f(var.s)) = 1}`).
+            Expression::Literal(v) => {
+                let mut keys = Vec::new();
+                crate::config::loader::template_keys(v, &mut keys);
+                for key in keys {
+                    if let Ok(k) = crate::hcl::parser::parse_template(&key) {
+                        found |= involves_sensitive(&k, ctx, seen);
+                    }
+                }
+            }
             Expression::Reference(parts) => {
                 for index in crate::config::types::reference_indexes(parts) {
                     if let Ok(i) = crate::hcl::parser::parse_expression_str(index) {
@@ -1146,7 +1156,7 @@ fn to_bool(v: &Json) -> Result<bool> {
         Json::Bool(b) => Ok(*b),
         Json::String(s) if s == "true" || s == "1" => Ok(true),
         Json::String(s) if s == "false" || s == "0" => Ok(false),
-        other => bail!("expected a bool, got {} {}", type_name(other), other),
+        other => bail!("a bool is required, got {}", type_name(other)),
     }
 }
 
@@ -2246,7 +2256,22 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
                 if var.sensitive {
                     string_leaves(&value, &mut secrets);
                 }
-                value = convert_to_type(value, &parse_type(ty)?, "")
+                let converted = convert_to_type(value, &parse_type(ty)?, "");
+                // The path names map keys, which may be secret too.
+                if let (Err(e), true) = (&converted, var.sensitive && var.from_input) {
+                    let text = e.root_cause().to_string();
+                    let what = text.rsplit(": ").next().unwrap_or_default();
+                    bail!(
+                        "Invalid value for input variable: The given value is not suitable for \
+                         var.{}, which is sensitive: {}",
+                        var.name,
+                        match what.ends_with(" is required") {
+                            true => what,
+                            false => "the value does not convert to its type",
+                        }
+                    );
+                }
+                value = converted
                     .with_context(|| {
                         format!("Invalid value for variable `{}` (type {})", var.name, ty)
                     })

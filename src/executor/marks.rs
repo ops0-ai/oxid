@@ -195,7 +195,7 @@ impl<'a> Marks<'a> {
     /// attributes and the parts of others whose expression references something sensitive.
     pub fn of(&mut self, base: &str, key: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
-        if let M::Obj(attrs) = self.instance(base, key) {
+        if let M::Obj(attrs) = self.instance(base, key, true) {
             for (k, m) in attrs {
                 m.paths(&k, &mut out);
             }
@@ -248,14 +248,17 @@ impl<'a> Marks<'a> {
         m
     }
 
-    fn instance(&mut self, base: &str, key: Option<&str>) -> M {
+    fn instance(&mut self, base: &str, key: Option<&str>, with_schema: bool) -> M {
         let memo_key = (base.to_string(), key.map(String::from));
-        if let Some(m) = self.memo.get(&memo_key) {
+        if let Some(m) = self.memo.get(&memo_key).filter(|_| with_schema) {
             return m.clone();
         }
         // Not configured, or a cycle cut: not remembered.
         if !self.configs.contains_key(base) || self.visiting.contains(base) {
             return M::Clean;
+        }
+        if !with_schema {
+            return self.own(base, key, false);
         }
         let m = self.own(base, key, true);
         self.memo.insert(memo_key, m.clone());
@@ -551,8 +554,8 @@ impl<'a> Marks<'a> {
                 args,
                 expand_last: false,
             } => match (name.strip_prefix("core::").unwrap_or(name), args.as_slice()) {
-                ("sensitive", [x]) => self.mark(x),
-                ("nonsensitive", [x]) => match self.mark(x) {
+                // Both marks are on the value itself.
+                ("sensitive" | "nonsensitive", [x]) => match self.mark(x) {
                     M::Whole => self.inner(x),
                     m => m,
                 },
@@ -579,8 +582,30 @@ impl<'a> Marks<'a> {
             {
                 M::Whole
             }
-            // A resource or data source attribute the schema marks is marked as a whole.
-            Expression::Reference(_) => M::Clean,
+            // A resource or data source attribute: the schema's mark on it goes, the marks its
+            // configuration gives stay (OpenTofu keeps them in state).
+            Expression::Reference(p) => {
+                let named = |i: usize| p.get(i).filter(|s| !s.starts_with('['));
+                let (base, rest) = match (p[0].as_str(), named(1), named(2)) {
+                    ("data", Some(t), Some(n)) => (format!("data.{t}.{n}"), &p[3..]),
+                    ("data", ..) => return M::Clean,
+                    (h, Some(n), _) => (format!("{h}.{n}"), &p[2..]),
+                    _ => return M::Clean,
+                };
+                match self.resource(&base, rest, false) {
+                    // Marked as a whole by its configuration: what is inside that value.
+                    M::Whole => match (self.configs.get(&base).copied(), rest) {
+                        (Some(c), [attr]) if c.count.is_none() && c.for_each.is_none() => {
+                            match c.attributes.get(attr) {
+                                Some(x) => self.inner(x),
+                                None => M::Whole,
+                            }
+                        }
+                        _ => M::Whole,
+                    },
+                    m => m,
+                }
+            }
             Expression::Template(_) | Expression::BinaryOp { .. } | Expression::UnaryOp { .. } => {
                 M::Clean
             }
@@ -792,39 +817,40 @@ impl<'a> Marks<'a> {
                 steps(m, &parts[2..])
             }
             "data" => match (name(1), name(2)) {
-                (Some(t), Some(n)) => self.resource(&format!("data.{t}.{n}"), &parts[3..]),
+                (Some(t), Some(n)) => self.resource(&format!("data.{t}.{n}"), &parts[3..], true),
                 _ => M::Clean,
             },
             head => match name(1) {
-                Some(n) => self.resource(&format!("{head}.{n}"), &parts[2..]),
+                Some(n) => self.resource(&format!("{head}.{n}"), &parts[2..], true),
                 None => M::Clean,
             },
         }
     }
 
-    fn resource(&mut self, base: &str, rest: &[String]) -> M {
+    /// The marks of `base` followed by `rest`, with its own schema's marks or without.
+    fn resource(&mut self, base: &str, rest: &[String], with_schema: bool) -> M {
         let Some(config) = self.configs.get(base).copied() else {
             return M::Clean;
         };
         if config.count.is_none() && config.for_each.is_none() {
-            return steps(self.instance(base, None), rest);
+            return steps(self.instance(base, None, with_schema), rest);
         }
         // The instance key first; without one, the collection of instances.
         match rest.first().map(String::as_str) {
-            Some("[*]") | None => steps(M::elems(self.instance(base, None)), rest),
+            Some("[*]") | None => steps(M::elems(self.instance(base, None, with_schema)), rest),
             Some(p) if p.starts_with('[') => {
                 let key = crate::hcl::parser::parse_expression_str(&p[1..p.len() - 1])
                     .ok()
                     .and_then(|e| constant(&e));
                 let m = match key {
                     Some(Const::Str(k) | Const::Num(k)) if config.for_each.is_some() => {
-                        self.instance(base, Some(&k))
+                        self.instance(base, Some(&k), with_schema)
                     }
-                    _ => self.instance(base, None),
+                    _ => self.instance(base, None, with_schema),
                 };
                 steps(m, &rest[1..])
             }
-            Some(_) => steps(M::elems(self.instance(base, None)), rest),
+            Some(_) => steps(M::elems(self.instance(base, None, with_schema)), rest),
         }
     }
 }

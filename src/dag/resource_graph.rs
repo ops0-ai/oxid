@@ -515,7 +515,7 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
             })?;
             Ok(Some(count as usize))
         }
-        None => bail!("{}: count must evaluate to a number, got {}", addr, val),
+        None => bail!("{}: count must evaluate to a number", addr),
     }
 }
 
@@ -583,11 +583,7 @@ fn evaluate_for_each(
             .into_iter()
             .map(|v| match &v {
                 serde_json::Value::String(s) => Ok((s.clone(), v.clone())),
-                other => bail!(
-                    "{}: for_each over a set needs string elements, got {}",
-                    addr,
-                    other
-                ),
+                _ => bail!("{}: for_each over a set needs string elements", addr),
             })
             .collect::<Result<Vec<_>>>()
             // A list branch unified with a set (`c ? toset(l) : ["a", "a"]`) is a set too.
@@ -597,9 +593,8 @@ fn evaluate_for_each(
                 Some(keys)
             }),
         _ => bail!(
-            "{}: for_each must evaluate to a map or a set of strings, got {}",
-            addr,
-            val
+            "{}: for_each must evaluate to a map or a set of strings",
+            addr
         ),
     }
 }

@@ -232,6 +232,144 @@ fn test_impure_functions_are_unknown_during_plan_and_known_at_apply() {
     assert!(bcrypt::verify("pw", hash.as_str().unwrap()).unwrap());
 }
 
+/// A workspace loaded from `files` (name, content) in a new directory.
+fn workspace(files: &[(&str, &str)]) -> oxid::config::types::WorkspaceConfig {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    load_workspace(dir.path()).unwrap()
+}
+
+/// The error loading `files` and evaluating their variables gives.
+fn load_err(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let e = load_workspace(dir.path()).and_then(|ws| build_variable_defaults(&ws).map(|_| ()));
+    format!("{:#}", e.unwrap_err())
+}
+
+#[test]
+fn test_sensitive_is_a_constant_bool_expression() {
+    for v in [
+        r#""true""#,
+        "(true)",
+        "!false",
+        "true && true",
+        "1 == 1",
+        r#""1""#,
+    ] {
+        let tf = format!(
+            "variable \"s\" {{\n  default = \"x\"\n  sensitive = {v}\n}}\n\
+             output \"o\" {{\n  value = 1\n  sensitive = {v}\n}}\n"
+        );
+        let ws = workspace(&[("main.tf", &tf)]);
+        assert!(ws.variables[0].sensitive, "variable: {v}");
+        assert!(ws.outputs[0].sensitive, "output: {v}");
+    }
+    let ws = workspace(&[(
+        "main.tf.json",
+        r#"{"variable": {"s": {"default": "x", "sensitive": "true"}}}"#,
+    )]);
+    assert!(ws.variables[0].sensitive);
+    let ws = workspace(&[("main.tf", "variable \"s\" {\n  sensitive = \"false\"\n}\n")]);
+    assert!(!ws.variables[0].sensitive);
+    // Not a constant, or not a bool: an error, never silently false.
+    for v in [r#"tobool("true")"#, "var.p", r#""yes""#, "1"] {
+        let tf = format!("variable \"s\" {{\n  sensitive = {v}\n}}\nvariable \"p\" {{}}\n");
+        assert!(load_err(&[("main.tf", &tf)]).contains("sensitive"), "{v}");
+    }
+}
+
+#[test]
+fn test_errors_never_quote_secrets_in_keys_conditions_or_input_paths() {
+    let base = "variable \"s\" {\n  default = \"secret1\"\n  sensitive = true\n}\n\
+                locals { km = {(lower(var.s)) = 1} }\n";
+    let ws = workspace(&[("main.tf", base)]);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let ctx = EvalContext::for_workspace(&ws, vars, Arc::default());
+    // Keys written as expressions.
+    for src in [
+        "tonumber(keys({(lower(var.s)) = 1})[0])",
+        "tonumber(keys({a = {(lower(var.s)) = 1}}.a)[0])",
+        "tonumber(keys([{(lower(var.s)) = 1}][0])[0])",
+        "tonumber(keys({for k in [1] : lower(var.s) => k})[0])",
+        "tonumber(keys(merge({(lower(var.s)) = 1}))[0])",
+        r#"tonumber(keys({"${lower(var.s)}" = 1})[0])"#,
+        "tonumber(keys(local.km)[0])",
+    ] {
+        let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
+        assert!(!format!("{e:#}").contains("secret1"), "{src}: {e:#}");
+    }
+
+    // A condition that is not a bool, in a variable validation and an output precondition.
+    let e = load_err(&[(
+        "main.tf",
+        "variable \"s\" {\n  default = \"secret1\"\n  sensitive = true\n  validation {\n    \
+         condition = lower(var.s)\n    error_message = \"bad\"\n  }\n}\n",
+    )]);
+    assert!(
+        !e.contains("secret1") && e.contains("a bool is required"),
+        "{e}"
+    );
+    let ws = workspace(&[(
+        "main.tf",
+        &format!(
+            "{base}output \"o\" {{\n  value = 1\n  precondition {{\n    \
+             condition = keys(local.km)[0]\n    error_message = \"bad\"\n  }}\n}}\n"
+        ),
+    )]);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let ctx = EvalContext::for_workspace(&ws, vars, Arc::default());
+    let e = oxid::executor::engine::check_output_preconditions(&ws.outputs[0], &ctx, false)
+        .unwrap_err();
+    assert!(!format!("{e:#}").contains("secret1"), "{e:#}");
+
+    // A sensitive variable set from .tfvars: its map keys are not shown.
+    let e = load_err(&[
+        (
+            "main.tf",
+            "variable \"s\" {\n  type = map(number)\n  sensitive = true\n}\n",
+        ),
+        ("terraform.tfvars", "s = { SECRETKEY = \"SECRETVAL\" }\n"),
+    ]);
+    assert!(!e.contains("SECRET"), "{e}");
+    assert!(
+        e.contains(
+            "The given value is not suitable for var.s, which is sensitive: a number is required"
+        ),
+        "{e}"
+    );
+}
+
+#[test]
+fn test_nonsensitive_keeps_configured_marks_under_a_schema_mark() {
+    let ws = workspace(&[(
+        "main.tf",
+        "variable \"s\" {\n  default = \"secret1\"\n  sensitive = true\n}\n\
+         resource \"null_resource\" \"r\" {\n  triggers = { a = var.s, b = \"pub\" }\n}\n\
+         resource \"null_resource\" \"q\" {\n  triggers = { b = \"pub\" }\n}\n",
+    )]);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let schema: HashMap<String, Vec<String>> = ["r", "q"]
+        .iter()
+        .map(|n| (format!("null_resource.{n}"), vec!["triggers".to_string()]))
+        .collect();
+    let mut marks = Marks::new(&ws, schema, &vars, &HashSet::new());
+    let mut paths = |src: &str| marks.expr_paths(&parse_expression_str(src).unwrap());
+    assert_eq!(paths("null_resource.r.triggers"), vec![String::new()]);
+    assert_eq!(
+        paths("nonsensitive(null_resource.r.triggers).a"),
+        vec![String::new()]
+    );
+    assert!(paths("nonsensitive(null_resource.r.triggers).b").is_empty());
+    assert!(paths("nonsensitive(null_resource.q.triggers)").is_empty());
+    // A sensitive variable marked twice: nonsensitive removes both.
+    assert!(paths("nonsensitive(sensitive(var.s))").is_empty());
+}
+
 #[test]
 fn test_phase_dependent_functions_are_unsupported_without_a_phase() {
     for name in ["timestamp", "uuid", "plantimestamp"] {

@@ -18,6 +18,7 @@ pub fn yaml_to_workspace(yaml: &YamlConfig) -> Result<WorkspaceConfig> {
             sensitive: false,
             validation: vec![],
             nullable: true,
+            from_input: false,
         });
     }
 

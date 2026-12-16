@@ -250,6 +250,8 @@ pub struct VariableConfig {
     pub validation: Vec<ValidationRule>,
     /// `nullable = false` refuses a null value.
     pub nullable: bool,
+    /// `default` holds a value set from .tfvars, `TF_VAR_*` or `-var`, not the configuration.
+    pub from_input: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -4177,7 +4177,11 @@ resource "random_password" "p" {
         let t = text(&o);
         assert!(!o.status.success(), "{extra}:\n{t}");
         assert!(!t.contains(secret), "{extra}: secret shown:\n{t}");
-        assert!(t.contains("(sensitive value)"), "{extra}:\n{t}");
+        // The value is masked, or (count) not quoted at all.
+        assert!(
+            t.contains("(sensitive value)") || t.contains("count must evaluate to a number"),
+            "{extra}:\n{t}"
+        );
     }
 
     // A sensitive variable's value that does not convert to its type.

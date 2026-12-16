@@ -277,7 +277,7 @@ fn refused(expr: &Expression) -> Result<Option<String>> {
 }
 
 /// The map keys in `v` (not inside nested expressions, which `walk` reaches) that are templates.
-fn template_keys(v: &Value, out: &mut Vec<String>) {
+pub(crate) fn template_keys(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::List(items) => items.iter().for_each(|i| template_keys(i, out)),
         Value::Map(entries) => {

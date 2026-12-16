@@ -356,6 +356,7 @@ fn apply_tfvars(workspace: &mut WorkspaceConfig, tfvars: &HashMap<String, Expres
                 continue;
             }
             var.default = Some(value.clone());
+            var.from_input = true;
         }
     }
 }

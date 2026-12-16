@@ -181,7 +181,7 @@ fn operators_evaluate_or_error() {
     for (src, needle) in [
         (r#"v = "a" * 2"#, "a number is required"),
         (r#"v = true + 1"#, "a number is required"),
-        (r#"v = 1 && true"#, "expected a bool"),
+        (r#"v = 1 && true"#, "a bool is required"),
         (r#"v = 1 / 0"#, "infinite number"),
         (r#"v = [1][3]"#, "out of range"),
         (r#"v = "x${null}""#, "null value in a string template"),
@@ -1295,10 +1295,10 @@ fn terraform_functions_used_in_validations() {
         (r#"toset([1, true])"#, "any single type"),
         (r#"true && tonumber("x") == 1"#, "cannot convert"),
         // a short-circuited right side must still be a bool
-        (r#"true || 1"#, "expected a bool"),
-        (r#"false && "x""#, "expected a bool"),
+        (r#"true || 1"#, "a bool is required"),
+        (r#"false && "x""#, "a bool is required"),
         (r#"null || false"#, "must not be null"),
-        (r#"alltrue([1])"#, "expected a bool"),
+        (r#"alltrue([1])"#, "a bool is required"),
         // can() catches runtime errors only, not mistakes in the configuration
         (r#"can(regexx("a", "b"))"#, "regexx()"),
     ] {

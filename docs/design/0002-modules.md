@@ -332,7 +332,10 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   a number literal that underflows f64 (`1e-400`) becomes 0, and an object literal with a
   repeated key (`{a = var.s, a = "pub"}`, which OpenTofu accepts with the later value) fails to
   parse in hcl-rs. For T7: the plan display does not escape control characters as OpenTofu
-  does, and renders `jsonencode(...)` values differently.
+  does, and renders `jsonencode(...)` values differently. For T4: `error_message` in validations and preconditions
+  is printed as written, not interpolated (OpenTofu interpolates it, and hides it when it is
+  sensitive), and an attribute name written with a combining accent (`local.m.é` in NFD) does
+  not resolve.
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.
