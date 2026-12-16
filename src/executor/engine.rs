@@ -3724,6 +3724,16 @@ fn populate_block_attributes(
                                 .collect();
                             serde_json::Value::Array(populated)
                         }
+                        // MAP: each labelled block
+                        (false, serde_json::Value::Object(m)) if nesting == 4 => {
+                            serde_json::Value::Object(
+                                m.iter()
+                                    .map(|(k, v)| {
+                                        (k.clone(), populate_nested_object(v, nested_block_schema))
+                                    })
+                                    .collect(),
+                            )
+                        }
                         // SINGLE/GROUP: object → populate sub-attrs
                         (false, serde_json::Value::Object(_)) => {
                             populate_nested_object(&user_val, nested_block_schema)
@@ -3814,7 +3824,7 @@ async fn decode_for(
     config: &serde_json::Value,
     blocks: Option<&HashSet<String>>,
 ) -> Result<serde_json::Value> {
-    match pm.config_spec(source, type_name, data).await.ok().flatten() {
+    match pm.config_spec(source, type_name, data).await? {
         Some(spec) => spec.decode(config, blocks),
         None => Ok(config.clone()),
     }
@@ -3989,6 +3999,10 @@ impl Decoder<'_> {
             let raw = given.filter(|v| !v.is_null());
             let one = |v: &serde_json::Value| match v {
                 serde_json::Value::Object(_) => self.block(v, inner, &format!("{path}.")),
+                // hcl's JSON syntax: a null in a list of bodies is a block with no content
+                serde_json::Value::Null if self.blocks.is_none() => {
+                    self.block(&empty, inner, &format!("{path}."))
+                }
                 v if super::unknown::is_unknown(v) => Ok(v.clone()),
                 _ => Err(not_a_block()),
             };
@@ -4019,6 +4033,10 @@ impl Decoder<'_> {
                 // there has no label (hclsyntax's message)
                 (_, Some(_)) if self.blocks.is_some() => anyhow::bail!(
                     "Missing key for {path}: All {name} blocks must have 1 labels (key)."
+                ),
+                (_, Some(serde_json::Value::Object(m))) if m.is_empty() => anyhow::bail!(
+                    "Missing block label: At least one object property is required, whose name \
+                     represents the {path} block's key."
                 ),
                 (_, Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
                     m.iter()
@@ -5066,9 +5084,8 @@ pub async fn upgrade_stored(
     // first, since one call per stored object costs past the speed gate (design 0003, 6.2a).
     if from == current {
         let mut state = stored.state.clone();
-        if let Ok(ty) = pm.resource_type(provider_source, resource_type).await {
-            crate::provider::protocol::strip_removed_attributes(&mut state, &ty);
-        }
+        let ty = pm.resource_type(provider_source, resource_type).await?;
+        crate::provider::protocol::current_stored_state(&mut state, &ty);
         return Ok((state, record));
     }
     let raw = serde_json::to_vec(&stored.state)?;

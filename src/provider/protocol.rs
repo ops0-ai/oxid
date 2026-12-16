@@ -1106,6 +1106,9 @@ impl ProviderConnection {
         let failed =
             |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
         let ty = self.schema()?.resource_type(type_name)?;
+        let raw = old_version_state_json(raw_json, &ty)
+            .with_context(|| format!("encoding the stored state of {type_name}"))?;
+        let raw_json = raw.as_slice();
         let upgraded = match self.protocol_version {
             ProtocolVersion::V5 => {
                 let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
@@ -1582,6 +1585,87 @@ pub fn strip_removed_attributes(state: &mut serde_json::Value, ty: &Type) -> boo
         }
         _ => false,
     }
+}
+
+/// Each value at a `Dynamic` position of `ty` in `state` (a stored state, oxid's JSON),
+/// passed to `f`, which may replace it.
+fn each_dynamic(
+    state: &mut serde_json::Value,
+    ty: &Type,
+    f: &mut impl FnMut(&mut serde_json::Value) -> Result<()>,
+) -> Result<()> {
+    match (state, ty) {
+        (v, Type::Dynamic) => f(v),
+        (serde_json::Value::Array(items), Type::List(e) | Type::Set(e)) => {
+            items.iter_mut().try_for_each(|x| each_dynamic(x, e, f))
+        }
+        (serde_json::Value::Array(items), Type::Tuple(ts)) => items
+            .iter_mut()
+            .zip(ts.iter())
+            .try_for_each(|(x, t)| each_dynamic(x, t, f)),
+        (serde_json::Value::Object(m), Type::Map(e)) => {
+            m.values_mut().try_for_each(|x| each_dynamic(x, e, f))
+        }
+        (serde_json::Value::Object(m), Type::Object(o)) => m
+            .iter_mut()
+            .filter_map(|(k, x)| o.attrs.get(k).map(|t| (x, t)))
+            .try_for_each(|(x, t)| each_dynamic(x, t, f)),
+        _ => Ok(()),
+    }
+}
+
+/// A dynamic value as earlier versions of oxid stored a provider's `[type, value]` pair: the
+/// type's JSON in base64 (the whole decoded text one type), and the value.
+fn old_dynamic_pair(v: &serde_json::Value) -> Option<(Type, &serde_json::Value)> {
+    use base64::Engine;
+    let [serde_json::Value::String(b64), value] = v.as_array()?.as_slice() else {
+        return None;
+    };
+    let text = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let ty_json: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    Some((Type::from_json(&ty_json).ok()?, value))
+}
+
+/// A stored state read at the current schema version, as oxid's JSON of `ty`: attributes the
+/// schema no longer has removed ([`strip_removed_attributes`]), and dynamic values stored by
+/// earlier versions as `[base64 type, value]` replaced by their value.
+pub fn current_stored_state(state: &mut serde_json::Value, ty: &Type) {
+    strip_removed_attributes(state, ty);
+    let _ = each_dynamic(state, ty, &mut |v| {
+        if let Some((_, value)) = old_dynamic_pair(v) {
+            *v = value.clone();
+        }
+        Ok(())
+    });
+}
+
+/// A stored state written at an older schema version, for UpgradeResourceState's
+/// `RawState.JSON`: oxid keeps no old schemas, so the state goes as stored, except that the
+/// values at the current schema's dynamic positions are written in cty's JSON form
+/// (`{"value", "type"}`, as OpenTofu's state holds them; an old `[base64 type, value]` pair with
+/// its type). A dynamic attribute the old schema had elsewhere is not found.
+pub fn old_version_state_json(raw: &[u8], ty: &Type) -> Result<Vec<u8>> {
+    let mut state: serde_json::Value = serde_json::from_slice(raw)?;
+    each_dynamic(&mut state, ty, &mut |v| {
+        if v.is_null() || v.get("type").is_some() && v.get("value").is_some() {
+            return Ok(());
+        }
+        let (ty, value) = match old_dynamic_pair(v) {
+            Some((t, value)) => (t, crate::cty::json::from_oxid_json(value, &Type::Dynamic)?),
+            None => {
+                let value = crate::cty::json::from_oxid_json(v, &Type::Dynamic)?;
+                (value.ty(), value)
+            }
+        };
+        let value = crate::cty::convert(&value, &ty)?;
+        let mut cty = crate::cty::json::encode(&value, &Type::Dynamic)?;
+        if cty.is_empty() {
+            cty = "null".into();
+        }
+        *v = serde_json::from_str(&cty)?;
+        Ok(())
+    })?;
+    Ok(serde_json::to_vec(&state)?)
 }
 
 /// [`to_msgpack`], for tests of the codec.

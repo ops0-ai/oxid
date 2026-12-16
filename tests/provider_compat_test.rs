@@ -256,23 +256,127 @@ fn removed_attributes_are_stripped_at_any_depth() {
 fn old_dynamic_rows_read_back_with_their_type() {
     use base64::Engine;
     use oxid::cty::Type;
-    use oxid::provider::protocol::{decode_msgpack_json, encode_json_msgpack};
+    use oxid::provider::protocol::{
+        current_stored_state, decode_msgpack_json, encode_json_msgpack,
+    };
     // As the previous version stored a provider's `[type, value]` pair
     let ty_json = r#"["object",{"a":"number"}]"#;
     let b64 = base64::engine::general_purpose::STANDARD.encode(ty_json);
     let ty = object(&[("body", Type::Dynamic)]);
-    let bytes = encode_json_msgpack(&json!({"body": [b64, {"a": 1}]}), &ty).unwrap();
+    let mut row = json!({"body": [b64, {"a": 1}]});
+    current_stored_state(&mut row, &ty);
+    assert_eq!(row, json!({"body": {"a": 1}}));
+    let bytes = encode_json_msgpack(&row, &ty).unwrap();
     let raw = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
     let pair = raw.as_map().unwrap()[0].1.as_array().unwrap().clone();
     assert_eq!(pair[0].as_slice(), Some(ty_json.as_bytes()));
+    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), row);
+    // Only whole type JSON counts: trailing text after it, or no type, is a value of its own
+    for first in [
+        base64::engine::general_purpose::STANDARD.encode(r#""string" x"#),
+        "not base64 of a type".to_string(),
+    ] {
+        let mut row = json!({"body": [first, 1]});
+        let before = row.clone();
+        current_stored_state(&mut row, &ty);
+        assert_eq!(row, before);
+    }
+    // Configuration and plans are not read that way: a pair there is a list
+    let config = json!({"body": [b64, {"a": 1}]});
+    let bytes = encode_json_msgpack(&config, &ty).unwrap();
+    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), config);
+}
+
+#[test]
+fn old_version_states_send_dynamic_values_as_cty_json() {
+    use base64::Engine;
+    use oxid::cty::Type;
+    use oxid::provider::protocol::old_version_state_json;
+    let ty = object(&[
+        ("body", Type::Dynamic),
+        ("old", Type::Dynamic),
+        ("none", Type::Dynamic),
+        ("n", Type::Number),
+    ]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(r#"["list","string"]"#);
+    let raw =
+        json!({"body": {"a": [1, "x"]}, "old": [b64, ["p"]], "none": null, "n": 2, "gone": 1});
+    let out: Value =
+        serde_json::from_slice(&old_version_state_json(raw.to_string().as_bytes(), &ty).unwrap())
+            .unwrap();
     assert_eq!(
-        decode_msgpack_json(&bytes, &ty).unwrap(),
-        json!({"body": {"a": 1}})
+        out,
+        json!({
+            "body": {"value": {"a": [1, "x"]}, "type": ["object", {"a": ["tuple", ["number", "string"]]}]},
+            "old": {"value": ["p"], "type": ["list", "string"]},
+            "none": null,
+            "n": 2,
+            // The old schema is not known: what the current one lacks goes as stored
+            "gone": 1
+        })
     );
-    // A two-element list that is no such pair stays a list
-    let plain = json!({"body": ["not base64 of a type", 1]});
-    let bytes = encode_json_msgpack(&plain, &ty).unwrap();
-    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), plain);
+}
+
+#[test]
+fn removed_attributes_must_be_stripped_before_encoding() {
+    use oxid::cty::Type;
+    use oxid::provider::protocol::{
+        current_stored_state, decode_msgpack_json, encode_json_msgpack,
+    };
+    let kv = json!([{"name": "k", "type": "string", "optional": true}]);
+    let schema = json!({"block": {
+        "attributes": [
+            {"name": "obj", "type": ["object", {"k": "string"}], "optional": true},
+            {"name": "mobj", "type": ["map", ["object", {"k": "string"}]], "optional": true},
+            {"name": "sobj", "type": ["set", ["object", {"k": "string"}]], "optional": true},
+            {"name": "n1", "nested_type": {"nesting": 1, "attributes": kv}, "optional": true},
+            {"name": "n2", "nested_type": {"nesting": 2, "attributes": kv}, "optional": true},
+            {"name": "n3", "nested_type": {"nesting": 3, "attributes": kv}, "optional": true},
+            {"name": "n4", "nested_type": {"nesting": 4, "attributes": kv}, "optional": true}
+        ],
+        "block_types": [{"type_name": "mb", "nesting": 4, "block": {"attributes": kv}}]
+    }});
+    let ty = Type::implied_by_block(&schema["block"]).unwrap();
+    let stored = json!({
+        "obj": {"k": "a", "old": 1},
+        "mobj": {"x": {"k": "a", "old": 1}},
+        "sobj": [{"k": "a", "old": 1}, {"k": "a", "old": 2}],
+        "n1": {"k": "a", "old": 1},
+        "n2": [{"k": "a", "old": 1}],
+        "n3": [{"k": "a", "old": 1}],
+        "n4": {"x": {"k": "a", "old": 1}},
+        "mb": {"x": {"k": "a", "old": 1}}
+    });
+    // Each removed key alone makes the padded state unencodable
+    for (key, value) in stored.as_object().unwrap() {
+        let row = json!({ key.clone(): value.clone() });
+        let padded = build_full_resource_config(&row, &schema);
+        if key != "mb" {
+            assert!(encode_json_msgpack(&padded, &ty).is_err(), "{key}");
+        }
+        let mut row = row;
+        current_stored_state(&mut row, &ty);
+        let padded = build_full_resource_config(&row, &schema);
+        encode_json_msgpack(&padded, &ty).unwrap_or_else(|e| panic!("{key}: {e:#}"));
+    }
+    // Elements made equal by the strip are one element of the set
+    let mut row = stored.clone();
+    current_stored_state(&mut row, &ty);
+    let padded = build_full_resource_config(&row, &schema);
+    let back = decode_msgpack_json(&encode_json_msgpack(&padded, &ty).unwrap(), &ty).unwrap();
+    assert_eq!(back["sobj"], json!([{"k": "a"}]));
+    assert_eq!(back["mb"], json!({"x": {"k": "a"}}));
+}
+
+#[test]
+fn stored_map_blocks_pad_each_block() {
+    let schema = json!({"block": {"block_types": [{"type_name": "mb", "nesting": 4, "block": {
+        "attributes": [{"name": "k", "type": "string"}, {"name": "v", "type": "string"}]
+    }}]}});
+    assert_eq!(
+        build_full_resource_config(&json!({"mb": {"x": {"k": "a"}}}), &schema),
+        json!({"mb": {"x": {"k": "a", "v": null}}})
+    );
 }
 
 #[test]

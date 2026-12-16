@@ -584,7 +584,8 @@ holds for strings read from state JSON.
   written twice is "Duplicate X block" (hcldec's message without its range), and `.tf.json`
   may give one as a list of none or one, and a map block's label a list of one body (a list of
   label objects, which hcl's JSON syntax also takes, is not read). A non-block value in JSON
-  syntax gets hcl's "Incorrect JSON value type" message. An attribute in a nested block is named by its dotted
+  syntax gets hcl's "Incorrect JSON value type" message; a null in a list of bodies is a block
+  with no content (hcl's `unpackBlock`), and `{}` for a map block is "Missing block label". An attribute in a nested block is named by its dotted
   path (`rule.port`) where OpenTofu names it alone and shows the source range, which oxid does
   not have. hcldec's "Missing required argument" and block `min_items`/`max_items` are not
   checked here: the provider reports them, as before. Keys the schema lacks are left out
@@ -603,9 +604,11 @@ holds for strings read from state JSON.
   implied type: a list, set or map a provider returned there, or one of the block's typed
   attributes, is sent back on the next RPC as a tuple or object, and a typed null as a
   dynamic null. Step 3 removes this when `resource_states` is typed. Rows saved by earlier
-  versions for a dynamic attribute hold `[base64 of the type's JSON, value]`: `from_oxid_json`
-  reads that pair in a `Dynamic` position as the value of that type (a two-element list whose
-  first element is not such base64 stays a list).
+  versions for a dynamic attribute hold `[base64 of the type's JSON, value]`. Only stored
+  state reads that pair, in `upgrade_stored`: at the current version `current_stored_state`
+  replaces it, at each dynamic position of the schema type, with its value; after a version
+  change it is sent with its type (below). A pair whose decoded text is not exactly one type's
+  JSON stays a list; configuration and plans never read the pair.
 - A value in a `Dynamic` position holding a number a JSON number cannot hold (more digits than
   an f64 keeps) cannot be written as oxid's JSON (7.2), so decoding a provider response with
   one fails. After ApplyResourceChange that is `undecodable_state`: no `ApplyFailed`, so the
@@ -614,13 +617,17 @@ holds for strings read from state JSON.
 - `upgrade_stored` calls UpgradeResourceState only after a schema version change, as before.
   OpenTofu calls it for every stored object (`upgradeResourceStateTransform`), first removing
   the attributes the schema no longer has (`removeRemovedAttrs`). oxid does that removal
-  locally at the current version (`strip_removed_attributes`, at any depth, dynamic values
-  left alone) and skips the call, to keep section 12's gate: the call costs one RPC per stored
+  locally at the current version (`current_stored_state`: `strip_removed_attributes` at
+  any depth, dynamic values left alone; a map block's or map attribute's elements included) and skips the call, to keep section 12's gate: the call costs one RPC per stored
   object, measured at N=1000 (two runs each) as no-op plan with refresh off 0.28 s to
   0.31-0.32 s, with refresh on 0.38-0.39 s to 0.42 s, and destroy 0.39-0.40 s to 0.47-0.49 s.
   The provider's own same-version fix-ups are therefore skipped, as they were before this
-  step. A stored dynamic value goes to the provider through `from_oxid_json` and the typed
-  msgpack encoder on either path, so it is sent in cty's dynamic form.
+  step. After a version change the stored state goes as UpgradeResourceState's
+  `RawState.JSON`, which providers read as cty JSON of the old schema: oxid keeps no old
+  schemas, so it sends the state as stored except that each value at a dynamic position of the
+  current schema is written in cty's dynamic JSON form (`{"value", "type"}`, the type of an old
+  pair, else the JSON's implied type; `old_version_state_json`). A dynamic attribute the old
+  schema had where the current one does not is sent as stored.
 - `decode_config`'s parsed schema (`ConfigSpec`: attribute types, spec types, `skipFixup`) is
   built once per resource and data source type and cached in `ProviderSchema`
   (`config_spec`), as the implied types are.

@@ -99,8 +99,11 @@ resource "null_resource" "a" {
     assert!(plan.contains("No changes"), "{plan}");
 }
 
+/// A row with a top-level attribute the schema lacks still plans (padding and the local strip
+/// both drop it; nested cases are in provider_compat_test, as these providers have no object
+/// attributes).
 #[test]
-fn a_stored_attribute_the_schema_no_longer_has_is_dropped() {
+fn a_stored_top_level_attribute_the_schema_no_longer_has_is_dropped() {
     let dir = project(r#"resource "null_resource" "a" { triggers = { k = "v" } }"#);
     run(dir.path(), &["init"], true);
     run(dir.path(), &["apply", "--auto-approve"], true);

@@ -399,14 +399,10 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
         v
     };
     Ok(match (ty, t) {
-        (Type::Dynamic, t) if oxid => match old_dynamic(t) {
-            // As earlier versions of oxid stored a dynamic value: `[base64 of the type's JSON, value]`
-            Some((ty, v)) => from_tok(v, &ty, path, oxid)?,
-            None => {
-                let ty = implied(t, true).map_err(|e| at(path, e))?;
-                from_tok(t, &ty, path, oxid)?
-            }
-        },
+        (Type::Dynamic, t) if oxid => {
+            let ty = implied(t, true).map_err(|e| at(path, e))?;
+            from_tok(t, &ty, path, oxid)?
+        }
         (Type::Dynamic, Tok::Obj(entries)) => {
             let get = |k: &str| entries.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v);
             if let Some((k, _)) = entries.iter().find(|(k, _)| k != "type" && k != "value") {
@@ -491,20 +487,6 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
         }
         (ty, _) => return Err(at(path, format!("{} is required", ty.friendly_name()))),
     })
-}
-
-/// A dynamic value as earlier versions of oxid stored the provider's `[type, value]` pair,
-/// the type's JSON in base64: the type and the value. A two-element array whose first element
-/// is not base64 of a cty type's JSON is a value of its own.
-fn old_dynamic(t: &Tok) -> Option<(Type, &Tok)> {
-    use base64::Engine;
-    let Tok::Arr(pair) = t else { return None };
-    let [Tok::Str(b64), v] = pair.as_slice() else {
-        return None;
-    };
-    let text = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let ty = type_from_text(std::str::from_utf8(&text).ok()?).ok()?;
-    Some((ty, v))
 }
 
 fn to_serde(t: &Tok) -> Json {

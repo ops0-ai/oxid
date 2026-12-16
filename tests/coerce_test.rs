@@ -382,6 +382,32 @@ fn test_decode_map_blocks() {
 }
 
 #[test]
+fn test_decode_json_null_and_empty_block_bodies() {
+    let inner = json!({"attributes": [{"name": "v", "type": "number", "optional": true}]});
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "list", "nesting": 2, "block": inner},
+        {"type_name": "single", "nesting": 1, "block": inner},
+        {"type_name": "map", "nesting": 4, "block": inner}
+    ]}});
+    // hcl's JSON syntax: a null in a list of bodies is a block with no content
+    assert_eq!(
+        decode_config(
+            &json!({"list": [null, {"v": 1}], "single": [null]}),
+            &schema,
+            None
+        )
+        .unwrap(),
+        json!({"list": [{"v": null}, {"v": 1}], "single": {"v": null}, "map": {}})
+    );
+    let e = decode_config(&json!({"map": {}}), &schema, None).unwrap_err();
+    assert_eq!(
+        format!("{e:#}"),
+        "Missing block label: At least one object property is required, whose name \
+         represents the map block's key."
+    );
+}
+
+#[test]
 fn test_decode_native_null_for_a_block_type_is_an_error() {
     let schema = json!({"block": {"block_types": [
         {"type_name": "timeouts", "nesting": 1, "block": {}}
