@@ -522,8 +522,9 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   `EvalContext::secrets` reads values: the string leaves of every marked part of the states
   (`id` at the top left out, as `masked_strings` does), which replaces its `schema_marks` walk.
 - Conditionals evaluate both results, as hclsyntax does: an ordinary error in the result not
-  chosen is dropped (its type counts as dynamic), but an `Unsupported` or `InvalidReference`
-  error fails, since OpenTofu would have a value there whose type could change the result's.
+  chosen is dropped (its type counts as dynamic, as hcl's `DynamicVal` for a failed result),
+  and so is an `Unsupported` one, as before this step (where OpenTofu has a value there of
+  another type, the chosen result can convert differently); an `InvalidReference` fails.
   Neither result is dynamic where `unify` runs, so go-cty's `unifyAllAsDynamic` cannot apply
   there; it is applied by `cty::convert::unify_values`, which `Defaults::apply` uses.
 - `for` checks its condition once with unknown variables first, as hclsyntax does. A splat on

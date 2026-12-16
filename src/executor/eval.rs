@@ -788,12 +788,17 @@ fn conditional(
 ) -> Result<Value> {
     let t = eval_expr(true_val, ctx);
     let f = eval_expr(false_val, ctx);
-    // What oxid cannot evaluate, or an invalid reference, fails even in the result not
-    // chosen: OpenTofu evaluates both, and its type could change the result's.
-    if t.as_ref().is_err_and(is_uncatchable) {
+    // An invalid reference fails even in the result not chosen (OpenTofu rejects it before
+    // evaluating). One oxid cannot evaluate yet counts as dynamic there, as before typed
+    // evaluation: the chosen result is then not unified with it.
+    let invalid = |r: &Result<Value>| {
+        r.as_ref()
+            .is_err_and(|e| e.downcast_ref::<InvalidReference>().is_some())
+    };
+    if invalid(&t) {
         return t;
     }
-    if f.as_ref().is_err_and(is_uncatchable) {
+    if invalid(&f) {
         return f;
     }
     let ty_of = |r: &Result<Value>| r.as_ref().map_or(Type::Dynamic, Value::ty);
