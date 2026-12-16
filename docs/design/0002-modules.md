@@ -356,7 +356,8 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   `sensitive()` under `ignore_changes` plans a marks-only update OpenTofu does not), because the
   marks engine knows marks per resource and `for_each` key, not per instance; a replacement
   with `create_before_destroy` and `ignore_changes` stores the new value marked where
-  OpenTofu stores it plain. All mark more, never less.
+  OpenTofu stores it plain. All mark more, never less. For T4: `null_resource.fe[*].triggers` on a `for_each` resource gives
+  a list where OpenTofu reports "Unsupported attribute" (a splat over a map is the map).
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

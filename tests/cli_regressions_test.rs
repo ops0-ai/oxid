@@ -4489,6 +4489,108 @@ resource "null_resource" "c" {
     assert!(!t.contains("hunter2secretXYZ"), "secret shown:\n{t}");
 }
 
+/// A splat over a map whose keys are not known (built by `for`, with a computed key, or a
+/// `for_each` resource's instances) is the map as one element, as in OpenTofu: the next step is a
+/// key lookup into its values, which keeps their marks. A counted splat stays precise.
+#[test]
+fn splat_over_a_map_keeps_the_marks_of_its_values() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+resource "null_resource" "fe" {
+  for_each = toset(["k1"])
+  triggers = { v = var.pw }
+}
+resource "null_resource" "cn" {
+  count    = 2
+  triggers = { p = "plain", v = var.pw }
+}
+locals {
+  dm  = { for k, v in { foo = { s = var.pw } } : k => v }
+  lm  = { "${"foo"}" = { s = var.pw } }
+  sm  = { for k in ["foo"] : k => { s = sensitive("hunter2secretXYZ") } }
+  fes = null_resource.fe
+  ffe = { for k, r in null_resource.fe : k => r.triggers }
+  rm  = { for k, r in null_resource.fe : k => r }
+}
+"#;
+    const FORMS: [&str; 8] = [
+        "local.dm[*].foo.s",
+        "local.dm[*].foo",
+        "local.dm.*.foo.s",
+        "local.lm[*].foo",
+        "local.sm[*].foo.s",
+        "local.fes[*].k1.triggers.v",
+        "local.ffe[*].k1.v",
+        "local.rm[*].k1.triggers",
+    ];
+    const SECRET: &str = "hunter2secretXYZ";
+    let dir = project(BASE);
+    ok(oxid(dir.path(), &["init"]));
+    let write =
+        |extra: &str| std::fs::write(dir.path().join("main.tf"), format!("{BASE}{extra}")).unwrap();
+    for form in FORMS {
+        write(&format!("output \"x\" {{ value = {form} }}\n"));
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Output refers to sensitive values"),
+            "{form}:\n{t}"
+        );
+        assert!(!t.contains(SECRET), "{form}: secret shown:\n{t}");
+    }
+    // Precise for a counted splat: an unmarked attribute is not refused.
+    write("output \"x\" { value = null_resource.cn[*].triggers.p }\n");
+    ok(oxid(dir.path(), &["plan"]));
+
+    // Stored in resources: masked at plan and apply, and in state, query and export.
+    let resources: String = FORMS
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            format!(
+                "resource \"null_resource\" \"b{i}\" {{ triggers = {{ w = jsonencode({f}) }} }}\n"
+            )
+        })
+        .collect();
+    write(&resources);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(!plan.contains(SECRET), "secret shown:\n{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(!apply.contains(SECRET), "secret shown:\n{apply}");
+    ok(oxid(dir.path(), &["state", "export", "-out=x.tfstate"]));
+    let exported = std::fs::read_to_string(dir.path().join("x.tfstate")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    for i in 0..FORMS.len() {
+        let shown = ok(oxid(
+            dir.path(),
+            &["state", "show", &format!("null_resource.b{i}")],
+        ));
+        assert!(!shown.contains(SECRET), "b{i}: secret shown:\n{shown}");
+        let r = state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == format!("b{i}"))
+            .unwrap();
+        let marks = &r["instances"][0]["sensitive_attributes"];
+        assert!(
+            marks.to_string().contains("triggers"),
+            "b{i}: not marked in the export: {marks}"
+        );
+    }
+    let rows = ok(oxid(dir.path(), &["query", "SELECT * FROM resources"]));
+    assert!(!rows.contains(SECRET), "secret shown:\n{rows}");
+}
+
 /// `state export` writes every stored mark (a value `ignore_changes` kept has its marks only
 /// there), plus what the configuration marks.
 #[test]

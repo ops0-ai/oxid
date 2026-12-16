@@ -29,8 +29,11 @@ enum M {
     Obj(BTreeMap<String, M>),
     /// Elements by position (tuple or list).
     List(Vec<M>),
-    /// Every element (of a collection whose keys are not known).
+    /// Every element (of a list or tuple whose length is not known).
     Elems(Box<M>),
+    /// Every value (of a map or object whose keys are not known): one value, not a list, to a
+    /// splat, which makes it its only element.
+    Map(Box<M>),
 }
 
 impl M {
@@ -59,12 +62,19 @@ impl M {
         }
     }
 
+    fn map(m: M) -> M {
+        match m {
+            M::Clean => M::Clean,
+            m => M::Map(Box::new(m)),
+        }
+    }
+
     /// Any element.
     fn any(&self) -> M {
         match self {
             M::Obj(m) => m.values().fold(M::Clean, |a, b| a.join(b)),
             M::List(v) => v.iter().fold(M::Clean, |a, b| a.join(b)),
-            M::Elems(m) => (**m).clone(),
+            M::Elems(m) | M::Map(m) => (**m).clone(),
             m => m.clone(),
         }
     }
@@ -102,6 +112,9 @@ impl M {
             (M::List(a), M::List(b)) if a.len() == b.len() => {
                 M::List(a.iter().zip(b).map(|(a, b)| a.join(b)).collect())
             }
+            // A map stays a map (beside a list too, which a type error leaves: a map reads more
+            // marked through a splat, never less).
+            (M::Map(_), _) | (_, M::Map(_)) => M::map(self.any().join(&other.any())),
             (a, b) => M::elems(a.any().join(&b.any())),
         }
     }
@@ -514,9 +527,10 @@ impl<'a> Marks<'a> {
                     self.bound
                         .truncate(self.bound.len() - 1 - key_var.is_some() as usize);
                 }
-                match keyed {
-                    true => M::Whole,
-                    false => M::elems(result),
+                match (keyed, key_expr.is_some()) {
+                    (true, _) => M::Whole,
+                    (false, true) => M::map(result),
+                    (false, false) => M::elems(result),
                 }
             }
             Expression::Template(parts) => whole(
@@ -767,7 +781,7 @@ impl<'a> Marks<'a> {
                     insert_joined(&mut m, nfc(k), mv);
                 }
                 match dynamic {
-                    true => M::elems(M::obj(m).any()),
+                    true => M::map(M::obj(m).any()),
                     false => M::obj(m),
                 }
             }
@@ -839,9 +853,14 @@ impl<'a> Marks<'a> {
         if config.count.is_none() && config.for_each.is_none() {
             return steps(self.instance(base, None, with_schema), rest);
         }
-        // The instance key first; without one, the collection of instances.
+        // The instance key first; without one, the collection of instances (a map for
+        // `for_each`, a list for `count`).
+        let all = |m: M| match config.for_each.is_some() {
+            true => M::map(m),
+            false => M::elems(m),
+        };
         match rest.first().map(String::as_str) {
-            Some("[*]") | None => steps(M::elems(self.instance(base, None, with_schema)), rest),
+            Some("[*]") | None => steps(all(self.instance(base, None, with_schema)), rest),
             Some(p) if p.starts_with('[') => {
                 let key = crate::hcl::parser::parse_expression_str(&p[1..p.len() - 1])
                     .ok()
@@ -854,7 +873,7 @@ impl<'a> Marks<'a> {
                 };
                 steps(m, &rest[1..])
             }
-            Some(_) => steps(M::elems(self.instance(base, None, with_schema)), rest),
+            Some(_) => steps(all(self.instance(base, None, with_schema)), rest),
         }
     }
 }
@@ -891,11 +910,11 @@ fn at_path(steps: &[serde_json::Value]) -> M {
 }
 
 /// The marks of an element of a splat over a value marked `m`: any element of a list, or the
-/// value itself when it is not a list (a resource without `count`/`for_each`, an object),
+/// value itself when it is not a list (a resource without `count`/`for_each`, an object or map),
 /// which the splat makes the only element.
 fn splat_element(m: M) -> M {
     match m {
-        M::Obj(_) => m,
+        M::Obj(_) | M::Map(_) => m,
         m => m.any(),
     }
 }
