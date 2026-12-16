@@ -1,0 +1,232 @@
+//! Typed evaluation (design 0003, step 3): values keep their types, marks and precision
+//! through expressions, resource states and oxid's JSON.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use oxid::cty::json::{from_oxid_json, to_oxid_json};
+use oxid::cty::number::Number;
+use oxid::cty::{Marks, Type, Value};
+use oxid::executor::engine::{build_variable_defaults, EvalContext};
+use oxid::executor::eval::{eval, to_json};
+use oxid::hcl::parser::{parse_expression_str, parse_hcl};
+use serde_json::json;
+
+#[path = "common/states.rs"]
+mod states;
+
+fn ws(src: &str) -> oxid::config::types::WorkspaceConfig {
+    parse_hcl(src, Path::new("main.tf")).unwrap()
+}
+
+fn eval_in(ctx: &EvalContext, src: &str) -> anyhow::Result<Value> {
+    eval(&parse_expression_str(src)?, ctx)
+}
+
+fn s(x: &str) -> Value {
+    Value::string(x)
+}
+
+/// A schema with a dynamic attribute `input`, a sensitive string `secret` and a `tags` map.
+fn schema() -> serde_json::Value {
+    json!({"block": {"attributes": [
+        {"name": "id", "type": "string", "computed": true},
+        {"name": "input", "type": "dynamic", "optional": true},
+        {"name": "secret", "type": "string", "optional": true, "sensitive": true},
+        {"name": "tags", "type": ["map", "string"], "optional": true},
+        {"name": "names", "type": ["set", "string"], "optional": true},
+    ]}})
+}
+
+#[test]
+fn values_keep_their_types_through_expressions() {
+    let w = ws(r#"
+variable "ss" {
+  type    = set(string)
+  default = ["b", "a", "b"]
+}
+variable "ln" {
+  type    = list(number)
+  default = [1, "2"]
+}
+"#);
+    let vars = build_variable_defaults(&w).unwrap();
+    assert_eq!(vars["ss"].ty(), Type::set(Type::String));
+    let ctx = EvalContext::for_workspace(&w, vars, Arc::default());
+    let ev = |src: &str| eval_in(&ctx, src).unwrap();
+    // A set is no list: `for` binds elements, and it is not equal to a tuple.
+    assert_eq!(
+        ev("[for k, v in var.ss : k]"),
+        Value::tuple(vec![s("a"), s("b")])
+    );
+    assert_eq!(ev(r#"var.ss == ["a", "b"]"#), Value::Bool(false));
+    assert_eq!(ev(r#"var.ss == toset(["a", "b"])"#), Value::Bool(true));
+    assert!(eval_in(&ctx, "var.ss[0]").is_err());
+    // Conditional arms unify (a literal null takes the other arm's type).
+    assert_eq!(ev(r#"true ? 1 : "a""#), s("1"));
+    assert_eq!(ev("true ? var.ln : null").ty(), Type::list(Type::Number));
+    assert_eq!(
+        ev("false ? var.ln : null"),
+        Value::null(Type::list(Type::Number))
+    );
+    // An ordinary error in the arm not taken is no error, as in OpenTofu.
+    assert_eq!(ev(r#"true ? "x" : var.ln[5]"#), s("x"));
+    // `count.index` and `length()` are 64-bit, literals 512: their quotient is 512-bit.
+    assert_eq!(
+        ev(r#"tostring(length(["a", "b"]) / 3)"#),
+        ev(r#"tostring(2 / 3)"#)
+    );
+    assert_eq!(
+        ev(r#"ceil(length(["a", "b"]) / 3)"#),
+        Value::Number(Number::int(1))
+    );
+}
+
+#[test]
+fn marks_travel_on_values() {
+    let w = ws(r#"
+variable "s" {
+  default   = "secret"
+  sensitive = true
+}
+"#);
+    let vars = build_variable_defaults(&w).unwrap();
+    assert_eq!(vars["s"].marks(), Marks::SENSITIVE);
+    let ctx = EvalContext::for_workspace(&w, vars, Arc::default());
+    let ev = |src: &str| eval_in(&ctx, src).unwrap();
+    // Path-precise in a tuple; the adapter marks a function's result whole.
+    let t = ev(r#"["pub", var.s]"#);
+    assert!(t.marks().is_empty() && t.has_marks());
+    assert_eq!(ev(r#"["pub", var.s][0]"#).marks(), Marks::NONE);
+    assert_eq!(ev("upper(var.s)").marks(), Marks::SENSITIVE);
+    assert_eq!(ev(r#"sensitive("x")"#).marks(), Marks::SENSITIVE);
+    assert_eq!(ev("nonsensitive(var.s)").marks(), Marks::NONE);
+    // A set takes its elements' marks.
+    assert_eq!(ev("toset([var.s])").marks(), Marks::SENSITIVE);
+}
+
+#[test]
+fn resource_states_are_typed_and_marked() {
+    let w = ws(r#"
+resource "x_thing" "a" {}
+resource "x_thing" "fe" {
+  for_each = toset(["k"])
+}
+"#);
+    let schema = schema();
+    let a = states::state(
+        &json!({"id": "i-1", "input": {"value": ["p"], "type": ["list", "string"]},
+                "secret": "pw", "tags": {"t": "v"}, "names": ["n"]}),
+        Some(&schema),
+        &[r#"tags["t"]"#],
+    );
+    assert_eq!(a.get_attr("input").unwrap().ty(), Type::list(Type::String));
+    assert_eq!(a.get_attr("secret").unwrap().marks(), Marks::SENSITIVE);
+    assert_eq!(a.get_attr("id").unwrap().marks(), Marks::NONE);
+    let tags = a.get_attr("tags").unwrap();
+    assert_eq!(tags.ty(), Type::map(Type::String));
+    assert_eq!(tags.index(&s("t")).unwrap().marks(), Marks::SENSITIVE);
+    let fe = states::state(&json!({"id": "i-2"}), Some(&schema), &[]);
+    let vars = build_variable_defaults(&w).unwrap();
+    let (graph, _) =
+        oxid::dag::resource_graph::build_resource_dag(&w, &HashMap::new(), &vars).unwrap();
+    let st = states::states([("x_thing.a", a), (r#"x_thing.fe["k"]"#, fe)]);
+    let scope = oxid::executor::engine::EvalScope::from_workspace(&w).with_graph(&graph);
+    let ctx = EvalContext::for_workspace(&w, vars, st).with_scope(Arc::new(scope));
+    let ev = |src: &str| eval_in(&ctx, src);
+    // The set stays a set, so it can be a `for_each`.
+    assert_eq!(ev("x_thing.a.names").unwrap().ty(), Type::set(Type::String));
+    // A `for_each` resource is an object of instances: a splat over it is one element.
+    assert!(ev("x_thing.fe[*].id").is_err());
+    assert_eq!(ev(r#"x_thing.fe["k"].id"#).unwrap(), s("i-2"));
+}
+
+#[test]
+fn dynamic_values_keep_their_types_in_oxids_json() {
+    let ty = Type::object([("input".to_string(), Type::Dynamic)].into_iter().collect());
+    let obj = |v: Value| Value::object([("input".to_string(), v)].into_iter().collect());
+    let big = Value::Number(
+        Number::parse("1")
+            .unwrap()
+            .div(&Number::parse("3").unwrap())
+            .unwrap(),
+    );
+    let ambiguous = Value::object(
+        [
+            ("value".to_string(), s("x")),
+            ("type".to_string(), s("string")),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    for v in [
+        Value::list(Type::String, vec![s("a")]).unwrap(),
+        Value::map(
+            Type::Number,
+            [("k".to_string(), big.clone())].into_iter().collect(),
+        )
+        .unwrap(),
+        Value::set(Type::String, vec![s("a")]).unwrap(),
+        Value::null(Type::list(Type::String)),
+        Value::unknown(Type::map(Type::String)),
+        big,
+        ambiguous,
+        Value::tuple(vec![s("plain")]),
+    ] {
+        let (j, _) = to_oxid_json(&obj(v.clone()), &ty).unwrap();
+        assert_eq!(from_oxid_json(&j, &ty).unwrap(), obj(v.clone()), "{j}");
+    }
+    // Values whose JSON is their type stay plain.
+    let (j, _) = to_oxid_json(&obj(Value::tuple(vec![s("plain")])), &ty).unwrap();
+    assert_eq!(j, json!({"input": ["plain"]}));
+    // A row an earlier version stored with a `[type, value]` pair keeps its type.
+    use base64::Engine;
+    let pair = base64::engine::general_purpose::STANDARD.encode(r#"["list","string"]"#);
+    let mut row = json!({"input": [pair, ["a"]]});
+    oxid::provider::protocol::current_stored_state(&mut row, &ty);
+    let v = from_oxid_json(&row, &ty).unwrap();
+    assert_eq!(v.get_attr("input").unwrap().ty(), Type::list(Type::String));
+}
+
+#[test]
+fn unify_to_dynamic_makes_values_unknown() {
+    let list = Value::list(Type::String, vec![s("a")]).unwrap();
+    let (ty, vs) = oxid::cty::convert::unify_values(&[list, Value::null(Type::Dynamic)]).unwrap();
+    assert_eq!(ty, Type::Dynamic);
+    assert!(vs.iter().all(|v| *v == Value::unknown(Type::Dynamic)));
+    // Primitives beside a dynamic type keep their values.
+    let (ty, vs) = oxid::cty::convert::unify_values(&[s("a"), Value::null(Type::Dynamic)]).unwrap();
+    assert_eq!(ty, Type::String);
+    assert_eq!(vs[0], s("a"));
+}
+
+/// Values nested to the decoders' limit go through the evaluator (decoding, equality,
+/// conversion, sets, `for` and oxid's JSON) on a 2 MiB thread in a debug build; one level
+/// more is refused.
+#[test]
+fn nesting_limit_is_safe_under_the_evaluator() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let nested = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+            let ctx = EvalContext::plan_only(HashMap::new());
+            let deep = format!("jsondecode({:?})", nested(100));
+            for src in [
+                format!("{deep} == {deep}"),
+                format!("tolist({deep})"),
+                format!("toset([{deep}])"),
+                format!("[for v in {deep} : v]"),
+                format!("true ? {deep} : null"),
+                format!("jsonencode({deep})"),
+            ] {
+                let v = eval_in(&ctx, &src).unwrap();
+                to_json(&v).unwrap();
+            }
+            let too_deep = format!("jsondecode({:?})", nested(101));
+            assert!(eval_in(&ctx, &too_deep).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

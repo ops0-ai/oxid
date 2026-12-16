@@ -1278,10 +1278,14 @@ fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Resul
         h.update((data.len() as u64).to_le_bytes());
         h.update(&data);
     }
-    let vars: std::collections::BTreeMap<_, _> =
-        executor::engine::build_variable_defaults(workspace)?
-            .into_iter()
-            .collect();
+    // Each value in cty's JSON with its type, so a value of another type changes the digest.
+    let vars = executor::engine::build_variable_defaults(workspace)?
+        .into_iter()
+        .map(|(k, v)| {
+            let json = crate::cty::json::encode(&v.unmark_deep().0, &crate::cty::Type::Dynamic)?;
+            Ok((k, json))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     h.update(serde_json::to_vec(&vars)?);
     Ok(hex::encode(h.finalize()))
 }
@@ -1999,7 +2003,8 @@ async fn store_outputs(
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
-    let resource_states: Arc<dashmap::DashMap<String, serde_json::Value>> =
+    // Typed by their JSON (no schemas here), and marked as stored.
+    let resource_states: Arc<dashmap::DashMap<String, crate::cty::Value>> =
         Arc::new(dashmap::DashMap::new());
     let resources = backend
         .list_resources(
@@ -2009,11 +2014,14 @@ async fn store_outputs(
         .await?;
     for r in &resources {
         if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
-            resource_states.insert(r.address.clone(), attrs);
+            let marks = r.sensitive_attrs.iter().map(String::as_str);
+            let state = executor::eval::typed_state(&attrs, None, marks);
+            resource_states.insert(r.address.clone(), state);
         }
     }
     for (address, state) in data_states {
-        resource_states.insert(address.clone(), state.clone());
+        let state = executor::eval::typed_state(state, None, std::iter::empty());
+        resource_states.insert(address.clone(), state);
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
@@ -4675,7 +4683,13 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                 Default::default(),
             );
             let val = executor::engine::eval_expression(count_expr, &ctx)?;
-            if let Some(n) = dag::resource_graph::count_number(&val).and_then(|n| n.as_u64()) {
+            // As `count` converts: a numeric string too.
+            let n = match &val {
+                serde_json::Value::Number(n) => n.as_u64(),
+                serde_json::Value::String(s) => s.parse().ok(),
+                _ => None,
+            };
+            if let Some(n) = n {
                 for i in 0..n as usize {
                     config_addresses.insert(format!("{}[{}]", base, i));
                 }

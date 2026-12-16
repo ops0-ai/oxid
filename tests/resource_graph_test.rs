@@ -286,7 +286,7 @@ fn duplicate_instance_address_is_rejected() {
 
 /// P1-13: `try()` has the type of its first argument that evaluates, as in Terraform: a list
 /// there is refused even when a later argument is a set, and a set there is accepted. A
-/// conditional or `coalesce` with a set branch still unifies to a set.
+/// conditional or `coalesce` of a list and a set unifies to a list, as in OpenTofu.
 #[test]
 fn for_each_try_is_judged_by_its_first_successful_argument() {
     let build = |for_each: &str| {
@@ -308,6 +308,8 @@ fn for_each_try_is_judged_by_its_first_successful_argument() {
     // The first argument fails: the set in the second is used.
     assert_eq!(build("try(var.l[5], toset([\"b\"]))").unwrap(), 1);
     assert!(build("try(var.l[5], var.l)").is_err());
-    assert_eq!(build("coalesce(var.l, toset([\"b\"]))").unwrap(), 1);
-    assert_eq!(build("true ? var.l : toset([])").unwrap(), 1);
+    // `coalesce` unifies a list and a set to a list (`tofu console`: `list(string)`).
+    assert!(build("coalesce(var.l, toset([\"b\"]))").is_err());
+    // So does a conditional (`tofu console`: `list(string)`).
+    assert!(build("true ? var.l : toset([])").is_err());
 }

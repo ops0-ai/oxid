@@ -11,9 +11,13 @@ use oxid::executor::engine::{
     apply_ignore_changes, attributes_to_json, build_variable_defaults, check_prevent_destroy,
     determine_action, eval_expression, validate_locals, EvalContext, EvalScope, ResourceAction,
 };
+use oxid::executor::eval::to_json;
 use oxid::executor::unknown::{contains_unknown, is_unknown, unknown, UNKNOWN_SENTINEL};
 use oxid::hcl::parser::parse_hcl;
 use serde_json::{json, Value};
+
+#[path = "common/states.rs"]
+mod states;
 
 fn parse(src: &str) -> anyhow::Result<WorkspaceConfig> {
     parse_hcl(src, Path::new("test.tf"))
@@ -22,7 +26,7 @@ fn parse(src: &str) -> anyhow::Result<WorkspaceConfig> {
 fn ctx(ws: &WorkspaceConfig, states: &[(&str, Value)]) -> EvalContext {
     let map = DashMap::new();
     for (k, v) in states {
-        map.insert(k.to_string(), v.clone());
+        map.insert(k.to_string(), states::state(v, None, &[]));
     }
     EvalContext::for_workspace(ws, build_variable_defaults(ws).unwrap(), Arc::new(map))
 }
@@ -180,9 +184,8 @@ fn operators_evaluate_or_error() {
 
     for (src, needle) in [
         (r#"v = "a" * 2"#, "a number is required"),
-        (r#"v = true + 1"#, "a number is required"),
+        (r#"v = true + 1"#, "number required, but have bool"),
         (r#"v = 1 && true"#, "a bool is required"),
-        (r#"v = 1 / 0"#, "infinite number"),
         (r#"v = [1][3]"#, "out of range"),
         (r#"v = "x${null}""#, "null value in a string template"),
     ] {
@@ -225,8 +228,7 @@ fn list_functions_and_big_integers_match_opentofu() {
 }
 
 /// Exact as in OpenTofu 1.11.5: negation, numeric strings in comparisons and `%d`, and `1e23`
-/// keeps its digits. A whole result past u64 whose digits an f64 does not keep
-/// (`18446744073709551615 + 1`) is refused as unsupported.
+/// keeps its digits, as does a whole result past u64 (`18446744073709551615 + 1`).
 #[test]
 fn big_integers_stay_exact_as_in_opentofu() {
     let ws = parse(
@@ -248,9 +250,16 @@ fn big_integers_stay_exact_as_in_opentofu() {
     assert_eq!(v["cmp2"], json!(true));
     assert_eq!(v["fmt"], json!("9223372036854775807"));
     assert_eq!(v["fmt3"], json!("100000000000000000000000"));
-    let ws = parse(r#"resource "a_b" "x" { v = "n${18446744073709551615 + 1}" }"#).unwrap();
-    let e = eval_attrs(&ws, &[]).unwrap_err();
-    assert!(oxid::executor::eval::is_uncatchable(&e), "{e:#}");
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  v   = "n${18446744073709551615 + 1}"
+  inf = tostring(1 / 0)
+}"#,
+    )
+    .unwrap();
+    let w = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(w["v"], json!("n18446744073709551616"));
+    assert_eq!(w["inf"], json!("+Inf"));
     assert_eq!(v["e23"], json!("n100000000000000000000000"));
 }
 
@@ -617,7 +626,7 @@ fn tf_json_variable_default_is_literal() {
     .unwrap();
     let c = ctx(&ws, &[]);
     assert_eq!(
-        c.var_defaults["v"],
+        to_json(&c.var_values["v"]).unwrap(),
         json!({"$${x}": "a", "k${1+1}": "b", "plain": "$${y}"})
     );
 }
@@ -1045,8 +1054,15 @@ fn try_and_can_do_not_hide_configuration_mistakes() {
     }
 }
 
+/// Variable values as oxid's JSON.
 fn var_values(src: &str) -> anyhow::Result<HashMap<String, Value>> {
-    build_variable_defaults(&parse(src)?)
+    json_vars(build_variable_defaults(&parse(src)?)?)
+}
+
+fn json_vars(vars: HashMap<String, oxid::cty::Value>) -> anyhow::Result<HashMap<String, Value>> {
+    vars.iter()
+        .map(|(k, v)| Ok((k.clone(), to_json(v)?)))
+        .collect()
 }
 
 #[test]
@@ -1108,9 +1124,9 @@ variable "unset" {
 
     for (ty, value, needle) in [
         ("number", "\"abc\"", "a number is required"),
-        ("bool", "1", "a bool is required"),
-        ("string", "[1]", "a string is required"),
-        ("list(string)", "{ a = 1 }", "a list is required"),
+        ("bool", "1", "bool required, but have number"),
+        ("string", "[1]", "string required, but have tuple"),
+        ("list(string)", "{ a = 1 }", "list of string required"),
         (
             "map(number)",
             "{ a = \"x\" }",
@@ -1119,18 +1135,14 @@ variable "unset" {
         (
             "object({ name = string })",
             "{ other = 1 }",
-            "name: attribute is required",
+            "attribute \"name\" is required",
         ),
         (
             "list(object({ port = number }))",
             "[{ port = \"x\" }]",
             "[0].port: a number is required",
         ),
-        (
-            "tuple([string])",
-            "[\"a\", \"b\"]",
-            "a tuple of 1 elements is required",
-        ),
+        ("tuple([string])", "[\"a\", \"b\"]", "tuple required"),
     ] {
         let e = err_of(var_values(&format!(
             "variable \"v\" {{\n  type    = {ty}\n  default = {value}\n}}\n"
@@ -1378,7 +1390,10 @@ fn nullable_false_null_value_takes_the_default() {
     .unwrap();
     std::fs::write(dir.path().join("terraform.tfvars"), "v = null\n").unwrap();
     let ws = oxid::hcl::parse_directory(dir.path()).unwrap();
-    assert_eq!(build_variable_defaults(&ws).unwrap()["v"], json!("d"));
+    assert_eq!(
+        json_vars(build_variable_defaults(&ws).unwrap()).unwrap()["v"],
+        json!("d")
+    );
 
     std::fs::write(
         dir.path().join("main.tf"),

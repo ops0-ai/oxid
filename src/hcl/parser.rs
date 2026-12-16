@@ -1196,7 +1196,7 @@ fn number_to_value(n: &hcl::Number) -> Result<Value> {
 fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expression> {
     use hcl::expr::TraversalOperator as Op;
     let mut rest = traversal.operators.as_slice();
-    let mut current = match &traversal.expr {
+    let current = match &traversal.expr {
         hcl::Expression::Variable(var) => {
             let mut parts = vec![var.to_string()];
             // After `.*` (an attribute-only splat) only attribute steps (and legacy `.0`
@@ -1221,7 +1221,20 @@ fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expressio
         }
         other => hcl_expr_to_expression(other)?,
     };
-    for operator in rest {
+    apply_operators(current, rest)
+}
+
+/// `operators` applied to `current`. A splat (`[*]`, or `.*` with the attribute steps after
+/// it) is an [`Expression::Splat`] whose `each` applies the steps it covers to the element,
+/// bound to [`crate::executor::eval::SPLAT_ITEM`].
+fn apply_operators(
+    mut current: Expression,
+    operators: &[hcl::expr::TraversalOperator],
+) -> Result<Expression> {
+    use hcl::expr::TraversalOperator as Op;
+    let mut i = 0;
+    while let Some(operator) = operators.get(i) {
+        i += 1;
         current = match operator {
             Op::GetAttr(ident) => Expression::GetAttr {
                 object: Box::new(current),
@@ -1235,10 +1248,22 @@ fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expressio
                 collection: Box::new(current),
                 key: Box::new(Expression::Literal(Value::Int(*n as i128))),
             },
-            Op::AttrSplat | Op::FullSplat => bail!(
-                "splat on a non-reference expression is not supported yet: `{}`",
-                hcl::Expression::Traversal(Box::new(traversal.clone()))
-            ),
+            Op::AttrSplat | Op::FullSplat => {
+                let attr_only = matches!(operator, Op::AttrSplat);
+                let start = i;
+                while operators
+                    .get(i)
+                    .is_some_and(|o| !attr_only || matches!(o, Op::GetAttr(_) | Op::LegacyIndex(_)))
+                {
+                    i += 1;
+                }
+                let item =
+                    Expression::Reference(vec![crate::executor::eval::SPLAT_ITEM.to_string()]);
+                Expression::Splat {
+                    source: Box::new(current),
+                    each: Box::new(apply_operators(item, &operators[start..i])?),
+                }
+            }
         };
     }
     Ok(current)

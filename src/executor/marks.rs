@@ -168,7 +168,7 @@ pub struct Marks<'a> {
     sensitive_vars: HashSet<&'a str>,
     configs: HashMap<String, &'a ResourceConfig>,
     schema: HashMap<String, Vec<String>>,
-    vars: &'a HashMap<String, serde_json::Value>,
+    vars: &'a HashMap<String, crate::cty::Value>,
     /// Instance marks by base address and instance key (`None`: any instance).
     memo: HashMap<(String, Option<String>), M>,
     locals: HashMap<String, M>,
@@ -186,7 +186,7 @@ impl<'a> Marks<'a> {
     pub fn new(
         workspace: &'a WorkspaceConfig,
         schema: HashMap<String, Vec<String>>,
-        vars: &'a HashMap<String, serde_json::Value>,
+        vars: &'a HashMap<String, crate::cty::Value>,
         empty: &HashSet<String>,
     ) -> Self {
         let resources = workspace
@@ -788,7 +788,14 @@ impl<'a> Marks<'a> {
             Expression::Reference(p)
                 if p.len() == 2 && p[0] == "var" && !self.bound.iter().any(|(n, _)| n == "var") =>
             {
-                self.vars.get(&p[1]).is_some_and(|v| !v.is_array())
+                self.vars.get(&p[1]).is_some_and(|v| {
+                    !matches!(
+                        v.unmarked(),
+                        crate::cty::Value::List(..)
+                            | crate::cty::Value::Set(..)
+                            | crate::cty::Value::Tuple(_)
+                    )
+                })
             }
             e => self.local(e, |s, e| s.single(e)).unwrap_or(false),
         }

@@ -5781,7 +5781,7 @@ fn for_each_over_a_list_is_refused() {
         (
             "variable \"l\" {\n  type    = list(string)\n  default = [\"p\"]\n}",
             "var.l",
-            "list(string)",
+            "list of string",
         ),
     ] {
         let dir = project(&format!(

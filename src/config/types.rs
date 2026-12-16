@@ -671,9 +671,31 @@ pub struct Hooks {
 
 // ─── Resource address helpers ───────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub enum ResourceIndex {
     Count(usize),
-    /// ForEach(key, value_json) — key is the map key, value_json is the serialized value.
-    ForEach(String, String),
+    /// ForEach(key, value): the map key or set element, and `each.value` (marks included).
+    /// Compared and hashed by key.
+    ForEach(String, std::sync::Arc<crate::cty::Value>),
+}
+
+impl PartialEq for ResourceIndex {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ResourceIndex::Count(a), ResourceIndex::Count(b)) => a == b,
+            (ResourceIndex::ForEach(a, _), ResourceIndex::ForEach(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ResourceIndex {}
+
+impl std::hash::Hash for ResourceIndex {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            ResourceIndex::Count(i) => (0u8, i).hash(state),
+            ResourceIndex::ForEach(k, _) => (1u8, k).hash(state),
+        }
+    }
 }

@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod eval;
+mod funcspec;
 pub mod functions;
 pub mod journal;
 mod libyaml;

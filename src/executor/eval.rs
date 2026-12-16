@@ -1,10 +1,13 @@
-//! Fail-closed expression evaluation.
+//! Fail-closed expression evaluation on typed values (`crate::cty::Value`), as hclsyntax
+//! evaluates (docs/design/0003-typed-values.md, section 5).
 //!
 //! Every construct either evaluates to a value or returns an error; nothing silently
-//! becomes `null`. Values that cannot be known until apply evaluate to the unknown
-//! sentinel (see `unknown.rs`) and propagate through operators, functions and templates.
+//! becomes `null`. Values that cannot be known until apply are unknowns of their type and
+//! propagate through operators, functions and templates. Callers that still hold JSON use
+//! [`eval_expression`], which writes the value as oxid's JSON (unknowns as the sentinel of
+//! `unknown.rs`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -33,15 +36,13 @@ pub fn is_uncatchable(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Unsupported>().is_some() || e.downcast_ref::<InvalidReference>().is_some()
 }
 
-use super::unknown::{contains_unknown, is_unknown, unknown};
 use crate::config::types::{
-    BinOp, Expression, ResourceIndex, TemplatePart, UnaryOp, Value, WorkspaceConfig,
+    BinOp, Expression, ResourceIndex, TemplatePart, UnaryOp, Value as Lit, WorkspaceConfig,
 };
 pub(crate) use crate::cty::convert::{ty_of, unify_elements, unify_json as unify, unify_types, Ty};
 pub use crate::cty::number::number_string;
-use crate::cty::number::parse_number;
 pub(crate) use crate::cty::set::values_equal;
-use crate::cty::typeexpr::parse_type;
+use crate::cty::{convert, Marks, Number, Path, Step, Type, Value};
 
 /// Names declared in the configuration. Used to tell "declared but not known yet"
 /// (unknown) apart from "does not exist" (error).
@@ -75,10 +76,20 @@ pub struct EvalScope {
     /// `for_each` / `count` value holds a mark. Errors from expressions reading them are hidden.
     pub marked: HashSet<String>,
     /// Marked attributes of resources and data sources, by base address (schema-sensitive ones
-    /// and those made from something sensitive, as `Marks::of` gives them): their values
-    /// in the states errors are evaluated against are secrets too (objects created or read
-    /// during the run are not in the stored secrets the scope is made with).
+    /// and those made from something sensitive, as `Marks::of` gives them).
     pub schema_marks: HashMap<String, Vec<String>>,
+    /// The type each resource's and data source's state has (its schema's implied type) and
+    /// the saved marks its schema gives every state, by base address; see [`StateType`].
+    pub types: HashMap<String, StateType>,
+}
+
+/// What the provider schema says about every state of a resource or data source.
+#[derive(Debug, Clone)]
+pub struct StateType {
+    /// The schema's implied type.
+    pub ty: Type,
+    /// The schema's sensitive attributes, as saved marks (`attr`, `block["key"]`).
+    pub sensitive: Vec<String>,
 }
 
 impl EvalScope {
@@ -118,6 +129,7 @@ impl EvalScope {
             secrets: Vec::new(),
             schema_marks: HashMap::new(),
             marked: configured_marks(workspace, HashMap::new()).0,
+            types: HashMap::new(),
         }
     }
 
@@ -141,6 +153,48 @@ impl EvalScope {
         self.marked = marked;
         self.schema_marks = paths;
         self
+    }
+
+    /// See [`EvalScope::types`].
+    pub fn with_types(mut self, types: HashMap<String, StateType>) -> Self {
+        self.types = types;
+        self
+    }
+
+    /// The state of the instance `address` as a typed value, as references read it (design
+    /// 0003, 6.3 and 7.1): `state` (oxid's JSON) read with its schema's type, marked where the
+    /// schema marks every state and at `marks` (saved marks: those stored with a row, or those
+    /// the configuration gives a planned or new state). Without a schema the JSON's own type is
+    /// used, as before.
+    pub fn state_value(&self, address: &str, state: &Json, marks: &[String]) -> Value {
+        let base = base_address(address);
+        let ty = self.types.get(base);
+        let schema = ty.map(|t| t.sensitive.as_slice()).unwrap_or_default();
+        typed_state(
+            state,
+            ty.map(|t| &t.ty),
+            schema.iter().chain(marks).map(String::as_str),
+        )
+    }
+
+    /// What a reference reads for an instance not planned yet, or a data source read only at
+    /// apply: an object of the schema's type with every attribute unknown (as OpenTofu's
+    /// planned data objects), marked as the schema marks every state; an unknown of dynamic
+    /// type without a schema.
+    fn unplanned(&self, base: &str) -> Value {
+        let Some(StateType {
+            ty: Type::Object(o),
+            sensitive,
+        }) = self.types.get(base)
+        else {
+            return Value::unknown(Type::Dynamic);
+        };
+        let attrs = o
+            .attrs
+            .iter()
+            .map(|(k, t)| (k.clone(), Value::unknown(t.clone())))
+            .collect();
+        mark_saved(Value::object(attrs), sensitive.iter().map(String::as_str))
     }
 
     /// Record that the `count` / `for_each` resources `bases` have no instances.
@@ -190,6 +244,63 @@ impl EvalScope {
     }
 }
 
+/// The resource or data source an instance address belongs to (`aws_x.y` of `aws_x.y["k"]`).
+fn base_address(address: &str) -> &str {
+    address.split('[').next().unwrap_or(address)
+}
+
+/// `state` (oxid's JSON) as a value of `ty` (its JSON's own type without one, or when it does
+/// not conform: a state written by an older provider), marked at the saved marks `marks`.
+pub fn typed_state<'a>(
+    state: &Json,
+    ty: Option<&Type>,
+    marks: impl Iterator<Item = &'a str>,
+) -> Value {
+    let v = ty
+        .and_then(|t| crate::cty::json::from_oxid_json(state, t).ok())
+        .or_else(|| crate::cty::json::from_oxid_json(state, &Type::Dynamic).ok())
+        .unwrap_or_else(|| Value::unknown(Type::Dynamic));
+    mark_saved(v, marks)
+}
+
+/// `v` marked sensitive at each saved mark (`attr["key"][0]`): at its path, or its whole
+/// top-level attribute where the path does not lead to a part of `v` (as `marked_value` reads
+/// a saved mark). A path into a set marks the set.
+pub fn mark_saved<'a>(v: Value, marks: impl Iterator<Item = &'a str>) -> Value {
+    let mut paths = Vec::new();
+    for mark in marks {
+        let path = Path::from_mark_text(mark);
+        let path = match resolves(&v, &path.0) {
+            true => path,
+            false => Path(path.0.into_iter().take(1).collect()),
+        };
+        if resolves(&v, &path.0) {
+            paths.push((path, Marks::SENSITIVE));
+        }
+    }
+    match paths.is_empty() {
+        true => v,
+        false => v.mark_paths(&paths),
+    }
+}
+
+/// Whether `steps` lead to a part of `v` (into a set: the set).
+fn resolves(v: &Value, steps: &[Step]) -> bool {
+    let Some((step, rest)) = steps.split_first() else {
+        return true;
+    };
+    match (v.unmarked(), step) {
+        (Value::Set(..), _) => true,
+        (Value::Object(m) | Value::Map(_, m), Step::Attr(k) | Step::Key(k)) => {
+            m.get(k).is_some_and(|x| resolves(x, rest))
+        }
+        (Value::List(_, items) | Value::Tuple(items), Step::Index(i)) => {
+            items.get(*i as usize).is_some_and(|x| resolves(x, rest))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn instance_address(base: &str, key: &Json) -> Result<String> {
     Ok(match key {
         Json::Number(n) if n.as_u64().is_some() => format!("{}[{}]", base, n),
@@ -201,36 +312,41 @@ pub(crate) fn instance_address(base: &str, key: &Json) -> Result<String> {
 /// Evaluation context for resolving expressions.
 #[derive(Clone)]
 pub struct EvalContext {
-    pub var_defaults: HashMap<String, Json>,
-    /// Resource states keyed by address (e.g. "aws_s3_bucket.public_scripts").
-    /// During plan these are prior/planned states (planned ones may contain unknowns);
-    /// during apply they are filled as resources complete.
-    pub resource_states: Arc<DashMap<String, Json>>,
+    /// Input variable values, converted to their types and marked when sensitive.
+    pub var_values: HashMap<String, Value>,
+    /// Resource states keyed by address (e.g. "aws_s3_bucket.public_scripts"), typed and
+    /// marked (see [`EvalScope::state_value`]). During plan these are prior/planned states
+    /// (planned ones may hold unknowns); during apply they are filled as resources complete.
+    pub resource_states: Arc<DashMap<String, Value>>,
     /// Current count index for resources with `count` (e.g. count.index = 3).
     pub count_index: Option<usize>,
     /// Current for_each key (e.g. each.key = "us-east-1a").
     pub each_key: Option<String>,
     /// Current for_each value.
-    pub each_value: Option<Json>,
+    pub each_value: Option<Value>,
     pub scope: Arc<EvalScope>,
-    /// Variables bound by `for` expressions.
-    bindings: HashMap<String, Json>,
+    /// Variables bound by `for` expressions and splats.
+    bindings: HashMap<String, Value>,
     /// Locals currently being evaluated (cycle detection).
     local_stack: Vec<String>,
 }
 
+/// The name a splat on an expression binds each element to (see the parser's
+/// `traversal_to_expression`); HCL cannot spell it.
+pub const SPLAT_ITEM: &str = "\u{0}splat";
+
 impl EvalContext {
     /// Context with only variable values; nothing else is declared.
-    pub fn plan_only(var_defaults: HashMap<String, Json>) -> Self {
-        Self::with_states(var_defaults, Arc::new(DashMap::new()))
+    pub fn plan_only(var_values: HashMap<String, Value>) -> Self {
+        Self::with_states(var_values, Arc::new(DashMap::new()))
     }
 
     pub fn with_states(
-        var_defaults: HashMap<String, Json>,
-        resource_states: Arc<DashMap<String, Json>>,
+        var_values: HashMap<String, Value>,
+        resource_states: Arc<DashMap<String, Value>>,
     ) -> Self {
         Self {
-            var_defaults,
+            var_values,
             resource_states,
             count_index: None,
             each_key: None,
@@ -244,27 +360,30 @@ impl EvalContext {
     /// Context for a workspace: declarations and locals come from the config.
     pub fn for_workspace(
         workspace: &WorkspaceConfig,
-        var_defaults: HashMap<String, Json>,
-        resource_states: Arc<DashMap<String, Json>>,
+        var_values: HashMap<String, Value>,
+        resource_states: Arc<DashMap<String, Value>>,
     ) -> Self {
-        Self::with_states(var_defaults, resource_states)
+        Self::with_states(var_values, resource_states)
             .with_scope(Arc::new(EvalScope::from_workspace(workspace)))
     }
 
-    /// The values errors must not show: sensitive variables' and the scope's secrets.
+    /// The values errors must not show: sensitive variables', the scope's secrets, and those
+    /// of the marked parts of every state (but a state's `id`, see `masked_strings`).
     pub fn secrets(&self) -> Vec<String> {
         let mut out = self.scope.secrets.clone();
         for name in &self.scope.sensitive_vars {
-            if let Some(v) = self.var_defaults.get(name) {
-                string_leaves(v, &mut out);
+            if let Some(v) = self.var_values.get(name) {
+                value_string_leaves(v, &mut out);
             }
         }
-        if !self.scope.schema_marks.is_empty() {
-            for entry in self.resource_states.iter() {
-                let base = entry.key().split('[').next().unwrap_or_default();
-                if let Some(keys) = self.scope.schema_marks.get(base) {
-                    super::engine::masked_strings(keys, entry.value(), &mut out);
-                }
+        for entry in self.resource_states.iter() {
+            let whole = !entry.value().marks().is_empty();
+            match entry.value().unmarked() {
+                Value::Object(attrs) => attrs
+                    .iter()
+                    .filter(|(k, _)| *k != "id")
+                    .for_each(|(_, v)| marked_strings(v, whole, &mut out)),
+                v => marked_strings(v, whole, &mut out),
             }
         }
         out
@@ -281,12 +400,26 @@ impl EvalContext {
             Some(ResourceIndex::Count(i)) => self.count_index = Some(*i),
             Some(ResourceIndex::ForEach(k, v)) => {
                 self.each_key = Some(k.clone());
-                self.each_value =
-                    Some(serde_json::from_str(v).unwrap_or_else(|_| Json::String(k.clone())));
+                self.each_value = Some((**v).clone());
             }
             None => {}
         }
         self
+    }
+}
+
+/// The string leaves of the marked parts of `v` (`marked`: `v` is inside a marked part).
+fn marked_strings(v: &Value, marked: bool, out: &mut Vec<String>) {
+    let marked = marked || !v.marks().is_empty();
+    match v.unmarked() {
+        v if marked => value_string_leaves(v, out),
+        Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+            items.iter().for_each(|i| marked_strings(i, false, out))
+        }
+        Value::Map(_, m) | Value::Object(m) => {
+            m.values().for_each(|i| marked_strings(i, false, out))
+        }
+        _ => {}
     }
 }
 
@@ -359,32 +492,52 @@ pub fn mask_run_secrets(text: &str) -> String {
 }
 
 /// The non-empty string leaves of `v` (numbers too, as errors show them).
-fn string_leaves(v: &Json, out: &mut Vec<String>) {
-    match v {
-        Json::String(s) if !s.is_empty() => out.push(s.clone()),
-        Json::Number(n) => out.push(n.to_string()),
-        Json::Array(items) => items.iter().for_each(|i| string_leaves(i, out)),
-        Json::Object(m) => m.values().for_each(|i| string_leaves(i, out)),
+pub(crate) fn value_string_leaves(v: &Value, out: &mut Vec<String>) {
+    match v.unmarked() {
+        Value::String(s) if !s.is_empty() => out.push(s.to_string()),
+        Value::Number(n) => out.push(n.text()),
+        Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+            items.iter().for_each(|i| value_string_leaves(i, out))
+        }
+        Value::Map(_, m) | Value::Object(m) => m.values().for_each(|i| value_string_leaves(i, out)),
         _ => {}
     }
 }
 
-/// Convert attribute expressions to a JSON object. Errors name the attribute.
-pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext) -> Result<Json> {
+/// Evaluate attribute expressions to an object (errors name the attribute).
+pub fn attributes_to_value(
+    attrs: &HashMap<String, Expression>,
+    ctx: &EvalContext,
+) -> Result<Value> {
     let mut keys: Vec<&String> = attrs.keys().collect();
     keys.sort();
-    let mut map = serde_json::Map::new();
+    let mut map = BTreeMap::new();
     for key in keys {
-        let value =
-            eval_expression(&attrs[key], ctx).with_context(|| format!("in attribute `{}`", key))?;
+        let value = eval(&attrs[key], ctx).with_context(|| format!("in attribute `{}`", key))?;
         map.insert(key.clone(), value);
     }
-    Ok(Json::Object(map))
+    Ok(Value::object(map))
 }
 
-/// Evaluate an expression to a JSON value. Sensitive values an error shows are masked.
-pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+/// [`attributes_to_value`] as oxid's JSON (see [`to_json`]).
+pub fn attributes_to_json(attrs: &HashMap<String, Expression>, ctx: &EvalContext) -> Result<Json> {
+    to_json(&attributes_to_value(attrs, ctx)?)
+}
+
+/// `v` as oxid's JSON (design 0003, 7.2): unknowns as the sentinel, marks dropped, a number a
+/// JSON number does not hold as the string of its digits.
+pub fn to_json(v: &Value) -> Result<Json> {
+    Ok(crate::cty::json::to_oxid_json(v, &v.ty())?.0)
+}
+
+/// Evaluate an expression to a typed value. Sensitive values an error shows are masked.
+pub fn eval(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     eval_expr(expr, ctx).map_err(|e| mask_error(e, &ctx.secrets()))
+}
+
+/// [`eval`], as oxid's JSON (see [`to_json`]), for the callers that still hold JSON.
+pub fn eval_expression(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+    to_json(&eval(expr, ctx)?)
 }
 
 /// `e` with each of `secrets` it shows replaced by "(sensitive value)": evaluation errors
@@ -438,11 +591,11 @@ fn mask_text(text: &str, secrets: &[String]) -> Option<String> {
 
 /// What an error from an expression that involves a sensitive value says instead of its text,
 /// which may quote the value (or one derived from it), as OpenTofu shows no such value.
-const SENSITIVE_ERROR: &str =
+pub(crate) const SENSITIVE_ERROR: &str =
     "evaluation failed on a (sensitive value): the error, which may quote it, is not shown";
 
-/// Evaluate an expression to a JSON value (errors not masked: see [`eval_expression`]).
-fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+/// Evaluate an expression (errors not masked: see [`eval`]).
+fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     eval_node(expr, ctx).map_err(|e| {
         if format!("{e:#}").contains(SENSITIVE_ERROR)
             || !involves_sensitive(expr, ctx, &mut Vec::new())
@@ -524,7 +677,7 @@ fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<Strin
                     _ if ctx.scope.secrets.is_empty() => false,
                     _ => resolve_reference(parts, ctx).is_ok_and(|v| {
                         let mut leaves = Vec::new();
-                        string_leaves(&v, &mut leaves);
+                        value_string_leaves(&v, &mut leaves);
                         leaves.iter().any(|l| ctx.scope.secrets.contains(l))
                     }),
                 };
@@ -535,9 +688,9 @@ fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<Strin
     found
 }
 
-fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     match expr {
-        Expression::Literal(val) => resolve_value_json(val, ctx),
+        Expression::Literal(val) => literal(val, ctx),
         Expression::Reference(parts) => resolve_reference(parts, ctx)
             .with_context(|| format!("in reference `{}`", join_ref(parts))),
         Expression::Template(parts) => eval_template(parts, ctx),
@@ -558,89 +711,37 @@ fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             condition,
             true_val,
             false_val,
-        } => {
-            let cond = eval_expr(condition, ctx)?;
-            if is_unknown(&cond) {
-                return Ok(unknown());
-            }
-            if to_bool(&cond).context("condition of a conditional expression")? {
-                eval_expr(true_val, ctx)
-            } else {
-                eval_expr(false_val, ctx)
-            }
-        }
+        } => conditional(condition, true_val, false_val, ctx),
         Expression::Index { collection, key } => {
             let coll = eval_expr(collection, ctx)?;
             let k = eval_expr(key, ctx)?;
-            if is_unknown(&coll) || is_unknown(&k) {
-                return Ok(unknown());
-            }
             index_value(&coll, &k)
         }
-        Expression::GetAttr { object, name } => {
-            let obj = eval_expr(object, ctx)?;
-            if is_unknown(&obj) {
-                return Ok(unknown());
-            }
-            get_attr(&obj, name)
-        }
-        Expression::BinaryOp { op, left, right } => {
-            let l = eval_expr(left, ctx)?;
-            // `||` and `&&` short-circuit, as in Terraform 1.12+: the right side is not
-            // evaluated when the left one decides (`var.x == null || length(var.x) > 0`).
-            if matches!(op, BinOp::Or | BinOp::And) && !contains_unknown(&l) {
-                let is_or = *op == BinOp::Or;
-                if logic_operand(&l).context("left operand")? == Some(is_or) {
-                    // Errors on the right are ignored, but a known value must be a bool, and
-                    // an unsupported feature or invalid reference is not an ordinary error.
-                    match eval_expr(right, ctx) {
-                        Ok(r) if !contains_unknown(&r) => {
-                            logic_operand(&r).context("right operand")?;
-                        }
-                        Err(e) if is_uncatchable(&e) => return Err(e),
-                        _ => {}
-                    }
-                    return Ok(Json::Bool(is_or));
-                }
-            }
-            let r = eval_expr(right, ctx)?;
-            if contains_unknown(&l) || contains_unknown(&r) {
-                return Ok(unknown());
-            }
-            binary_op(*op, &l, &r)
-        }
+        Expression::GetAttr { object, name } => get_attr(&eval_expr(object, ctx)?, name),
+        Expression::BinaryOp { op, left, right } => binary(*op, left, right, ctx),
         Expression::UnaryOp { op, operand } => {
             let v = eval_expr(operand, ctx)?;
-            if is_unknown(&v) {
-                return Ok(unknown());
-            }
-            match op {
-                UnaryOp::Not => Ok(Json::Bool(!to_bool(&v).context("operand of `!`")?)),
-                UnaryOp::Neg => {
-                    let n = super::functions::num_arg(&v, "operand of unary `-`").map_err(|e| {
-                        match e.downcast_ref::<Unsupported>() {
-                            Some(_) => e,
-                            None => {
-                                anyhow!("Unsuitable value for unary operand: a number is required")
-                            }
-                        }
-                    })?;
-                    match super::number::ambiguous(&n) {
-                        true => super::number::float_json(-n.as_f64().unwrap_or_default()),
-                        false => {
-                            let d = super::number::Dec::from_json(&n);
-                            if d.is_zero() {
-                                return Err(unsupported("negative zero is not supported".into()));
-                            }
-                            d.neg().to_json()
-                        }
-                    }
-                }
-            }
+            let (want, what) = match op {
+                UnaryOp::Not => (Type::Bool, "a bool"),
+                UnaryOp::Neg => (Type::Number, "a number"),
+            };
+            let (v, marks) = operand_value(&v, &want, "Unsuitable value for unary operand")?;
+            let r = match v {
+                _ if !v.is_known() => Value::unknown(want),
+                Value::Bool(b) => Value::Bool(!b),
+                Value::Number(n) => Value::Number(n.neg()),
+                _ => bail!("Unsuitable value for unary operand: {what} is required"),
+            };
+            Ok(r.mark(marks))
         }
-        Expression::Splat { .. } => Err(unsupported(
-            "splat expressions are not supported here yet".into(),
-        )),
+        Expression::Splat { source, each } => {
+            let source = eval_expr(source, ctx)?;
+            splat(source, &|item| {
+                let mut child = ctx.clone();
+                child.bindings.insert(SPLAT_ITEM.into(), item);
+                eval_expr(each, &child)
+            })
+        }
         Expression::ForExpr {
             collection,
             key_var,
@@ -649,70 +750,509 @@ fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Json> {
             value_expr,
             condition,
             grouping,
-        } => {
-            let coll = eval_expr(collection, ctx)?;
-            if is_unknown(&coll) {
-                return Ok(unknown());
+        } => for_expr(
+            ForParts {
+                collection,
+                key_var: key_var.as_deref(),
+                val_var,
+                key_expr: key_expr.as_deref(),
+                value_expr,
+                condition: condition.as_deref(),
+                grouping: *grouping,
+            },
+            ctx,
+        ),
+    }
+}
+
+/// An operand converted to `want` (a number or a bool), unmarked deeply: the value and its
+/// marks. A null is an error, as the operators' functions take none.
+fn operand_value(v: &Value, want: &Type, which: &str) -> Result<(Value, Marks)> {
+    let (v, marks) = v.clone().unmark_deep();
+    if v.is_null() {
+        bail!("{which}: argument must not be null");
+    }
+    let v = convert(&v, want).map_err(|e| anyhow!("{which}: {e}"))?;
+    Ok((v, marks))
+}
+
+/// hclsyntax's conditional: both results are evaluated and unified (a literal `null` or a
+/// dynamic result takes the other's type); the chosen one is converted to that type. An
+/// ordinary error in the result not chosen is ignored, as hcl reports only the chosen one's;
+/// the result carries the marks of the condition and of both results.
+fn conditional(
+    condition: &Expression,
+    true_val: &Expression,
+    false_val: &Expression,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let t = eval_expr(true_val, ctx);
+    let f = eval_expr(false_val, ctx);
+    // What oxid cannot evaluate, or an invalid reference, fails even in the result not
+    // chosen: OpenTofu evaluates both, and its type could change the result's.
+    if t.as_ref().is_err_and(is_uncatchable) {
+        return t;
+    }
+    if f.as_ref().is_err_and(is_uncatchable) {
+        return f;
+    }
+    let ty_of = |r: &Result<Value>| r.as_ref().map_or(Type::Dynamic, Value::ty);
+    let is_dynamic_null = |r: &Result<Value>| {
+        r.as_ref()
+            .is_ok_and(|v| *v.unmarked() == Value::null(Type::Dynamic))
+    };
+    let (tt, ft) = (ty_of(&t), ty_of(&f));
+    let result_ty = if is_dynamic_null(&t) {
+        Some(ft.clone())
+    } else if is_dynamic_null(&f) {
+        Some(tt.clone())
+    } else if tt == Type::Dynamic || ft == Type::Dynamic {
+        Some(Type::Dynamic)
+    } else {
+        // Neither is dynamic, so no collection meets a dynamic type here (go-cty's
+        // `unifyAllAsDynamic`, which `unify_values` follows, cannot apply).
+        crate::cty::unify(&[tt.clone(), ft.clone()])
+    };
+    let Some(result_ty) = result_ty else {
+        bail!(
+            "Inconsistent conditional result types: The true and false result expressions must \
+             have consistent types. {}.",
+            describe_mismatch(&tt, &ft)
+        );
+    };
+    let cond = eval_expr(condition, ctx)?;
+    if cond.is_null() {
+        bail!(
+            "Null condition: The condition value is null. Conditions must either be true or false."
+        );
+    }
+    let marks = [&t, &f]
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .fold(cond.marks(), |m, v| m.union(v.marks()));
+    let (cond, _) = cond.unmark();
+    if !cond.is_known() {
+        let both_null = [&t, &f]
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(Value::is_null));
+        return Ok(match both_null {
+            true => Value::null(result_ty),
+            false => Value::unknown(result_ty),
+        }
+        .mark(marks));
+    }
+    let chosen = match convert(&cond, &Type::Bool) {
+        Ok(Value::Bool(true)) => t,
+        Ok(Value::Bool(false)) => f,
+        _ => bail!("Incorrect condition type: The condition expression must be of type bool."),
+    }?;
+    let (chosen, _) = chosen.unmark();
+    let chosen = convert(&chosen, &result_ty).map_err(|e| {
+        let which = if cond == Value::Bool(true) {
+            "true"
+        } else {
+            "false"
+        };
+        anyhow!(
+            "Inconsistent conditional result types: The {which} result value has the wrong type: \
+             {e}."
+        )
+    })?;
+    Ok(chosen.mark(marks))
+}
+
+/// hclsyntax's `describeConditionalTypeMismatch`.
+fn describe_mismatch(t: &Type, f: &Type) -> String {
+    match (t, f) {
+        (Type::Object(a), Type::Object(b)) => {
+            for (name, aty) in &a.attrs {
+                match b.attrs.get(name) {
+                    None => {
+                        return format!(
+                            "The 'true' value includes object attribute {}, which is absent in \
+                             the 'false' value",
+                            crate::cty::set::go_quote(name)
+                        )
+                    }
+                    Some(bty) if aty != bty => {
+                        return format!(
+                            "Type mismatch for object attribute {}: {}",
+                            crate::cty::set::go_quote(name),
+                            describe_mismatch(aty, bty)
+                        )
+                    }
+                    _ => {}
+                }
             }
-            let items: Vec<(Json, Json)> = match coll {
-                Json::Array(arr) => arr
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| (Json::from(i), v))
-                    .collect(),
-                Json::Object(map) => map.into_iter().map(|(k, v)| (Json::String(k), v)).collect(),
-                other => bail!(
-                    "`for` expression needs a list, set or map, got {}",
-                    type_name(&other)
-                ),
+            if let Some(name) = b.attrs.keys().find(|k| !a.attrs.contains_key(*k)) {
+                return format!(
+                    "The 'false' value includes object attribute {}, which is absent in the \
+                     'true' value",
+                    crate::cty::set::go_quote(name)
+                );
+            }
+        }
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            if a.len() != b.len() {
+                return format!(
+                    "The 'true' tuple has length {}, but the 'false' tuple has length {}",
+                    a.len(),
+                    b.len()
+                );
+            }
+            if let Some((i, (x, y))) = a
+                .iter()
+                .zip(b.iter())
+                .enumerate()
+                .find(|(_, (x, y))| x != y)
+            {
+                return format!(
+                    "Type mismatch for tuple element {i}: {}",
+                    describe_mismatch(x, y)
+                );
+            }
+        }
+        (Type::List(a), Type::List(b))
+        | (Type::Set(a), Type::Set(b))
+        | (Type::Map(a), Type::Map(b))
+            if matches!(
+                (&**a, &**b),
+                (Type::Object(_), Type::Object(_)) | (Type::Tuple(_), Type::Tuple(_))
+            ) =>
+        {
+            let noun = match t {
+                Type::List(_) => "list",
+                Type::Set(_) => "set",
+                _ => "map",
             };
-            let mut list = Vec::new();
-            let mut obj = serde_json::Map::new();
-            for (k, v) in items {
-                let mut child = ctx.clone();
-                child.bindings.insert(val_var.clone(), v);
-                if let Some(kv) = key_var {
-                    child.bindings.insert(kv.clone(), k);
+            return format!(
+                "Mismatched {noun} element types: {}",
+                describe_mismatch(a, b)
+            );
+        }
+        _ => {}
+    }
+    let (tn, fname) = (t.friendly_name(), f.friendly_name());
+    if tn == fname {
+        return "At least one deeply-nested attribute or element is not compatible across both \
+                the 'true' and the 'false' value"
+            .into();
+    }
+    format!("The 'true' value is {tn}, but the 'false' value is {fname}")
+}
+
+/// A binary operator, as hclsyntax evaluates it with go-cty's operator functions: operands
+/// converted to the operator's type, unmarked deeply, and the result marked with both; an
+/// unknown operand gives an unknown result. `||` and `&&` short-circuit, as in Terraform 1.12+:
+/// the right side is not evaluated when the left one decides (`var.x == null || length(var.x) >
+/// 0`).
+fn binary(op: BinOp, left: &Expression, right: &Expression, ctx: &EvalContext) -> Result<Value> {
+    let l = eval_expr(left, ctx)?;
+    if matches!(op, BinOp::Or | BinOp::And) && l.is_wholly_known() {
+        let is_or = op == BinOp::Or;
+        if logic_value(&l).context("left operand")? == Some(is_or) {
+            // Errors on the right are ignored, but a known value must be a bool, and
+            // an unsupported feature or invalid reference is not an ordinary error.
+            let mut marks = l.clone().unmark_deep().1;
+            match eval_expr(right, ctx) {
+                Ok(r) if r.is_wholly_known() => {
+                    logic_value(&r).context("right operand")?;
+                    marks = marks.union(r.unmark_deep().1);
                 }
-                if let Some(cond) = condition {
-                    let c = eval_expr(cond, &child)?;
-                    if is_unknown(&c) {
-                        return Ok(unknown());
-                    }
-                    if !to_bool(&c).context("`for` expression `if` clause")? {
-                        continue;
-                    }
-                }
-                let value = eval_expr(value_expr, &child)?;
-                match key_expr {
-                    None => list.push(value),
-                    Some(ke) => {
-                        let key = eval_expr(ke, &child)?;
-                        if is_unknown(&key) {
-                            return Ok(unknown());
-                        }
-                        let key = scalar_to_string(&key).context("`for` expression key")?;
-                        if *grouping {
-                            match obj.entry(key).or_insert_with(|| Json::Array(vec![])) {
-                                Json::Array(group) => group.push(value),
-                                _ => unreachable!("grouped values are always arrays"),
-                            }
-                        } else if obj.insert(key.clone(), value).is_some() {
-                            bail!(
-                                "duplicate key \"{}\" in `for` expression (use `...` to group)",
-                                key
-                            );
-                        }
-                    }
-                }
+                Err(e) if is_uncatchable(&e) => return Err(e),
+                _ => {}
             }
-            Ok(if key_expr.is_some() {
-                Json::Object(obj)
-            } else {
-                Json::Array(list)
-            })
+            return Ok(Value::Bool(is_or).mark(marks));
         }
     }
+    let r = eval_expr(right, ctx)?;
+    match op {
+        BinOp::Eq | BinOp::NotEq => {
+            let eq = l.equals(&r);
+            let marks = eq.marks();
+            return Ok(match eq.unmark().0 {
+                Value::Bool(b) => Value::Bool(b == (op == BinOp::Eq)),
+                v => v,
+            }
+            .mark(marks));
+        }
+        BinOp::And | BinOp::Or => {
+            let (lm, rm) = (l.clone().unmark_deep().1, r.clone().unmark_deep().1);
+            let marks = lm.union(rm);
+            if !l.is_wholly_known() || !r.is_wholly_known() {
+                // A known operand that cannot be a bool fails even so.
+                if l.is_wholly_known() {
+                    logic_value(&l).context("left operand")?;
+                }
+                if r.is_wholly_known() {
+                    logic_value(&r).context("right operand")?;
+                }
+                return Ok(Value::unknown(Type::Bool).mark(marks));
+            }
+            let a = logic_value(&l).context("left operand")?;
+            let b = logic_value(&r).context("right operand")?;
+            // A null operand: `null || true` is true, `x && null` false, `null || false` an
+            // error, as in Terraform.
+            let v = match op {
+                BinOp::And => a == Some(true) && b == Some(true),
+                _ => match (a, b) {
+                    (Some(true), _) | (_, Some(true)) => true,
+                    (Some(false), Some(false)) => false,
+                    _ => bail!("an operand of `||` must not be null"),
+                },
+            };
+            return Ok(Value::Bool(v).mark(marks));
+        }
+        _ => {}
+    }
+    let (a, ma) = operand_value(&l, &Type::Number, "Unsuitable value for left operand")?;
+    let (b, mb) = operand_value(&r, &Type::Number, "Unsuitable value for right operand")?;
+    let marks = ma.union(mb);
+    let (Value::Number(x), Value::Number(y)) = (&a, &b) else {
+        let ty = match op {
+            BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => Type::Bool,
+            _ => Type::Number,
+        };
+        return Ok(Value::unknown(ty).mark(marks));
+    };
+    let v = match op {
+        BinOp::Add => Value::Number(x.add(y)?),
+        BinOp::Sub => Value::Number(x.sub(y)?),
+        BinOp::Mul => Value::Number(x.mul(y)?),
+        BinOp::Div => Value::Number(x.div(y)?),
+        BinOp::Mod => Value::Number(x.rem(y)?),
+        BinOp::Lt => Value::Bool(x.cmp_value(y).is_lt()),
+        BinOp::Lte => Value::Bool(x.cmp_value(y).is_le()),
+        BinOp::Gt => Value::Bool(x.cmp_value(y).is_gt()),
+        BinOp::Gte => Value::Bool(x.cmp_value(y).is_ge()),
+        _ => unreachable!("handled above"),
+    };
+    Ok(v.mark(marks))
+}
+
+/// An operand of `||` / `&&`: a bool, or `None` for null.
+fn logic_value(v: &Value) -> Result<Option<bool>> {
+    match v.unmarked() {
+        Value::Null(_) => Ok(None),
+        v => match convert(v, &Type::Bool) {
+            Ok(Value::Bool(b)) => Ok(Some(b)),
+            _ => bail!("a bool is required, got {}", v.ty().friendly_name()),
+        },
+    }
+}
+
+/// The parts of a `for` expression.
+struct ForParts<'a> {
+    collection: &'a Expression,
+    key_var: Option<&'a str>,
+    val_var: &'a str,
+    key_expr: Option<&'a Expression>,
+    value_expr: &'a Expression,
+    condition: Option<&'a Expression>,
+    grouping: bool,
+}
+
+/// hclsyntax's `for`: a tuple (`[...]`) or an object (`{...}`, of tuples when grouping); over a
+/// list or tuple the key is the position, over a map or object the key, over a set the element
+/// itself. An unknown collection, condition or key gives an unknown result of dynamic type;
+/// the collection's marks and those of each condition and key go to the result.
+fn for_expr(p: ForParts, ctx: &EvalContext) -> Result<Value> {
+    let coll = eval_expr(p.collection, ctx)?;
+    if coll.is_null() {
+        bail!("Iteration over null value: A null value cannot be used as the collection in a 'for' expression.");
+    }
+    if is_dynamic(&coll) {
+        return Ok(Value::unknown(Type::Dynamic));
+    }
+    let (coll, mut marks) = coll.unmark();
+    let bind = |k: Value, v: Value| {
+        let mut child = ctx.clone();
+        if let Some(kv) = p.key_var {
+            child.bindings.insert(kv.to_string(), k);
+        }
+        child.bindings.insert(p.val_var.to_string(), v);
+        child
+    };
+    let items: Option<Vec<(Value, Value)>> = match &coll {
+        Value::List(_, items) | Value::Tuple(items) => Some(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (Value::Number(Number::int(i as i64)), v.clone()))
+                .collect(),
+        ),
+        Value::Set(_, items) => Some(items.iter().map(|v| (v.clone(), v.clone())).collect()),
+        Value::Map(_, m) | Value::Object(m) => Some(
+            m.iter()
+                .map(|(k, v)| (Value::string(k), v.clone()))
+                .collect(),
+        ),
+        Value::Unknown(t, _) if is_iterable(t) => None,
+        v => bail!(
+            "Iteration over non-iterable value: A value of type {} cannot be used as the \
+             collection in a 'for' expression.",
+            v.ty().friendly_name()
+        ),
+    };
+    // The condition is checked once with unknown variables first, as hcl does.
+    if let Some(cond) = p.condition {
+        let r = eval_expr(
+            cond,
+            &bind(Value::unknown(Type::Dynamic), Value::unknown(Type::Dynamic)),
+        )?;
+        if r.is_null() {
+            bail!("Condition is null: The value of the 'if' clause must not be null.");
+        }
+        marks = marks.union(r.marks());
+        convert(r.unmarked(), &Type::Bool).map_err(|e| {
+            anyhow!("Invalid 'for' condition: The 'if' clause value is invalid: {e}.")
+        })?;
+    }
+    let Some(items) = items else {
+        return Ok(Value::unknown(Type::Dynamic).mark(marks));
+    };
+    let mut known = true;
+    let mut list = Vec::new();
+    let mut obj: BTreeMap<String, Value> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (k, v) in items {
+        let child = bind(k, v);
+        if let Some(cond) = p.condition {
+            let c = eval_expr(cond, &child)?;
+            if c.is_null() {
+                bail!("Invalid 'for' condition: The value of the 'if' clause must not be null.");
+            }
+            marks = marks.union(c.marks());
+            match convert(c.unmarked(), &Type::Bool) {
+                Ok(Value::Bool(false)) => continue,
+                Ok(Value::Bool(true)) => {}
+                Ok(_) => {
+                    known = false;
+                    continue;
+                }
+                Err(e) => bail!("Invalid 'for' condition: The 'if' clause value is invalid: {e}."),
+            }
+        }
+        let Some(ke) = p.key_expr else {
+            list.push(eval_expr(p.value_expr, &child)?);
+            continue;
+        };
+        let key = eval_expr(ke, &child)?;
+        if key.is_null() {
+            bail!("Invalid object key: Key expression in 'for' expression must not produce a null value.");
+        }
+        marks = marks.union(key.marks());
+        if !key.is_known() {
+            known = false;
+            continue;
+        }
+        let key = match convert(key.unmarked(), &Type::String) {
+            Ok(Value::String(s)) => s.to_string(),
+            Ok(_) => unreachable!("a known string"),
+            Err(e) => {
+                bail!("Invalid object key: The key expression produced an invalid result: {e}.")
+            }
+        };
+        let value = eval_expr(p.value_expr, &child)?;
+        if p.grouping {
+            groups.entry(key).or_default().push(value);
+        } else {
+            match obj.entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => bail!(
+                    "Duplicate object key: Two different items produced the key {} in this \
+                     'for' expression. If duplicates are expected, use the ellipsis (...) after \
+                     the value expression to enable grouping by key.",
+                    crate::cty::set::go_quote(e.key())
+                ),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(value);
+                }
+            }
+        }
+    }
+    if !known {
+        return Ok(Value::unknown(Type::Dynamic).mark(marks));
+    }
+    let v = match p.key_expr {
+        None => Value::tuple(list),
+        Some(_) if p.grouping => Value::object(
+            groups
+                .into_iter()
+                .map(|(k, vs)| (k, Value::tuple(vs)))
+                .collect(),
+        ),
+        Some(_) => Value::object(obj),
+    };
+    Ok(v.mark(marks))
+}
+
+fn is_iterable(t: &Type) -> bool {
+    matches!(
+        t,
+        Type::List(_) | Type::Set(_) | Type::Map(_) | Type::Object(_) | Type::Tuple(_)
+    )
+}
+
+/// hclsyntax's splat: `each` over the elements of a list, set or tuple (a list from a list or
+/// set, a tuple from a tuple); any other value is taken as a tuple of one, and null as an empty
+/// tuple, but a null list, set or tuple is an error. The source's marks go to the result.
+fn splat(source: Value, each: &dyn Fn(Value) -> Result<Value>) -> Result<Value> {
+    let marks = source.marks();
+    let (source, _) = source.unmark();
+    let sequence = |t: &Type| matches!(t, Type::List(_) | Type::Set(_) | Type::Tuple(_));
+    let v = match source {
+        Value::Null(t) if sequence(&t) => bail!(
+            "Splat of null value: Splat expressions (with the * symbol) cannot be applied to null \
+             sequences."
+        ),
+        Value::Null(_) => Value::tuple(Vec::new()),
+        Value::Unknown(Type::Dynamic, _) => Value::unknown(Type::Dynamic),
+        Value::Unknown(t, _) => match &t {
+            Type::List(e) | Type::Set(e) => {
+                Value::unknown(Type::list(each(Value::unknown((**e).clone()))?.ty()))
+            }
+            Type::Tuple(ts) => Value::unknown(Type::tuple(
+                ts.iter()
+                    .map(|t| Ok(each(Value::unknown(t.clone()))?.ty()))
+                    .collect::<Result<_>>()?,
+            )),
+            // Upgraded to a tuple of one, it could still be null (an empty tuple).
+            _ => Value::unknown(Type::Dynamic),
+        },
+        Value::Tuple(items) => Value::tuple(
+            items
+                .iter()
+                .map(|v| each(v.clone()))
+                .collect::<Result<_>>()?,
+        ),
+        Value::List(ety, items) | Value::Set(ety, items) => {
+            let vals = items
+                .iter()
+                .map(|v| each(v.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            let ety = match vals.is_empty() {
+                true => each(Value::unknown(ety))?.ty(),
+                false => crate::cty::value::element_type_of(&Type::Dynamic, vals.iter()),
+            };
+            Value::list(ety, vals).map_err(|_| {
+                anyhow!(
+                    "Invalid nested splat expressions: The second level of splat expression \
+                     produced elements of different types, so it isn't possible to construct a \
+                     valid list to represent the top-level result."
+                )
+            })?
+        }
+        v => Value::tuple(vec![each(v)?]),
+    };
+    Ok(v.mark(marks))
+}
+
+/// Whether `v` is a null or unknown of dynamic type: the only values whose type is dynamic.
+fn is_dynamic(v: &Value) -> bool {
+    matches!(
+        v.unmarked(),
+        Value::Null(Type::Dynamic) | Value::Unknown(Type::Dynamic, _)
+    )
 }
 
 fn join_ref(parts: &[String]) -> String {
@@ -726,26 +1266,30 @@ fn join_ref(parts: &[String]) -> String {
     s
 }
 
-fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
+/// hclsyntax's template: each part converted to a string; an unknown part makes the result an
+/// unknown string; the result carries the parts' marks.
+fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Value> {
     let mut out = String::new();
     let mut any_unknown = false;
+    let mut marks = Marks::NONE;
     for part in parts {
         match part {
             TemplatePart::Literal(s) => out.push_str(s),
             TemplatePart::Interpolation(expr) => {
-                let v = eval_expr(expr, ctx)?;
-                if contains_unknown(&v) {
+                let (v, m) = eval_expr(expr, ctx)?.unmark();
+                marks = marks.union(m);
+                if v.is_null() {
+                    bail!("cannot include a null value in a string template");
+                }
+                if !v.is_known() {
                     any_unknown = true;
                     continue;
                 }
-                match v {
-                    Json::String(s) => out.push_str(&s),
-                    Json::Number(n) => out.push_str(&super::number::to_text(&n)?),
-                    Json::Bool(b) => out.push_str(&b.to_string()),
-                    Json::Null => bail!("cannot include a null value in a string template"),
-                    other => bail!(
+                match convert(&v, &Type::String) {
+                    Ok(Value::String(s)) => out.push_str(&s),
+                    _ => bail!(
                         "cannot include a {} in a string template",
-                        type_name(&other)
+                        v.ty().friendly_name()
                     ),
                 }
             }
@@ -756,11 +1300,11 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
             }
         }
     }
-    Ok(if any_unknown {
-        unknown()
-    } else {
-        Json::String(not_marker(nfc(out))?)
-    })
+    Ok(match any_unknown {
+        true => Value::unknown(Type::String),
+        false => Value::string(&out),
+    }
+    .mark(marks))
 }
 
 /// Refuses objects with a key not in NFC, as OpenTofu's decoder does ("unsupported
@@ -783,16 +1327,6 @@ fn check_nfc_keys(v: &Json) -> Result<()> {
     }
 }
 
-/// Refuses text holding oxid's unknown-value marker, which would read as unknown.
-fn not_marker(s: String) -> Result<String> {
-    if s.contains(super::unknown::UNKNOWN_SENTINEL) {
-        return Err(unsupported(
-            "text holding oxid's unknown-value marker is not supported".into(),
-        ));
-    }
-    Ok(s)
-}
-
 /// `s` in Unicode NFC, as cty holds every string.
 fn nfc(s: String) -> String {
     use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
@@ -802,25 +1336,13 @@ fn nfc(s: String) -> String {
     }
 }
 
-/// Every string in `v` (keys too) in NFC.
-fn nfc_json(v: Json) -> Json {
-    match v {
-        Json::String(s) => Json::String(nfc(s)),
-        Json::Array(items) => Json::Array(items.into_iter().map(nfc_json).collect()),
-        Json::Object(m) => {
-            Json::Object(m.into_iter().map(|(k, v)| (nfc(k), nfc_json(v))).collect())
-        }
-        v => v,
-    }
-}
-
 // ─── References ─────────────────────────────────────────────────────────────
 
 /// Resolve a reference (var.x, local.x, aws_vpc.main.id, data.aws_ami.x.id, ...).
-fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
+fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
     let head = parts[0].as_str();
     if let Some(v) = ctx.bindings.get(head) {
-        return traverse(v, &parts[1..], ctx);
+        return traverse(v.clone(), &parts[1..], ctx);
     }
     let name = || -> Result<&str> {
         match parts.get(1) {
@@ -835,8 +1357,8 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
     match head {
         "var" => {
             let n = name()?;
-            if let Some(v) = ctx.var_defaults.get(n) {
-                traverse(v, &parts[2..], ctx)
+            if let Some(v) = ctx.var_values.get(n) {
+                traverse(v.clone(), &parts[2..], ctx)
             } else if ctx.scope.variables.contains(n) {
                 // OpenTofu asks for it before evaluating anything: not a `try` fallback.
                 Err(invalid_reference(format!(
@@ -852,10 +1374,11 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
                 bail!("reference to undeclared local value `local.{}`", n);
             };
             let v = eval_local(n, expr, ctx)?;
-            traverse(&v, &parts[2..], ctx)
+            traverse(v, &parts[2..], ctx)
         }
         "count" => match (name()?, ctx.count_index) {
-            ("index", Some(i)) => traverse(&Json::from(i), &parts[2..], ctx),
+            // `count.index` is an integer from the engine: 64 bits, as cty's `NumberIntVal`.
+            ("index", Some(i)) => traverse(Value::Number(Number::int(i as i64)), &parts[2..], ctx),
             ("index", None) => Err(invalid_reference(
                 "count.index is only valid in a resource that sets `count`".into(),
             )),
@@ -866,7 +1389,7 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
         "each" => {
             let v =
                 match (name()?, &ctx.each_key, &ctx.each_value) {
-                    ("key", Some(k), _) => Json::String(k.clone()),
+                    ("key", Some(k), _) => Value::string(k),
                     ("value", _, Some(v)) => v.clone(),
                     ("key" | "value", _, _) => return Err(invalid_reference(
                         "each.key / each.value are only valid in a resource that sets `for_each`"
@@ -878,28 +1401,26 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
                         )))
                     }
                 };
-            traverse(&v, &parts[2..], ctx)
+            traverse(v, &parts[2..], ctx)
         }
         "path" => {
             let v = match name()? {
-                "module" | "root" => Json::String(match ctx.scope.root_dir.as_str() {
-                    "" => ".".to_string(),
-                    dir => dir.to_string(),
+                "module" | "root" => Value::string(match ctx.scope.root_dir.as_str() {
+                    "" => ".",
+                    dir => dir,
                 }),
-                "cwd" => Json::String(super::functions::go_getwd()?),
+                "cwd" => Value::string(&super::functions::go_getwd()?),
                 other => {
                     return Err(invalid_reference(format!(
                         "unsupported attribute `path.{other}`"
                     )))
                 }
             };
-            traverse(&v, &parts[2..], ctx)
+            traverse(v, &parts[2..], ctx)
         }
-        "terraform" if parts.get(1).is_some_and(|p| p == "workspace") => traverse(
-            &Json::String(ctx.scope.workspace_name.clone()),
-            &parts[2..],
-            ctx,
-        ),
+        "terraform" if parts.get(1).is_some_and(|p| p == "workspace") => {
+            traverse(Value::string(&ctx.scope.workspace_name), &parts[2..], ctx)
+        }
         "terraform" if parts.get(1).is_some_and(|p| p == "applying") => Err(unsupported(
             "`terraform.applying` (OpenTofu 1.10) is not supported yet".into(),
         )),
@@ -931,7 +1452,7 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Json> {
     }
 }
 
-fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Json> {
+fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     if ctx.local_stack.iter().any(|n| n == name) {
         // A configuration error OpenTofu reports before evaluating: not a `try` fallback.
         return Err(invalid_reference(format!(
@@ -953,10 +1474,10 @@ fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Json> 
     eval_expr(expr, &child).with_context(|| format!("in local.{}", name))
 }
 
-/// Instances of a resource present in state: (index json, address).
-fn instances_of(base: &str, ctx: &EvalContext) -> Vec<(Json, Json)> {
+/// Instances of a resource present in state: (index json, state).
+fn instances_of(base: &str, ctx: &EvalContext) -> Vec<(Json, Value)> {
     let prefix = format!("{}[", base);
-    let mut found: Vec<(Json, Json)> = ctx
+    let mut found: Vec<(Json, Value)> = ctx
         .resource_states
         .iter()
         .filter_map(|e| {
@@ -975,167 +1496,151 @@ fn instances_of(base: &str, ctx: &EvalContext) -> Vec<(Json, Json)> {
     found
 }
 
+/// The value of a resource or data source and the steps after it: an object, or for one with
+/// `count` a tuple of its instances' objects, for one with `for_each` an object of them, as
+/// OpenTofu's evaluator gives them.
 fn resolve_resource(
     base: &str,
     rest: &[String],
     declared: bool,
     ctx: &EvalContext,
-) -> Result<Json> {
-    let missing = || -> Result<Json> {
+) -> Result<Value> {
+    let missing = |rest: &[String]| -> Result<Value> {
         if declared {
             // Declared but not created/read yet: known only after apply
-            Ok(unknown())
+            traverse(ctx.scope.unplanned(base), rest, ctx)
         } else {
             bail!("reference to undeclared resource `{}`", base)
         }
     };
     if ctx.scope.strict && !declared {
-        return missing();
+        return missing(rest);
     }
+    let state_at = |address: &str| ctx.resource_states.get(address).map(|s| s.clone());
 
     // count / for_each resource with known expansion: exactly the configured instances
     if let Some((is_count, keys)) = ctx.scope.instances.get(base) {
-        let state_of = |key: &Json| -> Result<Json> {
+        let state_of = |key: &Json| -> Result<Value> {
             let addr = instance_address(base, key)?;
-            Ok(ctx
-                .resource_states
-                .get(&addr)
-                .map(|s| s.clone())
-                .unwrap_or_else(unknown))
+            Ok(state_at(&addr).unwrap_or_else(|| ctx.scope.unplanned(base)))
         };
-        match rest.first().map(String::as_str) {
-            Some("[*]") => {
-                let values = keys.iter().map(state_of).collect::<Result<Vec<_>>>()?;
-                return traverse(&Json::Array(values), rest, ctx);
+        if let Some(first) = rest.first().filter(|p| p.starts_with('[') && *p != "[*]") {
+            let idx = eval_index(first, ctx)?;
+            if !idx.is_wholly_known() {
+                return Ok(Value::unknown(Type::Dynamic).mark(idx.marks()));
             }
-            Some(first) if first.starts_with('[') => {
-                let idx = eval_index(first, ctx)?;
-                if is_unknown(&idx) {
-                    return Ok(unknown());
-                }
-                let want = instance_address(base, &idx)?;
-                let found = keys
-                    .iter()
-                    .find(|k| instance_address(base, k).ok().as_deref() == Some(want.as_str()));
-                let Some(key) = found else {
-                    bail!(
-                        "`{}` has no instance {} (it has {} configured)",
-                        base,
-                        first,
-                        keys.len()
-                    );
-                };
-                return traverse(&state_of(key)?, &rest[1..], ctx);
-            }
-            _ => {
-                let whole = if *is_count {
-                    Json::Array(keys.iter().map(state_of).collect::<Result<Vec<_>>>()?)
-                } else {
-                    Json::Object(
-                        keys.iter()
-                            .map(|k| Ok((scalar_to_string(k)?, state_of(k)?)))
-                            .collect::<Result<_>>()?,
-                    )
-                };
-                return traverse(&whole, rest, ctx);
-            }
+            let want = instance_address(base, &to_json(&idx)?).ok();
+            let found = keys.iter().find(|k| instance_address(base, k).ok() == want);
+            let Some(key) = found else {
+                bail!(
+                    "`{}` has no instance {} (it has {} configured)",
+                    base,
+                    first,
+                    keys.len()
+                );
+            };
+            return traverse(state_of(key)?.mark(idx.marks()), &rest[1..], ctx);
         }
+        let whole = if *is_count {
+            Value::tuple(keys.iter().map(state_of).collect::<Result<Vec<_>>>()?)
+        } else {
+            Value::object(
+                keys.iter()
+                    .map(|k| Ok((json_scalar_text(k)?, state_of(k)?)))
+                    .collect::<Result<_>>()?,
+            )
+        };
+        return traverse(whole, rest, ctx);
     }
 
     // Splat over instances: aws_instance.web[*].id
     if rest.first().map(String::as_str) == Some("[*]") {
         let instances = instances_of(base, ctx);
         if instances.is_empty() {
-            return match ctx.resource_states.get(base) {
-                Some(state) => traverse(&Json::Array(vec![state.clone()]), rest, ctx),
-                None => missing(),
+            return match state_at(base) {
+                Some(state) => traverse(state, rest, ctx),
+                None if declared => Ok(Value::unknown(Type::Dynamic)),
+                None => missing(rest),
             };
         }
-        let values: Vec<Json> = instances.into_iter().map(|(_, v)| v).collect();
-        return traverse(&Json::Array(values), rest, ctx);
+        let values: Vec<Value> = instances.into_iter().map(|(_, v)| v).collect();
+        return traverse(Value::tuple(values), rest, ctx);
     }
 
     // Instance index: aws_instance.web[0].id, aws_instance.web["a"].id
     if let Some(first) = rest.first().filter(|p| p.starts_with('[')) {
-        if ctx.resource_states.get(base).is_none() {
+        if state_at(base).is_none() {
             let idx = eval_index(first, ctx)?;
-            if is_unknown(&idx) {
-                return Ok(unknown());
+            if !idx.is_wholly_known() {
+                return Ok(Value::unknown(Type::Dynamic).mark(idx.marks()));
             }
-            let addr = match &idx {
-                Json::Number(n) => format!("{}[{}]", base, n),
-                Json::String(s) => format!("{}[\"{}\"]", base, s),
-                other => bail!("invalid instance key {} for `{}`", other, base),
+            let addr = match idx.unmarked() {
+                Value::Number(n) => format!("{}[{}]", base, n.text()),
+                Value::String(s) => format!("{}[\"{}\"]", base, s),
+                other => bail!(
+                    "invalid instance key of type {} for `{}`",
+                    other.ty().friendly_name(),
+                    base
+                ),
             };
-            return match ctx.resource_states.get(&addr) {
-                Some(state) => {
-                    let state = state.clone();
-                    traverse(&state, &rest[1..], ctx)
-                }
-                None => missing(),
+            return match state_at(&addr) {
+                Some(state) => traverse(state, &rest[1..], ctx),
+                None => missing(&rest[1..]),
             };
         }
     }
 
-    if let Some(state) = ctx.resource_states.get(base) {
-        let state = state.clone();
-        return traverse(&state, rest, ctx);
+    if let Some(state) = state_at(base) {
+        return traverse(state, rest, ctx);
     }
 
-    // Whole multi-instance resource: list (count) or map (for_each)
+    // Whole multi-instance resource: tuple (count) or object (for_each)
     let instances = instances_of(base, ctx);
     if !instances.is_empty() {
         let whole = if instances.iter().all(|(k, _)| k.is_number()) {
-            Json::Array(instances.into_iter().map(|(_, v)| v).collect())
+            Value::tuple(instances.into_iter().map(|(_, v)| v).collect())
         } else {
-            Json::Object(
+            Value::object(
                 instances
                     .into_iter()
-                    .map(|(k, v)| (scalar_to_string(&k).unwrap_or_default(), v))
+                    .map(|(k, v)| (json_scalar_text(&k).unwrap_or_default(), v))
                     .collect(),
             )
         };
-        return traverse(&whole, rest, ctx);
+        return traverse(whole, rest, ctx);
     }
-    missing()
+    missing(rest)
+}
+
+/// An instance key's text.
+fn json_scalar_text(k: &Json) -> Result<String> {
+    match k {
+        Json::String(s) => Ok(s.clone()),
+        Json::Number(n) => Ok(n.to_string()),
+        other => bail!("invalid instance key {other}"),
+    }
 }
 
 /// Evaluate a `[expr]` reference part.
-fn eval_index(part: &str, ctx: &EvalContext) -> Result<Json> {
+fn eval_index(part: &str, ctx: &EvalContext) -> Result<Value> {
     let inner = &part[1..part.len() - 1];
     if let Ok(n) = inner.parse::<u64>() {
-        return Ok(Json::from(n));
+        return Ok(Value::Number(Number::uint(n)));
     }
     let expr = crate::hcl::parser::parse_expression_str(inner)?;
     eval_expr(&expr, ctx)
 }
 
 /// Walk attribute names, `[expr]` indexes and `[*]` splats into a value.
-fn traverse(value: &Json, parts: &[String], ctx: &EvalContext) -> Result<Json> {
-    let mut cur = value.clone();
+fn traverse(value: Value, parts: &[String], ctx: &EvalContext) -> Result<Value> {
+    let mut cur = value;
     for (i, part) in parts.iter().enumerate() {
-        if is_unknown(&cur) {
-            return Ok(unknown());
-        }
         if part == "[*]" {
-            let items = match cur {
-                Json::Array(items) => items,
-                Json::Null => vec![],
-                other => vec![other],
-            };
             let rest = &parts[i + 1..];
-            return Ok(Json::Array(
-                items
-                    .iter()
-                    .map(|it| traverse(it, rest, ctx))
-                    .collect::<Result<_>>()?,
-            ));
+            return splat(cur, &|item| traverse(item, rest, ctx));
         }
         cur = if part.starts_with('[') {
             let key = eval_index(part, ctx)?;
-            if is_unknown(&key) {
-                return Ok(unknown());
-            }
             index_value(&cur, &key)?
         } else {
             get_attr(&cur, part)?
@@ -1144,95 +1649,232 @@ fn traverse(value: &Json, parts: &[String], ctx: &EvalContext) -> Result<Json> {
     Ok(cur)
 }
 
-fn get_attr(obj: &Json, name: &str) -> Result<Json> {
-    match obj {
-        Json::Object(map) => map
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow!("unsupported attribute `{}`", name)),
-        Json::Null => bail!("cannot access attribute `{}` of a null value", name),
-        other => bail!(
+/// hcl's `GetAttr`: an object's attribute, a map's element; unknown where the object or map is
+/// (of the attribute's or element's type); the object's marks added to the attribute's.
+fn get_attr(obj: &Value, name: &str) -> Result<Value> {
+    let marks = obj.marks();
+    let key = nfc(name.to_string());
+    let unsupported_attr = || anyhow!("unsupported attribute `{name}`");
+    let v = match obj.unmarked() {
+        Value::Null(_) => bail!("cannot access attribute `{name}` of a null value"),
+        Value::Object(m) => m.get(&key).cloned().ok_or_else(unsupported_attr)?,
+        Value::Unknown(Type::Object(o), _) => {
+            Value::unknown(o.attrs.get(&key).cloned().ok_or_else(unsupported_attr)?)
+        }
+        Value::Unknown(Type::Map(e), _) => Value::unknown((**e).clone()),
+        Value::Unknown(Type::Dynamic, _) => Value::unknown(Type::Dynamic),
+        Value::Map(_, m) => match m.get(&key) {
+            Some(v) => v.clone(),
+            None => bail!(
+                "Missing map element: This map does not have an element with the key {}.",
+                crate::cty::set::go_quote(name)
+            ),
+        },
+        Value::List(Type::Object(_), _) | Value::Unknown(Type::List(_), _)
+            if matches!(obj.unmarked(), Value::List(..))
+                || matches!(obj.unmarked(), Value::Unknown(Type::List(e), _) if matches!(**e, Type::Object(_))) =>
+        {
+            bail!(
+                "unsupported attribute `{name}`: Can't access attributes on a list of objects. \
+                 Did you mean to access an attribute for a specific element of the list, or \
+                 across all elements of the list?"
+            )
+        }
+        Value::Set(Type::Object(_), _) => bail!(
+            "unsupported attribute `{name}`: Can't access attributes on a set of objects. Did \
+             you mean to access an attribute across all elements of the set?"
+        ),
+        v => bail!(
             "cannot access attribute `{}` of a {}",
             name,
-            type_name(other)
+            v.ty().friendly_name()
         ),
-    }
+    };
+    Ok(v.mark(marks))
 }
 
-fn index_value(coll: &Json, key: &Json) -> Result<Json> {
-    match (coll, key) {
-        (Json::Array(arr), k) if k.is_number() || k.is_string() => {
-            let i = to_number(k)?;
-            if i < 0.0 || i.fract() != 0.0 {
-                bail!("invalid list index {}", k);
-            }
-            arr.get(i as usize).cloned().ok_or_else(|| {
-                anyhow!(
-                    "index {} out of range for list of length {}",
-                    i as usize,
-                    arr.len()
-                )
-            })
-        }
-        (Json::Object(map), Json::String(s)) => map
-            .get(s)
-            .cloned()
-            .ok_or_else(|| anyhow!("key \"{}\" not found in map", s)),
-        (Json::Object(map), Json::Number(n)) => {
-            let k = super::number::to_text(n)?;
-            map.get(&k)
-                .cloned()
-                .ok_or_else(|| anyhow!("key \"{}\" not found in map", k))
-        }
-        (Json::Object(map), Json::Bool(b)) => map
-            .get(&b.to_string())
-            .cloned()
-            .ok_or_else(|| anyhow!("key \"{}\" not found in map", b)),
-        (Json::Null, _) => bail!("cannot index a null value"),
-        (c, k) => bail!("cannot index a {} with {}", type_name(c), k),
+/// hcl's `Index`: an element of a list, tuple or map, or an object's attribute; a set has no
+/// index. Unknown where the collection or the key is; the collection's and the key's marks
+/// added to the element's.
+fn index_value(coll: &Value, key: &Value) -> Result<Value> {
+    if coll.is_null() {
+        bail!("cannot index a null value");
     }
+    if key.is_null() {
+        bail!("Invalid index: Can't use a null value as an indexing key.");
+    }
+    let marks = coll.marks().union(key.marks());
+    if is_dynamic(coll) || is_dynamic(key) {
+        return Ok(Value::unknown(Type::Dynamic).mark(marks));
+    }
+    let invalid = |why: &str| {
+        anyhow!(
+            "Invalid index: The given key does not identify an element in this collection \
+             value{why}."
+        )
+    };
+    let (c, k) = (coll.unmarked(), key.unmarked());
+    // The kind of collection, and the type of an unknown element.
+    enum Kind {
+        Seq(Type),
+        Map(Type),
+        Object,
+        Set,
+        Other,
+    }
+    let kind = match c {
+        Value::List(e, _) => Kind::Seq(e.clone()),
+        Value::Unknown(Type::List(e), _) => Kind::Seq((**e).clone()),
+        Value::Tuple(_) | Value::Unknown(Type::Tuple(_), _) => Kind::Seq(Type::Dynamic),
+        Value::Map(e, _) => Kind::Map(e.clone()),
+        Value::Unknown(Type::Map(e), _) => Kind::Map((**e).clone()),
+        Value::Object(_) | Value::Unknown(Type::Object(_), _) => Kind::Object,
+        Value::Set(..) | Value::Unknown(Type::Set(_), _) => Kind::Set,
+        _ => Kind::Other,
+    };
+    let v = match kind {
+        Kind::Seq(ety) | Kind::Map(ety) => {
+            let want = match c {
+                Value::Map(..) | Value::Unknown(Type::Map(_), _) => Type::String,
+                _ => Type::Number,
+            };
+            let k = convert(k, &want).map_err(|e| invalid(&format!(": {e}")))?;
+            if !c.is_known() || !k.is_known() {
+                return Ok(Value::unknown(ety).mark(marks));
+            }
+            match (c, &k) {
+                (Value::List(_, items) | Value::Tuple(items), Value::Number(n)) => {
+                    if !n.is_int() {
+                        return Err(invalid(
+                            ": indexing a sequence requires a whole number, but the given index \
+                             has a fractional part",
+                        ));
+                    }
+                    if n.cmp_value(&Number::int(0)).is_lt() {
+                        return Err(invalid(
+                            ": a negative number is not a valid index for a sequence",
+                        ));
+                    }
+                    match n.as_i64().and_then(|i| usize::try_from(i).ok()) {
+                        Some(i) if i < items.len() => items[i].clone(),
+                        _ => bail!(
+                            "index {} out of range for list of length {}",
+                            n.text(),
+                            items.len()
+                        ),
+                    }
+                }
+                (Value::Map(_, m), Value::String(s)) => match m.get(&**s) {
+                    Some(v) => v.clone(),
+                    None => bail!("key \"{}\" not found in map", s),
+                },
+                _ => return Err(invalid("")),
+            }
+        }
+        Kind::Object => {
+            let was_number = matches!(k, Value::Number(_) | Value::Unknown(Type::Number, _));
+            let k = convert(k, &Type::String).map_err(|e| invalid(&format!(": {e}")))?;
+            if !c.is_known() || !k.is_known() {
+                return Ok(Value::unknown(Type::Dynamic).mark(coll.marks()));
+            }
+            let Value::String(name) = &k else {
+                return Err(invalid(""));
+            };
+            match c {
+                Value::Object(m) => match m.get(&**name) {
+                    Some(v) => v.clone(),
+                    None => {
+                        let hint = match was_number {
+                            true => {
+                                " An object only supports looking up attributes by name, \
+                                     not by numeric index."
+                            }
+                            false => "",
+                        };
+                        bail!("key \"{name}\" not found in object (unsupported attribute).{hint}");
+                    }
+                },
+                _ => return Err(invalid("")),
+            }
+        }
+        Kind::Set => bail!(
+            "Invalid index: Elements of a set are identified only by their value and don't have \
+             any separate index or key to select with, so it's only possible to perform \
+             operations across all elements of the set."
+        ),
+        Kind::Other => bail!("cannot index a {}", c.ty().friendly_name()),
+    };
+    Ok(v.mark(marks))
+}
+
+/// A literal: numbers as cty reads their text (512 bits), lists as tuples, maps as objects
+/// whose keys may be templates (a marked key marks the object, an unknown one makes it
+/// unknown).
+fn literal(val: &Lit, ctx: &EvalContext) -> Result<Value> {
+    Ok(match val {
+        Lit::Null => Value::null(Type::Dynamic),
+        Lit::Bool(b) => Value::Bool(*b),
+        Lit::Int(i) => Value::Number(
+            Number::parse(&i.to_string()).ok_or_else(|| anyhow!("invalid number {i}"))?,
+        ),
+        // The shortest text that reads back as the f64 hcl-rs gave (design 0003, step 6 reads
+        // the source text instead).
+        Lit::Float(f) => Value::Number(
+            Number::parse(&format!("{f}"))
+                .filter(|_| f.is_finite())
+                .ok_or_else(|| unsupported(format!("the number {f} is not supported")))?,
+        ),
+        Lit::String(s) => Value::string(s),
+        Lit::Expr(expr) => eval_expr(expr, ctx)?,
+        Lit::List(items) => Value::tuple(
+            items
+                .iter()
+                .map(|v| literal(v, ctx))
+                .collect::<Result<_>>()?,
+        ),
+        Lit::Map(entries) => {
+            let mut map = BTreeMap::new();
+            let mut marks = Marks::NONE;
+            let mut unknown_key = false;
+            for (k, v) in entries {
+                let key = if is_template(k) {
+                    let (kv, m) = eval_expr(&crate::hcl::parser::parse_template(k)?, ctx)?.unmark();
+                    marks = marks.union(m);
+                    if kv.is_null() {
+                        bail!("map key `{k}`: Null value as key: Can't use a null value as a key.");
+                    }
+                    if !kv.is_known() {
+                        unknown_key = true;
+                        continue;
+                    }
+                    match convert(&kv, &Type::String) {
+                        Ok(Value::String(s)) => s.to_string(),
+                        _ => bail!(
+                            "map key `{}`: expected a string, got {}",
+                            k,
+                            kv.ty().friendly_name()
+                        ),
+                    }
+                } else {
+                    k.clone()
+                };
+                let value = literal(v, ctx).with_context(|| format!("in `{}`", k))?;
+                map.insert(key, value);
+            }
+            match unknown_key {
+                true => Value::unknown(Type::Dynamic),
+                false => Value::object(map),
+            }
+            .mark(marks)
+        }
+    })
 }
 
 fn is_template(s: &str) -> bool {
     s.contains("${") || s.contains("%{")
 }
 
-/// Resolve a literal Value, evaluating `${...}` templates embedded in strings and keys.
-fn resolve_value_json(val: &Value, ctx: &EvalContext) -> Result<Json> {
-    Ok(match val {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Int(i) => serde_json::Number::from_i128(*i).map_or(Json::Null, Json::Number),
-        Value::Float(f) => super::number::float_json(*f)?,
-        Value::String(s) => Json::String(not_marker(nfc(s.clone()))?),
-        Value::Expr(expr) => eval_expr(expr, ctx)?,
-        Value::List(items) => Json::Array(
-            items
-                .iter()
-                .map(|v| resolve_value_json(v, ctx))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Map(entries) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in entries {
-                let key = if is_template(k) {
-                    let kv = eval_expr(&crate::hcl::parser::parse_template(k)?, ctx)?;
-                    if is_unknown(&kv) {
-                        return Ok(unknown());
-                    }
-                    scalar_to_string(&kv).with_context(|| format!("map key `{}`", k))?
-                } else {
-                    nfc(k.clone())
-                };
-                let value = resolve_value_json(v, ctx).with_context(|| format!("in `{}`", k))?;
-                map.insert(key, value);
-            }
-            Json::Object(map)
-        }
-    })
-}
-
-// ─── Operators ──────────────────────────────────────────────────────────────
+// ─── Operators (JSON, for today's function implementations) ─────────────────
 
 pub(crate) fn type_name(v: &Json) -> &'static str {
     match v {
@@ -1242,17 +1884,6 @@ pub(crate) fn type_name(v: &Json) -> &'static str {
         Json::String(_) => "string",
         Json::Array(_) => "list",
         Json::Object(_) => "object",
-    }
-}
-
-fn to_number(v: &Json) -> Result<f64> {
-    match v {
-        Json::Number(n) => n.as_f64().ok_or_else(|| anyhow!("invalid number {}", n)),
-        Json::String(s) => match super::number::Dec::parse(s) {
-            Some(d) => d.text().parse::<f64>().map_err(|e| anyhow!("{e}")),
-            None => bail!("cannot convert \"{}\" to a number", s),
-        },
-        other => bail!("expected a number, got {}", type_name(other)),
     }
 }
 
@@ -1316,65 +1947,9 @@ fn scalar_to_string(v: &Json) -> Result<String> {
     }
 }
 
-fn binary_op(op: BinOp, l: &Json, r: &Json) -> Result<Json> {
-    use super::functions::num_arg;
-    let nums = || -> Result<(serde_json::Number, serde_json::Number)> {
-        let operand = |v: &Json, which: &str| {
-            num_arg(v, which).map_err(|e| match e.downcast_ref::<Unsupported>() {
-                Some(_) => e,
-                None => anyhow!("Unsuitable value for {which} operand: a number is required"),
-            })
-        };
-        Ok((operand(l, "left")?, operand(r, "right")?))
-    };
-    Ok(match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-            let (a, b) = nums()?;
-            let c = match op {
-                BinOp::Add => '+',
-                BinOp::Sub => '-',
-                BinOp::Mul => '*',
-                BinOp::Div => '/',
-                _ => '%',
-            };
-            super::number::arith(c, &a, &b)?
-        }
-        BinOp::Eq | BinOp::NotEq => {
-            super::number::check_exact(l)?;
-            super::number::check_exact(r)?;
-            Json::Bool(values_equal(l, r) == (op == BinOp::Eq))
-        }
-        BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
-            let (a, b) = nums()?;
-            let ord = super::number::exact(&a)?.cmp(&super::number::exact(&b)?);
-            Json::Bool(match op {
-                BinOp::Lt => ord.is_lt(),
-                BinOp::Lte => ord.is_le(),
-                BinOp::Gt => ord.is_gt(),
-                _ => ord.is_ge(),
-            })
-        }
-        // A null operand: `null || true` is true, `x && null` false, `null || false` an
-        // error, as in Terraform.
-        BinOp::And => {
-            let a = logic_operand(l).context("left operand")?;
-            let b = logic_operand(r).context("right operand")?;
-            Json::Bool(a == Some(true) && b == Some(true))
-        }
-        BinOp::Or => match (
-            logic_operand(l).context("left operand")?,
-            logic_operand(r).context("right operand")?,
-        ) {
-            (Some(true), _) | (_, Some(true)) => Json::Bool(true),
-            (Some(false), Some(false)) => Json::Bool(false),
-            _ => bail!("an operand of `||` must not be null"),
-        },
-    })
-}
-
 // ─── Functions ──────────────────────────────────────────────────────────────
 
-fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<Json> {
+fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<Value> {
     let name = name.strip_prefix("core::").unwrap_or(name);
     match name {
         // try/can catch evaluation errors, so they take unevaluated arguments. Mistakes in
@@ -1389,6 +1964,8 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             let mut last_err = None;
             for arg in args {
                 match eval_expr(arg, ctx) {
+                    // Not wholly known: which argument succeeds may still change.
+                    Ok(v) if !v.is_wholly_known() => return Ok(Value::unknown(Type::Dynamic)),
                     Ok(v) => return Ok(v),
                     Err(e) if is_uncatchable(&e) => return Err(e),
                     Err(e) => last_err = Some(e),
@@ -1402,10 +1979,10 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
                 bail!("can() expects 1 argument, got {}", args.len());
             }
             match eval_expr(&args[0], ctx) {
-                Ok(v) if contains_unknown(&v) => Ok(unknown()),
-                Ok(_) => Ok(Json::Bool(true)),
+                Ok(v) if !v.is_wholly_known() => Ok(Value::unknown(Type::Bool)),
+                Ok(_) => Ok(Value::Bool(true)),
                 Err(e) if is_uncatchable(&e) => Err(e),
-                Err(_) => Ok(Json::Bool(false)),
+                Err(_) => Ok(Value::Bool(false)),
             }
         }
         _ => {
@@ -1413,33 +1990,18 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
                 .iter()
                 .map(|a| eval_expr(a, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            // The length of a list or map with unknown elements is known (count depends on it).
-            // Not a list: oxid cannot tell it from a set, whose unknown elements may merge.
-            let known_length = name == "length" && matches!(values.as_slice(), [Json::Object(_)]);
-            if !known_length && values.iter().any(contains_unknown) {
-                // Function results over unknown inputs are unknown (whole-value)
-                if !is_builtin(name) {
-                    return Err(unsupported(format!(
-                        "call to unknown function `{name}()` (not supported by oxid)"
-                    )));
-                }
-                return Ok(unknown());
-            }
-            // Comparing a number oxid does not hold exactly would decide by digits it lacks.
-            if COMPARES.contains(&name) {
-                values.iter().try_for_each(super::number::check_exact)?;
-            }
-            let v = builtin(name, &values).map(nfc_json)?;
-            // Only the phase functions return unknown for known arguments; any other unknown
-            // marker in a result came from input text (`base64decode` of its bytes).
-            if !matches!(name, "timestamp" | "uuid" | "bcrypt" | "plantimestamp")
-                && contains_unknown(&v)
-            {
+            if !is_builtin(name) {
                 return Err(unsupported(format!(
-                    "{name}() produced text that is oxid's unknown-value marker"
+                    "call to unknown function `{name}()` (not supported by oxid)"
                 )));
             }
-            Ok(v)
+            super::funcspec::call(name, &values, |json| {
+                // Comparing a number oxid does not hold exactly would decide by digits it lacks.
+                if COMPARES.contains(&name) {
+                    json.iter().try_for_each(super::number::check_exact)?;
+                }
+                builtin(name, json)
+            })
         }
     }
 }
@@ -1484,12 +2046,15 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 }
                 let head = parts[0].as_str();
                 let name = parts.get(1).filter(|n| !n.starts_with('['));
-                if bound.iter().any(|b| b == head) || ctx.bindings.contains_key(head) {
+                if bound.iter().any(|b| b == head)
+                    || ctx.bindings.contains_key(head)
+                    || head == SPLAT_ITEM
+                {
                     return Ok(());
                 }
                 match (head, name) {
                     ("var", Some(n)) => {
-                        if !ctx.var_defaults.contains_key(n) && !ctx.scope.variables.contains(n) {
+                        if !ctx.var_values.contains_key(n) && !ctx.scope.variables.contains(n) {
                             bail!("reference to undeclared variable `var.{}`", n);
                         }
                     }
@@ -1587,11 +2152,11 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
             }
         }
     }
-    fn walk_value(v: &Value, ctx: &EvalContext, bound: &mut Vec<String>) -> Result<()> {
+    fn walk_value(v: &Lit, ctx: &EvalContext, bound: &mut Vec<String>) -> Result<()> {
         match v {
-            Value::Expr(e) => walk(e, ctx, bound),
-            Value::List(items) => items.iter().try_for_each(|i| walk_value(i, ctx, bound)),
-            Value::Map(entries) => entries.iter().try_for_each(|(k, i)| {
+            Lit::Expr(e) => walk(e, ctx, bound),
+            Lit::List(items) => items.iter().try_for_each(|i| walk_value(i, ctx, bound)),
+            Lit::Map(entries) => entries.iter().try_for_each(|(k, i)| {
                 if is_template(k) {
                     walk(&crate::hcl::parser::parse_template(k)?, ctx, bound)?;
                 }
@@ -1698,11 +2263,6 @@ fn dedupe(items: &[Json]) -> Vec<Json> {
     out
 }
 
-/// A set's elements in cty's order (see `functions::set_order`).
-fn set_elements(items: &[Json]) -> Result<Vec<Json>> {
-    super::functions::set_order(items.to_vec(), None)
-}
-
 /// One `regex()` match as Terraform returns it: the matched text when the pattern has no
 /// capture groups, else a list of the groups or an object of the named groups (null for a
 /// group that did not participate).
@@ -1748,65 +2308,6 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         Ok(())
     };
     Ok(match name {
-        "tolist" | "toset" => {
-            arity(1)?;
-            match &a[0] {
-                Json::Null => Json::Null,
-                Json::Array(items) if name == "toset" => {
-                    Json::Array(set_elements(&unify_elements(items)?)?)
-                }
-                Json::Array(items) => Json::Array(unify_elements(items)?),
-                other => bail!("cannot convert {} to a list or set", type_name(other)),
-            }
-        }
-        "tomap" => {
-            arity(1)?;
-            match &a[0] {
-                Json::Null => Json::Null,
-                // A map's values have one type, as cty converts an object to a map.
-                Json::Object(m) => {
-                    let values: Vec<Json> = m.values().cloned().collect();
-                    Json::Object(m.keys().cloned().zip(unify(&values)?).collect())
-                }
-                other => bail!("cannot convert {} to a map", type_name(other)),
-            }
-        }
-        // Marks are worked out from references (`marks.rs`): the value passes through.
-        "sensitive" | "nonsensitive" => {
-            arity(1)?;
-            // Provider diagnostics and log lines are masked with it (see `RUN_SECRETS`).
-            if name == "sensitive" {
-                let mut secrets = Vec::new();
-                string_leaves(&a[0], &mut secrets);
-                note_run_secrets(&secrets);
-            }
-            a[0].clone()
-        }
-        "tostring" => {
-            arity(1)?;
-            match &a[0] {
-                Json::Null | Json::String(_) => a[0].clone(),
-                Json::Number(n) => Json::String(super::number::to_text(n)?),
-                Json::Bool(b) => Json::String(b.to_string()),
-                other => bail!("cannot convert {} to a string", type_name(other)),
-            }
-        }
-        "tonumber" => {
-            arity(1)?;
-            match &a[0] {
-                Json::Null | Json::Number(_) => a[0].clone(),
-                Json::String(s) => parse_number(s)?
-                    .ok_or_else(|| anyhow!("cannot convert \"{}\" to a number", s))?,
-                other => bail!("cannot convert {} to number", type_name(other)),
-            }
-        }
-        "tobool" => {
-            arity(1)?;
-            match &a[0] {
-                Json::Null => Json::Null,
-                other => Json::Bool(to_bool(other)?),
-            }
-        }
         "jsonencode" => {
             arity(1)?;
             Json::String(crate::cty::json::json_text(&a[0])?)
@@ -2146,11 +2647,13 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
 }
 
 /// Build a map of variable name -> value from workspace variables (defaults, after
-/// .tfvars and TF_VAR_* overrides), converted to their `type` and checked against
-/// `nullable` and their `validation` rules. Variables without a value are absent.
-pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<String, Json>> {
+/// .tfvars and TF_VAR_* overrides), as OpenTofu prepares them: `optional` defaults applied,
+/// converted to their `type` (`any` keeps the value's own type), checked against `nullable`
+/// and their `validation` rules, and marked sensitive when declared so. Variables without a
+/// value are absent.
+pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<String, Value>> {
     let empty_ctx = EvalContext::plan_only(HashMap::new());
-    let mut defaults = HashMap::new();
+    let mut values = HashMap::new();
     for var in &workspace.variables {
         if let Some(ref default) = var.default {
             let value = eval_expr(default, &empty_ctx);
@@ -2168,32 +2671,36 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
             }
             let mut value =
                 value.with_context(|| format!("in value of variable `{}`", var.name))?;
+            let mut secrets = Vec::new();
             if var.sensitive {
-                let mut secrets = Vec::new();
-                string_leaves(&value, &mut secrets);
+                value_string_leaves(&value, &mut secrets);
                 note_run_secrets(&secrets);
             }
             if let Some(ref ty) = var.var_type {
-                let mut secrets = Vec::new();
-                if var.sensitive {
-                    string_leaves(&value, &mut secrets);
-                }
-                let converted = convert_to_type(value, &parse_type(ty)?, "");
+                let constraint = crate::cty::typeexpr::parse(ty, &optional_default)
+                    .with_context(|| format!("in the type of variable `{}`", var.name))?;
+                let converted = constraint.convert(&value);
                 // The path names map keys, which may be secret too.
                 if let (Err(e), true) = (&converted, var.sensitive && var.from_input) {
-                    let text = e.root_cause().to_string();
-                    let what = text.rsplit(": ").next().unwrap_or_default();
+                    let msg = match e.downcast_ref::<crate::cty::ConvertError>() {
+                        Some(c) => c.msg.clone(),
+                        None => e.to_string(),
+                    };
                     bail!(
                         "Invalid value for input variable: The given value is not suitable for \
                          var.{}, which is sensitive: {}",
                         var.name,
-                        match what.ends_with(" is required") {
-                            true => what,
+                        match msg.ends_with(" is required") {
+                            true => msg.as_str(),
                             false => "the value does not convert to its type",
                         }
                     );
                 }
                 value = converted
+                    .map_err(|e| match e.downcast_ref::<crate::cty::ConvertError>() {
+                        Some(c) if !c.path.0.is_empty() => anyhow!("{}: {}", c.path, c.msg),
+                        _ => e,
+                    })
                     .with_context(|| {
                         format!("Invalid value for variable `{}` (type {})", var.name, ty)
                     })
@@ -2205,26 +2712,29 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
                     var.name
                 );
             }
-            defaults.insert(var.name.clone(), value);
+            if var.sensitive {
+                value = value.mark(Marks::SENSITIVE);
+            }
+            values.insert(var.name.clone(), value);
         }
     }
     // Validation rules, once every value is known
-    let ctx = EvalContext::for_workspace(workspace, defaults.clone(), Arc::new(DashMap::new()));
+    let ctx = EvalContext::for_workspace(workspace, values.clone(), Arc::new(DashMap::new()));
     for var in workspace
         .variables
         .iter()
-        .filter(|v| defaults.contains_key(&v.name))
+        .filter(|v| values.contains_key(&v.name))
     {
         for rule in &var.validation {
-            let ok = eval_expression(&rule.condition, &ctx)
+            let ok = eval(&rule.condition, &ctx)
                 .with_context(|| format!("in validation condition of variable `{}`", var.name))?;
-            if contains_unknown(&ok) {
+            if !ok.is_wholly_known() {
                 bail!(
                     "validation condition of variable `{}` depends on values not known until apply",
                     var.name
                 );
             }
-            if !to_bool(&ok)
+            if !condition_true(&ok)
                 .with_context(|| format!("validation condition of variable `{}`", var.name))?
             {
                 bail!(
@@ -2235,7 +2745,27 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
             }
         }
     }
-    Ok(defaults)
+    Ok(values)
+}
+
+/// An `optional(type, default)` default, which OpenTofu evaluates without references or
+/// function calls.
+fn optional_default(d: &hcl::Expression) -> Result<Value> {
+    let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
+    crate::hcl::parser::check_constant(&d)
+        .context("Invalid default value for optional attribute")?;
+    eval_expr(&d, &EvalContext::plan_only(HashMap::new()))
+}
+
+/// A known condition's value as a bool (cty's conversion: `"true"` is true).
+fn condition_true(v: &Value) -> Result<bool> {
+    if v.is_null() {
+        bail!("a bool is required, got null");
+    }
+    match convert(v.unmarked(), &Type::Bool) {
+        Ok(Value::Bool(b)) => Ok(b),
+        _ => bail!("a bool is required, got {}", v.ty().friendly_name()),
+    }
 }
 
 /// Check an output's `precondition` blocks, as OpenTofu does. A condition not known yet is
@@ -2247,14 +2777,14 @@ pub fn check_output_preconditions(
 ) -> Result<()> {
     for rule in &output.preconditions {
         let what = || format!("in precondition of output \"{}\"", output.name);
-        let ok = eval_expression(&rule.condition, ctx).with_context(what)?;
-        if contains_unknown(&ok) {
+        let ok = eval(&rule.condition, ctx).with_context(what)?;
+        if !ok.is_wholly_known() {
             if at_apply {
                 bail!("{}: the condition is still unknown after apply", what());
             }
             continue;
         }
-        if !to_bool(&ok).with_context(what)? {
+        if !condition_true(&ok).with_context(what)? {
             bail!(
                 "output \"{}\": Module output value precondition failed: {}",
                 output.name,
@@ -2263,14 +2793,6 @@ pub fn check_output_preconditions(
         }
     }
     Ok(())
-}
-
-/// [`crate::cty::typeexpr::convert_to_type`], evaluating `optional` defaults here.
-fn convert_to_type(v: Json, ty: &hcl::Expression, path: &str) -> Result<Json> {
-    crate::cty::typeexpr::convert_to_type(v, ty, path, &|d| {
-        let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
-        eval_expr(&d, &EvalContext::plan_only(HashMap::new()))
-    })
 }
 
 /// Evaluate every local once (unknowns allowed) so cycles and bad references

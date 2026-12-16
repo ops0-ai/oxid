@@ -12,12 +12,16 @@ use std::sync::Arc;
 use chrono::TimeZone;
 use oxid::config::loader::load_workspace;
 use oxid::executor::engine::{build_variable_defaults, eval_expression, EvalContext};
+use oxid::executor::eval::eval;
 use oxid::executor::eval::Unsupported;
 use oxid::executor::functions::{call, FnEnv, Phase};
 use oxid::executor::marks::Marks;
-use oxid::executor::unknown::{contains_unknown, is_unknown};
+use oxid::executor::unknown::is_unknown;
 use oxid::hcl::parser::parse_expression_str;
 use serde_json::{json, Value};
+
+#[path = "common/states.rs"]
+mod states;
 
 /// JSON values equal as cty values: numbers by value.
 fn same(a: &Value, b: &Value) -> bool {
@@ -54,10 +58,17 @@ fn test_functions_match_opentofu_corpus() {
     let mut unsupported = 0;
     for case in cases {
         let expr_text = case["expr"].as_str().unwrap();
+        // The typed value as cty's JSON text (`tofu console` shows `jsonencode` of it, which
+        // fails on an infinity), or unknown.
         let result = parse_expression_str(expr_text).and_then(|e| {
-            let v = eval_expression(&e, &ctx)?;
+            let v = eval(&e, &ctx)?;
             let mut marks = Marks::new(&ws, HashMap::new(), &vars, &HashSet::new());
-            Ok((v, marks.expr_paths(&e)))
+            let marks = marks.expr_paths(&e);
+            if !v.is_wholly_known() {
+                return Ok((None, marks));
+            }
+            let (v, _) = v.unmark_deep();
+            Ok((Some(oxid::cty::json::encode(&v, &v.ty())?), marks))
         });
         let fail = |why: String| (expr_text, why);
         if case["unsupported"] == json!(true) {
@@ -70,7 +81,7 @@ fn test_functions_match_opentofu_corpus() {
         }
         if case.get("error").is_some() {
             if let Ok((v, _)) = &result {
-                failures.push(fail(format!("OpenTofu errors, oxid gave {v}")));
+                failures.push(fail(format!("OpenTofu errors, oxid gave {v:?}")));
             }
             continue;
         }
@@ -102,21 +113,28 @@ fn test_functions_match_opentofu_corpus() {
                 "sensitivity: OpenTofu {tofu_marks}, oxid {oxid_marks} ({marks:?})"
             )));
         }
-        if case["unknown"] == json!(true) {
-            if !contains_unknown(&v) {
+        let unknown = case["unknown"] == json!(true);
+        let v = match (v, unknown) {
+            (None, true) => continue,
+            (Some(v), true) => {
                 failures.push(fail(format!("OpenTofu: unknown, oxid: {v}")));
+                continue;
             }
-            continue;
-        }
-        let text = case["json"].as_str().unwrap();
-        let Ok(want) = serde_json::from_str::<Value>(text) else {
-            // A number past f64 (1e400): oxid must have refused it, which it did not.
-            failures.push(fail(format!("OpenTofu {text}, beyond f64, oxid {v}")));
-            continue;
+            (None, false) => {
+                failures.push(fail("OpenTofu: known, oxid: unknown".into()));
+                continue;
+            }
+            (Some(v), false) => v,
         };
-        let want = &want;
-        if !same(want, &v) {
-            failures.push(fail(format!("OpenTofu {want}, oxid {v}")));
+        let text = case["json"].as_str().unwrap();
+        // Numbers past f64 (1e400) are compared by their exact value.
+        match (
+            serde_json::from_str::<Value>(text),
+            serde_json::from_str::<Value>(&v),
+        ) {
+            (Ok(want), Ok(got)) if same(&want, &got) => {}
+            (Err(_), Err(_)) if exact(text) == exact(&v) => {}
+            _ => failures.push(fail(format!("OpenTofu {text}, oxid {v}"))),
         }
     }
     let gaps = read_gaps(&dir.join("gaps.txt"));
@@ -186,6 +204,13 @@ fn test_functions_match_opentofu_corpus() {
     // (here, since this test owns the process's working directory).
     #[cfg(unix)]
     check_abspath_keeps_symlinked_pwd(&dir);
+}
+
+/// JSON text as cty reads and writes it again: numbers with every digit.
+fn exact(text: &str) -> Option<String> {
+    let ty = oxid::cty::json::implied_type(text).ok()?;
+    let v = oxid::cty::json::decode(text, &ty).ok()?;
+    oxid::cty::json::encode(&v, &ty).ok()
 }
 
 /// gaps.txt: one `<step> <expr>` per line (`#` comments), each a corpus case oxid gets wrong
@@ -391,15 +416,21 @@ fn test_errors_hide_values_derived_from_marked_resources_and_each() {
          resource \"null_resource\" \"e\" {\n  for_each = { a = upper(var.s) }\n}\n",
     )]);
     let vars = build_variable_defaults(&ws).unwrap();
-    let states = Arc::new(dashmap::DashMap::new());
-    states.insert(
-        "null_resource.a".to_string(),
-        json!({"triggers": {"y": "topsecret", "w": "clear"}}),
-    );
-    states.insert(
-        "null_resource.u".to_string(),
-        json!({"triggers": {"y": "HUNTER2"}}),
-    );
+    // As the engine keeps them: marked where the configuration marked them.
+    let states = states::states([
+        (
+            "null_resource.a",
+            states::state(
+                &json!({"triggers": {"y": "topsecret", "w": "clear"}}),
+                None,
+                &[r#"triggers["y"]"#],
+            ),
+        ),
+        (
+            "null_resource.u",
+            states::state(&json!({"triggers": {"y": "HUNTER2"}}), None, &["triggers"]),
+        ),
+    ]);
     let ctx = EvalContext::for_workspace(&ws, vars.clone(), states);
     for (src, secret) in [
         (
@@ -413,7 +444,8 @@ fn test_errors_hide_values_derived_from_marked_resources_and_each() {
         let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
         assert!(!format!("{e:#}").contains(secret), "{src}: {e:#}");
     }
-    let index = oxid::config::types::ResourceIndex::ForEach("a".into(), "\"HUNTER2\"".into());
+    let value = oxid::cty::Value::string("HUNTER2").mark(oxid::cty::Marks::SENSITIVE);
+    let index = oxid::config::types::ResourceIndex::ForEach("a".into(), Arc::new(value));
     let ctx = EvalContext::for_workspace(&ws, vars, Arc::default()).with_index(Some(&index));
     for src in ["tonumber(each.value)", "{k = 1}[each.value]"] {
         let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
@@ -462,7 +494,7 @@ fn test_input_values_are_constant_and_sensitive_ones_are_not_echoed() {
         ),
     ]);
     assert_eq!(
-        build_variable_defaults(&ws).unwrap()["r6s"],
+        oxid::executor::eval::to_json(&build_variable_defaults(&ws).unwrap()["r6s"]).unwrap(),
         json!({"a": "v"})
     );
     // An index that fails keeps its error, without the value.

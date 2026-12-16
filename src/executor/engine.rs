@@ -18,10 +18,11 @@ use crate::state::models::RowWrite;
 use super::journal::StateWriter;
 
 pub use super::eval::{
-    attributes_to_json, build_variable_defaults, check_output_preconditions, eval_expression,
-    validate_locals, EvalContext, EvalScope,
+    attributes_to_json, attributes_to_value, build_variable_defaults, check_output_preconditions,
+    eval_expression, validate_locals, EvalContext, EvalScope, StateType,
 };
 use super::unknown::{contains_unknown, unknown_paths, UNKNOWN_SENTINEL};
+use crate::cty::Value;
 
 /// The action to take for a resource.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -304,7 +305,7 @@ impl ResourceEngine {
 
         // Marks from references (see `marks.rs`): the same whether values are known or not.
         // A sensitive `for_each` is refused before it is expanded, so its keys never show.
-        let mut schema_keys = self.schema_marks(workspace, &provider_map).await;
+        let (mut schema_keys, types) = self.schema_marks(workspace, &provider_map).await;
         // `count = 0` and the like: no instances, so nothing to mark.
         let empty = resource_graph::statically_empty(workspace, &var_defaults);
         if !destroy {
@@ -366,7 +367,6 @@ impl ResourceEngine {
                 Some(current) => current,
                 None => StoredInstance::from_row(res)?,
             };
-            resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address.clone(), stored);
         }
         kept_marks(&mut schema_keys, workspace, &prior_states);
@@ -374,8 +374,13 @@ impl ResourceEngine {
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&prior_states))
-                .with_schema_marks(workspace, schema_keys.clone()),
+                .with_schema_marks(workspace, schema_keys.clone())
+                .with_types(types),
         );
+        for (address, stored) in &prior_states {
+            let state = scope.state_value(address, &stored.state, &stored.sensitive_attrs);
+            resource_states.insert(address.clone(), state);
+        }
         // As destroy refuses: those gone outside oxid are only forgotten.
         let in_state = managed_addresses(&rows);
         let to_destroy_set: std::collections::HashSet<String> = to_destroy
@@ -760,10 +765,10 @@ impl ResourceEngine {
         // Build variables map from workspace config (resolved defaults)
         let mut variables = std::collections::HashMap::new();
         for var in &workspace.variables {
-            let value = var_defaults
-                .get(&var.name)
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            let value = match var_defaults.get(&var.name) {
+                Some(v) => super::eval::to_json(v)?,
+                None => serde_json::Value::Null,
+            };
             variables.insert(var.name.clone(), serde_json::json!({"value": value}));
         }
 
@@ -816,7 +821,7 @@ impl ResourceEngine {
         // Shared map of completed resource states for cross-resource reference resolution.
         // As each resource completes, its new state is inserted here so dependents can
         // resolve references like `aws_s3_bucket.public_scripts.id`.
-        let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
+        let resource_states: Arc<DashMap<String, Value>> = Arc::new(DashMap::new());
         // Stored states, read once (the run holds locks on everything it changes).
         let mut rows = backend
             .list_resources(
@@ -828,13 +833,14 @@ impl ResourceEngine {
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
-        let mut schema_keys = self.schema_marks(workspace, &provider_map).await;
+        let (mut schema_keys, types) = self.schema_marks(workspace, &provider_map).await;
         kept_marks(&mut schema_keys, workspace, &stored_states);
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(workspace, schema_keys),
+                .with_schema_marks(workspace, schema_keys)
+                .with_types(types),
         );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
@@ -1092,10 +1098,15 @@ impl ResourceEngine {
                             // not the stored ones (drift).
                             // shortcut: the refreshed state is not saved, as Terraform's apply
                             // does; the next refresh finds the same drift.
+                            let stored_marks = stored
+                                .map(|s| s.sensitive_attrs.as_slice())
+                                .unwrap_or_default();
                             if let Some(state) =
                                 approved.get(address).and_then(|c| c.prior_state.clone())
                             {
-                                resource_states.insert(address.clone(), state.clone());
+                                let typed =
+                                    eval_ctx.scope.state_value(address, &state, stored_marks);
+                                resource_states.insert(address.clone(), typed);
                                 return Ok(Some(state));
                             }
                             if let Some(stored) = stored {
@@ -1108,7 +1119,9 @@ impl ResourceEngine {
                                 )
                                 .await
                                 .with_context(|| format!("{}: upgrading state failed", address))?;
-                                resource_states.insert(address.clone(), state.clone());
+                                let typed =
+                                    eval_ctx.scope.state_value(address, &state, stored_marks);
+                                resource_states.insert(address.clone(), typed);
                                 debug!(
                                     event = "resource.skip",
                                     address = %address,
@@ -1306,7 +1319,7 @@ impl ResourceEngine {
                                         row.private = prior_private.to_vec();
                                         row.schema_version = Some(version);
                                     }
-                                    row.sensitive_attrs = marks;
+                                    row.sensitive_attrs = marks.clone();
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
                                     let saved = serde_json::from_str(&row.attributes_json)?;
                                     let attrs = history_attributes(&saved, &row.sensitive_attrs)?;
@@ -1323,7 +1336,8 @@ impl ResourceEngine {
                                         )
                                         .await?;
                                 }
-                                resource_states.insert(address.clone(), prior.clone());
+                                let typed = eval_ctx.scope.state_value(address, prior, &marks);
+                                resource_states.insert(address.clone(), typed);
                                 return Ok(Some(prior.clone()));
                             }
                         }
@@ -1522,7 +1536,8 @@ impl ResourceEngine {
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
                             // Insert into shared resource states for dependent resources
-                            resource_states.insert(address.clone(), new_state.clone());
+                            let typed = eval_ctx.scope.state_value(address, new_state, &marks);
+                            resource_states.insert(address.clone(), typed);
                             // Its schema-sensitive values, new in this run, mask provider text.
                             let base = address.split('[').next().unwrap_or_default();
                             if let Some(keys) = eval_ctx.scope.schema_marks.get(base) {
@@ -1613,18 +1628,20 @@ impl ResourceEngine {
                         }
                         // Read during plan: apply uses what the approved plan used, as
                         // Terraform does (a new read can return something else).
-                        if let Some(state) =
-                            approved.get(address).and_then(|c| c.planned_state.clone())
-                        {
-                            resource_states.insert(address.clone(), state.clone());
-                            return Ok(Some(state));
-                        }
                         let eval_ctx = EvalContext::with_states(
                             var_defaults.clone(),
                             Arc::clone(&resource_states),
                         )
                         .with_scope(scope)
                         .with_index(index.as_ref());
+                        let marks = plan_sensitive.get(address).cloned().unwrap_or_default();
+                        if let Some(state) =
+                            approved.get(address).and_then(|c| c.planned_state.clone())
+                        {
+                            let typed = eval_ctx.scope.state_value(address, &state, &marks);
+                            resource_states.insert(address.clone(), typed);
+                            return Ok(Some(state));
+                        }
                         let user_config = attributes_to_json(&config.attributes, &eval_ctx)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
@@ -1646,7 +1663,8 @@ impl ResourceEngine {
                             .await
                             .with_context(|| format!("{}: reading data source failed", address))?;
                         // Store data source state for dependent resources
-                        resource_states.insert(address.clone(), state.clone());
+                        let typed = eval_ctx.scope.state_value(address, &state, &marks);
+                        resource_states.insert(address.clone(), typed);
                         Ok(Some(state))
                     }
                     DagNode::Output { .. } => {
@@ -1764,7 +1782,7 @@ impl ResourceEngine {
 
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
-        let resource_states: Arc<DashMap<String, serde_json::Value>> = Arc::new(DashMap::new());
+        let resource_states: Arc<DashMap<String, Value>> = Arc::new(DashMap::new());
         let mut stored_states = HashMap::new();
         let mut rows = backend
             .list_resources(
@@ -1792,15 +1810,20 @@ impl ResourceEngine {
                     false => stored = current.clone(),
                 }
             }
-            resource_states.insert(res.address.clone(), stored.state.clone());
             stored_states.insert(res.address.clone(), stored);
         }
+        let (schema_keys, types) = self.schema_marks(workspace, &provider_map).await;
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(workspace, self.schema_marks(workspace, &provider_map).await),
+                .with_schema_marks(workspace, schema_keys)
+                .with_types(types),
         );
+        for (address, stored) in &stored_states {
+            let state = scope.state_value(address, &stored.state, &stored.sensitive_attrs);
+            resource_states.insert(address.clone(), state);
+        }
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
                 .into_iter()
@@ -2386,10 +2409,10 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Plans one DAG node at a time for the walker; shared by all plan tasks.
 struct NodePlanner {
     pm: Arc<ProviderManager>,
-    var_defaults: HashMap<String, serde_json::Value>,
+    var_defaults: HashMap<String, Value>,
     scope: Arc<EvalScope>,
     /// Prior states, then planned states as nodes finish (read by dependents).
-    resource_states: Arc<DashMap<String, serde_json::Value>>,
+    resource_states: Arc<DashMap<String, Value>>,
     /// Stored states, as loaded at the start of the plan.
     prior_states: HashMap<String, StoredInstance>,
     refresh: bool,
@@ -2454,9 +2477,16 @@ impl NodePlanner {
             } => {
                 let eval_ctx = self.eval_ctx(index.as_ref());
 
-                // Build the proposed config as JSON
-                let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                // Build the proposed config as JSON; what it marks marks the planned state.
+                let configured = attributes_to_value(&config.attributes, &eval_ctx)
                     .with_context(|| format!("{}: invalid configuration", address))?;
+                let user_config = super::eval::to_json(&configured)
+                    .with_context(|| format!("{}: invalid configuration", address))?;
+                let configured_marks: Vec<String> = configured
+                    .marked_paths()
+                    .iter()
+                    .filter_map(|(p, _)| p.to_mark_text())
+                    .collect();
 
                 // Pad configs and states with all schema attributes (cty msgpack needs every key)
                 let schema = pm
@@ -2519,7 +2549,13 @@ impl NodePlanner {
                         prior_private = read.private;
                         match read.new_state {
                             Some(refreshed) => {
-                                resource_states.insert(address.clone(), refreshed.clone());
+                                let marks = &stored.map(|s| s.sensitive_attrs.clone());
+                                let typed = self.scope.state_value(
+                                    address,
+                                    &refreshed,
+                                    marks.as_deref().unwrap_or_default(),
+                                );
+                                resource_states.insert(address.clone(), typed);
                                 Some(refreshed)
                             }
                             None => {
@@ -2533,7 +2569,11 @@ impl NodePlanner {
                     }
                     Some(padded) => {
                         // --refresh=false (or refreshed already): the prior state as loaded
-                        resource_states.insert(address.clone(), padded.clone());
+                        let marks = stored.map(|s| s.sensitive_attrs.as_slice());
+                        let typed =
+                            self.scope
+                                .state_value(address, &padded, marks.unwrap_or_default());
+                        resource_states.insert(address.clone(), typed);
                         Some(padded)
                     }
                     None => None,
@@ -2628,7 +2668,8 @@ impl NodePlanner {
                 // Dependents planned later see this resource's planned values
                 if !self.destroy {
                     if let Some(ref planned) = plan_result.planned_state {
-                        resource_states.insert(address.clone(), planned.clone());
+                        let typed = self.scope.state_value(address, planned, &configured_marks);
+                        resource_states.insert(address.clone(), typed);
                         // Its marked values mask provider text and log lines.
                         let base = address.split('[').next().unwrap_or_default();
                         if let Some(keys) = eval_ctx.scope.schema_marks.get(base) {
@@ -2697,7 +2738,7 @@ impl NodePlanner {
 
                 // --refresh=false: skip data source cloud reads, use cached state
                 if !self.refresh {
-                    let cached = resource_states.get(address).map(|c| c.clone());
+                    let cached = self.prior_states.get(address).map(|c| c.state.clone());
                     return Ok(match cached {
                         Some(cached) => {
                             println!("{}: {}", address, "Using cached state".dimmed());
@@ -2714,9 +2755,16 @@ impl NodePlanner {
                     });
                 }
 
-                let user_config =
-                    attributes_to_json(&config.attributes, &self.eval_ctx(index.as_ref()))
+                let configured =
+                    attributes_to_value(&config.attributes, &self.eval_ctx(index.as_ref()))
                         .with_context(|| format!("{}: invalid configuration", address))?;
+                let user_config = super::eval::to_json(&configured)
+                    .with_context(|| format!("{}: invalid configuration", address))?;
+                let configured_marks: Vec<String> = configured
+                    .marked_paths()
+                    .iter()
+                    .filter_map(|(p, _)| p.to_mark_text())
+                    .collect();
                 let schema = pm
                     .get_data_source_schema(provider_source, resource_type)
                     .await
@@ -2776,7 +2824,10 @@ impl NodePlanner {
                     read_start.elapsed().as_secs(),
                     id_str,
                 );
-                resource_states.insert(address.clone(), data_state.clone());
+                let typed = self
+                    .scope
+                    .state_value(address, &data_state, &configured_marks);
+                resource_states.insert(address.clone(), typed);
                 Ok(Some(read_change(Some(data_state), Some(user_config))))
             }
             DagNode::Output { .. } => Ok(None),
@@ -2806,7 +2857,7 @@ pub fn build_provider_map(workspace: &WorkspaceConfig) -> HashMap<String, String
 /// Build the Terraform-compatible `configuration` section for JSON plan output.
 fn build_plan_configuration(
     workspace: &WorkspaceConfig,
-    var_defaults: &HashMap<String, serde_json::Value>,
+    var_defaults: &HashMap<String, Value>,
 ) -> serde_json::Value {
     // --- Provider configs ---
     let mut provider_config = serde_json::Map::new();
@@ -2843,7 +2894,10 @@ fn build_plan_configuration(
             var_obj.insert("description".into(), serde_json::json!(desc));
         }
         if let Some(default) = var_defaults.get(&var.name) {
-            var_obj.insert("default".into(), default.clone());
+            var_obj.insert(
+                "default".into(),
+                super::eval::to_json(default).unwrap_or(serde_json::Value::Null),
+            );
         }
         if var.sensitive {
             var_obj.insert("sensitive".into(), serde_json::json!(true));
@@ -3155,12 +3209,15 @@ pub fn build_full_provider_config(
 /// String values of `sensitive = true` variables: anything showing one is masked in output.
 pub fn sensitive_values(
     workspace: &WorkspaceConfig,
-    var_values: &HashMap<String, serde_json::Value>,
+    var_values: &HashMap<String, Value>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for var in workspace.variables.iter().filter(|v| v.sensitive) {
-        if let Some(v) = var_values.get(&var.name) {
-            strings(v, &mut out);
+        if let Some(v) = var_values
+            .get(&var.name)
+            .and_then(|v| super::eval::to_json(v).ok())
+        {
+            strings(&v, &mut out);
         }
     }
     out
@@ -3194,13 +3251,15 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
 
 impl ResourceEngine {
     /// Schema-sensitive attributes of each resource and data source, by base address (see
-    /// `EvalScope::schema_marks`).
+    /// `EvalScope::schema_marks`), and the type and schema marks of their states (see
+    /// `EvalScope::types`).
     async fn schema_marks(
         &self,
         workspace: &WorkspaceConfig,
         provider_map: &HashMap<String, String>,
-    ) -> HashMap<String, Vec<String>> {
+    ) -> (HashMap<String, Vec<String>>, HashMap<String, StateType>) {
         let mut out = HashMap::new();
+        let mut types = HashMap::new();
         let configs = workspace.resources.iter().map(|r| (r, false));
         for (r, data) in configs.chain(workspace.data_sources.iter().map(|d| (d, true))) {
             let source = resource_graph::resolve_provider_source(r, provider_map);
@@ -3215,10 +3274,28 @@ impl ResourceEngine {
                     pm.get_resource_schema(&source, &r.resource_type).await,
                 ),
             };
-            let keys = schema.ok().flatten().as_deref().map(schema_sensitive_keys);
-            out.insert(base, keys.unwrap_or_default());
+            let keys = schema
+                .ok()
+                .flatten()
+                .as_deref()
+                .map(schema_sensitive_keys)
+                .unwrap_or_default();
+            let ty = match data {
+                true => pm.data_source_type(&source, &r.resource_type).await,
+                false => pm.resource_type(&source, &r.resource_type).await,
+            };
+            if let Ok(ty) = ty {
+                types.insert(
+                    base.clone(),
+                    StateType {
+                        ty,
+                        sensitive: keys.clone(),
+                    },
+                );
+            }
+            out.insert(base, keys);
         }
-        out
+        (out, types)
     }
 }
 
@@ -4277,9 +4354,9 @@ fn destroy_executor(
     pm: Arc<ProviderManager>,
     writer: StateWriter,
     ws_id: String,
-    var_defaults: HashMap<String, serde_json::Value>,
+    var_defaults: HashMap<String, Value>,
     scope: Arc<EvalScope>,
-    resource_states: Arc<DashMap<String, serde_json::Value>>,
+    resource_states: Arc<DashMap<String, Value>>,
     stored_states: Arc<HashMap<String, StoredInstance>>,
     to_destroy: Arc<std::collections::HashSet<String>>,
     // Implied moves (address -> stored row address): the row a delete removes

@@ -1386,6 +1386,11 @@ impl ProviderConnection {
         self.schema()?.resource_type(type_name)
     }
 
+    /// See [`ProviderSchema::data_source_type`].
+    pub fn data_source_type(&self, type_name: &str) -> Result<Type> {
+        self.schema()?.data_source_type(type_name)
+    }
+
     /// See [`ProviderSchema::config_spec`].
     pub fn config_spec(
         &self,

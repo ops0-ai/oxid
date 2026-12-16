@@ -4,9 +4,9 @@ use anyhow::{bail, Context, Result};
 use petgraph::graph::{DiGraph, NodeIndex};
 
 use crate::config::types::{Expression, ResourceConfig, ResourceIndex, WorkspaceConfig};
-use crate::executor::engine::{eval_expression, EvalContext, EvalScope};
-use crate::executor::eval::mask_error;
-use crate::executor::unknown::contains_unknown;
+use crate::cty::{Type, Value};
+use crate::executor::engine::{EvalContext, EvalScope};
+use crate::executor::eval::{eval, mask_error};
 
 /// A node in the resource-level dependency graph.
 #[derive(Debug, Clone)]
@@ -85,24 +85,24 @@ pub type ResourceGraph = DiGraph<DagNode, DependencyEdge>;
 pub fn build_resource_dag(
     workspace: &WorkspaceConfig,
     provider_map: &HashMap<String, String>,
-    var_defaults: &HashMap<String, serde_json::Value>,
+    var_values: &HashMap<String, Value>,
 ) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
-    build_dag(workspace, provider_map, var_defaults, false)
+    build_dag(workspace, provider_map, var_values, false)
 }
 
 /// [`build_resource_dag`] for a destroy, which a sensitive `for_each` does not block.
 pub fn build_destroy_dag(
     workspace: &WorkspaceConfig,
     provider_map: &HashMap<String, String>,
-    var_defaults: &HashMap<String, serde_json::Value>,
+    var_values: &HashMap<String, Value>,
 ) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
-    build_dag(workspace, provider_map, var_defaults, true)
+    build_dag(workspace, provider_map, var_values, true)
 }
 
 fn build_dag(
     workspace: &WorkspaceConfig,
     provider_map: &HashMap<String, String>,
-    var_defaults: &HashMap<String, serde_json::Value>,
+    var_values: &HashMap<String, Value>,
     destroy: bool,
 ) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
     let mut graph = DiGraph::new();
@@ -110,13 +110,13 @@ fn build_dag(
     // Maps base_address -> Vec<NodeIndex> for expanded resources
     let mut base_to_indices: HashMap<String, Vec<NodeIndex>> = HashMap::new();
     // Splats over resources without instances are known (empty), as in OpenTofu.
-    let empty = statically_empty(workspace, var_defaults);
+    let empty = statically_empty(workspace, var_values);
     // Before expanding, so a key made from a secret shows nowhere (`graph`, `import`, ...).
     if !destroy {
-        crate::executor::marks::Marks::new(workspace, HashMap::new(), var_defaults, &empty)
+        crate::executor::marks::Marks::new(workspace, HashMap::new(), var_values, &empty)
             .refuse_sensitive_for_each()?;
     }
-    let eval_ctx = EvalContext::plan_only(var_defaults.clone()).with_scope(std::sync::Arc::new(
+    let eval_ctx = EvalContext::plan_only(var_values.clone()).with_scope(std::sync::Arc::new(
         EvalScope::from_workspace(workspace).with_empty(&empty),
     ));
 
@@ -146,12 +146,11 @@ fn build_dag(
                     .or_default()
                     .push(idx);
             }
-        } else if let Some(keys) = evaluate_for_each(resource, workspace, &eval_ctx)
+        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx)
             .map_err(|e| mask_error(e, &eval_ctx.secrets()))?
         {
-            for (key, value) in &keys {
+            for (key, value) in keys {
                 let address = format!("{}[\"{}\"]", base_address, key);
-                let value_json = serde_json::to_string(value).unwrap_or_default();
                 let node = DagNode::Resource {
                     address: address.clone(),
                     base_address: base_address.clone(),
@@ -159,7 +158,7 @@ fn build_dag(
                     name: resource.name.clone(),
                     provider_source: provider_source.clone(),
                     config: resource.clone(),
-                    index: Some(ResourceIndex::ForEach(key.clone(), value_json)),
+                    index: Some(ResourceIndex::ForEach(key, std::sync::Arc::new(value))),
                 };
                 let idx = graph.add_node(node);
                 insert_node(&mut node_map, address, idx)?;
@@ -446,10 +445,13 @@ fn static_key(index: &str, at: Option<&ResourceIndex>) -> Option<serde_json::Val
     match (index, at) {
         ("count.index", Some(ResourceIndex::Count(i))) => Some(Json::from(*i)),
         ("each.key", Some(ResourceIndex::ForEach(k, _))) => Some(Json::String(k.clone())),
-        // As `EvalContext::with_index` sets `each.value`
-        ("each.value", Some(ResourceIndex::ForEach(k, v))) => {
-            Some(serde_json::from_str(v).unwrap_or_else(|_| Json::String(k.clone())))
-        }
+        // As `EvalContext::with_index` sets `each.value`: a key only when a string or a whole
+        // number.
+        ("each.value", Some(ResourceIndex::ForEach(_, v))) => match v.unmarked() {
+            Value::String(s) => Some(Json::String(s.to_string())),
+            Value::Number(n) => n.as_i64().filter(|i| *i >= 0).map(Json::from),
+            _ => None,
+        },
         ("count.index" | "each.key" | "each.value", _) => None,
         _ => match index.parse::<u64>() {
             Ok(n) => Some(Json::from(n)),
@@ -468,11 +470,11 @@ fn static_key(index: &str, at: Option<&ResourceIndex>) -> Option<serde_json::Val
 /// passes until nothing changes).
 pub fn statically_empty(
     workspace: &WorkspaceConfig,
-    var_defaults: &HashMap<String, serde_json::Value>,
+    var_values: &HashMap<String, Value>,
 ) -> HashSet<String> {
     let mut empty = HashSet::new();
     loop {
-        let ctx = EvalContext::plan_only(var_defaults.clone()).with_scope(std::sync::Arc::new(
+        let ctx = EvalContext::plan_only(var_values.clone()).with_scope(std::sync::Arc::new(
             EvalScope::from_workspace(workspace).with_empty(&empty),
         ));
         let before = empty.len();
@@ -481,8 +483,9 @@ pub fn statically_empty(
             let is_empty = match (&r.count, &r.for_each) {
                 _ if empty.contains(&base) => continue,
                 (Some(_), _) => matches!(evaluate_count(r, &ctx), Ok(Some(0))),
-                (_, Some(_)) => evaluate_for_each(r, workspace, &ctx)
-                    .is_ok_and(|k| k.is_some_and(|k| k.is_empty())),
+                (_, Some(_)) => {
+                    evaluate_for_each(r, &ctx).is_ok_and(|k| k.is_some_and(|k| k.is_empty()))
+                }
                 _ => false,
             };
             if is_empty {
@@ -501,41 +504,27 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
         return Ok(None);
     };
     let addr = format!("{}.{}", resource.resource_type, resource.name);
-    let val = eval_expression(count_expr, ctx).with_context(|| format!("{}: in `count`", addr))?;
-    if contains_unknown(&val) {
+    let val = eval(count_expr, ctx).with_context(|| format!("{}: in `count`", addr))?;
+    let (val, _) = val.unmark_deep();
+    if !val.is_wholly_known() {
         bail!(
             "{}: `count` depends on values that are not known until apply",
             addr
         );
     }
     // OpenTofu's messages, which never show the value (it may be sensitive).
-    let have = match &val {
-        serde_json::Value::Null => bail!(
+    if val.is_null() {
+        bail!(
             "{addr}: Invalid count argument: The given \"count\" argument value is null. An \
              integer is required."
-        ),
-        serde_json::Value::Bool(_) => Some("bool"),
-        serde_json::Value::Array(_) => Some("tuple"),
-        serde_json::Value::Object(_) => Some("object"),
-        _ => None,
-    };
-    if let Some(have) = have {
-        bail!(
-            "{addr}: Incorrect value type: Invalid expression value: number required, but have \
-             {have}."
         );
     }
-    let n = count_number(&val).with_context(|| {
-        format!("{addr}: Incorrect value type: Invalid expression value: a number is required.")
-    })?;
-    // A whole number in Go's int range.
-    const RANGE: f64 = 9_223_372_036_854_775_808.0;
-    let whole = n.as_i64().or_else(|| {
-        n.as_f64()
-            .filter(|f| f.fract() == 0.0 && (-RANGE..RANGE).contains(f))
-            .map(|f| f as i64)
-    });
-    match whole {
+    let n = match crate::cty::convert(&val, &Type::Number) {
+        Ok(Value::Number(n)) => n,
+        Ok(_) => unreachable!("a known number"),
+        Err(e) => bail!("{addr}: Incorrect value type: Invalid expression value: {e}."),
+    };
+    match n.as_i64().filter(|_| n.is_int()) {
         None => bail!(
             "{addr}: Invalid count argument: The given \"count\" argument value is unsuitable: \
              value must be a whole number, between -9223372036854775808 and \
@@ -546,16 +535,6 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
              must be greater than or equal to zero."
         ),
         Some(i) => Ok(Some(i as usize)),
-    }
-}
-
-/// A `count` value as a number. As in Terraform, a numeric string converts (an untyped
-/// variable set by `TF_VAR_n=2` is the string "2").
-pub fn count_number(val: &serde_json::Value) -> Option<serde_json::Number> {
-    match val {
-        serde_json::Value::Number(n) => Some(n.clone()),
-        serde_json::Value::String(s) => s.parse().ok(),
-        _ => None,
     }
 }
 
@@ -573,113 +552,68 @@ fn insert_node(
     Ok(())
 }
 
-/// Evaluate the for_each expression and return key-value pairs, or None if not set.
+/// Evaluate the for_each expression and return its keys and `each.value`s, or None if not
+/// set: a map or object's elements by key, or a set of strings' elements, each its own value.
 fn evaluate_for_each(
     resource: &ResourceConfig,
-    workspace: &WorkspaceConfig,
     ctx: &EvalContext,
-) -> Result<Option<Vec<(String, serde_json::Value)>>> {
+) -> Result<Option<Vec<(String, Value)>>> {
     let Some(ref for_each_expr) = resource.for_each else {
         return Ok(None);
     };
     let addr = format!("{}.{}", resource.resource_type, resource.name);
-    let val =
-        eval_expression(for_each_expr, ctx).with_context(|| format!("{}: in `for_each`", addr))?;
-    if contains_unknown(&val) {
+    let val = eval(for_each_expr, ctx).with_context(|| format!("{}: in `for_each`", addr))?;
+    // shortcut: known keys with unknown values are refused too, as before T5 (design 0003,
+    // section 11) expands them.
+    if !val.is_wholly_known() {
         bail!(
             "{}: `for_each` depends on values that are not known until apply",
             addr
         );
     }
+    let unsuitable = |what: String| {
+        anyhow::anyhow!(
+            "{addr}: Invalid for_each argument: The given \"for_each\" argument value is \
+             unsuitable: {what}"
+        )
+    };
+    // A sensitive `for_each` is refused before (`Marks::refuse_sensitive_for_each`); marks
+    // inside stay on each value.
+    let (val, marks) = val.unmark();
     match val {
-        serde_json::Value::Object(map) => Ok(Some(map.into_iter().collect())),
-        // Lists and sets both evaluate to arrays: only a set (unique keys) is accepted.
-        serde_json::Value::Array(_) if !is_set_expr(for_each_expr, workspace, ctx) => bail!(
-            "{}: Invalid for_each argument: The given \"for_each\" argument value is \
-             unsuitable: the \"for_each\" argument must be a map, or set of strings, and you \
-             have provided a value of type {}. Use toset(...) to make a set of strings.",
-            addr,
-            match for_each_expr {
-                Expression::Reference(p) if p.len() == 2 && p[0] == "var" => workspace
-                    .variables
-                    .iter()
-                    .find(|v| v.name == p[1])
-                    .and_then(|v| v.var_type.clone())
-                    .unwrap_or_else(|| "tuple".into()),
-                _ => "tuple".into(),
-            }
-        ),
-        serde_json::Value::Array(arr) => arr
-            .into_iter()
-            .map(|v| match &v {
-                serde_json::Value::String(s) => Ok((s.clone(), v.clone())),
-                serde_json::Value::Null => bail!(
-                    "{addr}: Invalid for_each argument: The given \"for_each\" argument value \
-                     is unsuitable: \"for_each\" sets must not contain null values."
-                ),
-                _ => bail!("{}: for_each over a set needs string elements", addr),
+        Value::Map(_, m) | Value::Object(m) => Ok(Some(
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.clone().mark(marks)))
+                .collect(),
+        )),
+        Value::Set(Type::String | Type::Dynamic, items) => items
+            .iter()
+            .map(|v| match v.unmarked() {
+                Value::String(s) => Ok((s.to_string(), v.clone().mark(marks))),
+                _ => Err(unsuitable(
+                    "\"for_each\" sets must not contain null values.".into(),
+                )),
             })
             .collect::<Result<Vec<_>>>()
-            // A list branch unified with a set (`c ? toset(l) : ["a", "a"]`) is a set too.
-            .map(|mut keys| {
-                let mut seen = HashSet::new();
-                keys.retain(|(k, _)| seen.insert(k.clone()));
-                Some(keys)
-            }),
-        serde_json::Value::Null => bail!(
-            "{addr}: Invalid for_each argument: The given \"for_each\" argument value is \
-             unsuitable: the given \"for_each\" argument value is null."
-        ),
-        other => bail!(
-            "{addr}: Invalid for_each argument: The given \"for_each\" argument value is \
-             unsuitable: the \"for_each\" argument must be a map, or set of strings, and you \
-             have provided a value of type {}.",
-            match other {
-                serde_json::Value::Bool(_) => "bool",
-                serde_json::Value::Number(_) => "number",
-                _ => "string",
-            }
-        ),
-    }
-}
-
-/// Whether a `for_each` expression whose value is an array is a set rather than a list or
-/// tuple. Values carry no type, so this reads the expression: `toset(...)` and the other set
-/// functions, a `set(...)`-typed variable, or a local made of those. As in Terraform, a
-/// conditional or `coalesce` with any set branch unifies to a set (`c ? toset(l) : []`), while
-/// `try` has the type of its first argument that evaluates without error.
-/// Attributes and elements of other values (resources, nested variable attributes) are given
-/// the benefit of the doubt; `build_dag` still refuses a duplicate instance address.
-fn is_set_expr(expr: &Expression, workspace: &WorkspaceConfig, ctx: &EvalContext) -> bool {
-    let is_set = |e: &Expression| is_set_expr(e, workspace, ctx);
-    match expr {
-        Expression::FunctionCall { name, args, .. } => match name.as_str() {
-            "toset" | "setunion" | "setintersection" | "setsubtract" | "setproduct" => true,
-            "try" => args
-                .iter()
-                .find(|a| eval_expression(a, ctx).is_ok())
-                .is_some_and(is_set),
-            "coalesce" => args.iter().any(is_set),
-            _ => false,
-        },
-        Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
-            workspace.variables.iter().any(|v| {
-                v.name == p[1]
-                    && v.var_type
-                        .as_deref()
-                        .is_some_and(|t| t.trim_start().starts_with("set"))
-            })
-        }
-        Expression::Reference(p) if p.len() == 2 && p[0] == "local" => {
-            workspace.locals.get(&p[1]).is_some_and(is_set)
-        }
-        Expression::Reference(_) | Expression::GetAttr { .. } | Expression::Index { .. } => true,
-        Expression::Conditional {
-            true_val,
-            false_val,
-            ..
-        } => is_set(true_val) || is_set(false_val),
-        _ => false,
+            .map(Some),
+        Value::Set(ety, _) => Err(unsuitable(format!(
+            "\"for_each\" supports sets of strings, but you have provided a set containing type \
+             {}.",
+            ety.friendly_name()
+        ))),
+        Value::List(..) | Value::Tuple(_) => Err(unsuitable(format!(
+            "the \"for_each\" argument must be a map, or set of strings, and you have provided \
+             a value of type {}. Use toset(...) to make a set of strings.",
+            val.ty().friendly_name()
+        ))),
+        Value::Null(_) => Err(unsuitable(
+            "the given \"for_each\" argument value is null.".into(),
+        )),
+        other => Err(unsuitable(format!(
+            "the \"for_each\" argument must be a map, or set of strings, and you have provided \
+             a value of type {}.",
+            other.ty().friendly_name()
+        ))),
     }
 }
 

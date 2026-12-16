@@ -3,38 +3,6 @@
 # tests/functions_test.rs fails on a listed case that passes and on an unlisted one that fails,
 # so this list only shrinks.
 
-# Step 3, typed evaluation: typed variables, sets, conditionals, `for`, splats and number
-# precision on values.
-3 var.ln == [1, 2]
-3 var.ss == ["a", "b"]
-3 var.mn == {a = 1, b = 2}
-3 var.ss[0]
-3 var.obj.c[*]
-3 [terraform_data.u.output][*]
-3 [{a = terraform_data.u.output}][*].a
-3 true ? 1 : "a"
-3 true ? 1.5 : "a"
-3 true ? true : "a"
-3 false ? "a" : true
-3 true ? [1] : ["a"]
-3 true ? {a = 1} : {a = "b"}
-3 true ? {a = 1} : tomap({a = "b"})
-3 true ? var.ln : ["a"]
-3 true ? var.mn : {a = "x"}
-3 [for k, v in toset(["b", "a"]) : k]
-3 {for k, v in toset(["b", "a"]) : k => v}
-3 [for i, v in toset(["a"]) : i]
-3 {for k, v in var.ss : k => length(v)}
-3 ceil(length(local.l) / 3)
-3 ceil(length(["a", "b"]) / 3)
-3 floor(length(["a", "b"]) / 3)
-3 length(["a", "b"]) / 3
-3 tostring(length(["a", "b"]) / 3)
-3 length(["a", "b"]) / 3 * 3
-3 length(["a", "b"]) / 3 == 2 / 3
-3 1 / 3 * 3
-3 2 / 3 + 1 / 3
-
 # Step 4, native functions: known parts of partly unknown arguments, sets refused by list
 # functions, and the corpus reading sensitivity from values.
 4 length([terraform_data.u.output, 1])
