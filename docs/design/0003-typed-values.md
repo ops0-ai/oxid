@@ -209,9 +209,11 @@ pub enum Value {
   at load, 0002 section 5).
 - Collections share their elements (`Arc`), so a reference that returns a whole resource
   object clones one pointer, where `traverse` clones the JSON tree today (`eval.rs:1114`).
-- `equals` is cty's: false for different types (`list(number)` against a tuple), numbers by
-  exact value; lists and tuples compare element by element and the first unknown or unequal
-  pair decides (`[u, "b"] == ["a", "c"]` is unknown, `["b", u] == ["c", "a"]` false, both
+- `equals` is cty's: false for different types (`list(number)` against a tuple); numbers by
+  `rawNumberEqual`, integers by value and others by their `Text('f', -1)` at each one's
+  precision, so `pow(10, -1) == 0.1` is true and `-0` equals `0`; a null counts as a known
+  type (`[null] == [null]` is true, `HasWhollyKnownType`); lists and tuples compare element by
+  element and the first unknown or unequal pair decides (`[u, "b"] == ["a", "c"]` is unknown, `["b", u] == ["c", "a"]` false, both
   confirmed in step 1); a set holding an unknown element compares unknown; Go walks objects and
   maps in random order (so OpenTofu's answer for one with both an unknown and an unequal
   attribute varies between runs), oxid in key order.
@@ -287,12 +289,13 @@ infinity as JSON"), and oxid's JSON boundary has its own rule (7.2).
 ### 4.6 Sets
 
 `Value::set(elem_ty, values)` removes duplicates that `equals` finds equal (known true, cty's
-`setRules.Equivalent`, so unknowns never merge: `toset([u, null, "a", u])` keeps both unknowns)
-and orders by `set.rs` (today's `set_order`/`set_hash` rules: numbers hash as `Text('g', 10)`
-of their exact value, `functions.rs:1031-1038`, confirmed in step 1 by `toset([[1e100], [10]])`
-putting `[10]` first and elements of one hash text keeping their given order). Known values
-come first, then unknowns, then nulls (`toset(["b", u, null, "a"])` is `["a", "b", u, null]`,
-confirmed in step 1). Functions that take
+`setRules.Equivalent`, so unknowns never merge: `toset([u, null, "a", u])` keeps both unknowns),
+comparing only elements of one hash text as cty compares within a hash bucket (so `0` and `-0`
+both stay, `-0` first, as the buckets' order has them), and orders by `set.rs` (today's
+`set_order`/`set_hash` rules: numbers hash as `big.Float.String`, `Text('g', 10)`,
+`functions.rs:1031-1038`; `toset([[1e100], [10]])` puts `[10]` first and elements of one hash
+text keep their given order). Known values come first, then unknowns, then nulls
+(`toset(["b", u, null, "a"])` is `["a", "b", u, null]`; `setRules.Less`). Functions that take
 lists refuse sets where cty does (`element`, `index`, `slice`: "cannot read elements from
 set"), and `for` over a set binds `k` and `v` to the element, as OpenTofu does.
 
@@ -307,8 +310,13 @@ cty's wording, as OpenTofu prints them: a type that does not convert names where
 (`element 0: attribute "port": number required, but have tuple`, `attribute "a" is required`,
 missing attributes reported first), while a value that does not convert (`"x"` for a number)
 prints its message alone (`a number is required`), its path kept apart in `ConvertError`.
-Which messages say what was given (`, but have tuple`) is as `tofu console` showed in step 1.
-A set holding unknowns converts to an unknown list, since its order is not known yet. `eval.rs`'s `Ty`, `unify_types`, `unify`, `unify_elements` and `convert_value`
+Which messages say what was given (`, but have tuple`) is go-cty's
+`typesAreLikelyToCauseConfusion`. As in go-cty, a tuple's converted elements are unified again
+(`list(list(any))` of `[[1], ["a"]]` is a list of lists of strings), and an object's for a map
+of collections or objects; a set whose length is not known (more than one element, some
+unknown) converts to an unknown list of the set's own element type; a map converts to an
+object whose optional attribute its elements do not convert to, failing only when that key is
+present ("map element type is incompatible with attribute ..."). `eval.rs`'s `Ty`, `unify_types`, `unify`, `unify_elements` and `convert_value`
 (`:1747-1912`) become calls to these; `functions.rs` keeps its callers through them.
 
 `typeexpr.rs` parses type constraints (`parse_type`, `eval.rs:2475`) into a `Type` plus the
@@ -320,20 +328,28 @@ to the attribute's type when parsed; OpenTofu evaluates them with no references 
 
 `unify` returns `Dynamic` where a collection, object or tuple meets a dynamic type; go-cty's
 conversions then make each value unknown (`unifyAllAsDynamic`), which step 3 must do where it
-converts values to the unified type. HCL's conditional does not unify a literal `null` or a
+converts values to the unified type (`Defaults::apply`, which unifies a list's elements as
+hcl does, converts instead: the difference shows only there). Objects beside maps (tuples
+beside lists) unify to a map (list) first and then again with the rest, falling back to the
+most general given type (`coalesce(tomap({a=1}), {b="2"}, null)` is `map(number)`). HCL's conditional does not unify a literal `null` or a
 dynamic-typed arm: it takes the other arm's type (`true ? tolist([1]) : null` is
 `list(number)`, confirmed in step 1).
 
-### 4.8 Not confirmed in step 1
+### 4.8 Checked in step 1, and what differs
 
-go-cty's source is not vendored, and these rules cannot be seen from `tofu console`; they follow
-the design's reading of go-cty v1.17.0, hcldec and OpenTofu and are rechecked where steps 2 and
-3 meet them: a list or map nested block holding a dynamically typed attribute implies `Dynamic`
-(hcldec's tuple and object block specs), nested attribute types have no such rule; msgpack
-writes the type of a dynamic value as binary (`EncodeBytes`), reads it as binary or string,
-and does not check for trailing bytes; `x % y` with an infinite `x` is an error (Go panics).
-Text with a decimal exponent of 100000 or more is refused (`Dec::parse`'s cap), and JSON nested
-past 1000 levels, where Go accepts both.
+The rules of section 4 were checked against go-cty v1.17.0's source (`convert`, `msgpack`,
+`json`, `value_ops.go`, `set_internals.go`, `primitive_type.go`), OpenTofu 1.11.5's
+(`configschema` implied types, `decodeVariableType`, `prepareFinalInputVariableValue`) and its
+hcl fork's (`typeexpr`), and against `tofu console`; a list or map nested block holding a
+dynamically typed attribute implies `Dynamic` (hcldec's tuple and object block specs), nested
+attributes have no such rule, and a block of unknown nesting is left out. Where oxid differs on
+purpose: objects and maps compare in key order (Go's is random); msgpack holding an empty map
+or array for an object or tuple type with members is refused, where go-cty returns an empty
+object or tuple of another type; `x % y` with an infinite operand is an error (go-cty panics or
+errors depending on how the infinity was made); text with a decimal exponent of 100000 or more
+is refused (`Dec::parse`'s cap) and JSON nested past 1000 levels, where Go accepts both; type
+constraints refuse quoted types and bare collection keywords below the top, as OpenTofu does,
+where today's `convert_to_type` accepts them.
 
 ## 5. Evaluation
 
