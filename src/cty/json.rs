@@ -9,7 +9,7 @@ use serde_json::Value as Json;
 
 use super::number::{to_text, Dec};
 use super::value::element_type_of;
-use super::{convert, Number, Path, Step, Type, Unsupported, Value};
+use super::{convert, Number, Path, Step, Type, Unsupported, Value, MAX_DEPTH};
 
 /// The reserved string an unknown value is written as in oxid's own JSON (plans, journals).
 /// cty strings from providers never hold NUL, so it cannot collide with a real value.
@@ -91,22 +91,29 @@ enum Tok {
     Obj(Vec<(String, Tok)>),
 }
 
-/// Nesting beyond this is refused rather than risking the stack.
-const MAX_DEPTH: usize = 1000;
-
 struct Reader<'a> {
     s: &'a str,
     i: usize,
+    max_depth: usize,
 }
 
-fn parse_text(text: &str) -> Result<Tok> {
-    let mut r = Reader { s: text, i: 0 };
+/// The first JSON value in `text`, and the rest of the text after it.
+fn parse_first(text: &str, max_depth: usize) -> Result<(Tok, &str)> {
+    let mut r = Reader {
+        s: text,
+        i: 0,
+        max_depth,
+    };
     let t = r.value(0)?;
     r.ws();
-    if r.i != text.len() {
-        bail!("extraneous data after JSON object");
-    }
-    Ok(t)
+    Ok((t, &text[r.i..]))
+}
+
+/// A type from its JSON form (as a dynamic value carries it), nested as deep as the values a
+/// decoder accepts (two JSON levels per type level).
+pub(crate) fn type_from_text(text: &str) -> Result<Type> {
+    let (t, _) = parse_first(text, 2 * MAX_DEPTH + 2)?;
+    Type::from_json(&to_serde(&t))
 }
 
 impl Reader<'_> {
@@ -131,8 +138,8 @@ impl Reader<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Tok> {
-        if depth > MAX_DEPTH {
-            bail!("JSON nested deeper than {MAX_DEPTH} levels");
+        if depth > self.max_depth {
+            bail!("JSON nested deeper than {} levels", self.max_depth);
         }
         self.ws();
         Ok(match self.peek() {
@@ -310,14 +317,24 @@ fn at(path: &Path, msg: impl std::fmt::Display) -> anyhow::Error {
 /// every digit (512 bits), a string where a number or bool goes is converted, a number or bool
 /// where a string goes is its text, missing object attributes are null, and a `Dynamic` value
 /// is cty's `{"value": .., "type": ..}`.
+///
+/// Text after the first value is ignored, as Go's streaming decoder leaves it (`"1 2"` is 1).
 pub fn decode(text: &str, ty: &Type) -> Result<Value> {
-    from_tok(&parse_text(text)?, ty, &mut Path::default(), false)
+    let (t, _) = parse_first(text, MAX_DEPTH)?;
+    from_tok(&t, ty, &mut Path::default(), false)
 }
 
 /// The type cty gives JSON text (go-cty's `json.ImpliedType`): arrays are tuples, objects
 /// objects, `null` dynamic.
+///
+/// After the value only a closing bracket or brace may follow, as Go's `Decoder.More` lets it
+/// (`jsondecode("[1] ]")` is `[1]`, `jsondecode("1 2")` an error).
 pub fn implied_type(text: &str) -> Result<Type> {
-    implied(&parse_text(text)?, false)
+    let (t, rest) = parse_first(text, MAX_DEPTH)?;
+    if !(rest.is_empty() || rest.starts_with([']', '}'])) {
+        bail!("extraneous data after JSON object");
+    }
+    implied(&t, false)
 }
 
 /// `oxid`: the unknown sentinel is of no known type. A key repeated with another type is an

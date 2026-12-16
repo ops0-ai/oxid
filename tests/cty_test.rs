@@ -1152,6 +1152,18 @@ fn test_json_decode_keeps_digits_and_types() {
         r#""\u+123""#,
     ] {
         assert!(json::implied_type(bad).is_err(), "{bad}");
+    }
+    // The typed decode reads the first value only, as Go's stream decoder does.
+    for bad in [
+        "1.",
+        "[1,]",
+        "{\"a\" 1}",
+        "\"\t\"",
+        "nul",
+        "+1",
+        "",
+        r#""\u+123""#,
+    ] {
         assert!(json::decode(bad, &Type::Number).is_err(), "{bad}");
     }
 }
@@ -1306,7 +1318,7 @@ fn test_msgpack_decode_precision_and_errors() {
         dec(&extra, &obj_ty(&[("a", Type::Number)]))
             .unwrap_err()
             .to_string(),
-        "unsupported attribute \"z\""
+        r#"["z"]: unsupported attribute"#
     );
     assert_eq!(
         dec(
@@ -1568,4 +1580,127 @@ fn test_second_review_edge_cases() {
     );
     assert!(err("object").starts_with("The object type constructor requires one argument"));
     assert!(err("\"number\"").starts_with("Invalid legacy variable type hint"));
+}
+
+/// What the third, independent review found against go-cty's source and `tofu console`.
+#[test]
+fn test_third_review_number_and_set_cases() {
+    // A 512-bit number equal in value to a float64 goes to providers as that float.
+    let tenth = Number::float(0.1).unwrap();
+    let want = [0xcb, 0x3f, 0xb9, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a];
+    for v in [
+        tenth.add(&Number::parse("0").unwrap()).unwrap(),
+        tenth.mul(&Number::parse("1").unwrap()).unwrap(),
+    ] {
+        assert_eq!(v.prec(), 512);
+        assert_eq!(
+            msgpack::encode(&Value::Number(v), &Type::Number).unwrap(),
+            want
+        );
+    }
+    // Strings Unicode 15 lacks are fine inside set elements (go-cty quotes them as Go 1.24's
+    // `%q` does, escaped, which sorts them before "a").
+    let ty = obj_ty(&[("a", Type::String)]);
+    let o = |x: &str| obj(&[("a", s(x))]);
+    let v = set(ty.clone(), vec![o("a"), o("\u{1fae9}")]);
+    assert_eq!(items(&v), vec![o("\u{1fae9}"), o("a")]);
+    let decoded = json::decode("[{\"a\":\"\u{1fae9}\"}]", &Type::set(ty)).unwrap();
+    assert_eq!(items(&decoded), vec![o("\u{1fae9}")]);
+}
+
+/// Values nested to the decoders' limit (100 levels) go through decoding, equality, sets,
+/// both JSON forms and msgpack (typed and dynamic) on a 2 MiB thread in a debug build; one
+/// level more is refused.
+#[test]
+fn test_nesting_limit_is_safe_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let nested = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+            let text = nested(100);
+            let ty = json::implied_type(&text).unwrap();
+            let v = json::decode(&text, &ty).unwrap();
+            assert_eq!(v.equals(&v.clone()), Value::Bool(true));
+            let st = set(ty.clone(), vec![v.clone()]);
+            assert_eq!(st.equals(&st.clone()), Value::Bool(true));
+            let (j, _) = json::to_oxid_json(&v, &ty).unwrap();
+            assert_eq!(json::from_oxid_json(&j, &ty).unwrap(), v);
+            assert_eq!(
+                json::decode(&json::encode(&v, &ty).unwrap(), &ty).unwrap(),
+                v
+            );
+            for t in [&ty, &Type::Dynamic] {
+                let bytes = msgpack::encode(&v, t).unwrap();
+                assert_eq!(msgpack::decode(&bytes, t).unwrap(), v);
+            }
+            assert!(json::implied_type(&nested(101)).is_err());
+            assert!(json::decode(&nested(101), &Type::Dynamic).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn test_third_review_codec_and_message_cases() {
+    // `jsondecode("1 ]")` is 1 and `jsondecode("[1] ]")` [1]; `"1 2"` is refused there, but
+    // go-cty's typed decode reads the first value.
+    assert_eq!(json::implied_type("1 ]").unwrap(), Type::Number);
+    assert_eq!(
+        json::implied_type("[1] }").unwrap(),
+        Type::tuple(vec![Type::Number])
+    );
+    assert!(json::implied_type("1 2").is_err());
+    assert_eq!(json::decode("1 2", &Type::Number).unwrap(), int(1));
+    // OpenTofu's message for a quoted "list".
+    let none = |_: &hcl::Expression| Ok(s("x"));
+    let err = typeexpr::parse("\"list\"", &none).unwrap_err().to_string();
+    assert!(err.ends_with(
+        "Remove the quotes around \"list\" and write list(string) instead to explicitly \
+         indicate that the list elements are strings."
+    ));
+    // Unifying converted elements fails at go-cty's path (the last element's).
+    let v = Value::tuple(vec![
+        Value::tuple(vec![int(1)]),
+        Value::tuple(vec![obj(&[])]),
+    ]);
+    let e = convert(&v, &Type::list(Type::list(Type::Dynamic))).unwrap_err();
+    assert_eq!(e.msg, "cannot find a common base type for all elements");
+    assert_eq!(e.path, Path(vec![Step::Index(1)]));
+    // Extensions: one byte or less is an unknown whatever the code; longer, only 12 with
+    // well-formed refinements, of which a definite null makes the value null.
+    let ext = |code: i8, body: Vec<u8>| rmp_bytes(rmpv::Value::Ext(code, body));
+    let refine = |m: Vec<(rmpv::Value, rmpv::Value)>| ext(12, rmp_bytes(rmpv::Value::Map(m)));
+    assert_eq!(
+        msgpack::decode(&ext(7, vec![0]), &Type::String).unwrap(),
+        unknown_string()
+    );
+    assert_eq!(
+        msgpack::decode(&ext(5, vec![1, 2]), &Type::String)
+            .unwrap_err()
+            .to_string(),
+        "unsupported extension type 0x05 with len 2"
+    );
+    assert!(msgpack::decode(&ext(12, vec![1, 2]), &Type::String).is_err());
+    let prefix = refine(vec![(2.into(), "ab".into())]);
+    assert_eq!(
+        msgpack::decode(&prefix, &Type::String).unwrap(),
+        unknown_string()
+    );
+    assert!(msgpack::decode(&prefix, &Type::Number).is_err());
+    let null = refine(vec![(1.into(), true.into())]);
+    assert_eq!(
+        msgpack::decode(&null, &Type::String).unwrap(),
+        Value::null(Type::String)
+    );
+    let bound = refine(vec![(
+        3.into(),
+        rmpv::Value::Array(vec![1.into(), true.into()]),
+    )]);
+    assert_eq!(
+        msgpack::decode(&bound, &Type::Number).unwrap(),
+        Value::unknown(Type::Number)
+    );
+    let bad_bound = refine(vec![(3.into(), 1.into())]);
+    assert!(msgpack::decode(&bad_bound, &Type::Number).is_err());
 }

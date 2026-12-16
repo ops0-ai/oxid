@@ -236,7 +236,7 @@ pub(crate) fn build(items: Vec<Value>) -> Result<Vec<Value>> {
 }
 
 /// The key of the hash bucket cty puts a set element in: its hash text, or for a string the
-/// string itself (equal either way; the hash text refuses what Unicode 15 lacks).
+/// string itself (which identifies the same bucket without quoting it).
 pub(crate) fn bucket_key(v: &Value) -> Result<String> {
     match v.unmarked() {
         Value::String(s) => Ok(s.to_string()),
@@ -269,10 +269,7 @@ fn write_hash(v: &Value, out: &mut String) -> Result<()> {
         Value::Null(_) => out.push('~'),
         Value::Bool(b) => out.push(if *b { 'T' } else { 'F' }),
         Value::Number(n) => out.push_str(&n.hash_text()?),
-        Value::String(s) => {
-            check_unicode15(s)?;
-            out.push_str(&go_quote(s))
-        }
+        Value::String(s) => out.push_str(&go_quote(s)),
         Value::List(_, items) | Value::Set(_, items) => seq('[', &mut items.iter(), ']', out)?,
         Value::Tuple(items) => seq('<', &mut items.iter(), '>', out)?,
         Value::Object(m) => seq('<', &mut m.values(), '>', out)?,

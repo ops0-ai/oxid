@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use anyhow::{anyhow, Context, Result};
 use rmpv::Value as Mp;
 
+use super::json::type_from_text;
 use super::value::element_type_of;
-use super::{convert, Number, Path, Step, Type, Value};
+use super::{convert, Number, Path, Step, Type, Value, MAX_DEPTH};
 
 fn at(path: &Path, msg: impl std::fmt::Display) -> anyhow::Error {
     match path.0.is_empty() {
@@ -105,18 +106,22 @@ fn marshal(v: &Value, ty: &Type, path: &mut Path) -> Result<Mp> {
     })
 }
 
-/// msgpack of type `ty` as a value, as go-cty's `msgpack.Unmarshal` reads it: any extension
-/// is an unknown of the expected type (refinements are not read yet); integers are 64-bit
+/// msgpack of type `ty` as a value, as go-cty's `msgpack.Unmarshal` reads it: extension 0, or
+/// 12 with refinements (checked, then dropped but for a definite null), is an unknown of the
+/// expected type; integers are 64-bit
 /// numbers, floats 53-bit, numbers sent as text 512-bit; a `Dynamic` position holds
 /// `[type JSON, value]`.
 pub fn decode(bytes: &[u8], ty: &Type) -> Result<Value> {
-    let mp = rmpv::decode::read_value(&mut &bytes[..]).context("Failed to decode msgpack")?;
+    // rmpv counts two steps per nested array or map, and a dynamic value's `[type, value]`
+    // doubles the levels.
+    let mp = rmpv::decode::read_value_with_max_depth(&mut &bytes[..], 4 * MAX_DEPTH + 4)
+        .context("Failed to decode msgpack")?;
     unmarshal(&mp, ty, &mut Path::default())
 }
 
 fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
-    if let Mp::Ext(..) = mp {
-        return Ok(Value::unknown(ty.clone()));
+    if let Mp::Ext(code, body) = mp {
+        return unknown(*code, body, ty, path);
     }
     if *ty == Type::Dynamic {
         return match mp {
@@ -127,9 +132,9 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
                     Mp::String(s) => s.as_bytes(),
                     _ => return Err(at(path, "invalid dynamic type")),
                 };
-                let t = serde_json::from_slice(type_json)
+                let t = std::str::from_utf8(type_json)
                     .map_err(anyhow::Error::from)
-                    .and_then(|j| Type::from_json(&j))
+                    .and_then(type_from_text)
                     .map_err(|e| at(path, e))?;
                 unmarshal(&pair[1], &t, path)
             }
@@ -219,10 +224,8 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
                     return Err(at(path, "all keys must be strings"));
                 };
                 let Some(t) = o.attrs.get(k) else {
-                    return Err(at(
-                        path,
-                        format!("unsupported attribute {}", super::set::go_quote(k)),
-                    ));
+                    path.0.push(Step::Key(k.to_string()));
+                    return Err(at(path, "unsupported attribute"));
                 };
                 m.insert(k.to_string(), child(Step::Attr(k.to_string()), x, t)?);
             }
@@ -241,6 +244,80 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
             };
             return Err(at(path, format!("{what} is required")));
         }
+    })
+}
+
+/// An unknown sent as an extension, as go-cty's `unmarshalUnknownValue` reads it: a body of
+/// at most one byte is a plain unknown; otherwise only extension 12 with a map of refinements,
+/// each checked against the type. A refinement that the value is null makes it null.
+fn unknown(code: i8, body: &[u8], ty: &Type, path: &Path) -> Result<Value> {
+    if body.len() <= 1 {
+        return Ok(Value::unknown(ty.clone()));
+    }
+    if code != 12 {
+        let len = body.len();
+        return Err(at(
+            path,
+            format!("unsupported extension type 0x{code:02x} with len {len}"),
+        ));
+    }
+    if body.len() > 1024 {
+        return Err(at(path, "oversize unknown value refinement"));
+    }
+    let bad = |what: &str| {
+        at(
+            path,
+            format!("failed to decode msgpack extension body: {what}"),
+        )
+    };
+    let Ok(Mp::Map(entries)) = rmpv::decode::read_value_with_max_depth(&mut &body[..], 16) else {
+        return Err(bad("not a map"));
+    };
+    if *ty == Type::Dynamic {
+        return Ok(Value::unknown(ty.clone()));
+    }
+    let mut null = false;
+    for (k, v) in &entries {
+        let Some(k) = k.as_i64() else {
+            return Err(bad("non-integer key in map"));
+        };
+        match k {
+            1 => match v {
+                Mp::Boolean(b) => null = *b,
+                _ => return Err(bad("null refinement is not boolean")),
+            },
+            2 if *ty != Type::String => {
+                return Err(bad("string prefix refinement for non-string type"))
+            }
+            2 if text(v).is_none() => return Err(bad("string prefix refinement is not string")),
+            5 | 6 if !ty.is_collection() => {
+                return Err(bad("length lower bound refinement for non-collection type"))
+            }
+            5 | 6 if v.as_i64().is_none() => {
+                return Err(bad(
+                    "length bound refinement must be integer or [integer, bool] array",
+                ))
+            }
+            3 | 4 if *ty != Type::Number => {
+                return Err(bad("numeric bound refinement for non-number type"))
+            }
+            3 | 4 => {
+                let bound = Type::tuple(vec![Type::Number, Type::Bool]);
+                let known = |v: &Value| v.is_known() && !v.is_null();
+                let ok = unmarshal(v, &bound, &mut Path::default()).is_ok_and(|b| match &b {
+                    Value::Tuple(items) => known(&b) && items.iter().all(known),
+                    _ => false,
+                });
+                if !ok {
+                    return Err(bad("length bound refinement must be [number, bool] array"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(match null {
+        true => Value::null(ty.clone()),
+        false => Value::unknown(ty.clone()),
     })
 }
 

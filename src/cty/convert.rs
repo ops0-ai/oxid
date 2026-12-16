@@ -371,7 +371,13 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
             // A tuple's elements may still differ below a dynamic part (`list(list(any))` of
             // `[[1], ["a"]]`): go-cty unifies them (`conversionUnifyListElements`).
             let items = match (&got, to_set) {
-                (Type::Tuple(_), false) if !items.is_empty() => unify_elements_typed(items, path)?,
+                (Type::Tuple(_), false) if !items.is_empty() => {
+                    // go-cty passes the path of the last element as the list's.
+                    let mut at = path.clone();
+                    at.0.push(Step::Index(items.len() as u64 - 1));
+                    let steps = (0..items.len()).map(|i| Step::Index(i as u64)).collect();
+                    unify_elements_typed(items, steps, &mut at)?
+                }
                 _ => items,
             };
             let empty_ty = match (&from_ety, &ety) {
@@ -402,7 +408,8 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
             let structured = ety.is_collection() || matches!(ety, Type::Object(_));
             if matches!(got, Type::Object(_)) && structured && !out.is_empty() {
                 let keys: Vec<String> = out.keys().cloned().collect();
-                let unified = unify_elements_typed(out.into_values().collect(), path)?;
+                let steps = keys.iter().map(|k| Step::Key(k.clone())).collect();
+                let unified = unify_elements_typed(out.into_values().collect(), steps, path)?;
                 out = keys.into_iter().zip(unified).collect();
             }
             let empty = match (from_ety, &ety) {
@@ -480,17 +487,28 @@ fn collection(
     })
 }
 
-/// `items` converted to the type they unify to; an error when they have none.
-fn unify_elements_typed(items: Vec<Value>, path: &Path) -> Result<Vec<Value>, ConvertError> {
+/// `items` converted to the type they unify to, each at `path` and its step; an error when
+/// they have none.
+fn unify_elements_typed(
+    items: Vec<Value>,
+    steps: Vec<Step>,
+    path: &mut Path,
+) -> Result<Vec<Value>, ConvertError> {
     let types: Vec<Type> = items.iter().map(Value::ty).collect();
     let Some(ty) = unify(&types) else {
         return fail(path, "cannot find a common base type for all elements");
     };
     items
         .into_iter()
-        .map(|v| match v.ty() == ty {
-            true => Ok(v),
-            false => convert(&v, &ty),
+        .zip(steps)
+        .map(|(v, step)| {
+            if v.ty() == ty {
+                return Ok(v);
+            }
+            path.0.push(step);
+            let r = conv(v, &ty, path);
+            path.0.pop();
+            r
         })
         .collect()
 }

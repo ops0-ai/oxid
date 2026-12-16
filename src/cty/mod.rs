@@ -26,6 +26,12 @@ pub use types::{ObjectType, Type};
 #[allow(unused_imports)]
 pub use value::{Marks, Refinement, Value};
 
+/// How deeply the decoders nest values: deeper input is refused rather than risking the stack
+/// of a 2 MiB thread in a debug build, where about 250 levels through decoding, equality and
+/// the codecs overflow it (`tests/cty_test.rs` runs the limit on such a thread). Go has no
+/// such limit; real configurations and provider values stay far below it.
+pub(crate) const MAX_DEPTH: usize = 100;
+
 /// A feature oxid does not evaluate yet, where OpenTofu would give a value. `try` and `can`
 /// re-raise it: falling back would silently give a different value than OpenTofu.
 #[derive(Debug, thiserror::Error)]

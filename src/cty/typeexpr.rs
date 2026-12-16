@@ -200,11 +200,21 @@ pub fn parse(
     let (ty, defaults) = match &expr {
         E::Variable(v) if v.as_str() == "list" => (Type::list(Type::Dynamic), None),
         E::Variable(v) if v.as_str() == "map" => (Type::map(Type::Dynamic), None),
-        E::String(s) if matches!(s.as_str(), "string" | "list" | "map") => bail!(
-            "Invalid quoted type constraints: OpenTofu 0.11 and earlier required type \
-             constraints to be given in quotes, but that form is now deprecated and will be \
-             removed in a future version of OpenTofu. Remove the quotes around \"{s}\"."
-        ),
+        E::String(s) if matches!(s.as_str(), "string" | "list" | "map") => {
+            // OpenTofu's `decodeVariableType` wording.
+            let hint = match s.as_str() {
+                "string" => String::new(),
+                k => format!(
+                    " and write {k}(string) instead to explicitly indicate that the {k} elements \
+                     are strings"
+                ),
+            };
+            bail!(
+                "Invalid quoted type constraints: OpenTofu 0.11 and earlier required type \
+                 constraints to be given in quotes, but that form is now deprecated and will be \
+                 removed in a future version of OpenTofu. Remove the quotes around \"{s}\"{hint}."
+            )
+        }
         E::String(_) => bail!(
             "Invalid legacy variable type hint: To provide a full type expression, remove the \
              surrounding quotes and give the type expression directly."

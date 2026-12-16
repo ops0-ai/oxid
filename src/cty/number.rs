@@ -1152,7 +1152,8 @@ impl Number {
             }
             Kind::Big(_) => return None,
         };
-        (Number::float(f)? == *self).then_some(f)
+        // By value: `==` is cty's text equality, which a 512-bit equal of `f` fails.
+        (Number::float(f)?.cmp_value(self) == Ordering::Equal).then_some(f)
     }
 
     /// The exact decimal value (`None` for an infinity; `-0` is zero).
