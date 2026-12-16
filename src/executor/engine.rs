@@ -3873,31 +3873,41 @@ impl Decoder<'_> {
             };
             let path = format!("{within}{name}");
             let inner = bt.get("block").filter(|b| !b.is_null()).unwrap_or(&empty);
-            let raw = config.get(name).filter(|v| !v.is_null());
-            let not_a_block = || {
-                anyhow::anyhow!(
+            let given = config.get(name);
+            let not_a_block = || match self.blocks {
+                Some(_) => anyhow::anyhow!(
                     "Unsupported argument: An argument named \"{path}\" is not expected here. \
                      Did you mean to define a block of type \"{name}\"?"
-                )
+                ),
+                None => anyhow::anyhow!(
+                    "Incorrect JSON value type: Either a JSON object or a JSON array is \
+                     required, representing the contents of one or more \"{path}\" blocks."
+                ),
             };
-            if raw.is_some() && self.blocks.is_some() && !self.written_as_block(&path) {
+            if given.is_some() && self.blocks.is_some() && !self.written_as_block(&path) {
                 return Err(not_a_block());
             }
+            let raw = given.filter(|v| !v.is_null());
             let one = |v: &serde_json::Value| match v {
                 serde_json::Value::Object(_) => self.block(v, inner, &format!("{path}.")),
                 v if super::unknown::is_unknown(v) => Ok(v.clone()),
                 _ => Err(not_a_block()),
             };
+            // .tf.json may give blocks as a list of bodies: none, one, or (an error) more
+            let single = |v: &serde_json::Value| match v {
+                serde_json::Value::Array(vs) if vs.len() > 1 => anyhow::bail!(
+                    "Duplicate {path} block: Only one block of type \"{name}\" is allowed."
+                ),
+                serde_json::Value::Array(vs) => vs.first().map(one).transpose(),
+                v => one(v).map(Some),
+            };
             let value = match (bt.get("nesting").and_then(|n| n.as_i64()), raw) {
                 (_, Some(v)) if super::unknown::is_unknown(v) => v.clone(),
-                (Some(1), None) => null.clone(),
-                (Some(5), None) => self.block(&empty, inner, &format!("{path}."))?,
-                // .tf.json may give a single block as a list of one
-                (Some(1 | 5), Some(serde_json::Value::Array(vs))) if vs.len() == 1 => one(&vs[0])?,
-                (Some(1 | 5), Some(serde_json::Value::Array(vs))) if vs.len() > 1 => {
-                    anyhow::bail!("Duplicate {path} block: Only one {name} block is allowed here.")
-                }
-                (Some(1 | 5), Some(v)) => one(v)?,
+                (Some(nesting @ (1 | 5)), raw) => match raw.map(single).transpose()?.flatten() {
+                    Some(v) => v,
+                    None if nesting == 1 => null.clone(),
+                    None => self.block(&empty, inner, &format!("{path}."))?,
+                },
                 (Some(2 | 3), None) => serde_json::json!([]),
                 (Some(2 | 3), Some(serde_json::Value::Array(vs))) => {
                     serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
@@ -3906,7 +3916,7 @@ impl Decoder<'_> {
                 (Some(4), None) => empty.clone(),
                 (Some(4), Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
                     m.iter()
-                        .map(|(k, v)| Ok((k.clone(), one(v)?)))
+                        .filter_map(|(k, v)| single(v).transpose().map(|v| Ok((k.clone(), v?))))
                         .collect::<Result<_>>()?,
                 ),
                 (Some(4), Some(v)) => one(v)?,
@@ -3931,17 +3941,21 @@ impl Decoder<'_> {
     ) -> Result<serde_json::Value> {
         use crate::cty::Type;
         let path = format!("{within}{name}");
-        let filled;
-        let raw = match ty {
-            _ if !self.written_as_block(&path) => raw,
+        let element = match ty {
             Type::List(e) | Type::Set(e) if fixup => match &**e {
-                Type::Object(o) => {
-                    filled = self.blocks_as_elements(raw, o, &path)?;
-                    &filled
-                }
-                _ => raw,
+                Type::Object(o) => Some(o),
+                _ => None,
             },
-            _ => anyhow::bail!(
+            _ => None,
+        };
+        let filled;
+        let raw = match element {
+            _ if !self.written_as_block(&path) => raw,
+            Some(o) => {
+                filled = self.blocks_as_elements(raw, o, &path)?;
+                &filled
+            }
+            None => anyhow::bail!(
                 "Unsupported block type: Blocks of type \"{path}\" are not expected here. Did \
                  you mean to define argument \"{name}\"? If so, use the equals sign to assign \
                  it a value."

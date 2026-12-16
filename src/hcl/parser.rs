@@ -424,6 +424,15 @@ fn add_nested_block(
 /// as `x` and an [`Expression::DynamicBlocks`].
 fn nested_block(block: &hcl::Block) -> Result<(String, Value)> {
     if block.identifier() != "dynamic" {
+        // shortcut: map-nested blocks (`rule "a" { ... }`) would need their labels kept as
+        // keys; refused until a provider needs them, rather than sent without the label.
+        if let Some(label) = block.labels().first() {
+            bail!(
+                "labelled nested blocks (`{} \"{}\"`) are not supported yet",
+                block.identifier(),
+                label.as_str()
+            );
+        }
         return Ok((
             block.identifier().to_string(),
             parse_nested_block_as_value(block)?,

@@ -315,7 +315,7 @@ fn test_decode_single_blocks() {
     let e = decode_config(&json!({"timeouts": [{}, {}]}), &schema, Some(&blocks)).unwrap_err();
     assert_eq!(
         format!("{e:#}"),
-        "Duplicate timeouts block: Only one timeouts block is allowed here."
+        "Duplicate timeouts block: Only one block of type \"timeouts\" is allowed."
     );
     // Attribute syntax for a block type, in native syntax
     let e = decode_config(
@@ -339,8 +339,107 @@ fn test_decode_value_for_a_block_is_an_error() {
     let e = decode_config(&json!({"rule": "x"}), &schema, None).unwrap_err();
     assert_eq!(
         format!("{e:#}"),
-        "Unsupported argument: An argument named \"rule\" is not expected here. \
-         Did you mean to define a block of type \"rule\"?"
+        "Incorrect JSON value type: Either a JSON object or a JSON array is required, \
+         representing the contents of one or more \"rule\" blocks."
+    );
+}
+
+#[test]
+fn test_decode_json_lists_of_blocks() {
+    let inner = json!({"attributes": [{"name": "v", "type": "number", "optional": true}]});
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "single", "nesting": 1, "block": inner},
+        {"type_name": "group", "nesting": 5, "block": inner},
+        {"type_name": "map", "nesting": 4, "block": inner}
+    ]}});
+    // No blocks at all, and a label with a list of one body
+    let config = json!({"single": [], "group": [], "map": {"k": [{"v": 1}]}});
+    assert_eq!(
+        decode_config(&config, &schema, None).unwrap(),
+        json!({"single": null, "group": {"v": null}, "map": {"k": {"v": 1}}})
+    );
+}
+
+#[test]
+fn test_decode_native_null_for_a_block_type_is_an_error() {
+    let schema = json!({"block": {"block_types": [
+        {"type_name": "timeouts", "nesting": 1, "block": {}}
+    ]}});
+    let e = decode_config(&json!({"timeouts": null}), &schema, Some(&HashSet::new())).unwrap_err();
+    assert!(
+        format!("{e:#}").starts_with("Unsupported argument"),
+        "{e:#}"
+    );
+}
+
+#[test]
+fn test_decode_blocks_inside_nested_blocks_and_skipped_fixups() {
+    let elem = json!(["list", ["object", {"a": "string", "b": "string"}]]);
+    let schema = json!({"block": {"block_types": [{"type_name": "outer", "nesting": 2, "block": {
+        "attributes": [{"name": "inner", "type": elem, "optional": true}]
+    }}]}});
+    let blocks: HashSet<String> = ["outer", "outer.inner"].map(String::from).into();
+    let config = json!({"outer": {"inner": {"a": "x"}}});
+    assert_eq!(
+        decode_config(&config, &schema, Some(&blocks)).unwrap(),
+        json!({"outer": [{"inner": [{"a": "x", "b": null}]}]})
+    );
+    // A map of objects anywhere in the schema turns blocktoattr off, as in OpenTofu
+    let schema = json!({"block": {"attributes": [
+        {"name": "x", "type": elem, "optional": true},
+        {"name": "m", "type": ["map", ["object", {"a": "string"}]], "optional": true}
+    ]}});
+    let blocks: HashSet<String> = ["x".to_string()].into();
+    let e = decode_config(&json!({"x": {"a": "x"}}), &schema, Some(&blocks)).unwrap_err();
+    assert!(
+        format!("{e:#}").starts_with("Unsupported block type"),
+        "{e:#}"
+    );
+    // So does an element type holding an object, for the blocks inside an element
+    let deep = json!(["list", ["object", {"o": ["object", {"a": "string"}]}]]);
+    let e = decode(
+        json!({"o": {"a": "x"}}),
+        deep,
+        Some(&["x", "x.o"].map(String::from).into()),
+    )
+    .unwrap_err();
+    assert!(
+        e.starts_with("Unsupported block type: Blocks of type \"x.o\""),
+        "{e}"
+    );
+    // A block for a list of strings is no element
+    let e = decode(json!({}), json!(["list", "string"]), Some(&blocks)).unwrap_err();
+    assert!(e.starts_with("Unsupported block type"), "{e}");
+}
+
+#[test]
+fn test_written_blocks_tells_native_from_json_syntax() {
+    use oxid::executor::engine::written_blocks;
+    let tf = oxid::hcl::parser::parse_hcl(
+        "resource \"a_b\" \"x\" {\n  rule {}\n}\n",
+        std::path::Path::new("main.tf"),
+    )
+    .unwrap();
+    let blocks = written_blocks(&tf.resources[0]).expect("native syntax");
+    assert!(blocks.contains("rule"));
+    let json = oxid::hcl::json_parser::parse_tf_json(
+        r#"{"resource": {"a_b": {"x": {"rule": {}}}}}"#,
+        std::path::Path::new("main.tf.json"),
+    )
+    .unwrap();
+    assert!(written_blocks(&json.resources[0]).is_none());
+}
+
+#[test]
+fn test_labelled_nested_blocks_are_refused() {
+    let e = oxid::hcl::parser::parse_hcl(
+        "resource \"a_b\" \"x\" {\n  rule \"k\" {}\n}\n",
+        std::path::Path::new("main.tf"),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("labelled nested blocks (`rule \"k\"`) are not supported yet"),
+        "{e:#}"
     );
 }
 

@@ -515,7 +515,9 @@ block, computed once per type and cached beside the JSON (`memo`, `:244`). Every
   value for a `list(object)` attribute is still "a list is required". `.tf.json` and YAML give
   no `block_paths` (`json_parser.rs:25-27`; the HCL parser fills them, `parser.rs:351`), and
   OpenTofu's JSON syntax accepts an object there, so for them a single object keeps being
-  wrapped, as today (`tests/e2e/02-pure-tf-json`, `05-aws-tf-json` cover it). Errors are OpenTofu's: `Inappropriate value
+  wrapped, as today (`tests/e2e/02-pure-tf-json`, `05-aws-tf-json` cover it). (Superseded, 6.2a:
+  OpenTofu's JSON syntax reads an attribute as an attribute; those e2e cases hold only block
+  types.) Errors are OpenTofu's: `Inappropriate value
   for attribute "x": a number is required.`, `element "x": string required` (for `triggers =
   {x = ["a", "b"]}`). `coerce_value_to_cty_type`, `populate_block_attributes` and
   `populate_object_from_cty` (`engine.rs:3633-3880`) are replaced.
@@ -531,7 +533,7 @@ block, computed once per type and cached beside the JSON (`memo`, `:244`). Every
 - the provider configuration (`configure`, `protocol.rs:613`, `:630`) is encoded with the
   provider block's implied type and `provider_meta` (`build_provider_meta`, called at `:669`,
   `:814`, `:949`, `:1090`) with the provider_meta block's, both kept in `ProviderSchema` beside
-  the resource types.
+  the resource types (as built, no provider_meta type: 6.2a).
 - `build_full_resource_config` (`engine.rs:3615`) has two jobs today. Padding stored or upgraded
   states with null attributes (its engine calls at `:549`, `:1154`, `:1628`, `:1970`, `:2716`,
   `:3109`, `:4069`, `:4081`, and `src/main.rs:3274`, `:4569`) keeps its JSON signature and its
@@ -539,7 +541,7 @@ block, computed once per type and cached beside the JSON (`memo`, `:244`). Every
   Decoding configuration (the `pad` of `plan_node`, `:2445`, and apply's) moves to the new
   `decode_config(&Value, &Block, &block_paths) -> Result<Value>`. Each call is classified in
   step 2; `tests/nested_attributes_test.rs` and `tests/provider_compat_test.rs` test both (as built, `nested_attributes_test.rs` tests decoding and `provider_compat_test.rs` both); `encode_json_msgpack` and
-  `decode_msgpack_json` (`protocol.rs:1504-1513`, used by `tests/eval_test.rs:699-712` and
+  `decode_msgpack_json` (then `protocol.rs:1504-1513`, used by `tests/eval_test.rs:699-712` and
   `tests/nested_attributes_test.rs:144`) take a type.
 
 ### 6.2 Decoding
@@ -579,13 +581,21 @@ holds for strings read from state JSON.
   computed attributes optional), so its required attributes are required. A blocktoattr
   block's argument the element type lacks is "Unsupported argument". An unset group block is
   decoded as an empty block (hcldec's `DefaultSpec` with `EmptyValue`); a single block
-  written twice is "Duplicate X block". An attribute in a nested block is named by its dotted
+  written twice is "Duplicate X block" (hcldec's message without its range), and `.tf.json`
+  may give one as a list of none or one, and a map block's label a list of one body (a list of
+  label objects, which hcl's JSON syntax also takes, is not read). A non-block value in JSON
+  syntax gets hcl's "Incorrect JSON value type" message. An attribute in a nested block is named by its dotted
   path (`rule.port`) where OpenTofu names it alone and shows the source range, which oxid does
   not have. hcldec's "Missing required argument" and block `min_items`/`max_items` are not
   checked here: the provider reports them, as before. Keys the schema lacks are left out
   (plan refuses them first, `check_config_against_schema`). Map-nested blocks cannot be
-  written in `.tf` yet: the HCL parser drops block labels (`parse_nested_block_as_value`), an
-  older gap.
+  written in `.tf` yet: the HCL parser dropped block labels (`parse_nested_block_as_value`), an
+  older gap; it now refuses a labelled nested block. Provider blocks are decoded in JSON
+  syntax in `.tf` too, so OpenTofu's native-syntax checks (a block for an attribute and the
+  reverse) and blocktoattr do not apply to them yet. A destroy still sends the decoded
+  configuration, where OpenTofu sends null; an invalid configuration refuses a destroy in both
+  (OpenTofu validates first). The v6 plan and read-data-source calls leave provider_meta
+  absent, as OpenTofu does for a provider without a meta schema.
 - `build_full_resource_config` keeps only padding (no conversions): stored and upgraded states
   come from providers, and `from_oxid_json` does the scalar conversions a stored state may need.
 - A value of a `Dynamic` attribute, and a list or map block holding one (whose implied type
