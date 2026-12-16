@@ -4591,6 +4591,105 @@ locals {
     assert!(!rows.contains(SECRET), "secret shown:\n{rows}");
 }
 
+/// Values whose shape is a list in one case and an object or map in another (an index by a
+/// variable into a mixed tuple, `element`, `try`, `for` over a mixed tuple), and maps `zipmap`
+/// makes, keep their marks through a splat: an output of them is refused, and a resource
+/// storing them shows them nowhere.
+#[test]
+fn mixed_shapes_and_zipmap_keep_their_marks() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+variable "i" { default = 1 }
+variable "k2" { default = "b" }
+resource "null_resource" "fe" {
+  for_each = { k1 = "x", k2 = "y" }
+  triggers = { v = var.pw, p = each.value }
+}
+resource "null_resource" "cn" {
+  count    = 2
+  triggers = { v = var.pw, p = "c${count.index}" }
+}
+locals {
+  om   = { foo = { s = var.pw }, bar = "plain" }
+  lf   = [for x in [1] : { s = var.pw }]
+  ks   = [for x in ["foo"] : x]
+  het  = [for x in [[{ s = var.pw }], { foo = { s = var.pw } }] : x]
+  dmt  = { for k, v in { foo = { t = var.pw } } : k => v }
+  l1   = [{ foo = { s = var.pw } }]
+  z1   = zipmap(["foo"], local.lf)
+  z2   = zipmap(local.ks, [{ s = var.pw }])
+  t1   = try([for x in [{ s = var.pw }] : x if local.om.nope], local.om)
+  t2   = try(local.l1, local.dmt)
+  het2 = [[{ s = var.pw }], { foo = { s = var.pw } }]
+  e1   = element(local.het2, var.i)
+  e2   = local.het2[var.i]
+  e3   = { a = [{ s = var.pw }], b = { foo = { s = var.pw } } }[var.k2]
+  z    = zipmap(["a", "b"], values(null_resource.fe))
+  plain = [for x in [["a"], { foo = { s = "b" } }] : x]
+}
+"#;
+    const SECRET: &str = "hunter2secretXYZ";
+    let dir = project(BASE);
+    ok(oxid(dir.path(), &["init"]));
+    let write =
+        |extra: &str| std::fs::write(dir.path().join("main.tf"), format!("{BASE}{extra}")).unwrap();
+    for form in [
+        "local.e3[*].foo.s",
+        "local.e2[*].foo.s",
+        "local.e1[*].foo.s",
+        "local.het[1][*].foo.s",
+        "local.t1[*].foo.s",
+        "local.t2[*].foo.s",
+        "local.t2[*].foo.t",
+        "local.z1[*].foo.s",
+        "local.z2[*].foo.s",
+        "local.z[*].a.triggers.v",
+    ] {
+        write(&format!("output \"x\" {{ value = {form} }}\n"));
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Output refers to sensitive values"),
+            "{form}:\n{t}"
+        );
+        assert!(!t.contains(SECRET), "{form}: secret shown:\n{t}");
+    }
+    // Unmarked values are not refused, and evaluate as before.
+    write(
+        "output \"p\" { value = null_resource.cn[*].triggers.p }\n\
+         output \"q\" { value = local.plain[1][*].foo.s }\n",
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("\"b\""), "{plan}");
+
+    // R2: through functions into a resource, and its stored state.
+    write(
+        "resource \"null_resource\" \"r\" {\n  triggers = {\n    \
+         z1  = upper(one(local.z1[*].foo.s))\n    \
+         het = base64encode(one(local.het[1][*].foo.s))\n    \
+         t2  = substr(one(local.t2[*].foo.s), 0, 7)\n  }\n}\n",
+    );
+    let derived = ["HUNTER2SECRETXYZ", "aHVudGVyMnNlY3JldFhZWg==", "hunter2"];
+    let shows = |t: &str| derived.iter().any(|d| t.contains(d)) || t.contains(SECRET);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(!shows(&plan), "secret shown:\n{plan}");
+    let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(!shows(&apply), "secret shown:\n{apply}");
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.r"]));
+    assert!(!shows(&shown), "secret shown:\n{shown}");
+    let rows = ok(oxid(dir.path(), &["query", "SELECT * FROM resources"]));
+    assert!(!shows(&rows), "secret shown:\n{rows}");
+}
+
 /// `state export` writes every stored mark (a value `ignore_changes` kept has its marks only
 /// there), plus what the configuration marks.
 #[test]

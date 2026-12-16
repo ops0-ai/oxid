@@ -101,6 +101,9 @@ impl M {
         match (self, other) {
             (M::Clean, m) | (m, M::Clean) => m.clone(),
             (M::Whole, _) | (_, M::Whole) => M::Whole,
+            // A list beside an object or map: no one shape tells where the marks are inside
+            // (a splat or index would read the wrong level), so all of it is marked.
+            (a, b) if a.is_list() != b.is_list() => M::Whole,
             (M::Obj(a), M::Obj(b)) => {
                 let mut m = a.clone();
                 for (k, v) in b {
@@ -112,11 +115,15 @@ impl M {
             (M::List(a), M::List(b)) if a.len() == b.len() => {
                 M::List(a.iter().zip(b).map(|(a, b)| a.join(b)).collect())
             }
-            // A map stays a map (beside a list too, which a type error leaves: a map reads more
-            // marked through a splat, never less).
+            // Maps (keys known or not) stay a map; lists of other lengths, a list.
             (M::Map(_), _) | (_, M::Map(_)) => M::map(self.any().join(&other.any())),
             (a, b) => M::elems(a.any().join(&b.any())),
         }
+    }
+
+    /// A list or tuple shape (not an object or map; neither for `Clean` or `Whole`).
+    fn is_list(&self) -> bool {
+        matches!(self, M::List(_) | M::Elems(_))
     }
 
     /// Saved marks: the paths below `path` that are marked.
@@ -411,7 +418,7 @@ impl<'a> Marks<'a> {
                             (Some(keys), M::List(v)) if keys.len() == v.len() => {
                                 M::obj(keys.into_iter().zip(v).collect())
                             }
-                            (_, m) => M::elems(m.any()),
+                            (_, m) => M::map(m.any()),
                         }
                     }
                     "concat" => match exprs
