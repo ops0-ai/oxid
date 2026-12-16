@@ -202,8 +202,9 @@ pub enum Value {
 ```
 
 - The type of a known value is computed from it; null, unknown and empty collections carry it.
-  Constructors check that elements conform (cty's `ListVal` etc.); they are the only way to
-  build a collection.
+  Constructors check that elements conform (cty's `ListVal` etc.; a null or unknown of dynamic
+  type takes the element type, as in cty); code builds collections only through them (the
+  variants are public for matching, as built in step 1).
 - `Marked` wraps a value as cty's `marker` does, so an unmarked value costs nothing. `Marks` is
   a bit set; only `SENSITIVE` exists. `EPHEMERAL` is added with ephemeral values (still refused
   at load, 0002 section 5).
@@ -214,7 +215,8 @@ pub enum Value {
   precision, so `pow(10, -1) == 0.1` is true and `-0` equals `0`; a null counts as a known
   type (`[null] == [null]` is true, `HasWhollyKnownType`); lists and tuples compare element by
   element and the first unknown or unequal pair decides (`[u, "b"] == ["a", "c"]` is unknown, `["b", u] == ["c", "a"]` false, both
-  confirmed in step 1); a set holding an unknown element compares unknown; Go walks objects and
+  confirmed in step 1); a set holding an unknown element compares unknown, and sets match elements only of one hash
+  text (`toset([0]) == toset([-0])` is false); Go walks objects and
   maps in random order (so OpenTofu's answer for one with both an unknown and an unequal
   attribute varies between runs), oxid in key order.
 
@@ -585,7 +587,8 @@ and buys nothing for this track. The conversion is one pair of functions in `cty
   plan JSON show such a number quoted (T7 may print it bare). Read back, a number has 512 bits, as after
   OpenTofu's own JSON state round trip (cty's JSON unmarshal); a 53-bit provider float kept in
   a saved plan therefore computes at 512 bits at apply, where OpenTofu's msgpack plan keeps 53.
-  Only digits past the 17th of arithmetic on such a float can differ. A known string equal to the sentinel is refused, as
+  Only digits past the 17th of arithmetic on such a float can differ (`0.1` from a provider
+  times `3` is `0.3` after the round trip, `0.30000000000000001665...` in OpenTofu). A known string equal to the sentinel is refused, as
   `not_marker` does today.
 - `from_oxid_json(&Json, &Type) -> Result<Value>`: the reverse, with the schema type.
 
