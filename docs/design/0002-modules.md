@@ -340,7 +340,15 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   the provider (whose diagnostic is masked with the run's secrets) instead of failing the
   conversion first. Over-refusals: `for_each = nonsensitive(toset(var.l))` is refused as
   sensitive, and a template directive in an input value (`TF_VAR_x='["%{ for ... }"]'`) is
-  refused as a reference.
+  refused as a reference. **Release blocker for modules (T5 expansion):** a `for_each`
+  whose keys are known but whose values are not (`for_each = {a = random_password.p.result}`)
+  is refused; OpenTofu plans it, and modules do this a lot. For T6: values are not converted to
+  the schema type before the provider call, so a wrong type reaches the provider (masked with
+  the run's secrets) instead of OpenTofu's "a number is required", and `triggers = {x = ["a",
+  "b"]}` fails in msgpack (`invalid code=92`) instead of "element "x": string required, but
+  have tuple". For T4/T6: `output -json` reports `object` where OpenTofu reports `map`, and
+  `templatestring` with a literal template differs. For T7: "Apply complete!" is printed before
+  an output that fails to evaluate; OpenTofu reports only the error.
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

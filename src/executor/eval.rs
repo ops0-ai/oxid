@@ -73,10 +73,10 @@ pub struct EvalScope {
     /// data source base addresses with any marked attribute, and `each` / `count` when a
     /// `for_each` / `count` value holds a mark. Errors from expressions reading them are hidden.
     pub marked: HashSet<String>,
-    /// Schema-sensitive attributes of data sources, by base address (`data.x.y`): their values
-    /// in the states errors are evaluated against are secrets too (data sources are read
-    /// during the run, after the scope is made).
-    pub data_marks: HashMap<String, Vec<String>>,
+    /// Schema-sensitive attributes of resources and data sources, by base address: their values
+    /// in the states errors are evaluated against are secrets too (objects created or read
+    /// during the run are not in the stored secrets the scope is made with).
+    pub schema_marks: HashMap<String, Vec<String>>,
 }
 
 impl EvalScope {
@@ -114,7 +114,7 @@ impl EvalScope {
                 .map(|v| v.name.clone())
                 .collect(),
             secrets: Vec::new(),
-            data_marks: HashMap::new(),
+            schema_marks: HashMap::new(),
             marked: configured_marks(workspace),
         }
     }
@@ -127,9 +127,9 @@ impl EvalScope {
         self
     }
 
-    /// See [`EvalScope::data_marks`].
-    pub fn with_data_marks(mut self, marks: HashMap<String, Vec<String>>) -> Self {
-        self.data_marks = marks;
+    /// See [`EvalScope::schema_marks`].
+    pub fn with_schema_marks(mut self, marks: HashMap<String, Vec<String>>) -> Self {
+        self.schema_marks = marks;
         self
     }
 
@@ -249,10 +249,10 @@ impl EvalContext {
                 string_leaves(v, &mut out);
             }
         }
-        if !self.scope.data_marks.is_empty() {
+        if !self.scope.schema_marks.is_empty() {
             for entry in self.resource_states.iter() {
                 let base = entry.key().split('[').next().unwrap_or_default();
-                if let Some(keys) = self.scope.data_marks.get(base) {
+                if let Some(keys) = self.scope.schema_marks.get(base) {
                     super::engine::masked_strings(keys, entry.value(), &mut out);
                 }
             }
@@ -489,12 +489,20 @@ fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<Strin
                     "data" => parts.get(1..3).is_some_and(|p| {
                         let base = format!("data.{}", p.join("."));
                         ctx.scope
-                            .data_marks
+                            .schema_marks
                             .get(&base)
                             .is_some_and(|m| !m.is_empty())
                             || marked(base)
                     }),
-                    head if marked(format!("{head}.{name}")) => true,
+                    head if marked(format!("{head}.{name}"))
+                        || ctx
+                            .scope
+                            .schema_marks
+                            .get(&format!("{head}.{name}"))
+                            .is_some_and(|m| !m.is_empty()) =>
+                    {
+                        true
+                    }
                     _ if ctx.scope.secrets.is_empty() => false,
                     _ => resolve_reference(parts, ctx).is_ok_and(|v| {
                         let mut leaves = Vec::new();
@@ -1955,6 +1963,12 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         // Marks are worked out from references (`marks.rs`): the value passes through.
         "sensitive" | "nonsensitive" => {
             arity(1)?;
+            // Provider diagnostics and log lines are masked with it (see `RUN_SECRETS`).
+            if name == "sensitive" {
+                let mut secrets = Vec::new();
+                string_leaves(&a[0], &mut secrets);
+                note_run_secrets(&secrets);
+            }
             a[0].clone()
         }
         "tostring" => {
@@ -2343,11 +2357,15 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
             }
             let mut value =
                 value.with_context(|| format!("in value of variable `{}`", var.name))?;
+            if var.sensitive {
+                let mut secrets = Vec::new();
+                string_leaves(&value, &mut secrets);
+                note_run_secrets(&secrets);
+            }
             if let Some(ref ty) = var.var_type {
                 let mut secrets = Vec::new();
                 if var.sensitive {
                     string_leaves(&value, &mut secrets);
-                    note_run_secrets(&secrets);
                 }
                 let converted = convert_to_type(value, &parse_type(ty)?, "");
                 // The path names map keys, which may be secret too.

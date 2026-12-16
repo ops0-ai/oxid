@@ -2024,7 +2024,9 @@ async fn store_outputs(
     let eval_ctx =
         executor::engine::EvalContext::with_states(var_defaults, Arc::clone(&resource_states))
             .with_scope(Arc::new(
-                executor::engine::EvalScope::from_workspace(workspace).with_graph(&graph),
+                executor::engine::EvalScope::from_workspace(workspace)
+                    .with_graph(&graph)
+                    .with_secrets(executor::engine::row_secrets(&resources)),
             ));
 
     // Outputs removed from the configuration are removed from state.

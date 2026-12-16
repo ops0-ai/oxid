@@ -3116,7 +3116,7 @@ fn count_converts_a_numeric_string() {
     let o = oxid_env(dir.path(), &["plan"], &[("TF_VAR_n", "x")]);
     assert!(!o.status.success(), "{}", text(&o));
     assert!(
-        text(&o).contains("count must evaluate to a number"),
+        text(&o).contains("Invalid expression value: a number is required."),
         "{}",
         text(&o)
     );
@@ -4179,7 +4179,7 @@ resource "random_password" "p" {
         assert!(!t.contains(secret), "{extra}: secret shown:\n{t}");
         // The value is masked, or (count) not quoted at all.
         assert!(
-            t.contains("(sensitive value)") || t.contains("count must evaluate to a number"),
+            t.contains("(sensitive value)") || t.contains("a number is required"),
             "{extra}:\n{t}"
         );
     }
@@ -4194,6 +4194,93 @@ resource "random_password" "p" {
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(!t.contains(PW), "secret shown:\n{t}");
+}
+
+/// Secrets made during the run (a provider-sensitive attribute the apply creates) or known only
+/// to it (an untyped sensitive variable, a `sensitive("...")` literal) are not shown by the
+/// errors that fail on them: oxid's, the provider's, or its log lines.
+#[test]
+fn errors_mask_secrets_made_or_marked_during_the_run() {
+    const PROVIDERS: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+resource "random_password" "p" {
+  length  = 20
+  special = false
+}
+"#;
+    for extra in [
+        "output \"o\" {\n  value = tonumber(random_password.p.result)\n  sensitive = true\n}",
+        "locals { p = random_password.p.result }\n\
+         resource \"null_resource\" \"a\" { triggers = { n = tonumber(local.p) } }",
+    ] {
+        let dir = project(&format!("{PROVIDERS}\n{extra}\n"));
+        ok(oxid(dir.path(), &["init"]));
+        let o = oxid(dir.path(), &["apply", "--auto-approve"]);
+        let t = text(&o);
+        assert!(!o.status.success(), "{extra}:\n{t}");
+        let password = attributes(dir.path(), "random_password.p")["result"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!t.contains(&password), "{extra}: secret shown:\n{t}");
+    }
+    for (extra, secret) in [
+        (
+            "variable \"n\" {\n  sensitive = true\n  default = \"hunter2len\"\n}\n\
+             resource \"random_password\" \"q\" { length = var.n }",
+            "hunter2len",
+        ),
+        (
+            "locals { x = sensitive(\"hunter2lit\") }\n\
+             resource \"random_password\" \"q\" { length = local.x }",
+            "hunter2lit",
+        ),
+    ] {
+        let dir = project(&format!("{PROVIDERS}\n{extra}\n"));
+        ok(oxid(dir.path(), &["init"]));
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(!o.status.success(), "{extra}:\n{t}");
+        assert!(!t.contains(secret), "{extra}: secret shown:\n{t}");
+    }
+}
+
+/// `count` errors are OpenTofu's, for each kind of unsuitable value.
+#[test]
+fn count_errors_match_opentofu() {
+    for (count, message) in [
+        (
+            "1.5",
+            "value must be a whole number, between -9223372036854775808 and 9223372036854775807.",
+        ),
+        ("\"7.25\"", "value must be a whole number, between"),
+        ("1e300", "value must be a whole number, between"),
+        ("-7", "must be greater than or equal to zero."),
+        ("\"-3\"", "must be greater than or equal to zero."),
+        ("\"abc\"", "Invalid expression value: a number is required."),
+        (
+            "null",
+            "The given \"count\" argument value is null. An integer is required.",
+        ),
+        ("true", "number required, but have bool."),
+        ("[1]", "number required, but have tuple."),
+    ] {
+        let dir = project(&format!(
+            "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{ count = {count} }}\n"
+        ));
+        ok(oxid(dir.path(), &["init"]));
+        let o = oxid(dir.path(), &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains(message),
+            "count = {count}:\n{t}"
+        );
+    }
 }
 
 /// A dependency that drifted (refresh returns other values than state) but is unchanged: apply

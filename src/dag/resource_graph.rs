@@ -508,19 +508,44 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
             addr
         );
     }
-    match count_number(&val) {
-        Some(n) => {
-            // The value is not shown: it may be sensitive.
-            let count = n.as_u64().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{}: Invalid count argument: The given \"count\" argument value is \
-                     unsuitable: must be greater than or equal to zero.",
-                    addr
-                )
-            })?;
-            Ok(Some(count as usize))
-        }
-        None => bail!("{}: count must evaluate to a number", addr),
+    // OpenTofu's messages, which never show the value (it may be sensitive).
+    let have = match &val {
+        serde_json::Value::Null => bail!(
+            "{addr}: Invalid count argument: The given \"count\" argument value is null. An \
+             integer is required."
+        ),
+        serde_json::Value::Bool(_) => Some("bool"),
+        serde_json::Value::Array(_) => Some("tuple"),
+        serde_json::Value::Object(_) => Some("object"),
+        _ => None,
+    };
+    if let Some(have) = have {
+        bail!(
+            "{addr}: Incorrect value type: Invalid expression value: number required, but have \
+             {have}."
+        );
+    }
+    let n = count_number(&val).with_context(|| {
+        format!("{addr}: Incorrect value type: Invalid expression value: a number is required.")
+    })?;
+    // A whole number in Go's int range.
+    const RANGE: f64 = 9_223_372_036_854_775_808.0;
+    let whole = n.as_i64().or_else(|| {
+        n.as_f64()
+            .filter(|f| f.fract() == 0.0 && (-RANGE..RANGE).contains(f))
+            .map(|f| f as i64)
+    });
+    match whole {
+        None => bail!(
+            "{addr}: Invalid count argument: The given \"count\" argument value is unsuitable: \
+             value must be a whole number, between -9223372036854775808 and \
+             9223372036854775807."
+        ),
+        Some(i) if i < 0 => bail!(
+            "{addr}: Invalid count argument: The given \"count\" argument value is unsuitable: \
+             must be greater than or equal to zero."
+        ),
+        Some(i) => Ok(Some(i as usize)),
     }
 }
 
@@ -597,9 +622,19 @@ fn evaluate_for_each(
                 keys.retain(|(k, _)| seen.insert(k.clone()));
                 Some(keys)
             }),
-        _ => bail!(
-            "{}: for_each must evaluate to a map or a set of strings",
-            addr
+        serde_json::Value::Null => bail!(
+            "{addr}: Invalid for_each argument: The given \"for_each\" argument value is \
+             unsuitable: the given \"for_each\" argument value is null."
+        ),
+        other => bail!(
+            "{addr}: Invalid for_each argument: The given \"for_each\" argument value is \
+             unsuitable: the \"for_each\" argument must be a map, or set of strings, and you \
+             have provided a value of type {}.",
+            match other {
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                _ => "string",
+            }
         ),
     }
 }

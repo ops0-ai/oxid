@@ -304,24 +304,7 @@ impl ResourceEngine {
 
         // Marks from references (see `marks.rs`): the same whether values are known or not.
         // A sensitive `for_each` is refused before it is expanded, so its keys never show.
-        let mut schema_keys: HashMap<String, Vec<String>> = HashMap::new();
-        let configs = workspace.resources.iter().map(|r| (r, false));
-        for (r, data) in configs.chain(workspace.data_sources.iter().map(|d| (d, true))) {
-            let source = resource_graph::resolve_provider_source(r, &provider_map);
-            let pm = &self.provider_manager;
-            let (base, schema) = match data {
-                true => (
-                    format!("data.{}.{}", r.resource_type, r.name),
-                    pm.get_data_source_schema(&source, &r.resource_type).await,
-                ),
-                false => (
-                    format!("{}.{}", r.resource_type, r.name),
-                    pm.get_resource_schema(&source, &r.resource_type).await,
-                ),
-            };
-            let keys = schema.ok().flatten().as_deref().map(schema_sensitive_keys);
-            schema_keys.insert(base, keys.unwrap_or_default());
-        }
+        let schema_keys = self.schema_marks(workspace, &provider_map).await;
         // `count = 0` and the like: no instances, so nothing to mark.
         let empty = resource_graph::statically_empty(workspace, &var_defaults);
         if !destroy {
@@ -390,13 +373,7 @@ impl ResourceEngine {
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&prior_states))
-                .with_data_marks(
-                    schema_keys
-                        .iter()
-                        .filter(|(k, _)| k.starts_with("data."))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                ),
+                .with_schema_marks(schema_keys.clone()),
         );
         // As destroy refuses: those gone outside oxid are only forgotten.
         let in_state = managed_addresses(&rows);
@@ -854,7 +831,7 @@ impl ResourceEngine {
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_data_marks(self.data_marks(workspace, &provider_map).await),
+                .with_schema_marks(self.schema_marks(workspace, &provider_map).await),
         );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
@@ -1534,6 +1511,13 @@ impl ResourceEngine {
                         if let Some(ref new_state) = apply_result.new_state {
                             // Insert into shared resource states for dependent resources
                             resource_states.insert(address.clone(), new_state.clone());
+                            // Its schema-sensitive values, new in this run, mask provider text.
+                            let base = address.split('[').next().unwrap_or_default();
+                            if let Some(keys) = eval_ctx.scope.schema_marks.get(base) {
+                                let mut secrets = Vec::new();
+                                masked_strings(keys, new_state, &mut secrets);
+                                super::eval::note_run_secrets(&secrets);
+                            }
 
                             let resource_state = new_row(
                                 new_state,
@@ -1800,7 +1784,8 @@ impl ResourceEngine {
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
-                .with_secrets(stored_secrets(&stored_states)),
+                .with_secrets(stored_secrets(&stored_states))
+                .with_schema_marks(self.schema_marks(workspace, &provider_map).await),
         );
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
             destroy_addresses(workspace, targets, &managed_addresses(&rows))?
@@ -3155,29 +3140,44 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
 }
 
 impl ResourceEngine {
-    /// Schema-sensitive attributes of each data source, by base address (see
-    /// `EvalScope::data_marks`).
-    async fn data_marks(
+    /// Schema-sensitive attributes of each resource and data source, by base address (see
+    /// `EvalScope::schema_marks`).
+    async fn schema_marks(
         &self,
         workspace: &WorkspaceConfig,
         provider_map: &HashMap<String, String>,
     ) -> HashMap<String, Vec<String>> {
         let mut out = HashMap::new();
-        for d in &workspace.data_sources {
-            let source = resource_graph::resolve_provider_source(d, provider_map);
-            let schema = self
-                .provider_manager
-                .get_data_source_schema(&source, &d.resource_type)
-                .await;
-            if let Some(schema) = schema.ok().flatten() {
-                out.insert(
-                    format!("data.{}.{}", d.resource_type, d.name),
-                    schema_sensitive_keys(&schema),
-                );
-            }
+        let configs = workspace.resources.iter().map(|r| (r, false));
+        for (r, data) in configs.chain(workspace.data_sources.iter().map(|d| (d, true))) {
+            let source = resource_graph::resolve_provider_source(r, provider_map);
+            let pm = &self.provider_manager;
+            let (base, schema) = match data {
+                true => (
+                    format!("data.{}.{}", r.resource_type, r.name),
+                    pm.get_data_source_schema(&source, &r.resource_type).await,
+                ),
+                false => (
+                    format!("{}.{}", r.resource_type, r.name),
+                    pm.get_resource_schema(&source, &r.resource_type).await,
+                ),
+            };
+            let keys = schema.ok().flatten().as_deref().map(schema_sensitive_keys);
+            out.insert(base, keys.unwrap_or_default());
         }
         out
     }
+}
+
+/// The values of the sensitive attributes saved in `rows`: evaluation errors must not show them.
+pub fn row_secrets(rows: &[crate::state::models::ResourceState]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in rows {
+        if let Ok(state) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
+            masked_strings(&r.sensitive_attrs, &state, &mut out);
+        }
+    }
+    out
 }
 
 /// The values of stored sensitive attributes: evaluation errors must not show them.
