@@ -226,26 +226,30 @@ fn convertible(got: &Type, want: &Type) -> bool {
         }
         (Type::List(g) | Type::Set(g), Type::List(w) | Type::Set(w)) => elem(g, w),
         (Type::Map(g), Type::Map(w)) => elem(g, w),
-        (Type::Tuple(g), Type::List(w) | Type::Set(w)) => structural_element(g, w).is_some(),
+        (Type::Tuple(g), Type::List(w) | Type::Set(w)) => structural_element(g, w, true).is_some(),
         (Type::Object(g), Type::Map(w)) => {
-            structural_element(&g.attrs.values().cloned().collect::<Vec<_>>(), w).is_some()
+            structural_element(&g.attrs.values().cloned().collect::<Vec<_>>(), w, false).is_some()
         }
-        (Type::Map(g), Type::Object(w)) => w.attrs.values().all(|wt| elem(g, wt)),
+        // An optional attribute the map's elements do not convert to fails only if present.
+        (Type::Map(g), Type::Object(w)) => w
+            .attrs
+            .iter()
+            .all(|(k, wt)| elem(g, wt) || w.optional.contains(k)),
         _ => false,
     }
 }
 
 /// The element type a tuple's or object's parts convert to for a list, set or map of `want`:
-/// with `want` dynamic, the type they unify to (all of them dynamic if that is dynamic).
+/// with `want` dynamic, the type they unify to (for a tuple, dynamic only if every part is).
 /// `None` when some part does not convert.
-fn structural_element(parts: &[Type], want: &Type) -> Option<Type> {
+fn structural_element(parts: &[Type], want: &Type, tuple: bool) -> Option<Type> {
     if parts.is_empty() {
         return Some(want.clone());
     }
     let ety = match want {
         Type::Dynamic => {
             let t = unify(parts)?;
-            if t == Type::Dynamic && parts.iter().any(|p| *p != Type::Dynamic) {
+            if tuple && t == Type::Dynamic && parts.iter().any(|p| *p != Type::Dynamic) {
                 return None;
             }
             t
@@ -342,15 +346,15 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                 Value::Tuple(items) => (items.to_vec(), None),
                 _ => (Vec::new(), None),
             };
-            // A set holding unknowns has no order yet, so the list is unknown.
-            if !to_set && matches!(v, Value::Set(..)) && !v.is_wholly_known() {
-                return Ok(Value::unknown(dynamic_replace(
-                    &got,
-                    &want.without_optional_attrs_deep(),
-                )));
+            // A set whose length is not known yet (unknowns that may merge) gives an unknown
+            // list, of the set's own element type as go-cty's `conversionCollectionToList` has it.
+            if let (false, Value::Set(e, _)) = (to_set, &v) {
+                if !v.length().is_ok_and(|l| l.is_known()) {
+                    return Ok(Value::unknown(Type::list(e.clone())));
+                }
             }
             let ety = match &got {
-                Type::Tuple(ts) => structural_element(ts, w).unwrap_or_else(|| (**w).clone()),
+                Type::Tuple(ts) => structural_element(ts, w, true).unwrap_or_else(|| (**w).clone()),
                 _ => (**w).clone(),
             };
             let items = items
@@ -358,6 +362,12 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                 .enumerate()
                 .map(|(i, x)| at(Step::Index(i as u64), x, &ety))
                 .collect::<Result<Vec<_>, _>>()?;
+            // A tuple's elements may still differ below a dynamic part (`list(list(any))` of
+            // `[[1], ["a"]]`): go-cty unifies them (`conversionUnifyListElements`).
+            let items = match (&got, to_set) {
+                (Type::Tuple(_), false) if !items.is_empty() => unify_elements_typed(items, path)?,
+                _ => items,
+            };
             let empty_ty = match (&from_ety, &ety) {
                 (Some(e), Type::Dynamic) => e.clone(),
                 _ => ety.without_optional_attrs_deep(),
@@ -372,7 +382,7 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
             };
             let ety = match &got {
                 Type::Object(o) => {
-                    structural_element(&o.attrs.values().cloned().collect::<Vec<_>>(), w)
+                    structural_element(&o.attrs.values().cloned().collect::<Vec<_>>(), w, false)
                         .unwrap_or_else(|| (**w).clone())
                 }
                 _ => (**w).clone(),
@@ -380,6 +390,14 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
             let mut out = BTreeMap::new();
             for (k, x) in items.iter() {
                 out.insert(k.clone(), at(Step::Key(k.clone()), x, &ety)?);
+            }
+            // As for lists (`conversionUnifyCollectionElements`); a map's own elements already
+            // share one type, so only an object's can differ here.
+            let structured = ety.is_collection() || matches!(ety, Type::Object(_));
+            if matches!(got, Type::Object(_)) && structured && !out.is_empty() {
+                let keys: Vec<String> = out.keys().cloned().collect();
+                let unified = unify_elements_typed(out.into_values().collect(), path)?;
+                out = keys.into_iter().zip(unified).collect();
             }
             let ty = match out.values().next() {
                 Some(first) => first.ty(),
@@ -403,12 +421,20 @@ fn conv_known(v: Value, want: &Type, path: &mut Path) -> Result<Value, ConvertEr
                 }
             }
         }
-        (Value::Map(_, m), Type::Object(w)) => {
+        (Value::Map(e, m), Type::Object(w)) => {
             let mut out = BTreeMap::new();
             for (k, x) in m.iter() {
-                if let Some(t) = w.attrs.get(k) {
-                    out.insert(k.clone(), at(Step::Key(k.clone()), x, t)?);
+                let Some(t) = w.attrs.get(k) else {
+                    continue;
+                };
+                if !(*t == e || convertible(&e, t)) {
+                    let why = mismatch_message(&x.ty(), t);
+                    return fail(
+                        path,
+                        format!("map element type is incompatible with attribute \"{k}\": {why}"),
+                    );
                 }
+                out.insert(k.clone(), at(Step::Key(k.clone()), x, t)?);
             }
             for (k, t) in w.attrs.iter() {
                 if !out.contains_key(k) {
@@ -447,6 +473,21 @@ fn collection(
             format!("element types must all match for conversion to {kind}"),
         )
     })
+}
+
+/// `items` converted to the type they unify to; an error when they have none.
+fn unify_elements_typed(items: Vec<Value>, path: &Path) -> Result<Vec<Value>, ConvertError> {
+    let types: Vec<Type> = items.iter().map(Value::ty).collect();
+    let Some(ty) = unify(&types) else {
+        return fail(path, "cannot find a common base type for all elements");
+    };
+    items
+        .into_iter()
+        .map(|v| match v.ty() == ty {
+            true => Ok(v),
+            false => convert(&v, &ty),
+        })
+        .collect()
 }
 
 /// The type of a null or unknown `in` converted to `out`: `out`, with its `Dynamic` parts
@@ -520,13 +561,16 @@ pub fn unify(types: &[Type]) -> Option<Type> {
     if maps > 0 && maps + dynamics == n {
         return unify_collections(types, dynamics > 0, Type::map);
     } else if maps > 0 && maps + objects + dynamics == n {
-        if let Some(t @ Type::Map(_)) = unify_into(types, Type::map) {
+        if let Some(t @ Type::Map(_)) = unify_as(types, |t| matches!(t, Type::Object(_)), Type::map)
+        {
             return Some(t);
         }
     } else if lists > 0 && lists + dynamics == n {
         return unify_collections(types, dynamics > 0, Type::list);
     } else if lists > 0 && lists + tuples + dynamics == n {
-        if let Some(t @ Type::List(_)) = unify_into(types, Type::list) {
+        if let Some(t @ Type::List(_)) =
+            unify_as(types, |t| matches!(t, Type::Tuple(_)), Type::list)
+        {
             return Some(t);
         }
     } else if sets > 0 && sets + dynamics == n {
@@ -560,6 +604,21 @@ fn parts(ty: &Type) -> Vec<Type> {
         Type::Tuple(ts) => ts.to_vec(),
         _ => Vec::new(),
     }
+}
+
+/// The structural types among `types` unified to a map or list (`make`), then all of them
+/// unified again (go-cty's `unifyObjectsAsMaps`, `unifyTuplesAsList`).
+fn unify_as(types: &[Type], structural: fn(&Type) -> bool, make: fn(Type) -> Type) -> Option<Type> {
+    let structs: Vec<Type> = types.iter().filter(|t| structural(t)).cloned().collect();
+    let as_collection = unify_into(&structs, make)?;
+    let replaced: Vec<Type> = types
+        .iter()
+        .map(|t| match structural(t) {
+            true => as_collection.clone(),
+            false => t.clone(),
+        })
+        .collect();
+    unify(&replaced)
 }
 
 /// `make` of the type every part of `types` unifies to, when every type converts to it.
@@ -727,6 +786,24 @@ fn supertype(cmps: impl Iterator<Item = i32>) -> i32 {
 
 // ─── Messages ───────────────────────────────────────────────────────────────
 
+/// go-cty's `typesAreLikelyToCauseConfusion`: whether naming both types would mislead, so
+/// only the wanted one is named. (Its object-and-tuple rule matches a tuple given for an
+/// object only.)
+fn likely_to_confuse(got: &Type, want: &Type) -> bool {
+    let dynamic_elem = |t: &Type| t.element_type().is_some_and(Type::has_dynamic);
+    !(got.is_primitive() != want.is_primitive()
+        || *want == Type::String
+        || matches!(
+            (got, want),
+            (Type::Bool, Type::Number) | (Type::Number, Type::Bool)
+        )
+        || (got.is_collection()
+            && want.is_collection()
+            && !dynamic_elem(got)
+            && dynamic_elem(want))
+        || matches!((got, want), (Type::Tuple(_), Type::Object(_))))
+}
+
 /// Why a `got` value does not convert to `want`, as go-cty's `MismatchMessage` says it.
 pub fn mismatch_message(got: &Type, want: &Type) -> String {
     match (got, want) {
@@ -769,19 +846,23 @@ pub fn mismatch_message(got: &Type, want: &Type) -> String {
         (Type::Tuple(_) | Type::Object(_), w) if w.is_collection() => {
             let required = format!("{} required", w.friendly_name_for_constraint());
             let ety = w.element_type().cloned().unwrap_or(Type::Dynamic);
+            let all_elements = format!(
+                "all elements must be {}",
+                ety.friendly_name_for_constraint()
+            );
             match (got, w) {
                 (Type::Tuple(ts), Type::List(_) | Type::Set(_)) => ts
                     .iter()
                     .enumerate()
                     .find(|(_, t)| **t != ety && !convertible(t, &ety))
-                    .map_or("incorrect type".into(), |(i, t)| {
+                    .map_or(all_elements.clone(), |(i, t)| {
                         format!("element {i}: {}", mismatch_message(t, &ety))
                     }),
                 (Type::Object(o), Type::Map(_)) => o
                     .attrs
                     .iter()
                     .find(|(_, t)| **t != ety && !convertible(t, &ety))
-                    .map_or("incorrect type".into(), |(k, t)| {
+                    .map_or(all_elements, |(k, t)| {
                         format!("element \"{k}\": {}", mismatch_message(t, &ety))
                     }),
                 _ => required,
@@ -807,15 +888,10 @@ pub fn mismatch_message(got: &Type, want: &Type) -> String {
             );
             format!("incorrect {noun}: {}", mismatch_message(ge, we))
         }
-        // Which pairs say what was given is as OpenTofu 1.11.5 prints them (`tofu console`).
-        (g, w)
-            if w.is_primitive()
-                || g.is_primitive()
-                || matches!((g, w), (Type::Tuple(_), Type::Object(_))) =>
-        {
+        (g, w) if !likely_to_confuse(g, w) => {
             format!(
                 "{} required, but have {}",
-                w.friendly_name_for_constraint(),
+                w.friendly_name(),
                 g.friendly_name()
             )
         }

@@ -225,7 +225,11 @@ pub(crate) fn build(items: Vec<Value>) -> Result<Vec<Value>> {
     kept.sort_by(|(ka, a), (kb, b)| {
         rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
             (Value::String(x), Value::String(y)) => x.as_bytes().cmp(y.as_bytes()),
-            (Value::Number(x), Value::Number(y)) => x.cmp(y),
+            // Only 0 and -0 tie: cty keeps both (their hash texts differ), and its bucket
+            // order puts -0 first, as `toset([0, -0])` shows.
+            (Value::Number(x), Value::Number(y)) => x
+                .cmp_value(y)
+                .then_with(|| y.is_negative().cmp(&x.is_negative())),
             (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
             _ if rank(a) == 0 => ka.as_bytes().cmp(kb.as_bytes()),
             _ => Ordering::Equal,

@@ -1124,7 +1124,9 @@ impl Number {
             Kind::Small(n) => Some(*n),
             Kind::NegZero => Some(0),
             Kind::Inf { .. } => None,
-            Kind::Big(b) if b.e >= 0 => (&b.m << b.e as usize).to_i64(),
+            Kind::Big(b) if b.e >= 0 && b.m.bits() as i64 + b.e <= 64 => {
+                (&b.m << b.e as usize).to_i64()
+            }
             Kind::Big(_) => None,
         }
     }
@@ -1330,22 +1332,30 @@ impl Number {
     }
 }
 
+/// cty's number equality (`rawNumberEqual`): integers by value, other numbers by their text
+/// (`Text('f', -1)` at each one's precision), so a 53-bit `0.1` equals a 512-bit `0.1`; `-0`
+/// equals `0`. Order is [`Number::cmp_value`], by exact value.
 impl PartialEq for Number {
     fn eq(&self, o: &Number) -> bool {
-        self.cmp(o) == Ordering::Equal
+        let sign = |n: &Number| match n.cmp_value(&Number::int(0)) {
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+            Ordering::Greater => 1,
+        };
+        if sign(self) != sign(o) {
+            return false;
+        }
+        match (self.is_int(), o.is_int()) {
+            (true, true) => self.cmp_value(o) == Ordering::Equal,
+            (false, false) => self.text() == o.text(),
+            _ => false,
+        }
     }
 }
 
-impl Eq for Number {}
-
-impl PartialOrd for Number {
-    fn partial_cmp(&self, o: &Number) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
-impl Ord for Number {
-    fn cmp(&self, o: &Number) -> Ordering {
+impl Number {
+    /// The order of the exact values, `-0` and `0` alike.
+    pub fn cmp_value(&self, o: &Number) -> Ordering {
         if let (Kind::Small(a), Kind::Small(b)) = (&self.kind, &o.kind) {
             return a.cmp(b);
         }
@@ -1354,20 +1364,35 @@ impl Ord for Number {
             Parts::Inf { neg: false } => 2,
             _ => 1,
         };
-        match (self.parts(), o.parts()) {
-            (a, b) if rank(&a) != rank(&b) || rank(&a) != 1 => rank(&a).cmp(&rank(&b)),
-            (a, b) => {
-                let fin = |p: Parts| match p {
-                    Parts::Fin(b) => b,
-                    _ => Bf {
-                        m: BigInt::zero(),
-                        e: 0,
-                    },
-                };
-                let (a, b) = (fin(a), fin(b));
+        let (a, b) = (self.parts(), o.parts());
+        if rank(&a) != rank(&b) || rank(&a) != 1 {
+            return rank(&a).cmp(&rank(&b));
+        }
+        let fin = |p: Parts| match p {
+            Parts::Fin(b) => Some(b),
+            _ => None,
+        };
+        let (a, b) = match (fin(a), fin(b)) {
+            (None, None) => return Ordering::Equal,
+            (Some(a), None) => return a.m.sign().cmp(&num_bigint_dig::Sign::NoSign),
+            (None, Some(b)) => return num_bigint_dig::Sign::NoSign.cmp(&b.m.sign()),
+            (Some(a), Some(b)) => (a, b),
+        };
+        if a.m.sign() != b.m.sign() {
+            return a.m.sign().cmp(&b.m.sign());
+        }
+        // Magnitudes by their top bit first, so a huge exponent gap never needs a huge shift.
+        let top = |b: &Bf| b.m.bits() as i64 + b.e;
+        let by_magnitude = match top(&a).cmp(&top(&b)) {
+            Ordering::Equal => {
                 let e = a.e.min(b.e);
-                (a.m << (a.e - e) as usize).cmp(&(b.m << (b.e - e) as usize))
+                (a.m.abs() << (a.e - e) as usize).cmp(&(b.m.abs() << (b.e - e) as usize))
             }
+            other => other,
+        };
+        match a.m.is_negative() {
+            true => by_magnitude.reverse(),
+            false => by_magnitude,
         }
     }
 }

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{anyhow, Context, Result};
 use rmpv::Value as Mp;
 
+use super::value::element_type_of;
 use super::{convert, Number, Path, Step, Type, Value};
 
 fn at(path: &Path, msg: impl std::fmt::Display) -> anyhow::Error {
@@ -54,8 +55,8 @@ fn marshal(v: &Value, ty: &Type, path: &mut Path) -> Result<Mp> {
         Value::String(s) => Mp::from(&**s),
         Value::Number(n) => match (n.as_i64(), n.as_f64()) {
             (Some(i), _) => Mp::from(i),
-            (None, Some(f)) => Mp::F64(f),
-            (None, None) => Mp::from(n.text()),
+            (None, Some(f)) if !n.is_int() => Mp::F64(f),
+            (None, _) => Mp::from(n.text()),
         },
         Value::List(e, items) | Value::Set(e, items) => {
             let e = ty.element_type().unwrap_or(e);
@@ -111,15 +112,6 @@ fn marshal(v: &Value, ty: &Type, path: &mut Path) -> Result<Mp> {
 pub fn decode(bytes: &[u8], ty: &Type) -> Result<Value> {
     let mp = rmpv::decode::read_value(&mut &bytes[..]).context("Failed to decode msgpack")?;
     unmarshal(&mp, ty, &mut Path::default())
-}
-
-/// A list, set or map of `elems`; with dynamic parts in `ety`, of the type the elements
-/// turned out to have, as cty's `ListVal` infers it.
-fn element_type(ety: &Type, first: Option<&Value>) -> Type {
-    match (ety.has_dynamic(), first) {
-        (true, Some(v)) => v.ty(),
-        _ => ety.clone(),
-    }
 }
 
 fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
@@ -179,7 +171,7 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
                 .enumerate()
                 .map(|(i, x)| child(Step::Index(i as u64), x, e))
                 .collect::<Result<Vec<_>>>()?;
-            let t = element_type(e, elems.first());
+            let t = element_type_of(e, elems.iter());
             match ty {
                 Type::Set(_) => Value::set(t, elems),
                 _ => Value::list(t, elems),
@@ -190,16 +182,19 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
             let mut m = BTreeMap::new();
             for (k, x) in entries {
                 let Some(k) = k.as_str() else {
-                    return Err(at(path, "map key must be a string"));
+                    return Err(at(path, "non-string key in map"));
                 };
                 m.insert(k.to_string(), child(Step::Key(k.to_string()), x, e)?);
             }
-            let t = element_type(e, m.values().next());
+            let t = element_type_of(e, m.values());
             Value::map(t, m).map_err(|e| at(path, e))?
         }
         (Type::Tuple(ts), Mp::Array(items)) => {
             if items.len() != ts.len() {
-                return Err(at(path, format!("must have exactly {} elements", ts.len())));
+                return Err(at(
+                    path,
+                    format!("a tuple of length {} is required", ts.len()),
+                ));
             }
             Value::tuple(
                 items
@@ -212,15 +207,16 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
         }
         (Type::Object(o), Mp::Map(entries)) => {
             if entries.len() != o.attrs.len() {
+                let (want, given) = (o.attrs.len(), entries.len());
                 return Err(at(
                     path,
-                    format!("must have exactly {} attributes", o.attrs.len()),
+                    format!("an object with {want} attributes is required ({given} given)"),
                 ));
             }
             let mut m = BTreeMap::new();
             for (k, x) in entries {
                 let Some(k) = k.as_str() else {
-                    return Err(at(path, "invalid attribute name"));
+                    return Err(at(path, "all keys must be strings"));
                 };
                 let Some(t) = o.attrs.get(k) else {
                     return Err(at(path, format!("unsupported attribute \"{k}\"")));
@@ -229,7 +225,19 @@ fn unmarshal(mp: &Mp, ty: &Type, path: &mut Path) -> Result<Value> {
             }
             Value::object(m)
         }
-        (t, _) => return Err(at(path, format!("{} is required", t.friendly_name()))),
+        (t, _) => {
+            let what = match t {
+                Type::List(_) => "a list",
+                Type::Set(_) => "a set",
+                Type::Map(_) => "a map",
+                Type::Tuple(_) => "a tuple",
+                Type::Object(_) => "an object",
+                Type::Bool => "bool",
+                Type::Number => "number",
+                _ => "string",
+            };
+            return Err(at(path, format!("{what} is required")));
+        }
     })
 }
 

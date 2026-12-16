@@ -8,6 +8,7 @@ use num_traits::ToPrimitive;
 use serde_json::Value as Json;
 
 use super::number::{to_text, Dec};
+use super::value::element_type_of;
 use super::{convert, Number, Path, Step, Type, Unsupported, Value};
 
 /// The reserved string an unknown value is written as in oxid's own JSON (plans, journals).
@@ -344,11 +345,7 @@ fn collection(
     ety: &Type,
     elems: Vec<Value>,
 ) -> Result<Value> {
-    let t = match (ety.has_dynamic(), elems.first()) {
-        (true, Some(first)) => first.ty(),
-        _ => ety.clone(),
-    };
-    kind(t, elems)
+    kind(element_type_of(ety, elems.iter()), elems)
 }
 
 /// `oxid`: oxid's own JSON (7.2 of the design): the unknown sentinel is an unknown, and a
@@ -415,27 +412,27 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
             for (k, t) in entries {
                 m.insert(k.clone(), child(Step::Key(k.clone()), t, e)?);
             }
-            let elems: Vec<Value> = m.values().cloned().collect();
-            let t = match (e.has_dynamic(), elems.first()) {
-                (true, Some(first)) => first.ty(),
-                _ => (**e).clone(),
-            };
-            Value::map(t, m).map_err(|e| at(path, e))?
+            Value::map(element_type_of(e, m.values()), m).map_err(|e| at(path, e))?
         }
         (Type::Tuple(ts), Tok::Arr(items)) => {
+            // Elements decode in order, so a bad one is reported before a wrong count.
+            let elems = items
+                .iter()
+                .zip(ts.iter())
+                .enumerate()
+                .map(|(i, (t, ty))| child(Step::Index(i as u64), t, ty))
+                .collect::<Result<Vec<_>>>()?;
             if items.len() != ts.len() {
-                let (many, n) = (items.len() > ts.len(), ts.len());
-                let what = if many { "too many" } else { "not enough" };
-                return Err(at(path, format!("{what} tuple elements (need {n})")));
+                let what = match items.len() > ts.len() {
+                    true => "too many",
+                    false => "not enough",
+                };
+                return Err(at(
+                    path,
+                    format!("{what} tuple elements (need {})", ts.len()),
+                ));
             }
-            Value::tuple(
-                items
-                    .iter()
-                    .zip(ts.iter())
-                    .enumerate()
-                    .map(|(i, (t, ty))| child(Step::Index(i as u64), t, ty))
-                    .collect::<Result<_>>()?,
-            )
+            Value::tuple(elems)
         }
         (Type::Object(o), Tok::Obj(entries)) => {
             let mut m = BTreeMap::new();

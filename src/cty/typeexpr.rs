@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 
 use super::number::{number_string, parse_number};
 use super::set::set_order;
-use super::{convert, Type, Value};
+use super::{convert, unify, Type, Value};
 
 /// A variable's `type` (as written, e.g. `list(object({ a = string }))`) as an HCL expression.
 pub(crate) fn parse_type(ty: &str) -> Result<hcl::Expression> {
@@ -187,55 +187,62 @@ pub struct Defaults {
     pub children: BTreeMap<String, Defaults>,
 }
 
-/// A variable's `type` as written (`list(object({ a = optional(string, "x") }))`).
-/// `eval_default` evaluates an `optional` default; OpenTofu allows no references or
-/// functions there.
+/// A variable's `type` as written (`list(object({ a = optional(string, "x") }))`), as
+/// OpenTofu reads it (`decodeVariableType`, then hcl's `TypeConstraintWithDefaults`): a bare
+/// `list` or `map` is a list or map of any type; quoted types are refused. `eval_default`
+/// evaluates an `optional` default; OpenTofu allows no references or functions there.
 pub fn parse(
     ty: &str,
     eval_default: &dyn Fn(&hcl::Expression) -> Result<Value>,
 ) -> Result<TypeConstraint> {
-    let (ty, defaults) = type_of(&parse_type(ty)?, eval_default, false)?;
+    use hcl::Expression as E;
+    let expr = parse_type(ty)?;
+    let (ty, defaults) = match &expr {
+        E::Variable(v) if v.as_str() == "list" => (Type::list(Type::Dynamic), None),
+        E::Variable(v) if v.as_str() == "map" => (Type::map(Type::Dynamic), None),
+        E::String(s) => bail!(
+            "Invalid quoted type constraints: remove the quotes around \"{s}\" and give the \
+             type expression directly"
+        ),
+        e => type_of(e, eval_default)?,
+    };
     Ok(TypeConstraint { ty, defaults })
 }
 
-/// The type and defaults of a type expression; `attr`: it is an object attribute's, where
-/// `optional(...)` may appear.
+/// The type and defaults of a type expression (hcl's `getType` for a constraint).
 fn type_of(
     e: &hcl::Expression,
     eval_default: &dyn Fn(&hcl::Expression) -> Result<Value>,
-    attr: bool,
 ) -> Result<(Type, Option<Defaults>)> {
     use hcl::Expression as E;
-    let keyword = match e {
-        E::Variable(name) => Some(name.as_str()),
-        E::String(name) => Some(name.as_str()),
-        _ => None,
-    };
-    if let Some(name) = keyword {
-        return Ok((
-            match name {
-                "any" => Type::Dynamic,
-                "string" => Type::String,
-                "number" => Type::Number,
-                "bool" => Type::Bool,
-                // Legacy bare collection types: of any element type.
-                "list" => Type::list(Type::Dynamic),
-                "set" => Type::set(Type::Dynamic),
-                "map" => Type::map(Type::Dynamic),
-                other => bail!("unknown type `{other}`"),
-            },
-            None,
-        ));
+    if let E::Variable(name) = e {
+        let ty = match name.as_str() {
+            "any" => Type::Dynamic,
+            "string" => Type::String,
+            "number" => Type::Number,
+            "bool" => Type::Bool,
+            k @ ("list" | "set" | "map") => {
+                bail!("The {k} type constructor requires one argument specifying the element type.")
+            }
+            k => bail!("The keyword \"{k}\" is not a valid type specification."),
+        };
+        return Ok((ty, None));
     }
     let E::FuncCall(f) = e else {
-        bail!("invalid type constraint `{e}`");
+        bail!(
+            "A type specification is either a primitive type keyword (bool, number, string) or \
+             a complex type constructor call, like list(string)."
+        );
     };
     let kind = f.name.name.as_str();
+    if kind == "optional" {
+        bail!("Keyword \"optional\" is valid only as a modifier for object type attributes.");
+    }
     let [arg] = f.args.as_slice() else {
-        bail!("invalid type constraint `{e}`");
+        bail!("The {kind} type constructor requires one argument.");
     };
     let collection = |make: fn(Type) -> Type| -> Result<(Type, Option<Defaults>)> {
-        let (t, d) = type_of(arg, eval_default, false)?;
+        let (t, d) = type_of(arg, eval_default)?;
         let ty = make(t);
         let children = d.into_iter().map(|d| (String::new(), d)).collect();
         Ok((ty.clone(), defaults(ty, BTreeMap::new(), children)))
@@ -248,7 +255,7 @@ fn type_of(
             let mut tys = Vec::new();
             let mut children = BTreeMap::new();
             for (i, t) in elems.iter().enumerate() {
-                let (t, d) = type_of(t, eval_default, false)?;
+                let (t, d) = type_of(t, eval_default)?;
                 tys.push(t);
                 if let Some(d) = d {
                     children.insert(i.to_string(), d);
@@ -265,9 +272,8 @@ fn type_of(
             for (key, t) in attrs.iter() {
                 let name = match key {
                     hcl::ObjectKey::Identifier(id) => id.to_string(),
-                    hcl::ObjectKey::Expression(E::String(s)) => s.clone(),
                     hcl::ObjectKey::Expression(E::Variable(v)) => v.to_string(),
-                    other => bail!("invalid attribute name `{other:?}` in type `{e}`"),
+                    _ => bail!("Object constructor map keys must be attribute names."),
                 };
                 let (t, default) = match t {
                     E::FuncCall(o) if o.name.name.as_str() == "optional" => {
@@ -275,17 +281,20 @@ fn type_of(
                         match o.args.as_slice() {
                             [t] => (t, None),
                             [t, d] => (t, Some(d)),
-                            _ => bail!("invalid `optional` in type `{e}`"),
+                            _ => bail!(
+                                "Optional attribute modifier expects at most two arguments: \
+                                 the attribute type, and a default value."
+                            ),
                         }
                     }
                     t => (t, None),
                 };
-                let (t, d) = type_of(t, eval_default, true)?;
+                let (t, d) = type_of(t, eval_default)?;
                 if let Some(d) = default {
                     let v = convert(&eval_default(d)?, &t).map_err(|err| {
                         anyhow!(
-                            "Invalid default value for optional attribute: This default value is \
-                             not compatible with the attribute's type constraint: {err}."
+                            "Invalid default value for optional attribute: This default value \
+                             is not compatible with the attribute's type constraint: {err}."
                         )
                     })?;
                     values.insert(name.clone(), v);
@@ -298,10 +307,7 @@ fn type_of(
             let ty = Type::object_with_optional(tys, optional);
             Ok((ty.clone(), defaults(ty, values, children)))
         }
-        ("optional", _) if !attr => {
-            bail!("Keyword \"optional\" is valid only as a modifier for object type attributes.")
-        }
-        _ => bail!("invalid type constraint `{e}`"),
+        _ => bail!("Keyword \"{kind}\" is not a valid type constructor."),
     }
 }
 
@@ -322,7 +328,7 @@ impl TypeConstraint {
     /// variable's value (defaults are not applied to a null value itself).
     pub fn convert(&self, v: &Value) -> Result<Value> {
         let v = match &self.defaults {
-            Some(d) if !v.is_null() => d.apply(v.clone())?,
+            Some(d) if !v.is_null() => d.apply(v.clone()),
             _ => v.clone(),
         };
         Ok(convert(&v, &self.ty)?)
@@ -332,63 +338,85 @@ impl TypeConstraint {
 impl Defaults {
     /// hcl's `Defaults.Apply`: in every object (or map) the defaults are for, a missing or null
     /// attribute takes its default, itself with the defaults below applied. Null and unknown
-    /// values are left alone; the value need not be converted yet (a tuple for a list).
-    pub fn apply(&self, v: Value) -> Result<Value> {
+    /// values are left alone, and the value need not be converted yet (a tuple for a list).
+    /// A list, set or map whose elements no longer share a type is unified, or else becomes a
+    /// tuple or object, as hcl does.
+    pub fn apply(&self, v: Value) -> Value {
         if !v.is_known() || v.is_null() {
-            return Ok(v);
+            return v;
         }
         let (v, marks) = v.unmark();
-        let child = |key: &str, i: usize| match &self.ty {
-            Type::List(_) | Type::Set(_) | Type::Map(_) => self.children.get(""),
-            Type::Tuple(_) => self.children.get(&i.to_string()),
-            Type::Object(_) => self.children.get(key),
-            _ => None,
+        // hcl's `getChild`: by position for a tuple, by name for an object, else the element.
+        let child = |key: Option<&str>, i: usize| match (&self.ty, key) {
+            (Type::Tuple(_), None) => self.children.get(&i.to_string()),
+            (Type::Object(_), Some(k)) => self.children.get(k),
+            _ => self.children.get(""),
         };
-        let apply = |key: &str, i: usize, x: &Value| match child(key, i) {
+        let apply = |key: Option<&str>, i: usize, x: &Value| match child(key, i) {
             Some(d) => d.apply(x.clone()),
-            None => Ok(x.clone()),
-        };
-        let slice = |items: &[Value]| {
-            items
-                .iter()
-                .enumerate()
-                .map(|(i, x)| apply("", i, x))
-                .collect::<Result<Vec<_>>>()
+            None => x.clone(),
         };
         let v = match &v {
-            Value::List(e, items) => {
-                let items = slice(items)?;
-                Value::list(items.first().map_or_else(|| e.clone(), Value::ty), items)?
-            }
-            Value::Set(e, items) => {
-                let items = slice(items)?;
-                Value::set(items.first().map_or_else(|| e.clone(), Value::ty), items)?
-            }
-            Value::Tuple(items) => Value::tuple(slice(items)?),
-            Value::Map(_, m) | Value::Object(m) => {
-                let mut out = m
+            Value::List(_, items) | Value::Set(_, items) => {
+                let items: Vec<Value> = items
                     .iter()
-                    .map(|(k, x)| Ok((k.clone(), apply(k, 0, x)?)))
-                    .collect::<Result<BTreeMap<_, _>>>()?;
+                    .enumerate()
+                    .map(|(i, x)| apply(None, i, x))
+                    .collect();
+                let make = match v {
+                    Value::Set(..) => Value::set,
+                    _ => Value::list,
+                };
+                match unified(&items) {
+                    _ if items.is_empty() => v.clone(),
+                    Some((t, items)) => make(t, items.clone()).unwrap_or(Value::tuple(items)),
+                    None => Value::tuple(items),
+                }
+            }
+            Value::Tuple(items) => Value::tuple(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| apply(None, i, x))
+                    .collect(),
+            ),
+            Value::Map(_, m) | Value::Object(m) => {
+                let mut out: BTreeMap<String, Value> = m
+                    .iter()
+                    .map(|(k, x)| (k.clone(), apply(Some(k), 0, x)))
+                    .collect();
                 for (k, d) in &self.values {
                     if out.get(k).is_none_or(Value::is_null) {
                         let d = match self.children.get(k) {
-                            Some(c) => c.apply(d.clone())?,
+                            Some(c) => c.apply(d.clone()),
                             None => d.clone(),
                         };
                         out.insert(k.clone(), d);
                     }
                 }
-                match &v {
-                    Value::Map(e, _) => Value::map(
-                        out.values().next().map_or_else(|| e.clone(), Value::ty),
-                        out,
-                    )?,
+                let is_map = matches!(v, Value::Map(..));
+                let values: Vec<Value> = out.values().cloned().collect();
+                match unified(&values) {
+                    Some((t, values)) if is_map && !out.is_empty() => {
+                        let m = out.keys().cloned().zip(values).collect();
+                        Value::map(t, m).unwrap_or_else(|_| Value::object(out))
+                    }
+                    _ if is_map && out.is_empty() => v.clone(),
                     _ => Value::object(out),
                 }
             }
             _ => v.clone(),
         };
-        Ok(v.mark(marks))
+        v.mark(marks)
     }
+}
+
+/// `values` converted to the one type they unify to (hcl's `unifyAsSlice`), if any.
+fn unified(values: &[Value]) -> Option<(Type, Vec<Value>)> {
+    let t = unify(&values.iter().map(Value::ty).collect::<Vec<_>>())?;
+    let converted = values
+        .iter()
+        .map(|v| convert(v, &t).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some((t, converted))
 }

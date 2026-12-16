@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::Value as Json;
 
 /// A cty type. `Dynamic` is cty's `DynamicPseudoType`: any type, or a type not yet known.
@@ -191,7 +191,10 @@ impl Type {
                 "dynamic" => Type::Dynamic,
                 _ => return Err(bad()),
             },
-            Json::Array(a) => match (a.first().and_then(Json::as_str), &a[1..]) {
+            Json::Array(a) => match (
+                a.first().and_then(Json::as_str),
+                a.get(1..).unwrap_or_default(),
+            ) {
                 (Some("list"), [e]) => Type::list(Type::from_json(e)?),
                 (Some("set"), [e]) => Type::set(Type::from_json(e)?),
                 (Some("map"), [e]) => Type::map(Type::from_json(e)?),
@@ -267,7 +270,8 @@ impl Type {
                 Some(2) => Type::list(inner),
                 Some(3) => Type::set(inner),
                 Some(4) => Type::map(inner),
-                n => bail!("block \"{name}\": invalid nesting {n:?}"),
+                // OpenTofu leaves a block of unknown nesting out of the decoder spec.
+                _ => continue,
             };
             attrs.insert(name.to_string(), ty);
         }

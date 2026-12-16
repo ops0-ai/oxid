@@ -323,10 +323,18 @@ fn test_number_text_of_go_cty_examples() {
     assert_eq!(Number::float(1.5).unwrap().prec(), 53);
     // The same value at two precisions is equal, and orders with infinities.
     assert_eq!(Number::float(0.5).unwrap(), Number::parse("0.5").unwrap());
-    assert_ne!(Number::float(0.1).unwrap(), Number::parse("0.1").unwrap());
+    // cty compares non-integers by their text: `pow(10, -1) == 0.1` is true.
+    assert_eq!(Number::float(0.1).unwrap(), Number::parse("0.1").unwrap());
+    assert_ne!(
+        Number::float(0.1).unwrap(),
+        Number::parse("0.10000000000000001").unwrap()
+    );
     let inf = Number::parse("inf").unwrap();
-    assert!(Number::parse("-inf").unwrap() < Number::int(i64::MIN));
-    assert!(Number::parse("1e400").unwrap() < inf);
+    assert!(Number::parse("-inf")
+        .unwrap()
+        .cmp_value(&Number::int(i64::MIN))
+        .is_lt());
+    assert!(Number::parse("1e400").unwrap().cmp_value(&inf).is_lt());
 }
 
 // ─── Values ─────────────────────────────────────────────────────────────────
@@ -1341,4 +1349,147 @@ fn test_path_mark_text_round_trips() {
     assert_eq!(p.to_string(), r#".rule[0].a"]b"#);
     assert_eq!(Path(vec![Step::Key("k".into())]).to_string(), r#"["k"]"#);
     assert_eq!(Path(vec![Step::Index(0)]).to_mark_text(), None);
+}
+
+// ─── Cases checked against go-cty's source ─────────────────────────────────
+
+/// `[null] == [null]` is true: a null counts as known for `HasWhollyKnownType`.
+#[test]
+fn test_value_equality_of_nulls_inside_collections() {
+    let null = Value::null(Type::Dynamic);
+    let t = Value::tuple(vec![null.clone()]);
+    assert_eq!(t.equals(&t.clone()), Value::Bool(true));
+    let o = obj(&[("a", null)]);
+    assert_eq!(o.equals(&o.clone()), Value::Bool(true));
+    let u = Value::tuple(vec![Value::unknown(Type::Dynamic)]);
+    assert_eq!(t.equals(&u), Value::unknown(Type::Bool));
+}
+
+/// `pow(10, -1) == 0.1` and `length(toset([pow(10, -1), 0.1]))` is 1 (`rawNumberEqual`);
+/// `toset([0, -0])` keeps both, `-0` first.
+#[test]
+fn test_numbers_equal_by_text_in_values_and_sets() {
+    let f = Value::Number(Number::float(0.1).unwrap());
+    assert_eq!(f.equals(&n("0.1")), Value::Bool(true));
+    assert_eq!(items(&set(Type::Number, vec![f, n("0.1")])).len(), 1);
+    let zeros = set(Type::Number, vec![n("0"), n("-0")]);
+    assert_eq!(
+        items(&zeros).iter().map(text).collect::<Vec<_>>(),
+        ["-0", "0"]
+    );
+}
+
+/// go-cty unifies a tuple's converted elements (`conversionUnifyListElements`) and an
+/// object's (`conversionUnifyCollectionElements`).
+#[test]
+fn test_convert_unifies_elements_below_dynamic() {
+    let nested = Value::tuple(vec![Value::tuple(vec![int(1)]), Value::tuple(vec![s("a")])]);
+    let want = Type::list(Type::list(Type::Dynamic));
+    let ls = |x: &str| list(Type::String, vec![s(x)]);
+    assert_eq!(
+        convert(&nested, &want).unwrap(),
+        list(Type::list(Type::String), vec![ls("1"), ls("a")])
+    );
+    let o = obj(&[
+        ("a", Value::tuple(vec![int(1)])),
+        ("b", Value::tuple(vec![s("x")])),
+    ]);
+    let m = Value::map(
+        Type::list(Type::String),
+        [("a".to_string(), ls("1")), ("b".to_string(), ls("x"))].into(),
+    );
+    assert_eq!(
+        convert(&o, &Type::map(Type::list(Type::Dynamic))).unwrap(),
+        m.unwrap()
+    );
+    // A set of one unknown has a known length, so its list is known.
+    let one = set(Type::String, vec![unknown_string()]);
+    assert_eq!(
+        convert(&one, &Type::list(Type::String)).unwrap(),
+        list(Type::String, vec![unknown_string()])
+    );
+    // An optional attribute a map's elements do not convert to fails only when present.
+    let mut attrs = BTreeMap::new();
+    attrs.insert("a".to_string(), Type::String);
+    attrs.insert("b".to_string(), Type::list(Type::String));
+    let want = Type::object_with_optional(attrs, ["b".to_string()].into());
+    let map = |k: &str| Value::map(Type::String, [(k.to_string(), s("x"))].into()).unwrap();
+    assert_eq!(
+        convert(&map("a"), &want).unwrap(),
+        obj(&[("a", s("x")), ("b", Value::null(Type::list(Type::String)))])
+    );
+    let both = Value::map(
+        Type::String,
+        [("a".to_string(), s("x")), ("b".to_string(), s("y"))].into(),
+    );
+    assert_eq!(
+        convert(&both.unwrap(), &want).unwrap_err().to_string(),
+        "map element type is incompatible with attribute \"b\": list of string required, but have string"
+    );
+    // `list(any)` given a string names the wanted type plainly (`FriendlyName`).
+    assert_eq!(
+        convert(&s("x"), &Type::list(Type::Dynamic))
+            .unwrap_err()
+            .to_string(),
+        "list of dynamic required, but have string"
+    );
+}
+
+/// `type(coalesce(tomap({a=1}), {b="2"}, null))` is `map(number)`: go-cty unifies the objects
+/// to a map first, then all again, and falls back to the most general given type.
+#[test]
+fn test_unify_objects_with_maps_and_dynamic() {
+    let types = [
+        Type::map(Type::Number),
+        obj_ty(&[("b", Type::String)]),
+        Type::Dynamic,
+    ];
+    assert_eq!(unify(&types), Some(Type::map(Type::Number)));
+}
+
+#[test]
+fn test_codecs_follow_go_cty_edge_cases() {
+    // An integer past int64 that a float64 holds is still sent as its text (not `!IsInt`).
+    let bytes = msgpack::encode(&n("1e20"), &Type::Number).unwrap();
+    assert_eq!(&bytes[1..], b"100000000000000000000");
+    // A type JSON that is an empty array is refused, not a panic.
+    assert!(Type::from_json(&serde_json::json!([])).is_err());
+    assert!(json::decode(r#"{"type":[],"value":1}"#, &Type::Dynamic).is_err());
+    assert!(msgpack::decode(&[0x92, 0xc4, 0x02, b'[', b']', 0x01], &Type::Dynamic).is_err());
+    // A tuple's bad element is reported before its count.
+    let err = json::decode(r#"[true, 1]"#, &Type::tuple(vec![Type::Number]));
+    assert_eq!(err.unwrap_err().to_string(), "[0]: number is required");
+    let short = rmp_bytes(rmpv::Value::Map(vec![]));
+    assert_eq!(
+        msgpack::decode(&short, &obj_ty(&[("a", Type::Number)]))
+            .unwrap_err()
+            .to_string(),
+        "an object with 1 attributes is required (0 given)"
+    );
+    // A null tuple has its type's length.
+    let null_tuple = Value::null(Type::tuple(vec![Type::Bool, Type::Bool]));
+    assert_eq!(text(&null_tuple.length().unwrap()), "2");
+}
+
+#[test]
+fn test_type_constraints_are_read_as_opentofu_reads_them() {
+    let none = |_: &hcl::Expression| Ok(s("x"));
+    assert!(typeexpr::parse("\"string\"", &none).is_err());
+    assert!(typeexpr::parse("list(list)", &none).is_err());
+    assert!(typeexpr::parse("object({\"a\" = string})", &none).is_err());
+    assert_eq!(
+        typeexpr::parse("map", &none).unwrap().ty,
+        Type::map(Type::Dynamic)
+    );
+    // Defaults that leave a list's elements of different types make it a tuple, as hcl does.
+    let c = constraint(r#"list(object({a=optional(string,"x")}))"#);
+    let d = c.defaults.unwrap();
+    let v = Value::tuple(vec![obj(&[]), obj(&[("a", s("y")), ("b", int(1))])]);
+    assert_eq!(
+        d.apply(v),
+        Value::tuple(vec![
+            obj(&[("a", s("x"))]),
+            obj(&[("a", s("y")), ("b", int(1))])
+        ])
+    );
 }

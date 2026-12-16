@@ -65,6 +65,8 @@ fn nfc(s: &str) -> String {
     }
 }
 
+/// Every element of type `elem`, or a null or unknown of dynamic type, as cty's `ListVal`
+/// allows.
 fn check_elements<'a>(
     kind: &str,
     elem: &Type,
@@ -72,7 +74,7 @@ fn check_elements<'a>(
 ) -> Result<()> {
     for v in items {
         let ty = v.ty();
-        if ty != *elem {
+        if ty != *elem && ty != Type::Dynamic {
             bail!(
                 "a {kind} of {} cannot hold a {}",
                 elem.friendly_name(),
@@ -157,6 +159,20 @@ impl Value {
         match self {
             Value::Marked(v, _) => v,
             v => v,
+        }
+    }
+
+    /// Whether no unknown in the value could still change its type (cty's
+    /// `HasWhollyKnownType`): a null counts as known, an unknown of dynamic type does not.
+    pub fn has_wholly_known_type(&self) -> bool {
+        match self.unmarked() {
+            Value::Null(_) => true,
+            Value::Unknown(t, _) => !t.has_dynamic(),
+            Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+                items.iter().all(Value::has_wholly_known_type)
+            }
+            Value::Map(_, m) | Value::Object(m) => m.values().all(Value::has_wholly_known_type),
+            _ => true,
         }
     }
 
@@ -306,6 +322,7 @@ impl Value {
     /// an unknown object; the object's marks added to the attribute's.
     pub fn get_attr(&self, name: &str) -> Result<Value> {
         let marks = self.marks();
+        let name = &nfc(name);
         let v = match self.unmarked() {
             Value::Object(m) => match m.get(name) {
                 Some(v) => v.clone(),
@@ -375,20 +392,17 @@ impl Value {
     /// equal). A tuple's length is its type's.
     pub fn length(&self) -> Result<Value> {
         let marks = self.marks();
-        let n = match self.unmarked() {
-            v @ Value::Tuple(_) | v @ Value::Unknown(Type::Tuple(_), _) => match v.ty() {
-                Type::Tuple(ts) => Some(ts.len()),
-                _ => None,
-            },
-            Value::Unknown(..) => None,
-            Value::Set(_, items)
+        let n = match (self.unmarked(), self.ty()) {
+            (_, Type::Tuple(ts)) => Some(ts.len()),
+            (Value::Unknown(..), _) => None,
+            (Value::Set(_, items), _)
                 if items.len() > 1 && !items.iter().all(Value::is_wholly_known) =>
             {
                 None
             }
-            Value::List(_, items) | Value::Set(_, items) => Some(items.len()),
-            Value::Map(_, m) => Some(m.len()),
-            v => bail!("{} has no length", v.ty().friendly_name()),
+            (Value::List(_, items) | Value::Set(_, items), _) => Some(items.len()),
+            (Value::Map(_, m), _) => Some(m.len()),
+            (v, _) => bail!("{} has no length", v.ty().friendly_name()),
         };
         let v = match n {
             Some(n) => Value::Number(Number::int(n as i64)),
@@ -415,6 +429,19 @@ impl Value {
     pub fn raw_equals(&self, other: &Value) -> bool {
         self == other
     }
+}
+
+/// The element type cty's `ListVal`, `SetVal` and `MapVal` infer for decoded `items` of
+/// expected element type `ety`: the first that is not dynamic (a dynamic `ety` may hold
+/// values of any one type), else `ety`'s for no elements.
+pub(crate) fn element_type_of<'a>(ety: &Type, mut items: impl Iterator<Item = &'a Value>) -> Type {
+    let mut seen = false;
+    items
+        .find_map(|v| {
+            seen = true;
+            Some(v.ty()).filter(|t| *t != Type::Dynamic)
+        })
+        .unwrap_or(if seen { Type::Dynamic } else { ety.clone() })
 }
 
 fn nfc_keys(m: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
@@ -464,7 +491,7 @@ fn equal(a: &Value, b: &Value) -> Option<bool> {
         (true, false) | (false, true) => return Some(false),
         _ => {}
     }
-    if ta.has_dynamic() || tb.has_dynamic() {
+    if !a.has_wholly_known_type() || !b.has_wholly_known_type() {
         return match ta.conforms_to(&tb) || tb.conforms_to(&ta) {
             true => None,
             false => Some(false),
