@@ -30,4 +30,6 @@ locals {
   m = { a = var.s, b = "pub" }
   l = ["pub", var.s]
   k = "x"
+  nl = [{ a = ["x", "y"] }, { a = ["z", "w"] }]
+  no = [{ a = { b = "x" } }, { a = { b = "z" } }]
 }

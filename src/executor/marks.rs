@@ -377,12 +377,18 @@ impl<'a> Marks<'a> {
                         None => M::elems(arg(0).any()),
                     },
                     "lookup" | "element" => {
+                        // Positions count only in a list the configuration shows: a list
+                        // shape from saved marks (`input[1]`) is no longer than its last mark.
+                        let listed = match name == "element" {
+                            true => exprs.first().and_then(|e| self.items(e)),
+                            false => None,
+                        };
                         let picked = match (exprs.get(1).and_then(constant), arg(0)) {
                             // `element` wraps the index around the list's length.
-                            (Some(Const::Num(k)), M::List(v)) if name == "element" => {
-                                match k.parse::<usize>() {
-                                    Ok(i) if !v.is_empty() => v[i % v.len()].clone(),
-                                    _ => M::List(v).any(),
+                            (Some(Const::Num(k)), _) if name == "element" => {
+                                match (k.parse::<usize>(), listed) {
+                                    (Ok(i), Some(v)) if !v.is_empty() => v[i % v.len()].clone(),
+                                    _ => arg(0).any(),
                                 }
                             }
                             (Some(Const::Str(k) | Const::Num(k)), m) => m.get(&k),
@@ -390,24 +396,25 @@ impl<'a> Marks<'a> {
                         };
                         picked.join(&arg(2))
                     }
-                    "one" => arg(0).get("0"),
-                    "reverse" => match arg(0) {
-                        M::List(mut v) => {
+                    // OpenTofu marks the whole result of `one` when anything in it is marked.
+                    "one" => whole(arg(0).deep()),
+                    "reverse" => match exprs.first().and_then(|e| self.items(e)) {
+                        Some(mut v) => {
                             v.reverse();
-                            M::List(v)
+                            M::list(v)
                         }
-                        m => M::elems(m.any()),
+                        None => M::elems(arg(0).any()),
                     },
                     "slice" => {
                         let at = |i: usize| match exprs.get(i).and_then(constant) {
                             Some(Const::Num(n)) => n.parse::<usize>().ok(),
                             _ => None,
                         };
-                        match (arg(0), at(1), at(2)) {
-                            (M::List(v), Some(s), Some(e)) if s <= e && e <= v.len() => {
+                        match (exprs.first().and_then(|e| self.items(e)), at(1), at(2)) {
+                            (Some(v), Some(s), Some(e)) if s <= e && e <= v.len() => {
                                 M::list(v[s..e].to_vec())
                             }
-                            (m, ..) => M::elems(m.any()),
+                            _ => M::elems(arg(0).any()),
                         }
                     }
                     // Values by key where the configuration shows the keys (a marked key marks
@@ -497,7 +504,7 @@ impl<'a> Marks<'a> {
                 key_expr,
                 value_expr,
                 condition,
-                ..
+                grouping,
             } => {
                 let entries: Vec<(Option<Const>, M)> = match self.mark(collection) {
                     M::Whole => return M::Whole,
@@ -536,6 +543,8 @@ impl<'a> Marks<'a> {
                 }
                 match (keyed, key_expr.is_some()) {
                     (true, _) => M::Whole,
+                    // `k => v...` groups values into a list per key.
+                    (false, true) if *grouping => M::map(M::elems(result)),
                     (false, true) => M::map(result),
                     (false, false) => M::elems(result),
                 }

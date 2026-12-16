@@ -1544,3 +1544,12 @@ format("%[18446744073709551617]d", 1)
 {local.k = 1}
 {(local.k) = 1}
 local.m["a"]
+
+# ─── Legacy attribute-only splat (`.*`) ───
+local.nl.*.a[0]
+local.nl.*.a.0
+local.nl[*].a[0]
+local.no.*.a.b
+local.no.*.a["b"]
+local.nl.*.a[0][1]
+local.nl.*.a[1][0]

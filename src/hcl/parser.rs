@@ -1181,21 +1181,33 @@ fn number_to_value(n: &hcl::Number) -> Result<Value> {
 /// any other expression become nested `Index` / `GetAttr` expressions.
 fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expression> {
     use hcl::expr::TraversalOperator as Op;
-    if let hcl::Expression::Variable(var) = &traversal.expr {
-        let mut parts = vec![var.to_string()];
-        for operator in &traversal.operators {
-            match operator {
-                Op::GetAttr(ident) => parts.push(ident.to_string()),
-                Op::Index(idx) => parts.push(format!("[{}]", idx)),
-                Op::LegacyIndex(n) => parts.push(format!("[{}]", n)),
-                Op::AttrSplat | Op::FullSplat => parts.push("[*]".to_string()),
+    let mut rest = traversal.operators.as_slice();
+    let mut current = match &traversal.expr {
+        hcl::Expression::Variable(var) => {
+            let mut parts = vec![var.to_string()];
+            // After `.*` (an attribute-only splat) only attribute steps (and legacy `.0`
+            // indexes) apply to each element;
+            // an index applies to the resulting list (`l.*.a[0]` is `(l[*].a)[0]`).
+            let mut attr_splat = false;
+            while let Some((operator, after)) = rest.split_first() {
+                match operator {
+                    Op::GetAttr(ident) => parts.push(ident.to_string()),
+                    // `l.*.a.0` too: the legacy index is an attribute-style step.
+                    Op::LegacyIndex(n) => parts.push(format!("[{}]", n)),
+                    _ if attr_splat => break,
+                    Op::Index(idx) => parts.push(format!("[{}]", idx)),
+                    Op::AttrSplat | Op::FullSplat => {
+                        attr_splat = matches!(operator, Op::AttrSplat);
+                        parts.push("[*]".to_string())
+                    }
+                }
+                rest = after;
             }
+            Expression::Reference(parts)
         }
-        return Ok(Expression::Reference(parts));
-    }
-
-    let mut current = hcl_expr_to_expression(&traversal.expr)?;
-    for operator in &traversal.operators {
+        other => hcl_expr_to_expression(other)?,
+    };
+    for operator in rest {
         current = match operator {
             Op::GetAttr(ident) => Expression::GetAttr {
                 object: Box::new(current),

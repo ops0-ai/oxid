@@ -1701,8 +1701,12 @@ resource "null_resource" "y" {{ triggers = {{ p = var.pw }} }}
 /// `-raw` or `--json`.
 #[test]
 fn outputs_referencing_secrets_must_be_sensitive() {
+    // `min_lower`: the upper-cased password must differ from it.
     let body = r#"
-resource "random_password" "p" { length = 16 }
+resource "random_password" "p" {
+  length    = 16
+  min_lower = 1
+}
 output "plain" { value = nonsensitive(upper(random_password.p.result)) }
 "#;
     let dir = project(&format!(
@@ -4688,6 +4692,86 @@ locals {
     assert!(!shows(&shown), "secret shown:\n{shown}");
     let rows = ok(oxid(dir.path(), &["query", "SELECT * FROM resources"]));
     assert!(!shows(&rows), "secret shown:\n{rows}");
+}
+
+/// A grouping `for` (`k => v...`) makes a list per key, and positions count only in a list the
+/// configuration shows (a list shape from saved marks is no longer than its last mark): values
+/// read through them keep their marks.
+#[test]
+fn grouping_for_and_saved_list_marks_keep_their_marks() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+locals {
+  g  = { for k in ["a", "b"] : "g" => ["x", var.pw]... }
+  go = { for k in ["a"] : "g" => { "0" = var.pw, "1" = "x" }... }
+}
+"#;
+    const SECRET: &str = "hunter2secretXYZ";
+    let refused = |dir: &Path, config: &str, form: &str| {
+        std::fs::write(
+            dir.join("main.tf"),
+            format!("{config}output \"x\" {{ value = {form} }}\n"),
+        )
+        .unwrap();
+        let o = oxid(dir, &["plan"]);
+        let t = text(&o);
+        assert!(
+            !o.status.success() && t.contains("Output refers to sensitive values"),
+            "{form}:\n{t}"
+        );
+        assert!(!t.contains(SECRET), "{form}: secret shown:\n{t}");
+    };
+    let dir = project(BASE);
+    ok(oxid(dir.path(), &["init"]));
+    for form in [
+        "local.g[\"g\"][0]",
+        "local.go[\"g\"][0]",
+        "[for k, v in local.g : v[0]]",
+        "values(local.g)[0][0]",
+    ] {
+        refused(dir.path(), BASE, form);
+    }
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{BASE}resource \"null_resource\" \"j\" {{ triggers = {{ j = join(\",\", local.g[\"g\"][0]) }} }}\n"
+        ),
+    )
+    .unwrap();
+    for args in [vec!["plan"], vec!["apply", "--auto-approve"]] {
+        let out = ok(oxid(dir.path(), &args));
+        assert!(!out.contains(SECRET), "secret shown:\n{out}");
+    }
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.j"]));
+    assert!(!shown.contains(SECRET), "secret shown:\n{shown}");
+
+    // A list `ignore_changes` keeps, marked at `input[1]` when saved: `element` wraps by its
+    // real length, and `reverse` moves its positions.
+    for form in [
+        "element(random_shuffle.s.input, 4)",
+        "reverse(random_shuffle.s.input)[1]",
+    ] {
+        let dir = project(&format!(
+            "{BASE}resource \"random_shuffle\" \"s\" {{ input = [\"p\", var.pw, \"r\"] }}\n"
+        ));
+        ok(oxid(dir.path(), &["init"]));
+        ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+        let kept = format!(
+            "{BASE}resource \"random_shuffle\" \"s\" {{\n  input = [\"p\", \"q\", \"r\"]\n  \
+             lifecycle {{ ignore_changes = [input] }}\n}}\n"
+        );
+        refused(dir.path(), &kept, form);
+    }
 }
 
 /// `state export` writes every stored mark (a value `ignore_changes` kept has its marks only
