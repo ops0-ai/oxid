@@ -349,9 +349,17 @@ purpose: objects and maps compare in key order (Go's is random); msgpack holding
 or array for an object or tuple type with members is refused, where go-cty returns an empty
 object or tuple of another type; `x % y` with an infinite operand is an error (go-cty panics or
 errors depending on how the infinity was made); text with a decimal exponent of 100000 or more
-is refused (`Dec::parse`'s cap) and JSON nested past 1000 levels, where Go accepts both; type
-constraints refuse quoted types and bare collection keywords below the top, as OpenTofu does,
-where today's `convert_to_type` accepts them.
+is refused (`Dec::parse`'s cap; binary exponents past 2^332193 likewise), where Go accepts
+it; JSON and msgpack values nested more than 100 levels (`cty::MAX_DEPTH`; a type's JSON form
+may use two levels per type level) are refused, where Go has no limit, because about 250
+levels through decoding, equality and the codecs overflow a 2 MiB thread in a debug build.
+Type constraints refuse quoted types and bare collection keywords below the top, as OpenTofu
+does, where today's `convert_to_type` accepts them. As in go-cty, a typed JSON decode reads the
+first value and ignores what follows (`"1 2"` is 1), while `implied_type` (`jsondecode`)
+allows only a closing bracket or brace after it (`jsondecode("[1] ]")` is `[1]`); msgpack
+extensions other than 0 and 12 with bodies longer than one byte, and malformed refinements,
+are errors; a refinement that the value is null makes it null; other refinements are dropped
+until step 8.
 
 ## 5. Evaluation
 
