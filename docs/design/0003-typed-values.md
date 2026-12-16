@@ -153,15 +153,20 @@ it and none should depend on another for it (constitution VII). Files:
 | File | Holds | From |
 | --- | --- | --- |
 | `src/cty/mod.rs` | re-exports | new |
-| `src/cty/types.rs` | `Type`, friendly names (`list of string`), cty's JSON type form (`["list","string"]`) both ways, a schema block's implied type | new; `nested_cty_type` (`protocol.rs:1754`) moves here |
+| `src/cty/types.rs` | `Type`, friendly names (`list of string`), cty's JSON type form (`["list","string"]`) both ways, a schema block's implied type | new; `nested_cty_type` (`protocol.rs:1754`) is replaced by the implied type in step 2 (as built in step 1, it stays in `protocol.rs` until then) |
 | `src/cty/value.rs` | `Value`, constructors that check element types, access, `equals`, `raw_equals`, marks operations | new |
-| `src/cty/number.rs` | `Number`: big floats with a precision | `src/executor/number.rs` (moved with `git mv`) |
-| `src/cty/set.rs` | set hashing and order | `set_hash`, `set_order`, `functions.rs:1022-1135`, with what they use so that `cty` never depends on `executor`: `go_quote` (`:989`), `float_text` and its helpers (`:821-930`), `check_unicode15` (`:975`) and the Unicode table `src/executor/unicode15.rs` (moved to `src/cty/unicode15.rs`; `functions.rs` and `eval.rs` then import from `cty`) |
+| `src/cty/number.rs` | `Number`: big floats with a precision | `src/executor/number.rs` (moved with `git mv`); as built in step 1 it also holds `float_text` and its helpers (`big.Float.Text`), `number_string` and `parse_number` (`eval.rs`) |
+| `src/cty/set.rs` | set hashing and order | `set_hash`, `set_order`, `functions.rs:1022-1135`, with what they use so that `cty` never depends on `executor`: `go_quote` (`:989`), `float_text` and its helpers (`:821-930`, placed in `number.rs`), `values_equal` (`eval.rs:1338`), `check_unicode15` (`:975`) and the Unicode table `src/executor/unicode15.rs` (moved to `src/cty/unicode15.rs`; `functions.rs` and `eval.rs` then import from `cty`) |
 | `src/cty/convert.rs` | `convert`, `unify`, OpenTofu's conversion messages | `Ty`, `unify_types`, `convert_value`, `eval.rs:1747-1912` |
 | `src/cty/typeexpr.rs` | type constraints with `optional(T, default)` | `parse_type`, `convert_to_type`, `eval.rs:2475-2629` |
 | `src/cty/json.rs` | typed JSON with its own small tokenizer, so numbers keep every digit (`serde_json` is built without `arbitrary_precision`, `Cargo.toml:21`, and turning it on would change `serde_json::Number` for the whole crate and its dependencies); cty's form: errors on unknown and marks; the implied type of JSON text; and the oxid-JSON boundary (section 7) | new; `write_json`, `functions.rs:455-530`, moves here |
-| `src/cty/msgpack.rs` | typed msgpack, dynamic values, unknowns and refinements | `rmpv_to_json`/`json_to_rmpv`, `protocol.rs:1423-1513` |
+| `src/cty/msgpack.rs` | typed msgpack, dynamic values, unknowns and refinements | new; `rmpv_to_json`/`json_to_rmpv` (`protocol.rs:1423-1513`) stay in `protocol.rs` until step 2 replaces them |
 | `src/cty/path.rs` | `Path` and the saved-mark text form | `path_steps`, `marked_value`, `mask`, `mask_leaves`, `marks.rs:1057-1150` |
+
+As built in step 1, the moved code keeps its old names where its callers are (`executor::number`,
+`eval::{Unsupported, Ty, unify, values_equal, number_string}`, `functions::set_order`,
+`marks::{path_steps, mask, ...}`, `unknown::UNKNOWN_SENTINEL`, which now lives in `cty::json`);
+the JSON `unify` is `cty::convert::unify_json` beside the typed `unify`.
 
 ### 4.1 Types
 
@@ -204,15 +209,20 @@ pub enum Value {
   at load, 0002 section 5).
 - Collections share their elements (`Arc`), so a reference that returns a whole resource
   object clones one pointer, where `traverse` clones the JSON tree today (`eval.rs:1114`).
-- `equals` is cty's: unknown when either side is not wholly known, false for different types
-  (`list(number)` against a tuple), numbers by exact value.
+- `equals` is cty's: false for different types (`list(number)` against a tuple), numbers by
+  exact value; lists and tuples compare element by element and the first unknown or unequal
+  pair decides (`[u, "b"] == ["a", "c"]` is unknown, `["b", u] == ["c", "a"]` false, both
+  confirmed in step 1); a set holding an unknown element compares unknown; Go walks objects and
+  maps in random order (so OpenTofu's answer for one with both an unknown and an unequal
+  attribute varies between runs), oxid in key order.
 
 ### 4.3 Unknowns
 
 An unknown has a type: `Unknown(Type::String, ..)` for a planned `id`, `Unknown(Type::Dynamic,
 ..)` when not even the type is known. A known collection may hold unknown elements; its length
-is known for lists, tuples, maps and objects, and unknown for a set holding unknowns (they may
-turn out equal). `is_known` is shallow and `is_wholly_known` deep, as in cty.
+is known for lists, tuples, maps and objects, and unknown for a set of more than one element
+holding unknowns (they may turn out equal; `length(toset([u]))` is 1, confirmed with `tofu
+console`). `is_known` is shallow and `is_wholly_known` deep, as in cty.
 
 Refinements (cty 1.13+: not null, string prefix, number bounds, collection length bounds) are
 represented from the start (`Refinement`, default none) but only filled in step 8, and only for
@@ -229,12 +239,15 @@ Rules, all from go-cty v1.17.0:
   `set_safe_marks` (`models.rs:694`) works out today from the schema.
 - `ListVal`, `MapVal`, `TupleVal` and `ObjectVal` keep marks on the elements: path-precise.
 - Arithmetic and comparison unmark their operands shallowly (`Unmark`) and mark the result with
-  both (`value_ops.go`); `equals` unmarks deeply (confirm).
+  both (`value_ops.go`); `equals` unmarks deeply (confirmed in step 1: `issensitive([var.s] ==
+  ["a"])` and `issensitive([var.s] == [1])` are true).
 - A function call unmarks each argument whose parameter does not allow marks, deeply
   (`UnmarkDeep`), and marks the whole result with everything it removed (`function.go`,
   `Call`).
 - Index and attribute access on a marked collection mark the result with the collection's own
-  marks (and a marked key's); an element's marks stay with it (confirm in `value_ops.go`).
+  marks (and a marked key's); an element's marks stay with it (confirmed in step 1 with `tofu
+  console`: `local.l[0]` of `["pub", var.s]` is not sensitive, `{a = var.s}["a"]` and
+  `sensitive(["a"])[0]` are).
 - Conversion keeps marks by path (`UnmarkDeepWithPaths`, convert, `MarkWithPaths`), so a list
   converted to a set moves element marks to the set.
 - msgpack and JSON encoding refuse marked values (`marshal.go`: "value has marks"); the
@@ -256,7 +269,8 @@ go-cty holds numbers as `big.Float` and the precision matters to results:
 | `a * b` | the larger operand precision, raised to the exact product's `MinPrec` (at most 512) | `Multiply`: `SetPrec(512)`, `Mul`, then `SetPrec(max(resPrec, MinPrec))` |
 | `a % b` | `a`'s precision | `Modulo`, through `Divide` and `Int` |
 
-`Number { prec: u32, kind: Small(i64) | Zero { neg } | Inf { neg } | Finite(Bf) }`. `Bf` is
+`Number { prec: u32, kind: Small(i64) | NegZero | Inf { neg } | Big(Bf) }` (as built in step 1;
+`Small(0)` is `+0`). `Bf` is
 today's 512-bit float (`number.rs:442-590`) with the precision as a field instead of the
 constant `PREC` (`:440`), rounding half to even at that precision as `big.Float` does. `Small`
 holds an integer whose magnitude is below 2^53, exact at every precision cty uses; an
@@ -272,11 +286,13 @@ infinity as JSON"), and oxid's JSON boundary has its own rule (7.2).
 
 ### 4.6 Sets
 
-`Value::set(elem_ty, values)` removes duplicates by `raw_equals` and orders by `set.rs`
-(today's `set_order`/`set_hash`, unchanged: numbers hash as `Text('g', 10)` of their exact
-value, `functions.rs:1031-1038`; the corpus's set cases with provider floats check that this
-holds once values carry precision, confirm in `set_internals.go`). Unknown elements are kept and order
-after known ones as in cty's set rules (confirm against `set_internals.go`). Functions that take
+`Value::set(elem_ty, values)` removes duplicates that `equals` finds equal (known true, cty's
+`setRules.Equivalent`, so unknowns never merge: `toset([u, null, "a", u])` keeps both unknowns)
+and orders by `set.rs` (today's `set_order`/`set_hash` rules: numbers hash as `Text('g', 10)`
+of their exact value, `functions.rs:1031-1038`, confirmed in step 1 by `toset([[1e100], [10]])`
+putting `[10]` first and elements of one hash text keeping their given order). Known values
+come first, then unknowns, then nulls (`toset(["b", u, null, "a"])` is `["a", "b", u, null]`,
+confirmed in step 1). Functions that take
 lists refuse sets where cty does (`element`, `index`, `slice`: "cannot read elements from
 set"), and `for` over a set binds `k` and `v` to the element, as OpenTofu does.
 
@@ -287,13 +303,37 @@ set"), and `for` over a set binds `k` and `v` to the element, as OpenTofu does.
 `ParseNumberVal`, `"true"`/`"false"` to bool, and `"1"`/`"0"`, which oxid accepts today in
 `to_bool`, `eval.rs:1258`, and which the corpus's cases confirm against tofu), tuple to list/set, object to map, list to set, `Dynamic` placeholders inside
 collections unified across elements, null and unknown converted with their type. Errors use
-cty's wording with the path ("attribute \"a\": a number is required"), which is what OpenTofu
-prints. `eval.rs`'s `Ty`, `unify_types`, `unify`, `unify_elements` and `convert_value`
+cty's wording, as OpenTofu prints them: a type that does not convert names where
+(`element 0: attribute "port": number required, but have tuple`, `attribute "a" is required`,
+missing attributes reported first), while a value that does not convert (`"x"` for a number)
+prints its message alone (`a number is required`), its path kept apart in `ConvertError`.
+Which messages say what was given (`, but have tuple`) is as `tofu console` showed in step 1.
+A set holding unknowns converts to an unknown list, since its order is not known yet. `eval.rs`'s `Ty`, `unify_types`, `unify`, `unify_elements` and `convert_value`
 (`:1747-1912`) become calls to these; `functions.rs` keeps its callers through them.
 
 `typeexpr.rs` parses type constraints (`parse_type`, `eval.rs:2475`) into a `Type` plus the
-`optional` defaults, and applies defaults as hcl's `typeexpr.Defaults` does (confirm the order:
-defaults first, then conversion) .
+`optional` defaults, and applies defaults as hcl's `typeexpr.Defaults` does: defaults first,
+then conversion (confirmed in step 1: a default given for a nested object is itself completed
+by the defaults below it, and `optional(number, "5")` is the number 5). Defaults are converted
+to the attribute's type when parsed; OpenTofu evaluates them with no references or functions
+("Function calls not allowed"), which the caller's evaluator enforces in step 3.
+
+`unify` returns `Dynamic` where a collection, object or tuple meets a dynamic type; go-cty's
+conversions then make each value unknown (`unifyAllAsDynamic`), which step 3 must do where it
+converts values to the unified type. HCL's conditional does not unify a literal `null` or a
+dynamic-typed arm: it takes the other arm's type (`true ? tolist([1]) : null` is
+`list(number)`, confirmed in step 1).
+
+### 4.8 Not confirmed in step 1
+
+go-cty's source is not vendored, and these rules cannot be seen from `tofu console`; they follow
+the design's reading of go-cty v1.17.0, hcldec and OpenTofu and are rechecked where steps 2 and
+3 meet them: a list or map nested block holding a dynamically typed attribute implies `Dynamic`
+(hcldec's tuple and object block specs), nested attribute types have no such rule; msgpack
+writes the type of a dynamic value as binary (`EncodeBytes`), reads it as binary or string,
+and does not check for trailing bytes; `x % y` with an infinite `x` is an error (Go panics).
+Text with a decimal exponent of 100000 or more is refused (`Dec::parse`'s cap), and JSON nested
+past 1000 levels, where Go accepts both.
 
 ## 5. Evaluation
 
@@ -518,9 +558,10 @@ no migration.
 and the plan JSON keep `serde_json::Value`. Converting the whole engine is T6's and T7's work
 and buys nothing for this track. The conversion is one pair of functions in `cty/json.rs`:
 
-- `to_oxid_json(&Value) -> Result<(Json, Vec<Path>)>`: unknown as today's sentinel, marks
-  returned as paths, numbers as JSON numbers when `serde_json` writes the same decimal as cty's
-  text. Any other number (a 512-bit `1 / 3`, or a 53-bit provider float `0.1` times a literal
+- `to_oxid_json(&Value, &Type) -> Result<(Json, Vec<Path>)>` (the type says where a number
+  may be written as a string, below): unknown as today's sentinel, marks returned as paths,
+  numbers as JSON numbers when `serde_json` writes the same decimal as cty's text (`-0` as
+  `-0.0`, the one JSON number that keeps the sign). Any other number (a 512-bit `1 / 3`, or a 53-bit provider float `0.1` times a literal
   `2`, whose 512-bit product has about 55 digits) is written as a JSON string of its cty text,
   as go-cty's msgpack writes such numbers. `from_oxid_json` reads a string in a number position
   of the type as a number, so the value survives. In a `Dynamic` position a string cannot be
