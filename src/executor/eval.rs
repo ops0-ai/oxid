@@ -574,6 +574,26 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Json> {
     })
 }
 
+/// Refuses objects with a key not in NFC, as OpenTofu's decoder does ("unsupported
+/// attribute").
+fn check_nfc_keys(v: &Json) -> Result<()> {
+    match v {
+        Json::Object(m) => {
+            let mut seen = HashSet::new();
+            for (k, x) in m {
+                let key = nfc(k.clone());
+                if key != *k || !seen.insert(key) {
+                    bail!("jsondecode: unsupported attribute {k:?} (keys must be in Unicode NFC)");
+                }
+                check_nfc_keys(x)?;
+            }
+            Ok(())
+        }
+        Json::Array(a) => a.iter().try_for_each(check_nfc_keys),
+        _ => Ok(()),
+    }
+}
+
 /// `s` in Unicode NFC, as cty holds every string.
 fn nfc(s: String) -> String {
     use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
@@ -1255,7 +1275,17 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<J
             if COMPARES.contains(&name) {
                 values.iter().try_for_each(super::number::check_exact)?;
             }
-            builtin(name, &values).map(nfc_json)
+            let v = builtin(name, &values).map(nfc_json)?;
+            // Only the phase functions return unknown for known arguments; any other unknown
+            // marker in a result came from input text (`base64decode` of its bytes).
+            if !matches!(name, "timestamp" | "uuid" | "bcrypt" | "plantimestamp")
+                && contains_unknown(&v)
+            {
+                return Err(unsupported(format!(
+                    "{name}() produced text that is oxid's unknown-value marker"
+                )));
+            }
+            Ok(v)
         }
     }
 }
@@ -1331,13 +1361,17 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 }
                 Ok(())
             }
-            Expression::DynamicBlocks { .. } => bail!("dynamic blocks are not supported yet"),
+            Expression::DynamicBlocks { .. } => {
+                Err(unsupported("dynamic blocks are not supported yet".into()))
+            }
             // Refused here too, so `try`/`can` do not take them for an ordinary failure.
             Expression::FunctionCall {
                 name,
                 expand_last: true,
                 ..
-            } => bail!("argument expansion (`...`) in {name}() is not supported yet"),
+            } => Err(unsupported(format!(
+                "argument expansion (`...`) in {name}() is not supported yet"
+            ))),
             Expression::FunctionCall { name, args, .. } => {
                 let name = name.strip_prefix("core::").unwrap_or(name);
                 if !is_builtin(name) && name != "try" && name != "can" {
@@ -1351,9 +1385,9 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
             Expression::Literal(v) => walk_value(v, ctx, bound),
             Expression::Template(parts) => parts.iter().try_for_each(|p| match p {
                 TemplatePart::Interpolation(e) => walk(e, ctx, bound),
-                TemplatePart::If { .. } | TemplatePart::For { .. } => {
-                    bail!("template directives (%{{if}} / %{{for}}) are not supported yet")
-                }
+                TemplatePart::If { .. } | TemplatePart::For { .. } => Err(unsupported(
+                    "template directives (%{if} / %{for}) are not supported yet".into(),
+                )),
                 TemplatePart::Literal(_) => Ok(()),
             }),
             Expression::Conditional {
@@ -1536,6 +1570,16 @@ pub(crate) fn ty_of(v: &Json) -> Ty {
 
 /// cty's `UnifyUnsafe`: the one type all of `tys` convert to.
 pub(crate) fn unify_types(tys: &[Ty]) -> Result<Ty> {
+    unify_types_with(tys, false)
+}
+
+/// [`unify_types`]; `null_ok`: a bare `null` may stand beside lists and objects here (the
+/// values of a map, as `tomap` takes them). Below the top it never may, as in cty.
+fn unify_types_with(tys: &[Ty], null_ok: bool) -> Result<Ty> {
+    let structured = |t: &Ty| matches!(t, Ty::Tuple(_) | Ty::Obj(_) | Ty::List(_) | Ty::Map(_));
+    if !null_ok && tys.contains(&Ty::Null) && tys.iter().any(structured) {
+        bail!("cannot convert null and a list or object to one type");
+    }
     let tys: Vec<&Ty> = tys.iter().filter(|t| **t != Ty::Null).collect();
     let Some(first) = tys.first() else {
         return Ok(Ty::Null);
@@ -1649,15 +1693,15 @@ fn convert_value(v: &Json, ty: &Ty) -> Result<Json> {
 /// The elements of a list or set (`tolist`, `toset`, `distinct`, the set functions): as
 /// [`unify`], and a bare `null` beside a list or object has no common type, as in cty.
 pub(crate) fn unify_elements(items: &[Json]) -> Result<Vec<Json>> {
-    let structured = items.iter().any(|v| v.is_array() || v.is_object());
-    if structured && items.iter().any(Json::is_null) {
-        bail!("cannot convert the values to a list or set of any single type");
-    }
-    unify(items)
+    let ty = unify_types(&items.iter().map(ty_of).collect::<Vec<_>>())
+        .context("cannot convert the values to a list or set of any single type")?;
+    items.iter().map(|v| convert_value(v, &ty)).collect()
 }
 
+/// Values unified as a map's (`tomap`) or arguments' (`coalesce`): a top-level `null` may
+/// stand beside lists and objects.
 pub(crate) fn unify(items: &[Json]) -> Result<Vec<Json>> {
-    let ty = unify_types(&items.iter().map(ty_of).collect::<Vec<_>>())
+    let ty = unify_types_with(&items.iter().map(ty_of).collect::<Vec<_>>(), true)
         .context("cannot convert the values to a list or set of any single type")?;
     items.iter().map(|v| convert_value(v, &ty)).collect()
 }
@@ -1773,14 +1817,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             arity(1)?;
             let s = expect_str(&a[0], "argument")?;
             super::number::check_json_numbers(&s)?;
-            {
-                use unicode_normalization::{is_nfc_quick, IsNormalized};
-                if is_nfc_quick(s.chars()) != IsNormalized::Yes {
-                    return Err(unsupported(
-                        "jsondecode: text not in Unicode NFC is not supported".into(),
-                    ));
-                }
-            }
+
             let v: Json = serde_json::from_str(&s).map_err(|e| {
                 let msg = e.to_string();
                 if ["recursion limit", "surrogate", "hex escape", "out of range"]
@@ -1792,6 +1829,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
                     anyhow!("invalid JSON: {msg}")
                 }
             })?;
+            check_nfc_keys(&v)?;
             normalize_numbers(v)?
         }
         "length" => {
@@ -1920,7 +1958,7 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
             if old.len() > 1 && old.starts_with('/') && old.ends_with('/') {
                 let re = super::functions::go_regex(&old[1..old.len() - 1])?;
                 super::functions::check_unicode15(&s)?;
-                let template = super::functions::go_template(&new);
+                let template = super::functions::go_template(&new, &re);
                 Json::String(re.replace_all(&s, template.as_str()).to_string())
             } else {
                 Json::String(s.replace(old.as_str(), &new))
@@ -1970,6 +2008,9 @@ fn builtin(name: &str, a: &[Json]) -> Result<Json> {
         "contains" => {
             arity(2)?;
             let list = expect_array(&a[0], "first argument")?;
+            if a[1].is_null() {
+                bail!("invalid value for \"value\": argument must not be null");
+            }
             Json::Bool(list.iter().any(|v| values_equal(v, &a[1])))
         }
         "alltrue" | "anytrue" => {

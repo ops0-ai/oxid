@@ -9,8 +9,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -46,8 +45,6 @@ pub struct FnEnv {
     /// `plantimestamp()`: when the plan started (kept in a saved plan for apply).
     pub plan_timestamp: Option<DateTime<Utc>>,
     pub phase: Option<Phase>,
-    /// Every file a function read: its path as resolved and its SHA-256 (hex).
-    pub files_read: Mutex<Vec<(String, String)>>,
 }
 
 impl FnEnv {
@@ -55,7 +52,6 @@ impl FnEnv {
         Self {
             plan_timestamp: Some(plan_timestamp),
             phase: Some(phase),
-            files_read: Mutex::default(),
         }
     }
 
@@ -65,15 +61,6 @@ impl FnEnv {
                 "{name}() needs the plan/apply phase, which this evaluation does not have"
             ))
         })
-    }
-
-    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let bytes = std::fs::read(path)?;
-        let hash = hex::encode(sha2::Sha256::digest(&bytes));
-        // A poisoned lock only means another reader panicked; the log is still usable.
-        let mut log = self.files_read.lock().unwrap_or_else(|e| e.into_inner());
-        log.push((path.to_string_lossy().into_owned(), hash));
-        Ok(bytes)
     }
 }
 
@@ -2198,9 +2185,9 @@ fn file_path(path: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(clean(&p)))
 }
 
-fn read_file(env: &FnEnv, path: &str) -> Result<Vec<u8>> {
+fn read_file(path: &str) -> Result<Vec<u8>> {
     let p = file_path(path)?;
-    env.read(&p).map_err(|e| match e.kind() {
+    std::fs::read(&p).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => anyhow!(
             "no file exists at {path}; this function works only with files that are \
              distributed as part of the configuration source code"
@@ -3508,6 +3495,9 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
             let Json::Array(list) = &a[0] else {
                 bail!("argument must be a list or tuple");
             };
+            if a[1].is_null() {
+                bail!("invalid value for \"value\": argument must not be null");
+            }
             if list.is_empty() {
                 bail!("cannot search an empty list");
             }
@@ -3626,7 +3616,7 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
         "file" => {
             arity(name, a, 1)?;
             let p = s(0, "path")?;
-            let bytes = read_file(env, &p)?;
+            let bytes = read_file(&p)?;
             string(String::from_utf8(bytes).map_err(|_| {
                 anyhow!(
                     "contents of {p} are not valid UTF-8; use the filebase64 function to obtain \
@@ -3636,18 +3626,15 @@ pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
         }
         "filebase64" => {
             arity(name, a, 1)?;
-            string(base64_encode(&read_file(env, &s(0, "path")?)?))
+            string(base64_encode(&read_file(&s(0, "path")?)?))
         }
         "filemd5" | "filesha1" | "filesha256" | "filesha512" => {
             arity(name, a, 1)?;
-            string(hex::encode(hash(
-                &name[4..],
-                &read_file(env, &s(0, "path")?)?,
-            )))
+            string(hex::encode(hash(&name[4..], &read_file(&s(0, "path")?)?)))
         }
         "filebase64sha256" | "filebase64sha512" => {
             arity(name, a, 1)?;
-            let bytes = read_file(env, &s(0, "path")?)?;
+            let bytes = read_file(&s(0, "path")?)?;
             string(base64_encode(&hash(&name[10..], &bytes)))
         }
         "fileexists" => {
@@ -3889,47 +3876,69 @@ fn strict_equal(a: &Json, b: &Json) -> bool {
 
 // ─── Regular expressions (Go's RE2 syntax on Rust's regex) ──────────────────
 
-/// A Go `Regexp.Expand` template in Rust's syntax: `$name` takes the longest run of letters,
-/// digits and `_` (Unicode letters too), and a `$` that starts no name is itself.
-pub(crate) fn go_template(t: &str) -> String {
+/// A Go `Regexp.Expand` template for `re` in Rust's syntax. Go reads `$name` and `${name}`
+/// with `name` the longest run of letters (category L), decimal digits (Nd) and `_`; a name of
+/// ASCII digits without a leading zero is a group number, any other names a group (or
+/// nothing); a `$` that starts no valid name is itself. Each reference becomes `${index}` (or
+/// nothing), so Rust's own name rules never apply.
+pub(crate) fn go_template(t: &str, re: &regex::Regex) -> String {
+    use super::unicode15::{contains, DIGIT, LETTER};
     let c: Vec<char> = t.chars().collect();
+    let word = |ch: char| ch == '_' || contains(LETTER, ch) || contains(DIGIT, ch);
     let mut out = String::new();
     let mut i = 0;
-    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
     while i < c.len() {
         if c[i] != '$' {
             out.push(c[i]);
             i += 1;
             continue;
         }
-        match c.get(i + 1) {
-            Some('$') => {
-                out.push_str("$$");
-                i += 2;
-            }
-            Some('{') => match (i + 2..c.len()).find(|&j| c[j] == '}') {
-                Some(end) if end > i + 2 && c[i + 2..end].iter().all(|&ch| word(ch)) => {
-                    out.extend(&c[i..=end]);
-                    i = end + 1;
-                }
-                _ => {
-                    out.push_str("$$");
-                    i += 1;
-                }
-            },
-            Some(&ch) if word(ch) => {
-                let end = (i + 1..c.len()).find(|&j| !word(c[j])).unwrap_or(c.len());
-                let name: String = c[i + 1..end].iter().collect();
-                out.push_str(&format!("${{{name}}}"));
-                i = end;
-            }
-            _ => {
-                out.push_str("$$");
-                i += 1;
-            }
+        if c.get(i + 1) == Some(&'$') {
+            out.push_str("$$");
+            i += 2;
+            continue;
         }
+        let brace = c.get(i + 1) == Some(&'{');
+        let start = i + 1 + usize::from(brace);
+        let end = (start..c.len()).find(|&j| !word(c[j])).unwrap_or(c.len());
+        let closed = !brace || c.get(end) == Some(&'}');
+        if end == start || !closed {
+            // Not a reference: the `$` is itself.
+            out.push_str("$$");
+            i += 1;
+            continue;
+        }
+        let name: String = c[start..end].iter().collect();
+        let number = name.bytes().all(|b| b.is_ascii_digit())
+            && name.len() <= 8
+            && !(name.starts_with('0') && name.len() > 1);
+        if number {
+            out.push_str(&format!("${{{}}}", name.parse::<u32>().unwrap_or(0)));
+        } else if let Some(k) = re.capture_names().position(|n| n == Some(name.as_str())) {
+            out.push_str(&format!("${{{k}}}"));
+        }
+        i = end + usize::from(brace);
     }
     out
+}
+
+/// regexp/syntax's `canonicalName`: the first letter upper case, the rest lower case, without
+/// spaces, underscores or hyphens (bytes; other bytes unchanged).
+fn go_canonical_name(name: &str) -> String {
+    let mut out = Vec::new();
+    let mut first = true;
+    for &c in name.as_bytes() {
+        if matches!(c, b'_' | b'-' | b' ') {
+            continue;
+        }
+        out.push(if first {
+            first = false;
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A Go `regexp` pattern compiled with Rust's `regex`, translated where the two differ: Go's
@@ -3948,7 +3957,6 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
     let mut after_rep = 0u8;
     let counted = regex::Regex::new(r"^\{([0-9]+)(,([0-9]*))?\}")?;
     let mut names: Vec<String> = Vec::new();
-    let script_name = regex::Regex::new(r"^[A-Z][a-z]+(_[A-Z][a-z]+)*$")?;
     while i < c.len() {
         let ch = c[i];
         if !in_class {
@@ -4033,21 +4041,31 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
                         }
                         None => name,
                     };
-                    const CATEGORIES: &[&str] = &[
-                        "C", "Cc", "Cf", "Co", "Cs", "L", "Ll", "Lm", "Lo", "Lt", "Lu", "M", "Mc",
-                        "Me", "Mn", "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Pe", "Pf", "Pi", "Po",
-                        "Ps", "S", "Sc", "Sk", "Sm", "So", "Z", "Zl", "Zp", "Zs", "Any",
-                    ];
-                    let script = script_name.is_match(&name)
-                        && regex::Regex::new(&format!(r"\p{{sc={name}}}")).is_ok();
-                    let class = if CATEGORIES.contains(&name.as_str()) {
-                        name
-                    } else if script {
-                        format!("sc={name}")
-                    } else {
+                    // Go's lookup: its canonical name, then categories, scripts and category
+                    // aliases (regexp_classes.rs); Rust is given the class by its plain name.
+                    let canonical = go_canonical_name(&name);
+                    let Ok(k) = super::regexp_classes::GO_REGEXP_CLASSES
+                        .binary_search_by(|(n, _)| n.cmp(&canonical.as_str()))
+                    else {
                         return Err(invalid("invalid character class range"));
                     };
-                    out.push_str(&format!("\\{}{{{class}}}", if neg { 'P' } else { 'p' }));
+                    let class = match super::regexp_classes::GO_REGEXP_CLASSES[k].1 {
+                        "any" => "Any".to_string(),
+                        "assigned" => "Assigned".to_string(),
+                        "ascii" => "ASCII".to_string(),
+                        t => match t.split_once(':') {
+                            Some(("sc", n)) => format!("sc={n}"),
+                            Some((_, n)) => n.to_string(),
+                            None => t.to_string(),
+                        },
+                    };
+                    let frag = format!("\\{}{{{class}}}", if neg { 'P' } else { 'p' });
+                    if regex::Regex::new(&frag).is_err() {
+                        return Err(unsupported(format!(
+                            "regex: the class {name:?} is not supported"
+                        )));
+                    }
+                    out.push_str(&frag);
                 }
                 'x' if c.get(i) == Some(&'{') => {
                     let end = (i..c.len())
@@ -4213,15 +4231,13 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
         out.push(ch);
         i += 1;
     }
-    regex::Regex::new(&out).map_err(|e| match e {
-        // Go has no such limit.
-        regex::Error::CompiledTooBig(_) => unsupported("regex: the pattern is too large"),
-        e => {
-            let msg = e.to_string();
-            anyhow!(
-                "invalid regexp pattern: {}",
-                msg.lines().last().unwrap_or(&msg)
-            )
-        }
+    // What the translation passed is Go syntax: if Rust still rejects it, oxid cannot run it
+    // (and must not let try/can take it for Go's rejection).
+    regex::Regex::new(&out).map_err(|e| {
+        let msg = e.to_string();
+        unsupported(format!(
+            "regex: not supported: {}",
+            msg.lines().last().unwrap_or(&msg)
+        ))
     })
 }

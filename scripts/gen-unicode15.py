@@ -35,6 +35,8 @@ def table(name, doc, rs):
 
 assigned = ranges(lambda c: unicodedata.category(c) != "Cn")
 printable = ranges(lambda c: c == " " or unicodedata.category(c)[0] in "LMNPS")
+letters = ranges(lambda c: unicodedata.category(c)[0] == "L")
+digits = ranges(lambda c: unicodedata.category(c) == "Nd")
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 with open(os.path.join(root, "src", "executor", "unicode15.rs"), "w") as f:
@@ -60,4 +62,8 @@ with open(os.path.join(root, "src", "executor", "unicode15.rs"), "w") as f:
     f.write(table("ASSIGNED", "Code points assigned in Unicode 15.0 (general category other than Cn).", assigned))
     f.write("\n")
     f.write(table("PRINTABLE", "Go's `unicode.IsPrint`: letters, marks, numbers, punctuation, symbols and U+0020.", printable))
-print(len(assigned), len(printable))
+    f.write("\n")
+    f.write(table("LETTER", "Go's `unicode.IsLetter`: general category L.", letters))
+    f.write("\n")
+    f.write(table("DIGIT", "Go's `unicode.IsDigit`: general category Nd.", digits))
+print(len(assigned), len(printable), len(letters), len(digits))

@@ -286,7 +286,8 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   dependencies; `yamlencode` gets its own emitter, because its bytes must match OpenTofu's in plan
   values and `serde_yaml` formats differently.
 - **As built in T3.** `functions::call(name, &[Json], &FnEnv)` and `functions::is_function`;
-  `FnEnv { plan_timestamp, phase, files_read }` (`FnEnv::new(phase, ts)`). Until T4 threads it,
+  `FnEnv { plan_timestamp, phase }` (`FnEnv::new(phase, ts)`; the log of files read for
+  saved plans is left to T6, which has a reader for it). Until T4 threads it,
   `builtin()` passes `FnEnv::default()`, whose missing phase makes `timestamp`, `uuid`, `bcrypt`
   and `plantimestamp` raise `Unsupported`; `bcrypt` is phase-dependent too (OpenTofu makes it
   unknown during plan). `templatefile`, `templatestring` and `issensitive` are listed and raise
@@ -311,10 +312,18 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   whole and half powers (Go's `math.Pow` is ported for those). Text with a code point Unicode
   15.0 (Go 1.24's) does not assign is refused by case mapping, `title`, regexes, grapheme
   clusters and set ordering (`src/executor/unicode15.rs`, from `scripts/gen-unicode15.py`).
-  For T2: a fractional number literal with more digits than f64 keeps
-  (`0.1000000000000000000001`) rounds silently, and literals at or past 2^64 do not parse,
+  For T2: a fractional number literal of 17 or more significant digits
+  (`1.0000000000000001`, `0.30000000000000001`) rounds silently to an f64, a literal `-0` is
+  read as `0` (OpenTofu keeps the negative zero), and literals at or past 2^64 do not parse,
   because hcl-rs gives no source text; whole literals past 64 bits are refused (in .tf.json
-  only beyond -2^63, which serde rounds into range first).
+  only beyond -2^63, which serde rounds into range first). HCL's parser also accepts the
+  `\f` and `\a` escapes in strings, which OpenTofu rejects. Until T6 supplies the phase,
+  every call passes an empty `FnEnv`, so `timestamp`, `uuid`, `bcrypt` and `plantimestamp`
+  always raise `Unsupported`. For T4/T6, values lose their cty types: a `map(number)`
+  variable's `lookup` with a string default gives the default unconverted, `list(number)`
+  compared with `[1, 2]`, a `set(string)` passed to `element`, `concat`, `slice` or `index`
+  (OpenTofu errors on `element`/`slice`/`index` of a set), and a conditional's arms are not
+  unified (`true ? 1 : "a"` is `"1"` in OpenTofu).
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

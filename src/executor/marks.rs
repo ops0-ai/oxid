@@ -566,13 +566,17 @@ impl<'a> Marks<'a> {
     /// The marks of map-valued `e` by key, when the configuration shows its keys.
     fn entries(&mut self, e: &Expression) -> Option<BTreeMap<String, M>> {
         match e {
-            Expression::Literal(Value::Map(entries)) => entries
-                .iter()
-                .map(|(k, v)| match k.contains("${") || k.contains("%{") {
-                    true => None,
-                    false => Some((k.clone(), self.value(v))),
-                })
-                .collect(),
+            Expression::Literal(Value::Map(entries)) => {
+                let mut out: BTreeMap<String, M> = BTreeMap::new();
+                for (k, v) in entries {
+                    if k.contains("${") || k.contains("%{") {
+                        return None;
+                    }
+                    let m = self.value(v);
+                    insert_joined(&mut out, nfc(k), m);
+                }
+                Some(out)
+            }
             e => self.local(e, |s, e| s.entries(e))?,
         }
     }
@@ -581,7 +585,7 @@ impl<'a> Marks<'a> {
     fn keys(&mut self, e: &Expression) -> Option<Vec<String>> {
         match e {
             Expression::Literal(Value::List(items)) => {
-                items.iter().map(|i| i.as_str().map(String::from)).collect()
+                items.iter().map(|i| i.as_str().map(nfc)).collect()
             }
             e => self.local(e, |s, e| s.keys(e))?,
         }
@@ -664,7 +668,8 @@ impl<'a> Marks<'a> {
                             return M::Whole;
                         }
                     }
-                    m.insert(k.clone(), self.value(v));
+                    let mv = self.value(v);
+                    insert_joined(&mut m, nfc(k), mv);
                 }
                 match dynamic {
                     true => M::elems(M::obj(m).any()),
@@ -797,9 +802,21 @@ fn steps(mut m: M, parts: &[String]) -> M {
     m
 }
 
+/// `s` in Unicode NFC: values hold their strings and keys so (`eval.rs`), and marks must name
+/// the same keys.
+fn nfc(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect()
+}
+
+/// Two keys that are one after normalization: the later one wins, as its value does.
+fn insert_joined(m: &mut BTreeMap<String, M>, k: String, v: M) {
+    m.insert(k, v);
+}
+
 fn constant(e: &Expression) -> Option<Const> {
     match e {
-        Expression::Literal(Value::String(s)) => Some(Const::Str(s.clone())),
+        Expression::Literal(Value::String(s)) => Some(Const::Str(nfc(s))),
         Expression::Literal(Value::Int(n)) => Some(Const::Num(n.to_string())),
         Expression::Literal(Value::Bool(b)) => Some(Const::Bool(*b)),
         _ => None,

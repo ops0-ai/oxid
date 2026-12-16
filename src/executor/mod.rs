@@ -8,6 +8,7 @@ pub mod number;
 pub mod objchange;
 pub mod output_parser;
 pub mod parallel;
+mod regexp_classes;
 pub mod retry;
 pub mod terraform;
 mod unicode15;

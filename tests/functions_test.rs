@@ -220,15 +220,3 @@ fn test_phase_dependent_functions_are_unsupported_without_a_phase() {
         assert!(e.downcast_ref::<Unsupported>().is_some(), "{name}: {e}");
     }
 }
-
-#[test]
-fn test_file_reads_are_logged_with_their_hash() {
-    let env = env(Phase::Plan);
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/functions/files/hello.txt");
-    let v = call("filesha256", &[json!(path.to_str().unwrap())], &env).unwrap();
-    let log = env.files_read.lock().unwrap();
-    assert_eq!(log.len(), 1);
-    assert_eq!(log[0].0, path.to_str().unwrap());
-    assert_eq!(json!(log[0].1), v);
-}
