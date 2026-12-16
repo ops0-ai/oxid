@@ -568,7 +568,7 @@ fn dynamic_replace(input: &Type, out: &Type) -> Type {
 ///
 /// Where a collection, object or tuple meets `Dynamic`, the result is `Dynamic` and go-cty's
 /// conversions make every value an unknown (`unifyAllAsDynamic`); callers that convert values
-/// must do the same.
+/// do so with [`unify_values`], which follows that rule.
 pub fn unify(types: &[Type]) -> Option<Type> {
     if types.is_empty() {
         return None;
@@ -615,6 +615,42 @@ pub fn unify(types: &[Type]) -> Option<Type> {
                 .iter()
                 .all(|t| t == want || convertible(t, want))
                 .then(|| want.clone())
+        })
+}
+
+/// `values` converted to the type their types [`unify`] to, as go-cty's `UnifyUnsafe` and its
+/// conversions give them: where lists, sets, maps, objects or tuples meet a dynamic type the
+/// result is `Dynamic` and every value becomes an unknown of dynamic type (`unifyAllAsDynamic`),
+/// marks kept. `None` when the types do not unify or a value does not convert.
+pub fn unify_values(values: &[Value]) -> Option<(Type, Vec<Value>)> {
+    let types: Vec<Type> = values.iter().map(Value::ty).collect();
+    let ty = unify(&types)?;
+    if ty == Type::Dynamic && all_as_dynamic(&types) {
+        let unknown = |v: &Value| Value::unknown(Type::Dynamic).mark(v.marks());
+        return Some((ty, values.iter().map(unknown).collect()));
+    }
+    let converted = values
+        .iter()
+        .map(|v| convert(v, &ty).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some((ty, converted))
+}
+
+/// Whether [`unify`] takes `types` down go-cty's `unifyAllAsDynamic`: they are all of one
+/// structural kind (maps, lists, sets, objects or tuples) besides some dynamic types.
+fn all_as_dynamic(types: &[Type]) -> bool {
+    let dynamics = types.iter().filter(|t| **t == Type::Dynamic).count();
+    let kinds: [fn(&Type) -> bool; 5] = [
+        |t| matches!(t, Type::Map(_)),
+        |t| matches!(t, Type::List(_)),
+        |t| matches!(t, Type::Set(_)),
+        |t| matches!(t, Type::Object(_)),
+        |t| matches!(t, Type::Tuple(_)),
+    ];
+    dynamics > 0
+        && kinds.iter().any(|kind| {
+            let n = types.iter().filter(|t| kind(t)).count();
+            n > 0 && n + dynamics == types.len()
         })
 }
 

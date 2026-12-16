@@ -1308,6 +1308,19 @@ impl Number {
         Ok(Number::exact(parts, prec))
     }
 
+    /// cty's `ceil` (`up`) or `floor`: the nearest whole number above or below, at this
+    /// number's precision (`big.Float.SetInt` on its copy); an infinity is itself.
+    pub fn round_whole(&self, up: bool) -> Number {
+        let Some(d) = self.to_dec() else {
+            return self.clone();
+        };
+        let i = if up { d.ceil() } else { d.floor() };
+        match i.is_zero() {
+            true => Number::exact(Parts::Zero { neg: false }, self.prec),
+            false => Number::rounded(Parts::Fin(Bf { m: i, e: 0 }), self.prec),
+        }
+    }
+
     /// `a % b` (cty's `Modulo`): `a - b * trunc(a / b)`, each step at `a`'s precision; `a % 0`
     /// is `a`.
     pub fn rem(&self, o: &Number) -> Result<Number> {

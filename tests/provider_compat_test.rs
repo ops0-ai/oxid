@@ -281,25 +281,27 @@ fn old_dynamic_rows_read_back_with_their_type() {
         current_stored_state(&mut row, &ty);
         assert_eq!(row, before);
     }
-    // The value converts to the stored type (oxid's JSON then holds it as any dynamic value)
+    // The value converts to the stored type, which oxid's JSON keeps in cty's form where the
+    // value's JSON would read back as another type.
     let enc = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
     for (row, want) in [
         (
             json!([enc(r#"["list","string"]"#), [1, "p"]]),
-            json!(["1", "p"]),
+            json!({"value": ["1", "p"], "type": ["list", "string"]}),
         ),
         (
             json!([enc(r#"["set","string"]"#), ["b", "a", "a"]]),
-            json!(["a", "b"]),
+            json!({"value": ["a", "b"], "type": ["set", "string"]}),
         ),
         (
             json!([enc(r#"["map","number"]"#), {"k": "1"}]),
-            json!({"k": 1}),
+            json!({"value": {"k": 1}, "type": ["map", "number"]}),
         ),
+        (json!([enc(r#"["tuple",["string"]]"#), ["p"]]), json!(["p"])),
         // Rows imported from Terraform state hold cty's {"value", "type"}
         (
             json!({"value": ["b", "a"], "type": ["set", "string"]}),
-            json!(["a", "b"]),
+            json!({"value": ["a", "b"], "type": ["set", "string"]}),
         ),
     ] {
         let mut row = json!({ "body": row });

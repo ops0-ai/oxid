@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 
 use super::number::{number_string, parse_number};
 use super::set::set_order;
-use super::{convert, unify, Type, Value};
+use super::{convert, Type, Value};
 
 /// A variable's `type` (as written, e.g. `list(object({ a = string }))`) as an HCL expression.
 pub(crate) fn parse_type(ty: &str) -> Result<hcl::Expression> {
@@ -458,12 +458,8 @@ impl Defaults {
     }
 }
 
-/// `values` converted to the one type they unify to (hcl's `unifyAsSlice`), if any.
+/// `values` converted to the one type they unify to (hcl's `unifyAsSlice`), if any: where a
+/// collection meets a dynamic type, each becomes an unknown of dynamic type, as in go-cty.
 fn unified(values: &[Value]) -> Option<(Type, Vec<Value>)> {
-    let t = unify(&values.iter().map(Value::ty).collect::<Vec<_>>())?;
-    let converted = values
-        .iter()
-        .map(|v| convert(v, &t).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some((t, converted))
+    super::convert::unify_values(values)
 }

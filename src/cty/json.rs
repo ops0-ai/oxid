@@ -399,10 +399,14 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
         v
     };
     Ok(match (ty, t) {
-        (Type::Dynamic, t) if oxid => {
-            let ty = implied(t, true).map_err(|e| at(path, e))?;
-            from_tok(t, &ty, path, oxid)?
-        }
+        (Type::Dynamic, t) if oxid => match wrapped(t) {
+            // A value [`to_oxid_json`] wrote with its type.
+            Some((ty, v)) => from_tok(v, &ty, path, oxid)?,
+            None => {
+                let ty = implied(t, true).map_err(|e| at(path, e))?;
+                from_tok(t, &ty, path, oxid)?
+            }
+        },
         (Type::Dynamic, Tok::Obj(entries)) => {
             let get = |k: &str| entries.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v);
             if let Some((k, _)) = entries.iter().find(|(k, _)| k != "type" && k != "value") {
@@ -487,6 +491,20 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, oxid: bool) -> Result<Value> {
         }
         (ty, _) => return Err(at(path, format!("{} is required", ty.friendly_name()))),
     })
+}
+
+/// cty's JSON form of a dynamic value, `{"value": .., "type": ..}`: exactly those keys, and a
+/// type cty reads.
+fn wrapped(t: &Tok) -> Option<(Type, &Tok)> {
+    let Tok::Obj(entries) = t else {
+        return None;
+    };
+    let get = |k: &str| entries.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    if entries.len() != 2 {
+        return None;
+    }
+    let ty = Type::from_json(&to_serde(get("type")?)).ok()?;
+    Some((ty, get("value")?))
 }
 
 fn to_serde(t: &Tok) -> Json {
@@ -642,18 +660,22 @@ fn write_typed(v: &Value, ty: &Type, path: &mut Path, out: &mut String) -> Resul
 /// `v` as the untyped JSON oxid keeps in plans, journals and `PlannedChange` (design 0003,
 /// 7.2), with the paths of its marked parts: an unknown is [`UNKNOWN_SENTINEL`]; a number is a
 /// JSON number when `serde_json` writes the same value as cty's text, else a string of that
-/// text, which [`from_oxid_json`] reads back where `ty` has a number. Such a number where `ty`
-/// is dynamic would read back as a string, so it is refused, as is a known string equal to
-/// the sentinel.
+/// text, which [`from_oxid_json`] reads back where `ty` has a number. A value in a `Dynamic`
+/// position of `ty` is plain JSON when its JSON's implied type is its own, else cty's
+/// `{"value": .., "type": ..}` form, so that a list, set, map, typed null or such a number
+/// there reads back as it was (design 0003, "As built in step 3"). A known string equal to
+/// the sentinel is refused.
 pub fn to_oxid_json(v: &Value, ty: &Type) -> Result<(Json, Vec<Path>)> {
     let paths = v.marked_paths().into_iter().map(|(p, _)| p).collect();
     let (v, _) = v.clone().unmark_deep();
-    Ok((oxid_json(&v, ty, false)?, paths))
+    Ok((oxid_json(&v, ty)?, paths))
 }
 
-fn oxid_json(v: &Value, ty: &Type, dynamic: bool) -> Result<Json> {
-    let dynamic = dynamic || *ty == Type::Dynamic;
-    let child = |v: &Value, t: Option<&Type>| oxid_json(v, t.unwrap_or(&Type::Dynamic), dynamic);
+fn oxid_json(v: &Value, ty: &Type) -> Result<Json> {
+    if *ty == Type::Dynamic {
+        return dynamic_json(v);
+    }
+    let child = |v: &Value, t: Option<&Type>| oxid_json(v, t.unwrap_or(&Type::Dynamic));
     Ok(match v.unmarked() {
         Value::Unknown(..) => Json::String(UNKNOWN_SENTINEL.into()),
         Value::Null(_) => Json::Null,
@@ -667,14 +689,6 @@ fn oxid_json(v: &Value, ty: &Type, dynamic: bool) -> Result<Json> {
         Value::String(s) => Json::String(s.to_string()),
         Value::Number(n) => match json_number(n) {
             Some(j) => Json::Number(j),
-            None if dynamic => {
-                return Err(Unsupported(format!(
-                    "the number {} in a value of no fixed type is not supported (oxid keeps such \
-                     values as JSON)",
-                    n.text()
-                ))
-                .into())
-            }
             None => Json::String(n.text()),
         },
         Value::List(_, items) | Value::Set(_, items) => Json::Array(
@@ -705,12 +719,39 @@ fn oxid_json(v: &Value, ty: &Type, dynamic: bool) -> Result<Json> {
                 })
                 .collect::<Result<_>>()?,
         ),
-        Value::Marked(v, _) => oxid_json(v, ty, dynamic)?,
+        Value::Marked(v, _) => oxid_json(v, ty)?,
     })
 }
 
+/// A value in a `Dynamic` position (see [`to_oxid_json`]).
+fn dynamic_json(v: &Value) -> Result<Json> {
+    let own = v.ty();
+    if own == Type::Dynamic {
+        return oxid_json_known_type(v, &own);
+    }
+    let plain = oxid_json_known_type(v, &own)?;
+    let tok = from_serde(&plain);
+    if wrapped(&tok).is_none() && implied(&tok, true).is_ok_and(|t| t == own) {
+        return Ok(plain);
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("value".into(), plain);
+    m.insert("type".into(), own.to_json());
+    Ok(Json::Object(m))
+}
+
+/// [`oxid_json`] of `v` at its own type, whose only dynamic parts are nulls and unknowns.
+fn oxid_json_known_type(v: &Value, own: &Type) -> Result<Json> {
+    match v.unmarked() {
+        Value::Null(_) => Ok(Json::Null),
+        Value::Unknown(..) => Ok(Json::String(UNKNOWN_SENTINEL.into())),
+        _ if *own == Type::Dynamic => unreachable!("only a null or unknown has dynamic type"),
+        _ => oxid_json(v, own),
+    }
+}
+
 /// `n` as a JSON number, when `serde_json` writes one with the same value (and sign).
-fn json_number(n: &Number) -> Option<serde_json::Number> {
+pub(crate) fn json_number(n: &Number) -> Option<serde_json::Number> {
     let exact = n.to_dec()?;
     // -0 is written as a float, the only JSON number that keeps its sign.
     if !(n.is_negative() && exact.is_zero()) {
@@ -731,6 +772,18 @@ fn json_number(n: &Number) -> Option<serde_json::Number> {
 
 /// The value of type `ty` that [`to_oxid_json`] wrote (marks are applied apart, with
 /// [`Value::mark_paths`]). Numbers read back with 512 bits, as from cty's JSON.
+///
+/// JSON nested more than [`MAX_DEPTH`] levels is refused, as the decoders refuse it.
 pub fn from_oxid_json(j: &Json, ty: &Type) -> Result<Value> {
+    fn depth(j: &Json) -> usize {
+        match j {
+            Json::Array(a) => 1 + a.iter().map(depth).max().unwrap_or(0),
+            Json::Object(m) => 1 + m.values().map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    if depth(j) > MAX_DEPTH {
+        bail!("JSON value nested more than {MAX_DEPTH} levels deep");
+    }
     from_tok(&from_serde(j), ty, &mut Path::default(), true)
 }
