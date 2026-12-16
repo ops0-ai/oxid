@@ -399,11 +399,19 @@ fn test_decode_json_null_and_empty_block_bodies() {
         .unwrap(),
         json!({"list": [{"v": null}, {"v": 1}], "single": {"v": null}, "map": {}})
     );
-    let e = decode_config(&json!({"map": {}}), &schema, None).unwrap_err();
+    for empty in [json!({}), json!(null), json!([])] {
+        let e = decode_config(&json!({ "map": empty }), &schema, None).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "Missing block label: At least one object property is required, whose name \
+             represents the map block's key.",
+            "{empty}"
+        );
+    }
+    // A null single, list or set block is none
     assert_eq!(
-        format!("{e:#}"),
-        "Missing block label: At least one object property is required, whose name \
-         represents the map block's key."
+        decode_config(&json!({"list": null, "single": null}), &schema, None).unwrap(),
+        json!({"list": [], "single": null, "map": {}})
     );
 }
 

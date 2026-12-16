@@ -3996,6 +3996,22 @@ impl Decoder<'_> {
             if given.is_some() && self.blocks.is_some() && !self.written_as_block(&path) {
                 return Err(not_a_block());
             }
+            let missing_label = || {
+                anyhow::anyhow!(
+                    "Missing block label: At least one object property is required, whose name \
+                     represents the {path} block's key."
+                )
+            };
+            // hcl's JSON syntax looks for labels in a map block's value, null or a list too
+            if *nesting == 4 && self.blocks.is_none() {
+                match given {
+                    Some(serde_json::Value::Null) => return Err(missing_label()),
+                    Some(serde_json::Value::Array(vs)) if vs.is_empty() => {
+                        return Err(missing_label())
+                    }
+                    _ => {}
+                }
+            }
             let raw = given.filter(|v| !v.is_null());
             let one = |v: &serde_json::Value| match v {
                 serde_json::Value::Object(_) => self.block(v, inner, &format!("{path}.")),
@@ -4034,10 +4050,9 @@ impl Decoder<'_> {
                 (_, Some(_)) if self.blocks.is_some() => anyhow::bail!(
                     "Missing key for {path}: All {name} blocks must have 1 labels (key)."
                 ),
-                (_, Some(serde_json::Value::Object(m))) if m.is_empty() => anyhow::bail!(
-                    "Missing block label: At least one object property is required, whose name \
-                     represents the {path} block's key."
-                ),
+                (_, Some(serde_json::Value::Object(m))) if m.is_empty() => {
+                    return Err(missing_label())
+                }
                 (_, Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
                     m.iter()
                         .filter_map(|(k, v)| single(v).transpose().map(|v| Ok((k.clone(), v?))))

@@ -585,7 +585,7 @@ holds for strings read from state JSON.
   may give one as a list of none or one, and a map block's label a list of one body (a list of
   label objects, which hcl's JSON syntax also takes, is not read). A non-block value in JSON
   syntax gets hcl's "Incorrect JSON value type" message; a null in a list of bodies is a block
-  with no content (hcl's `unpackBlock`), and `{}` for a map block is "Missing block label". An attribute in a nested block is named by its dotted
+  with no content (hcl's `unpackBlock`), and `{}`, `[]` or null for a map block is "Missing block label". An attribute in a nested block is named by its dotted
   path (`rule.port`) where OpenTofu names it alone and shows the source range, which oxid does
   not have. hcldec's "Missing required argument" and block `min_items`/`max_items` are not
   checked here: the provider reports them, as before. Keys the schema lacks are left out
@@ -606,7 +606,10 @@ holds for strings read from state JSON.
   dynamic null. Step 3 removes this when `resource_states` is typed. Rows saved by earlier
   versions for a dynamic attribute hold `[base64 of the type's JSON, value]`. Only stored
   state reads that pair, in `upgrade_stored`: at the current version `current_stored_state`
-  replaces it, at each dynamic position of the schema type, with its value; after a version
+  replaces it, at each dynamic position of the schema type, with its value converted to the
+  stored type (so does cty's `{"value", "type"}` form, exactly those keys and a type cty reads,
+  which rows imported from Terraform state hold); the type itself is then lost at the JSON
+  boundary as for any dynamic value (list as tuple, map as object) until step 3; after a version
   change it is sent with its type (below). A pair whose decoded text is not exactly one type's
   JSON stays a list; configuration and plans never read the pair.
 - A value in a `Dynamic` position holding a number a JSON number cannot hold (more digits than

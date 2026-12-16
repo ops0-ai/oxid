@@ -1626,14 +1626,31 @@ fn old_dynamic_pair(v: &serde_json::Value) -> Option<(Type, &serde_json::Value)>
     Some((Type::from_json(&ty_json).ok()?, value))
 }
 
+/// A dynamic value in cty's JSON form, as Terraform state (and rows imported from it) holds
+/// it: exactly the keys `value` and `type`, `type` a type cty reads.
+fn cty_json_dynamic(v: &serde_json::Value) -> Option<(Type, &serde_json::Value)> {
+    let m = v.as_object().filter(|m| m.len() == 2)?;
+    Some((Type::from_json(m.get("type")?).ok()?, m.get("value")?))
+}
+
 /// A stored state read at the current schema version, as oxid's JSON of `ty`: attributes the
-/// schema no longer has removed ([`strip_removed_attributes`]), and dynamic values stored by
-/// earlier versions as `[base64 type, value]` replaced by their value.
+/// schema no longer has removed ([`strip_removed_attributes`]), and dynamic values stored with
+/// their type (`[base64 type, value]` by earlier versions of oxid, cty's `{"value", "type"}`
+/// from imported Terraform state) replaced by their value converted to that type. oxid's JSON
+/// then holds it as any dynamic value (design 0003, 6.2a). A value that does not convert is
+/// left as stored.
 pub fn current_stored_state(state: &mut serde_json::Value, ty: &Type) {
     strip_removed_attributes(state, ty);
     let _ = each_dynamic(state, ty, &mut |v| {
-        if let Some((_, value)) = old_dynamic_pair(v) {
-            *v = value.clone();
+        let typed = match (old_dynamic_pair(v), cty_json_dynamic(v)) {
+            (Some((t, value)), _) => crate::cty::json::from_oxid_json(value, &t),
+            (None, Some((t, value))) => crate::cty::json::decode(&value.to_string(), &t),
+            (None, None) => return Ok(()),
+        };
+        if let Ok((json, _)) =
+            typed.and_then(|value| crate::cty::json::to_oxid_json(&value, &Type::Dynamic))
+        {
+            *v = json;
         }
         Ok(())
     });
@@ -1647,7 +1664,7 @@ pub fn current_stored_state(state: &mut serde_json::Value, ty: &Type) {
 pub fn old_version_state_json(raw: &[u8], ty: &Type) -> Result<Vec<u8>> {
     let mut state: serde_json::Value = serde_json::from_slice(raw)?;
     each_dynamic(&mut state, ty, &mut |v| {
-        if v.is_null() || v.get("type").is_some() && v.get("value").is_some() {
+        if v.is_null() || cty_json_dynamic(v).is_some() {
             return Ok(());
         }
         let (ty, value) = match old_dynamic_pair(v) {

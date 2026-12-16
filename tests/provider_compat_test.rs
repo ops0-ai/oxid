@@ -281,6 +281,40 @@ fn old_dynamic_rows_read_back_with_their_type() {
         current_stored_state(&mut row, &ty);
         assert_eq!(row, before);
     }
+    // The value converts to the stored type (oxid's JSON then holds it as any dynamic value)
+    let enc = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+    for (row, want) in [
+        (
+            json!([enc(r#"["list","string"]"#), [1, "p"]]),
+            json!(["1", "p"]),
+        ),
+        (
+            json!([enc(r#"["set","string"]"#), ["b", "a", "a"]]),
+            json!(["a", "b"]),
+        ),
+        (
+            json!([enc(r#"["map","number"]"#), {"k": "1"}]),
+            json!({"k": 1}),
+        ),
+        // Rows imported from Terraform state hold cty's {"value", "type"}
+        (
+            json!({"value": ["b", "a"], "type": ["set", "string"]}),
+            json!(["a", "b"]),
+        ),
+    ] {
+        let mut row = json!({ "body": row });
+        current_stored_state(&mut row, &ty);
+        assert_eq!(row, json!({ "body": want }));
+    }
+    // Only exactly those two keys, with a type cty reads
+    for other in [
+        json!({"value": 1, "type": "number", "x": 2}),
+        json!({"value": 1, "type": "nonsense"}),
+    ] {
+        let mut row = json!({ "body": other.clone() });
+        current_stored_state(&mut row, &ty);
+        assert_eq!(row, json!({ "body": other }));
+    }
     // Configuration and plans are not read that way: a pair there is a list
     let config = json!({"body": [b64, {"a": 1}]});
     let bytes = encode_json_msgpack(&config, &ty).unwrap();
@@ -296,11 +330,16 @@ fn old_version_states_send_dynamic_values_as_cty_json() {
         ("body", Type::Dynamic),
         ("old", Type::Dynamic),
         ("none", Type::Dynamic),
+        ("kept", Type::Dynamic),
+        ("like", Type::Dynamic),
         ("n", Type::Number),
     ]);
     let b64 = base64::engine::general_purpose::STANDARD.encode(r#"["list","string"]"#);
-    let raw =
-        json!({"body": {"a": [1, "x"]}, "old": [b64, ["p"]], "none": null, "n": 2, "gone": 1});
+    let raw = json!({
+        "body": {"a": [1, "x"]}, "old": [b64, ["p"]], "none": null, "n": 2, "gone": 1,
+        "kept": {"value": "v", "type": "string"},
+        "like": {"value": 1, "type": "nonsense"}
+    });
     let out: Value =
         serde_json::from_slice(&old_version_state_json(raw.to_string().as_bytes(), &ty).unwrap())
             .unwrap();
@@ -310,6 +349,10 @@ fn old_version_states_send_dynamic_values_as_cty_json() {
             "body": {"value": {"a": [1, "x"]}, "type": ["object", {"a": ["tuple", ["number", "string"]]}]},
             "old": {"value": ["p"], "type": ["list", "string"]},
             "none": null,
+            // Already cty JSON: exactly `value` and `type`, a type cty reads
+            "kept": {"value": "v", "type": "string"},
+            "like": {"value": {"type": "nonsense", "value": 1},
+                     "type": ["object", {"type": "string", "value": "number"}]},
             "n": 2,
             // The old schema is not known: what the current one lacks goes as stored
             "gone": 1
