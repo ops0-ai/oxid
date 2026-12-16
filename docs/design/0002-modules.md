@@ -348,7 +348,9 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   "b"]}` fails in msgpack (`invalid code=92`) instead of "element "x": string required, but
   have tuple". For T4/T6: `output -json` reports `object` where OpenTofu reports `map`, and
   `templatestring` with a literal template differs. For T7: "Apply complete!" is printed before
-  an output that fails to evaluate; OpenTofu reports only the error.
+  an output that fails to evaluate; OpenTofu reports only the error. For T5: a local is evaluated again for each instance that reads
+  it (3000 instances reading a `range()` local plan in 2.3s against 1.2s with a literal map); a
+  per-run cache of local values would remove it.
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.

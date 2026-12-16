@@ -303,9 +303,13 @@ impl<'a> Marks<'a> {
             for (k, e) in &config.attributes {
                 attrs.insert(k.clone(), s.mark(e));
             }
+            // Top-level keys, or paths (stored marks of values `ignore_changes` keeps).
             let schema = s.schema.get(base).filter(|_| with_schema);
             for k in schema.into_iter().flatten() {
-                attrs.insert(k.clone(), M::Whole);
+                let (top, steps) = path_steps(k);
+                let m = at_path(steps.as_deref().unwrap_or_default());
+                let j = attrs.get(top).map_or(m.clone(), |a: &M| a.join(&m));
+                attrs.insert(top.to_string(), j);
             }
             M::obj(attrs)
         });
@@ -868,6 +872,21 @@ fn whole(marked: bool) -> M {
     match marked {
         true => M::Whole,
         false => M::Clean,
+    }
+}
+
+/// The marks of a value marked only at `steps` (map keys and list positions) below it.
+fn at_path(steps: &[serde_json::Value]) -> M {
+    let Some((first, rest)) = steps.split_first() else {
+        return M::Whole;
+    };
+    let m = at_path(rest);
+    match first {
+        serde_json::Value::String(k) => M::Obj(BTreeMap::from([(k.clone(), m)])),
+        n => match n.as_u64() {
+            Some(i) => M::List((0..i).map(|_| M::Clean).chain([m]).collect()),
+            None => M::Whole,
+        },
     }
 }
 

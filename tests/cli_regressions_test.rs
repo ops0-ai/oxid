@@ -4316,6 +4316,105 @@ terraform {
     }
 }
 
+/// A value `ignore_changes` keeps from the prior object keeps its stored marks, as in
+/// OpenTofu: no update is planned to drop them, dependents and outputs are marked, and the marks
+/// stay saved, so no command shows it.
+#[test]
+fn ignore_changes_keeps_the_stored_marks() {
+    const PROVIDERS: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "s" {
+  sensitive = true
+  default   = "icSecretXYZ"
+}
+resource "random_password" "p" {
+  length  = 16
+  special = false
+}
+"#;
+    let hides = |o: std::process::Output, secret: &str| {
+        let t = text(&o);
+        assert!(
+            !t.to_lowercase().contains(&secret.to_lowercase()),
+            "secret shown:\n{t}"
+        );
+        t
+    };
+    let check_state = |dir: &Path, secret: &str| {
+        for args in [
+            vec!["state", "show", "null_resource.a"],
+            vec!["state", "show", "null_resource.b"],
+            vec!["output"],
+            vec!["query", "SELECT * FROM resources"],
+        ] {
+            hides(oxid(dir, &args), secret);
+        }
+    };
+    let ignored = "resource \"null_resource\" \"a\" {\n  triggers = { v = \"plainA\" }\n  \
+                   lifecycle {\n    ignore_changes = [triggers]\n  }\n}\n";
+    let b = "resource \"null_resource\" \"b\" { triggers = { w = null_resource.a.triggers.v } }\n";
+
+    // IC2: the value came from a sensitive variable.
+    let dir = project(&format!(
+        "{PROVIDERS}resource \"null_resource\" \"a\" {{ triggers = {{ v = var.s }} }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let write = |extra: &str| {
+        std::fs::write(dir.path().join("main.tf"), format!("{PROVIDERS}{extra}")).unwrap()
+    };
+    write(ignored);
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    write(&format!(
+        "{ignored}{b}output \"o\" {{ value = null_resource.a.triggers }}\n"
+    ));
+    let o = oxid(dir.path(), &["plan"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let t = hides(o, "icSecretXYZ");
+    assert!(t.contains("Output refers to sensitive values"), "{t}");
+    write(&format!(
+        "{ignored}{b}output \"o\" {{\n  value = null_resource.a.triggers\n  sensitive = true\n}}\n"
+    ));
+    let o = oxid(dir.path(), &["plan"]);
+    let t = hides(o, "icSecretXYZ");
+    assert!(t.contains("(sensitive value)"), "{t}");
+    let o = oxid(dir.path(), &["apply", "--auto-approve"]);
+    assert!(o.status.success(), "{}", text(&o));
+    hides(o, "icSecretXYZ");
+    check_state(dir.path(), "icSecretXYZ");
+
+    // IC3: `ignore_changes = all`, the value made from a password.
+    let dir = project(&format!(
+        "{PROVIDERS}resource \"null_resource\" \"a\" {{ triggers = {{ v = upper(random_password.p.result) }} }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{PROVIDERS}resource \"null_resource\" \"a\" {{\n  triggers = {{ v = \"changed\" }}\n  \
+             lifecycle {{\n    ignore_changes = all\n  }}\n}}\n\
+             resource \"null_resource\" \"b\" {{ triggers = {{ w = lower(null_resource.a.triggers.v) }} }}\n"
+        ),
+    )
+    .unwrap();
+    hides(oxid(dir.path(), &["plan"]), &password);
+    let o = oxid(dir.path(), &["apply", "--auto-approve"]);
+    assert!(o.status.success(), "{}", text(&o));
+    hides(o, &password);
+    check_state(dir.path(), &password);
+}
+
 /// `count` errors are OpenTofu's, for each kind of unsuitable value.
 #[test]
 fn count_errors_match_opentofu() {

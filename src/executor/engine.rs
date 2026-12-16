@@ -304,7 +304,7 @@ impl ResourceEngine {
 
         // Marks from references (see `marks.rs`): the same whether values are known or not.
         // A sensitive `for_each` is refused before it is expanded, so its keys never show.
-        let schema_keys = self.schema_marks(workspace, &provider_map).await;
+        let mut schema_keys = self.schema_marks(workspace, &provider_map).await;
         // `count = 0` and the like: no instances, so nothing to mark.
         let empty = resource_graph::statically_empty(workspace, &var_defaults);
         if !destroy {
@@ -369,6 +369,7 @@ impl ResourceEngine {
             resource_states.insert(res.address.clone(), stored.state.clone());
             prior_states.insert(res.address.clone(), stored);
         }
+        kept_marks(&mut schema_keys, workspace, &prior_states);
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
@@ -827,11 +828,13 @@ impl ResourceEngine {
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
+        let mut schema_keys = self.schema_marks(workspace, &provider_map).await;
+        kept_marks(&mut schema_keys, workspace, &stored_states);
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(workspace, self.schema_marks(workspace, &provider_map).await),
+                .with_schema_marks(workspace, schema_keys),
         );
 
         // The approved plan must be applied to the objects it was made from: refuse if any
@@ -3185,6 +3188,38 @@ pub fn row_secrets(rows: &[crate::state::models::ResourceState]) -> Vec<String> 
         }
     }
     out
+}
+
+/// Adds to `schema` (marks by base address) the stored marks under the attributes a resource's
+/// `ignore_changes` keeps from the prior value: that value keeps its marks, as in OpenTofu, so
+/// it stays masked, its dependents and outputs are marked, and no update is planned to drop
+/// them. Of every instance of the base (a mark of one marks the others: never fewer marks).
+fn kept_marks(
+    schema: &mut HashMap<String, Vec<String>>,
+    workspace: &WorkspaceConfig,
+    stored: &HashMap<String, StoredInstance>,
+) {
+    for r in workspace.resources.iter() {
+        let ignore = &r.lifecycle.ignore_changes;
+        if ignore.is_empty() {
+            continue;
+        }
+        let base = format!("{}.{}", r.resource_type, r.name);
+        let kept = stored
+            .iter()
+            .filter(|(address, _)| address.split('[').next() == Some(base.as_str()))
+            .flat_map(|(_, s)| s.sensitive_attrs.iter())
+            .filter(|m| {
+                let top = super::marks::path_steps(m).0;
+                ignore.iter().any(|i| i == "all" || i == top)
+            });
+        let marks = schema.entry(base.clone()).or_default();
+        for m in kept {
+            if !marks.contains(m) {
+                marks.push(m.clone());
+            }
+        }
+    }
 }
 
 /// The values of stored sensitive attributes: evaluation errors must not show them.
