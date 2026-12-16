@@ -4774,6 +4774,100 @@ locals {
     }
 }
 
+/// A `for` condition on the key leaves an entry out only where the configuration shows every
+/// key: elsewhere the value may have keys it does not show, for which the condition holds. A
+/// value `ignore_changes` keeps stays marked under `nonsensitive` (its inner marks are in state),
+/// and a `for` variable named `var` is the variable, not `var.*`.
+#[test]
+fn for_conditions_kept_values_and_shadowing_keep_marks() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+variable "extra" { default = { z = "1" } }
+variable "c" { default = false }
+variable "l" { default = ["a", "b", "c"] }
+resource "null_resource" "r" {}
+resource "random_shuffle" "s" { input = ["a"] }
+"#;
+    const SECRET: &str = "hunter2secretXYZ";
+    let dir = project(BASE);
+    ok(oxid(dir.path(), &["init"]));
+    let plan_with = |dir: &Path, config: &str, extra: &str| {
+        std::fs::write(dir.join("main.tf"), format!("{config}{extra}")).unwrap();
+        let o = oxid(dir, &["plan"]);
+        let t = text(&o);
+        assert!(!t.contains(SECRET), "{extra}: secret shown:\n{t}");
+        (o.status.success(), t)
+    };
+    for form in [
+        "[for k, v in merge({ a = var.pw }, var.extra) : var.pw if k == \"z\"]",
+        "[for k, v in try({ a = var.pw }, var.extra) : var.pw if k == \"z\"]",
+        "[for k, v in (var.c ? { a = var.pw } : var.extra) : var.pw if k == \"z\"]",
+        "[for i, v in (var.c ? [var.pw] : var.l) : var.pw if i == 2]",
+        "{ for k, v in merge({ a = var.pw }, var.extra) : var.pw => v if k == \"z\" }",
+        "[for k, v in null_resource.r : var.pw if k == \"id\"]",
+        "[for k, v in random_shuffle.s : var.pw if k == \"result_count\"]",
+        "[for var in [sensitive([\"a\", var.pw])] : nonsensitive(var)]",
+    ] {
+        let (ok_, t) = plan_with(
+            dir.path(),
+            BASE,
+            &format!("output \"x\" {{ value = {form} }}\n"),
+        );
+        assert!(
+            !ok_ && t.contains("Output refers to sensitive values"),
+            "{form}:\n{t}"
+        );
+    }
+    // A sensitive `for_each` key is refused before it becomes an address.
+    let (ok_, t) = plan_with(
+        dir.path(),
+        BASE,
+        "resource \"null_resource\" \"fe\" {\n  for_each = { for k, v in merge({ a = var.pw }, \
+         var.extra) : var.pw => v if k == \"z\" }\n}\n",
+    );
+    assert!(!ok_ && t.contains("Invalid for_each argument"), "{t}");
+    // A literal's keys are all shown: the condition still leaves entries out.
+    let (ok_, t) = plan_with(
+        dir.path(),
+        BASE,
+        "output \"x\" { value = [for k, v in { a = var.pw, b = \"p\" } : v if k == \"b\"] }\n\
+         output \"y\" { value = [for var in [[\"a\", \"b\"]] : var[1]] }\n",
+    );
+    assert!(ok_ && t.contains("\"p\"") && t.contains("\"b\""), "{t}");
+
+    // NS: `nonsensitive` of a value `ignore_changes` keeps.
+    let ns = BASE.replace(
+        "resource \"random_shuffle\" \"s\" { input = [\"a\"] }",
+        "resource \"random_shuffle\" \"s\" { input = sensitive([\"p\", var.pw]) }",
+    );
+    std::fs::write(dir.path().join("main.tf"), &ns).unwrap();
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let kept = BASE.replace(
+        "resource \"random_shuffle\" \"s\" { input = [\"a\"] }",
+        "resource \"random_shuffle\" \"s\" {\n  input = [\"p\", \"q\"]\n  \
+         lifecycle { ignore_changes = [input] }\n}",
+    );
+    let (ok_, t) = plan_with(
+        dir.path(),
+        &kept,
+        "output \"x\" { value = nonsensitive(random_shuffle.s.input) }\n",
+    );
+    assert!(
+        !ok_ && t.contains("Output refers to sensitive values"),
+        "{t}"
+    );
+}
+
 /// `state export` writes every stored mark (a value `ignore_changes` kept has its marks only
 /// there), plus what the configuration marks.
 #[test]

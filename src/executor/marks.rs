@@ -156,6 +156,10 @@ enum Const {
     Bool(bool),
 }
 
+/// Prefixes a stored mark given with the schema marks (see `Marks::new`) for a value
+/// `ignore_changes` keeps from state: a mark of the value itself, not of the schema.
+pub const KEPT_MARK: &str = "\u{0}kept:";
+
 /// Marks of the configured resources and data sources.
 pub struct Marks<'a> {
     workspace: &'a WorkspaceConfig,
@@ -323,9 +327,14 @@ impl<'a> Marks<'a> {
             for (k, e) in &config.attributes {
                 attrs.insert(k.clone(), s.mark(e));
             }
-            // Top-level keys, or paths (stored marks of values `ignore_changes` keeps).
-            let schema = s.schema.get(base).filter(|_| with_schema);
-            for k in schema.into_iter().flatten() {
+            // Top-level keys, or paths (stored marks of values `ignore_changes` keeps, which
+            // count without the schema's too: they are the value's own).
+            for k in s.schema.get(base).into_iter().flatten() {
+                let k = match k.strip_prefix(KEPT_MARK) {
+                    Some(kept) => kept,
+                    None if with_schema => k.as_str(),
+                    None => continue,
+                };
                 let (top, steps) = path_steps(k);
                 let m = at_path(steps.as_deref().unwrap_or_default());
                 let j = attrs.get(top).map_or(m.clone(), |a: &M| a.join(&m));
@@ -519,6 +528,11 @@ impl<'a> Marks<'a> {
                         .collect(),
                     m => vec![(None, m.any())],
                 };
+                // An entry is left out by a condition on its key only where the configuration
+                // shows every key: a literal object (no computed keys) or tuple. Elsewhere the
+                // value may have keys it does not show (a merge, a variable, a resource's
+                // computed attributes), for which the condition may hold.
+                let keys_known = self.keys_known(collection);
                 let (mut result, mut keyed) = (M::Clean, false);
                 for (key, val) in entries {
                     // Keys of a collection that is not itself marked are not marked.
@@ -527,7 +541,9 @@ impl<'a> Marks<'a> {
                     }
                     self.bound.push((val_var.clone(), val));
                     let skip = match (key_var, &key, condition) {
-                        (Some(k), Some(v), Some(c)) => fold(c, k, v) == Some(Const::Bool(false)),
+                        (Some(k), Some(v), Some(c)) if keys_known => {
+                            fold(c, k, v) == Some(Const::Bool(false))
+                        }
                         _ => false,
                     };
                     if !skip {
@@ -605,16 +621,17 @@ impl<'a> Marks<'a> {
                 // Any other function marks only its result.
                 _ => M::Clean,
             },
-            // A sensitive variable or a schema-sensitive attribute is marked as a whole.
-            Expression::Reference(p) if p[0] == "var" => M::Clean,
-            Expression::Reference(p) if p[0] == "local" => {
-                self.local(e, |s, x| s.inner(x)).unwrap_or(M::Whole)
-            }
-            // A `for` variable or `each.value`: what is inside is not shown.
+            // A `for` variable (which shadows `var`, `local`, ...) or `each.value`: what is
+            // inside is not shown.
             Expression::Reference(p)
                 if p[0] == "each" || self.bound.iter().any(|(n, _)| *n == p[0]) =>
             {
                 M::Whole
+            }
+            // A sensitive variable or a schema-sensitive attribute is marked as a whole.
+            Expression::Reference(p) if p[0] == "var" => M::Clean,
+            Expression::Reference(p) if p[0] == "local" => {
+                self.local(e, |s, x| s.inner(x)).unwrap_or(M::Whole)
             }
             // A resource or data source attribute: the schema's mark on it goes, the marks its
             // configuration gives stay (OpenTofu keeps them in state).
@@ -626,7 +643,16 @@ impl<'a> Marks<'a> {
                     (h, Some(n), _) => (format!("{h}.{n}"), &p[2..]),
                     _ => return M::Clean,
                 };
+                // A value `ignore_changes` keeps has its marks from state, not the configuration:
+                // which of its parts are marked inside a whole mark is not known.
+                let kept = rest.first().is_some_and(|attr| {
+                    self.schema.get(&base).into_iter().flatten().any(|k| {
+                        k.strip_prefix(KEPT_MARK)
+                            .is_some_and(|k| path_steps(k).0 == attr.as_str())
+                    })
+                });
                 match self.resource(&base, rest, false) {
+                    M::Whole if kept => M::Whole,
                     // Marked as a whole by its configuration: what is inside that value.
                     M::Whole => match (self.configs.get(&base).copied(), rest) {
                         (Some(c), [attr]) if c.count.is_none() && c.for_each.is_none() => {
@@ -688,6 +714,18 @@ impl<'a> Marks<'a> {
         }
     }
 
+    /// Whether the configuration shows every key or position of `e`'s value: a literal object
+    /// without computed keys, a tuple, or a local that is one.
+    fn keys_known(&mut self, e: &Expression) -> bool {
+        match e {
+            Expression::Literal(Value::Map(entries)) => entries
+                .iter()
+                .all(|(k, _)| !k.contains("${") && !k.contains("%{")),
+            Expression::Literal(Value::List(_)) => true,
+            e => self.local(e, |s, x| s.keys_known(x)).unwrap_or(false),
+        }
+    }
+
     /// The marks of map-valued `e` by key, when the configuration shows its keys.
     fn entries(&mut self, e: &Expression) -> Option<BTreeMap<String, M>> {
         match e {
@@ -744,7 +782,9 @@ impl<'a> Marks<'a> {
             Expression::Template(_) | Expression::BinaryOp { .. } | Expression::UnaryOp { .. } => {
                 true
             }
-            Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
+            Expression::Reference(p)
+                if p.len() == 2 && p[0] == "var" && !self.bound.iter().any(|(n, _)| n == "var") =>
+            {
                 self.vars.get(&p[1]).is_some_and(|v| !v.is_array())
             }
             e => self.local(e, |s, e| s.single(e)).unwrap_or(false),

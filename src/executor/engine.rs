@@ -3215,8 +3215,9 @@ fn kept_marks(
             });
         let marks = schema.entry(base.clone()).or_default();
         for m in kept {
-            if !marks.contains(m) {
-                marks.push(m.clone());
+            let m = format!("{}{m}", super::marks::KEPT_MARK);
+            if !marks.contains(&m) {
+                marks.push(m);
             }
         }
     }
