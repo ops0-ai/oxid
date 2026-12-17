@@ -1043,7 +1043,7 @@
 {"expr": "csvdecode(\"a,b\\n1,2\\r\")", "json": "[{\"a\":\"1\",\"b\":\"2\"}]", "type": ["list", ["object", {"a": "string", "b": "string"}]]},
 {"expr": "csvdecode(\"a\\nx\\ry\\n\")", "json": "[{\"a\":\"x\\ry\"}]", "type": ["list", ["object", {"a": "string"}]]},
 {"expr": "csvdecode(\"\\\"a\\nb\\\",c\\n1,2\\n\")", "json": "[{\"a\\nb\":\"1\",\"c\":\"2\"}]", "type": ["list", ["object", {"a\nb": "string", "c": "string"}]]},
-{"expr": "csvdecode(\" a,b\\n1,2\\n\")", "json": "[{\" a\":\"1\",\"b\":\"2\"}]", "type": ["list", ["object", {"a": "string", "b": "string"}]]},
+{"expr": "csvdecode(\" a,b\\n1,2\\n\")", "json": "[{\" a\":\"1\",\"b\":\"2\"}]", "type": ["list", ["object", {" a": "string", "b": "string"}]]},
 {"expr": "formatdate(\"MMMM\", \"2018-09-02T23:12:01Z\")", "json": "\"September\"", "type": "string"},
 {"expr": "formatdate(\"EEE EEEE\", \"2018-09-02T23:12:01Z\")", "json": "\"Sun Sunday\"", "type": "string"},
 {"expr": "formatdate(\"hh:mm\", \"2018-01-02T23:12:01.999999999999Z\")", "json": "\"23:12\"", "type": "string"},

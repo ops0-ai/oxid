@@ -106,9 +106,13 @@ def parse_type(text):
                 i = expect(i, ",")
             return ["tuple", elems], expect(i, "])")
         if text.startswith("object({", i):
+            # Each key is on its own line, indented four spaces past the line `object({` is on
+            # (a key may start with a space itself).
+            line = text[text.rfind("\n", 0, i) + 1 :]
+            indent = len(line) - len(line.lstrip(" ")) + 4
             i, attrs = i + len("object({"), {}
             while text[ws(i)] != "}":
-                i = j = ws(i)
+                i = j = text.index("\n", i) + 1 + indent
                 # Keys are printed unquoted: the first ": " followed by a type ends the key.
                 # shortcut: a key holding ": <type>" or a newline is misread; none in the corpus.
                 while not (text.startswith(": ", j) and TYPE_START.match(text, j + 2)):
@@ -192,6 +196,10 @@ def self_check():
         {"a b": ["list", "string"], "c": ["object", {}]},
     ]
     assert parse_type("tuple([])") == ["tuple", []]
+    assert parse_type("list(\n    object({\n         a: string,\n    }),\n)") == [
+        "list",
+        ["object", {" a": "string"}],
+    ]
     assert hcl_string("${x}") == '"$${x}"'
 
 
