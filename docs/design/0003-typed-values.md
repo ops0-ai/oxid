@@ -629,11 +629,13 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   without the list's marks; `matchkeys` with an unknown comparison is an empty list). Two
   refinements that make a value known are followed, since the corpus shows them: `sort` of a
   known list holding unknowns is a list of that many unknown strings, and `setproduct` whose
-  arguments' length bounds multiply to 0 is a known empty collection. The primitive functions
+  arguments' length bounds multiply to 0 is a known empty collection (to 1, a known collection
+  of one unknown element). The primitive functions
   keep their bodies behind typed argument helpers; a parameter that allows marks (`file`'s
   path, `base64decode`) gives its marks to the result, as each Go implementation does.
   `format`, `formatlist`'s rows and `yamlencode` still format from oxid's JSON of their
-  (wholly known) arguments, and refuse a number JSON cannot hold as `Unsupported`, as before;
+  (wholly known) arguments, and refuse a number JSON cannot hold, and `-0` (which they would
+  print as `0`), as `Unsupported`;
   `yamldecode` reads its result with the JSON's implied type (go-cty-yaml's). What those
   bodies build as JSON is read as cty reads JSON text (`json_value`), so a result equal to the
   unknown sentinel is a string, not an unknown. `jsondecode` is `cty::json::implied_type` then
@@ -939,6 +941,9 @@ provider boundary marks what comes back (2).
 - `tests/functions_test.rs` compares values (`same`, `:21-38`), and from step 4 types and
   sensitivity from values (`marked_paths()` instead of `Marks::expr_paths`, `:57-58`). Unknown
   cases compare the type of the unknown.
+  As built in step 4 (5.6): values are compared by their cty text with every digit (`same` is
+  gone), and marks by `sensitive_paths`, which walks the value as the generator does; the
+  corpus has 1914 cases.
 - The 1510 cases keep their values at every step: the adapter (step 3) runs today's
   implementations on the same JSON they get today, so only cases where types change the result
   move, and they move to OpenTofu's recorded value. A case that moves away from it blocks the
