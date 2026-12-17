@@ -825,16 +825,16 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
   `ignore_changes` paths; postconditions failing at apply; `module_calls` and `provider_config`.
   Not compared (the session's hook refuses destroy commands): `tofu destroy` against `oxid
   destroy`; oxid's destroys run in the tests only.
-- **Bench** (`bench/run.sh`, oxid only, release builds of main at 64a7ba6 and of T6, runs
-  interleaved, destroy left out by the session's policy); seconds, N=1000 the median of three,
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at 64a7ba6 and of T6 after both
+  reviews, runs interleaved, destroy left out by the session's policy); seconds, N=1000 the median of three,
   N=5000 once, main / T6:
 
   | step | N=1000 | N=5000 |
   | --- | --- | --- |
-  | init (providers cached) | 0.10 / 0.10 | 0.89 / 0.90 |
-  | first apply | 1.03 / 0.94 | 3.72 / 3.89 |
-  | no-op plan (refresh on) | 0.39 / 0.38 | 1.78 / 1.80 |
-  | no-op plan (refresh off) | 0.29 / 0.28 | 1.27 / 1.29 |
+  | init (providers cached) | 0.10 / 0.12 | 0.89 / 0.86 |
+  | first apply | 1.05 / 0.98 | 3.80 / 3.87 |
+  | no-op plan (refresh on) | 0.38 / 0.37 | 1.75 / 1.77 |
+  | no-op plan (refresh off) | 0.27 / 0.27 | 1.26 / 1.28 |
 
   `tests/e2e/provider_matrix.sh` with the local cases (random, noblock, indexed, null, time,
   tls, local, external, archive, shell): all pass, the destroy step skipped (`E2E_SKIP_DESTROY`).
