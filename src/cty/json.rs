@@ -139,7 +139,12 @@ impl Reader<'_> {
 
     fn value(&mut self, depth: usize) -> Result<Tok> {
         if depth > self.max_depth {
-            bail!("JSON nested deeper than {} levels", self.max_depth);
+            // Go has no such limit: a feature oxid lacks, which `try` must not hide.
+            return Err(Unsupported(format!(
+                "JSON nested deeper than {} levels is not supported",
+                self.max_depth
+            ))
+            .into());
         }
         self.ws();
         Ok(match self.peek() {

@@ -166,10 +166,13 @@ variable "s" {
     assert_eq!(vars["s"].marks(), Marks::SENSITIVE);
     let ctx = EvalContext::for_workspace(&w, vars, Arc::default());
     let ev = |src: &str| eval_in(&ctx, src).unwrap();
-    // Path-precise in a tuple; the adapter marks a function's result whole.
+    // Path-precise in a tuple, and through a function that keeps its elements' marks.
     let t = ev(r#"["pub", var.s]"#);
     assert!(t.marks().is_empty() && t.has_marks());
     assert_eq!(ev(r#"["pub", var.s][0]"#).marks(), Marks::NONE);
+    let t = ev(r#"concat(["pub"], [var.s])"#);
+    assert!(t.marks().is_empty() && t.has_marks());
+    assert_eq!(ev(r#"concat(["pub"], [var.s])[0]"#).marks(), Marks::NONE);
     assert_eq!(ev("upper(var.s)").marks(), Marks::SENSITIVE);
     assert_eq!(ev(r#"sensitive("x")"#).marks(), Marks::SENSITIVE);
     assert_eq!(ev("nonsensitive(var.s)").marks(), Marks::NONE);
@@ -330,7 +333,11 @@ fn nesting_limit_is_safe_under_the_evaluator() {
                 to_json(&v).unwrap();
             }
             let too_deep = format!("jsondecode({:?})", nested(101));
-            assert!(eval_in(&ctx, &too_deep).is_err());
+            let e = eval_in(&ctx, &too_deep).unwrap_err();
+            assert!(
+                e.downcast_ref::<oxid::cty::Unsupported>().is_some(),
+                "{e:#}"
+            );
         })
         .unwrap()
         .join()
