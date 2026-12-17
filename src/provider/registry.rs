@@ -703,6 +703,45 @@ pub fn package_h1(dir: &Path) -> Result<String> {
     h1_of_files(files)
 }
 
+/// Oxid's `h1:` hash of a whole directory tree (an installed module package): as
+/// [`package_h1`] (Go's `dirhash.HashDir` for a tree of regular files) over every file below
+/// `dir` by its `/`-separated relative path. A symlink is hashed as its target path, under its
+/// name plus a NUL (which no file name holds), since `dirhash` has no symlinks. Anything else
+/// fails.
+pub fn tree_h1(dir: &Path) -> Result<String> {
+    fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, String)>) -> Result<()> {
+        for entry in
+            std::fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))?
+        {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|n| anyhow::anyhow!("non-UTF-8 file name {:?} in {}", n, dir.display()))?;
+            let rel = format!("{prefix}{name}");
+            // file_type() does not follow symlinks.
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                let target = std::fs::read_link(entry.path())?;
+                let target = target
+                    .to_str()
+                    .with_context(|| format!("non-UTF-8 symlink target in {rel}"))?;
+                files.push((format!("{rel}\0"), sha256_hex(target.as_bytes())));
+            } else if kind.is_dir() {
+                walk(&entry.path(), &format!("{rel}/"), files)?;
+            } else if kind.is_file() {
+                files.push((rel, sha256_file(&entry.path())?));
+            } else {
+                bail!("{} is not a regular file", entry.path().display());
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, "", &mut files)?;
+    h1_of_files(files)
+}
+
 fn h1_of_files(mut files: Vec<(String, String)>) -> Result<String> {
     use base64::Engine;
 

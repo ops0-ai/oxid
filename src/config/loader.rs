@@ -69,7 +69,7 @@ fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
         let root = root_dir
             .canonicalize()
             .with_context(|| format!("reading {}", root_dir.display()))?;
-        load_children(&mut workspace, &root_dir, "", &mut vec![root])?;
+        load_children(&mut workspace, &root_dir, "", None, &mut vec![root])?;
     }
     refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
@@ -78,12 +78,13 @@ fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
 }
 
 /// Load the child of every module call in `workspace` (the module at `dir` and
-/// `module_path`), recursively. `stack` holds the canonical directories being loaded, the
-/// root's first, to refuse a cycle.
+/// `module_path`, in the remote package at `package_root` if any), recursively. `stack` holds
+/// the canonical directories being loaded, the root's first, to refuse a cycle.
 fn load_children(
     workspace: &mut WorkspaceConfig,
     dir: &Path,
     module_path: &str,
+    package_root: Option<&Path>,
     stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let root_dir = workspace.root_dir.clone();
@@ -92,8 +93,15 @@ fn load_children(
             "" => format!("module.{}", m.name),
             parent => format!("{parent}.module.{}", m.name),
         };
-        m.dir = module_source::resolve_source(&m.source, m.version.as_deref(), dir, None)
-            .with_context(|| addr.clone())?;
+        // The modules.json key: call names joined by `.`.
+        let key = addr
+            .strip_prefix("module.")
+            .unwrap_or(&addr)
+            .replace(".module.", ".");
+        let (child_dir, child_package) =
+            module_source::resolve_module(&m.source, m.version.as_deref(), dir, package_root, &key)
+                .with_context(|| addr.clone())?;
+        m.dir = child_dir;
         let canonical = m
             .dir
             .canonicalize()
@@ -119,7 +127,7 @@ fn load_children(
         let mut child = crate::hcl::parse_module_dir(&m.dir).with_context(|| addr.clone())?;
         child.root_dir = root_dir.clone();
         stack.push(canonical);
-        load_children(&mut child, &m.dir, &addr, stack)?;
+        load_children(&mut child, &m.dir, &addr, child_package.as_deref(), stack)?;
         stack.pop();
         m.child = Some(Box::new(child));
     }

@@ -103,8 +103,9 @@ struct Cli {
 enum Commands {
     /// Initialize project — download providers, create state database
     Init {
-        /// Select the newest provider versions allowed by the configuration, ignoring the
-        /// versions recorded in .terraform.lock.hcl (`-upgrade` also works)
+        /// Select the newest provider and module versions allowed by the configuration, ignoring
+        /// the versions recorded in .terraform.lock.hcl and modules.lock.json, and fetch git
+        /// refs again (`-upgrade` also works)
         #[arg(long)]
         upgrade: bool,
     },
@@ -479,6 +480,7 @@ async fn main() -> Result<()> {
     let cli =
         <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
+    config::module_install::set_working_dir(&cli.working_dir);
 
     let console_filter = if cli.verbose {
         EnvFilter::new("debug")
@@ -826,6 +828,15 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
         Some(_) => {}
         None => {
             backend.create_workspace(DEFAULT_WORKSPACE).await?;
+        }
+    }
+
+    // Modules first: they add provider requirements (design 0002, 4.7).
+    if loader::detect_mode(config_path) == loader::ConfigMode::Hcl {
+        if let Err(e) = config::module_install::install(config_path, upgrade).await {
+            // While configurations with modules are refused, that refusal comes first.
+            loader::load_workspace(config_path)?;
+            return Err(e);
         }
     }
 

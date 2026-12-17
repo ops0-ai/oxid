@@ -702,6 +702,53 @@ neither appears in the target modules; `gcs::` needs a new SDK; `s3::` would tie
 the `s3-backend` feature (on by default, but optional). The error names the alternatives: a registry, git, or a
 pre-signed https archive URL.
 
+As built in T8 (where the design was unclear or wrong against the code, the safer reading):
+
+- **Interfaces.** `resolve_source` stays the local-path resolver T2 tests; the loader calls a new
+  `resolve_module(source, version, caller_dir, package_root, key) -> (dir, package_root)`, which
+  resolves local paths through it and remote ones through `module_install::installed_dir`
+  (`modules.json` record for that key, source and version; pin in `modules.lock.json`; tree hash).
+  `module_install::install(root, upgrade)` takes no working directory: `modules.lock.json` is
+  found through `module_install::set_working_dir`, which `main` calls once with `-w` (`.oxid` when
+  unset, for library callers). `RegistryClient::fetch` is not reused: module downloads need the
+  256 MiB cap, https-only redirects and errors without the URL's query, so the installer has its
+  own client. The recursive hash is `registry::tree_h1` (Go's `dirhash` for regular files; a
+  symlink is hashed as its target under its name plus a NUL).
+- **Pins.** Each lock entry has `source`, `version`, `location` (the package actually fetched,
+  after any `X-Terraform-Get`), `commit` or `sha256`, `subdir` and `h1`. A pinned module whose tree
+  is intact is not fetched; one re-fetched without `-upgrade` fetches the pinned commit and must
+  match location, commit or SHA-256, and tree hash, or init stops naming `-upgrade`. A directory
+  another tool installed is never adopted: without an Oxid pin it is fetched and replaced.
+- **Credentials.** Registry tokens go only to registry API calls (discovery, versions, download
+  location) on the host they are for, never to downloads, even on that host. Downloads (archives
+  and `X-Terraform-Get` requests) use `~/.netrc` or `$NETRC`, as OpenTofu's go-getter does (not in
+  the design). Credentials written in a source URL are refused rather than redacted; messages drop
+  query strings other than `ref`, `depth` and `archive` (pre-signed URLs).
+- **git.** `GIT_ALLOW_PROTOCOL=https:ssh` is set besides the `-c protocol.*` settings, because
+  that variable overrides them; hooks are off (`core.hooksPath=/dev/null`); `origin` is added
+  before fetching so relative submodule URLs resolve as in a clone. Query parameters other than
+  `ref`, `depth` and `sshkey` (refused) are refused; `depth` is accepted and Oxid fetches with
+  depth 1 anyway. `.git` entries are removed everywhere, archives included.
+- **Also refused:** `oci::`, subdirectory globs (`//*`), `checksum=` types other than sha256 and on
+  non-archive URLs, and module names that are not identifiers (by the installer; the parser does
+  not check them yet, which OpenTofu does at parse: left for T2's code).
+- **Test switch.** Debug builds with `OXID_TEST_FAULT=allow-local:modules` accept `http://`
+  registries, archives and `X-Terraform-Get`, and `git::file://` for the top-level fetch (never
+  for submodules), so `tests/module_install_test.rs` runs against a local server and repositories.
+- **Compared with `tofu get`** (OpenTofu 1.11.5) on vpc 6.9.0, security-group `//modules/http-80`
+  6.0.0 (local `../..` inside it), eks 21.30.2 (kms nested), the Azure vnet 0.23.0
+  (avm-utl-interfaces nested twice), google network 18.4.0, s3-bucket 5.18.0, iam `//modules/iam-role`,
+  a `github.com/...//subdir?ref=` source, `git::https://` sources and nested local modules:
+  `modules.json` is byte-identical, and the trees are identical apart from `.git` (removed by
+  Oxid) and dot-files OpenTofu leaves out when it copies an earlier install of the same package in
+  one run (`copy.CopyDir` skips them; Oxid fetches each key).
+- **Left:** cloudposse/label/null 0.25.0's `main.tf` does not parse in hcl-rs (a conditional
+  spanning lines in a `for` expression), and the installer parses each child to find its calls, so
+  init stops there (parser, T2's code). Registry versions are written as the registry lists them,
+  where go-version would normalize `1.0` to `1.0.0`. The tree is hashed before the loader parses
+  it, so a local process writing to `.terraform/modules` between the two is not detected (it can
+  write the configuration anyway).
+
 ### 4.8 Dynamically typed attributes (T9)
 
 cty's msgpack form of a `DynamicPseudoType` value is a two-element array of the JSON type and the
