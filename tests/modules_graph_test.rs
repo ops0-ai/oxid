@@ -1051,3 +1051,41 @@ fn test_a_chain_of_expansions_builds_in_bounded_time() {
         started.elapsed()
     );
 }
+
+/// cloudposse/terraform-null-label 0.25.0 (the vendored fixture, pure computation): resources
+/// expand by its outputs, through two calls chained by `context`.
+#[test]
+fn test_expansion_over_the_cloudposse_label_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = std::process::Command::new("cp")
+        .args(["-R", "tests/fixtures/modules/eval/cloudposse-label/."])
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(copy.success());
+    let mut main = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
+    main.push_str(
+        r#"
+resource "null_resource" "tag" { for_each = module.label.tags }
+resource "null_resource" "attr" { count = length(module.child.attributes) }
+"#,
+    );
+    std::fs::write(dir.path().join("main.tf"), main).unwrap();
+    let ws = load_tree(dir.path()).unwrap();
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert!(
+        g.nodes.contains_key("null_resource.tag[\"Team\"]"),
+        "{:?}",
+        addresses(&g)
+    );
+    assert!(
+        g.nodes.contains_key("null_resource.tag[\"Name\"]"),
+        "{:?}",
+        addresses(&g)
+    );
+    assert!(
+        g.nodes.contains_key("null_resource.attr[0]"),
+        "{:?}",
+        addresses(&g)
+    );
+}

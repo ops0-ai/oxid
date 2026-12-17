@@ -591,10 +591,10 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   instance scopes (key `None`) and checks call arguments, `count` and `for_each`.
   `ConfigScope::multi_instance` and `EvalScope::with_graph` include data sources, and
   `with_graph` records only the nodes of the scope's own module, by relative address.
-- **Bench** (`bench/run.sh`, oxid only, destroy left out by the session's policy): N=1000,
-  medians of three, main then T5: first apply 0.98 s / 0.98 s, no-op plan 0.37 s / 0.37 s
-  (refresh on), 0.27 s / 0.28 s (off); N=5000 once: 3.75 s / 3.76 s, 1.80 s / 1.74 s,
-  1.35 s / 1.31 s.
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at 06486b9 and of T5; destroy
+  left out by the session's policy): N=1000, medians of three, main then T5: first apply
+  1.01 s / 0.95 s, no-op plan 0.38 s / 0.40 s (refresh on), 0.28 s / 0.28 s (off); N=5000 once:
+  3.97 s / 3.92 s, 1.74 s / 1.81 s, 1.32 s / 1.31 s.
 - **Also changed** (found by review): `add_orphans` takes a row's base address from
   `Address::parse` (it gave `module.a` for `module.a[0].x.y[1]`), and `drift` expands a
   `for_each` with known keys and unknown values by its keys; `oxid validate` no longer warns
