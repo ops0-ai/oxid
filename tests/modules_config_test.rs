@@ -616,8 +616,8 @@ resource "a_b" "x" {
         assert_eq!(lc.replace_triggered_by[0], reference("a_b.y"));
         assert!(matches!(&lc.replace_triggered_by[1], Expression::Reference(p) if p.len() == 4));
         assert_eq!(lc.preconditions[0].condition, reference("var.ok"));
-        assert_eq!(lc.preconditions[0].error_message, "not ok");
-        assert_eq!(lc.postconditions[0].error_message, "no id");
+        assert_eq!(lc.preconditions[0].error_message, str_lit("not ok"));
+        assert_eq!(lc.postconditions[0].error_message, str_lit("no id"));
     }
     // A legacy `a.0.b` index is written as `a[0].b`.
     let ws = hcl("resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a.0.b]\n  }\n}")
@@ -797,18 +797,6 @@ terraform {
 #[test]
 fn test_new_constructs_are_refused_at_load() {
     let cases = [
-        (
-            "resource \"a_b\" \"x\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}",
-            "a_b.x: dynamic blocks are not supported yet",
-        ),
-        (
-            "locals {\n  t = \"%{ if true }a%{ endif }\"\n}",
-            "local.t: template directives",
-        ),
-        (
-            "output \"o\" {\n  value = concat([]...)\n}",
-            "output.o: argument expansion (`...`) in concat()",
-        ),
         ("moved {\n  from = a_b.x\n  to = a_b.y\n}", "`moved` blocks are not supported yet"),
         ("removed {\n  from = a_b.x\n}", "`removed` blocks are not supported yet"),
         (
@@ -827,20 +815,6 @@ fn test_new_constructs_are_refused_at_load() {
             "resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a[0].b]\n  }\n}",
             "only top-level attribute names are supported yet, got `a[0].b`",
         ),
-        // Map keys are templates parsed at evaluation; refused at load all the same.
-        (
-            "locals {\n  a = try({ \"%{ if true }a%{ endif }\" = 1 }, {})\n}",
-            "local.a: template directives",
-        ),
-        (
-            "locals {\n  b = can({ (concat([\"k\"]...)[0]) = 1 })\n}",
-            "local.b: argument expansion",
-        ),
-        // So are reference indexes, kept as text too.
-        (
-            "locals {\n  m = {}\n  c = try(local.m[concat([\"k\"]...)[0]], 1)\n}",
-            "local.c: argument expansion",
-        ),
     ];
     for (src, want) in cases {
         hcl(src).unwrap();
@@ -848,23 +822,6 @@ fn test_new_constructs_are_refused_at_load() {
         let e = err_of(load_workspace(dir.path()));
         assert!(e.contains(want), "{src}\n{e}");
     }
-    // A directive arriving through a .tfvars value.
-    let dir = dir_with(&[
-        ("main.tf", "variable \"v\" {}\n"),
-        ("terraform.tfvars", "v = \"%{ if true }x%{ endif }\"\n"),
-    ]);
-    let e = err_of(load_workspace(dir.path()));
-    assert!(e.contains("var.v: template directives"), "{e}");
-    // A dynamic block nested in a static nested block.
-    let dir = dir_with(&[(
-        "main.tf",
-        "resource \"a_b\" \"x\" {\n  outer {\n    dynamic \"d\" {\n      for_each = []\n      content {}\n    }\n  }\n}",
-    )]);
-    let e = err_of(load_workspace(dir.path()));
-    assert!(
-        e.contains("a_b.x: dynamic blocks are not supported yet"),
-        "{e}"
-    );
 
     // Top-level `ignore_changes` names still load.
     let dir = dir_with(&[(
@@ -877,44 +834,74 @@ fn test_new_constructs_are_refused_at_load() {
     let dir = dir_with(&[
         ("main.tf", "module \"a\" {\n  source = \"./a\"\n}\n"),
         ("a/main.tf", "module \"b\" {\n  source = \"./b\"\n}\n"),
-        ("a/b/main.tf", "resource \"a_b\" \"x\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}"),
+        ("a/b/main.tf", "moved {\n  from = a_b.x\n  to = a_b.y\n}"),
     ]);
     let e = err_of(load_tree(dir.path()));
     assert!(
-        e.contains("module.a.module.b: a_b.x: dynamic blocks are not supported yet"),
+        e.contains("module.a.module.b: `moved` blocks are not supported yet"),
         "{e}"
     );
+}
 
-    // Every place an expression can be: provider blocks, variables, outputs, module calls.
-    for (files, want) in [
-        (
-            vec![("main.tf", "provider \"p\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}")],
-            "provider.p: dynamic blocks",
-        ),
-        (
-            vec![("main.tf", "variable \"v\" {\n  default = max([1]...)\n}")],
-            "var.v: argument expansion",
-        ),
-        (
-            vec![("main.tf", "variable \"v\" {\n  validation {\n    condition = max([1]...) > 0\n  }\n}")],
-            "var.v: argument expansion",
-        ),
-        (
-            vec![("main.tf", "output \"o\" {\n  value = 1\n  precondition {\n    condition = \"%{ if true }x%{ endif }\" == \"x\"\n  }\n}")],
-            "output.o: template directives",
-        ),
+/// T4 evaluates `dynamic` blocks, template directives and argument expansion, so they load
+/// wherever an expression can be (they were refused until then).
+#[test]
+fn test_dynamic_directives_and_expansion_load() {
+    for (files, _) in [
+        (vec![("main.tf", "resource \"a_b\" \"x\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}")], ""),
+        (vec![("main.tf", "locals {\n  t = \"%{ if true }a%{ endif }\"\n}")], ""),
+        (vec![("main.tf", "output \"o\" {\n  value = concat([]...)\n}")], ""),
+        (vec![("main.tf", "provider \"p\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}")], ""),
+        (vec![("main.tf", "variable \"v\" {}\n"), ("terraform.tfvars", "v = \"%{ if true }x%{ endif }\"\n")], ""),
         (
             vec![
                 ("main.tf", "module \"a\" {\n  source = \"./a\"\n  x = max([1]...)\n}\n"),
-                ("a/main.tf", "variable \"x\" {}\n"),
+                ("a/main.tf", "variable \"x\" {}\nresource \"a_b\" \"x\" {\n  dynamic \"d\" {\n    for_each = []\n    content {}\n  }\n}"),
             ],
-            "module.a: argument expansion",
+            "",
         ),
     ] {
         let dir = dir_with(&files);
-        let e = err_of(load_tree(dir.path()));
-        assert!(e.contains(want), "{files:?}\n{e}");
+        load_tree(dir.path()).unwrap_or_else(|e| panic!("{files:?}: {e:#}"));
     }
+}
+
+/// A call's arguments are checked against the child's variables at load, as `tofu validate`
+/// does (OpenTofu 1.11.5's messages).
+#[test]
+fn test_module_arguments_are_checked_at_load() {
+    let dir = dir_with(&[
+        (
+            "main.tf",
+            "module \"x\" {\n  source = \"./m\"\n  a = 1\n}\n",
+        ),
+        (
+            "m/main.tf",
+            "variable \"a\" {}\nvariable \"nn\" {\n  nullable = false\n}\n",
+        ),
+    ]);
+    let e = err_of(load_tree(dir.path()));
+    assert!(
+        e.contains("module.x: Missing required argument: The argument \"nn\" is required, but no definition was found."),
+        "{e}"
+    );
+    let dir = dir_with(&[
+        (
+            "main.tf",
+            "module \"x\" {\n  source = \"./m\"\n  a = 1\n  zz = 1\n}\n",
+        ),
+        (
+            "m/main.tf",
+            "variable \"a\" {}\nvariable \"b\" {\n  default = null\n}\n",
+        ),
+    ]);
+    let e = err_of(load_tree(dir.path()));
+    assert!(
+        e.contains(
+            "module.x: Unsupported argument: An argument named \"zz\" is not expected here."
+        ),
+        "{e}"
+    );
 }
 
 #[test]

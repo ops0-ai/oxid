@@ -79,19 +79,14 @@ fn unsupported_top_level_blocks_error() {
 
 #[test]
 fn dynamic_blocks_and_provisioners_error() {
+    // `dynamic` blocks load and evaluate since T4 (modules_eval_test.rs); provisioners do not.
     let src = r#"resource "aws_sg" "x" {
   dynamic "ingress" {
     for_each = [1]
     content { from_port = ingress.value }
   }
 }"#;
-    parse(src).unwrap();
-    let e = err_of(load(src));
-    assert!(
-        e.contains("aws_sg.x: dynamic blocks are not supported yet"),
-        "{}",
-        e
-    );
+    load(src).unwrap();
 
     let e = err_of(parse(
         r#"resource "null_resource" "x" {
@@ -550,7 +545,7 @@ resource "a_b" "x" {
     let attrs = &ws.resources[0].attributes;
     for (attr, want) in [
         ("gz", "base64gzip"),
-        ("mod", "`module.*` references are not supported yet"),
+        ("mod", "Reference to undeclared module"),
         ("cnt", "count.index is only valid"),
         ("slf", "`self.*` references are not supported yet"),
         ("tf", "`terraform` has only the attribute `workspace`"),
@@ -976,21 +971,30 @@ resource "c_d" "z" {}"#,
 }
 
 #[test]
-fn tf_json_dynamic_is_rejected() {
+fn tf_json_dynamic_loads() {
     let src = r#"{"resource": {"a_b": {"x": {"dynamic": {"ingress": {"for_each": [], "content": {}}}}}}}"#;
-    oxid::hcl::json_parser::parse_tf_json(src, Path::new("t.tf.json")).unwrap();
-    let e = err_of(load_file("main.tf.json", src));
-    assert!(e.contains("dynamic blocks are not supported yet"), "{}", e);
+    let ws = load_file("main.tf.json", src).unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["ingress"], json!([]));
 }
 
-/// Parsed syntax that evaluation does not run yet fails when evaluated (an expression read at
-/// run time, such as a map key, never passes the load-time refusals).
+/// The syntax T2 parsed and T4 evaluates, also where it is parsed only at evaluation (map keys,
+/// reference indexes); values from `tofu console` (OpenTofu 1.11.5): `concat(["k"]...)` is
+/// `concat("k")`, an error `try` and `can` catch.
 #[test]
-fn new_syntax_is_refused_when_evaluated() {
+fn new_syntax_evaluates() {
     let ws = parse(
-        r#"resource "a_b" "x" {
-  t = "%{ for x in [1] }${x}%{ endfor }"
-  e = concat([[1]]...)
+        r#"locals {
+  m = { k = "v", a = "v" }
+}
+resource "a_b" "x" {
+  t  = "%{ for x in [1] }${x}%{ endfor }"
+  e  = concat([[1]]...)
+  kt = try({ "%{ if true }a%{ endif }" = 1 }, {})
+  ke = can({ (concat(["k"]...)[0]) = 1 })
+  ie = try(local.m[concat(["k"]...)[0]], "swallowed")
+  it = can(local.m["%{ if true }a%{ endif }"])
+  ik = try({ (local.m[concat(["k"]...)[0]]) = 1 }, "swallowed")
   dynamic "d" {
     for_each = [1]
     content {}
@@ -998,41 +1002,15 @@ fn new_syntax_is_refused_when_evaluated() {
 }"#,
     )
     .unwrap();
-    let c = ctx(&ws, &[]);
-    // In a map key they are parsed at evaluation only: `try`/`can` must not take the refusal
-    // for an ordinary failure (OpenTofu gives `{a = 1}` and `true`).
-    let keys = parse(
-        r#"locals {
-  m = { k = "v", a = "v" }
-}
-resource "a_b" "x" {
-  t  = try({ "%{ if true }a%{ endif }" = 1 }, {})
-  e  = can({ (concat(["k"]...)[0]) = 1 })
-  ie = try(local.m[concat(["k"]...)[0]], "swallowed")
-  it = can(local.m["%{ if true }a%{ endif }"])
-  ik = try({ (local.m[concat(["k"]...)[0]]) = 1 }, "swallowed")
-}"#,
-    )
-    .unwrap();
-    let kc = ctx(&keys, &[]);
-    for (attr, want) in [
-        ("t", "template directives"),
-        ("e", "argument expansion (`...`) in concat()"),
-        ("ie", "argument expansion (`...`) in concat()"),
-        ("it", "template directives"),
-        ("ik", "argument expansion (`...`) in concat()"),
-    ] {
-        let e = err_of(eval_expression(&keys.resources[0].attributes[attr], &kc));
-        assert!(e.contains(want), "map key {attr}: {e}");
-    }
-    for (attr, want) in [
-        ("t", "template directives"),
-        ("e", "argument expansion (`...`) in concat()"),
-        ("d", "dynamic blocks are not supported yet"),
-    ] {
-        let e = err_of(eval_expression(&ws.resources[0].attributes[attr], &c));
-        assert!(e.contains(want), "{attr}: {e}");
-    }
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["t"], json!("1"));
+    assert_eq!(v["e"], json!([1]));
+    assert_eq!(v["kt"], json!({"a": 1}));
+    assert_eq!(v["ke"], json!(false));
+    assert_eq!(v["ie"], json!("swallowed"));
+    assert_eq!(v["it"], json!(true));
+    assert_eq!(v["ik"], json!("swallowed"));
+    assert_eq!(v["d"], json!([{}]));
 }
 
 #[test]

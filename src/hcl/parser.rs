@@ -540,12 +540,12 @@ fn parse_lifecycle_block(block: &hcl::Block) -> Result<LifecycleConfig> {
 fn parse_condition_block(block: &hcl::Block) -> Result<ValidationRule> {
     let kind = block.identifier();
     let mut condition = None;
-    let mut error_message = String::new();
+    let mut error_message = Expression::Literal(Value::String(String::new()));
     for structure in block.body().iter() {
         match structure {
             hcl::Structure::Attribute(attr) => match attr.key() {
                 "condition" => condition = Some(hcl_expr_to_expression(attr.expr())?),
-                "error_message" => error_message = expr_to_string(attr.expr()),
+                "error_message" => error_message = hcl_expr_to_expression(attr.expr())?,
                 other => bail!("unknown {kind} argument `{other}`"),
             },
             hcl::Structure::Block(inner) => {
@@ -689,14 +689,14 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                     );
                 }
                 let mut condition = Expression::Literal(Value::Bool(true));
-                let mut error_message = String::new();
+                let mut error_message = Expression::Literal(Value::String(String::new()));
 
                 for s in inner_block.body().iter() {
                     if let hcl::Structure::Attribute(a) = s {
                         let k: &str = &a.key;
                         match k {
                             "condition" => condition = hcl_expr_to_expression(&a.expr)?,
-                            "error_message" => error_message = expr_to_string(&a.expr),
+                            "error_message" => error_message = hcl_expr_to_expression(&a.expr)?,
                             other => {
                                 bail!("variable \"{name}\": unknown validation argument `{other}`")
                             }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::config::module_source;
-use crate::config::types::{Expression, TemplatePart, Value, WorkspaceConfig};
+use crate::config::types::{ModuleRef, Value, WorkspaceConfig};
 
 /// Detection result for config format.
 #[derive(Debug, PartialEq)]
@@ -125,11 +125,36 @@ fn load_children(
             anyhow::bail!("{addr}: module calls nest deeper than {MAX_MODULE_DEPTH}");
         }
         let mut child = crate::hcl::parse_module_dir(&m.dir).with_context(|| addr.clone())?;
+        check_arguments(m, &child).with_context(|| addr.clone())?;
         child.root_dir = root_dir.clone();
         stack.push(canonical);
         load_children(&mut child, &m.dir, &addr, child_package.as_deref(), stack)?;
         stack.pop();
         m.child = Some(Box::new(child));
+    }
+    Ok(())
+}
+
+/// The arguments of the call `m` against the variables of its module `child`, as OpenTofu checks
+/// them before evaluating: a variable without a default needs an argument, and every argument
+/// needs a variable.
+fn check_arguments(m: &ModuleRef, child: &WorkspaceConfig) -> Result<()> {
+    let declared = |name: &str| child.variables.iter().any(|v| v.name == name);
+    if let Some(v) = child
+        .variables
+        .iter()
+        .find(|v| v.default.is_none() && !m.variables.contains_key(&v.name))
+    {
+        anyhow::bail!(
+            "Missing required argument: The argument \"{}\" is required, but no definition was \
+             found.",
+            v.name
+        );
+    }
+    let mut args: Vec<&String> = m.variables.keys().collect();
+    args.sort();
+    if let Some(a) = args.into_iter().find(|a| !declared(a)) {
+        anyhow::bail!("Unsupported argument: An argument named \"{a}\" is not expected here.");
     }
     Ok(())
 }
@@ -147,7 +172,6 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
     if !workspace.removed.is_empty() {
         anyhow::bail!("{at}`removed` blocks are not supported yet");
     }
-    let mut exprs: Vec<(String, &Expression)> = Vec::new();
     for (r, data) in workspace
         .resources
         .iter()
@@ -169,55 +193,6 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
                 "{at}{addr}: lifecycle.ignore_changes: only top-level attribute names are supported yet, got `{p}`"
             );
         }
-        let attrs = r
-            .count
-            .iter()
-            .chain(&r.for_each)
-            .chain(r.attributes.values());
-        exprs.extend(attrs.map(|e| (addr.clone(), e)));
-    }
-    for p in &workspace.providers {
-        exprs.extend(
-            p.config
-                .values()
-                .map(|e| (format!("provider.{}", p.name), e)),
-        );
-    }
-    for v in &workspace.variables {
-        let rules = v.validation.iter().map(|r| &r.condition);
-        exprs.extend(
-            v.default
-                .iter()
-                .chain(rules)
-                .map(|e| (format!("var.{}", v.name), e)),
-        );
-    }
-    for o in &workspace.outputs {
-        let rules = o.preconditions.iter().map(|r| &r.condition);
-        exprs.extend(
-            std::iter::once(&o.value)
-                .chain(rules)
-                .map(|e| (format!("output.{}", o.name), e)),
-        );
-    }
-    exprs.extend(
-        workspace
-            .locals
-            .iter()
-            .map(|(n, e)| (format!("local.{n}"), e)),
-    );
-    for m in &workspace.modules {
-        let args = m
-            .count
-            .iter()
-            .chain(&m.for_each)
-            .chain(m.variables.values());
-        exprs.extend(args.map(|e| (format!("module.{}", m.name), e)));
-    }
-    for (place, expr) in exprs {
-        if let Some(why) = refused(expr)? {
-            anyhow::bail!("{at}{place}: {why}");
-        }
     }
     for m in &workspace.modules {
         if let Some(child) = &m.child {
@@ -229,59 +204,6 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
         }
     }
     Ok(())
-}
-
-/// Why `expr`, or an expression nested in it, cannot run yet. Map keys written as templates
-/// (`{ "%{ if c }k%{ endif }" = 1 }`, `{ (f(l...)) = 1 }`) and reference indexes
-/// (`local.m[f(l...)]`) are kept as text and parsed at evaluation, so they are parsed here to be
-/// checked too.
-fn refused(expr: &Expression) -> Result<Option<String>> {
-    let mut why = None;
-    let mut keys = Vec::new();
-    let mut indexes = Vec::new();
-    expr.walk(&mut |e| {
-        why = why.take().or(match e {
-            Expression::DynamicBlocks { .. } => {
-                Some("dynamic blocks are not supported yet".to_string())
-            }
-            Expression::Template(parts)
-                if parts
-                    .iter()
-                    .any(|p| matches!(p, TemplatePart::If { .. } | TemplatePart::For { .. })) =>
-            {
-                Some("template directives (%{if} / %{for}) are not supported yet".to_string())
-            }
-            Expression::FunctionCall {
-                name,
-                expand_last: true,
-                ..
-            } => Some(format!(
-                "argument expansion (`...`) in {name}() is not supported yet"
-            )),
-            Expression::Literal(v) => {
-                template_keys(v, &mut keys);
-                None
-            }
-            Expression::Reference(parts) => {
-                indexes.extend(crate::config::types::reference_indexes(parts).map(String::from));
-                None
-            }
-            _ => None,
-        })
-    });
-    for key in keys {
-        if why.is_some() {
-            break;
-        }
-        why = refused(&crate::hcl::parser::parse_template(&key)?)?;
-    }
-    for index in indexes {
-        if why.is_some() {
-            break;
-        }
-        why = refused(&crate::hcl::parser::parse_expression_str(&index)?)?;
-    }
-    Ok(why)
 }
 
 /// The map keys in `v` (not inside nested expressions, which `walk` reaches) that are templates.

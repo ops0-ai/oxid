@@ -37,21 +37,145 @@ pub fn is_uncatchable(e: &anyhow::Error) -> bool {
 }
 
 use crate::config::types::{
-    BinOp, Expression, ResourceIndex, TemplatePart, UnaryOp, Value as Lit, WorkspaceConfig,
+    BinOp, Expression, OutputConfig, ResourceIndex, TemplatePart, UnaryOp, Value as Lit,
+    VariableConfig, WorkspaceConfig,
 };
 pub use crate::cty::number::number_string;
 use crate::cty::{convert, Marks, Number, Path, Step, Type, Value};
 
-/// Names declared in the configuration. Used to tell "declared but not known yet"
-/// (unknown) apart from "does not exist" (error).
+// ─── Scopes ─────────────────────────────────────────────────────────────────
+
+/// What evaluation needs of one module's configuration, shared by every instance of the module
+/// (design 0002, 4.2): the names it declares, used to tell "declared but not known yet"
+/// (unknown) apart from "does not exist" (error), and its variables, outputs and calls.
 #[derive(Debug, Default)]
-pub struct EvalScope {
-    pub variables: HashSet<String>,
+pub struct ConfigScope {
+    /// The module path without instance keys: `""` at the root, `module.a.module.b`.
+    pub path: String,
+    /// The name of the call that makes this module (empty at the root).
+    pub name: String,
+    /// `path.module`: the root's `root_dir`, a child's `ModuleRef::dir`.
+    pub dir: String,
+    pub variables: HashMap<String, VariableConfig>,
     pub locals: HashMap<String, Expression>,
     /// Resource base addresses, e.g. `aws_vpc.main`.
     pub resources: HashSet<String>,
     /// Data source base addresses, e.g. `data.aws_ami.ubuntu`.
     pub data_sources: HashSet<String>,
+    /// count / for_each resources (base address → is `count`).
+    multi_instance: HashMap<String, bool>,
+    pub outputs: HashMap<String, OutputConfig>,
+    /// The module calls, by name.
+    pub calls: BTreeMap<String, ModuleCall>,
+}
+
+/// A `module` block as its caller evaluates it.
+#[derive(Debug)]
+pub struct ModuleCall {
+    pub count: Option<Expression>,
+    pub for_each: Option<Expression>,
+    /// The arguments: the child's input variables, evaluated in the caller's scope.
+    pub args: HashMap<String, Expression>,
+    /// The child's configuration; `None` when the tree was not loaded (`parse_directory`).
+    pub child: Option<Arc<ConfigScope>>,
+}
+
+impl ConfigScope {
+    fn new(ws: &WorkspaceConfig, path: String, name: String, dir: String) -> Self {
+        let calls = ws
+            .modules
+            .iter()
+            .map(|m| {
+                let child = m.child.as_ref().map(|c| {
+                    let path = match path.as_str() {
+                        "" => format!("module.{}", m.name),
+                        p => format!("{p}.module.{}", m.name),
+                    };
+                    let dir = m.dir.to_string_lossy().into_owned();
+                    Arc::new(ConfigScope::new(c, path, m.name.clone(), dir))
+                });
+                let call = ModuleCall {
+                    count: m.count.clone(),
+                    for_each: m.for_each.clone(),
+                    args: m.variables.clone(),
+                    child,
+                };
+                (m.name.clone(), call)
+            })
+            .collect();
+        Self {
+            path,
+            name,
+            dir,
+            variables: ws
+                .variables
+                .iter()
+                .map(|v| (v.name.clone(), v.clone()))
+                .collect(),
+            locals: ws.locals.clone(),
+            resources: ws
+                .resources
+                .iter()
+                .map(|r| format!("{}.{}", r.resource_type, r.name))
+                .collect(),
+            data_sources: ws
+                .data_sources
+                .iter()
+                .map(|d| format!("data.{}.{}", d.resource_type, d.name))
+                .collect(),
+            multi_instance: ws
+                .resources
+                .iter()
+                .filter(|r| r.count.is_some() || r.for_each.is_some())
+                .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
+                .collect(),
+            outputs: ws
+                .outputs
+                .iter()
+                .map(|o| (o.name.clone(), o.clone()))
+                .collect(),
+            calls,
+        }
+    }
+}
+
+/// One [`ConfigScope`] per module path of a configuration tree.
+pub struct ConfigScopes {
+    pub root: Arc<ConfigScope>,
+    by_path: HashMap<String, Arc<ConfigScope>>,
+}
+
+impl ConfigScopes {
+    pub fn new(root: &WorkspaceConfig) -> Self {
+        let dir = match root.root_dir.as_str() {
+            "" => ".".to_string(),
+            d => d.to_string(),
+        };
+        let root = Arc::new(ConfigScope::new(root, String::new(), String::new(), dir));
+        let mut by_path = HashMap::new();
+        let mut stack = vec![root.clone()];
+        while let Some(c) = stack.pop() {
+            stack.extend(c.calls.values().filter_map(|m| m.child.clone()));
+            by_path.insert(c.path.clone(), c);
+        }
+        Self { root, by_path }
+    }
+
+    /// The scope of the module path `path` (`module.a.module.b`, no instance keys).
+    pub fn get(&self, path: &str) -> Option<&Arc<ConfigScope>> {
+        self.by_path.get(path)
+    }
+}
+
+/// The scope of one module instance: its configuration, its address, and how it was called.
+#[derive(Debug, Default)]
+pub struct EvalScope {
+    pub config: Arc<ConfigScope>,
+    /// The module instance's address: `""` at the root, `module.a[0].module.b`.
+    pub module: String,
+    /// The calling module's scope and this instance's key (`None` at the root): the call's
+    /// arguments are evaluated there, with `count.index` / `each` of this instance.
+    caller: Option<(Arc<EvalScope>, Option<ResourceIndex>)>,
     /// True when built from a workspace: only declared names resolve, even if a
     /// stale state row exists for an undeclared one.
     pub strict: bool,
@@ -59,14 +183,10 @@ pub struct EvalScope {
     /// splats, `length()` and indexing see exactly the configured instances.
     /// Value: (is `count`, keys).
     pub instances: HashMap<String, (bool, Vec<Json>)>,
-    /// count / for_each resources (base address → is `count`).
-    multi_instance: HashMap<String, bool>,
-    /// `path.root` / `path.module` (see `WorkspaceConfig::root_dir`).
+    /// `path.root` (see `WorkspaceConfig::root_dir`).
     pub root_dir: String,
-    /// `terraform.workspace`.
+    /// `terraform.workspace`, the root's in every module.
     pub workspace_name: String,
-    /// Variables declared `sensitive = true`.
-    pub sensitive_vars: HashSet<String>,
     /// See [`EvalScope::with_secrets`].
     pub secrets: Vec<String>,
     /// The type each resource's and data source's state has (its schema's implied type) and
@@ -84,41 +204,60 @@ pub struct StateType {
 }
 
 impl EvalScope {
+    /// The root module's scope (its calls' children included, when the tree is loaded).
     pub fn from_workspace(workspace: &WorkspaceConfig) -> Self {
         Self {
-            variables: workspace.variables.iter().map(|v| v.name.clone()).collect(),
-            locals: workspace.locals.clone(),
-            resources: workspace
-                .resources
-                .iter()
-                .map(|r| format!("{}.{}", r.resource_type, r.name))
-                .collect(),
-            data_sources: workspace
-                .data_sources
-                .iter()
-                .map(|d| format!("data.{}.{}", d.resource_type, d.name))
-                .collect(),
+            config: ConfigScopes::new(workspace).root,
             strict: true,
-            instances: HashMap::new(),
-            multi_instance: workspace
-                .resources
-                .iter()
-                .filter(|r| r.count.is_some() || r.for_each.is_some())
-                .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
-                .collect(),
             root_dir: workspace.root_dir.clone(),
             workspace_name: match workspace.workspace_name.as_str() {
                 "" => "default".to_string(),
                 name => name.to_string(),
             },
-            sensitive_vars: workspace
-                .variables
-                .iter()
-                .filter(|v| v.sensitive)
-                .map(|v| v.name.clone())
-                .collect(),
-            secrets: Vec::new(),
-            types: HashMap::new(),
+            ..Self::default()
+        }
+    }
+
+    /// The scope of an instance of the module `config`, called by `caller` with the instance
+    /// key `key` (`None` for a call without `count` or `for_each`).
+    pub fn instance(
+        config: Arc<ConfigScope>,
+        caller: Arc<EvalScope>,
+        key: Option<ResourceIndex>,
+    ) -> Self {
+        let mut module = match caller.module.as_str() {
+            "" => format!("module.{}", config.name),
+            m => format!("{m}.module.{}", config.name),
+        };
+        match &key {
+            Some(ResourceIndex::Count(i)) => module.push_str(&format!("[{i}]")),
+            Some(ResourceIndex::ForEach(k, _)) => module.push_str(&format!("[\"{k}\"]")),
+            None => {}
+        }
+        Self {
+            config,
+            module,
+            strict: true,
+            root_dir: caller.root_dir.clone(),
+            workspace_name: caller.workspace_name.clone(),
+            caller: Some((caller, key)),
+            ..Self::default()
+        }
+    }
+
+    /// `address` (relative to this module) as the state map keys it: with the module's path.
+    fn absolute(&self, address: &str) -> String {
+        match self.module.as_str() {
+            "" => address.to_string(),
+            m => format!("{m}.{address}"),
+        }
+    }
+
+    /// The module as errors name it.
+    fn describe(&self) -> String {
+        match self.module.as_str() {
+            "" => "the root module".to_string(),
+            m => m.to_string(),
         }
     }
 
@@ -175,7 +314,7 @@ impl EvalScope {
     /// Record that the `count` / `for_each` resources `bases` have no instances.
     pub fn with_empty(mut self, bases: &HashSet<String>) -> Self {
         for base in bases {
-            if let Some(&is_count) = self.multi_instance.get(base) {
+            if let Some(&is_count) = self.config.multi_instance.get(base) {
                 self.instances.insert(base.clone(), (is_count, Vec::new()));
             }
         }
@@ -186,6 +325,7 @@ impl EvalScope {
     pub fn with_graph(mut self, graph: &crate::dag::resource_graph::ResourceGraph) -> Self {
         // From the config, not the graph: `count = 0` has no nodes but is still known
         let multi: Vec<(String, bool)> = self
+            .config
             .multi_instance
             .iter()
             .map(|(k, v)| (k.clone(), *v))
@@ -287,7 +427,8 @@ pub(crate) fn instance_address(base: &str, key: &Json) -> Result<String> {
 /// Evaluation context for resolving expressions.
 #[derive(Clone)]
 pub struct EvalContext {
-    /// Input variable values, converted to their types and marked when sensitive.
+    /// The root module's input variable values, converted to their types and marked when
+    /// sensitive (a child module's come from its call's arguments).
     pub var_values: HashMap<String, Value>,
     /// Resource states keyed by address (e.g. "aws_s3_bucket.public_scripts"), typed and
     /// marked (see [`EvalScope::state_value`]). During plan these are prior/planned states
@@ -302,12 +443,18 @@ pub struct EvalContext {
     pub scope: Arc<EvalScope>,
     /// Variables bound by `for` expressions and splats.
     bindings: HashMap<String, Value>,
-    /// Locals currently being evaluated (cycle detection).
+    /// Locals, module variables and module outputs being evaluated, by address (cycle
+    /// detection).
     local_stack: Vec<String>,
-    /// Locals evaluated in this context (shared by its clones): a local's value does not
-    /// depend on `count`, `each` or `for` variables, and a context lives for one node, whose
-    /// dependencies are complete, so it is evaluated once.
+    /// Locals, and the child module variables and outputs this scope reads, evaluated in this
+    /// context (shared by its clones): none depends on `count`, `each` or `for` variables of
+    /// the context, and a context lives for one node, whose dependencies are complete, so
+    /// each is evaluated once.
     locals: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+    /// The contexts of the module instances this scope calls, by address (shared by clones).
+    children: Arc<std::sync::Mutex<HashMap<String, EvalContext>>>,
+    /// What functions need from the run (phase, plan timestamp).
+    pub fn_env: Arc<super::functions::FnEnv>,
 }
 
 /// The name a splat on an expression binds each element to (see the parser's
@@ -334,6 +481,8 @@ impl EvalContext {
             bindings: HashMap::new(),
             local_stack: Vec::new(),
             locals: Arc::default(),
+            children: Arc::default(),
+            fn_env: Arc::default(),
         }
     }
 
@@ -351,8 +500,10 @@ impl EvalContext {
     /// of the marked parts of every state (but a state's `id`, see `masked_strings`).
     pub fn secrets(&self) -> Vec<String> {
         let mut out = self.scope.secrets.clone();
-        for name in &self.scope.sensitive_vars {
-            if let Some(v) = self.var_values.get(name) {
+        // `var_values` are the root module's; a child's variables carry their marks.
+        let root_vars = self.scope.config.variables.values();
+        for var in root_vars.filter(|v| v.sensitive && self.scope.module.is_empty()) {
+            if let Some(v) = self.var_values.get(&var.name) {
                 value_string_leaves(v, &mut out);
             }
         }
@@ -365,7 +516,29 @@ impl EvalContext {
     pub fn with_scope(mut self, scope: Arc<EvalScope>) -> Self {
         self.scope = scope;
         self.locals = Arc::default();
+        self.children = Arc::default();
         self
+    }
+
+    /// Functions see `env` (the engine's phase and plan timestamp).
+    pub fn with_fn_env(mut self, env: super::functions::FnEnv) -> Self {
+        self.fn_env = Arc::new(env);
+        self
+    }
+
+    /// This context at the level of its module: no `count`, `each` or `for` variables.
+    fn module_level(&self) -> Self {
+        let mut c = self.clone();
+        c.count_index = None;
+        c.each_key = None;
+        c.each_value = None;
+        c.bindings.clear();
+        c
+    }
+
+    /// Whether functions run at apply (a condition not known then is an error).
+    fn at_apply(&self) -> bool {
+        self.fn_env.phase == Some(super::functions::Phase::Apply)
     }
 
     /// Set count.index / each.key / each.value for an expanded resource instance.
@@ -613,17 +786,15 @@ fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
         Expression::Template(parts) => eval_template(parts, ctx),
         Expression::FunctionCall {
             name,
-            expand_last: true,
-            ..
-        } => Err(unsupported(format!(
-            "argument expansion (`...`) in {name}() is not supported yet"
-        ))),
-        Expression::FunctionCall { name, args, .. } => {
-            call_function(name, args, ctx).with_context(|| format!("in call to {}()", name))
-        }
-        Expression::DynamicBlocks { .. } => {
-            Err(unsupported("dynamic blocks are not supported yet".into()))
-        }
+            args,
+            expand_last,
+        } => call_function(name, args, *expand_last, ctx)
+            .with_context(|| format!("in call to {}()", name)),
+        Expression::DynamicBlocks {
+            for_each,
+            iterator,
+            content,
+        } => dynamic_blocks(for_each, iterator, content, ctx),
         Expression::Conditional {
             condition,
             true_val,
@@ -1198,41 +1369,150 @@ fn join_ref(parts: &[String]) -> String {
 }
 
 /// hclsyntax's template: each part converted to a string; an unknown part makes the result an
-/// unknown string; the result carries the parts' marks.
+/// unknown string; the result carries the parts' marks. `%{ if }` is a conditional of two
+/// templates and `%{ for }` a `for` expression whose strings are joined, as hclsyntax parses
+/// them (strip markers were applied when the template was parsed).
 fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Value> {
-    let mut out = String::new();
-    let mut any_unknown = false;
-    let mut marks = Marks::NONE;
+    #[derive(Default)]
+    struct Acc {
+        out: String,
+        unknown: bool,
+        marks: Marks,
+    }
+    impl Acc {
+        fn push(&mut self, v: Value, what: &str) -> Result<()> {
+            let (v, m) = v.unmark();
+            self.marks = self.marks.union(m);
+            if v.is_null() {
+                bail!("Invalid template interpolation value: {what} null. Cannot include a null value in a string template.");
+            }
+            match convert(&v, &Type::String) {
+                Ok(_) if !v.is_known() => self.unknown = true,
+                Ok(Value::String(s)) => self.out.push_str(&s),
+                Ok(_) => unreachable!("a known string"),
+                Err(e) => bail!(
+                    "Invalid template interpolation value: Cannot include the given value in a \
+                     string template: {e}."
+                ),
+            }
+            Ok(())
+        }
+    }
+    let mut acc = Acc::default();
     for part in parts {
         match part {
-            TemplatePart::Literal(s) => out.push_str(s),
+            TemplatePart::Literal(s) => acc.out.push_str(s),
             TemplatePart::Interpolation(expr) => {
-                let (v, m) = eval_expr(expr, ctx)?.unmark();
-                marks = marks.union(m);
-                if v.is_null() {
-                    bail!("cannot include a null value in a string template");
-                }
-                match convert(&v, &Type::String) {
-                    Ok(_) if !v.is_known() => any_unknown = true,
-                    Ok(Value::String(s)) => out.push_str(&s),
-                    _ => bail!(
-                        "cannot include a {} in a string template",
-                        v.ty().friendly_name()
-                    ),
-                }
+                acc.push(eval_expr(expr, ctx)?, "The expression result is")?
             }
-            TemplatePart::If { .. } | TemplatePart::For { .. } => {
-                return Err(unsupported(
-                    "template directives (%{if} / %{for}) are not supported yet".into(),
-                ))
+            TemplatePart::If {
+                condition,
+                then_parts,
+                else_parts,
+            } => {
+                let then = Expression::Template(then_parts.clone());
+                let other = Expression::Template(else_parts.clone());
+                acc.push(
+                    conditional(condition, &then, &other, ctx)?,
+                    "The expression result is",
+                )?
+            }
+            TemplatePart::For {
+                key_var,
+                value_var,
+                collection,
+                body,
+            } => {
+                let each = Expression::Template(body.clone());
+                let joined = for_expr(
+                    ForParts {
+                        collection,
+                        key_var: key_var.as_deref(),
+                        val_var: value_var,
+                        key_expr: None,
+                        value_expr: &each,
+                        condition: None,
+                        grouping: false,
+                    },
+                    ctx,
+                )?;
+                // hclsyntax's `TemplateJoinExpr`
+                let (joined, m) = joined.unmark();
+                acc.marks = acc.marks.union(m);
+                match joined {
+                    Value::Tuple(items) => {
+                        for item in items.iter() {
+                            acc.push(item.clone(), "An iteration result is")?;
+                        }
+                    }
+                    _ => acc.unknown = true,
+                }
             }
         }
     }
-    Ok(match any_unknown {
+    Ok(match acc.unknown {
         true => Value::unknown(Type::String),
-        false => Value::string(&out),
+        false => Value::string(&acc.out),
     }
-    .mark(marks))
+    .mark(acc.marks))
+}
+
+/// hcl's `dynblock`: one block (the `content` body) per element of `for_each`, each evaluated
+/// with `iterator` bound to `{key, value}`; a tuple of the blocks' objects, whose attributes
+/// carry the marks of `for_each` itself. An unknown `for_each` gives an unknown (hcldec makes
+/// the whole block collection unknown).
+fn dynamic_blocks(
+    for_each: &Expression,
+    iterator: &str,
+    content: &Expression,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let (each, marks) = eval_expr(for_each, ctx)?.unmark();
+    let ty = each.ty();
+    if !is_iterable(&ty) && ty != Type::Dynamic {
+        bail!(
+            "Invalid dynamic for_each value: Cannot use a {} value in for_each. An iterable \
+             collection is required.",
+            ty.friendly_name()
+        );
+    }
+    if each.is_null() {
+        bail!("Invalid dynamic for_each value: Cannot use a null value in for_each.");
+    }
+    let items: Vec<(Value, Value)> = match each {
+        Value::List(_, items) | Value::Tuple(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (Value::Number(Number::int(i as i64)), v.clone()))
+            .collect(),
+        Value::Set(_, items) => items.iter().map(|v| (v.clone(), v.clone())).collect(),
+        Value::Map(_, m) | Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| (Value::string(k), v.clone()))
+            .collect(),
+        _ => return Ok(Value::unknown(Type::Dynamic).mark(marks)),
+    };
+    let mut blocks = Vec::with_capacity(items.len());
+    for (key, value) in items {
+        let mut child = ctx.clone();
+        let it = BTreeMap::from([("key".to_string(), key), ("value".to_string(), value)]);
+        child
+            .bindings
+            .insert(iterator.to_string(), Value::object(it));
+        let block = eval_expr(content, &child)?;
+        // dynblock's `exprWrap`: each attribute takes the marks of `for_each`
+        blocks.push(match block.unmark() {
+            (Value::Object(attrs), m) if !marks.is_empty() => Value::object(
+                attrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().mark(marks)))
+                    .collect(),
+            )
+            .mark(m),
+            (v, m) => v.mark(m),
+        });
+    }
+    Ok(Value::tuple(blocks))
 }
 
 /// `s` in Unicode NFC, as cty holds every string.
@@ -1263,11 +1543,15 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         }
     };
     match head {
+        "var" if ctx.scope.caller.is_some() => {
+            let v = module_variable(name()?, ctx)?;
+            traverse(v, &parts[2..], ctx)
+        }
         "var" => {
             let n = name()?;
             if let Some(v) = ctx.var_values.get(n) {
                 traverse(v.clone(), &parts[2..], ctx)
-            } else if ctx.scope.variables.contains(n) {
+            } else if ctx.scope.config.variables.contains_key(n) {
                 // OpenTofu asks for it before evaluating anything: not a `try` fallback.
                 Err(invalid_reference(format!(
                     "variable `{n}` has no value: set a default, a .tfvars entry, or TF_VAR_{n}"
@@ -1281,7 +1565,7 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         }
         "local" => {
             let n = name()?;
-            let Some(expr) = ctx.scope.locals.get(n) else {
+            let Some(expr) = ctx.scope.config.locals.get(n) else {
                 return Err(invalid_reference(format!(
                     "reference to undeclared local value `local.{}`",
                     n
@@ -1319,6 +1603,9 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         }
         "path" => {
             let v = match name()? {
+                "module" if !ctx.scope.config.dir.is_empty() => {
+                    Value::string(&ctx.scope.config.dir)
+                }
                 "module" | "root" => Value::string(match ctx.scope.root_dir.as_str() {
                     "" => ".",
                     dir => dir,
@@ -1342,12 +1629,21 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
             "`{}`: `terraform` has only the attribute `workspace`",
             join_ref(parts)
         ))),
-        // `self` is valid only in provisioners and postconditions, and module outputs are not
-        // evaluated yet: neither may become a `try` fallback.
-        "self" | "module" => Err(unsupported(format!(
-            "`{}.*` references are not supported yet",
-            head
-        ))),
+        // `self` is valid only in provisioners and postconditions: not a `try` fallback.
+        "self" => Err(unsupported(
+            "`self.*` references are not supported yet".to_string(),
+        )),
+        "module" => {
+            let n = name()?;
+            let Some(call) = ctx.scope.config.calls.get(n) else {
+                return Err(invalid_reference(format!(
+                    "Reference to undeclared module: No module call named \"{n}\" is declared \
+                     in {}.",
+                    ctx.scope.describe()
+                )));
+            };
+            resolve_module(n, call, &parts[2..], ctx)
+        }
         "data" => {
             if parts.len() < 3 || parts[1].starts_with('[') || parts[2].starts_with('[') {
                 return Err(invalid_reference(format!(
@@ -1356,53 +1652,411 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
                 )));
             }
             let base = format!("data.{}.{}", parts[1], parts[2]);
-            let declared = ctx.scope.data_sources.contains(&base);
+            let declared = ctx.scope.config.data_sources.contains(&base);
             resolve_resource(&base, &parts[3..], declared, ctx)
         }
         _ => {
             let n = name()
                 .map_err(|_| invalid_reference(format!("unknown name `{}`", join_ref(parts))))?;
             let base = format!("{}.{}", head, n);
-            let declared = ctx.scope.resources.contains(&base);
+            let declared = ctx.scope.config.resources.contains(&base);
             resolve_resource(&base, &parts[2..], declared, ctx)
         }
     }
 }
 
 fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value> {
-    if ctx.local_stack.iter().any(|n| n == name) {
-        // A configuration error OpenTofu reports before evaluating: not a `try` fallback.
-        return Err(invalid_reference(format!(
-            "cycle in local values: {} -> local.{}",
-            ctx.local_stack
-                .iter()
-                .map(|n| format!("local.{}", n))
-                .collect::<Vec<_>>()
-                .join(" -> "),
-            name
-        )));
-    }
-    let cached = |l: &std::sync::Mutex<HashMap<String, Value>>| {
-        l.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(name)
-            .cloned()
-    };
-    if let Some(v) = cached(&ctx.locals) {
+    if let Some(v) = cached(ctx, name) {
         return Ok(v);
     }
-    let mut child = ctx.clone();
-    child.count_index = None;
-    child.each_key = None;
-    child.each_value = None;
-    child.bindings.clear();
-    child.local_stack.push(name.to_string());
+    let child = enter(
+        ctx.module_level(),
+        ctx.scope.absolute(&format!("local.{name}")),
+    )?;
     let v = eval_expr(expr, &child).with_context(|| format!("in local.{}", name))?;
-    ctx.locals
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(name.to_string(), v.clone());
+    cache(ctx, name, &v);
     Ok(v)
+}
+
+/// The value `key` names in `ctx`'s cache (see [`EvalContext::locals`]).
+fn cached(ctx: &EvalContext, key: &str) -> Option<Value> {
+    let cache = ctx.locals.lock().unwrap_or_else(|p| p.into_inner());
+    cache.get(key).cloned()
+}
+
+fn cache(ctx: &EvalContext, key: &str, v: &Value) {
+    let mut cache = ctx.locals.lock().unwrap_or_else(|p| p.into_inner());
+    cache.insert(key.to_string(), v.clone());
+}
+
+/// `ctx` evaluating `address` (`local.x`, `module.c.var.x`, `module.c.output.o`; all are local
+/// values in OpenTofu's sense: not graph nodes in oxid), or a cycle:
+/// a configuration error OpenTofu reports before evaluating, so not a `try` fallback.
+fn enter(mut ctx: EvalContext, address: String) -> Result<EvalContext> {
+    if ctx.local_stack.contains(&address) {
+        return Err(invalid_reference(format!(
+            "cycle in local values: {} -> {address}",
+            ctx.local_stack.join(" -> ")
+        )));
+    }
+    ctx.local_stack.push(address);
+    Ok(ctx)
+}
+
+// ─── Modules ────────────────────────────────────────────────────────────────
+
+/// An error of a child module's variable or output: the module fails, which `try` and `can`
+/// do not catch (OpenTofu reports it at the variable or output, not at the reference).
+fn uncatchable(e: anyhow::Error) -> anyhow::Error {
+    match is_uncatchable(&e) {
+        true => e,
+        false => invalid_reference(format!("{e:#}")),
+    }
+}
+
+/// The instances of a module call, from its `count` or `for_each` in the caller's scope.
+enum CallInstances {
+    One,
+    /// (is `count`, the instance keys)
+    Keys(bool, Vec<ResourceIndex>),
+    /// Not known yet; the marks of the value.
+    Unknown(Marks),
+}
+
+fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<CallInstances> {
+    use crate::dag::resource_graph::{count_value, for_each_value, refuse_sensitive_for_each};
+    let addr = ctx.scope.absolute(&format!("module.{name}"));
+    let mctx = ctx.module_level();
+    if let Some(e) = &call.count {
+        let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `count`"))?;
+        let (v, marks) = v.unmark_deep();
+        if !v.is_wholly_known() {
+            return Ok(CallInstances::Unknown(marks));
+        }
+        let n = count_value(&addr, &v)?;
+        return Ok(CallInstances::Keys(
+            true,
+            (0..n).map(ResourceIndex::Count).collect(),
+        ));
+    }
+    if let Some(e) = &call.for_each {
+        let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `for_each`"))?;
+        refuse_sensitive_for_each(&addr, &v)?;
+        // shortcut: known keys with unknown values give an unknown, as T5 expands them
+        if !v.is_wholly_known() {
+            return Ok(CallInstances::Unknown(v.marks()));
+        }
+        let keys = for_each_value(&addr, v)?
+            .into_iter()
+            .map(|(k, v)| ResourceIndex::ForEach(k, Arc::new(v)));
+        return Ok(CallInstances::Keys(false, keys.collect()));
+    }
+    Ok(CallInstances::One)
+}
+
+/// `module.<name>` and the steps after it: an object of the instance's outputs; a tuple of
+/// them with `count`, an object of them by key with `for_each` (as OpenTofu's evaluator gives
+/// them). Where the steps name one output of one instance, only that output is evaluated, so
+/// that modules reading each other's other outputs do not form a cycle.
+fn resolve_module(
+    name: &str,
+    call: &ModuleCall,
+    rest: &[String],
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let Some(child) = &call.child else {
+        return Err(unsupported(format!(
+            "module.{name}: the module's configuration is not loaded"
+        )));
+    };
+    let one = |key: Option<&ResourceIndex>, rest: &[String]| -> Result<Value> {
+        match rest.first() {
+            Some(o) if !o.starts_with('[') => {
+                let v = module_output(child, key, o, ctx)?;
+                traverse(v, &rest[1..], ctx)
+            }
+            _ => traverse(module_object(child, key, ctx)?, rest, ctx),
+        }
+    };
+    let (is_count, keys) = match call_instances(name, call, ctx).map_err(uncatchable)? {
+        CallInstances::One => return one(None, rest),
+        CallInstances::Unknown(m) => {
+            return traverse(Value::unknown(Type::Dynamic).mark(m), rest, ctx)
+        }
+        CallInstances::Keys(is_count, keys) => (is_count, keys),
+    };
+    if let Some(first) = rest.first().filter(|p| p.starts_with('[') && *p != "[*]") {
+        let idx = eval_index(first, ctx)?;
+        if !idx.is_wholly_known() {
+            return Ok(Value::unknown(Type::Dynamic).mark(idx.marks()));
+        }
+        let want = match is_count {
+            true => convert(idx.unmarked(), &Type::Number).ok(),
+            false => convert(idx.unmarked(), &Type::String).ok(),
+        };
+        let found = keys.iter().find(|k| match (k, &want) {
+            (ResourceIndex::Count(i), Some(Value::Number(n))) => {
+                n.is_int() && n.as_i64() == Some(*i as i64)
+            }
+            (ResourceIndex::ForEach(k, _), Some(Value::String(s))) => **s == **k,
+            _ => false,
+        });
+        // As indexing the whole value does: a tuple takes the key's marks, an object not.
+        if let Some(key) = found {
+            let marks = match is_count {
+                true => idx.marks(),
+                false => Marks::NONE,
+            };
+            return Ok(one(Some(key), &rest[1..])?.mark(marks));
+        }
+        // Not an instance: indexing the whole value below gives the error.
+    }
+    let objects = keys
+        .iter()
+        .map(|k| module_object(child, Some(k), ctx))
+        .collect::<Result<Vec<_>>>()?;
+    let whole = match is_count {
+        true => Value::tuple(objects),
+        false => Value::object(
+            keys.iter()
+                .zip(objects)
+                .map(|(k, v)| match k {
+                    ResourceIndex::ForEach(k, _) => (k.clone(), v),
+                    ResourceIndex::Count(i) => (i.to_string(), v),
+                })
+                .collect(),
+        ),
+    };
+    traverse(whole, rest, ctx)
+}
+
+/// The context of the instance `key` of the module `child` that `ctx`'s module calls, shared
+/// by the clones of `ctx` (so that its locals, variables and outputs are evaluated once), with
+/// `ctx`'s evaluation stack.
+fn child_context(
+    child: &Arc<ConfigScope>,
+    key: Option<&ResourceIndex>,
+    ctx: &EvalContext,
+) -> EvalContext {
+    let scope = EvalScope::instance(child.clone(), ctx.scope.clone(), key.cloned());
+    let mut children = ctx.children.lock().unwrap_or_else(|p| p.into_inner());
+    let mut c = children
+        .entry(scope.module.clone())
+        .or_insert_with(|| ctx.module_level().with_scope(Arc::new(scope)))
+        .clone();
+    c.local_stack = ctx.local_stack.clone();
+    c
+}
+
+/// The object of every output of an instance of the module `child`.
+fn module_object(
+    child: &Arc<ConfigScope>,
+    key: Option<&ResourceIndex>,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let mut names: Vec<&String> = child.outputs.keys().collect();
+    names.sort();
+    let outputs = names
+        .into_iter()
+        .map(|n| Ok((n.clone(), module_output(child, key, n, ctx)?)))
+        .collect::<Result<_>>()?;
+    Ok(Value::object(outputs))
+}
+
+/// The output `name` of an instance of the module `child`, evaluated in the instance's scope:
+/// marked when declared sensitive, its preconditions checked (one not known yet is checked at
+/// apply, where it must be known).
+fn module_output(
+    child: &Arc<ConfigScope>,
+    key: Option<&ResourceIndex>,
+    name: &str,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    let Some(output) = child.outputs.get(name) else {
+        bail!("Unsupported attribute: This object does not have an attribute named \"{name}\".");
+    };
+    let cctx = child_context(child, key, ctx);
+    let slot = format!("\0output.{name}");
+    if let Some(v) = cached(&cctx, &slot) {
+        return Ok(v);
+    }
+    let addr = format!("{}.output.{name}", cctx.scope.module);
+    let inner = enter(cctx.clone(), addr.clone())?;
+    let v = eval_expr(&output.value, &inner)
+        .with_context(|| format!("in {addr}"))
+        .map_err(uncatchable)?;
+    let v = match output.sensitive {
+        true => v.mark(Marks::SENSITIVE),
+        false => v,
+    };
+    check_output_preconditions(output, &inner, ctx.at_apply())
+        .with_context(|| cctx.scope.module.clone())
+        .map_err(uncatchable)?;
+    cache(&cctx, &slot, &v);
+    Ok(v)
+}
+
+/// `var.<name>` in a child module: the call's argument evaluated in the caller's scope, with the
+/// instance's `count.index` / `each`, then prepared as OpenTofu prepares a module's input
+/// variable ([`module_input`]) and checked against its `validation` rules.
+fn module_variable(name: &str, ctx: &EvalContext) -> Result<Value> {
+    let Some((caller, key)) = &ctx.scope.caller else {
+        unreachable!("a child module's scope");
+    };
+    let Some(decl) = ctx.scope.config.variables.get(name) else {
+        return Err(invalid_reference(format!(
+            "reference to undeclared variable `var.{name}`"
+        )));
+    };
+    let slot = format!("\0var.{name}");
+    if let Some(v) = cached(ctx, &slot) {
+        return Ok(v);
+    }
+    let addr = format!("{}.var.{name}", ctx.scope.module);
+    let inner = enter(ctx.module_level(), addr.clone())?;
+    let call = caller.config.calls.get(&ctx.scope.config.name);
+    let given = match call.and_then(|c| c.args.get(name)) {
+        Some(arg) => {
+            let mut at_caller = inner.clone().with_scope(caller.clone());
+            at_caller = at_caller.with_index(key.as_ref());
+            let v = eval_expr(arg, &at_caller)
+                .with_context(|| format!("in the argument `{name}` of {}", ctx.scope.module))
+                .map_err(uncatchable)?;
+            Some(v)
+        }
+        None => None,
+    };
+    let v = module_input(decl, &addr, given).map_err(uncatchable)?;
+    cache(ctx, &slot, &v);
+    check_validations(decl, &addr, &inner).map_err(uncatchable)?;
+    Ok(v)
+}
+
+/// OpenTofu's `prepareFinalInputVariableValue` for a child module's variable `addr`: the given
+/// value (or the default when none is given; without one, an error), its type's `optional`
+/// defaults applied and converted to the type, where an unknown passes; a null given to a
+/// variable with `nullable = false` takes the default (without one, an error); marked when
+/// declared sensitive.
+fn module_input(decl: &VariableConfig, addr: &str, given: Option<Value>) -> Result<Value> {
+    let constraint = decl
+        .var_type
+        .as_ref()
+        .map(|t| crate::cty::typeexpr::parse(t, &optional_default))
+        .transpose()
+        .with_context(|| format!("in the type of {addr}"))?;
+    let to_type = |v: &Value| -> Result<Value> {
+        match &constraint {
+            Some(c) => c.convert(v),
+            None => Ok(v.clone()),
+        }
+    };
+    // A conversion's message, with the path to the part that failed (not shown for a marked
+    // value: a map key in the path may be secret).
+    let why = |e: anyhow::Error, marked: bool| match e.downcast_ref::<crate::cty::ConvertError>() {
+        Some(c) if !c.path.0.is_empty() && !marked => format!("{}: {}", c.path, c.msg),
+        Some(c) => c.msg.clone(),
+        None => format!("{e:#}"),
+    };
+    let default = match &decl.default {
+        Some(d) => {
+            let v = eval_expr(d, &EvalContext::plan_only(HashMap::new()))
+                .with_context(|| format!("in the default of {addr}"))?;
+            Some(to_type(&v).map_err(|e| {
+                anyhow!(
+                    "Invalid default value for module argument: The default value for variable \
+                     \"{}\" is incompatible with its type constraint: {}.",
+                    decl.name,
+                    why(e, false)
+                )
+            })?)
+        }
+        None => None,
+    };
+    let given = match given {
+        Some(v) => v,
+        None => default.clone().ok_or_else(|| {
+            anyhow!(
+                "Required variable not set: The variable \"{}\" is required, but is not set.",
+                decl.name
+            )
+        })?,
+    };
+    let marked = given.has_marks();
+    let mut v = to_type(&given).map_err(|e| {
+        let which = match decl.sensitive {
+            true => ", which is sensitive",
+            false => "",
+        };
+        anyhow!(
+            "Invalid value for input variable: The given value is not suitable for {addr}{which}: \
+             {}.",
+            why(e, marked || decl.sensitive)
+        )
+    })?;
+    if v.is_null() && !decl.nullable {
+        v = default.ok_or_else(|| {
+            anyhow!(
+                "Required variable not set: The given value is not suitable for {addr}: required \
+                 variable may not be set to null."
+            )
+        })?;
+    }
+    Ok(match decl.sensitive {
+        true => v.mark(Marks::SENSITIVE),
+        false => v,
+    })
+}
+
+/// A child module variable's `validation` rules, evaluated in its module (where `var.<name>`
+/// is the prepared value): a condition not known yet is checked at apply, where it must be
+/// known.
+fn check_validations(decl: &VariableConfig, addr: &str, ctx: &EvalContext) -> Result<()> {
+    for rule in &decl.validation {
+        let ok = eval_expr(&rule.condition, ctx)
+            .with_context(|| format!("in a validation condition of {addr}"))?;
+        if !ok.is_wholly_known() {
+            if ctx.at_apply() {
+                bail!("{addr}: the validation condition is still unknown at apply");
+            }
+            continue;
+        }
+        if !condition_true(&ok).with_context(|| {
+            format!("Invalid variable validation result: a validation condition of {addr}")
+        })? {
+            bail!(
+                "Invalid value for variable: {}\n\nThis was checked by the validation rule of \
+                 {addr}.",
+                error_message(&rule.error_message, ctx)?
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A failed condition's `error_message`, evaluated in `ctx` as OpenTofu does: one that refers
+/// to a sensitive value is not shown, one not known yet is an error.
+fn error_message(expr: &Expression, ctx: &EvalContext) -> Result<String> {
+    let v = eval(expr, ctx).context("Invalid error message")?;
+    if !v.is_wholly_known() {
+        bail!(
+            "Invalid error message: Value used in error message is not known and can not be used \
+             in error_message until after apply."
+        );
+    }
+    if v.has_marks() {
+        return Ok(
+            "The error message included a sensitive value, so it will not be displayed.".into(),
+        );
+    }
+    let msg = match convert(&v, &Type::String) {
+        Ok(Value::String(s)) => s.trim().to_string(),
+        Ok(_) => String::new(),
+        Err(e) => bail!("Invalid error message: Unsuitable value for error message: {e}."),
+    };
+    Ok(match msg.is_empty() {
+        true => "Failed to evaluate condition error message.".into(),
+        false => msg,
+    })
 }
 
 /// Instances of a resource present in state: (index json, state).
@@ -1436,10 +2090,13 @@ fn resolve_resource(
     declared: bool,
     ctx: &EvalContext,
 ) -> Result<Value> {
+    // `base` is relative to the module; the state map holds absolute addresses.
+    let (rel, abs) = (base, ctx.scope.absolute(base));
+    let base = abs.as_str();
     let missing = |rest: &[String]| -> Result<Value> {
         if declared {
             // Declared but not created/read yet: known only after apply
-            traverse(ctx.scope.unplanned(base), rest, ctx)
+            traverse(ctx.scope.unplanned(rel), rest, ctx)
         } else {
             Err(invalid_reference(format!(
                 "reference to undeclared resource `{}`",
@@ -1453,10 +2110,10 @@ fn resolve_resource(
     let state_at = |address: &str| ctx.resource_states.get(address).map(|s| s.clone());
 
     // count / for_each resource with known expansion: exactly the configured instances
-    if let Some((is_count, keys)) = ctx.scope.instances.get(base) {
+    if let Some((is_count, keys)) = ctx.scope.instances.get(rel) {
         let state_of = |key: &Json| -> Result<Value> {
             let addr = instance_address(base, key)?;
-            Ok(state_at(&addr).unwrap_or_else(|| ctx.scope.unplanned(base)))
+            Ok(state_at(&addr).unwrap_or_else(|| ctx.scope.unplanned(rel)))
         };
         if let Some(first) = rest.first().filter(|p| p.starts_with('[') && *p != "[*]") {
             let idx = eval_index(first, ctx)?;
@@ -1779,12 +2436,29 @@ fn literal(val: &Lit, ctx: &EvalContext) -> Result<Value> {
         ),
         Lit::String(s) => Value::string(s),
         Lit::Expr(expr) => eval_expr(expr, ctx)?,
-        Lit::List(items) => Value::tuple(
-            items
-                .iter()
-                .map(|v| literal(v, ctx))
-                .collect::<Result<_>>()?,
-        ),
+        // Blocks of one name, in source order: a `dynamic` block's are spliced in, and one not
+        // known yet makes the whole collection unknown (hcldec's block list).
+        Lit::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut unknown: Option<Marks> = None;
+            for item in items {
+                match item {
+                    Lit::Expr(e) if matches!(**e, Expression::DynamicBlocks { .. }) => {
+                        match eval_expr(e, ctx)?.unmark() {
+                            (Value::Tuple(blocks), m) => {
+                                out.extend(blocks.iter().map(|b| b.clone().mark(m)))
+                            }
+                            (_, m) => unknown = Some(unknown.unwrap_or(Marks::NONE).union(m)),
+                        }
+                    }
+                    item => out.push(literal(item, ctx)?),
+                }
+            }
+            match unknown {
+                Some(m) => Value::unknown(Type::Dynamic).mark(m),
+                None => Value::tuple(out),
+            }
+        }
         Lit::Map(entries) => {
             let mut map = BTreeMap::new();
             let mut marks = Marks::NONE;
@@ -1842,9 +2516,17 @@ pub(crate) fn type_name(v: &Json) -> &'static str {
 
 // ─── Functions ──────────────────────────────────────────────────────────────
 
-fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<Value> {
+fn call_function(
+    name: &str,
+    args: &[Expression],
+    expand_last: bool,
+    ctx: &EvalContext,
+) -> Result<Value> {
     let name = name.strip_prefix("core::").unwrap_or(name);
     match name {
+        "try" | "can" if expand_last => Err(unsupported(format!(
+            "argument expansion (`...`) in {name}() is not supported"
+        ))),
         // try/can catch evaluation errors, so they take unevaluated arguments. Mistakes in
         // the configuration itself (undeclared names, unknown functions) are not caught.
         "try" | "can" if args.iter().any(|a| check_static(a, ctx).is_err()) => {
@@ -1879,11 +2561,281 @@ fn call_function(name: &str, args: &[Expression], ctx: &EvalContext) -> Result<V
             }
         }
         _ => {
-            let values = args
+            let (expanded, args) = match (expand_last, args.split_last()) {
+                (true, Some((last, rest))) => {
+                    if !super::functions::is_function(name) {
+                        return Err(unsupported(format!(
+                            "call to unknown function `{name}()` (not supported by oxid)"
+                        )));
+                    }
+                    match expand_argument(last, ctx)? {
+                        Some(values) => (values, rest),
+                        // Not known yet: the function is not called, as in hclsyntax.
+                        None => return Ok(Value::unknown(Type::Dynamic)),
+                    }
+                }
+                _ => (Vec::new(), args),
+            };
+            let mut values = args
                 .iter()
                 .map(|a| eval_expr(a, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            super::funcspec::call(name, &values, &super::functions::FnEnv::default())
+            values.extend(expanded);
+            super::funcspec::call(name, &values, &ctx.fn_env)
+        }
+    }
+}
+
+/// The values a final argument expanded with `...` passes, as hclsyntax expands it: the
+/// elements of a list, set or tuple, each with the collection's own marks; `None` when it is
+/// not known yet (the call's result is then unknown).
+fn expand_argument(last: &Expression, ctx: &EvalContext) -> Result<Option<Vec<Value>>> {
+    let v = eval_expr(last, ctx)?;
+    let not_null = || {
+        anyhow!(
+            "Invalid expanding argument value: The expanding argument (indicated by ...) must \
+             not be null."
+        )
+    };
+    match v.ty() {
+        Type::Dynamic if v.is_null() => Err(not_null()),
+        Type::Dynamic => Ok(None),
+        Type::Tuple(_) | Type::List(_) | Type::Set(_) => {
+            if v.is_null() {
+                return Err(not_null());
+            }
+            if !v.is_known() {
+                return Ok(None);
+            }
+            let (v, marks) = v.unmark();
+            let items = match v {
+                Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => items,
+                _ => unreachable!("a known sequence"),
+            };
+            Ok(Some(items.iter().map(|i| i.clone().mark(marks)).collect()))
+        }
+        _ => bail!(
+            "Invalid expanding argument value: The expanding argument (indicated by ...) must be \
+             of a tuple, list, or set type."
+        ),
+    }
+}
+
+// ─── Template functions ─────────────────────────────────────────────────────
+
+/// How deep `templatefile` calls may nest: OpenTofu's `TF_TEMPLATE_RECURSION_DEPTH` (1024 by
+/// default), but not past [`MAX_TEMPLATE_NESTING`].
+fn template_recursion_depth() -> Result<usize> {
+    match std::env::var("TF_TEMPLATE_RECURSION_DEPTH") {
+        Ok(v) if !v.is_empty() => v
+            .parse()
+            .map_err(|e| anyhow!("invalid value for TF_TEMPLATE_RECURSION_DEPTH: {e}")),
+        _ => Ok(1024),
+    }
+}
+
+/// shortcut: evaluation recurses on the thread's stack (a debug build overflows a 2 MiB thread
+/// near 64 levels), so `templatefile` nesting deeper than
+/// this is refused as unsupported (OpenTofu allows 1024); raise it with a heap-allocated
+/// evaluator if a configuration needs more.
+const MAX_TEMPLATE_NESTING: usize = 16;
+
+thread_local! {
+    /// The `templatefile` calls being rendered on this thread (see [`render_template`]).
+    static TEMPLATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// OpenTofu's `templatefile(path, vars)` and `templatestring(template, vars)`, after the
+/// function wrapper has checked their arguments: the template (the file's text, or the string)
+/// parsed and evaluated with only `vars` bound, which must be a map or object whose keys are
+/// names and hold every name the template refers to. The result carries the marks of the path
+/// or template string; `vars` keeps its marks inside where its parameter allows them.
+pub(crate) fn render_template(
+    name: &str,
+    args: &[Value],
+    env: &super::functions::FnEnv,
+) -> Result<Value> {
+    let (source, marks) = args[0].clone().unmark();
+    let Value::String(source) = source else {
+        unreachable!("a known string: the wrapper converted it");
+    };
+    let file = name == "templatefile";
+    let depth = TEMPLATE_DEPTH.with(std::cell::Cell::get);
+    if file {
+        let max = template_recursion_depth()?;
+        if depth > max {
+            bail!("maximum recursion depth {max} reached in {source} ... ");
+        }
+        if depth >= MAX_TEMPLATE_NESTING {
+            return Err(unsupported(format!(
+                "templatefile() calls nested deeper than {MAX_TEMPLATE_NESTING} are not \
+                 supported (at {source})"
+            )));
+        }
+    }
+    let text = match file {
+        true => super::functions::read_text_file(&source)?,
+        false => source.to_string(),
+    };
+    let expr = crate::hcl::parser::parse_template(&text).map_err(|e| match file {
+        true => anyhow!("{source}: {e:#}"),
+        false => e,
+    })?;
+    let invalid = |why: String| anyhow!("Invalid value for \"vars\" parameter: {why}.");
+    let (vars, vars_marks) = args[1].clone().unmark();
+    let vars = match vars {
+        Value::Map(_, m) | Value::Object(m) => m,
+        _ => return Err(invalid("invalid vars value: must be a map".into())),
+    };
+    if let Some(n) = vars.keys().find(|n| !is_name(n)) {
+        return Err(invalid(format!(
+            "invalid template variable name {n:?}: must start with a letter, followed by zero or \
+             more letters, digits, and underscores"
+        )));
+    }
+    let mut roots = Vec::new();
+    template_roots(&expr, &mut Vec::new(), &mut roots)?;
+    if let Some(root) = roots.iter().find(|r| !vars.contains_key(*r)) {
+        let at = match file {
+            true => format!(", referenced at {source}"),
+            false => String::new(),
+        };
+        return Err(invalid(format!(
+            "vars map does not contain key {root:?}{at}"
+        )));
+    }
+    let mut ctx = EvalContext::plan_only(HashMap::new()).with_fn_env(env.clone());
+    ctx.bindings = vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    TEMPLATE_DEPTH.with(|d| d.set(depth + usize::from(file)));
+    let v = eval(&expr, &ctx);
+    TEMPLATE_DEPTH.with(|d| d.set(depth));
+    Ok(v?.mark(marks).mark(vars_marks))
+}
+
+/// An HCL name: a letter or `_`, then letters, digits, `_` and `-`.
+fn is_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The names `e` refers to (hcl's `Variables()`): the first step of every reference, but the
+/// variables `for` expressions and directives bind within them.
+fn template_roots(e: &Expression, bound: &mut Vec<String>, out: &mut Vec<String>) -> Result<()> {
+    fn parts(ps: &[TemplatePart], bound: &mut Vec<String>, out: &mut Vec<String>) -> Result<()> {
+        for p in ps {
+            match p {
+                TemplatePart::Literal(_) => {}
+                TemplatePart::Interpolation(e) => template_roots(e, bound, out)?,
+                TemplatePart::If {
+                    condition,
+                    then_parts,
+                    else_parts,
+                } => {
+                    template_roots(condition, bound, out)?;
+                    parts(then_parts, bound, out)?;
+                    parts(else_parts, bound, out)?;
+                }
+                TemplatePart::For {
+                    key_var,
+                    value_var,
+                    collection,
+                    body,
+                } => {
+                    template_roots(collection, bound, out)?;
+                    let depth = bound.len();
+                    bound.extend(key_var.iter().cloned());
+                    bound.push(value_var.clone());
+                    parts(body, bound, out)?;
+                    bound.truncate(depth);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn value(v: &Lit, bound: &mut Vec<String>, out: &mut Vec<String>) -> Result<()> {
+        match v {
+            Lit::Expr(e) => template_roots(e, bound, out),
+            Lit::List(items) => items.iter().try_for_each(|i| value(i, bound, out)),
+            Lit::Map(entries) => entries.iter().try_for_each(|(k, i)| {
+                if is_template(k) {
+                    template_roots(&crate::hcl::parser::parse_template(k)?, bound, out)?;
+                }
+                value(i, bound, out)
+            }),
+            _ => Ok(()),
+        }
+    }
+    match e {
+        Expression::Reference(p) => {
+            for index in crate::config::types::reference_indexes(p) {
+                template_roots(
+                    &crate::hcl::parser::parse_expression_str(index)?,
+                    bound,
+                    out,
+                )?;
+            }
+            if p[0] != SPLAT_ITEM && !bound.contains(&p[0]) && !out.contains(&p[0]) {
+                out.push(p[0].clone());
+            }
+            Ok(())
+        }
+        Expression::Template(ps) => parts(ps, bound, out),
+        Expression::Literal(v) => value(v, bound, out),
+        Expression::ForExpr {
+            collection,
+            key_var,
+            val_var,
+            key_expr,
+            value_expr,
+            condition,
+            ..
+        } => {
+            template_roots(collection, bound, out)?;
+            let depth = bound.len();
+            bound.extend(key_var.iter().cloned());
+            bound.push(val_var.clone());
+            let r = [Some(value_expr), key_expr.as_ref(), condition.as_ref()]
+                .into_iter()
+                .flatten()
+                .try_for_each(|e| template_roots(e, bound, out));
+            bound.truncate(depth);
+            r
+        }
+        Expression::DynamicBlocks {
+            for_each,
+            iterator,
+            content,
+        } => {
+            template_roots(for_each, bound, out)?;
+            bound.push(iterator.clone());
+            let r = template_roots(content, bound, out);
+            bound.pop();
+            r
+        }
+        Expression::FunctionCall { args, .. } => {
+            args.iter().try_for_each(|a| template_roots(a, bound, out))
+        }
+        Expression::Conditional {
+            condition,
+            true_val,
+            false_val,
+        } => [condition, true_val, false_val]
+            .into_iter()
+            .try_for_each(|e| template_roots(e, bound, out)),
+        Expression::Index { collection, key } => {
+            template_roots(collection, bound, out)?;
+            template_roots(key, bound, out)
+        }
+        Expression::GetAttr { object, .. } => template_roots(object, bound, out),
+        Expression::BinaryOp { left, right, .. } => {
+            template_roots(left, bound, out)?;
+            template_roots(right, bound, out)
+        }
+        Expression::UnaryOp { operand, .. } => template_roots(operand, bound, out),
+        Expression::Splat { source, each } => {
+            template_roots(source, bound, out)?;
+            template_roots(each, bound, out)
         }
     }
 }
@@ -1936,25 +2888,40 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 }
                 match (head, name) {
                     ("var", Some(n)) => {
-                        if !ctx.var_values.contains_key(n) && !ctx.scope.variables.contains(n) {
+                        // `var_values` are the root module's
+                        let given = ctx.scope.caller.is_none() && ctx.var_values.contains_key(n);
+                        if !given && !ctx.scope.config.variables.contains_key(n) {
                             bail!("reference to undeclared variable `var.{}`", n);
                         }
                     }
+                    ("module", Some(n)) if ctx.scope.strict => {
+                        if !ctx.scope.config.calls.contains_key(n) {
+                            return Err(invalid_reference(format!(
+                                "Reference to undeclared module: No module call named \"{n}\" \
+                                 is declared in {}.",
+                                ctx.scope.describe()
+                            )));
+                        }
+                    }
                     ("local", Some(n)) => {
-                        if !ctx.scope.locals.contains_key(n) {
+                        if !ctx.scope.config.locals.contains_key(n) {
                             bail!("reference to undeclared local value `local.{}`", n);
                         }
                     }
                     ("count" | "each" | "path" | "self" | "terraform" | "module", _) => {}
                     ("data", _) if ctx.scope.strict => {
                         let base = parts.get(1..3).map(|p| format!("data.{}", p.join(".")));
-                        if !base.is_some_and(|b| ctx.scope.data_sources.contains(&b)) {
+                        if !base.is_some_and(|b| ctx.scope.config.data_sources.contains(&b)) {
                             bail!("reference to undeclared data source `{}`", join_ref(parts));
                         }
                     }
                     (_, Some(n))
                         if ctx.scope.strict
-                            && !ctx.scope.resources.contains(&format!("{}.{}", head, n)) =>
+                            && !ctx
+                                .scope
+                                .config
+                                .resources
+                                .contains(&format!("{}.{}", head, n)) =>
                     {
                         bail!("reference to undeclared resource `{}.{}`", head, n);
                     }
@@ -1962,17 +2929,17 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 }
                 Ok(())
             }
-            Expression::DynamicBlocks { .. } => {
-                Err(unsupported("dynamic blocks are not supported yet".into()))
+            Expression::DynamicBlocks {
+                for_each,
+                iterator,
+                content,
+            } => {
+                walk(for_each, ctx, bound)?;
+                bound.push(iterator.clone());
+                let r = walk(content, ctx, bound);
+                bound.pop();
+                r
             }
-            // Refused here too, so `try`/`can` do not take them for an ordinary failure.
-            Expression::FunctionCall {
-                name,
-                expand_last: true,
-                ..
-            } => Err(unsupported(format!(
-                "argument expansion (`...`) in {name}() is not supported yet"
-            ))),
             Expression::FunctionCall { name, args, .. } => {
                 let name = name.strip_prefix("core::").unwrap_or(name);
                 if !is_builtin(name) && name != "try" && name != "can" {
@@ -1984,13 +2951,7 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 args.iter().try_for_each(|a| walk(a, ctx, bound))
             }
             Expression::Literal(v) => walk_value(v, ctx, bound),
-            Expression::Template(parts) => parts.iter().try_for_each(|p| match p {
-                TemplatePart::Interpolation(e) => walk(e, ctx, bound),
-                TemplatePart::If { .. } | TemplatePart::For { .. } => Err(unsupported(
-                    "template directives (%{if} / %{for}) are not supported yet".into(),
-                )),
-                TemplatePart::Literal(_) => Ok(()),
-            }),
+            Expression::Template(parts) => walk_parts(parts, ctx, bound),
             Expression::Conditional {
                 condition,
                 true_val,
@@ -2033,6 +2994,39 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                 result
             }
         }
+    }
+    fn walk_parts(
+        parts: &[TemplatePart],
+        ctx: &EvalContext,
+        bound: &mut Vec<String>,
+    ) -> Result<()> {
+        parts.iter().try_for_each(|p| match p {
+            TemplatePart::Literal(_) => Ok(()),
+            TemplatePart::Interpolation(e) => walk(e, ctx, bound),
+            TemplatePart::If {
+                condition,
+                then_parts,
+                else_parts,
+            } => {
+                walk(condition, ctx, bound)?;
+                walk_parts(then_parts, ctx, bound)?;
+                walk_parts(else_parts, ctx, bound)
+            }
+            TemplatePart::For {
+                key_var,
+                value_var,
+                collection,
+                body,
+            } => {
+                walk(collection, ctx, bound)?;
+                let depth = bound.len();
+                bound.extend(key_var.iter().cloned());
+                bound.push(value_var.clone());
+                let r = walk_parts(body, ctx, bound);
+                bound.truncate(depth);
+                r
+            }
+        })
     }
     fn walk_value(v: &Lit, ctx: &EvalContext, bound: &mut Vec<String>) -> Result<()> {
         match v {
@@ -2148,7 +3142,7 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
                 bail!(
                     "Invalid value for variable `{}`: {}",
                     var.name,
-                    rule.error_message
+                    error_message(&rule.error_message, &ctx)?
                 );
             }
         }
@@ -2196,7 +3190,7 @@ pub fn check_output_preconditions(
             bail!(
                 "output \"{}\": Module output value precondition failed: {}",
                 output.name,
-                rule.error_message
+                error_message(&rule.error_message, ctx)?
             );
         }
     }
@@ -2206,10 +3200,10 @@ pub fn check_output_preconditions(
 /// Evaluate every local once (unknowns allowed) so cycles and bad references
 /// fail up front, even for locals nothing uses.
 pub fn validate_locals(ctx: &EvalContext) -> Result<()> {
-    let mut names: Vec<&String> = ctx.scope.locals.keys().collect();
+    let mut names: Vec<&String> = ctx.scope.config.locals.keys().collect();
     names.sort();
     for name in names {
-        eval_local(name, &ctx.scope.locals[name], ctx)
+        eval_local(name, &ctx.scope.config.locals[name], ctx)
             .map_err(|e| mask_error(e, &ctx.secrets()))?;
     }
     Ok(())

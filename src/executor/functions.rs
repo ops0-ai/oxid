@@ -45,7 +45,7 @@ pub enum Phase {
 
 /// What functions need from the run. The default has no phase and no plan timestamp: the
 /// functions that depend on them refuse to evaluate until the engine supplies them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FnEnv {
     /// `plantimestamp()`: when the plan started (kept in a saved plan for apply).
     pub plan_timestamp: Option<DateTime<Utc>>,
@@ -1646,6 +1646,16 @@ fn file_path(path: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(clean(&p)))
 }
 
+/// The text of the file at `path`, as `file()` reads it.
+pub(crate) fn read_text_file(path: &str) -> Result<String> {
+    String::from_utf8(read_file(path)?).map_err(|_| {
+        anyhow!(
+            "contents of {path} are not valid UTF-8; use the filebase64 function to obtain the \
+             Base64 encoded contents"
+        )
+    })
+}
+
 fn read_file(path: &str) -> Result<Vec<u8>> {
     let p = file_path(path)?;
     std::fs::read(&p).map_err(|e| match e.kind() {
@@ -2994,16 +3004,7 @@ fn primitive(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -> Result<Value> 
         }
         "cidrcontains" => json(cidrcontains(s(0)?, s(1)?)?)?,
         // Filesystem
-        "file" => {
-            let p = s(0)?;
-            let bytes = read_file(p)?;
-            vstr(String::from_utf8(bytes).map_err(|_| {
-                anyhow!(
-                    "contents of {p} are not valid UTF-8; use the filebase64 function to obtain \
-                     the Base64 encoded contents"
-                )
-            })?)
-        }
+        "file" => vstr(read_text_file(s(0)?)?),
         "filebase64" => vstr(base64_encode(&read_file(s(0)?)?)),
         "filemd5" | "filesha1" | "filesha256" | "filesha512" => {
             vstr(hex::encode(hash(&name[4..], &read_file(s(0)?)?)))
@@ -3017,9 +3018,7 @@ fn primitive(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -> Result<Value> 
         "dirname" => vstr(dirname(s(0)?)),
         "abspath" => vstr(abspath(s(0)?)?),
         "pathexpand" => vstr(expand_home(s(0)?)?),
-        "templatefile" | "templatestring" => {
-            return Err(unsupported(format!("{name}() is not supported yet")))
-        }
+        "templatefile" | "templatestring" => return super::eval::render_template(name, a, env),
         other => bail!("call to unknown function `{other}()` (not supported by oxid)"),
     })
 }

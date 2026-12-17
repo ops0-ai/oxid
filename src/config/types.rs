@@ -262,7 +262,8 @@ pub struct VariableConfig {
 #[derive(Debug, Clone)]
 pub struct ValidationRule {
     pub condition: Expression,
-    pub error_message: String,
+    /// Evaluated (a template, or any expression) when the condition fails.
+    pub error_message: Expression,
 }
 
 #[derive(Debug, Clone)]

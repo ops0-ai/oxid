@@ -507,6 +507,11 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
             addr
         );
     }
+    count_value(&addr, &val).map(Some)
+}
+
+/// The number of instances a known, unmarked `count` value `val` of `addr` gives.
+pub fn count_value(addr: &str, val: &Value) -> Result<usize> {
     // OpenTofu's messages, which never show the value (it may be sensitive).
     if val.is_null() {
         bail!(
@@ -514,7 +519,7 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
              integer is required."
         );
     }
-    let n = match crate::cty::convert(&val, &Type::Number) {
+    let n = match crate::cty::convert(val, &Type::Number) {
         Ok(Value::Number(n)) => n,
         Ok(_) => unreachable!("a known number"),
         Err(e) => bail!("{addr}: Incorrect value type: Invalid expression value: {e}."),
@@ -529,7 +534,7 @@ fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option
             "{addr}: Invalid count argument: The given \"count\" argument value is unsuitable: \
              must be greater than or equal to zero."
         ),
-        Some(i) => Ok(Some(i as usize)),
+        Some(i) => Ok(i as usize),
     }
 }
 
@@ -588,6 +593,12 @@ pub fn evaluate_for_each(
             addr
         );
     }
+    for_each_value(&addr, val).map(Some)
+}
+
+/// The keys and `each.value`s a known `for_each` value `val` of `addr` gives (a sensitive one
+/// is refused first, where it must be, by [`refuse_sensitive_for_each`]).
+pub fn for_each_value(addr: &str, val: Value) -> Result<Vec<(String, Value)>> {
     let unsuitable = |what: String| {
         anyhow::anyhow!(
             "{addr}: Invalid for_each argument: The given \"for_each\" argument value is \
@@ -597,11 +608,10 @@ pub fn evaluate_for_each(
     // A sensitive `for_each` is refused above; marks inside stay on each value.
     let (val, marks) = val.unmark();
     match val {
-        Value::Map(_, m) | Value::Object(m) => Ok(Some(
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.clone().mark(marks)))
-                .collect(),
-        )),
+        Value::Map(_, m) | Value::Object(m) => Ok(m
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone().mark(marks)))
+            .collect()),
         Value::Set(Type::String | Type::Dynamic, items) => items
             .iter()
             .map(|v| match v.unmarked() {
@@ -610,8 +620,7 @@ pub fn evaluate_for_each(
                     "\"for_each\" sets must not contain null values.".into(),
                 )),
             })
-            .collect::<Result<Vec<_>>>()
-            .map(Some),
+            .collect::<Result<Vec<_>>>(),
         Value::Set(ety, _) => Err(unsuitable(format!(
             "\"for_each\" supports sets of strings, but you have provided a set containing type \
              {}.",
