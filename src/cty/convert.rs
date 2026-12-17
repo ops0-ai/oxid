@@ -1,5 +1,5 @@
 //! cty's conversion and unification (go-cty's `convert` package), and the untyped JSON
-//! versions the evaluator still uses.
+//! versions the untyped set order (`set_order`) still uses.
 
 use std::collections::BTreeMap;
 

@@ -4153,12 +4153,13 @@ fn setproduct(a: &[Value], ret: &Type) -> Result<Value> {
     };
     if unknown_length {
         // go-cty refines the result's length from the arguments' upper bounds (an unknown
-        // collection has none); a product of 0 makes it a known empty collection.
+        // collection, or a set whose length is not known, has none); a product of 0 makes it a
+        // known empty collection.
         let mut max = 1usize;
         for v in &args {
-            let bound = match v.ty() {
-                Type::Tuple(ts) => ts.len(),
-                _ if v.is_known() => elements(v).len(),
+            let bound = match (v.ty(), v.length()) {
+                (Type::Tuple(ts), _) => ts.len(),
+                (_, Ok(Value::Number(n))) => n.as_i64().unwrap_or(i64::MAX) as usize,
                 _ => return Ok(Value::unknown(ret.clone()).mark(marks)),
             };
             max *= bound;
@@ -4166,8 +4167,12 @@ fn setproduct(a: &[Value], ret: &Type) -> Result<Value> {
                 return Ok(Value::unknown(ret.clone()).mark(marks));
             }
         }
-        return match max {
-            0 => empty(marks),
+        // Bounds of exactly 1 make it one unknown element (go-cty's `NewValue`).
+        let one = vec![Value::unknown(ety.clone())];
+        return match (max, ret) {
+            (0, _) => empty(marks),
+            (1, Type::List(_)) => Ok(Value::list(ety, one)?.mark(marks)),
+            (1, _) => Ok(Value::set(ety, one)?.mark(marks)),
             _ => Ok(Value::unknown(ret.clone()).mark(marks)),
         };
     }
@@ -4520,7 +4525,8 @@ fn go_pow(x: f64, y: f64) -> Result<f64> {
     if !(-1021..=1024).contains(&e) {
         return Err(refuse());
     }
-    Ok(m * 2f64.powi(e as i32))
+    // In two steps: 2^1024 itself is past f64.
+    Ok(m * 2.0 * 2f64.powi(e as i32 - 1))
 }
 
 /// Go's `big.Int.SetString(s, base)` for bases 2 to 62.

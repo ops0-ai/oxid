@@ -299,6 +299,31 @@ fn test_numbers_keep_their_precision_through_functions() {
     ] {
         assert_eq!(eval(src), json!(want), "{src}");
     }
+    // Go's ldexp reaches 2^1023 times a mantissa below 2 (not +Inf).
+    let big = |head: &str, len: usize| format!("{head}{}", "0".repeat(len - head.len()));
+    assert_eq!(
+        eval("tostring(pow(2, 1023))"),
+        json!(big("898846567431158", 308))
+    );
+    assert_eq!(
+        eval("tostring(pow(1.5, 1750))"),
+        json!(big("14444527745742024", 309))
+    );
+}
+
+#[test]
+fn test_setproduct_is_as_known_as_opentofu_makes_it() {
+    // go-cty refines the result from the arguments' length bounds (values from `tofu
+    // console`): a set whose length is not known has no bound; bounds of 1 make one element.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/functions");
+    let ws = load_workspace(&dir).unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let ctx = EvalContext::for_workspace(&ws, vars, Arc::default());
+    let ev = |src: &str| eval(&parse_expression_str(src).unwrap(), &ctx).unwrap();
+    let one = ev(r#"length(setproduct(terraform_data.u.output == null ? ["a"] : ["b"], ["x"]))"#);
+    assert_eq!(one, V::Number(oxid::cty::Number::int(1)));
+    let u = ev(r#"length(setproduct(toset([terraform_data.u.output, "a"]), []))"#);
+    assert!(!u.is_known(), "{u:?}");
 }
 
 #[test]
