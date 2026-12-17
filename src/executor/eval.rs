@@ -329,6 +329,10 @@ pub struct EvalContext {
     bindings: HashMap<String, Value>,
     /// Locals currently being evaluated (cycle detection).
     local_stack: Vec<String>,
+    /// Locals evaluated in this context (shared by its clones): a local's value does not
+    /// depend on `count`, `each` or `for` variables, and a context lives for one node, whose
+    /// dependencies are complete, so it is evaluated once.
+    locals: Arc<std::sync::Mutex<HashMap<String, Value>>>,
 }
 
 /// The name a splat on an expression binds each element to (see the parser's
@@ -354,6 +358,7 @@ impl EvalContext {
             scope: Arc::new(EvalScope::default()),
             bindings: HashMap::new(),
             local_stack: Vec::new(),
+            locals: Arc::default(),
         }
     }
 
@@ -391,6 +396,7 @@ impl EvalContext {
 
     pub fn with_scope(mut self, scope: Arc<EvalScope>) -> Self {
         self.scope = scope;
+        self.locals = Arc::default();
         self
     }
 
@@ -1485,13 +1491,27 @@ fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value>
             name
         )));
     }
+    let cached = |l: &std::sync::Mutex<HashMap<String, Value>>| {
+        l.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    };
+    if let Some(v) = cached(&ctx.locals) {
+        return Ok(v);
+    }
     let mut child = ctx.clone();
     child.count_index = None;
     child.each_key = None;
     child.each_value = None;
     child.bindings.clear();
     child.local_stack.push(name.to_string());
-    eval_expr(expr, &child).with_context(|| format!("in local.{}", name))
+    let v = eval_expr(expr, &child).with_context(|| format!("in local.{}", name))?;
+    ctx.locals
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(name.to_string(), v.clone());
+    Ok(v)
 }
 
 /// Instances of a resource present in state: (index json, state).

@@ -830,6 +830,24 @@ fn determine_action_cases() {
         determine_action(Some(&a), None, &[]),
         ResourceAction::Delete
     );
+    // A row saved by the previous version holds a dynamic list plain; this version writes
+    // the provider's planned value with its type: the same value, so no change (nor a
+    // replacement when that attribute forces one).
+    let old_row = json!({"body": ["a"], "x": 1});
+    let planned =
+        json!({"body": {oxid::cty::json::TYPED_KEY: [["list", "string"], ["a"]]}, "x": 1});
+    assert_eq!(
+        determine_action(Some(&old_row), Some(&planned), &[]),
+        ResourceAction::NoOp
+    );
+    let changed =
+        json!({"body": {oxid::cty::json::TYPED_KEY: [["list", "string"], ["a"]]}, "x": 2});
+    let replace = oxid::executor::engine::replace_paths(
+        Some(&old_row),
+        Some(&changed),
+        &["body".to_string()],
+    );
+    assert!(replace.is_empty(), "{replace:?}");
 }
 
 #[test]

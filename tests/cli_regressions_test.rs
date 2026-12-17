@@ -5889,3 +5889,75 @@ resource "null_resource" "e" {{
     );
     assert_eq!(state_addresses(dir.path()), all);
 }
+
+/// Rows written by the previous version (main at 29e33e4, before typed values: sets, lists,
+/// maps and objects as plain JSON, numbers past f64, a sensitive value) plan no changes with
+/// this version, with and without refresh, and apply then changes nothing. Needs that binary:
+/// `OXID_PREV_BIN=<path to oxid built at 29e33e4>`; skipped without it. (A dynamic attribute,
+/// whose stored form did change, is covered by `determine_action_cases` in eval_test.rs: no
+/// provider these tests download has one.)
+#[test]
+fn rows_of_the_previous_version_plan_no_changes() {
+    let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
+        eprintln!("skipped: OXID_PREV_BIN unset");
+        return;
+    };
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    tfcoremock = { source = "hashicorp/tfcoremock", version = "0.3.0" }
+    random     = { source = "hashicorp/random", version = "3.7.2" }
+    null       = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  default   = "s3cret-pw"
+  sensitive = true
+}
+resource "tfcoremock_complex_resource" "c" {
+  number  = 0.1
+  float   = 1.5
+  integer = 9007199254740993
+  string  = var.pw
+  set     = [{ string = "b" }, { string = "a" }]
+  list    = [{ number = 1 }, { number = 2.25 }]
+  map     = { k = { bool = true }, j = { string = "x" } }
+  object  = { string = "o", number = 3 }
+}
+resource "random_password" "p" {
+  length = 12
+}
+resource "null_resource" "n" {
+  triggers = {
+    a = random_password.p.result
+    b = tostring(tfcoremock_complex_resource.c.number)
+    c = join(",", [for s in tfcoremock_complex_resource.c.set : s.string])
+  }
+}
+"#,
+    );
+    let old = |args: &[&str]| {
+        let o = Command::new(&prev)
+            .current_dir(dir.path())
+            .args(["-c", ".", "-w", ".oxid"])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("OXID_DATABASE_URL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        ok(o)
+    };
+    old(&["init"]);
+    old(&["apply", "--auto-approve"]);
+    for args in [&["plan"][..], &["plan", "--refresh=false"][..]] {
+        let out = ok(oxid(dir.path(), args));
+        assert!(out.contains("No changes."), "{args:?}:\n{out}");
+    }
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        out.contains("No changes") || out.contains("0 added, 0 changed, 0 destroyed"),
+        "{out}"
+    );
+}

@@ -568,8 +568,11 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   show what is stored. `from_oxid_json` refuses JSON nested more than `MAX_DEPTH`, as the
   decoders do (`jsondecode` of 101 levels), and the evaluator at that depth runs on a 2 MiB
   thread (`tests/typed_eval_test.rs`). A row written by an earlier version holds such a value
-  plain; with `-refresh=false` the first plan may show an update with no visible change, which
-  the apply that saves it in this form ends.
+  plain: `determine_action`, `replace_paths` and apply's unchanged check compare states with
+  `same_values`, which takes a value written with its type as equal to it written plain, so
+  such a row plans no change (with `-refresh=false` too) and apply makes no provider call for
+  it (`tests/cli_regressions_test.rs`, `rows_of_the_previous_version_plan_no_changes`, with
+  `OXID_PREV_BIN`; `tests/eval_test.rs`, `determine_action_cases`, for the dynamic form).
 - `store_outputs` reads the states with the schemas' types and marks
   (`ResourceEngine::state_types`), as plan did, so outputs after apply evaluate as at plan.
 - References to undeclared variables, locals, resources and data sources are
@@ -587,8 +590,10 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   `""` is passed over only for a string result). Indexing an object by a marked key does not
   mark the result (hcl's `Index` unmarks the key there); a template converts an unknown part's
   type too, so an unknown list there is an error, as in hcl. A schema whose implied type cannot be had still gives its sensitive attributes
-  (the type is then dynamic). Locals are not cached, so a local used in both results of a
-  conditional is evaluated twice (as it already is per reference).
+  (the type is then dynamic). An `EvalContext` caches each local's value (shared by its
+  clones; a context lives for one node, whose dependencies are complete, and a local does not
+  depend on `count`, `each` or `for` variables), so evaluating both results of a conditional
+  does not evaluate a local twice; `with_scope` starts a new cache.
 - `config_digest` hashes each variable's cty JSON with its type, so a plan saved by an earlier
   version is refused as made from another configuration.
 - Still JSON at the provider boundary: the configuration is evaluated typed, written with

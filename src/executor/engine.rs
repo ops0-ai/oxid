@@ -1304,7 +1304,11 @@ impl ResourceEngine {
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
                         if let Some(ref prior) = prior_state {
-                            if plan_result.planned_state.as_ref() == Some(prior) && !replace {
+                            let unchanged = plan_result
+                                .planned_state
+                                .as_ref()
+                                .is_some_and(|p| same_values(p, prior));
+                            if unchanged && !replace {
                                 // Still save an upgraded (or newly versioned) state, or new
                                 // marks (no provider call, as in Terraform). Through the writer:
                                 // fenced on this run's lock, which covers the address (apply
@@ -5268,6 +5272,12 @@ pub fn replace_paths(
     let (Some(prior), Some(planned)) = (prior, planned) else {
         return requires_replace.to_vec();
     };
+    if requires_replace.is_empty() {
+        return Vec::new();
+    }
+    // A dynamic value written with its type equals the same value a row from an earlier
+    // version holds plain.
+    let (prior, planned) = (&shown_values(prior), &shown_values(planned));
     fn at<'v>(
         v: &'v serde_json::Value,
         steps: &[serde_json::Value],
@@ -5301,6 +5311,21 @@ pub fn replace_paths(
         .collect()
 }
 
+/// `state` with each dynamic value written with its type (see `cty::json::TYPED_KEY`) as its
+/// plain value.
+fn shown_values(state: &serde_json::Value) -> serde_json::Value {
+    let mut state = state.clone();
+    crate::cty::json::strip_wrappers(&mut state);
+    state
+}
+
+/// Whether two states hold the same values: a dynamic value written with its type is the same
+/// as that value written plain, as a row saved by an earlier version holds it, so such a row
+/// plans no change (with `-refresh=false`, where the prior state is the row as stored).
+pub fn same_values(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    a == b || shown_values(a) == shown_values(b)
+}
+
 /// Determine what action to take based on prior and planned state.
 pub fn determine_action(
     prior: Option<&serde_json::Value>,
@@ -5311,7 +5336,7 @@ pub fn determine_action(
         (None, Some(_)) => ResourceAction::Create,
         (Some(_), None) => ResourceAction::Delete,
         (Some(prior), Some(planned)) => {
-            if prior == planned {
+            if same_values(prior, planned) {
                 ResourceAction::NoOp
             } else if !requires_replace.is_empty() {
                 ResourceAction::Replace
