@@ -173,6 +173,9 @@ pub struct PlanSummary {
     /// When the plan started: `plantimestamp()`, the same at apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    /// Made with `-target`: it does not cover every configured instance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub targeted: bool,
     /// The files functions read during the plan (`file()`, `templatefile()`, ...), path to
     /// SHA-256: apply refuses the plan if one changed since.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -507,6 +510,13 @@ impl ResourceEngine {
         });
         let order = self.walk_planner(&graph, &planner).await?;
         let mut planned = std::mem::take(&mut *lock(&planner.changes));
+        // A data source read to expand a `count` / `for_each` is in the plan even outside the
+        // targets (the walk did not visit it): apply expands the graph from it.
+        for (address, change) in &planner.pre_read {
+            if let Some(&idx) = node_map.get(address) {
+                planned.entry(idx).or_insert_with(|| change.clone());
+            }
+        }
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
         let secrets = sensitive_values(workspace, &var_defaults);
@@ -835,6 +845,7 @@ impl ResourceEngine {
             variables,
             configuration,
             plan_timestamp: env.plan_timestamp,
+            targeted: !targets.is_empty(),
             files_read: env
                 .reads
                 .as_ref()
@@ -933,13 +944,15 @@ impl ResourceEngine {
         }
         let mut values: HashMap<String, Value> = HashMap::new();
         let mut read: HashMap<String, PlannedChange> = HashMap::new();
+        let env = root_scope().fn_env;
         loop {
-            let built = resource_graph::build_graph(
+            let built = resource_graph::build_graph_in(
                 workspace,
                 provider_map,
                 var_defaults,
                 Expansion::Data(&values),
                 false,
+                env.clone(),
             )?;
             let Some(first) = built.pending.first() else {
                 return Ok((built, read));
@@ -1076,6 +1089,7 @@ impl ResourceEngine {
         // The instances the plan expanded: from the data it read (design 0002, 4.3).
         let built = plan_graph(workspace, &provider_map, &var_defaults, plan, &root_scope)?;
         let (mut graph, node_map) = (built.graph, built.nodes);
+        refuse_other_instances(&graph, &node_map, plan)?;
         let scopes = Arc::new(NodeScopes::new(
             root_scope.with_graph(&graph),
             &built.scopes,
@@ -3121,6 +3135,43 @@ fn move_destination(
     }
 }
 
+/// Whether the configuration still declares what `from` (of a statement declared in the
+/// module path `path`) names, whatever its instances: a resource endpoint without a key, a
+/// module call (both ends without a key), or the instance without a key of a call without
+/// `count` or `for_each`. Instance endpoints are checked against the graph's instances.
+fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: &Endpoint) -> bool {
+    let at = |steps: &[(String, Option<crate::config::address::Key>)]| {
+        let mut p = path.to_string();
+        for (n, _) in steps {
+            p = match p.as_str() {
+                "" => format!("module.{n}"),
+                q => format!("{q}.module.{n}"),
+            };
+        }
+        module_config(workspace, &p)
+    };
+    match from {
+        Endpoint::Resource(f) if f.key.is_none() => at(&f.module_instance().0).is_some_and(|ws| {
+            ws.resources
+                .iter()
+                .any(|r| r.resource_type == f.type_ && r.name == f.name)
+        }),
+        Endpoint::Module(f) => {
+            let Some(((name, key), caller)) = f.0.split_last() else {
+                return false;
+            };
+            let Some(call) = at(caller).and_then(|ws| ws.modules.iter().find(|m| &m.name == name))
+            else {
+                return false;
+            };
+            let to_call =
+                matches!(to, Endpoint::Module(t) if t.0.last().is_some_and(|s| s.1.is_none()));
+            key.is_none() && (to_call || (call.count.is_none() && call.for_each.is_none()))
+        }
+        Endpoint::Resource(_) => false,
+    }
+}
+
 /// Every `moved` block of the tree, checked as OpenTofu checks them: both ends of one kind,
 /// no two moving to one address.
 fn move_statements(workspace: &WorkspaceConfig) -> Result<Vec<MoveStatement>> {
@@ -3197,8 +3248,16 @@ async fn explicit_moves(
     if statements.is_empty() {
         return Ok((moves, objects));
     }
-    // A `from` the configuration still declares (an instance the graph has).
+    // A `from` the configuration still declares (in its configuration, or an instance the
+    // graph has).
     for st in &statements {
+        if still_declared(workspace, &st.path, &st.from, &st.to) {
+            anyhow::bail!(
+                "Moved object still exists: This statement declares a move from {}, but that resource is still declared. Change your configuration so that this resource will be declared as {} instead.",
+                st.from_text,
+                st.to_text
+            );
+        }
         for n in graph.node_weights() {
             let Ok(a) = Address::parse(n.address()) else {
                 continue;
@@ -3447,7 +3506,8 @@ fn forgotten_rows(
     };
     let mut out = HashSet::new();
     for st in &statements {
-        if graph.node_weights().any(|n| matches(st, n.address())) {
+        let declared = still_declared(workspace, &st.path, &st.from, &st.from);
+        if declared || graph.node_weights().any(|n| matches(st, n.address())) {
             let what = match st.from {
                 Endpoint::Resource(_) => "resource",
                 Endpoint::Module(_) => "module",
@@ -3561,8 +3621,11 @@ impl NodeScopes {
         let scope = self.get(node.module()).refreshed(&base);
         let ctx = base.with_scope(scope);
         match node {
-            DagNode::Resource { config, index, .. } | DagNode::DataSource { config, index, .. } => {
-                ctx.with_instance(config, index.as_ref())
+            DagNode::Resource { config, index, .. } => {
+                ctx.with_node_instance(config, false, index.as_ref())
+            }
+            DagNode::DataSource { config, index, .. } => {
+                ctx.with_node_instance(config, true, index.as_ref())
             }
             DagNode::Output { .. } => ctx,
         }
@@ -3596,14 +3659,14 @@ struct NodePlanner {
 
 impl NodePlanner {
     async fn run(&self, idx: NodeIndex, node: DagNode) -> Result<Option<serde_json::Value>> {
+        if let Some(change) = self.pre_read.get(node.address()) {
+            lock(&self.changes).insert(idx, change.clone());
+            return Ok(None);
+        }
         let skip = self.targets.as_ref().is_some_and(|t| !t.contains(&idx));
         // Every node still plans after a failure (plan is read-only), so the error reported
         // first in dependency order does not depend on timing.
         if skip {
-            return Ok(None);
-        }
-        if let Some(change) = self.pre_read.get(node.address()) {
-            lock(&self.changes).insert(idx, change.clone());
             return Ok(None);
         }
         // A data source depending on pending changes is read during apply, as in OpenTofu
@@ -5829,36 +5892,33 @@ fn targeted_nodes(
     included
 }
 
-/// Whether the `-target` address `target` selects the instance `address` (design 0002, 4.4):
-/// a resource (`module.a.x.y`) selects its instances, an instance (`x.y[0]`) itself, a module
-/// (`module.a`, `module.a[0]`) everything in it and in the modules it calls. A module step
-/// without a key selects every instance of the call, as `tofu plan -target` does
-/// (`module.b.x.y` selects `module.b["k"].x.y`).
+/// Whether the `-target` address `target` selects the instance `address`, as OpenTofu's
+/// `TargetContains` (checked with `tofu plan -target`): a resource (`module.a[0].x.y`) selects
+/// its instances in exactly that module instance, an instance (`x.y[0]`) only itself; a
+/// module instance (`module.a[0]`) everything in it and in the modules it calls, and a
+/// module target whose last step has no key (`module.a`, `module.a["k"].module.b`) every
+/// instance of that call. Any other step without a key is the instance without a key, so
+/// `module.a.x.y` does not select `module.a["k"].x.y`.
 pub fn target_selects(target: &str, address: &str) -> bool {
     use crate::config::address::{Address, ModuleInstance};
     let Ok(a) = Address::parse(address) else {
         return target == address || address.split('[').next() == Some(target);
     };
-    let m = a.module_instance();
-    let within = |t: &ModuleInstance, whole: bool| {
-        (if whole {
-            t.0.len() == m.0.len()
-        } else {
-            t.0.len() <= m.0.len()
-        }) && (t.0.iter().zip(&m.0))
-            .all(|((tn, tk), (mn, mk))| tn == mn && (tk.is_none() || tk == mk))
-    };
     if let Ok(t) = Address::parse(target) {
         return t.mode == a.mode
             && t.type_ == a.type_
             && t.name == a.name
-            && (t.key.is_none() || t.key == a.key)
-            && within(&t.module_instance(), true);
+            && t.module == a.module
+            && (t.key.is_none() || t.key == a.key);
     }
-    match ModuleInstance::parse(target) {
-        Ok(t) => !t.is_root() && within(&t, false),
-        Err(_) => false,
-    }
+    let (Ok(t), m) = (ModuleInstance::parse(target), a.module_instance()) else {
+        return false;
+    };
+    let last = t.0.len().saturating_sub(1);
+    !t.is_root()
+        && t.0.len() <= m.0.len()
+        && (t.0.iter().zip(&m.0).enumerate())
+            .all(|(i, ((tn, tk), (mn, mk)))| tn == mn && (tk == mk || (i == last && tk.is_none())))
 }
 
 /// Whether the address `a` (stored or configured) is a data source's.
@@ -6229,6 +6289,41 @@ pub fn state_graph(
     )
 }
 
+/// Refuses applying `plan` to a graph that expands other instances than it planned (a
+/// `count` or `for_each` whose inputs changed since, in a way the other checks did not see):
+/// every planned instance but those it deletes or forgets must be in the graph, and without
+/// `-target` every resource instance of the graph must be planned.
+fn refuse_other_instances(
+    graph: &resource_graph::ResourceGraph,
+    nodes: &HashMap<String, NodeIndex>,
+    plan: &PlanSummary,
+) -> Result<()> {
+    let stale = |what: String| {
+        Err(crate::state::error::Refused::error(
+            "plan_stale",
+            format!(
+                "{what}: the configuration expands other instances than this plan was made with."
+            ),
+        ))
+    };
+    let gone =
+        |c: &&PlannedChange| matches!(c.action, ResourceAction::Delete | ResourceAction::Forget);
+    for c in plan.changes.iter().filter(|c| !gone(c)) {
+        if !nodes.contains_key(&c.address) {
+            return stale(format!("{} is no longer an instance", c.address));
+        }
+    }
+    if !plan.targeted {
+        let planned: HashSet<&str> = plan.changes.iter().map(|c| c.address.as_str()).collect();
+        for n in graph.node_weights() {
+            if matches!(n, DagNode::Resource { .. }) && !planned.contains(n.address()) {
+                return stale(format!("{} was not planned", n.address()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The graph `plan` was made from (design 0002, 4.3): a `count` or `for_each` that waited for
 /// data sources expands from the values the plan read, so apply expands the instances plan
 /// expanded. `scope` types the values.
@@ -6256,12 +6351,13 @@ pub fn plan_graph(
             ))
         })
         .collect();
-    let built = resource_graph::build_graph(
+    let built = resource_graph::build_graph_in(
         workspace,
         provider_map,
         var_defaults,
         resource_graph::Expansion::Data(&values),
         false,
+        scope.fn_env.clone(),
     )?;
     if let Some(p) = built.pending.first() {
         anyhow::bail!("{}", p.error);

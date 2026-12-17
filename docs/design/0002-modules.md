@@ -729,12 +729,20 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
   providers start in `initialize_providers` (configured in the module's scope; such a module has
   one instance), and every module's resources start the root's implied defaults they resolve
   to. (5) A destroy takes a sensitive module `for_each` (`EvalScope::destroying`). (6) The
-  `for_each` that `with_instance` evaluates again is cached per resource and scope (one plan or
-  apply): every instance waits for the same dependencies.
-- **`-target`** follows `tofu plan -target`, checked: a module step without a key selects every
-  instance of that call, also inside a resource address (`module.b.null_resource.r` selects
-  `module.b["k"].null_resource.r`); an instance key selects that instance.
-- **`moved`.** Statements are ordered so that one moving to another's `from` runs first (chains
+  `for_each` that `with_instance` evaluates again is cached per resource (data sources apart)
+  and scope (one plan or apply): every instance waits for the same dependencies.
+- **`-target`** follows OpenTofu's `TargetContains`, checked with `tofu plan -target` on new
+  state: a module target whose last step has no key (`module.a`, `module.a["x"].module.b`)
+  selects every instance of that call; any other step without a key, and every step of a
+  resource target, names the instance without a key, so `module.a.null_resource.r` and
+  `module.a.module.b[1]` select nothing when `module.a` has `for_each` (tofu: "No changes").
+  Deliberate difference: for orphans (rows of instances no longer configured) OpenTofu selects
+  more loosely (`-target=module.a.null_resource.ra` plans the deletion of an orphaned
+  `module.a["y"].null_resource.ra`); oxid applies the same rule as for configured instances,
+  so a targeted run deletes fewer orphans, never more.
+- **`moved`.** A `from` still declared is refused also when it has no instances (`count = 0`,
+  a module call), checked against the configuration as well as the graph; so is a `removed`
+  block's. Statements are ordered so that one moving to another's `from` runs first (chains
   collapse; a cycle is an error), then applied to the stored rows in memory, in every instance of
   the declaring module; implied moves fill the gaps. Endpoints follow OpenTofu's
   `MoveDestination`: unkeyed on both sides moves every instance with its key; a keyed side names
@@ -775,8 +783,12 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
   The possible-move warning names `oxid state mv <old> <new>`.
 - **Saved plans.** `config_digest` also hashes every module directory's configuration files (by
   path) and `.terraform/modules/modules.json`. `files_read` holds what `file`, `filebase64`,
-  `file*sha*`, `filemd5` and `templatefile` read during the plan (path, SHA-256); apply refuses
-  before changing anything if one changed (`plan_stale`). `fileexists` and `fileset` results are
+  `file*sha*`, `filemd5` and `templatefile` read during the plan (path, SHA-256), also while
+  `count` and `for_each` are expanded (`build_graph_in` takes the run's `FnEnv`); apply refuses
+  before changing anything if one changed (`plan_stale`), and also when its graph expands
+  other instances than the plan holds (`refuse_other_instances`: a planned instance missing,
+  or, without `-target`, an instance not planned). A data source read to expand stays in a
+  targeted plan, so its apply expands as the plan did. `fileexists` and `fileset` results are
   not recorded. `FnEnv` now has the phase and plan timestamp in every plan, apply, destroy and
   `store_outputs` context (on the root scope, inherited), so `timestamp()`, `uuid()`, `bcrypt()`
   and `plantimestamp()` evaluate (a CHANGELOG entry).

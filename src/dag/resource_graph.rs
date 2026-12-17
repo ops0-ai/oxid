@@ -193,6 +193,26 @@ pub fn build_graph(
     expansion: Expansion<'_>,
     destroy: bool,
 ) -> Result<BuiltGraph> {
+    build_graph_in(
+        workspace,
+        provider_map,
+        var_values,
+        expansion,
+        destroy,
+        None,
+    )
+}
+
+/// [`build_graph`] with the run's function environment `env` (its phase, plan timestamp and
+/// log of the files functions read: a saved plan checks what `count` and `for_each` read).
+pub fn build_graph_in(
+    workspace: &WorkspaceConfig,
+    provider_map: &HashMap<String, String>,
+    var_values: &HashMap<String, Value>,
+    expansion: Expansion<'_>,
+    destroy: bool,
+    env: Option<Arc<crate::executor::functions::FnEnv>>,
+) -> Result<BuiltGraph> {
     let providers = ModuleProviders::new(workspace, provider_map)?;
     // Splats over resources without instances are known (empty), as in OpenTofu.
     let empty = statically_empty(workspace, var_values);
@@ -206,6 +226,7 @@ pub fn build_graph(
     let mut root = EvalScope::from_workspace(workspace).with_empty(&empty);
     root.expanded = Some(expanded.clone());
     root.destroying = destroy;
+    root.fn_env = env;
     let ctx =
         EvalContext::with_states(var_values.clone(), Arc::new(states)).with_scope(Arc::new(root));
     let mut b = Builder {

@@ -5174,25 +5174,15 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .await?;
 
     // Resources in config: every instance, in every module instance, as plan expands them
-    // (a `count` / `for_each` waiting for a data source: the instances state holds). One that
-    // cannot be expanded before apply leaves out the address comparison, as plan would fail.
+    // (a `count` / `for_each` waiting for a data source: the instances state holds). What
+    // plan refuses (a sensitive or unknown `for_each`) drift refuses too.
     let config_addresses: std::collections::HashSet<String> =
-        match executor::engine::state_graph(&workspace, &resources, false) {
-            Ok(built) => built
-                .graph
-                .node_weights()
-                .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
-                .map(|n| n.address().to_string())
-                .collect(),
-            Err(e) => {
-                eprintln!(
-                    "{} the configuration's instances cannot be worked out ({e:#}): only the \
-                     resources in state are compared",
-                    "warning:".yellow().bold()
-                );
-                resources.iter().map(|r| r.address.clone()).collect()
-            }
-        };
+        executor::engine::state_graph(&workspace, &resources, false)?
+            .graph
+            .node_weights()
+            .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
+            .map(|n| n.address().to_string())
+            .collect();
 
     // Resources in state
     let state_addresses: std::collections::HashSet<String> =

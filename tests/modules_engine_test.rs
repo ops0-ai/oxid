@@ -171,9 +171,10 @@ fn test_nested_modules_apply_replan_destroy() {
     assert!(!dir.path().join("modules/net/out-n1.txt").exists());
 }
 
-/// `-target` with module addresses selects as `tofu plan -target` does: a module call every
-/// instance, a module instance only itself, a resource in a module call without a key that
-/// resource in every instance.
+/// `-target` with module addresses selects as `tofu plan -target` does (OpenTofu's
+/// `TargetContains`): a module call without a key every instance, a module instance only
+/// itself, and a resource only in exactly the module instance written, so a resource in a
+/// call written without its key selects nothing.
 #[test]
 fn test_target_module_addresses() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,21 +201,31 @@ fn test_target_module_addresses() {
         ]
     );
     // With what it depends on: both `net` instances.
+    let leaf_x = [
+        "module.app[\"x\"].module.leaf.null_resource.l will be created",
+        "module.app[\"x\"].module.leaf.time_static.t will be created",
+        "module.app[\"x\"].null_resource.a will be created",
+        "module.net[0].random_id.id will be created",
+        "module.net[1].random_id.id will be created",
+    ];
+    assert_eq!(targeted("module.app[\"x\"].module.leaf"), leaf_x);
+    // tofu plan: "No changes" for each of these.
+    for t in [
+        "module.app.module.leaf.null_resource.l",
+        "module.app.null_resource.a",
+        "module.net.random_id.id",
+        "module.app.module.leaf",
+    ] {
+        assert!(targeted(t).is_empty(), "{t}");
+    }
     assert_eq!(
-        targeted("module.app[\"x\"].module.leaf"),
-        [
-            "module.app[\"x\"].module.leaf.null_resource.l will be created",
-            "module.app[\"x\"].module.leaf.time_static.t will be created",
-            "module.app[\"x\"].null_resource.a will be created",
-            "module.net[0].random_id.id will be created",
-            "module.net[1].random_id.id will be created",
-        ]
+        targeted("module.app[\"x\"].module.leaf.null_resource.l"),
+        leaf_x
+            .iter()
+            .filter(|a| !a.contains("time_static"))
+            .copied()
+            .collect::<Vec<_>>()
     );
-    let out = ok(oxid(
-        dir.path(),
-        &["plan", "-target=module.app.module.leaf.null_resource.l"],
-    ));
-    assert!(out.contains("Plan: 6 to add"), "{out}");
 }
 
 /// A module `for_each` over a data source's value: plan reads the data source first and
@@ -986,4 +997,97 @@ fn test_explicit_moves_before_implied_ones() {
         out.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
         "{out}"
     );
+}
+
+// ─── Found by review ────────────────────────────────────────────────────────
+
+/// A saved plan whose `for_each` read a file that changed since is refused before anything
+/// changes: what `count` / `for_each` read while the graph is built is recorded too, and
+/// apply refuses a graph whose instances differ from the plan's.
+#[test]
+fn test_saved_plan_refused_when_an_expansion_input_changed() {
+    let dir = project(&[
+        (
+            "main.tf",
+            "resource \"null_resource\" \"r\" {\n  for_each = toset(split(\",\", trimspace(file(\"list.txt\"))))\n}\n",
+        ),
+        ("list.txt", "a,b"),
+    ]);
+    let d = dir.path();
+    let out = ok(oxid(d, &["plan", "-out=p.plan"]));
+    assert!(out.contains("Plan: 2 to add"), "{out}");
+    std::fs::write(d.join("list.txt"), "c,d,e").unwrap();
+    let out = fails(oxid(d, &["apply", "p.plan"]));
+    assert!(
+        out.contains("list.txt (read by a function during plan) changed"),
+        "{out}"
+    );
+    assert!(addresses(d).is_empty());
+}
+
+/// A targeted plan of a configuration whose module `for_each` waits for a data source keeps
+/// that read in the plan, so its apply expands the module as the plan did (OpenTofu applies
+/// it).
+#[test]
+fn test_targeted_plan_with_a_data_driven_expansion_applies() {
+    let dir = project(&[
+        (
+            "main.tf",
+            "data \"null_data_source\" \"d\" {\n  inputs = { a = \"x\" }\n}\nmodule \"m\" {\n  source   = \"./mod\"\n  for_each = data.null_data_source.d.outputs\n}\nresource \"null_resource\" \"other\" {}\n",
+        ),
+        ("mod/main.tf", "resource \"null_resource\" \"r\" {}\n"),
+    ]);
+    ok(oxid(
+        dir.path(),
+        &["plan", "-target=null_resource.other", "-out=p.plan"],
+    ));
+    ok(oxid(dir.path(), &["apply", "p.plan"]));
+    assert_eq!(addresses(dir.path()), ["null_resource.other"]);
+}
+
+/// A data source and a resource of one type and name, both with `for_each` whose keys are
+/// known and values not: each evaluates its own `for_each` again (the cache keys them apart).
+#[test]
+fn test_same_named_data_source_and_resource_for_each() {
+    let dir = project(&[(
+        "main.tf",
+        r#"
+resource "random_pet" "p" {}
+resource "local_file" "f" {
+  for_each = { a = random_pet.p.id }
+  filename = "${path.module}/f-${each.key}.txt"
+  content  = each.value
+}
+data "local_file" "f" {
+  for_each = local_file.f
+  filename = each.value.filename
+}
+output "c" { value = data.local_file.f["a"].content }
+"#,
+    )]);
+    let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert!(out.contains("c = \""), "{out}");
+}
+
+/// `moved` and `removed` blocks naming a resource or module call still declared are refused
+/// even when it has no instances (`count = 0`), as OpenTofu refuses them.
+#[test]
+fn test_moved_and_removed_from_still_declared_without_instances() {
+    let dir = project(&[("main.tf", "resource \"null_resource\" \"a\" {}\n")]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    for (src, want) in [
+        (
+            "resource \"null_resource\" \"a\" {\n  count = 0\n}\nresource \"null_resource\" \"b\" {}\nmoved {\n  from = null_resource.a\n  to   = null_resource.b\n}\n",
+            "Moved object still exists",
+        ),
+        (
+            "resource \"null_resource\" \"a\" {\n  count = 0\n}\nremoved {\n  from = null_resource.a\n  lifecycle { destroy = false }\n}\n",
+            "Removed resource block still exists",
+        ),
+    ] {
+        write(dir.path(), &[("main.tf", src)]);
+        let out = fails(oxid(dir.path(), &["plan"]));
+        assert!(out.contains(want), "{out}");
+    }
+    assert_eq!(addresses(dir.path()), ["null_resource.a"]);
 }
