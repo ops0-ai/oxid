@@ -636,6 +636,12 @@ impl ResourceEngine {
         for change in &mut changes {
             change.moved_from = moves.get(&change.address).cloned();
             change.moved_object = moved_objects.get(&change.address).cloned();
+            // Moved to an address the configuration does not have.
+            if change.moved_from.is_some()
+                && change.action_reason.as_deref() == Some("delete_because_no_resource_config")
+            {
+                change.action_reason = Some("delete_because_no_move_target".into());
+            }
             let schema = if is_data_address(&change.address) {
                 self.provider_manager
                     .get_data_source_schema(&change.provider_source, &change.resource_type)
@@ -4090,13 +4096,14 @@ impl NodePlanner {
                 };
                 // A tainted object (a create that failed part way) is replaced, as in OpenTofu,
                 // and so is one whose `replace_triggered_by` names a change.
+                // The reason as OpenTofu gives it when several hold: tainted, then triggered.
                 let (action, action_reason) = match action {
-                    ResourceAction::NoOp | ResourceAction::Update
+                    ResourceAction::NoOp | ResourceAction::Update | ResourceAction::Replace
                         if stored.is_some_and(|s| s.tainted) =>
                     {
                         (ResourceAction::Replace, Some("replace_because_tainted"))
                     }
-                    ResourceAction::NoOp | ResourceAction::Update
+                    ResourceAction::NoOp | ResourceAction::Update | ResourceAction::Replace
                         if !self.destroy && self.replace_triggered(node, &eval_ctx)? =>
                     {
                         (ResourceAction::Replace, Some("replace_by_triggers"))
@@ -4842,7 +4849,10 @@ fn reference_traversals(parts: &[String], bound: &mut Vec<String>, out: &mut Vec
         }
         s
     };
-    if !bound.contains(&parts[0]) && parts.len() > 1 {
+    let Some(first) = parts.first() else {
+        return;
+    };
+    if !bound.contains(first) && parts.len() > 1 {
         // The object named: the subject, and an address it adds after the traversals.
         let named = match parts[0].as_str() {
             "data" => 3,

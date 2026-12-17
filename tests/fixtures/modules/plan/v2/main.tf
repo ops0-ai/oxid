@@ -11,10 +11,12 @@ resource "null_resource" "keep" {
 }
 
 resource "terraform_data" "trig" {
-  input = "two"
+  input            = "two"
+  triggers_replace = "x"
 }
 
 resource "null_resource" "rtb" {
+  triggers   = { t = "2" }
   depends_on = [null_resource.keep]
   lifecycle {
     replace_triggered_by = [terraform_data.trig.output, null_resource.cnt[0]]
@@ -31,6 +33,11 @@ resource "null_resource" "m2" {}
 moved {
   from = null_resource.into
   to   = module.app["a"].null_resource.into
+}
+
+moved {
+  from = null_resource.lost
+  to   = null_resource.found
 }
 
 removed {
@@ -74,4 +81,8 @@ output "late" {
   value       = data.local_file.late.content
   description = "read at apply"
   depends_on  = [null_resource.rtb]
+}
+
+output "keepid" {
+  value = null_resource.keep.id
 }

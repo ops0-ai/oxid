@@ -862,52 +862,68 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
 - **Reasons.** `PlannedChange::action_reason` (OpenTofu's `action_reason`, saved in plans) is set
   by the engine: `delete_reason` for rows no node has (`no_resource_config` when the module path
   or the resource is not configured, `no_module` when the call is but that instance is not
-  expanded, `count_index`, `each_key`, `wrong_repetition`), also for forgets (OpenTofu gives
-  forgets `delete_because_no_resource_config`), none in a destroy; `replace_because_tainted`,
-  `replace_by_triggers`, `replace_because_cannot_update`; `read_because_config_unknown`,
-  `read_because_dependency_pending`. The human plan prints the matching line under the header
-  (none for a forget, as OpenTofu); a move with a change prints `# (moved from x)` under it, one
-  without prints `# x has moved to y` and the object.
+  expanded, `count_index`, `each_key`, `wrong_repetition`; `no_move_target` for a row moved to an
+  address not configured), also for forgets (OpenTofu gives forgets
+  `delete_because_no_resource_config`), none in a destroy; `replace_because_tainted`,
+  `replace_by_triggers`, `replace_because_cannot_update`, in that order when several hold (a
+  tainted replacement shows no `# forces replacement` and has no `replace_paths`, as in
+  OpenTofu); `read_because_config_unknown`, `read_because_dependency_pending`. The human plan
+  prints the matching line under the header (none for a forget, as OpenTofu), then, for a move
+  with a change, `# (moved from x)`; a move without one prints `# x has moved to y` and the
+  object.
 - **Human plan.** Changes sorted as `AbsResourceInstance.Less` (`tofu_order`); the block header
   from `config::address`; attributes rendered by the output renderer (`render_as`/`diff_as`, now
   with a `maps` mode: quoted keys, "element", `-> null` for a removed element), sorted, null ones
-  left out, unchanged ones hidden but `id`, `name`, `tags`; a forgotten object as OpenTofu 1.11.5
-  prints it (four columns to the left, closing brace at column 0); `jsonencode(...)` for strings
-  holding a JSON object or list; Go's `strconv.Quote` for strings (`cty::set::go_quote`); the
-  legend in OpenTofu's order. A deferred read shows the schema's attributes: its `user_config` is
-  the planned data object (configuration plus unknown computed attributes), which only display,
-  plan JSON and marks read. Byte-identical to `tofu plan` from "will perform the following
-  actions" to the summary on the fixtures compared (moves into a module, `removed`,
-  `replace_triggered_by`, every delete reason, nested `count`/`for_each` modules, deferred read).
+  left out, unchanged ones hidden but `id`, `name`, `tags`, names padded to the longest non-null
+  one, hidden ones included (inside objects and maps too), as OpenTofu pads them; a forgotten
+  object as OpenTofu 1.11.5 prints it (four columns to the left, closing brace at column 0);
+  `jsonencode(...)` for strings holding a JSON object or list, diffed inside; Go's
+  `strconv.Quote` for strings (`cty::set::go_quote`); the legend in OpenTofu's order. A deferred
+  read shows the schema's attributes: its `user_config` is the planned data object
+  (configuration plus unknown computed attributes), which only display, plan JSON and marks
+  read. Byte-identical to `tofu plan` from "will perform the following actions" to the summary,
+  and in "Changes to Outputs", on the configurations compared (moves into a module and to an
+  address not configured, `removed`, `replace_triggered_by` alone and with a forced
+  replacement, every delete reason, nested `count`/`for_each` modules, a deferred read,
+  `jsonencode` values created and updated, control characters, padding to hidden names).
 - **Plan JSON.** Written as `tofu show -json`: `module_address`, `action_reason`, `replace_paths`;
   `resource_changes` in `tofu_order`; `planned_values` and the new `prior_state` nested by module
-  instance (`module_tree`; intermediate modules included); `planned_values` resources sorted by
-  address text (`x[10]` before `x[2]`, as OpenTofu), `prior_state`'s in `tofu_order`; forgets in
-  `planned_values` without values; data sources read during the plan in `prior_state`, not in
-  `resource_changes`; `omit_unknowns` for `after` and values; `after_unknown` `{}` when wholly
-  known, else OpenTofu's shape; outputs with `type` (`PlannedOutput::value_type`, from the typed
-  value), `before`, partly known values (`PlannedOutput::value` now keeps a partly known value,
-  `value_known` false); `prior_state.values.outputs` holds the outputs evaluated in the plan, as
-  OpenTofu's does; `timestamp`; empty sections and fields left out. `configuration`: every
-  module's `outputs`; `config_references` lists references as `marshalExpression` does (the
-  reference, its shorter traversals, then the unkeyed resource or call), skipping names bound by
-  `for`, splats and `dynamic`; `expr_to_config_json` writes a constant only for an expression
-  without references or function calls (`check_constant`), else `{}`; `argument_config_json`
-  writes only `block_paths` as block lists; resources managed first, then data sources, each by
-  address; variables with `type` and `required`; root providers (declared and implied) keyed by
-  local name and inherited by children. All 33 reference forms of a probe configuration match.
+  instance (`module_tree`; intermediate modules included; child modules by address text);
+  `planned_values` resources sorted by address text (`x[10]` before `x[2]`, as OpenTofu),
+  `prior_state`'s in `tofu_order`; forgets in `planned_values` without values; data sources read
+  during the plan in `prior_state`, not in `resource_changes`; `omit_unknowns` for `after` and
+  values; `after_unknown` `{}` when wholly known, else OpenTofu's shape; outputs with `type`
+  (`PlannedOutput::value_type`, from the typed value), `before`, partly known values
+  (`PlannedOutput::value` now keeps a partly known value, `value_known` false);
+  `prior_state.values.outputs` holds the stored outputs with the values the plan knows over
+  them, as OpenTofu's does (a stored value's type is guessed from its JSON); `timestamp`; empty
+  sections and fields left out. `configuration`: every module's `outputs`; `config_references`
+  lists references as `marshalExpression` does (the reference, its shorter traversals, then the
+  unkeyed resource or call), skipping names bound by `for`, splats and `dynamic`;
+  `expr_to_config_json` writes a constant only for an expression without references or function
+  calls (`check_constant`), else `{}`; `argument_config_json` writes only `block_paths` as block
+  lists; resources managed first, then data sources, each by address; variables with `type` and
+  `required`; root providers (declared and implied) keyed by local name and inherited by
+  children. All 33 reference forms of a probe configuration match.
 - **Apply.** `store_outputs` prints the apply's summary after every output evaluated (the design's
   "For T7" note in 4.2).
 - **Deliberate differences** (recorded in the CHANGELOG): oxid's name; `applyable` and `complete`
-  kept; no `relevant_attributes`; no `depends_on` on `prior_state` objects (no dependencies in
-  state); `schema_version` 0; without the provider schema in the plan, nested blocks show as
-  attributes (a list of objects with quoted keys), hidden blocks count as attributes, and
-  `after_sensitive`/`sensitive_values` lack OpenTofu's `{}` for an unknown map or object (whose
-  type oxid's unknown does not carry); a marks-only change shows the attribute without
-  OpenTofu's warning comment; `terraform_data`'s object values show as maps until T9 stores their
-  types (wrapped dynamic values of an object type already show as objects). Child modules are
-  sorted by address text in both trees, as OpenTofu sorts them. Not compared: `plan -destroy` (the session's hook refuses
-  destroy commands).
+  kept; no `relevant_attributes`; no `depends_on` or `tainted` on `prior_state` objects (oxid
+  keeps no dependencies in state); `schema_version` 0; without the provider schema in the plan,
+  nested blocks show as attributes (a list of objects with quoted keys), hidden blocks count as
+  attributes, and `after_sensitive`/`sensitive_values` lack OpenTofu's `{}` for an unknown map
+  or object (whose type oxid's unknown does not carry); a mark inside a map or object marks the
+  whole attribute there and in the human plan (more, never less; as before T7); a marks-only
+  change shows the attribute without OpenTofu's warning comment; a child module's implied
+  provider inherits the root's key for the same provider even where the root resolves it
+  through another local name (`rnd = { source = "hashicorp/random" }`: oxid `rnd`, OpenTofu
+  `random`); `terraform_data`'s object values show as maps until T9 stores their types (wrapped
+  dynamic values of an object type already show as objects). Not compared: `plan -destroy` (the
+  session's hook refuses destroy commands).
+- **Found, not changed** (pre-existing, outside T7's files or scope): changing `count` to
+  `for_each` moves `x[0]` to `x["0"]` where OpenTofu deletes and creates (it implies moves only
+  between no key and `[0]`); a `-0` variable shows as `-0`; an apply with no changes prints no
+  `Apply complete!` line; apply lists outputs in configuration order, OpenTofu by name.
 
 ### 4.6 State (T1)
 

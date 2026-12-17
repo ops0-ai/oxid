@@ -3,9 +3,11 @@
 //! `oxid show --json` writes it, compared with what `tofu plan` and `tofu show -json` gave for the
 //! same two steps (committed as `tofu-plan.txt` and `tofu-plan.json`, ids written `ID`). The
 //! fixture has nested `count` and `for_each` modules, `moved` and `removed` blocks,
-//! `replace_triggered_by`, a data source read during apply and every reason OpenTofu gives for a
-//! delete. Runs the real hashicorp/null and local providers (downloaded on first use, so it needs
-//! network access) with modules allowed by `OXID_TEST_FAULT=allow-modules:load`.
+//! `replace_triggered_by` (also with a forced replacement), a move to an address not configured,
+//! attributes padded to hidden names, outputs removed and unknown, a data source read during
+//! apply and every reason OpenTofu gives for a delete. Runs the real hashicorp/null and local
+//! providers (downloaded on first use, so it needs network access) with modules allowed by
+//! `OXID_TEST_FAULT=allow-modules:load`.
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -159,7 +161,7 @@ fn test_module_plan_matches_tofu() {
     let expected = std::fs::read_to_string(fixture.join("tofu-plan.txt")).unwrap();
     assert_same("the plan", &actions(&expected), &actions(&plan));
     assert!(
-        plan.contains("Plan: 2 to add, 2 to change, 7 to destroy, 1 to forget."),
+        plan.contains("Plan: 2 to add, 2 to change, 8 to destroy, 1 to forget."),
         "{plan}"
     );
 

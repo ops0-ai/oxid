@@ -19,7 +19,7 @@
           }
         ],
         "value": {
-          "a": "a:648652480058974993"
+          "a": "a:6913926056236944305"
         }
       },
       "ids": {
@@ -41,18 +41,21 @@
           ]
         ],
         "value": [
-          "8952721764357918370",
-          "7401226648343098434",
-          "8063392786345863404",
-          "5016946597450067472",
-          "8121936197719288486",
-          "8710183934378363952",
-          "4468263899712497445",
-          "8628448332760469138",
-          "3984037244544035870",
-          "2747649417500358274",
-          "2368817996213113315"
+          "1711719659134309532",
+          "7687415121792596043",
+          "9165685086431392377",
+          "5636073630377645254",
+          "1742059615367724205",
+          "589841306593604670",
+          "1892611752606094624",
+          "2329242323213483315",
+          "8466844317561690570",
+          "5622272094629083159",
+          "5110149314534710380"
         ]
+      },
+      "keepid": {
+        "sensitive": false
       },
       "late": {
         "sensitive": false
@@ -83,7 +86,7 @@
           "provider_name": "registry.opentofu.org/hashicorp/null",
           "schema_version": 0,
           "values": {
-            "id": "7614310077816168933",
+            "id": "6188843268410040089",
             "triggers": null
           },
           "sensitive_values": {}
@@ -97,7 +100,7 @@
           "provider_name": "registry.opentofu.org/hashicorp/null",
           "schema_version": 0,
           "values": {
-            "id": "769421663888850644",
+            "id": "4014237301094378635",
             "triggers": null
           },
           "sensitive_values": {}
@@ -136,7 +139,7 @@
           "provider_name": "registry.opentofu.org/hashicorp/null",
           "schema_version": 0,
           "values": {
-            "id": "7772050633310124055",
+            "id": "6850081860168383353",
             "triggers": null
           },
           "sensitive_values": {}
@@ -149,9 +152,13 @@
           "provider_name": "registry.opentofu.org/hashicorp/null",
           "schema_version": 0,
           "values": {
-            "triggers": null
+            "triggers": {
+              "t": "2"
+            }
           },
-          "sensitive_values": {}
+          "sensitive_values": {
+            "triggers": {}
+          }
         },
         {
           "address": "terraform_data.trig",
@@ -161,9 +168,9 @@
           "provider_name": "terraform.io/builtin/terraform",
           "schema_version": 0,
           "values": {
-            "id": "ba116455-fdb0-3597-0a23-0457ab7c715d",
+            "id": "0f7feae5-b641-d540-984d-6e8efe808212",
             "input": "two",
-            "triggers_replace": null
+            "triggers_replace": "x"
           },
           "sensitive_values": {}
         }
@@ -179,7 +186,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "964362508504148993",
+                "id": "3955097804093509326",
                 "triggers": null
               },
               "sensitive_values": {}
@@ -192,7 +199,7 @@
               "provider_name": "terraform.io/builtin/terraform",
               "schema_version": 0,
               "values": {
-                "id": "9609ab38-2e11-c717-b7d9-0c8fd41483d8",
+                "id": "a62a1fb9-1056-ade3-1d1e-35218425f602",
                 "input": "a-11-v2",
                 "triggers_replace": null
               },
@@ -211,9 +218,9 @@
                   "provider_name": "registry.opentofu.org/hashicorp/null",
                   "schema_version": 0,
                   "values": {
-                    "id": "648652480058974993",
+                    "id": "6913926056236944305",
                     "triggers": {
-                      "in": "9609ab38-2e11-c717-b7d9-0c8fd41483d8"
+                      "in": "a62a1fb9-1056-ade3-1d1e-35218425f602"
                     }
                   },
                   "sensitive_values": {
@@ -235,7 +242,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "8952721764357918370",
+                "id": "1711719659134309532",
                 "triggers": {
                   "i": "0"
                 }
@@ -257,7 +264,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "2368817996213113315",
+                "id": "5110149314534710380",
                 "triggers": {
                   "i": "10"
                 }
@@ -279,7 +286,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "7401226648343098434",
+                "id": "7687415121792596043",
                 "triggers": {
                   "i": "1"
                 }
@@ -301,7 +308,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "8063392786345863404",
+                "id": "9165685086431392377",
                 "triggers": {
                   "i": "2"
                 }
@@ -323,7 +330,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "5016946597450067472",
+                "id": "5636073630377645254",
                 "triggers": {
                   "i": "3"
                 }
@@ -345,7 +352,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "8121936197719288486",
+                "id": "1742059615367724205",
                 "triggers": {
                   "i": "4"
                 }
@@ -367,7 +374,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "8710183934378363952",
+                "id": "589841306593604670",
                 "triggers": {
                   "i": "5"
                 }
@@ -389,7 +396,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "4468263899712497445",
+                "id": "1892611752606094624",
                 "triggers": {
                   "i": "6"
                 }
@@ -411,7 +418,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "8628448332760469138",
+                "id": "2329242323213483315",
                 "triggers": {
                   "i": "7"
                 }
@@ -433,7 +440,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "3984037244544035870",
+                "id": "8466844317561690570",
                 "triggers": {
                   "i": "8"
                 }
@@ -455,7 +462,7 @@
               "provider_name": "registry.opentofu.org/hashicorp/null",
               "schema_version": 0,
               "values": {
-                "id": "2747649417500358274",
+                "id": "5622272094629083159",
                 "triggers": {
                   "i": "9"
                 }
@@ -512,11 +519,11 @@
           "no-op"
         ],
         "before": {
-          "id": "7614310077816168933",
+          "id": "6188843268410040089",
           "triggers": null
         },
         "after": {
-          "id": "7614310077816168933",
+          "id": "6188843268410040089",
           "triggers": null
         },
         "after_unknown": {},
@@ -536,11 +543,11 @@
           "no-op"
         ],
         "before": {
-          "id": "769421663888850644",
+          "id": "4014237301094378635",
           "triggers": null
         },
         "after": {
-          "id": "769421663888850644",
+          "id": "4014237301094378635",
           "triggers": null
         },
         "after_unknown": {},
@@ -560,7 +567,7 @@
           "delete"
         ],
         "before": {
-          "id": "8680206585980261384",
+          "id": "259501239767125147",
           "triggers": null
         },
         "after": null,
@@ -581,7 +588,7 @@
           "forget"
         ],
         "before": {
-          "id": "2427879757889391067",
+          "id": "3978263087999699132",
           "triggers": {
             "a": "b"
           }
@@ -596,6 +603,28 @@
       "action_reason": "delete_because_no_resource_config"
     },
     {
+      "address": "null_resource.found",
+      "previous_address": "null_resource.lost",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "found",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "delete"
+        ],
+        "before": {
+          "id": "8363464690611322199",
+          "triggers": null
+        },
+        "after": null,
+        "after_unknown": {},
+        "before_sensitive": {},
+        "after_sensitive": false
+      },
+      "action_reason": "delete_because_no_move_target"
+    },
+    {
       "address": "null_resource.gone",
       "mode": "managed",
       "type": "null_resource",
@@ -606,7 +635,7 @@
           "delete"
         ],
         "before": {
-          "id": "7539731322812263838",
+          "id": "6879541296074554352",
           "triggers": null
         },
         "after": null,
@@ -628,7 +657,7 @@
           "create"
         ],
         "before": {
-          "id": "4848286908393354463",
+          "id": "4120072918141217932",
           "triggers": {
             "a": "1"
           }
@@ -669,11 +698,11 @@
           "no-op"
         ],
         "before": {
-          "id": "7772050633310124055",
+          "id": "6850081860168383353",
           "triggers": null
         },
         "after": {
-          "id": "7772050633310124055",
+          "id": "6850081860168383353",
           "triggers": null
         },
         "after_unknown": {},
@@ -693,17 +722,31 @@
           "create"
         ],
         "before": {
-          "id": "582724038774366099",
-          "triggers": null
+          "id": "3986122290973178239",
+          "triggers": {
+            "t": "1"
+          }
         },
         "after": {
-          "triggers": null
+          "triggers": {
+            "t": "2"
+          }
         },
         "after_unknown": {
-          "id": true
+          "id": true,
+          "triggers": {}
         },
-        "before_sensitive": {},
-        "after_sensitive": {}
+        "before_sensitive": {
+          "triggers": {}
+        },
+        "after_sensitive": {
+          "triggers": {}
+        },
+        "replace_paths": [
+          [
+            "triggers"
+          ]
+        ]
       },
       "action_reason": "replace_by_triggers"
     },
@@ -718,15 +761,15 @@
           "update"
         ],
         "before": {
-          "id": "ba116455-fdb0-3597-0a23-0457ab7c715d",
+          "id": "0f7feae5-b641-d540-984d-6e8efe808212",
           "input": "one",
           "output": "one",
-          "triggers_replace": null
+          "triggers_replace": "x"
         },
         "after": {
-          "id": "ba116455-fdb0-3597-0a23-0457ab7c715d",
+          "id": "0f7feae5-b641-d540-984d-6e8efe808212",
           "input": "two",
-          "triggers_replace": null
+          "triggers_replace": "x"
         },
         "after_unknown": {
           "output": true
@@ -748,11 +791,11 @@
           "no-op"
         ],
         "before": {
-          "id": "964362508504148993",
+          "id": "3955097804093509326",
           "triggers": null
         },
         "after": {
-          "id": "964362508504148993",
+          "id": "3955097804093509326",
           "triggers": null
         },
         "after_unknown": {},
@@ -772,13 +815,13 @@
           "update"
         ],
         "before": {
-          "id": "9609ab38-2e11-c717-b7d9-0c8fd41483d8",
+          "id": "a62a1fb9-1056-ade3-1d1e-35218425f602",
           "input": "a-11",
           "output": "a-11",
           "triggers_replace": null
         },
         "after": {
-          "id": "9609ab38-2e11-c717-b7d9-0c8fd41483d8",
+          "id": "a62a1fb9-1056-ade3-1d1e-35218425f602",
           "input": "a-11-v2",
           "triggers_replace": null
         },
@@ -801,7 +844,7 @@
           "delete"
         ],
         "before": {
-          "id": "c34f0c75-e3cd-5f63-0910-90b9838cb637",
+          "id": "cd383cba-70a4-017a-2412-01f5e23b6b91",
           "input": "b-11",
           "output": "b-11",
           "triggers_replace": null
@@ -825,13 +868,13 @@
           "no-op"
         ],
         "before": {
-          "id": "8952721764357918370",
+          "id": "1711719659134309532",
           "triggers": {
             "i": "0"
           }
         },
         "after": {
-          "id": "8952721764357918370",
+          "id": "1711719659134309532",
           "triggers": {
             "i": "0"
           }
@@ -857,13 +900,13 @@
           "no-op"
         ],
         "before": {
-          "id": "7401226648343098434",
+          "id": "7687415121792596043",
           "triggers": {
             "i": "1"
           }
         },
         "after": {
-          "id": "7401226648343098434",
+          "id": "7687415121792596043",
           "triggers": {
             "i": "1"
           }
@@ -889,13 +932,13 @@
           "no-op"
         ],
         "before": {
-          "id": "8063392786345863404",
+          "id": "9165685086431392377",
           "triggers": {
             "i": "2"
           }
         },
         "after": {
-          "id": "8063392786345863404",
+          "id": "9165685086431392377",
           "triggers": {
             "i": "2"
           }
@@ -921,13 +964,13 @@
           "no-op"
         ],
         "before": {
-          "id": "5016946597450067472",
+          "id": "5636073630377645254",
           "triggers": {
             "i": "3"
           }
         },
         "after": {
-          "id": "5016946597450067472",
+          "id": "5636073630377645254",
           "triggers": {
             "i": "3"
           }
@@ -953,13 +996,13 @@
           "no-op"
         ],
         "before": {
-          "id": "8121936197719288486",
+          "id": "1742059615367724205",
           "triggers": {
             "i": "4"
           }
         },
         "after": {
-          "id": "8121936197719288486",
+          "id": "1742059615367724205",
           "triggers": {
             "i": "4"
           }
@@ -985,13 +1028,13 @@
           "no-op"
         ],
         "before": {
-          "id": "8710183934378363952",
+          "id": "589841306593604670",
           "triggers": {
             "i": "5"
           }
         },
         "after": {
-          "id": "8710183934378363952",
+          "id": "589841306593604670",
           "triggers": {
             "i": "5"
           }
@@ -1017,13 +1060,13 @@
           "no-op"
         ],
         "before": {
-          "id": "4468263899712497445",
+          "id": "1892611752606094624",
           "triggers": {
             "i": "6"
           }
         },
         "after": {
-          "id": "4468263899712497445",
+          "id": "1892611752606094624",
           "triggers": {
             "i": "6"
           }
@@ -1049,13 +1092,13 @@
           "no-op"
         ],
         "before": {
-          "id": "8628448332760469138",
+          "id": "2329242323213483315",
           "triggers": {
             "i": "7"
           }
         },
         "after": {
-          "id": "8628448332760469138",
+          "id": "2329242323213483315",
           "triggers": {
             "i": "7"
           }
@@ -1081,13 +1124,13 @@
           "no-op"
         ],
         "before": {
-          "id": "3984037244544035870",
+          "id": "8466844317561690570",
           "triggers": {
             "i": "8"
           }
         },
         "after": {
-          "id": "3984037244544035870",
+          "id": "8466844317561690570",
           "triggers": {
             "i": "8"
           }
@@ -1113,13 +1156,13 @@
           "no-op"
         ],
         "before": {
-          "id": "2747649417500358274",
+          "id": "5622272094629083159",
           "triggers": {
             "i": "9"
           }
         },
         "after": {
-          "id": "2747649417500358274",
+          "id": "5622272094629083159",
           "triggers": {
             "i": "9"
           }
@@ -1145,13 +1188,13 @@
           "no-op"
         ],
         "before": {
-          "id": "2368817996213113315",
+          "id": "5110149314534710380",
           "triggers": {
             "i": "10"
           }
         },
         "after": {
-          "id": "2368817996213113315",
+          "id": "5110149314534710380",
           "triggers": {
             "i": "10"
           }
@@ -1177,7 +1220,7 @@
           "delete"
         ],
         "before": {
-          "id": "4839324335598151858",
+          "id": "980797523472254753",
           "triggers": {
             "in": "x"
           }
@@ -1203,15 +1246,15 @@
           "no-op"
         ],
         "before": {
-          "id": "648652480058974993",
+          "id": "6913926056236944305",
           "triggers": {
-            "in": "9609ab38-2e11-c717-b7d9-0c8fd41483d8"
+            "in": "a62a1fb9-1056-ade3-1d1e-35218425f602"
           }
         },
         "after": {
-          "id": "648652480058974993",
+          "id": "6913926056236944305",
           "triggers": {
-            "in": "9609ab38-2e11-c717-b7d9-0c8fd41483d8"
+            "in": "a62a1fb9-1056-ade3-1d1e-35218425f602"
           }
         },
         "after_unknown": {},
@@ -1235,9 +1278,9 @@
           "delete"
         ],
         "before": {
-          "id": "9199379800841019640",
+          "id": "4050944312817585168",
           "triggers": {
-            "in": "c34f0c75-e3cd-5f63-0910-90b9838cb637"
+            "in": "cd383cba-70a4-017a-2412-01f5e23b6b91"
           }
         },
         "after": null,
@@ -1256,12 +1299,22 @@
         "update"
       ],
       "before": {
-        "a": "a:648652480058974993",
-        "b": "b:9199379800841019640"
+        "a": "a:6913926056236944305",
+        "b": "b:4050944312817585168"
       },
       "after": {
-        "a": "a:648652480058974993"
+        "a": "a:6913926056236944305"
       },
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "dropme": {
+      "actions": [
+        "delete"
+      ],
+      "before": "x",
+      "after": null,
       "after_unknown": false,
       "before_sensitive": false,
       "after_sensitive": false
@@ -1271,32 +1324,41 @@
         "no-op"
       ],
       "before": [
-        "8952721764357918370",
-        "7401226648343098434",
-        "8063392786345863404",
-        "5016946597450067472",
-        "8121936197719288486",
-        "8710183934378363952",
-        "4468263899712497445",
-        "8628448332760469138",
-        "3984037244544035870",
-        "2747649417500358274",
-        "2368817996213113315"
+        "1711719659134309532",
+        "7687415121792596043",
+        "9165685086431392377",
+        "5636073630377645254",
+        "1742059615367724205",
+        "589841306593604670",
+        "1892611752606094624",
+        "2329242323213483315",
+        "8466844317561690570",
+        "5622272094629083159",
+        "5110149314534710380"
       ],
       "after": [
-        "8952721764357918370",
-        "7401226648343098434",
-        "8063392786345863404",
-        "5016946597450067472",
-        "8121936197719288486",
-        "8710183934378363952",
-        "4468263899712497445",
-        "8628448332760469138",
-        "3984037244544035870",
-        "2747649417500358274",
-        "2368817996213113315"
+        "1711719659134309532",
+        "7687415121792596043",
+        "9165685086431392377",
+        "5636073630377645254",
+        "1742059615367724205",
+        "589841306593604670",
+        "1892611752606094624",
+        "2329242323213483315",
+        "8466844317561690570",
+        "5622272094629083159",
+        "5110149314534710380"
       ],
       "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "keepid": {
+      "actions": [
+        "update"
+      ],
+      "before": "4120072918141217932",
+      "after_unknown": true,
       "before_sensitive": false,
       "after_sensitive": false
     },
@@ -1328,7 +1390,7 @@
         "apps": {
           "sensitive": false,
           "value": {
-            "a": "a:648652480058974993"
+            "a": "a:6913926056236944305"
           },
           "type": [
             "object",
@@ -1337,20 +1399,25 @@
             }
           ]
         },
+        "dropme": {
+          "sensitive": false,
+          "value": "x",
+          "type": "string"
+        },
         "ids": {
           "sensitive": false,
           "value": [
-            "8952721764357918370",
-            "7401226648343098434",
-            "8063392786345863404",
-            "5016946597450067472",
-            "8121936197719288486",
-            "8710183934378363952",
-            "4468263899712497445",
-            "8628448332760469138",
-            "3984037244544035870",
-            "2747649417500358274",
-            "2368817996213113315"
+            "1711719659134309532",
+            "7687415121792596043",
+            "9165685086431392377",
+            "5636073630377645254",
+            "1742059615367724205",
+            "589841306593604670",
+            "1892611752606094624",
+            "2329242323213483315",
+            "8466844317561690570",
+            "5622272094629083159",
+            "5110149314534710380"
           ],
           "type": [
             "tuple",
@@ -1369,6 +1436,11 @@
             ]
           ]
         },
+        "keepid": {
+          "sensitive": false,
+          "value": "4120072918141217932",
+          "type": "string"
+        },
         "secret": {
           "sensitive": true,
           "value": "s3cr3t",
@@ -1386,7 +1458,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "7614310077816168933",
+              "id": "6188843268410040089",
               "triggers": null
             },
             "sensitive_values": {}
@@ -1400,7 +1472,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "769421663888850644",
+              "id": "4014237301094378635",
               "triggers": null
             },
             "sensitive_values": {}
@@ -1414,7 +1486,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "8680206585980261384",
+              "id": "259501239767125147",
               "triggers": null
             },
             "sensitive_values": {}
@@ -1427,7 +1499,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "2427879757889391067",
+              "id": "3978263087999699132",
               "triggers": {
                 "a": "b"
               }
@@ -1437,6 +1509,19 @@
             }
           },
           {
+            "address": "null_resource.found",
+            "mode": "managed",
+            "type": "null_resource",
+            "name": "found",
+            "provider_name": "registry.opentofu.org/hashicorp/null",
+            "schema_version": 0,
+            "values": {
+              "id": "8363464690611322199",
+              "triggers": null
+            },
+            "sensitive_values": {}
+          },
+          {
             "address": "null_resource.gone",
             "mode": "managed",
             "type": "null_resource",
@@ -1444,7 +1529,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "7539731322812263838",
+              "id": "6879541296074554352",
               "triggers": null
             },
             "sensitive_values": {}
@@ -1457,7 +1542,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "4848286908393354463",
+              "id": "4120072918141217932",
               "triggers": {
                 "a": "1"
               }
@@ -1474,7 +1559,7 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "7772050633310124055",
+              "id": "6850081860168383353",
               "triggers": null
             },
             "sensitive_values": {}
@@ -1487,10 +1572,14 @@
             "provider_name": "registry.opentofu.org/hashicorp/null",
             "schema_version": 0,
             "values": {
-              "id": "582724038774366099",
-              "triggers": null
+              "id": "3986122290973178239",
+              "triggers": {
+                "t": "1"
+              }
             },
-            "sensitive_values": {},
+            "sensitive_values": {
+              "triggers": {}
+            },
             "depends_on": [
               "null_resource.cnt",
               "null_resource.keep",
@@ -1505,10 +1594,10 @@
             "provider_name": "terraform.io/builtin/terraform",
             "schema_version": 0,
             "values": {
-              "id": "ba116455-fdb0-3597-0a23-0457ab7c715d",
+              "id": "0f7feae5-b641-d540-984d-6e8efe808212",
               "input": "one",
               "output": "one",
-              "triggers_replace": null
+              "triggers_replace": "x"
             },
             "sensitive_values": {}
           }
@@ -1524,7 +1613,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "964362508504148993",
+                  "id": "3955097804093509326",
                   "triggers": null
                 },
                 "sensitive_values": {}
@@ -1537,7 +1626,7 @@
                 "provider_name": "terraform.io/builtin/terraform",
                 "schema_version": 0,
                 "values": {
-                  "id": "9609ab38-2e11-c717-b7d9-0c8fd41483d8",
+                  "id": "a62a1fb9-1056-ade3-1d1e-35218425f602",
                   "input": "a-11",
                   "output": "a-11",
                   "triggers_replace": null
@@ -1561,9 +1650,9 @@
                     "provider_name": "registry.opentofu.org/hashicorp/null",
                     "schema_version": 0,
                     "values": {
-                      "id": "648652480058974993",
+                      "id": "6913926056236944305",
                       "triggers": {
-                        "in": "9609ab38-2e11-c717-b7d9-0c8fd41483d8"
+                        "in": "a62a1fb9-1056-ade3-1d1e-35218425f602"
                       }
                     },
                     "sensitive_values": {
@@ -1590,7 +1679,7 @@
                 "provider_name": "terraform.io/builtin/terraform",
                 "schema_version": 0,
                 "values": {
-                  "id": "c34f0c75-e3cd-5f63-0910-90b9838cb637",
+                  "id": "cd383cba-70a4-017a-2412-01f5e23b6b91",
                   "input": "b-11",
                   "output": "b-11",
                   "triggers_replace": null
@@ -1614,9 +1703,9 @@
                     "provider_name": "registry.opentofu.org/hashicorp/null",
                     "schema_version": 0,
                     "values": {
-                      "id": "9199379800841019640",
+                      "id": "4050944312817585168",
                       "triggers": {
-                        "in": "c34f0c75-e3cd-5f63-0910-90b9838cb637"
+                        "in": "cd383cba-70a4-017a-2412-01f5e23b6b91"
                       }
                     },
                     "sensitive_values": {
@@ -1651,7 +1740,7 @@
                   "outputs": {
                     "i": "0"
                   },
-                  "random": "6321141108144119550"
+                  "random": "7058418764169774683"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1666,7 +1755,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "8952721764357918370",
+                  "id": "1711719659134309532",
                   "triggers": {
                     "i": "0"
                   }
@@ -1696,7 +1785,7 @@
                   "outputs": {
                     "i": "10"
                   },
-                  "random": "1827463670760955127"
+                  "random": "2231571758855404669"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1711,7 +1800,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "2368817996213113315",
+                  "id": "5110149314534710380",
                   "triggers": {
                     "i": "10"
                   }
@@ -1741,7 +1830,7 @@
                   "outputs": {
                     "i": "1"
                   },
-                  "random": "3893251257786340186"
+                  "random": "7115075002541789316"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1756,7 +1845,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "7401226648343098434",
+                  "id": "7687415121792596043",
                   "triggers": {
                     "i": "1"
                   }
@@ -1786,7 +1875,7 @@
                   "outputs": {
                     "i": "2"
                   },
-                  "random": "7766590300890150056"
+                  "random": "4845413673558504109"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1801,7 +1890,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "8063392786345863404",
+                  "id": "9165685086431392377",
                   "triggers": {
                     "i": "2"
                   }
@@ -1831,7 +1920,7 @@
                   "outputs": {
                     "i": "3"
                   },
-                  "random": "6637341390049581098"
+                  "random": "5443360694681885010"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1846,7 +1935,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "5016946597450067472",
+                  "id": "5636073630377645254",
                   "triggers": {
                     "i": "3"
                   }
@@ -1876,7 +1965,7 @@
                   "outputs": {
                     "i": "4"
                   },
-                  "random": "8808790432600870722"
+                  "random": "6507850312015257055"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1891,7 +1980,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "8121936197719288486",
+                  "id": "1742059615367724205",
                   "triggers": {
                     "i": "4"
                   }
@@ -1921,7 +2010,7 @@
                   "outputs": {
                     "i": "5"
                   },
-                  "random": "6430499612810289061"
+                  "random": "967729905905894683"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1936,7 +2025,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "8710183934378363952",
+                  "id": "589841306593604670",
                   "triggers": {
                     "i": "5"
                   }
@@ -1966,7 +2055,7 @@
                   "outputs": {
                     "i": "6"
                   },
-                  "random": "2844948015217155010"
+                  "random": "4459779051660250707"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -1981,7 +2070,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "4468263899712497445",
+                  "id": "1892611752606094624",
                   "triggers": {
                     "i": "6"
                   }
@@ -2011,7 +2100,7 @@
                   "outputs": {
                     "i": "7"
                   },
-                  "random": "2217675005963375808"
+                  "random": "407790355032333664"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -2026,7 +2115,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "8628448332760469138",
+                  "id": "2329242323213483315",
                   "triggers": {
                     "i": "7"
                   }
@@ -2056,7 +2145,7 @@
                   "outputs": {
                     "i": "8"
                   },
-                  "random": "5760881487494918961"
+                  "random": "6019381932797593776"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -2071,7 +2160,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "3984037244544035870",
+                  "id": "8466844317561690570",
                   "triggers": {
                     "i": "8"
                   }
@@ -2101,7 +2190,7 @@
                   "outputs": {
                     "i": "9"
                   },
-                  "random": "3697465728251264928"
+                  "random": "9044505142655646888"
                 },
                 "sensitive_values": {
                   "inputs": {},
@@ -2116,7 +2205,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "2747649417500358274",
+                  "id": "5622272094629083159",
                   "triggers": {
                     "i": "9"
                   }
@@ -2138,7 +2227,7 @@
                 "provider_name": "registry.opentofu.org/hashicorp/null",
                 "schema_version": 0,
                 "values": {
-                  "id": "4839324335598151858",
+                  "id": "980797523472254753",
                   "triggers": {
                     "in": "x"
                   }
@@ -2182,6 +2271,14 @@
           "expression": {
             "references": [
               "module.net"
+            ]
+          }
+        },
+        "keepid": {
+          "expression": {
+            "references": [
+              "null_resource.keep.id",
+              "null_resource.keep"
             ]
           }
         },
@@ -2246,6 +2343,13 @@
           "type": "null_resource",
           "name": "rtb",
           "provider_config_key": "null",
+          "expressions": {
+            "triggers": {
+              "constant_value": {
+                "t": "2"
+              }
+            }
+          },
           "schema_version": 0,
           "depends_on": [
             "null_resource.keep"
@@ -2260,6 +2364,9 @@
           "expressions": {
             "input": {
               "constant_value": "two"
+            },
+            "triggers_replace": {
+              "constant_value": "x"
             }
           },
           "schema_version": 0
@@ -2577,6 +2684,6 @@
       ]
     }
   ],
-  "timestamp": "2026-12-17T21:50:06Z",
+  "timestamp": "2026-12-17T22:24:41Z",
   "errored": false
 }

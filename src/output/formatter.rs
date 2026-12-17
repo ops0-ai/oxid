@@ -211,6 +211,11 @@ fn reason_line(change: &PlannedChange) -> Option<String> {
     let why = match change.action_reason.as_deref()? {
         "delete_because_no_resource_config" => format!("{resource} is not in configuration"),
         "delete_because_no_module" => format!("{} is not in configuration", a.module),
+        "delete_because_no_move_target" => format!(
+            "{} was moved to {}, which is not in configuration",
+            change.moved_from.as_deref()?,
+            change.address
+        ),
         "delete_because_count_index" => {
             format!("index {} is out of range for count", a.key?)
         }
@@ -315,6 +320,9 @@ fn print_resource_change(change: &PlannedChange) {
             action_desc.dimmed()
         ),
     }
+    if let Some(why) = reason_line(change).filter(|_| change.action != ResourceAction::Forget) {
+        println!("  {} {}", "#".dimmed(), why.dimmed());
+    }
     if let Some(from) = change
         .moved_from
         .as_ref()
@@ -325,9 +333,6 @@ fn print_resource_change(change: &PlannedChange) {
             "#".dimmed(),
             format!("(moved from {from})").dimmed()
         );
-    }
-    if let Some(why) = reason_line(change).filter(|_| change.action != ResourceAction::Forget) {
-        println!("  {} {}", "#".dimmed(), why.dimmed());
     }
 
     // Block: `+ resource "aws_vpc" "main" {`, the type and name without module or key.
@@ -395,6 +400,8 @@ fn attribute_lines(
     let masked = |k: &str| change.sensitive_attrs.iter().any(|s| s == k);
     let forces = |k: &str| {
         change.action == ResourceAction::Replace
+            // A tainted object is replaced whatever changes, as OpenTofu shows it.
+            && change.action_reason.as_deref() != Some("replace_because_tainted")
             // A nested path marks its top-level attribute, the one shown here.
             && (change.requires_replace.iter()).any(|p| crate::cty::path::path_steps(p).0 == k)
     };
@@ -463,7 +470,12 @@ fn attribute_lines(
             }
         }
     }
-    let width = lines.iter().map(|l| l.1.chars().count()).max().unwrap_or(0);
+    // Padded to every non-null attribute's width, hidden ones too, as OpenTofu pads them.
+    let width = (prior.iter().chain(after.iter()))
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
     let mut out: Vec<String> = lines
         .into_iter()
         .map(|(sign, k, v)| {
@@ -720,7 +732,12 @@ fn diff_as(old: &serde_json::Value, new: &serde_json::Value, depth: usize, maps:
                     (None, None) => {}
                 }
             }
-            let width = lines.iter().map(|l| l.1.chars().count()).max().unwrap_or(0);
+            // Padded to every key's width, hidden ones too, as OpenTofu pads them.
+            let width = keys
+                .iter()
+                .map(|k| key(k).chars().count())
+                .max()
+                .unwrap_or(0);
             let shown: String = lines
                 .iter()
                 .map(|(s, k, v)| format!("{inner}{s} {k:<width$} = {v}\n"))
@@ -1052,7 +1069,10 @@ pub fn print_plan_json(plan: &PlanSummary) {
             if let Some(ref why) = c.action_reason {
                 entry["action_reason"] = json!(why);
             }
-            if c.action == ResourceAction::Replace && !c.requires_replace.is_empty() {
+            if c.action == ResourceAction::Replace
+                && !c.requires_replace.is_empty()
+                && c.action_reason.as_deref() != Some("replace_because_tainted")
+            {
                 let paths: Vec<serde_json::Value> = (c.requires_replace.iter())
                     .map(|p| {
                         let (top, steps) = crate::cty::path::path_steps(p);
@@ -1100,10 +1120,22 @@ pub fn print_plan_json(plan: &PlanSummary) {
             if let Some(ref t) = output.value_type {
                 planned["type"] = t.clone();
             }
-            // OpenTofu's prior state holds the outputs evaluated during the plan.
-            prior_outputs.insert(output.name.clone(), planned.clone());
         }
         planned_outputs.insert(output.name.clone(), planned);
+    }
+    // OpenTofu's prior state: the stored outputs, with the values the plan knows.
+    for output in &plan.outputs {
+        let known = output.value.as_ref().filter(|_| output.value_known);
+        let (value, ty) = match (known, &output.prior) {
+            (Some(v), _) => (v, output.value_type.clone()),
+            (None, Some(p)) => (p, Some(crate::state::models::cty_type(p))),
+            (None, None) => continue,
+        };
+        let mut entry = json!({ "sensitive": output.sensitive, "value": value });
+        if let Some(t) = ty {
+            entry["type"] = t;
+        }
+        prior_outputs.insert(output.name.clone(), entry);
     }
     let mut output_changes = serde_json::Map::new();
     for output in &plan.outputs {
@@ -1166,11 +1198,11 @@ pub fn print_plan_json(plan: &PlanSummary) {
         json["prior_state"] = json!({
             "format_version": "1.0",
             "terraform_version": format!("oxid-{}", version),
-            "values": {
-                "outputs": prior_outputs,
-                "root_module": module_tree(prior),
-            },
+            "values": { "root_module": module_tree(prior) },
         });
+        if !prior_outputs.is_empty() {
+            json["prior_state"]["values"]["outputs"] = prior_outputs.into();
+        }
     }
     if !plan.configuration.is_null() {
         json["configuration"] = plan.configuration.clone();

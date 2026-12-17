@@ -13,10 +13,12 @@ resource "null_resource" "keep" {
 }
 
 resource "terraform_data" "trig" {
-  input = "one"
+  input            = "one"
+  triggers_replace = "x"
 }
 
 resource "null_resource" "rtb" {
+  triggers   = { t = "1" }
   depends_on = [null_resource.keep]
   lifecycle {
     replace_triggered_by = [terraform_data.trig.output, null_resource.cnt[0]]
@@ -26,6 +28,8 @@ resource "null_resource" "rtb" {
 resource "null_resource" "m1" {}
 
 resource "null_resource" "into" {}
+
+resource "null_resource" "lost" {}
 
 resource "null_resource" "forgetme" {
   triggers = { a = "b" }
@@ -60,4 +64,12 @@ output "apps" {
 output "secret" {
   value     = "s3cr3t"
   sensitive = true
+}
+
+output "dropme" {
+  value = "x"
+}
+
+output "keepid" {
+  value = null_resource.keep.id
 }
