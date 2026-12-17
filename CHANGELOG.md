@@ -12,7 +12,12 @@
 
 ### Changed
 
+- **A null `default` with `nullable = false` is refused** when the configuration loads, as OpenTofu refuses it ("A null default value is not valid when nullable=false.").
 - **`validation` and `precondition` error messages are evaluated** (`error_message = "got ${var.x}"`), as in OpenTofu; they were printed as written. A message that refers to a sensitive value is not shown.
+
+### Fixed
+
+- **`~` strip markers in heredocs and `.tf.json` strings trim only the line next to them**, as in OpenTofu (`<<EOT` with `%{ if c ~}` followed by an indented line keeps the indentation); they trimmed every adjacent whitespace character, newlines included, which is right only in quoted strings.
 
 ## v0.6.0 (2026-12-17)
 

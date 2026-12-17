@@ -151,9 +151,11 @@ expressions resolved on demand, and graph edges pass through them.
 As built in T2 (where the design was unclear or wrong against the code, the safer reading):
 
 - **Strip markers** are applied when the template is parsed: a `~` trims the adjacent literal, which
-  is static, so the result is the same as applying it at evaluation. They trim all whitespace,
-  newlines included, as OpenTofu does (`tofu console`: `"a  \n\n  ${~ "x" ~}  \n\n b"` is `"axb"`;
-  hcl-rs's own evaluator stops at the first newline). So there is no `strip` flag: neither
+  is static, so the result is the same as applying it at evaluation. In a quoted string they trim
+  all whitespace, newlines included, as OpenTofu does (`tofu console`: `"a  \n\n  ${~ "x" ~}  \n\n b"`
+  is `"axb"`; hcl-rs's own evaluator stops at the first newline). (Corrected in T4: in heredocs,
+  template files and `.tf.json` strings hclsyntax makes each line a token, so a marker trims only
+  the adjacent line.) So there is no `strip` flag: neither
   `TemplatePart::Interpolation` nor the directives carry one, and T4's `eval_template` only evaluates
   `TemplatePart::If { condition, then_parts, else_parts }` and `TemplatePart::For { key_var,
   value_var, collection, body }`. Interpolation strip markers therefore work at the root from T2
@@ -418,8 +420,27 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
     OpenTofu does: a sensitive one is not shown. In a child, an error whose evaluation read a
     sensitive value is hidden whole (`SENSITIVE_ERROR`), as everywhere else, so such a failed
     validation shows less than OpenTofu.
-  - Left for T5/T6: child output `depends_on`; evaluating every child output once even when
-    nothing reads it (OpenTofu fails the plan on an output that errors); `for_each` with known
+  - Templates are parsed in two modes (`parse_template` for quoted strings,
+    `parse_template_text` for heredocs, template files and `.tf.json` strings, which
+    `json_parser` now hands over as heredocs): in a quoted string the literals inside
+    directives have their backslash escapes decoded (hcl-rs decodes only those outside
+    directives) and a strip marker trims all adjacent whitespace; elsewhere nothing is decoded
+    and a marker trims the adjacent line only, as hclsyntax's scanner makes each line a token
+    (both checked against `tofu plan`; the T2 test that expected all-whitespace trimming in a
+    heredoc was wrong).
+  - `validate_locals`, which plan runs on the root context, also evaluates every variable and
+    output of every module instance (recursively), so one that fails, or a cycle, fails the plan
+    even when nothing reads it, as OpenTofu's per-node graph does. A call's arguments are
+    evaluated with the caches of the caller's context that made the child's
+    (`EvalContext::caller_caches`, weak references), so fan-in chains evaluate each module once.
+    A chain of more than 64 module variables, outputs and locals is `Unsupported` (the
+    evaluator recurses on the thread's stack). A child output's preconditions are checked
+    before its value, as `node_output.go` does. A null `default` with `nullable = false` is
+    refused at load, root and children.
+  - Left for T5/T6: child output `depends_on`; graph edges through `module.x.o` (the DAG
+    builder treats `module.*` as opaque, so behind the test switch a resource reading a module
+    output is not ordered after what the output reads); the phase in `FnEnv` (until T6 sets
+    it, an unknown validation is never checked at apply); `for_each` with known
     keys and unknown values on a call (unknown here); `check_workspace_static` over children;
     plan JSON's reference collectors (`expr_to_config_json`, `collect_expr_refs`) still skip
     directives and `dynamic` contents (T6); the `configured_marks_of` call in `state export`
