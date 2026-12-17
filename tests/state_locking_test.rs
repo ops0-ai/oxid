@@ -636,13 +636,11 @@ async fn a_marks_only_save_is_fenced() {
     ));
     ok(oxid(dir.path(), &["init"]));
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
-    // Marks as earlier builds saved them: the next apply saves the precise ones.
+    // As if the value had become sensitive since: the next apply saves its mark as a
+    // marks-only update (marks only made precise are saved with upgraded states instead).
     let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
-    conn.execute(
-        "UPDATE resources SET sensitive_attrs = '[\"triggers\"]'",
-        [],
-    )
-    .unwrap();
+    conn.execute("UPDATE resources SET sensitive_attrs = '[]'", [])
+        .unwrap();
     let apply = oxid_cmd(
         dir.path(),
         &["apply", "--auto-approve"],
@@ -662,5 +660,5 @@ async fn a_marks_only_save_is_fenced() {
     let marks: String = conn
         .query_row("SELECT sensitive_attrs FROM resources", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(marks, "[\"triggers\"]");
+    assert_eq!(marks, "[]");
 }

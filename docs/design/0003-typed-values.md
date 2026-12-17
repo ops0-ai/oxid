@@ -702,7 +702,12 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   value's own: the configuration value's marked paths, but under an attribute
   `ignore_changes` keeps (not on a replacement) the stored row's marks of this instance.
   Marks-only updates compare stored and new marks as they mark the object (`marked_parts`),
-  so a mark written by `Marks` in another form plans none. Run secrets are the marked strings
+  so a mark written by `Marks` in another form plans none; where the new marks only make the
+  stored ones precise (`marks_only_precise`: every stored mark covers or lies inside a new
+  one, and every new one a stored one), the change stays a no-op with `resave_marks`, which apply saves with the
+  upgraded states (`save_upgraded_states`, no provider call) and plan reports in one note line;
+  a value that becomes marked, or an attribute no longer marked at all, is still an update,
+  which apply saves fenced on its lock as before. Run secrets are the marked strings
   of each configuration before it is sent and of each state that is typed (`note_marked`).
   Provider blocks' values are noted too. `drift` expands `for_each` as plan does
   (`evaluate_for_each`), so a list made from a secret is refused, not shown as a key.

@@ -2943,6 +2943,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         new_sensitive: vec![],
         schema_sensitive: vec![],
         missing_marks: vec![],
+        resave_marks: vec![],
         prior_version: Some(1),
         prior_fingerprint: None,
         moved_from: None,

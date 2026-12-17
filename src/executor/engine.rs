@@ -102,6 +102,11 @@ pub struct PlannedChange {
     /// `sensitive_attributes`): apply saves them, as OpenTofu does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_marks: Vec<String>,
+    /// The marks an unchanged stored row is saved with instead of its own, quietly (no update
+    /// planned, no provider call): they mark the same attributes, more precisely or with more
+    /// inside them (`marks_only_precise`). Empty: the row's marks stay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resave_marks: Vec<String>,
     /// Version of the stored row this change was planned from (`None`: not in state).
     /// Apply refuses to run the change if the row has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +555,7 @@ impl ResourceEngine {
                 new_sensitive: Vec::new(),
                 schema_sensitive: Vec::new(),
                 missing_marks: Vec::new(),
+                resave_marks: Vec::new(),
                 prior_version: Some(stored.version),
                 prior_fingerprint: Some(stored.fingerprint),
                 moved_from: None,
@@ -642,8 +648,14 @@ impl ResourceEngine {
                     .collect()
             };
             if let Some(s) = stored.filter(|_| change.action == ResourceAction::NoOp) {
-                if extra(&s.sensitive_attrs) != extra(&change.new_sensitive) {
-                    change.action = ResourceAction::Update;
+                let (old, new) = (extra(&s.sensitive_attrs), extra(&change.new_sensitive));
+                if old != new {
+                    // Marks made precise or added (rows written by an earlier version) are
+                    // saved quietly; an attribute no longer marked at all is a visible update.
+                    match marks_only_precise(&old, &new) {
+                        true => change.resave_marks = change.new_sensitive.clone(),
+                        false => change.action = ResourceAction::Update,
+                    }
                 }
                 change.missing_marks = (change.schema_sensitive.iter())
                     .filter(|k| !s.sensitive_attrs.contains(k))
@@ -2734,6 +2746,7 @@ impl NodePlanner {
                     new_sensitive: own_marks,
                     schema_sensitive: Vec::new(),
                     missing_marks: Vec::new(),
+                    resave_marks: Vec::new(),
                     prior_version: stored.map(|s| s.version),
                     prior_fingerprint: stored.map(|s| s.fingerprint),
                     moved_from: None,
@@ -2765,6 +2778,7 @@ impl NodePlanner {
                     new_sensitive: own_marks,
                     schema_sensitive: Vec::new(),
                     missing_marks: Vec::new(),
+                    resave_marks: Vec::new(),
                     prior_version: None,
                     prior_fingerprint: None,
                     moved_from: None,
@@ -3386,6 +3400,27 @@ pub fn refuse_sensitive_output(
          adding the following argument:\n    sensitive = true",
         out.name
     )
+}
+
+/// Whether new saved marks `new` (in [`marked_parts`]' form) only make `old` precise: every
+/// old mark covers, or lies inside, a new one, and every new one an old one, so no marked part
+/// becomes unmarked as a whole and nothing unmarked becomes marked (`triggers` to
+/// `triggers["a"]`, or `input` to `input` and `input[1]`: marks rows written by an earlier
+/// version folded or widened). Anything else changes what is sensitive: an update.
+fn marks_only_precise(
+    old: &std::collections::HashSet<String>,
+    new: &std::collections::HashSet<String>,
+) -> bool {
+    let path = |m: &String| crate::cty::Path::from_mark_text(m).0;
+    let (old, new): (Vec<_>, Vec<_>) = (
+        old.iter().map(path).collect(),
+        new.iter().map(path).collect(),
+    );
+    let covered = |a: &[Vec<crate::cty::Step>], b: &[Vec<crate::cty::Step>]| {
+        a.iter()
+            .all(|x| b.iter().any(|y| y.starts_with(x) || x.starts_with(y)))
+    };
+    covered(&old, &new) && covered(&new, &old)
 }
 
 /// The saved marks `marks` as they mark `state` (with its schema's), as saved marks: two
@@ -5276,7 +5311,7 @@ pub async fn save_upgraded_states(
         let Some(&expected) = planned_versions.get(&change.address) else {
             continue;
         };
-        if upgraded.is_none() && change.missing_marks.is_empty() {
+        if upgraded.is_none() && change.missing_marks.is_empty() && change.resave_marks.is_empty() {
             continue;
         }
         // Another run holds it: leave it to that run (it may be about to re-check versions)
@@ -5297,13 +5332,16 @@ pub async fn save_upgraded_states(
             row.private = change.prior_private.clone();
             row.schema_version = Some(schema_version);
         }
+        if !change.resave_marks.is_empty() {
+            row.sensitive_attrs = change.resave_marks.clone();
+        }
         row.sensitive_attrs
             .extend(change.missing_marks.iter().cloned());
         row.sensitive_attrs.sort();
         row.sensitive_attrs.dedup();
         row.updated_at = chrono::Utc::now().to_rfc3339();
         match backend.upsert_resource_checked(&row, Some(expected)).await {
-            Ok(_) => info!(address = %change.address, "Saved upgraded state"),
+            Ok(_) => info!(address = %change.address, "Saved upgraded state or marks"),
             Err(e)
                 if matches!(
                     e.downcast_ref::<crate::state::error::StateError>(),
@@ -5551,5 +5589,44 @@ pub fn determine_action(
             }
         }
         (None, None) => ResourceAction::NoOp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marks_only_precise;
+
+    fn set(marks: &[&str]) -> std::collections::HashSet<String> {
+        marks.iter().map(|m| m.to_string()).collect()
+    }
+
+    /// Marks re-saved quietly only make the stored ones precise; a part that becomes marked
+    /// or unmarked as a whole stays a visible update.
+    #[test]
+    fn marks_made_precise_are_quiet() {
+        // Rows written before design 0003's step 5: an inner mark added, a whole mark narrowed.
+        assert!(marks_only_precise(
+            &set(&["input"]),
+            &set(&["input", "input[1]"])
+        ));
+        assert!(marks_only_precise(
+            &set(&["triggers"]),
+            &set(&[r#"triggers["a"]"#])
+        ));
+        // A value that becomes sensitive, or an attribute no longer marked: visible.
+        assert!(!marks_only_precise(&set(&[]), &set(&[r#"triggers["a"]"#])));
+        assert!(marks_only_precise(
+            &set(&[r#"triggers["a"]"#]),
+            &set(&["triggers"])
+        ));
+        assert!(!marks_only_precise(&set(&["triggers"]), &set(&[])));
+        assert!(!marks_only_precise(
+            &set(&["triggers", "input"]),
+            &set(&["triggers"])
+        ));
+        assert!(!marks_only_precise(
+            &set(&[r#"triggers["a"]"#]),
+            &set(&[r#"triggers["b"]"#])
+        ));
     }
 }

@@ -1949,8 +1949,9 @@ output "o" {{ value = {output} }}
     ok(oxid(dir.path(), &["plan"]));
 }
 
-/// State saved by 0.5.0 pre-releases marks whole attributes: read as such, it plans one
-/// update saving the precise marks, then no changes.
+/// State saved by 0.5.0 pre-releases marks whole attributes: read as such, it plans no
+/// changes (a note says its marks will be refreshed), and apply saves the precise marks
+/// without a provider call, then nothing is left to refresh.
 #[test]
 fn whole_attribute_marks_from_earlier_builds_update_once() {
     let dir = project(&format!(
@@ -1966,25 +1967,24 @@ resource "null_resource" "s" {{ triggers = {{ v = var.secret, w = "plain" }} }}
         [],
     )
     .unwrap();
+    drop(conn);
     let plan = ok(oxid(dir.path(), &["plan"]));
-    assert!(plan.contains("1 to change"), "{plan}");
-    assert!(plan.contains("triggers = (sensitive value)"), "{plan}");
+    assert!(
+        plan.contains("No changes") && plan.contains("saved sensitivity records"),
+        "{plan}"
+    );
+    let o = oxid(dir.path(), &["plan", "--detailed-exitcode"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     assert_eq!(
         saved_marks(dir.path(), "null_resource.s"),
         [r#"triggers["v"]"#]
     );
-    // Saved like every outcome of a run (fenced on its lock), with a history row.
-    let saves: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM resource_history WHERE address = 'null_resource.s' AND action = 'update'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(saves, 1);
     let plan = ok(oxid(dir.path(), &["plan"]));
-    assert!(plan.contains("No changes"), "{plan}");
+    assert!(
+        plan.contains("No changes") && !plan.contains("saved sensitivity"),
+        "{plan}"
+    );
 }
 
 /// An untyped secret, as `jsondecode` and `flatten` see it.
@@ -6431,4 +6431,90 @@ variable "pw" {
         !o.status.success() && !t.contains("hunter2secretXYZ"),
         "{t}"
     );
+}
+
+/// Rows written by the version before design 0003's step 5 (`OXID_PREV_BIN=<oxid built at
+/// 4cbbbbb>`; skipped without it) hold marks in a less precise form: a mark folded into the
+/// whole value, or a whole attribute where only part is sensitive. This version plans "No
+/// changes" for them (exit 0 with `--detailed-exitcode`), and apply re-saves the precise marks
+/// with no provider call.
+#[test]
+fn rows_of_the_step_4_version_resave_their_marks_quietly() {
+    let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
+        eprintln!("skipped: OXID_PREV_BIN unset");
+        return;
+    };
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  default   = "s3cret-pw"
+  sensitive = true
+}
+resource "null_resource" "folded" {
+  triggers = sensitive({ p = "plain", s = var.pw })
+}
+resource "null_resource" "wide" {
+  triggers = { for k, v in { a = var.pw, b = "z" } : k => v }
+}
+"#,
+    );
+    let old = |args: &[&str]| {
+        let o = Command::new(&prev)
+            .current_dir(dir.path())
+            .args(["-c", ".", "-w", ".oxid"])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("OXID_DATABASE_URL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        ok(o)
+    };
+    old(&["init"]);
+    old(&["apply", "--auto-approve"]);
+    let before = |a: &str| saved_marks(dir.path(), a);
+    assert_eq!(before("null_resource.folded"), ["triggers"]);
+    assert_eq!(before("null_resource.wide"), ["triggers"]);
+
+    for args in [&["plan"][..], &["plan", "--refresh=false"][..]] {
+        let out = ok(oxid(dir.path(), args));
+        assert!(out.contains("No changes."), "{args:?}:\n{out}");
+        assert!(
+            out.contains("saved sensitivity records"),
+            "{args:?}:\n{out}"
+        );
+        assert!(!out.contains("s3cret-pw"), "{args:?}:\n{out}");
+    }
+    let o = oxid(dir.path(), &["plan", "--detailed-exitcode"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+
+    // Nothing to change: no provider call, the marks saved quietly.
+    let out = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(out.contains("No changes"), "{out}");
+    assert!(!out.contains("s3cret-pw"), "{out}");
+    assert!(
+        !out.contains("s3cret-pw") && !out.contains("changed,") || out.contains("0 changed"),
+        "{out}"
+    );
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.folded"),
+        ["triggers", r#"triggers["s"]"#]
+    );
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.wide"),
+        [r#"triggers["a"]"#]
+    );
+    // Saved once: the next plan has nothing to refresh.
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        out.contains("No changes.") && !out.contains("saved sensitivity records"),
+        "{out}"
+    );
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.wide"]));
+    assert!(!shown.contains("s3cret-pw"), "{shown}");
 }

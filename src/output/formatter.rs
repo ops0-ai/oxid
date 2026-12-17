@@ -21,6 +21,18 @@ pub fn print_error(msg: &str) {
 /// Print a resource-level execution plan in a Terraform-like format.
 pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     println!();
+    // Marks of unchanged rows made precise (rows written by an earlier version): no action.
+    let resaved = plan
+        .changes
+        .iter()
+        .filter(|c| !c.resave_marks.is_empty())
+        .count();
+    if resaved > 0 {
+        println!(
+            "Note: {resaved} resource(s)' saved sensitivity records will be refreshed on the \
+             next apply (no change to infrastructure)."
+        );
+    }
 
     // Outputs that change, by name as OpenTofu lists them.
     let mut outputs: Vec<_> = plan
