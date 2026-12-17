@@ -105,13 +105,14 @@ cty) or a literal (512-bit) (`arith`, `:699-711`), integer results past 64 bits 
 `ceil(length(x) / 3)` is refused (roadmap, release blockers).
 
 Number literals reach oxid as `hcl::Number` (`number_to_value`, `src/hcl/parser.rs:1150`): an f64
-or a 64-bit integer. hcl-rs parses with hcl-edit 0.9.9, whose number parser
-(`hcl-edit-0.9.9/src/parser/number.rs:10-29`) reads floats with `f64::from_str` (so
-`1.0000000000000001` is `1`, `1e-400` is `0`) and integers as `u64` (so `18446744073709551616`
-does not parse); `-0` is negated as an integer. hcl-edit does keep the literal's source text:
+or a 64-bit integer. hcl-rs parses with hcl-edit 0.10.1, whose number parser
+(`hcl-edit-0.10.1/src/parser/number.rs:10-19`) reads floats with `f64::from_str` (so
+`1.0000000000000001` is `1`, `1e-400` is `0`) and integers as `u64`, falling back to an f64
+past it (so `99999999999999999999` is 1e20; `exact_literals`, `src/hcl/parser.rs`, refuses a
+whole literal the f64 does not hold exactly); `-0` is negated as an integer. hcl-edit does keep the literal's source text:
 `number` and `neg_number` call `set_repr` with the text they consumed
-(`hcl-edit-0.9.9/src/parser/expr.rs:223-252`), readable through `Formatted::as_repr`
-(`hcl-edit-0.9.9/src/repr.rs:405`). The conversion to `hcl::Body` (`hcl_body`, `src/hcl/parser.rs:15-28`) drops
+(`hcl-edit-0.10.1/src/parser/expr.rs:223-252`), readable through `Formatted::as_repr`
+(`hcl-edit-0.10.1/src/repr.rs:405`). The conversion to `hcl::Body` (`hcl_body`, `src/hcl/parser.rs:15-28`) drops
 it.
 
 ### 2.5 The provider boundary is untyped
@@ -984,7 +985,7 @@ including tests and review fixes.
 | 3. Typed evaluation | `eval.rs` on `Value`; typed variables and `resource_states`; conditionals, `for`, splats, sets; function wrapper with the adapter; typed `count`/`for_each` and `ResourceIndex`; values carry marks, including those of 6.3 on `resource_states` and stored rows read typed and marked (7.1), but decisions still use `marks.rs`, and the corpus still reads sensitivity from `Marks` (the adapter marks results whole, so the corpus cases with partly sensitive results, such as `concat([var.s], ["c"])`, wait for step 4); test callers of the changed signatures move (`tests/eval_test.rs`, `functions_test.rs`, `resource_graph_test.rs`, `fixture_eval_test.rs`, about 25 calls of `build_variable_defaults`, `EvalContext` built from JSON states, `ResourceIndex::ForEach` from JSON text), with a test helper that builds typed, marked states from JSON and a schema | corpus, bench | 5.5 d |
 | 4. Native functions | The functions listed in 5.3 rewritten on `Value`; the known-over-unknown cases (the corpus skip at `functions_test.rs:117-120`, replaced by `gaps.txt` entries in step 0) fixed; the corpus test compares types and reads sensitivity from values (`marked_paths()`); `gaps.txt` holds no step 3 or 4 case | corpus with types and value marks | 4 d |
 | 5. Runtime marks | First, for one commit, both: in debug builds every decision is computed from the value and from `Marks`, and any difference fails the test suite unless it is listed with `tofu console` evidence, as either a known over-mark of `Marks` (0002 section 4.2) or a mark `Marks` missed that OpenTofu has (a leak closed). Then the switch: output refusal, `new_sensitive`, `sensitive_attrs`, `ignore_changes` marks per instance, `for_each` refusal, error text and `RUN_SECRETS` from values; then `marks.rs` deleted (the secrets helpers stay, 5.4) | every test under `tests/` that names a leak (`safety_test.rs`, `provider_security_test.rs`, `functions_test.rs:150-167`, the CHANGELOG Security cases), bench | 5 d |
-| 6. Number literals | One parse helper used by every HCL entry point (`parser.rs:15`, `:962`, `:976`, `hcl/mod.rs:311`, `eval.rs:2477`): parse with hcl-edit, then a `VisitMut` pass replaces each number literal whose source text (`as_repr`) is not exactly what the parsed `Number` holds (`-0`, 17+ digits, underflow) with a call in a reserved namespace (`__oxid::number("text")`, built with `Ident::new_unchecked`, `hcl-primitives-0.1.13/src/ident.rs:139`) that the oxid parser turns into `Value::Number(text)`; a source call in that namespace is refused first. hcl-rs turns templates and heredocs back into text (`hcl-rs-0.19.10/src/expr/edit.rs:203-220`), which oxid parses again (`parser.rs:976-979`), so the pass skips template expressions and runs again on each template's own parse; the refusal runs on the text before the pass in every parse, and oxid's printer writes a `Value::Number` as its literal text, never as the call, so text parsed again never holds a call the pass made. YAML configurations (`src/config/yaml_converter.rs`) keep serde_yaml's numbers (root YAML literals past f64 remain a limit). `.tf.json` (`json_parser.rs:462-470`), `.tfvars.json` (`hcl/mod.rs:305-308`) and `jsondecode` read numbers with the typed JSON reader. Integers at or past 2^64 and overflows (`1e400`) still fail in hcl-edit's parser: an upstream patch to hcl-edit (fall back to a float, keeping the text) is proposed, not waited on | corpus | 1.5 d |
+| 6. Number literals | One parse helper used by every HCL entry point (`parser.rs:15`, `:962`, `:976`, `hcl/mod.rs:311`, `eval.rs:2477`): parse with hcl-edit, then a `VisitMut` pass replaces each number literal whose source text (`as_repr`) is not exactly what the parsed `Number` holds (`-0`, 17+ digits, underflow) with a call in a reserved namespace (`__oxid::number("text")`, built with `Ident::new_unchecked`, `hcl-primitives-0.1.13/src/ident.rs:139`) that the oxid parser turns into `Value::Number(text)`; a source call in that namespace is refused first. hcl-rs turns templates and heredocs back into text (`hcl-rs-0.19.10/src/expr/edit.rs:203-220`), which oxid parses again (`parser.rs:976-979`), so the pass skips template expressions and runs again on each template's own parse; the refusal runs on the text before the pass in every parse, and oxid's printer writes a `Value::Number` as its literal text, never as the call, so text parsed again never holds a call the pass made. YAML configurations (`src/config/yaml_converter.rs`) keep serde_yaml's numbers (root YAML literals past f64 remain a limit). `.tf.json` (`json_parser.rs:462-470`), `.tfvars.json` (`hcl/mod.rs:305-308`) and `jsondecode` read numbers with the typed JSON reader. Integers at or past 2^64 parse as f64s with their text kept (hcl-edit 0.10); overflows (`1e400`) still fail in hcl-edit's parser | corpus | 1.5 d |
 | 7. State and outputs | State written by `cty::json` with exact numbers (7.2); output type column, migration 8 on both backends; `output -json` and `state export` use it | `tests/state_*`, `tests/state_export_test.rs` (Terraform 1.5.7 and OpenTofu 1.11.5 no-changes), PG, bench | 2 d |
 | 8. Refinements | Not null, string prefix, number and collection length bounds: decoded from and encoded to providers (extension 12), produced by templates and by functions whose go-cty spec has `RefineResult`, used by comparisons and `length`. Done only for the corpus cases where OpenTofu decides from a refinement (for example `startswith("ab${u}", "a")`); if step 4 leaves none, this step is dropped | corpus | 1.5 d |
 
@@ -1100,8 +1101,8 @@ From the roadmap's release blockers, 0002 section 4.2 ("As built in T3"), and CH
 - Converting `PlannedChange`, saved plans and the journal to typed values (section 7.2); T6 and
   T7 may do it.
 - Go's `math.Log` and `math.Pow` (`log`, `pow` stay partial), Unicode 15 limits, hcl's `\f`/`\a`
-  escapes and repeated object keys (parser issues), number literals at or past 2^64 and
-  overflowing exponents until hcl-edit is patched upstream.
+  escapes and repeated object keys (parser issues), and overflowing exponents until hcl-edit is
+  patched upstream.
 - Ephemeral and deprecation marks (refused or unparsed configuration features).
 - Refinements beyond what step 8 finds needed.
 - Template directives, `templatefile`, `templatestring`, module scopes (T4).
@@ -1124,7 +1125,7 @@ From the roadmap's release blockers, 0002 section 4.2 ("As built in T3"), and CH
   numbers have 512 bits, so arithmetic on a provider float from a saved plan can differ from
   OpenTofu past the 17th digit.
 - **hcl-edit internals.** The literal pass uses hcl-edit's public `Formatted::as_repr` and
-  `VisitMut`; `Cargo.lock` pins 0.9.9, and a test parses the edge literals so an upgrade that
+  `VisitMut`; `Cargo.lock` pins 0.10.1, and a test parses the edge literals so an upgrade that
   changes them fails loudly.
 - **Size.** 29 days in nine steps. If step 3 or 5 grows past a week, split it (3: expressions,
   then variables and `for_each`; 5: decisions one at a time).

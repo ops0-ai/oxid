@@ -307,8 +307,8 @@ fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
             .map(|(k, v)| (k, Expression::Literal(json_to_value(v))))
             .collect());
     }
-    let body: hcl::Body =
-        hcl::from_str(&content).context(format!("Failed to parse {}", path.display()))?;
+    let body =
+        parser::parse_body(&content).context(format!("Failed to parse {}", path.display()))?;
 
     let mut values = HashMap::new();
     for attr in body.attributes() {

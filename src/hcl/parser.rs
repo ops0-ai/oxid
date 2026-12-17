@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use hcl::edit::visit::Visit;
 
 use crate::config::types::*;
 
@@ -16,6 +17,8 @@ pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Ve
     use hcl::edit::Span;
     let body: hcl::edit::structure::Body = content
         .parse()
+        .map_err(anyhow::Error::from)
+        .and_then(|b| exact_literals(b, |v, b| v.visit_body(b)))
         .with_context(|| format!("Failed to parse HCL in: {}", file_path.display()))?;
     let lines = body
         .iter()
@@ -976,8 +979,7 @@ fn parse_locals_block(block: &hcl::Block) -> Result<HashMap<String, Expression>>
 /// Parse a standalone HCL expression string (e.g. `upper(var.x)`).
 pub fn parse_expression_str(expr_str: &str) -> Result<Expression> {
     let dummy = format!("x = {}", expr_str);
-    let body: hcl::Body =
-        hcl::from_str(&dummy).with_context(|| format!("invalid expression `{}`", expr_str))?;
+    let body = parse_body(&dummy).with_context(|| format!("invalid expression `{}`", expr_str))?;
     let attr = body
         .attributes()
         .next()
@@ -1010,6 +1012,9 @@ enum Quoted {
 fn parse_template_in(raw: &str, quoted: Quoted) -> Result<Expression> {
     let template: hcl::Template = raw
         .parse()
+        .map_err(anyhow::Error::from)
+        .and_then(|t| exact_literals(t, |v, t| v.visit_template(t)))
+        .map(hcl::edit::template::Template::into)
         .with_context(|| format!("invalid template string \"{}\"", raw))?;
     let parts = template_parts(&template, false, false, quoted, 0)?;
     if let [TemplatePart::Interpolation(expr)] = parts.as_slice() {
@@ -1255,6 +1260,53 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
         hcl::Expression::Parenthesis(inner) => hcl_expr_to_expression(inner)?,
         other => bail!("unsupported HCL expression `{}`", other),
     })
+}
+
+/// Parse HCL source into a body (`hcl::from_str`, with [`exact_literals`]).
+pub(crate) fn parse_body(content: &str) -> Result<hcl::Body> {
+    let body: hcl::edit::structure::Body = content.parse()?;
+    Ok(exact_literals(body, |v, b| v.visit_body(b))?.into())
+}
+
+/// Refuses a whole number literal an f64 does not hold exactly. hcl-edit reads one past `u64`
+/// (or past `i64` when negated) as an f64, so `99999999999999999999` becomes 1e20, and the
+/// conversion to `hcl::Body` drops the literal's text; OpenTofu keeps every digit.
+fn exact_literals<T>(node: T, visit: impl FnOnce(&mut InexactInt, &T)) -> Result<T> {
+    let mut v = InexactInt(None);
+    visit(&mut v, &node);
+    match v.0 {
+        Some(lit) => {
+            bail!(
+                "the number literal {lit} has more digits than oxid holds exactly (not supported)"
+            )
+        }
+        None => Ok(node),
+    }
+}
+
+struct InexactInt(Option<String>);
+
+impl Visit for InexactInt {
+    fn visit_number(&mut self, n: &hcl::edit::Formatted<hcl::Number>) {
+        let (Some(f), Some(repr)) = (
+            n.value().as_f64().filter(|_| n.value().is_f64()),
+            n.as_repr(),
+        ) else {
+            return;
+        };
+        // The text is `5`, `-5` or `-` with whitespace or a comment before `5`.
+        let lit = repr
+            .rsplit([' ', '\t', '\r', '\n', '/'])
+            .next()
+            .unwrap_or("");
+        let digits = lit.trim_start_matches('-');
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.trim_start_matches('0') != format!("{:.0}", f.abs())
+        {
+            self.0.get_or_insert_with(|| lit.to_string());
+        }
+    }
 }
 
 fn number_to_value(n: &hcl::Number) -> Result<Value> {

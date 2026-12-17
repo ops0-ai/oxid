@@ -318,11 +318,33 @@ fn big_numbers_match_opentofu() {
         format!("{e:#}").contains("more digits than oxid holds"),
         "{e:#}"
     );
-    let e = parse(r#"resource "a_b" "x" { v = -9223372036854775809 }"#).unwrap_err();
-    assert!(
-        format!("{e:#}").contains("more digits than oxid holds"),
-        "{e:#}"
-    );
+    // Including ones whose f64 has few digits (99999999999999999999 rounds to 1e20), in a
+    // template, after a comment, and in a standalone expression.
+    for src in [
+        "-9223372036854775809",
+        "99999999999999999999",
+        "-9999999999999999999",
+        "- /* c */ 99999999999999999999",
+        "\"n${99999999999999999999}\"",
+        "[1, 99999999999999999999]",
+    ] {
+        let e = parse(&format!("resource \"a_b\" \"x\" {{ v = {src} }}")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("more digits than oxid holds"),
+            "{src}: {e:#}"
+        );
+        let e = oxid::hcl::parser::parse_expression_str(src).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("more digits than oxid holds"),
+            "{src}: {e:#}"
+        );
+    }
+    // A literal an f64 holds exactly is kept, whatever its form.
+    let ws =
+        parse("resource \"a_b\" \"x\" {\n  a = 100000000000000000000\n  b = 100e-1\n}").unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["a"].as_f64(), Some(1e20));
+    assert_eq!(v["b"], json!(10));
 }
 
 /// A sensitive `for_each` fails what expands it, but not a destroy, which needs no keys

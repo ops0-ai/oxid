@@ -1022,8 +1022,8 @@ fn test_null_default_with_nullable_false_is_refused() {
 
 // ─── Parser regressions ─────────────────────────────────────────────────────
 
-/// A conditional broken across lines inside an object `for` (key, value or `if`); hcl-edit
-/// before 0.10.1 rejected it. Values are `tofu console`'s.
+/// A conditional broken across lines in an object `for` key or value (and, already parsed, `if`);
+/// hcl-edit before 0.10.1 rejected the key and value. Values are `tofu console`'s.
 #[test]
 fn test_multiline_conditional_in_object_for_matches_tofu_console() {
     let (_d, ws) = tree(&[(

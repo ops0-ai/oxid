@@ -844,9 +844,9 @@ As built in T8 (where the design was unclear or wrong against the code, the safe
   `modules.json` is byte-identical, and the trees are identical apart from `.git` (removed by
   Oxid) and dot-files OpenTofu leaves out when it copies an earlier install of the same package in
   one run (`copy.CopyDir` skips them; Oxid fetches each key).
-- **Left:** cloudposse/label/null 0.25.0's `main.tf` does not parse in hcl-rs (a conditional
-  spanning lines in a `for` expression), and the installer parses each child to find its calls, so
-  init stops there (parser, T2's code). Registry versions are written as the registry lists them,
+- **Left:** (cloudposse/label/null 0.25.0's `main.tf`, a conditional spanning lines in an object
+  `for`, parses since hcl-rs 0.20.2 / hcl-edit 0.10.1; `tests/fixtures/modules/eval/cloudposse-label`.)
+  Registry versions are written as the registry lists them,
   where go-version would normalize `1.0` to `1.0.0`. The tree is hashed before the loader parses
   it, so a local process writing to `.terraform/modules` between the two is not detected (it can
   write the configuration anyway).
