@@ -308,7 +308,7 @@ fn test_missing_or_remote_child_is_an_error_naming_the_call() {
     ]);
     let e = err_of(load_tree(dir.path()));
     assert!(
-        e.contains("module.a.module.vpc") && e.contains("only local paths"),
+        e.contains("module.a.module.vpc") && e.contains("not installed") && e.contains("oxid init"),
         "{e}"
     );
 
