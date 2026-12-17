@@ -2335,7 +2335,22 @@ async fn store_outputs(
         .await?;
     for r in &resources {
         if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
-            let state = types.state_value(&r.address, &attrs, &r.sensitive_attrs);
+            // A value `ignore_changes` keeps marked whole keeps its parts marked, as plan and
+            // apply read it (see `kept_parts`).
+            let ignore = workspace
+                .resources
+                .iter()
+                .find(|c| c.resource_type == r.resource_type && c.name == r.resource_name)
+                .filter(|_| r.module_path.is_empty() && r.resource_mode != "data")
+                .map(|c| c.lifecycle.ignore_changes.as_slice())
+                .unwrap_or_default();
+            let mut marks = r.sensitive_attrs.clone();
+            marks.extend(executor::engine::kept_parts(
+                &r.sensitive_attrs,
+                &attrs,
+                ignore,
+            ));
+            let state = types.state_value(&r.address, &attrs, &marks);
             resource_states.insert(r.address.clone(), state);
         }
     }
@@ -5098,28 +5113,18 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                 var_defaults.clone(),
                 Default::default(),
             );
-            let typed = executor::eval::eval(for_each_expr, &ctx)?;
-            // Keys made from secrets are never shown.
-            dag::resource_graph::refuse_sensitive_for_each(&base, &typed)?;
-            let val = executor::eval::to_json(&typed)?;
-            match val {
-                serde_json::Value::Object(map) => {
-                    for key in map.keys() {
-                        config_addresses.insert(format!("{}[\"{}\"]", base, key));
-                    }
-                }
-                serde_json::Value::Array(arr) => {
-                    for v in &arr {
-                        let key = v
-                            .as_str()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| v.to_string());
-                        config_addresses.insert(format!("{}[\"{}\"]", base, key));
-                    }
-                }
-                _ => {
-                    config_addresses.insert(base);
-                }
+            // Not known before apply: the resource as a whole, as before.
+            let value = executor::eval::eval(for_each_expr, &ctx)?;
+            if !value.is_wholly_known() && !value.marks().contains(cty::Marks::SENSITIVE) {
+                config_addresses.insert(base);
+                continue;
+            }
+            // As plan expands it (a sensitive value and a list are refused), so a key made from
+            // a secret is never shown.
+            for (key, _) in
+                dag::resource_graph::evaluate_for_each(r, &ctx, true)?.unwrap_or_default()
+            {
+                config_addresses.insert(format!("{}[\"{}\"]", base, key));
             }
         } else {
             config_addresses.insert(base);

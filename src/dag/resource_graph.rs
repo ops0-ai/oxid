@@ -566,7 +566,7 @@ pub fn refuse_sensitive_for_each(addr: &str, v: &Value) -> Result<()> {
 /// set: a map or object's elements by key, or a set of strings' elements, each its own value.
 /// `refuse_sensitive`: a sensitive value is refused (see [`refuse_sensitive_for_each`]); a
 /// destroy takes it.
-fn evaluate_for_each(
+pub fn evaluate_for_each(
     resource: &ResourceConfig,
     ctx: &EvalContext,
     refuse_sensitive: bool,

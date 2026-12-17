@@ -1312,6 +1312,11 @@ impl ResourceEngine {
                             schema.as_deref(),
                             plan_result.planned_state.as_ref().or(prior_state.as_ref()),
                         );
+                        // What dependents read: with the parts of a kept value (`kept_parts`).
+                        let mut read_marks = marks.clone();
+                        if let Some(k) = kept {
+                            read_marks.extend(kept_parts(&k.sensitive_attrs, &k.state, ignore));
+                        }
 
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
@@ -1352,7 +1357,7 @@ impl ResourceEngine {
                                         )
                                         .await?;
                                 }
-                                let typed = eval_ctx.scope.state_value(address, prior, &marks);
+                                let typed = eval_ctx.scope.state_value(address, prior, &read_marks);
                                 resource_states.insert(address.clone(), typed);
                                 return Ok(Some(prior.clone()));
                             }
@@ -1552,7 +1557,7 @@ impl ResourceEngine {
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
                             // Insert into shared resource states for dependent resources
-                            let typed = eval_ctx.scope.state_value(address, new_state, &marks);
+                            let typed = eval_ctx.scope.state_value(address, new_state, &read_marks);
                             resource_states.insert(address.clone(), typed.clone());
                             // Its marked values mask provider text and log lines.
                             super::eval::note_marked(&typed);
@@ -2155,7 +2160,11 @@ impl ResourceEngine {
                     provider.name
                 );
             }
-            let user_config = attributes_to_json(&provider.config, &ctx)
+            let configured = attributes_to_value(&provider.config, &ctx)
+                .with_context(|| format!("provider \"{}\": invalid configuration", label))?;
+            // Its marked values mask provider text and log lines (Configure's included).
+            super::eval::note_marked(&configured);
+            let user_config = super::eval::to_json(&configured)
                 .with_context(|| format!("provider \"{}\": invalid configuration", label))?;
             let version = provider
                 .version_constraint
@@ -2694,7 +2703,11 @@ impl NodePlanner {
                 // Dependents planned later see this resource's planned values
                 if !self.destroy {
                     if let Some(ref planned) = plan_result.planned_state {
-                        let typed = self.scope.state_value(address, planned, &own_marks);
+                        let mut marks = own_marks.clone();
+                        if let Some(k) = kept {
+                            marks.extend(kept_parts(&k.sensitive_attrs, &k.state, ignore));
+                        }
+                        let typed = self.scope.state_value(address, planned, &marks);
                         resource_states.insert(address.clone(), typed.clone());
                         // Its marked values mask provider text and log lines.
                         super::eval::note_marked(&typed);
@@ -2814,14 +2827,11 @@ impl NodePlanner {
                         address,
                         format!("Will be read during apply ({why})").dimmed(),
                     );
-                    // Read at apply: unknown, marked as its configuration marks it.
+                    // Read at apply: unknown, but for what its configuration gives, which keeps
+                    // its marks (OpenTofu's `PlannedDataResourceObject`).
                     let base = address.split('[').next().unwrap_or_default();
-                    let unplanned = self.scope.unplanned(base);
-                    let marked = super::eval::mark_saved(
-                        unplanned,
-                        configured_marks.iter().map(String::as_str),
-                    );
-                    resource_states.insert(address.clone(), marked);
+                    let planned = planned_data_object(self.scope.unplanned(base), &configured);
+                    resource_states.insert(address.clone(), planned);
                     return Ok(Some(read_change(None, Some(user_config), configured_marks)));
                 }
 
@@ -3400,6 +3410,30 @@ fn marked_parts(
     out
 }
 
+/// A data source's object before it is read: `unplanned` (each attribute unknown, marked as
+/// its schema marks it) with each attribute its configuration sets (not null) taken from
+/// `configured`, converted to the attribute's type where it converts, with its marks.
+fn planned_data_object(unplanned: Value, configured: &Value) -> Value {
+    let (Value::Object(attrs), marks) = unplanned.clone().unmark() else {
+        return unplanned;
+    };
+    let attrs = attrs
+        .iter()
+        .map(|(k, u)| {
+            let v = match configured.get_attr(k) {
+                Ok(c) if !c.is_null() => {
+                    let (inner, own) = u.clone().unmark();
+                    let c = crate::cty::convert(&c, &inner.ty()).unwrap_or(c);
+                    c.mark(own)
+                }
+                _ => u.clone(),
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    Value::object(attrs).mark(marks)
+}
+
 /// The marks of a planned or applied object besides its schema's: those its configuration
 /// value carries (`configured`), but under an attribute `ignore_changes` keeps from the prior
 /// object (`kept`: the stored prior object, when the planned one keeps its values) that
@@ -3420,26 +3454,24 @@ fn own_marks(
             .collect(),
         None => configured.to_vec(),
     };
-    out.extend(kept_parts(kept, ignore));
     out.sort();
     out.dedup();
     out
 }
 
-/// Every part inside an attribute `ignore_changes` keeps from `kept` whose stored mark is the
-/// whole attribute. Rows saved before this version folded the marks inside a marked value into
-/// the whole one (`sensitive(["p", var.pw])` saved as `input` alone), so its parts stay marked
-/// under `nonsensitive`, as `Marks` kept them, and are saved so (the row then holds them for
-/// every reader, `store_outputs` included).
-fn kept_parts(kept: Option<&StoredInstance>, ignore: &[String]) -> Vec<String> {
+/// Marks for the value only, never saved: every part inside an attribute `ignore_changes`
+/// keeps from a stored object (its saved marks `marks`, its state `state`) whose saved mark is
+/// the whole attribute. Rows saved before design 0003's step 5 folded the marks inside a marked
+/// value into the whole one (`sensitive(["p", var.pw])` saved as `input` alone), and a row
+/// cannot tell its version, so its parts stay marked under `nonsensitive`, as `Marks` kept
+/// them. Not saved, so rows this version writes plan no update for them; every reader of a
+/// kept value (plan, apply, `store_outputs`) adds them.
+pub fn kept_parts(marks: &[String], state: &serde_json::Value, ignore: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(prior) = kept else {
-        return out;
-    };
-    for m in &prior.sensitive_attrs {
+    for m in marks {
         let (top, steps) = crate::cty::path::path_steps(m);
         if steps.is_none_or(|s| s.is_empty()) && ignore.iter().any(|i| i == "all" || i == top) {
-            if let Some(v) = prior.state.get(top) {
+            if let Some(v) = state.get(top) {
                 leaf_marks(v, top, &mut out);
             }
         }

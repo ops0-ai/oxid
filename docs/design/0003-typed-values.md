@@ -682,15 +682,19 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
     `store_outputs` refuses an undeclared output whose value carries a mark again at apply;
   - `nonsensitive` of a value `ignore_changes` keeps from a row saved before this step, whose
     inner marks were folded into the whole attribute's: its parts are marked (`kept_parts`),
-    as `Marks` kept them, and saved so, since `store_outputs` and later commands read the row
-    (the first cold review found the output leak when they were not saved).
+    as `Marks` kept them, by every reader of the kept value (plan, apply and `store_outputs`,
+    whose omission the first cold review found as an output leak). They are not saved: a row
+    cannot tell its version, and saving them made rows this version writes plan a marks-only
+    update (second cold review).
 - The switch: `for_each` is refused from its value's own mark (`refuse_sensitive_for_each` in
   `resource_graph.rs`, first, before any other check; not for destroy; drift uses it too), so
   `nonsensitive(toset(var.l))` is taken. A `for_each` over a resource attribute is refused as
   not known until apply, as before, where `Marks` (with the schemas) named it sensitive first.
   Outputs are refused from `has_marks()` of their value at plan and again at apply, where
   every output is evaluated before any is shown or stored, and a data source read at apply
-  takes the marks of its configuration evaluated again. Errors:
+  takes the marks of its configuration evaluated again. Until it is read it is an unknown
+  object holding the known values its configuration gives, with their marks (OpenTofu's
+  `PlannedDataResourceObject`), so an output of a plain one is not refused. Errors:
   `eval_expr` counts, per thread, the values holding a mark that evaluation reads (each
   result, and each value a reference walks through), and hides an error whose node read one
   below it, or that fails inside `sensitive(...)`; a counter, not a walk of the expression,
@@ -700,8 +704,9 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   Marks-only updates compare stored and new marks as they mark the object (`marked_parts`),
   so a mark written by `Marks` in another form plans none. Run secrets are the marked strings
   of each configuration before it is sent and of each state that is typed (`note_marked`).
-  A data source read at apply is, until then, an unknown object marked as its configuration
-  marks it. `state export` evaluates each instance's configuration against the stored rows
+  Provider blocks' values are noted too. `drift` expands `for_each` as plan does
+  (`evaluate_for_each`), so a list made from a secret is refused, not shown as a key.
+  `state export` evaluates each instance's configuration against the stored rows
   (`configured_marks_of`, leaving out what an attribute `ignore_changes` keeps takes from the
   row) and refuses when one fails. `marks.rs` is deleted; the path helpers
   are `cty::path`.

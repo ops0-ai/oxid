@@ -6371,9 +6371,64 @@ variable "pw" {
     assert!(!t.contains("zebrapassXYZ"), "{t}");
     let outputs = text(&oxid(dir.path(), &["output"]));
     assert!(!outputs.contains("zebrapassXYZ"), "{outputs}");
+    // The parts are marked when read, not saved: the row keeps its form.
+    assert_eq!(saved_marks(dir.path(), "null_resource.n"), ["triggers"]);
+}
+
+/// Found by the second cold review of design 0003's step 5: a value `ignore_changes` keeps
+/// marked whole plans no update (OpenTofu saves `[[triggers]]` alone too); a data source read
+/// at apply keeps its configuration's known values and marks them by path, so an output of a
+/// plain one is not refused; `drift` expands `for_each` as plan does, refusing a list made from
+/// a secret instead of showing it as a key.
+#[test]
+fn marks_from_values_add_no_changes_or_refusals_opentofu_has_not() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "m" {
+  type      = map(string)
+  sensitive = true
+  default   = { p = "mapSecretXYZ" }
+}
+variable "pw" {
+  sensitive = true
+  default   = "hunter2secretXYZ"
+}
+"#;
+    let dir = project(&format!(
+        "{BASE}resource \"null_resource\" \"a\" {{\n  triggers = var.m\n  \
+         lifecycle {{ ignore_changes = [triggers] }}\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes"), "{plan}");
+    assert_eq!(saved_marks(dir.path(), "null_resource.a"), ["triggers"]);
+
+    let dir = project(&format!(
+        "{BASE}resource \"null_resource\" \"u\" {{}}\n\
+         data \"null_data_source\" \"d\" {{\n  \
+         inputs = {{ p = var.pw, q = \"plain\", dep = null_resource.u.id }}\n}}\n\
+         output \"q\" {{ value = data.null_data_source.d.inputs.q }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(
-        saved_marks(dir.path(), "null_resource.n").contains(&r#"triggers["s"]"#.to_string()),
-        "{:?}",
-        saved_marks(dir.path(), "null_resource.n")
+        plan.contains("plain") && !plan.contains("hunter2secretXYZ"),
+        "{plan}"
+    );
+
+    let dir = project(&format!(
+        "{BASE}resource \"null_resource\" \"e\" {{ for_each = [var.pw] }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["drift"]);
+    let t = text(&o);
+    assert!(
+        !o.status.success() && !t.contains("hunter2secretXYZ"),
+        "{t}"
     );
 }
