@@ -834,8 +834,14 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
     // Modules first: they add provider requirements (design 0002, 4.7).
     if loader::detect_mode(config_path) == loader::ConfigMode::Hcl {
         if let Err(e) = config::module_install::install(config_path, upgrade).await {
-            // While configurations with modules are refused, that refusal comes first.
-            loader::load_workspace(config_path)?;
+            // While configurations with modules are refused (until T10's switch is gone), that
+            // refusal comes first; the install error is still shown.
+            if !executor::test_fault("allow-modules", "load") {
+                if let Err(refused) = loader::load_workspace(config_path) {
+                    eprintln!("{} installing modules: {e:#}", "warning:".yellow());
+                    return Err(refused);
+                }
+            }
             return Err(e);
         }
     }

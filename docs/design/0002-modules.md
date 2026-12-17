@@ -715,23 +715,35 @@ As built in T8 (where the design was unclear or wrong against the code, the safe
   own client. The recursive hash is `registry::tree_h1` (Go's `dirhash` for regular files; a
   symlink is hashed as its target under its name plus a NUL).
 - **Pins.** Each lock entry has `source`, `version`, `location` (the package actually fetched,
-  after any `X-Terraform-Get`), `commit` or `sha256`, `subdir` and `h1`. A pinned module whose tree
-  is intact is not fetched; one re-fetched without `-upgrade` fetches the pinned commit and must
-  match location, commit or SHA-256, and tree hash, or init stops naming `-upgrade`. A directory
-  another tool installed is never adopted: without an Oxid pin it is fetched and replaced.
+  after any `X-Terraform-Get`, redacted: for people only), `commit` or `sha256`, `subdir` and `h1`.
+  A pinned module whose tree is intact is not fetched; one re-fetched without `-upgrade` fetches
+  the pinned commit and must match commit or SHA-256 and tree hash, or init stops naming
+  `-upgrade`. The location is not compared: private registries sign a new download URL per
+  request. A directory another tool installed is never adopted: without an Oxid pin it is fetched
+  and replaced. Symlinks are checked lexically and where they resolve, in the temporary directory
+  and again once the package is in place.
 - **Credentials.** Registry tokens go only to registry API calls (discovery, versions, download
-  location) on the host they are for, never to downloads, even on that host. Downloads (archives
+  location) on the host they are for, never to downloads, even on that host; OpenTofu sends the
+  registry host's token to its `modules.v1` service even on another host, which Oxid does not.
+  Files are read as OpenTofu merges them (a later file wins; with `TF_CLI_CONFIG_FILE` or
+  `TERRAFORM_CONFIG` set, only that file). Downloads (archives
   and `X-Terraform-Get` requests) use `~/.netrc` or `$NETRC`, as OpenTofu's go-getter does (not in
   the design). Credentials written in a source URL are refused rather than redacted; messages drop
   query strings other than `ref`, `depth` and `archive` (pre-signed URLs).
 - **git.** `GIT_ALLOW_PROTOCOL=https:ssh` is set besides the `-c protocol.*` settings, because
-  that variable overrides them; hooks are off (`core.hooksPath=/dev/null`); `origin` is added
+  that variable overrides them; hooks are off (`core.hooksPath=/dev/null`), and so is git-lfs
+  (`GIT_LFS_SKIP_SMUDGE=1`, empty `filter.lfs.*`), which downloads from any URL a repository
+  names; `origin` is added
   before fetching so relative submodule URLs resolve as in a clone. Query parameters other than
   `ref`, `depth` and `sshkey` (refused) are refused; `depth` is accepted and Oxid fetches with
   depth 1 anyway. `.git` entries are removed everywhere, archives included.
 - **Also refused:** `oci::`, subdirectory globs (`//*`), `checksum=` types other than sha256 and on
   non-archive URLs, and module names that are not identifiers (by the installer; the parser does
   not check them yet, which OpenTofu does at parse: left for T2's code).
+- **Cycles.** The installer refuses a cycle as the loader does (canonical directories, plus source
+  and version for remote packages, which are new on disk for every key) and stops after 10,000
+  module calls, so calls that fan out cannot run it forever. Until T10, `oxid init` reports the
+  module refusal when an install fails, with the install error as a warning.
 - **Test switch.** Debug builds with `OXID_TEST_FAULT=allow-local:modules` accept `http://`
   registries, archives and `X-Terraform-Get`, and `git::file://` for the top-level fetch (never
   for submodules), so `tests/module_install_test.rs` runs against a local server and repositories.

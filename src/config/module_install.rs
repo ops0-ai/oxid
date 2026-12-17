@@ -37,6 +37,8 @@ const MAX_API_RESPONSE: u64 = 16 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_DEPTH: usize = 64;
+/// Module calls one install visits, against calls that fan out (each module calling several).
+const MAX_CALLS: usize = 10_000;
 /// As OpenTofu's `XTerraformGetLimit`.
 const MAX_TERRAFORM_GET: usize = 10;
 const RUN_INIT: &str = "not installed (or changed since oxid init); run oxid init";
@@ -85,7 +87,8 @@ struct Pin {
     /// The registry version selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     version: Option<String>,
-    /// The package fetched: a git source or an archive URL.
+    /// The package fetched, a git source or an archive URL, without credentials or secret
+    /// query values (for people: pins are checked by content).
     location: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -235,10 +238,8 @@ pub(crate) fn installed_dir(
         .is_some_and(|r| {
             r.source == pin.source && r.version == pin.version && r.dir == slash(&dir)
         });
-    let intact = recorded
-        && is_real_dir(&root)
-        && tree_h1(&root).is_ok_and(|h| h == pin.h1)
-        && is_real_dir(&dir);
+    let intact =
+        recorded && is_real_dir(&root) && tree_h1(&root).is_ok_and(|h| h == pin.h1) && dir.is_dir();
     if !intact {
         bail!("source \"{}\": {RUN_INIT}", redact(&source_str));
     }
@@ -293,10 +294,29 @@ pub async fn install(root: &Path, upgrade: bool) -> Result<()> {
         version: None,
         dir: slash(&root_dir),
     }];
-    let mut queue = VecDeque::from([(root_ws.modules, root_dir, String::new(), None, 0usize)]);
-    while let Some((mut calls, dir, parent, package, depth)) = queue.pop_front() {
+    // Each entry carries the chain of modules above it (canonical directories, and source and
+    // version for remote packages) to refuse a cycle, as the loader does.
+    let root_id = root_dir
+        .canonicalize()
+        .with_context(|| format!("reading {}", root_dir.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let mut queue = VecDeque::from([(
+        root_ws.modules,
+        root_dir,
+        String::new(),
+        None,
+        vec![root_id],
+        0usize,
+    )]);
+    let mut visited = 0usize;
+    while let Some((mut calls, dir, parent, package, chain, depth)) = queue.pop_front() {
         calls.sort_by(|a, b| a.name.cmp(&b.name));
         for m in calls {
+            visited += 1;
+            if visited > MAX_CALLS {
+                bail!("the configuration calls more than {MAX_CALLS} modules");
+            }
             let key = match parent.as_str() {
                 "" => m.name.clone(),
                 p => format!("{p}.{}", m.name),
@@ -330,11 +350,28 @@ pub async fn install(root: &Path, upgrade: bool) -> Result<()> {
                     (d, Some(root), v)
                 }
             };
-            if !child_dir.is_dir() {
+            let dir_id = child_dir
+                .canonicalize()
+                .ok()
+                .filter(|d| d.is_dir())
+                .with_context(|| {
+                    format!(
+                        "{addr}: source \"{}\": no module directory at {}",
+                        redact(&m.source),
+                        child_dir.display()
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned();
+            // A remote package is new on disk for every key: it also counts by its source.
+            let mut ids = vec![dir_id];
+            if !matches!(source, ModuleSource::Local(_)) {
+                ids.push(format!("{source} {version:?}"));
+            }
+            if ids.iter().any(|id| chain.contains(id)) {
                 bail!(
-                    "{addr}: source \"{}\": no module directory at {}",
-                    redact(&m.source),
-                    child_dir.display()
+                    "{addr}: source \"{}\": module cycle: a calling module is this one",
+                    redact(&m.source)
                 );
             }
             records.push(Record {
@@ -344,7 +381,16 @@ pub async fn install(root: &Path, upgrade: bool) -> Result<()> {
                 dir: slash(&child_dir),
             });
             let child = crate::hcl::parse_module_dir(&child_dir).with_context(|| addr.clone())?;
-            queue.push_back((child.modules, child_dir, key, child_package, depth + 1));
+            let mut chain = chain.clone();
+            chain.extend(ids);
+            queue.push_back((
+                child.modules,
+                child_dir,
+                key,
+                child_package,
+                chain,
+                depth + 1,
+            ));
         }
     }
     records.sort_by(|a, b| a.key.cmp(&b.key));
@@ -450,23 +496,20 @@ impl Installer {
         })
         .await??;
         if let Some(p) = pin {
-            if fetched.location != p.location
-                || fetched.commit != p.commit
-                || fetched.sha256 != p.sha256
-                || h1 != p.h1
-            {
+            // The location may differ per request (a private registry's signed URL): the
+            // content decides.
+            if fetched.commit != p.commit || fetched.sha256 != p.sha256 || h1 != p.h1 {
                 bail!(
-                    "the package fetched for {} does not match its pin in {} (location {}, \
-                     installed tree {}): run oxid init -upgrade to accept the new one",
+                    "the package fetched for {} does not match its pin in {} (installed tree \
+                     {}): run oxid init -upgrade to accept the new one",
                     redact(&source_str),
                     lock_path().display(),
-                    redact(&p.location),
                     p.h1
                 );
             }
         }
         let module_dir = join_subdir(&package_dir, &fetched.subdir)?;
-        if !is_real_dir(&module_dir) {
+        if !module_dir.is_dir() {
             bail!(
                 "the package {} has no directory {:?}",
                 redact(&fetched.location),
@@ -482,6 +525,11 @@ impl Installer {
         }
         std::fs::rename(&package_dir, &root)
             .with_context(|| format!("moving the package into {}", root.display()))?;
+        // Symlinks resolve against where the package now is.
+        if let Err(e) = check_tree(&root) {
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(e);
+        }
         println!(
             "- {key} in {}",
             join_subdir(&root, &fetched.subdir)?.display()
@@ -489,7 +537,7 @@ impl Installer {
         Ok(Pin {
             source: source_str,
             version,
-            location: fetched.location,
+            location: redact(&fetched.location),
             commit: fetched.commit,
             sha256: fetched.sha256,
             subdir: fetched.subdir,
@@ -800,8 +848,10 @@ fn registry_token(host: &str) -> Option<String> {
             }
         }
     }
+    // Later files override earlier ones, as OpenTofu merges them.
     cli_config_files()
         .into_iter()
+        .rev()
         .find_map(|f| credentials_in(&f, host))
 }
 
@@ -818,7 +868,9 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The CLI configuration file, then the configuration directory's `*.tfrc` and `*.tfrc.json`.
+/// The CLI configuration file, then the configuration directory's `*.tfrc` and `*.tfrc.json`
+/// (`credentials.tfrc.json` among them), which OpenTofu skips when `TF_CLI_CONFIG_FILE` or
+/// `TERRAFORM_CONFIG` names the file.
 fn cli_config_files() -> Vec<PathBuf> {
     let env = |k: &str| {
         std::env::var_os(k)
@@ -828,8 +880,9 @@ fn cli_config_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
     let xdg = env("XDG_CONFIG_HOME");
     if let Some(f) = env("TF_CLI_CONFIG_FILE").or_else(|| env("TERRAFORM_CONFIG")) {
-        files.push(f);
-    } else if let Some(home) = home() {
+        return vec![f];
+    }
+    if let Some(home) = home() {
         let (new, legacy) = (home.join(".tofurc"), home.join(".terraformrc"));
         files.push(match &xdg {
             Some(x) if !new.exists() && !legacy.exists() => x.join("opentofu").join("tofurc"),
@@ -1055,6 +1108,10 @@ async fn git(dir: &Path, args: &[&str], allow_file: bool) -> Result<String> {
         "protocol.git.allow=never",
         "protocol.http.allow=never",
         "core.hooksPath=/dev/null",
+        // git-lfs would download from any URL a repository names, outside these rules.
+        "filter.lfs.process=",
+        "filter.lfs.smudge=",
+        "filter.lfs.required=false",
         "advice.detachedHead=false",
     ] {
         cmd.arg("-c").arg(c);
@@ -1068,6 +1125,7 @@ async fn git(dir: &Path, args: &[&str], allow_file: bool) -> Result<String> {
     };
     cmd.env("GIT_ALLOW_PROTOCOL", allowed)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -1144,7 +1202,15 @@ fn check_tree(root: &Path) -> Result<()> {
             let kind = e.file_type()?;
             if kind.is_symlink() {
                 let target = std::fs::read_link(&path)?;
+                // Lexically from the link's directory, and where it really resolves.
+                let lexical = crate::config::module_source::normalize(
+                    &Path::new(&rel)
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .join(&target),
+                );
                 let inside = !target.is_absolute()
+                    && !lexical.starts_with("..")
                     && path
                         .canonicalize()
                         .is_ok_and(|t| t.starts_with(&canonical_root));
@@ -1406,5 +1472,11 @@ mod tests {
             redact("git::https://h.example/r.git?ref=v1"),
             "git::https://h.example/r.git?ref=v1"
         );
+        // Not URLs: go-getter's sshkey= holds a private key.
+        assert_eq!(
+            redact("git@github.com:o/r.git?ref=v1&sshkey=LS0tLS1"),
+            "git@github.com:o/r.git?ref=v1&…"
+        );
+        assert_eq!(redact("github.com/o/r?sshkey=LS0tLS1"), "github.com/o/r?…");
     }
 }

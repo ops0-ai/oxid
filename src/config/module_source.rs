@@ -550,12 +550,27 @@ pub(crate) fn redact(url: &str) -> String {
         Some((p, r)) => (format!("{p}::"), r),
         None => (String::new(), url),
     };
-    let Ok(mut u) = reqwest::Url::parse(rest) else {
-        return url.to_string();
+    // Not a URL (`git@host:path?…`, `github.com/o/r?…`): keep only the harmless parameters.
+    let Some(mut u) = reqwest::Url::parse(rest)
+        .ok()
+        .filter(|u| !u.cannot_be_a_base())
+    else {
+        let (base, query) = split_query(url);
+        let Some(query) = query else {
+            return url.to_string();
+        };
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|p| matches!(p.split('=').next(), Some("ref" | "depth" | "archive")))
+            .collect();
+        return match kept.len() == query.split('&').count() {
+            true => url.to_string(),
+            false => format!(
+                "{base}?{}…",
+                kept.iter().map(|p| format!("{p}&")).collect::<String>()
+            ),
+        };
     };
-    if u.cannot_be_a_base() {
-        return url.to_string();
-    }
     let _ = u.set_password(None);
     if matches!(u.scheme(), "https" | "http") {
         let _ = u.set_username("");

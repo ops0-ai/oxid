@@ -110,14 +110,14 @@ fn load_children(
             .with_context(|| {
                 format!(
                     "{addr}: source \"{}\": no module directory at {}",
-                    m.source,
+                    module_source::redact(&m.source),
                     m.dir.display()
                 )
             })?;
         if stack.contains(&canonical) {
             anyhow::bail!(
                 "{addr}: source \"{}\": module cycle: {} is already being loaded by a caller",
-                m.source,
+                module_source::redact(&m.source),
                 m.dir.display()
             );
         }

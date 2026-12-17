@@ -543,8 +543,9 @@ fn test_pins_upgrade_and_changed_constraint() {
     assert_eq!(p.manifest()["Modules"][1]["Version"], "2.0.0");
 }
 
-/// A registry location or `X-Terraform-Get` that names a refused form, a local path or another
-/// registry is refused like a configured source.
+/// A registry location or `X-Terraform-Get` that names a refused form or another registry is
+/// refused like a configured source (a relative path is resolved against the URL, as in
+/// OpenTofu).
 #[test]
 fn test_registry_locations_go_through_the_refusals() {
     for (location, expect) in [
@@ -841,6 +842,14 @@ fn test_archive_entries_refused() {
             "hard links and devices",
         ),
         (vec![file("Main.tf"), file("main.tf")], "appears twice"),
+        // Inside only while the package sits in its temporary directory (`…/package`).
+        (
+            vec![
+                file("x.tf"),
+                ("evil.tf", Symlink, &b""[..], Some("../package/x.tf")),
+            ],
+            "points outside",
+        ),
         // A chain: `d/s` points at the root, `d/x` would reach above it through `d/s/..`.
         (
             vec![
@@ -911,6 +920,86 @@ fn test_archive_checksum_and_caps() {
     ));
     let e = p.init_err();
     assert!(e.contains("larger than 256 MiB"), "{e}");
+}
+
+/// An archive that changed since it was pinned is refused when it is fetched again without
+/// -upgrade, and accepted with it.
+#[test]
+fn test_changed_archive_refused_until_upgrade() {
+    let server = Server::start();
+    server.route(
+        "/m.zip",
+        200,
+        &[],
+        &zip_of(&[("main.tf", CHILD.as_bytes())]),
+    );
+    let p = Project::new(&format!(
+        "module \"a\" {{\n  source = \"http://{}/m.zip\"\n}}\n",
+        server.host()
+    ));
+    p.init_ok(&[]);
+    server.route(
+        "/m.zip",
+        200,
+        &[],
+        &zip_of(&[("main.tf", b"# changed upstream\n")]),
+    );
+    std::fs::remove_dir_all(p.path().join(".terraform/modules/a")).unwrap();
+    let e = p.init_err();
+    assert!(e.contains("changed since it was pinned"), "{e}");
+    assert!(!p.path().join(".terraform/modules/a").exists());
+    p.init_ok(&["-upgrade"]);
+    assert_eq!(
+        p.read(".terraform/modules/a/main.tf"),
+        "# changed upstream\n"
+    );
+}
+
+/// ~/.netrc logins go to downloads, never to registry API calls (which take tokens only).
+#[test]
+fn test_netrc_login_sent_to_downloads_only() {
+    let server = Server::start();
+    server.registry("/v1/modules/", "acme/m/null", &["1.0.0"]);
+    server.route(
+        "/m.zip",
+        200,
+        &[],
+        &zip_of(&[("main.tf", CHILD.as_bytes())]),
+    );
+    server.route(
+        "/v1/modules/acme/m/null/1.0.0/download",
+        204,
+        &[("X-Terraform-Get", "/m.zip")],
+        b"",
+    );
+    let p = Project::new(&registry_main(&server.host(), "1.0.0"));
+    let netrc = p.home.path().join("netrc");
+    std::fs::write(
+        &netrc,
+        format!("machine {} login user password pw-secret\n", server.host()),
+    )
+    .unwrap();
+    let out = p.oxid(&["init"]).env("NETRC", &netrc).output().unwrap();
+    let text = output_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("pw-secret"), "{text}");
+    for seen in server.seen() {
+        let want = (seen.path == "/m.zip").then_some("Basic dXNlcjpwdy1zZWNyZXQ=");
+        assert_eq!(seen.auth.as_deref(), want, "{seen:?}");
+    }
+}
+
+/// A module calling itself is a cycle, not an endless (or exponential) install.
+#[test]
+fn test_module_cycles_refused_by_init() {
+    let p = Project::new("module \"a\" {\n  source = \"./m\"\n}\n");
+    p.write(
+        "m/main.tf",
+        "module \"x\" {\n  source = \"./\"\n}\nmodule \"y\" {\n  source = \"./\"\n}\n",
+    );
+    let e = p.init_err();
+    assert!(e.contains("module.a.module.x"), "{e}");
+    assert!(e.contains("module cycle"), "{e}");
 }
 
 /// A zip expanding past 1 GiB is refused while it is extracted.
