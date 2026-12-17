@@ -144,6 +144,12 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
           \`\`\`
 
+          Or with Homebrew (macOS and Linux):
+
+          \`\`\`bash
+          brew install ops0-ai/tap/oxid
+          \`\`\`
+
           Or download manually:
 
           | Platform | Download |
@@ -172,3 +178,73 @@ jobs:
           files: |
             artifacts/**/*.tar.gz
             artifacts/**/*.sha256
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Write the formula and push it to ops0-ai/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update"
+            exit 0
+          fi
+          sha() { awk '{print $1}' "$(find artifacts -name "oxid-$1.tar.gz.sha256")"; }
+          VERSION="${TAG#v}"
+          URL="https://github.com/ops0-ai/oxid/releases/download/${TAG}"
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/ops0-ai/homebrew-tap.git" tap
+          cat > tap/Formula/oxid.rb <<EOF
+          class Oxid < Formula
+            desc "Infrastructure as code engine for AI agents, runs Terraform-language configs"
+            homepage "https://oxid.sh"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "${URL}/oxid-darwin-arm64.tar.gz"
+                sha256 "$(sha darwin-arm64)"
+              end
+              on_intel do
+                url "${URL}/oxid-darwin-amd64.tar.gz"
+                sha256 "$(sha darwin-amd64)"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "${URL}/oxid-linux-musl-arm64.tar.gz"
+                sha256 "$(sha linux-musl-arm64)"
+              end
+              on_intel do
+                url "${URL}/oxid-linux-musl-amd64.tar.gz"
+                sha256 "$(sha linux-musl-amd64)"
+              end
+            end
+
+            def install
+              bin.install "oxid"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/oxid --version")
+            end
+          end
+          EOF
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/oxid.rb
+          git diff --cached --quiet && { echo "formula already at ${VERSION}"; exit 0; }
+          git commit -m "oxid ${VERSION}"
+          git push origin HEAD:main

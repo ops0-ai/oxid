@@ -109,6 +109,12 @@ Not supported yet, and Oxid stops with an error naming them: `module` blocks (co
 curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
 ```
 
+Or with Homebrew:
+
+```bash
+brew install ops0-ai/tap/oxid
+```
+
 macOS and Linux (x86-64 and ARM64). The script checks the release's SHA-256. Binaries and checksums are on the [releases page](https://github.com/ops0-ai/oxid/releases). To build from source: Rust 1.93+ and `protoc`, then `cargo build --release`.
 
 ## Documentation
