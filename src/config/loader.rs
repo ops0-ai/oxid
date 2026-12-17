@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::config::module_source;
-use crate::config::types::{ModuleRef, Value, WorkspaceConfig};
+use crate::config::types::{Expression, ModuleRef, Value, WorkspaceConfig};
 
 /// Detection result for config format.
 #[derive(Debug, PartialEq)]
@@ -166,6 +166,19 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
         "" => String::new(),
         m => format!("{m}: "),
     };
+    for v in &workspace.variables {
+        let declared = match v.from_input {
+            true => &v.config_default,
+            false => &v.default,
+        };
+        if !v.nullable && declared == &Some(Expression::Literal(Value::Null)) {
+            anyhow::bail!(
+                "{at}variable \"{}\": Invalid default value for variable: A null default value \
+                 is not valid when nullable=false.",
+                v.name
+            );
+        }
+    }
     if !workspace.moved.is_empty() {
         anyhow::bail!("{at}`moved` blocks are not supported yet");
     }

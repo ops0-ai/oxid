@@ -765,3 +765,208 @@ fn test_optional_module_patterns_match_tofu_console() {
         );
     }
 }
+
+/// Escapes inside directives in quoted strings are decoded, and strip markers in heredocs,
+/// template files and `.tf.json` strings trim one line, as OpenTofu reads them (`tofu plan`
+/// outputs of the same configuration).
+#[test]
+fn test_template_escapes_and_line_strip_match_tofu() {
+    let (_d, ws) = tree(&[
+        (
+            "main.tf",
+            r#"
+output "h" {
+  value = <<EOT
+%{~ for x in [1, 2] ~}
+  - ${x}
+  %{~ endfor ~}
+end
+EOT
+}
+output "f1" { value = templatefile("${path.module}/f1.tpl", { xs = [1, 2] }) }
+output "f2" { value = templatefile("${path.module}/f2.tpl", {}) }
+output "q1" { value = "%{ if true }\"q\"%{ endif }" }
+output "q2" { value = "%{ if true }a\nb%{ endif }" }
+output "q3" { value = "x%{ for i in [1] }\\${i}%{ endfor }" }
+output "q4" { value = "%{ if true }é\t|%{ endif }" }
+"#,
+        ),
+        (
+            "f1.tpl",
+            "items:\n%{~ for x in xs ~}\n  - ${x}\n  %{~ endfor ~}\nend",
+        ),
+        (
+            "f2.tpl",
+            "a  \n  %{~ if true ~}  \n  b  \n  %{~ endif ~}  \n  c",
+        ),
+        (
+            "j.tf.json",
+            r#"{"output": {"j1": {"value": "a  \n  %{~ if true ~}  \n  b \\t %{~ endif ~}  \n  c"}, "j2": {"value": "x%{ if true }\\\"q\\\"%{ endif }"}}}"#,
+        ),
+    ]);
+    let ws = ws.unwrap();
+    let c = ctx(&ws);
+    let out = |n: &str| {
+        let o = ws.outputs.iter().find(|o| o.name == n).unwrap();
+        eval_expression(&o.value, &c).unwrap()
+    };
+    for (name, want) in [
+        ("h", "  - 1\n  - 2\nend\n"),
+        ("f1", "items:  - 1\n  - 2\nend"),
+        ("f2", "a  \n  b  \n  c"),
+        ("q1", "\"q\""),
+        ("q2", "a\nb"),
+        ("q3", "x\\1"),
+        ("q4", "\u{e9}\t|"),
+        ("j1", "a  \n  b \\t  c"),
+        ("j2", "x\\\"q\\\""),
+    ] {
+        assert_eq!(out(name), json!(want), "{name}");
+    }
+}
+
+/// Every child variable and output is evaluated once per plan (`validate_locals`), so one that
+/// fails fails the plan even when nothing reads it, as in OpenTofu.
+#[test]
+fn test_unread_child_values_are_checked() {
+    for (child, want) in [
+        (
+            "variable \"a\" { type = number }\n",
+            "a number is required",
+        ),
+        (
+            "variable \"a\" {\n  validation {\n    condition = var.a == \"ok\"\n    error_message = \"bad a\"\n  }\n}\n",
+            "bad a",
+        ),
+        (
+            "variable \"a\" {}\noutput \"o\" { value = tonumber(var.a) }\n",
+            "cannot convert \"notnum\" to number",
+        ),
+    ] {
+        let (_d, ws) = tree(&[
+            ("main.tf", "module \"x\" {\n  source = \"./m\"\n  a = \"notnum\"\n}\n"),
+            ("m/main.tf", child),
+        ]);
+        let c = ctx(&ws.unwrap());
+        let e = err_of(oxid::executor::eval::validate_locals(&c));
+        assert!(e.contains(want), "{child}: {e}");
+    }
+    // A cycle through modules nothing reads.
+    let (_d, ws) = tree(&[
+        (
+            "main.tf",
+            "module \"a\" {\n  source = \"./m\"\n  in = module.a.echo\n}\n",
+        ),
+        (
+            "m/main.tf",
+            "variable \"in\" {}\noutput \"echo\" { value = var.in }\n",
+        ),
+    ]);
+    let e = err_of(oxid::executor::eval::validate_locals(&ctx(&ws.unwrap())));
+    assert!(e.contains("cycle"), "{e}");
+}
+
+/// Arguments are evaluated in the caller's context, with its caches: a chain of calls that each
+/// read the previous module's output twice does not evaluate the chain again per argument.
+#[test]
+fn test_fan_in_arguments_evaluate_once() {
+    let mut main =
+        String::from("module \"m0\" {\n  source = \"./m\"\n  a = \"x\"\n  b = \"y\"\n}\n");
+    for i in 1..=24 {
+        main.push_str(&format!(
+            "module \"m{i}\" {{\n  source = \"./m\"\n  a = module.m{p}.o\n  b = module.m{p}.o\n}}\n",
+            p = i - 1
+        ));
+    }
+    let (_d, ws) = tree(&[
+        ("main.tf", &main),
+        (
+            "m/main.tf",
+            "variable \"a\" {}\nvariable \"b\" {}\noutput \"o\" { value = substr(\"${var.a}${var.b}\", 0, 4) }\n",
+        ),
+    ]);
+    let c = ctx(&ws.unwrap());
+    let started = std::time::Instant::now();
+    assert_eq!(ev(&c, "module.m24.o").unwrap(), json!("xyxy"));
+    // 2^24 evaluations would take hours.
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
+
+#[test]
+fn test_long_module_chains_are_refused_not_overflowed() {
+    let mut main = String::from("module \"m0\" {\n  source = \"./m\"\n  a = \"x\"\n}\n");
+    for i in 1..=80 {
+        main.push_str(&format!(
+            "module \"m{i}\" {{\n  source = \"./m\"\n  a = module.m{}.o\n}}\n",
+            i - 1
+        ));
+    }
+    let (_d, ws) = tree(&[
+        ("main.tf", &main),
+        (
+            "m/main.tf",
+            "variable \"a\" {}\noutput \"o\" { value = var.a }\n",
+        ),
+    ]);
+    let ws = ws.unwrap();
+    // On a 2 MiB thread, as the engine's workers have.
+    let e = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || err_of(ev(&ctx(&ws), "module.m80.o")))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(e.contains("are not supported"), "{e}");
+    // 20 levels evaluate.
+    let mut main = String::from("module \"m0\" {\n  source = \"./m\"\n  a = \"x\"\n}\n");
+    for i in 1..=20 {
+        main.push_str(&format!(
+            "module \"m{i}\" {{\n  source = \"./m\"\n  a = module.m{}.o\n}}\n",
+            i - 1
+        ));
+    }
+    let (_d, ws) = tree(&[
+        ("main.tf", &main),
+        (
+            "m/main.tf",
+            "variable \"a\" {}\noutput \"o\" { value = var.a }\n",
+        ),
+    ]);
+    let ws = ws.unwrap();
+    let v = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || ev(&ctx(&ws), "module.m20.o").unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(v, json!("x"));
+}
+
+/// tofu: "Invalid default value for variable: A null default value is not valid when
+/// nullable=false."
+#[test]
+fn test_null_default_with_nullable_false_is_refused() {
+    for files in [
+        vec![(
+            "main.tf",
+            "variable \"v\" {\n  default = null\n  nullable = false\n}\n",
+        )],
+        vec![
+            (
+                "main.tf",
+                "module \"x\" {\n  source = \"./m\"\n  v = 1\n}\n",
+            ),
+            (
+                "m/main.tf",
+                "variable \"v\" {\n  default = null\n  nullable = false\n}\n",
+            ),
+        ],
+    ] {
+        let (_d, ws) = tree(&files);
+        let e = err_of(ws);
+        assert!(
+            e.contains("A null default value is not valid when nullable=false."),
+            "{e}"
+        );
+    }
+}

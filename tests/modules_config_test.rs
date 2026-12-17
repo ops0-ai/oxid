@@ -523,12 +523,13 @@ fn test_template_directives_parse_with_strip_markers() {
         "<<EOT\n<%{ if var.on ~}\n  yes  \n%{~ else ~}\n  no \n%{~ endif ~}\n>%{ for k, v in var.m }${k}=${v},%{ endfor }\nEOT",
     );
     assert_eq!(parts[0], lit("<"));
+    // In a heredoc a marker trims its own line only (`tofu plan` renders "<  yes>\n").
     assert_eq!(
         parts[1],
         TemplatePart::If {
             condition: Box::new(reference("var.on")),
-            then_parts: vec![lit("yes")],
-            else_parts: vec![lit("no")],
+            then_parts: vec![lit("  yes")],
+            else_parts: vec![lit("  no")],
         }
     );
     assert_eq!(parts[2], lit(">"));

@@ -455,6 +455,20 @@ pub struct EvalContext {
     children: Arc<std::sync::Mutex<HashMap<String, EvalContext>>>,
     /// What functions need from the run (phase, plan timestamp).
     pub fn_env: Arc<super::functions::FnEnv>,
+    /// For a module instance's context made by its caller's: that context's caches, so that a
+    /// call's arguments are evaluated where the caller's locals and module outputs already are
+    /// (weak: the caller's cache holds this context).
+    caller_caches: Option<Arc<CallerCaches>>,
+}
+
+/// See [`EvalContext::caller_caches`].
+type Cache<T> = std::sync::Mutex<HashMap<String, T>>;
+
+struct CallerCaches {
+    locals: std::sync::Weak<Cache<Value>>,
+    children: std::sync::Weak<Cache<EvalContext>>,
+    /// The caller's own caller's.
+    up: Option<Arc<CallerCaches>>,
 }
 
 /// The name a splat on an expression binds each element to (see the parser's
@@ -483,6 +497,7 @@ impl EvalContext {
             locals: Arc::default(),
             children: Arc::default(),
             fn_env: Arc::default(),
+            caller_caches: None,
         }
     }
 
@@ -517,6 +532,7 @@ impl EvalContext {
         self.scope = scope;
         self.locals = Arc::default();
         self.children = Arc::default();
+        self.caller_caches = None;
         self
     }
 
@@ -1689,6 +1705,11 @@ fn cache(ctx: &EvalContext, key: &str, v: &Value) {
     cache.insert(key.to_string(), v.clone());
 }
 
+/// shortcut: evaluation recurses on the thread's stack (a debug build overflows a 2 MiB thread
+/// near 80 chained modules, 160 entries), so a longer chain of module values is refused as
+/// unsupported (OpenTofu has no limit); lift it with a heap-allocated evaluator if needed.
+const MAX_MODULE_STACK: usize = 64;
+
 /// `ctx` evaluating `address` (`local.x`, `module.c.var.x`, `module.c.output.o`; all are local
 /// values in OpenTofu's sense: not graph nodes in oxid), or a cycle:
 /// a configuration error OpenTofu reports before evaluating, so not a `try` fallback.
@@ -1697,6 +1718,13 @@ fn enter(mut ctx: EvalContext, address: String) -> Result<EvalContext> {
         return Err(invalid_reference(format!(
             "cycle in local values: {} -> {address}",
             ctx.local_stack.join(" -> ")
+        )));
+    }
+    let in_modules = ctx.local_stack.iter().filter(|a| a.starts_with("module."));
+    if in_modules.count() >= MAX_MODULE_STACK {
+        return Err(unsupported(format!(
+            "{address}: module values read through more than {MAX_MODULE_STACK} module \
+             variables, outputs and locals in a chain are not supported"
         )));
     }
     ctx.local_stack.push(address);
@@ -1842,7 +1870,15 @@ fn child_context(
     let mut children = ctx.children.lock().unwrap_or_else(|p| p.into_inner());
     let mut c = children
         .entry(scope.module.clone())
-        .or_insert_with(|| ctx.module_level().with_scope(Arc::new(scope)))
+        .or_insert_with(|| {
+            let mut c = ctx.module_level().with_scope(Arc::new(scope));
+            c.caller_caches = Some(Arc::new(CallerCaches {
+                locals: Arc::downgrade(&ctx.locals),
+                children: Arc::downgrade(&ctx.children),
+                up: ctx.caller_caches.clone(),
+            }));
+            c
+        })
         .clone();
     c.local_stack = ctx.local_stack.clone();
     c
@@ -1882,6 +1918,10 @@ fn module_output(
     }
     let addr = format!("{}.output.{name}", cctx.scope.module);
     let inner = enter(cctx.clone(), addr.clone())?;
+    // Preconditions first, as OpenTofu checks them (`node_output.go`).
+    check_output_preconditions(output, &inner, ctx.at_apply())
+        .with_context(|| cctx.scope.module.clone())
+        .map_err(uncatchable)?;
     let v = eval_expr(&output.value, &inner)
         .with_context(|| format!("in {addr}"))
         .map_err(uncatchable)?;
@@ -1889,9 +1929,6 @@ fn module_output(
         true => v.mark(Marks::SENSITIVE),
         false => v,
     };
-    check_output_preconditions(output, &inner, ctx.at_apply())
-        .with_context(|| cctx.scope.module.clone())
-        .map_err(uncatchable)?;
     cache(&cctx, &slot, &v);
     Ok(v)
 }
@@ -1919,6 +1956,14 @@ fn module_variable(name: &str, ctx: &EvalContext) -> Result<Value> {
         Some(arg) => {
             let mut at_caller = inner.clone().with_scope(caller.clone());
             at_caller = at_caller.with_index(key.as_ref());
+            // Where the caller's own context made this one: its caches.
+            if let Some(cc) = &ctx.caller_caches {
+                if let (Some(l), Some(c)) = (cc.locals.upgrade(), cc.children.upgrade()) {
+                    at_caller.locals = l;
+                    at_caller.children = c;
+                    at_caller.caller_caches = cc.up.clone();
+                }
+            }
             let v = eval_expr(arg, &at_caller)
                 .with_context(|| format!("in the argument `{name}` of {}", ctx.scope.module))
                 .map_err(uncatchable)?;
@@ -2677,7 +2722,7 @@ pub(crate) fn render_template(
         true => super::functions::read_text_file(&source)?,
         false => source.to_string(),
     };
-    let expr = crate::hcl::parser::parse_template(&text).map_err(|e| match file {
+    let expr = crate::hcl::parser::parse_template_text(&text).map_err(|e| match file {
         true => anyhow!("{source}: {e:#}"),
         false => e,
     })?;
@@ -3197,14 +3242,42 @@ pub fn check_output_preconditions(
     Ok(())
 }
 
-/// Evaluate every local once (unknowns allowed) so cycles and bad references
-/// fail up front, even for locals nothing uses.
+/// Evaluate every local once (unknowns allowed) so cycles and bad references fail up front,
+/// even for locals nothing uses; and so for every instance of the modules called, also their
+/// variables and outputs (OpenTofu plans each as a node, so one that fails fails the plan).
 pub fn validate_locals(ctx: &EvalContext) -> Result<()> {
+    validate_scope(ctx).map_err(|e| mask_error(e, &ctx.secrets()))
+}
+
+fn validate_scope(ctx: &EvalContext) -> Result<()> {
     let mut names: Vec<&String> = ctx.scope.config.locals.keys().collect();
     names.sort();
     for name in names {
-        eval_local(name, &ctx.scope.config.locals[name], ctx)
-            .map_err(|e| mask_error(e, &ctx.secrets()))?;
+        eval_local(name, &ctx.scope.config.locals[name], ctx)?;
+    }
+    for (name, call) in &ctx.scope.config.calls {
+        let Some(child) = &call.child else {
+            continue;
+        };
+        let keys = match call_instances(name, call, ctx).map_err(uncatchable)? {
+            CallInstances::One => vec![None],
+            CallInstances::Keys(_, keys) => keys.into_iter().map(Some).collect(),
+            CallInstances::Unknown(_) => continue,
+        };
+        for key in &keys {
+            let cctx = child_context(child, key.as_ref(), ctx);
+            let mut vars: Vec<&String> = child.variables.keys().collect();
+            vars.sort();
+            for v in vars {
+                module_variable(v, &cctx)?;
+            }
+            let mut outputs: Vec<&String> = child.outputs.keys().collect();
+            outputs.sort();
+            for o in outputs {
+                module_output(child, key.as_ref(), o, ctx)?;
+            }
+            validate_scope(&cctx)?;
+        }
     }
     Ok(())
 }

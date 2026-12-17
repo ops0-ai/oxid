@@ -985,27 +985,99 @@ pub fn parse_expression_str(expr_str: &str) -> Result<Expression> {
     hcl_expr_to_expression(attr.expr())
 }
 
-/// Parse a raw template string (the content of a quoted string or heredoc).
-/// A template that is exactly one interpolation returns the inner expression,
-/// so `"${var.list}"` keeps its non-string type.
+/// Parse the content of a quoted string as a template. A template that is exactly one
+/// interpolation returns the inner expression, so `"${var.list}"` keeps its non-string type.
 pub fn parse_template(raw: &str) -> Result<Expression> {
+    parse_template_in(raw, Quoted::Yes)
+}
+
+/// Parse a heredoc's content, a template file (`templatefile`) or a `.tf.json` string, as
+/// hclsyntax's `ParseTemplate` reads them: no backslash escapes, and a `~` strip marker trims
+/// the adjacent line only.
+pub fn parse_template_text(raw: &str) -> Result<Expression> {
+    parse_template_in(raw, Quoted::No)
+}
+
+/// Whether a template is a quoted string's content, which differs from other templates in two
+/// ways: its backslash escapes are decoded (hcl-rs decodes those outside directives itself),
+/// and as it is one line, a strip marker trims all the whitespace next to it.
+#[derive(Clone, Copy, PartialEq)]
+enum Quoted {
+    Yes,
+    No,
+}
+
+fn parse_template_in(raw: &str, quoted: Quoted) -> Result<Expression> {
     let template: hcl::Template = raw
         .parse()
         .with_context(|| format!("invalid template string \"{}\"", raw))?;
-    let parts = template_parts(&template, false, false)?;
+    let parts = template_parts(&template, false, false, quoted, 0)?;
     if let [TemplatePart::Interpolation(expr)] = parts.as_slice() {
         return Ok((**expr).clone());
     }
     Ok(Expression::Template(parts))
 }
 
-/// The parts of `template`, with `~` strip markers applied: a marker trims all whitespace
-/// from the adjacent literal (as OpenTofu does; hcl-rs's own evaluator stops at a newline).
-/// `trim_first` / `trim_last`: the enclosing directive's markers next to this template.
+/// A quoted string's escapes (`\n`, `\"`, `\u00e9`, ...) decoded, as hclsyntax decodes them.
+fn unescape(s: &str) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let hex = |chars: &mut std::str::Chars, n: usize| -> Result<char> {
+            let digits: String = chars.take(n).collect();
+            u32::from_str_radix(&digits, 16)
+                .ok()
+                .filter(|_| digits.len() == n)
+                .and_then(char::from_u32)
+                .with_context(|| format!("invalid escape sequence \"\\{digits}\""))
+        };
+        out.push(match chars.next() {
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('"') => '"',
+            Some('\\') => '\\',
+            Some('u') => hex(&mut chars, 4)?,
+            Some('U') => hex(&mut chars, 8)?,
+            other => bail!(
+                "Invalid escape sequence: The symbol \"{}\" is not a valid escape sequence selector.",
+                other.map(String::from).unwrap_or_default()
+            ),
+        });
+    }
+    Ok(out)
+}
+
+/// `s` with leading whitespace trimmed from its first line (up to and including the first
+/// newline), as a strip marker trims the token after it in a multi-line template.
+fn trim_first_line(s: &str) -> String {
+    let end = s.find('\n').map_or(s.len(), |i| i + 1);
+    format!("{}{}", s[..end].trim_start(), &s[end..])
+}
+
+/// `s` with trailing whitespace trimmed from its last line (the text after the newline that
+/// ends the line before it), as a strip marker trims the token before it.
+fn trim_last_line(s: &str) -> String {
+    let body = s.strip_suffix('\n').unwrap_or(s);
+    let start = body.rfind('\n').map_or(0, |i| i + 1);
+    format!("{}{}", &s[..start], s[start..].trim_end())
+}
+
+/// The parts of `template`, with `~` strip markers applied: in a quoted string a marker trims
+/// all whitespace from the adjacent literal, newlines included (as OpenTofu does; hcl-rs's own
+/// evaluator stops at a newline); elsewhere only the adjacent line's, as hclsyntax's scanner
+/// makes each line a token. `trim_first` / `trim_last`: the enclosing directive's markers next
+/// to this template; `depth`: how many directives enclose it.
 fn template_parts(
     template: &hcl::Template,
     trim_first: bool,
     trim_last: bool,
+    quoted: Quoted,
+    depth: usize,
 ) -> Result<Vec<TemplatePart>> {
     use hcl::template::{Directive, Element};
     // (strip before, strip after) of an element
@@ -1030,9 +1102,23 @@ fn template_parts(
                     Some(next) => strips(next).0,
                     None => trim_last,
                 };
-                let s = if trim_start { s.trim_start() } else { s };
-                let s = if trim_end { s.trim_end() } else { s };
-                TemplatePart::Literal(s.to_string())
+                let mut s = match (quoted, depth) {
+                    (Quoted::Yes, 1..) => unescape(s)?,
+                    _ => s.to_string(),
+                };
+                if trim_start {
+                    s = match quoted {
+                        Quoted::Yes => s.trim_start().to_string(),
+                        Quoted::No => trim_first_line(&s),
+                    };
+                }
+                if trim_end {
+                    s = match quoted {
+                        Quoted::Yes => s.trim_end().to_string(),
+                        Quoted::No => trim_last_line(&s),
+                    };
+                }
+                TemplatePart::Literal(s)
             }
             Element::Interpolation(interp) => {
                 TemplatePart::Interpolation(Box::new(hcl_expr_to_expression(&interp.expr)?))
@@ -1049,12 +1135,16 @@ fn template_parts(
                             &d.true_template,
                             d.if_strip.strip_end(),
                             then_end,
+                            quoted,
+                            depth + 1,
                         )?,
                         else_parts: match &d.false_template {
                             Some(t) => template_parts(
                                 t,
                                 d.else_strip.strip_end(),
                                 d.endif_strip.strip_start(),
+                                quoted,
+                                depth + 1,
                             )?,
                             None => vec![],
                         },
@@ -1068,6 +1158,8 @@ fn template_parts(
                         &d.template,
                         d.for_strip.strip_end(),
                         d.endfor_strip.strip_start(),
+                        quoted,
+                        depth + 1,
                     )?,
                 },
             },
@@ -1088,7 +1180,10 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
         hcl::Expression::Array(_) | hcl::Expression::Object(_) => {
             Expression::Literal(expr_to_value(expr)?)
         }
-        hcl::Expression::TemplateExpr(template) => parse_template(&template.to_string())?,
+        hcl::Expression::TemplateExpr(template) => match &**template {
+            hcl::expr::TemplateExpr::QuotedString(s) => parse_template(s)?,
+            hcl::expr::TemplateExpr::Heredoc(h) => parse_template_text(&h.template)?,
+        },
         hcl::Expression::Variable(var) => Expression::Reference(vec![var.to_string()]),
         hcl::Expression::Traversal(traversal) => traversal_to_expression(traversal)?,
         hcl::Expression::FuncCall(func_call) => {

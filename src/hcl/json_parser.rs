@@ -472,10 +472,12 @@ fn json_value_to_expression(value: &JsonValue) -> hcl::Expression {
                 hcl::Expression::Null
             }
         }
-        // Interpolations in tf.json strings are templates, like quoted HCL strings
+        // Interpolations in tf.json strings are templates, read as hclsyntax's
+        // `ParseTemplate` reads them (no backslash escapes; strip markers trim one line), as
+        // heredocs are.
         JsonValue::String(s) if s.contains("${") || s.contains("%{") => {
-            hcl::Expression::TemplateExpr(Box::new(hcl::expr::TemplateExpr::QuotedString(
-                s.clone(),
+            hcl::Expression::TemplateExpr(Box::new(hcl::expr::TemplateExpr::Heredoc(
+                hcl::expr::Heredoc::new(hcl::Identifier::unchecked("EOT"), s.clone()),
             )))
         }
         JsonValue::String(s) => hcl::Expression::String(s.clone()),
