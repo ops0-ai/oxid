@@ -303,10 +303,18 @@ pub fn select_version(
     let parse = |v: &str| -> Vec<u64> { v.split('.').filter_map(|p| p.parse().ok()).collect() };
 
     let matching: Vec<&str> = if let Some(exact) = exact_version(constraint) {
+        // `6.9` names 6.9.0, as go-version compares them; pre-releases only by their text.
+        let release = |v: &str| !v.contains(['-', '+']);
         versions
             .iter()
             .map(String::as_str)
-            .filter(|v| *v == exact)
+            .filter(|v| {
+                *v == exact
+                    || (release(v)
+                        && release(exact)
+                        && compare_version_tuples(&parse(v), &parse(exact))
+                            == std::cmp::Ordering::Equal)
+            })
             .collect()
     } else {
         // Comma-separated parts must all hold: ">= 5.0, < 6.0".

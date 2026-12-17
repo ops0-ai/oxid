@@ -740,6 +740,14 @@ As built in T8 (where the design was unclear or wrong against the code, the safe
 - **Also refused:** `oci::`, subdirectory globs (`//*`), `checksum=` types other than sha256 and on
   non-archive URLs, and module names that are not identifiers (by the installer; the parser does
   not check them yet, which OpenTofu does at parse: left for T2's code).
+- **`X-Terraform-Get` subdirectories.** As go-getter's `getSubdir`, the `//subdir` an
+  `X-Terraform-Get` answer names becomes the package root (only it is kept), and the configured
+  `//subdir` is the module's directory inside it; a registry location's `//subdir` is joined with
+  the registry address's instead, as OpenTofu does. A re-fetch must also match the pinned
+  subdirectory. tar long names and pax headers count against a decompression budget (the tar
+  crate reads them whole). An exact constraint `6.9` selects `6.9.0`, as go-version compares
+  them (`select_version`, shared with providers). git fetches are bounded by the timeout and the
+  checkout caps, not by bytes.
 - **Cycles.** The installer refuses a cycle as the loader does (canonical directories, plus source
   and version for remote packages, which are new on disk for every key) and stops after 10,000
   module calls, so calls that fan out cannot run it forever. Until T10, `oxid init` reports the

@@ -590,6 +590,29 @@ fn test_registry_locations_go_through_the_refusals() {
     );
 }
 
+/// As go-getter: the `//subdir` an `X-Terraform-Get` answer names becomes the package root, and
+/// the configured `//subdir` is the module's directory inside it.
+#[test]
+fn test_terraform_get_subdir_is_the_package_root() {
+    let server = Server::start();
+    let archive = zip_of(&[("top.tf", b""), ("inner/outer/main.tf", CHILD.as_bytes())]);
+    server.route("/a.zip", 200, &[], &archive);
+    let location = format!("http://{}/a.zip//inner", server.host());
+    server.route("/m", 200, &[("X-Terraform-Get", &location)], b"");
+    let p = Project::new(&format!(
+        "module \"m\" {{\n  source = \"http://{}/m//outer\"\n}}\n",
+        server.host()
+    ));
+    p.init_ok(&[]);
+    assert_eq!(
+        p.manifest()["Modules"][1]["Dir"],
+        ".terraform/modules/m/outer"
+    );
+    assert_eq!(p.read(".terraform/modules/m/outer/main.tf"), CHILD);
+    assert!(!p.path().join(".terraform/modules/m/top.tf").exists());
+    p.oxid(&["validate"]).assert().success();
+}
+
 // ─── Source forms ────────────────────────────────────────────────────────────
 
 #[test]

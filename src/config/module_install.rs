@@ -183,6 +183,14 @@ fn check_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Two clean subdirectories, the first outermost.
+fn join_subdirs(outer: &str, inner: &str) -> String {
+    match (outer, inner) {
+        ("", s) | (s, "") => s.to_string(),
+        (a, b) => format!("{a}/{b}"),
+    }
+}
+
 /// `root/subdir`, refusing a subdirectory that is absolute or leaves `root`.
 fn join_subdir(root: &Path, subdir: &str) -> Result<PathBuf> {
     let sub = Path::new(subdir);
@@ -498,7 +506,11 @@ impl Installer {
         if let Some(p) = pin {
             // The location may differ per request (a private registry's signed URL): the
             // content decides.
-            if fetched.commit != p.commit || fetched.sha256 != p.sha256 || h1 != p.h1 {
+            if fetched.commit != p.commit
+                || fetched.sha256 != p.sha256
+                || fetched.subdir != p.subdir
+                || h1 != p.h1
+            {
                 bail!(
                     "the package fetched for {} does not match its pin in {} (installed tree \
                      {}): run oxid init -upgrade to accept the new one",
@@ -508,28 +520,28 @@ impl Installer {
                 );
             }
         }
-        let module_dir = join_subdir(&package_dir, &fetched.subdir)?;
-        if !module_dir.is_dir() {
-            bail!(
-                "the package {} has no directory {:?}",
-                redact(&fetched.location),
-                fetched.subdir
-            );
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&root) {
-            match meta.file_type().is_symlink() || !meta.is_dir() {
-                true => std::fs::remove_file(&root),
-                false => std::fs::remove_dir_all(&root),
+        let (module_dir, at) = (join_subdir(&package_dir, &fetched.subdir)?, root.clone());
+        let location = redact(&fetched.location);
+        let subdir = fetched.subdir.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if !module_dir.is_dir() {
+                bail!("the package {location} has no directory {subdir:?}");
             }
-            .with_context(|| format!("removing the old {}", root.display()))?;
-        }
-        std::fs::rename(&package_dir, &root)
-            .with_context(|| format!("moving the package into {}", root.display()))?;
-        // Symlinks resolve against where the package now is.
-        if let Err(e) = check_tree(&root) {
-            let _ = std::fs::remove_dir_all(&root);
-            return Err(e);
-        }
+            if let Ok(meta) = std::fs::symlink_metadata(&at) {
+                match meta.file_type().is_symlink() || !meta.is_dir() {
+                    true => std::fs::remove_file(&at),
+                    false => std::fs::remove_dir_all(&at),
+                }
+                .with_context(|| format!("removing the old {}", at.display()))?;
+            }
+            std::fs::rename(&package_dir, &at)
+                .with_context(|| format!("moving the package into {}", at.display()))?;
+            // Symlinks resolve against where the package now is.
+            check_tree(&at).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&at);
+            })
+        })
+        .await??;
         println!(
             "- {key} in {}",
             join_subdir(&root, &fetched.subdir)?.display()
@@ -546,50 +558,64 @@ impl Installer {
     }
 
     /// Fetch a git or https package into `dest` (which must not exist), following
-    /// `X-Terraform-Get` answers. A `pin` fixes the git commit and archive hash.
+    /// `X-Terraform-Get` answers. A `pin` fixes the git commit and archive hash. As go-getter,
+    /// the `//subdir` of a package reached through `X-Terraform-Get` becomes the package root;
+    /// the module's own subdirectory (`package`'s) is kept.
     async fn fetch(
         &self,
         mut package: ModuleSource,
         pin: Option<&Pin>,
         dest: &Path,
     ) -> Result<Fetched> {
-        for _ in 0..=MAX_TERRAFORM_GET {
-            match package {
+        let subdir = package.subdir().to_string();
+        let raw = dest.with_file_name("fetched");
+        let mut root = String::new();
+        for hop in 0..=MAX_TERRAFORM_GET {
+            if hop > 0 {
+                root = join_subdirs(package.subdir(), &root);
+            }
+            let (location, commit, sha256) = match &package {
                 ModuleSource::Git(g) => {
                     let pinned = pin.and_then(|p| p.commit.as_deref());
-                    let commit = git_fetch(&g, pinned, dest, self.allow_local).await?;
-                    return Ok(Fetched {
-                        location: ModuleSource::Git(g.clone()).to_string(),
-                        commit: Some(commit),
-                        sha256: None,
-                        subdir: g.subdir,
-                    });
+                    let commit = git_fetch(g, pinned, &raw, self.allow_local).await?;
+                    (package.to_string(), Some(commit), None)
                 }
                 ModuleSource::Http(h) if h.archive.is_some() => {
-                    let sha256 = self.fetch_archive(&h, pin, dest).await?;
-                    return Ok(Fetched {
-                        location: ModuleSource::Http(h.clone()).to_string(),
-                        commit: None,
-                        sha256: Some(sha256),
-                        subdir: h.subdir,
-                    });
+                    let sha256 = self.fetch_archive(h, pin, &raw).await?;
+                    (package.to_string(), None, Some(sha256))
                 }
                 ModuleSource::Http(h) => {
-                    let next = self.terraform_get(&h).await?;
+                    let next = self.terraform_get(h).await?;
                     package = match parse_source(&next)
                         .with_context(|| format!("X-Terraform-Get of {}", redact(&h.url)))?
                     {
-                        p @ (ModuleSource::Git(_) | ModuleSource::Http(_)) => {
-                            p.with_subdir(&h.subdir)?
-                        }
+                        p @ (ModuleSource::Git(_) | ModuleSource::Http(_)) => p,
                         _ => bail!(
                             "X-Terraform-Get of {} must name a git or https package",
                             redact(&h.url)
                         ),
                     };
+                    continue;
                 }
                 _ => bail!("not a remote package"),
+            };
+            let from = join_subdir(&raw, &root)?;
+            if !is_real_dir(&from) {
+                bail!(
+                    "the package {} has no directory {root:?}",
+                    redact(&location)
+                );
             }
+            std::fs::rename(&from, dest)?;
+            if raw.exists() {
+                std::fs::remove_dir_all(&raw)?;
+            }
+            return Ok(Fetched {
+                location,
+                commit,
+                sha256,
+                subdir,
+            });
         }
         bail!("too many X-Terraform-Get redirections (more than {MAX_TERRAFORM_GET})")
     }
@@ -1293,7 +1319,10 @@ fn extract_archive(bytes: &[u8], kind: Archive, dest: &Path) -> Result<()> {
             }
         }
         Archive::TarGz => {
-            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+            // tar reads long names and pax headers whole: bound everything it decompresses.
+            let budget = MAX_EXTRACTED + (MAX_ENTRIES as u64) * 2048;
+            let gz = flate2::read::GzDecoder::new(bytes).take(budget + 1);
+            let mut tar = tar::Archive::new(Budget(gz));
             for e in tar.entries().context("the archive is not a valid tar.gz")? {
                 let mut e = e.context("the archive is not a valid tar.gz")?;
                 let ty = e.header().entry_type();
@@ -1327,6 +1356,22 @@ fn extract_archive(bytes: &[u8], kind: Archive, dest: &Path) -> Result<()> {
         }
     }
     x.finish()
+}
+
+/// A reader that fails once its `Take` is exhausted, so an over-budget archive errors rather
+/// than looking truncated.
+struct Budget<R>(std::io::Take<R>);
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.limit() == 0 {
+            return Err(std::io::Error::other(format!(
+                "the archive expands to more than {} MiB",
+                MAX_EXTRACTED >> 20
+            )));
+        }
+        self.0.read(buf)
+    }
 }
 
 struct Extractor<'a> {
@@ -1442,6 +1487,22 @@ mod tests {
             Some(("d".into(), "dp".into()))
         );
         assert_eq!(parse_netrc("machine x login a password b", "y"), None);
+    }
+
+    #[test]
+    fn test_budget_reader_fails_past_its_limit() {
+        let mut r = Budget(std::io::Cursor::new(vec![0u8; 10]).take(5));
+        let mut out = Vec::new();
+        assert!(r.read_to_end(&mut out).is_err());
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn test_exact_constraint_matches_shorter_version() {
+        let versions = ["6.9.0".to_string(), "6.10.0".to_string()];
+        assert_eq!(select_version(&versions, "6.9", None).unwrap(), "6.9.0");
+        assert_eq!(select_version(&versions, "= 6.9", None).unwrap(), "6.9.0");
+        assert!(version_ok(Some("6.9.0"), Some("6.9")));
     }
 
     #[test]
