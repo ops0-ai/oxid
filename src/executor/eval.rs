@@ -539,6 +539,9 @@ impl EvalContext {
     /// Functions see `env` (the engine's phase and plan timestamp).
     pub fn with_fn_env(mut self, env: super::functions::FnEnv) -> Self {
         self.fn_env = Arc::new(env);
+        // Values cached under another phase may differ (`timestamp()`).
+        self.locals = Arc::default();
+        self.children = Arc::default();
         self
     }
 
@@ -1742,13 +1745,15 @@ fn uncatchable(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// OpenTofu's refusal of a module call's `count` or `for_each` not known at plan.
+const UNKNOWN_EXPANSION: &str = "Invalid count or for_each argument: the value depends on \
+     resource attributes that cannot be determined until apply";
+
 /// The instances of a module call, from its `count` or `for_each` in the caller's scope.
 enum CallInstances {
     One,
     /// (is `count`, the instance keys)
     Keys(bool, Vec<ResourceIndex>),
-    /// Not known yet; the marks of the value.
-    Unknown(Marks),
 }
 
 fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<CallInstances> {
@@ -1757,9 +1762,9 @@ fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<Ca
     let mctx = ctx.module_level();
     if let Some(e) = &call.count {
         let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `count`"))?;
-        let (v, marks) = v.unmark_deep();
+        let (v, _) = v.unmark_deep();
         if !v.is_wholly_known() {
-            return Ok(CallInstances::Unknown(marks));
+            bail!("{addr}: {UNKNOWN_EXPANSION}");
         }
         let n = count_value(&addr, &v)?;
         return Ok(CallInstances::Keys(
@@ -1770,9 +1775,9 @@ fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<Ca
     if let Some(e) = &call.for_each {
         let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `for_each`"))?;
         refuse_sensitive_for_each(&addr, &v)?;
-        // shortcut: known keys with unknown values give an unknown, as T5 expands them
+        // shortcut: known keys with unknown values are refused too, until T5 expands them
         if !v.is_wholly_known() {
-            return Ok(CallInstances::Unknown(v.marks()));
+            bail!("{addr}: {UNKNOWN_EXPANSION}");
         }
         let keys = for_each_value(&addr, v)?
             .into_iter()
@@ -1808,9 +1813,6 @@ fn resolve_module(
     };
     let (is_count, keys) = match call_instances(name, call, ctx).map_err(uncatchable)? {
         CallInstances::One => return one(None, rest),
-        CallInstances::Unknown(m) => {
-            return traverse(Value::unknown(Type::Dynamic).mark(m), rest, ctx)
-        }
         CallInstances::Keys(is_count, keys) => (is_count, keys),
     };
     if let Some(first) = rest.first().filter(|p| p.starts_with('[') && *p != "[*]") {
@@ -2057,6 +2059,8 @@ fn module_input(decl: &VariableConfig, addr: &str, given: Option<Value>) -> Resu
 /// known.
 fn check_validations(decl: &VariableConfig, addr: &str, ctx: &EvalContext) -> Result<()> {
     for rule in &decl.validation {
+        check_static(&rule.error_message, ctx)
+            .with_context(|| format!("in a validation error message of {addr}"))?;
         let ok = eval_expr(&rule.condition, ctx)
             .with_context(|| format!("in a validation condition of {addr}"))?;
         if !ok.is_wholly_known() {
@@ -3173,6 +3177,10 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
         .filter(|v| values.contains_key(&v.name))
     {
         for rule in &var.validation {
+            // OpenTofu evaluates the message whatever the condition: its references must exist.
+            check_static(&rule.error_message, &ctx).with_context(|| {
+                format!("in a validation error message of variable `{}`", var.name)
+            })?;
             let ok = eval(&rule.condition, &ctx)
                 .with_context(|| format!("in validation condition of variable `{}`", var.name))?;
             if !ok.is_wholly_known() {
@@ -3224,6 +3232,7 @@ pub fn check_output_preconditions(
 ) -> Result<()> {
     for rule in &output.preconditions {
         let what = || format!("in precondition of output \"{}\"", output.name);
+        check_static(&rule.error_message, ctx).with_context(what)?;
         let ok = eval(&rule.condition, ctx).with_context(what)?;
         if !ok.is_wholly_known() {
             if at_apply {
@@ -3262,7 +3271,6 @@ fn validate_scope(ctx: &EvalContext) -> Result<()> {
         let keys = match call_instances(name, call, ctx).map_err(uncatchable)? {
             CallInstances::One => vec![None],
             CallInstances::Keys(_, keys) => keys.into_iter().map(Some).collect(),
-            CallInstances::Unknown(_) => continue,
         };
         for key in &keys {
             let cctx = child_context(child, key.as_ref(), ctx);

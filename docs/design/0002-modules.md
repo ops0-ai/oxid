@@ -389,8 +389,8 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
     (`check_arguments` in the loader), as `tofu validate` refuses them.
   - `module.c` is an object of the outputs, a tuple of them with `count`, an object by key
     with `for_each` (`count`/`for_each` evaluated in the caller, through
-    `resource_graph::{count_value, for_each_value}`, unknown when not known; T5 replaces this
-    with the instances it expands). `module.c.o` and `module.c[k].o` evaluate that one output
+    `resource_graph::{count_value, for_each_value}`; one not known at plan is refused, as
+    OpenTofu refuses it, also with known keys and unknown values until T5 expands those). `module.c.o` and `module.c[k].o` evaluate that one output
     only, so two calls reading each other's other outputs are no cycle (OpenTofu has a node
     per output and variable); a real cycle is an error (`cycle in local values: ...`, the
     stack of locals, variables and outputs by address). A splat or the whole call evaluates
@@ -417,7 +417,9 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
     of zero or one for a single block. In `.tf.json`, a `dynamic` inside a nested block stays
     refused at parse (only the schema could tell).
   - `error_message` is an `Expression` (`ValidationRule`) evaluated when a condition fails, as
-    OpenTofu does: a sensitive one is not shown. In a child, an error whose evaluation read a
+    OpenTofu does: a sensitive one is not shown. Its references are checked (`check_static`)
+    whatever the condition, and an output precondition's add graph edges, as OpenTofu evaluates
+    the message every time. In a child, an error whose evaluation read a
     sensitive value is hidden whole (`SENSITIVE_ERROR`), as everywhere else, so such a failed
     validation shows less than OpenTofu.
   - Templates are parsed in two modes (`parse_template` for quoted strings,
@@ -434,14 +436,15 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
     evaluated with the caches of the caller's context that made the child's
     (`EvalContext::caller_caches`, weak references), so fan-in chains evaluate each module once.
     A chain of more than 64 module variables, outputs and locals is `Unsupported` (the
-    evaluator recurses on the thread's stack). A child output's preconditions are checked
+    evaluator recurses on the thread's stack; best effort: deep expressions in each link can
+    still exhaust a thread's stack, as a long chain of root locals could before T4). A child output's preconditions are checked
     before its value, as `node_output.go` does. A null `default` with `nullable = false` is
     refused at load, root and children.
   - Left for T5/T6: child output `depends_on`; graph edges through `module.x.o` (the DAG
     builder treats `module.*` as opaque, so behind the test switch a resource reading a module
     output is not ordered after what the output reads); the phase in `FnEnv` (until T6 sets
-    it, an unknown validation is never checked at apply); `for_each` with known
-    keys and unknown values on a call (unknown here); `check_workspace_static` over children;
+    it, an unknown validation is never checked at apply; `with_fn_env` starts new caches);
+    `check_workspace_static` over children;
     plan JSON's reference collectors (`expr_to_config_json`, `collect_expr_refs`) still skip
     directives and `dynamic` contents (T6); the `configured_marks_of` call in `state export`
     is unchanged (it evaluates root configurations only until T6 expands modules).

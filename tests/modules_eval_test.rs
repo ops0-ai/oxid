@@ -288,28 +288,74 @@ fn test_module_cycles_are_errors_but_mutual_reads_are_not() {
 
 #[test]
 fn test_secrets_in_child_errors_are_hidden() {
-    // The argument fails on a sensitive value: its error must not quote it.
+    // The secret is a literal argument to a variable the child declares sensitive, so only the
+    // value's mark (not the root's list of sensitive values) can hide it.
+    for output in [
+        "tonumber(var.s)",
+        "templatestring(\"$${x}\", { y = var.s })",
+        "{ for k in [var.s, var.s] : k => 1 }",
+        "file(var.s)",
+    ] {
+        let (_d, ws) = tree(&[
+            (
+                "main.tf",
+                "module \"x\" {\n  source = \"./m\"\n  s = \"hunter2secret\"\n}\n",
+            ),
+            (
+                "m/main.tf",
+                &format!(
+                    "variable \"s\" {{\n  sensitive = true\n}}\noutput \"n\" {{\n  value = {output}\n  sensitive = true\n}}\n"
+                ),
+            ),
+        ]);
+        let c = ctx(&ws.unwrap());
+        let e = err_of(ev(&c, "module.x.n"));
+        assert!(!e.contains("hunter2secret"), "{output}: {e}");
+        assert!(e.contains("sensitive value"), "{output}: {e}");
+    }
+}
+
+/// tofu: "Invalid count argument: The "count" value depends on resource attributes that cannot
+/// be determined until apply"; refused, not planned as unknown.
+#[test]
+fn test_unknown_module_expansion_is_refused() {
+    for arg in [
+        "count = a_b.r.n == \"\" ? 1 : 2",
+        "for_each = { k = a_b.r.n }",
+    ] {
+        let (_d, ws) = tree(&[
+            (
+                "main.tf",
+                &format!("resource \"a_b\" \"r\" {{}}\nmodule \"x\" {{\n  source = \"./m\"\n  {arg}\n}}\n"),
+            ),
+            ("m/main.tf", "output \"o\" { value = 1 }\n"),
+        ]);
+        let c = ctx(&ws.unwrap());
+        let e = err_of(ev(&c, "module.x"));
+        assert!(e.contains("cannot be determined until apply"), "{arg}: {e}");
+        let e = err_of(oxid::executor::eval::validate_locals(&c));
+        assert!(e.contains("cannot be determined until apply"), "{arg}: {e}");
+    }
+}
+
+/// tofu fails on an undeclared name in an `error_message` even when the condition holds.
+#[test]
+fn test_error_message_references_are_checked() {
     let (_d, ws) = tree(&[
+        ("main.tf", "module \"x\" {\n  source = \"./m\"\n  a = 1\n}\n"),
         (
-            "main.tf",
-            "variable \"pw\" {\n  default = \"hunter2secret\"\n  sensitive = true\n}\nmodule \"x\" {\n  source = \"./m\"\n  n = tonumber(var.pw)\n}\n",
+            "m/main.tf",
+            "variable \"a\" {\n  validation {\n    condition = true\n    error_message = \"bad ${local.nope}\"\n  }\n}\noutput \"o\" { value = var.a }\n",
         ),
-        ("m/main.tf", "variable \"n\" {}\noutput \"n\" { value = var.n }\n"),
     ]);
-    let c = ctx(&ws.unwrap());
-    let e = err_of(ev(&c, "module.x.n"));
-    assert!(!e.contains("hunter2secret"), "{e}");
-    // A child output's failure over its sensitive input is hidden too.
-    let (_d, ws) = tree(&[
-        (
-            "main.tf",
-            "variable \"pw\" {\n  default = \"hunter2secret\"\n  sensitive = true\n}\nmodule \"x\" {\n  source = \"./m\"\n  s = var.pw\n}\n",
-        ),
-        ("m/main.tf", "variable \"s\" {}\noutput \"n\" { value = tonumber(var.s) }\n"),
-    ]);
-    let c = ctx(&ws.unwrap());
-    let e = err_of(ev(&c, "module.x.n"));
-    assert!(!e.contains("hunter2secret"), "{e}");
+    let e = err_of(ev(&ctx(&ws.unwrap()), "module.x.o"));
+    assert!(e.contains("undeclared local value `local.nope`"), "{e}");
+    let (_d, ws) = tree(&[(
+        "main.tf",
+        "variable \"a\" {\n  default = 1\n  validation {\n    condition = true\n    error_message = \"bad ${local.nope}\"\n  }\n}\n",
+    )]);
+    let e = err_of(build_variable_defaults(&ws.unwrap()));
+    assert!(e.contains("undeclared local value `local.nope`"), "{e}");
 }
 
 #[test]
@@ -892,6 +938,9 @@ fn test_fan_in_arguments_evaluate_once() {
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
 
+/// The chain guard is best effort: it counts module values, not stack frames, so very deep
+/// expressions in each link can still exhaust a thread's stack, as a long chain of root locals
+/// can (before T4 too).
 #[test]
 fn test_long_module_chains_are_refused_not_overflowed() {
     let mut main = String::from("module \"m0\" {\n  source = \"./m\"\n  a = \"x\"\n}\n");
