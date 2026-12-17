@@ -65,7 +65,7 @@ calls do not count). "Oxid today" is `main` at 482cf47.
 | `nullable = false`: a null input takes the default | eks 101, security-group 265, Azure 36, s3-bucket 19 | root semantics only (null errors), `src/executor/eval.rs:1969-1974` | T4 |
 | Variable `validation` on inputs that are unknown at plan | security-group 108, Azure 41, google 10, s3-bucket 1 | an unknown condition errors, `src/executor/eval.rs:1988-1993` | T4 |
 | `optional(type, default)` | all seven targets (kms uses `optional` only without defaults) | supported, `src/executor/eval.rs:2160-2181`; an unknown value fails conversion (`convert_to_type` passes only null, `:2053`) | T4 |
-| `sensitive = true` outputs read by a caller | iam (3), kms | marks are per workspace, `Marks`, `src/executor/marks.rs:140`, `:612` | T4 |
+| `sensitive = true` outputs read by a caller | iam (3), kms | marks were per workspace (`Marks`, `src/executor/marks.rs`); since 0003 step 5 they are on values, and T4 carries them across module boundaries | T4 |
 | `file`, `fileexists`, `templatefile` with `path.module` / `path.root` | Azure, avm-utl-interfaces, eks | not built in; `path.module` is the root, `src/executor/eval.rs:569-573` | T3, T4 |
 | `provider = google-beta` and other non-default providers in children | google | supported at the root | T5 |
 | IPv6 `cidrsubnet` / `cidrhost` | vpc (when `enable_ipv6`), eks (`modules/_user_data/main.tf:52`), Azure validations | IPv4 only, `src/executor/eval.rs:1886-1902` | T3 |
@@ -88,7 +88,7 @@ which Oxid supports.
 
 `BUILTINS` (`src/executor/eval.rs:1304-1353`) has 48 names; `try` and `can` are handled before it
 (`:1124-1150`). OpenTofu 1.11.5 has 121 (`tofu metadata functions -json`), each also reachable as
-`core::<name>`. 71 are missing (`issensitive` is named in `src/executor/marks.rs:315` but not in
+`core::<name>`. 71 are missing (`issensitive` is named in `src/executor/marks.rs:315`, deleted since by 0003, but not in
 `BUILTINS`, so `check_static` refuses it at `src/executor/eval.rs:1235`).
 
 | Priority | Functions | Why |
@@ -366,6 +366,64 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
 - **Cost.** Locals are re-evaluated on every reference today (`eval_local`, `:602`); children
   multiply that. A per-scope cache of values that hold no unknowns is added if the bench gate
   (section 8) shows a regression; security-group (216 files, 53 nested calls) is the stress case.
+
+- **As built in T4.** In `src/executor/eval.rs`:
+  - `ConfigScope` (one per module path: its declarations, `dir` for `path.module`, its
+    variables, outputs and calls) and `ConfigScopes::new(root)` (`get(path)`, the path without
+    instance keys); `EvalScope { config: Arc<ConfigScope>, module, caller, ... }` with
+    `EvalScope::instance(config, caller: Arc<EvalScope>, key: Option<ResourceIndex>)` as the
+    contract (section 9) says. `EvalScope::from_workspace` builds the root's scope with its
+    children, so `module.x.o` resolves wherever a root context is built today. An instance's
+    `types`, `instances` and `secrets` start empty: T5/T6 fill them for the node scopes they
+    build (keys relative to the module, as the module's resource references are); a
+    reference's state lookups use the absolute address (`EvalScope::absolute`).
+  - `EvalContext::var_values` are the root module's in every context. In a child, `var.x`
+    evaluates the call's argument in a context of the caller's scope with the instance's
+    `count.index` / `each`, then prepares it as `prepareFinalInputVariableValue` does
+    (`module_input`: default when not given, required otherwise; `optional` defaults and
+    conversion, an unknown passing; null to `nullable = false` takes the default; marked when
+    declared sensitive), then runs its `validation` rules in the child (unknown: skipped, or an
+    error at apply). Undeclared and missing arguments are refused at load
+    (`check_arguments` in the loader), as `tofu validate` refuses them.
+  - `module.c` is an object of the outputs, a tuple of them with `count`, an object by key
+    with `for_each` (`count`/`for_each` evaluated in the caller, through
+    `resource_graph::{count_value, for_each_value}`, unknown when not known; T5 replaces this
+    with the instances it expands). `module.c.o` and `module.c[k].o` evaluate that one output
+    only, so two calls reading each other's other outputs are no cycle (OpenTofu has a node
+    per output and variable); a real cycle is an error (`cycle in local values: ...`, the
+    stack of locals, variables and outputs by address). A splat or the whole call evaluates
+    every output. An output declared sensitive is marked; others carry their values' marks
+    (only root outputs must be declared sensitive, `NodeApplyableOutput`). A child output's
+    preconditions run as root outputs' do. Errors of a child's variables and outputs are not
+    `try` fallbacks (they are `InvalidReference`). Within one context (one node) every
+    module instance's context, and the variables and outputs it evaluated, are cached
+    (`EvalContext::children`).
+  - `FnEnv` is `EvalContext::fn_env` (`with_fn_env`); T6 sets the phase and plan timestamp.
+  - Templates: `%{ if }` is the conditional of two templates and `%{ for }` a `for` whose
+    strings are joined (hclsyntax's `TemplateJoinExpr`). `templatefile` / `templatestring` run
+    in `functions::implementation` after the wrapper (so their `Allow*` flags hold) through
+    `eval::render_template`: vars must be a map or object of names holding every name the
+    template refers to (hcl's `Variables()`, `template_roots`). `templatefile` nests at most 16
+    deep (OpenTofu: 1024); deeper is `Unsupported` (the evaluator recurses on the thread's
+    stack). Where OpenTofu panics (`templatestring` with vars marked as a whole) oxid marks
+    the result.
+  - Argument expansion as hclsyntax's `ExpandFinal` (in `try`/`can`: `Unsupported`).
+    `dynamic` blocks evaluate to a tuple of the blocks' objects, spliced into a list of
+    same-named blocks; an unknown `for_each` makes the whole block list unknown; the marks of
+    `for_each` go to each generated block's top-level entries (nested blocks included, where
+    dynblock marks attributes only: more marks, never fewer). The decoder already takes a list
+    of zero or one for a single block. In `.tf.json`, a `dynamic` inside a nested block stays
+    refused at parse (only the schema could tell).
+  - `error_message` is an `Expression` (`ValidationRule`) evaluated when a condition fails, as
+    OpenTofu does: a sensitive one is not shown. In a child, an error whose evaluation read a
+    sensitive value is hidden whole (`SENSITIVE_ERROR`), as everywhere else, so such a failed
+    validation shows less than OpenTofu.
+  - Left for T5/T6: child output `depends_on`; evaluating every child output once even when
+    nothing reads it (OpenTofu fails the plan on an output that errors); `for_each` with known
+    keys and unknown values on a call (unknown here); `check_workspace_static` over children;
+    plan JSON's reference collectors (`expr_to_config_json`, `collect_expr_refs`) still skip
+    directives and `dynamic` contents (T6); the `configured_marks_of` call in `state export`
+    is unchanged (it evaluates root configurations only until T6 expands modules).
 
 ### 4.3 Graph and expansion (T5)
 
