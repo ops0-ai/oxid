@@ -7,7 +7,7 @@ use dashmap::DashMap;
 use petgraph::graph::NodeIndex;
 use tracing::{debug, info};
 
-use crate::config::types::WorkspaceConfig;
+use crate::config::types::{VariableConfig, WorkspaceConfig};
 use crate::dag::resource_graph::{self, DagNode};
 use crate::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus};
 use crate::provider::manager::ProviderManager;
@@ -2954,7 +2954,26 @@ fn build_plan_configuration(
         if let Some(ref desc) = var.description {
             var_obj.insert("description".into(), serde_json::json!(desc));
         }
-        if let Some(default) = var_defaults.get(&var.name) {
+        // As in Terraform, the declared default, never a value set from input (a secret, say).
+        let declared = match var.from_input {
+            false => var_defaults.get(&var.name).cloned(),
+            true => var.config_default.clone().and_then(|d| {
+                let only = VariableConfig {
+                    default: Some(d),
+                    from_input: false,
+                    validation: vec![],
+                    ..var.clone()
+                };
+                let ws = WorkspaceConfig {
+                    variables: vec![only],
+                    ..Default::default()
+                };
+                super::eval::build_variable_defaults(&ws)
+                    .ok()?
+                    .remove(&var.name)
+            }),
+        };
+        if let Some(ref default) = declared {
             var_obj.insert(
                 "default".into(),
                 super::eval::to_json(default).unwrap_or(serde_json::Value::Null),

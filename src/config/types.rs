@@ -255,6 +255,8 @@ pub struct VariableConfig {
     pub nullable: bool,
     /// `default` holds a value set from .tfvars, `TF_VAR_*` or `-var`, not the configuration.
     pub from_input: bool,
+    /// The `default` the configuration declares, kept when input overrides `default`.
+    pub config_default: Option<Expression>,
 }
 
 #[derive(Debug, Clone)]

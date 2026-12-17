@@ -715,6 +715,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
     Ok(Some(VariableConfig {
         name,
         var_type,
+        config_default: default.clone(),
         default,
         description,
         sensitive,

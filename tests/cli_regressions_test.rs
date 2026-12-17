@@ -6518,3 +6518,63 @@ resource "null_resource" "wide" {
     let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.wide"]));
     assert!(!shown.contains("s3cret-pw"), "{shown}");
 }
+
+/// `plan --json` writes a variable's declared default under `configuration`, as Terraform does,
+/// never a value set from input: a sensitive variable set by `-var` or `TF_VAR_` leaked there.
+#[test]
+fn json_plan_configuration_has_declared_defaults_only() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "pw" {{
+  type      = string
+  sensitive = true
+}}
+variable "d" {{
+  type      = string
+  default   = "declared"
+  sensitive = true
+}}
+resource "null_resource" "n" {{ triggers = {{ pw = var.pw, d = var.d }} }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    for (args, env) in [
+        (
+            &[
+                "plan",
+                "--json",
+                "-var",
+                "pw=Leak3dByVar",
+                "-var",
+                "d=Overr1dden",
+            ][..],
+            &[][..],
+        ),
+        (
+            &["plan", "--json"][..],
+            &[("TF_VAR_pw", "Leak3dByVar"), ("TF_VAR_d", "Overr1dden")][..],
+        ),
+    ] {
+        let o = oxid_env(dir.path(), args, env);
+        let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+        ok(o);
+        let plan: serde_json::Value =
+            serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+        let config = plan["configuration"].to_string();
+        assert!(!config.contains("Leak3dByVar"), "{config}");
+        assert!(!config.contains("Overr1dden"), "{config}");
+        let vars = &plan["configuration"]["root_module"]["variables"];
+        assert_eq!(
+            vars["pw"],
+            serde_json::json!({"sensitive": true}),
+            "{config}"
+        );
+        assert_eq!(
+            vars["d"],
+            serde_json::json!({"default": "declared", "sensitive": true}),
+            "{config}"
+        );
+        // The values given, as in Terraform's plan JSON.
+        assert_eq!(plan["variables"]["pw"]["value"], "Leak3dByVar");
+    }
+}
