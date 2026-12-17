@@ -5005,12 +5005,15 @@ fn add_orphans(
             serde_json::from_str(&row.attributes_json).unwrap_or_default();
         let idx = graph.add_node(DagNode::Resource {
             address: row.address.clone(),
-            base_address: row
-                .address
-                .split('[')
-                .next()
-                .unwrap_or_default()
-                .to_string(),
+            base_address: crate::config::address::Address::parse(&row.address)
+                .map(|a| a.base())
+                .unwrap_or_else(|_| {
+                    row.address
+                        .split('[')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                }),
             module: row.module_path.clone(),
             resource_type: row.resource_type.clone(),
             name: row.resource_name.clone(),

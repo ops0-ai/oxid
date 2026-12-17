@@ -222,6 +222,9 @@ pub fn build_graph(
     };
     b.expand(workspace, ctx, None, None)?;
     let pending = b.settle()?;
+    // What variables and outputs reach changed while `settle` added nodes.
+    b.memo.borrow_mut().clear();
+    b.check_data_values()?;
     b.add_edges(workspace)?;
 
     // Verify no cycles
@@ -553,6 +556,37 @@ impl<'w> Builder<'w> {
         Ok(pending)
     }
 
+    /// With [`Expansion::Data`], the values of a `count` / `for_each` data source must be
+    /// those of every instance it expanded to, or none: a whole data source is read from the
+    /// instances the values hold, so a partial or stale set would expand what reads it to the
+    /// wrong instances (and plan the others' deletion).
+    fn check_data_values(&self) -> Result<()> {
+        let Expansion::Data(values) = self.expansion else {
+            return Ok(());
+        };
+        let mut given: HashMap<String, HashSet<&str>> = HashMap::new();
+        for address in values.keys() {
+            if let Ok(a) = crate::config::address::Address::parse(address) {
+                if a.key.is_some() {
+                    given.entry(a.base()).or_default().insert(address);
+                }
+            }
+        }
+        for (base, addresses) in given {
+            let expanded: HashSet<&str> = (self.base_to_indices.get(&base).into_iter())
+                .flatten()
+                .map(|&i| self.graph[i].address())
+                .collect();
+            if addresses != expanded {
+                bail!(
+                    "{base}: data source values were given for some of its instances only, or \
+                     for instances it does not have; give every instance's value or none"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate the expansions not known again, now that the instances of everything else
     /// are: `for_each = data.x.y` over a data source with `for_each` has the data source's
     /// keys (its values unknown), as OpenTofu expands it. Until nothing more expands.
@@ -560,13 +594,16 @@ impl<'w> Builder<'w> {
         loop {
             let mut progressed = false;
             let mut i = 0;
+            // One scope per instance and pass: what a pass expands is seen by the next.
+            let mut scopes = HashMap::new();
             while i < self.waiting.len() {
                 let (id, address) = (self.waiting[i].inst, self.waiting[i].address.clone());
                 let (count, for_each) = match self.waiting[i].what {
                     Expanding::Resource(r, _) => (r.count.as_ref(), r.for_each.as_ref()),
                     Expanding::Call(m) => (m.count.as_ref(), m.for_each.as_ref()),
                 };
-                let ctx = self.insts[id].ctx.clone().with_scope(self.known_scope(id));
+                let scope = self.known_scope(id, &mut scopes);
+                let ctx = self.insts[id].ctx.clone().with_scope(scope);
                 let Ok(keys) = instance_keys(&address, count, for_each, &ctx, !self.destroy)?
                 else {
                     i += 1;
@@ -592,13 +629,16 @@ impl<'w> Builder<'w> {
 
     /// The scope of the instance `id` knowing the instances of its `count` / `for_each`
     /// resources and data sources expanded so far (see [`EvalScope::instances`]).
-    fn known_scope(&self, id: usize) -> Arc<EvalScope> {
+    fn known_scope(&self, id: usize, cache: &mut HashMap<usize, Arc<EvalScope>>) -> Arc<EvalScope> {
+        if let Some(s) = cache.get(&id) {
+            return s.clone();
+        }
         let inst = &self.insts[id];
         let mut scope = match inst.parent {
             None => EvalScope::from_workspace(inst.ws).with_empty(&self.empty),
             Some((caller, _)) => EvalScope::instance(
                 inst.ctx.scope.config.clone(),
-                self.known_scope(caller),
+                self.known_scope(caller, cache),
                 inst.key.clone(),
             ),
         };
@@ -621,7 +661,9 @@ impl<'w> Builder<'w> {
             let keys = keys.iter().map(index_json).collect();
             scope.instances.insert(rel, (r.count.is_some(), keys));
         }
-        Arc::new(scope)
+        let scope = Arc::new(scope);
+        cache.insert(id, scope.clone());
+        scope
     }
 
     // ─── Edges ──────────────────────────────────────────────────────────────
@@ -794,26 +836,7 @@ impl<'w> Builder<'w> {
                 if !selected {
                     continue;
                 }
-                let child = self.insts[*cid].ws;
-                let outputs: Vec<&str> = match output {
-                    "" => child.outputs.iter().map(|o| o.name.as_str()).collect(),
-                    o => vec![o],
-                };
-                for o in outputs {
-                    let Some(out) = child.outputs.iter().find(|x| x.name == o) else {
-                        continue;
-                    };
-                    let slot = format!("output.{o}");
-                    self.memoized(*cid, &slot, found, || {
-                        let mut f = self.reached(*cid, output_expressions(out), None);
-                        for dep in &out.depends_on {
-                            // `depends_on` was checked with the child's other nodes.
-                            f.nodes
-                                .extend(self.dep_nodes(*cid, "", dep).unwrap_or_default());
-                        }
-                        f
-                    });
-                }
+                self.outputs_reach(*cid, Some(output).filter(|o| !o.is_empty()), found);
             }
             return;
         }
@@ -828,6 +851,33 @@ impl<'w> Builder<'w> {
             }
         }
         found.nodes.extend(nodes);
+    }
+
+    /// What the output `output` (every output with `None`) of the module instance `id`
+    /// reaches: its value, preconditions and `depends_on`, and (as every output waits for
+    /// OpenTofu's module expansion node) what the calls that made the instance wait for.
+    fn outputs_reach(&self, id: usize, output: Option<&str>, found: &mut Found) {
+        let ws = self.insts[id].ws;
+        for out in ws
+            .outputs
+            .iter()
+            .filter(|o| output.is_none_or(|n| n == o.name))
+        {
+            let slot = format!("output.{}", out.name);
+            self.memoized(id, &slot, found, || {
+                let mut f = self.reached(id, output_expressions(out), None);
+                for dep in &out.depends_on {
+                    // `depends_on` is checked with the instance's other nodes.
+                    f.nodes
+                        .extend(self.dep_nodes(id, "", dep).unwrap_or_default());
+                }
+                // Checked when the instance's own edges are added.
+                let (explicit, implicit) = self.call_deps(id).unwrap_or_default();
+                f.nodes.extend(explicit);
+                f.nodes.extend(implicit);
+                f
+            });
+        }
     }
 
     /// `found` extended by what `make` gives for `(id, slot)`, computed once.
@@ -851,24 +901,74 @@ impl<'w> Builder<'w> {
     /// call, whose every node it names.
     fn dep_nodes(&self, id: usize, owner: &str, dep: &str) -> Result<Vec<NodeIndex>> {
         let inst = &self.insts[id];
-        if let Some(name) = dep.strip_prefix("module.").filter(|n| is_identifier(n)) {
-            if !owner.is_empty() && !inst.ws.modules.iter().any(|m| m.name == name) {
-                bail!(
-                    "{owner}: depends_on refers to `{dep}`, which is not declared in the \
-                     configuration"
-                );
+        if let Some(rest) = dep.strip_prefix("module.") {
+            // `module.x`, `module.x[k]` (OpenTofu's module close node: every node and output
+            // of the instances) or `module.x.o` / `module.x[k].o` (that output).
+            let invalid = || {
+                anyhow::anyhow!(
+                    "{owner}: depends_on entry `{dep}` must name a module call, an instance of \
+                     it with a literal key, or one of its outputs"
+                )
+            };
+            let end = rest.find(['[', '.']).unwrap_or(rest.len());
+            let (name, mut rest) = rest.split_at(end);
+            let mut key = None;
+            if let Some(r) = rest.strip_prefix('[') {
+                let close = r.find(']').ok_or_else(invalid)?;
+                key = Some(static_key(&r[..close], None).ok_or_else(invalid)?);
+                rest = &r[close + 1..];
             }
-            let mut out = Vec::new();
-            let mut stack: Vec<usize> = inst
-                .calls
-                .get(name)
-                .map(|c| c.iter().map(|(_, i)| *i).collect())
-                .unwrap_or_default();
-            while let Some(c) = stack.pop() {
-                out.extend_from_slice(&self.insts[c].nodes);
-                stack.extend(self.insts[c].calls.values().flatten().map(|(_, i)| *i));
+            let output = match rest {
+                "" => None,
+                r => Some(
+                    r.strip_prefix('.')
+                        .filter(|o| is_identifier(o))
+                        .ok_or_else(invalid)?,
+                ),
+            };
+            let call = inst.ws.modules.iter().find(|m| m.name == name);
+            if !is_identifier(name) {
+                return Err(invalid());
             }
-            return Ok(out);
+            if !owner.is_empty() {
+                let Some(call) = call else {
+                    bail!(
+                        "{owner}: depends_on refers to `{dep}`, which is not declared in the \
+                         configuration"
+                    );
+                };
+                let child_has = |o: &str| {
+                    call.child
+                        .as_deref()
+                        .is_none_or(|c| c.outputs.iter().any(|x| x.name == o))
+                };
+                if let Some(o) = output.filter(|o| !child_has(o)) {
+                    bail!("{owner}: depends_on refers to `{dep}`: the module has no output `{o}`");
+                }
+            }
+            let mut found = Found::default();
+            let instances = inst.calls.get(name).into_iter().flatten();
+            for (k, cid) in instances {
+                if key
+                    .as_ref()
+                    .is_some_and(|want| k.as_ref().map(index_json).as_ref() != Some(want))
+                {
+                    continue;
+                }
+                if output.is_none() {
+                    let mut stack = vec![*cid];
+                    while let Some(c) = stack.pop() {
+                        found.nodes.extend_from_slice(&self.insts[c].nodes);
+                        self.outputs_reach(c, None, &mut found);
+                        stack.extend(self.insts[c].calls.values().flatten().map(|(_, i)| *i));
+                    }
+                } else {
+                    self.outputs_reach(*cid, output, &mut found);
+                }
+            }
+            found.nodes.sort_unstable();
+            found.nodes.dedup();
+            return Ok(found.nodes);
         }
         if !owner.is_empty() {
             check_dep(inst.ws, owner, dep)?;
@@ -1797,9 +1897,10 @@ impl ModuleProviders {
             && has_provider_blocks(child)
         {
             bail!(
-                "{path}: Module is incompatible with count, for_each and depends_on: the module \
-                 is a legacy module which contains its own local provider configurations, and \
-                 so calls to it may not use the count, for_each or depends_on arguments"
+                "{path}: Module is incompatible with count, for_each, enabled and depends_on: the \
+                 module is a legacy module which contains its own local provider \
+                 configurations, and so calls to it may not use the count, for_each or \
+                 depends_on arguments"
             );
         }
         let mut table = ProviderTable {
@@ -1824,7 +1925,8 @@ impl ModuleProviders {
                 continue;
             }
             let source = table.source(&p.name);
-            let mut instance = format!("{path}.provider[\"{source}\"]");
+            // As tfstate writes it (`tfstate_provider`): the full provider address.
+            let mut instance = format!("{path}.provider[\"{}\"]", provider_fqn(&source));
             if let Some(a) = &p.alias {
                 instance.push_str(&format!(".{a}"));
             }
@@ -1863,10 +1965,13 @@ impl ModuleProviders {
         for (name, req) in required.iter().flat_map(|tf| &tf.required_providers) {
             for alias in &req.configuration_aliases {
                 let a = split_alias(alias).1.unwrap_or(alias);
-                if !table
-                    .configs
-                    .contains_key(&(provider_fqn(&req.source), Some(a.to_string())))
-                {
+                // Passed, or configured by a non-empty block (an empty one only stands for a
+                // passed configuration), as `validateProviderConfigs` counts them.
+                let passed = m.providers.contains_key(&format!("{name}.{a}"));
+                let configured = child.providers.iter().any(|p| {
+                    p.name == *name && p.alias.as_deref() == Some(a) && !p.config.is_empty()
+                });
+                if !passed && !configured {
                     bail!(
                         "{path}: Missing required provider configuration: the child module \
                          requires an additional configuration for provider {}, with the local \

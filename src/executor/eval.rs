@@ -581,6 +581,11 @@ impl EvalContext {
     /// graph had before its dependencies were planned or applied: when not wholly known then,
     /// it is the element of the `for_each` evaluated now (as OpenTofu expands a resource once
     /// its dependencies are complete).
+    ///
+    /// An evaluation that fails leaves the graph's value, which is still unknown: apply then
+    /// refuses the configuration as unknown during apply.
+    // shortcut: each instance evaluates the whole `for_each` again (k keys: k evaluations);
+    // cache it per resource and phase if a large map of unknown values shows in the bench.
     pub fn with_instance(self, resource: &ResourceConfig, index: Option<&ResourceIndex>) -> Self {
         let fresh = match (index, &resource.for_each) {
             (Some(ResourceIndex::ForEach(k, v)), Some(e)) if !v.is_wholly_known() => {

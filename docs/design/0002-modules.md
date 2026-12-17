@@ -509,7 +509,9 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
 - **`Expansion`.** `Expansion::Data(&HashMap<String, Value>)`: typed, marked values by instance
   address, as `resource_states` holds them, not the contract's JSON, so that a sensitive
   attribute in a `for_each` is still refused and types hold. Every instance of a data source or
-  none (a whole multi-instance data source is read from the instances it finds).
+  none: a whole multi-instance data source is read from the instances the map holds, so a
+  partial or stale set is refused (`check_data_values`) rather than expanding what reads it to
+  the wrong instances (and planning the others' deletion).
   `Expansion::State(&[String])` takes the stored rows' addresses. `PendingExpansion { address,
   waits_for, error }`: `waits_for` lists the data source instances it reads (through variables,
   locals and module outputs) that are not in the map, and the addresses of pending expansions it
@@ -523,7 +525,10 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   null_resource.a`, `for_each = data.x.y` and `count = length(null_resource.a)` over a
   `count`/`for_each` object expand by its keys, as OpenTofu expands after it. Before T5 those
   were refused at the root (now in the CHANGELOG). Only then are the rest pending, failed, or
-  (with `State`) expanded from the rows; children created then are not evaluated again.
+  (with `State`) expanded from the rows; children created then are not evaluated again. Each pass
+  builds one scope per instance (a pass's expansions are seen by the next), so 3,000
+  expansions over one resource's keys build in one pass. What variables and outputs reach is
+  cached, and the cache is dropped once `settle` has added nodes.
 - **Known keys, unknown values** (the release blocker of 4.2) expand for resources, data sources
   and module calls (`for_each_keys_known`: a known map or object, or a wholly known set).
   `each.value` is then unknown in the node's index, so `EvalContext::with_instance(config,
@@ -540,11 +545,15 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   preconditions and `depends_on` reach in each selected instance; `module.c`, `module.c[*]` and
   an index not known before planning every instance, and without an output every output.
   Memoized per instance and variable or output. OpenTofu's graph has one node per configured
-  object, so `module.c[count.index].o` waits there for `module.c (close)`, all of `c`; oxid links
-  the one instance's output, as for resources. A call's `count`/`for_each` references are
+  object, so `module.c[count.index].o` waits there for `module.c (close)`, all of `c`; oxid
+  links the one instance's output, as for resources: a deliberate, finer difference that
+  evaluation allows (it reads only that instance). A call's `count`/`for_each` references are
   implicit edges to every node of its instances (OpenTofu's module expansion node), its
-  `depends_on` explicit ones, nested calls included; `depends_on = [module.x]` names every node
-  under every instance of `x` (`module.x[0]` is refused). Data source references now keep their
+  `depends_on` explicit ones, nested calls included; every output of an instance waits for the
+  same (an output node waits for `module.x (expand)` in OpenTofu), so what reads even a
+  constant output waits for the call's `depends_on`. `depends_on = [module.x]` and
+  `[module.x[0]]` name every node and output under those instances (OpenTofu's `module.x
+  (close)`), `[module.x.o]` what that output reaches, as `tofu validate` accepts them. Data source references now keep their
   index (`data.x.y[1]` links that instance). The `depends_on` of calls and child outputs is
   checked even where nothing reads it. Checked against `tofu graph -type=plan`
   (`tests/modules_graph_test.rs`, `EDGES`).
@@ -557,8 +566,12 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   the resource's own source. An empty block in a child is replaced by a passed configuration;
   one not passed is the child's own, as in OpenTofu; a non-empty one that is also passed is
   refused. Root resources resolve exactly as before (`resolve_provider_source`). A child's own
-  configuration is written as tfstate writes it, `module.own.provider["hashicorp/null"]` (plus
-  `.alias`); T6 starts it. Refused with OpenTofu's summaries: a `configuration_aliases` entry
+  configuration is written with the full provider address, as `tfstate_provider` writes root
+  ones, `module.own.provider["registry.terraform.io/hashicorp/null"]` (plus `.alias`); T6
+  starts it. A `configuration_aliases` entry needs a passed configuration or a non-empty block
+  (an empty one stands only for a passed one). A block with only `version` is not counted as
+  configured (OpenTofu counts it): oxid copies `required_providers` versions into blocks, so it
+  cannot tell. Refused with OpenTofu's summaries: a `configuration_aliases` entry
   neither configured nor passed, an alias a module uses but neither configures nor receives
   ("Provider configuration not present"), `count`/`for_each`/`depends_on` on a call whose subtree
   has a non-empty `provider` block, a type mismatch. `oxid validate` runs the same checks
@@ -573,6 +586,10 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   medians of three, main then T5: first apply 0.98 s / 0.98 s, no-op plan 0.37 s / 0.37 s
   (refresh on), 0.27 s / 0.28 s (off); N=5000 once: 3.75 s / 3.76 s, 1.80 s / 1.74 s,
   1.35 s / 1.31 s.
+- **Also changed** (found by review): `add_orphans` takes a row's base address from
+  `Address::parse` (it gave `module.a` for `module.a[0].x.y[1]`), and `drift` expands a
+  `for_each` with known keys and unknown values by its keys. `with_instance` evaluates the
+  whole `for_each` for each such instance (a `shortcut:`; k keys, k evaluations).
 - **Left for T6:** the plan's data-source loop over `pending` and apply from the plan's data
   values; `Expansion::State` for the commands of 4.3; per-node scopes (the builder's child
   scopes know no statically empty resources, types or secrets); starting child-configured

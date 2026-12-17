@@ -616,15 +616,15 @@ module "below" { source = "./below" }"#,
     // An empty block in a child not passed a configuration is the child's own.
     assert_eq!(
         provider_of(&g, "module.own.null_resource.r"),
-        "module.own.provider[\"hashicorp/null\"]"
+        "module.own.provider[\"registry.terraform.io/hashicorp/null\"]"
     );
     assert_eq!(
         provider_of(&g, "module.own.random_pet.p"),
-        "module.own.provider[\"hashicorp/random\"].x"
+        "module.own.provider[\"registry.terraform.io/hashicorp/random\"].x"
     );
     assert_eq!(
         provider_of(&g, "module.own.module.below.null_resource.r"),
-        "module.own.provider[\"hashicorp/null\"]"
+        "module.own.provider[\"registry.terraform.io/hashicorp/null\"]"
     );
 }
 
@@ -682,7 +682,7 @@ fn test_provider_refusals_match_opentofu() {
             ("m/n/main.tf", r#"provider "null" { foo = "bar" }"#),
         ]);
         assert!(
-            e.contains("Module is incompatible with count, for_each and depends_on"),
+            e.contains("Module is incompatible with count, for_each, enabled and depends_on"),
             "{e}"
         );
     }
@@ -805,8 +805,155 @@ output "ids" {{ value = module.sg.ids }}"#
     let started = Instant::now();
     let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
     let took = started.elapsed();
-    // 53 calls of the package, each with 2 + 2 resources (4 `count` and 2 `for_each`
-    // instances over two rules).
+    // 53 calls of the package, each with two rules: 2 `count` and 2 `for_each` instances.
     assert_eq!(g.nodes.len(), 53 * 4);
     assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+/// 3,000 resources whose `for_each` reads another's instances wait for it, then expand
+/// together (every waiting expansion is evaluated again once per pass, not once per other).
+#[test]
+fn test_many_waiting_expansions_build_in_bounded_time() {
+    let mut src = String::from(
+        "variable \"keys\" { default = [\"a\", \"b\"] }\n\
+         resource \"null_resource\" \"base\" { for_each = toset(var.keys) }\n",
+    );
+    for i in 0..3000 {
+        src.push_str(&format!(
+            "resource \"null_resource\" \"r{i}\" {{ for_each = null_resource.base }}\n"
+        ));
+    }
+    let (_dir, ws) = tree(&[("main.tf", &src)]);
+    let started = Instant::now();
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    let took = started.elapsed();
+    assert_eq!(g.nodes.len(), 2 + 3000 * 2);
+    assert_eq!(
+        deps(&g, "null_resource.r7[\"b\"]"),
+        ["null_resource.base[\"a\"]", "null_resource.base[\"b\"]"]
+    );
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// Expanded from stored rows: a chain through a module output that waits on a data source
+/// still orders the destroy (what reads the output goes first).
+#[test]
+fn test_state_expansion_keeps_edges_through_module_outputs() {
+    let (_dir, ws) = tree(&[
+        (
+            "main.tf",
+            r#"module "x" {
+  source = "./x"
+  v      = module.a.ids
+}
+module "a" { source = "./a" }"#,
+        ),
+        (
+            "a/main.tf",
+            r#"data "null_data_source" "n" { inputs = { n = "2" } }
+resource "null_resource" "r" { count = tonumber(data.null_data_source.n.outputs.n) }
+output "ids" { value = null_resource.r[*].id }"#,
+        ),
+        (
+            "x/main.tf",
+            r#"variable "v" {}
+resource "null_resource" "q" { count = length(var.v) }"#,
+        ),
+    ]);
+    let rows: Vec<String> = [
+        "module.a.null_resource.r[0]",
+        "module.a.null_resource.r[1]",
+        "module.x.null_resource.q[0]",
+        "module.x.null_resource.q[1]",
+    ]
+    .map(String::from)
+    .to_vec();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let g = build_graph(
+        &ws,
+        &build_provider_map(&ws),
+        &vars,
+        Expansion::State(&rows),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        deps(&g, "module.x.null_resource.q[1]"),
+        ["module.a.null_resource.r[0]", "module.a.null_resource.r[1]"]
+    );
+}
+
+/// The values of a multi-instance data source must be every instance's or none: a partial
+/// set would expand what reads it to the wrong instances.
+#[test]
+fn test_partial_data_values_are_refused() {
+    let (_dir, ws) = tree(&[(
+        "main.tf",
+        r#"data "null_data_source" "d" {
+  for_each = toset(["a", "b"])
+  inputs   = {}
+}
+resource "null_resource" "c" { count = length(data.null_data_source.d) }"#,
+    )]);
+    let one = HashMap::from([(
+        "data.null_data_source.d[\"a\"]".to_string(),
+        Value::object(Default::default()),
+    )]);
+    let e = format!("{:#}", build(&ws, Expansion::Data(&one)).err().unwrap());
+    assert!(
+        e.contains("data.null_data_source.d: data source values were given"),
+        "{e}"
+    );
+    let both: HashMap<String, Value> = ["a", "b"]
+        .map(|k| {
+            let address = format!("data.null_data_source.d[\"{k}\"]");
+            (address, Value::object(Default::default()))
+        })
+        .into_iter()
+        .collect();
+    let g = build(&ws, Expansion::Data(&both)).unwrap();
+    assert!(g.nodes.contains_key("null_resource.c[1]"));
+}
+
+/// Checked with `tofu graph -type=plan`: an output of a module whose call has `depends_on`
+/// waits for `module.d (expand)`, so what reads even a constant output waits for the call's
+/// `depends_on`; `depends_on = [module.d.name]` and `[module.e[0]]` are accepted.
+#[test]
+fn test_outputs_wait_for_their_call_and_depends_on_names_outputs_and_instances() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"resource "null_resource" "other" {}
+resource "null_resource" "src" {}
+module "d" {
+  source     = "./d"
+  depends_on = [null_resource.other]
+  name       = null_resource.src.id
+}
+module "e" {
+  source = "./d"
+  count  = 1
+  name   = "x"
+}
+resource "null_resource" "reader" { triggers = { c = module.d.const } }
+resource "null_resource" "by_output" { depends_on = [module.d.name] }
+resource "null_resource" "by_instance" { depends_on = [module.e[0]] }"#,
+        ),
+        (
+            "d/main.tf",
+            r#"variable "name" {}
+resource "null_resource" "in" {}
+output "const" { value = "c" }
+output "name" { value = var.name }"#,
+        ),
+    ]);
+    assert_eq!(deps(&g, "null_resource.reader"), ["null_resource.other"]);
+    assert_eq!(
+        deps(&g, "null_resource.by_output"),
+        ["null_resource.other", "null_resource.src"]
+    );
+    assert_eq!(
+        deps(&g, "null_resource.by_instance"),
+        ["module.e[0].null_resource.in"]
+    );
 }

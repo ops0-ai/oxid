@@ -5130,9 +5130,11 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                 var_defaults.clone(),
                 Default::default(),
             );
-            // Not known before apply: the resource as a whole, as before.
+            // Keys not known before apply: the resource as a whole, as before.
             let value = executor::eval::eval(for_each_expr, &ctx)?;
-            if !value.is_wholly_known() && !value.marks().contains(cty::Marks::SENSITIVE) {
+            if !dag::resource_graph::for_each_keys_known(&value)
+                && !value.marks().contains(cty::Marks::SENSITIVE)
+            {
                 config_addresses.insert(base);
                 continue;
             }
