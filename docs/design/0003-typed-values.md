@@ -659,6 +659,52 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   that starts with a space without it (`csvdecode(" a,b\n1,2\n")`); it reads the indentation
   now, and that case's recorded type is corrected.
 
+### 5.7 As built in step 5
+
+- The shadow commit (42963c2) made every decision both ways in debug builds and listed each
+  difference with its OpenTofu 1.11.5 evidence (`SHADOW_KNOWN`). The suite found these kinds,
+  none a mark `Marks` had that values lack where OpenTofu has it:
+  - over-marks of `Marks` removed: run secrets joined across the instances of a `for_each`
+    resource (`null_resource.fe["b"]` noted the plain `each.value` of `fe["a"]`'s sibling); a
+    `for` whose condition leaves every entry out (`[for k, v in try({a = var.pw}, var.extra) :
+    var.pw if k == "z"]`, `issensitive` false in `tofu console`) refused as an output; an error
+    of a splat over a `for_each` resource with a sensitive attribute was shown, and is now hidden
+    (values hide more: the splat read a marked object);
+  - marks values keep that `Marks` folded into a whole one: `sensitive(["p", var.pw])` and a
+    sensitive variable in a schema-sensitive map are saved with their inner path too
+    (`input`, `input[1]`), as OpenTofu's `sensitive_attributes` holds both (`tofu apply` of
+    `terraform_data`);
+  - a conversion function of a marked unknown (`tonumber(random_password.p.result)` at
+    plan) is unknown and unmarked, as in OpenTofu (`MakeToFunc` allows marks, not unknowns, so
+    go-cty's `Call` drops them; `tofu plan` of `output "o" { value =
+    tonumber(sensitive(terraform_data.u.output)) }` is not refused). So apply now saves the
+    marks of the configuration it applies, known then (with the plan's, never fewer), and
+    `store_outputs` refuses an undeclared output whose value carries a mark again at apply;
+  - `nonsensitive` of a value `ignore_changes` keeps from a row saved before this step, whose
+    inner marks were folded into the whole attribute's: its parts are marked in the value
+    (`kept_parts`, not saved), as `Marks` kept them.
+- The switch: `for_each` is refused from its value's own mark (`refuse_sensitive_for_each` in
+  `resource_graph.rs`, first, before any other check; not for destroy; drift uses it too), so
+  `nonsensitive(toset(var.l))` is taken. A `for_each` over a resource attribute is refused as
+  not known until apply, as before, where `Marks` (with the schemas) named it sensitive first.
+  Outputs are refused from `has_marks()` of their value at plan and again at apply. Errors:
+  `eval_expr` counts, per thread, the values holding a mark that evaluation reads (each
+  result, and each value a reference walks through), and hides an error whose node read one
+  below it, or that fails inside `sensitive(...)`; a counter, not a walk of the expression,
+  so it costs one `has_marks` per node. `new_sensitive` is the schema's marks and the planned
+  value's own: the configuration value's marked paths, but under an attribute
+  `ignore_changes` keeps (not on a replacement) the stored row's marks of this instance.
+  Marks-only updates compare stored and new marks as they mark the object (`marked_parts`),
+  so a mark written by `Marks` in another form plans none. Run secrets are the marked strings
+  of each configuration before it is sent and of each state that is typed (`note_marked`).
+  A data source read at apply is, until then, an unknown object marked as its configuration
+  marks it. `state export` evaluates each instance's configuration against the stored rows
+  (`configured_marks_of`) and refuses when one fails. `marks.rs` is deleted; the path helpers
+  are `cty::path`.
+- Not done: the schema's marks are still whole top-level attributes, so an output reading a
+  block's plain part (`attached_disk[0].source`) must still be declared sensitive (section 13);
+  that needs the schema's nested sensitive paths in `StateType`.
+
 ## 6. Provider boundary
 
 ### 6.1 Encoding

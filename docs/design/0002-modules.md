@@ -261,12 +261,13 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   configuration directory it is the string OpenTofu gives (`modules/x`, `.terraform/modules/vpc`).
   `self` is bound in
   postconditions only.
-- **Marks.** `Marks` (`src/executor/marks.rs:140`) follows module arguments into child variables
-  and child outputs back to the caller; an output declared `sensitive` marks its whole value.
-  `refuse_sensitive_for_each` covers module `for_each`. `config_of` (`:260`), which `oxid state
-  export` uses, takes full addresses. `issensitive(x)` is answered here, from the marks of its
-  argument, because sensitivity is not part of the JSON value (it is already treated as clean at
-  `:315`).
+- **Marks.** Replaced by design 0003 (T4a): marks are carried on values, and `marks.rs` was
+  deleted in its step 5. A child's `var.x` takes the marks of the argument's value, and an
+  output's value carries its marks back to the caller (an output declared `sensitive` marks its
+  whole value); `refuse_sensitive_for_each` (`src/dag/resource_graph.rs`, from the value's own
+  mark) covers module `for_each`; `configured_marks_of` (`src/executor/engine.rs`), which `oxid
+  state export` uses, takes full addresses; `issensitive(x)` reads the value's mark (0003,
+  section 11).
 - **Templates.** `eval_template` (`:483-514`) renders directives and strip markers.
   `templatefile(path, vars)` parses the file as a template and evaluates it with only `vars`
   bound; `templatestring` likewise. Both live in `eval.rs` because they need the evaluator.
@@ -339,7 +340,7 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   result as `tuple` where OpenTofu says `list`, and a map element of the wrong type reaches
   the provider (whose diagnostic is masked with the run's secrets) instead of failing the
   conversion first. Over-refusals: `for_each = nonsensitive(toset(var.l))` is refused as
-  sensitive, and a template directive in an input value (`TF_VAR_x='["%{ for ... }"]'`) is
+  sensitive (taken since 0003 step 5), and a template directive in an input value (`TF_VAR_x='["%{ for ... }"]'`) is
   refused as a reference. **Release blocker for modules (T5 expansion):** a `for_each`
   whose keys are known but whose values are not (`for_each = {a = random_password.p.result}`)
   is refused; OpenTofu plans it, and modules do this a lot. For T6: values are not converted to
@@ -356,7 +357,8 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   `sensitive()` under `ignore_changes` plans a marks-only update OpenTofu does not), because the
   marks engine knows marks per resource and `for_each` key, not per instance; a replacement
   with `create_before_destroy` and `ignore_changes` stores the new value marked where
-  OpenTofu stores it plain. All mark more, never less. For T4: `null_resource.fe[*].triggers` on a `for_each` resource gives
+  OpenTofu stores it plain. All mark more, never less (all three closed by 0003 step 5: marks
+  are per instance, from values). For T4: `null_resource.fe[*].triggers` on a `for_each` resource gives
   a list where OpenTofu reports "Unsupported attribute" (a splat over a map is the map). Under the sets limit: a mark saved by position inside a set-typed
   attribute or block (`attr[1]`) masks that position, which a provider may reorder; OpenTofu
   marks the whole set. For T4/T6: a splat over a typed null list (`type = list(...)`,
@@ -525,7 +527,8 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   exported verbatim (T1); running it is T6's (4.4).
 - **tfstate export.** `TfState::export` refuses rows with a `module_path` (`:781-783`). It groups by
   module, mode, type and name (`:834`) and writes `module` (`:890`). `export_tfstate`
-  (`src/main.rs:2348`) takes marks for full addresses (`Marks::config_of`).
+  (`src/main.rs:2348`) takes marks for full addresses (`Marks::config_of` then; since 0003 step 5,
+  `configured_marks_of`).
 - **Lifting the refusals safely.** The import and export refusals are lifted in T1, while the
   loader still refuses `module` blocks: imported module rows can be listed, shown, moved, removed
   and exported, but a configuration with module blocks cannot be planned until T10. `oxid import
@@ -781,9 +784,9 @@ top-level keys only).
 | Track | Owns | After | Size |
 | --- | --- | --- | --- |
 | T1 State addresses | new `src/config/address.rs`, `src/config/mod.rs`, `src/state/models.rs`, `src/state/sqlite.rs`, `src/state/postgres.rs`, `src/state/backend.rs`, `src/main.rs` (state commands, `export_tfstate`, `parse_instance_address`), new `tests/state_modules_test.rs`; `tests/state_backend_test.rs` (`check_tfstate_refusals`, :216-257); `tests/common/mod.rs` and `tests/state_export_test.rs` (moves `plans_no_changes`, :188, into `tests/common/` to reuse it; as built, into `tests/common/tofu.rs`, which the two test files that use it include with `#[path]`, so the others do not compile it as dead code); `CHANGELOG.md`, and the two `docs/commands.md` lines on `state rm`/`mv` and the export refusals that T1 makes wrong | — | 4 d |
-| T2 Config tree and syntax | `src/config/mod.rs`, new `src/config/module_source.rs` (local paths only), `src/hcl/parser.rs`, `src/hcl/mod.rs`, `src/hcl/json_parser.rs`, `src/config/types.rs`, `src/config/loader.rs` (`load_workspace` keeps the refusal; a public `load_tree` without it, and the `allow-modules` test switch), `src/config/yaml_converter.rs` (the `ModuleRef` literal, :31); match arms for the new `Expression` and `TemplatePart` variants wherever a `match` must be exhaustive (`src/executor/eval.rs`, `src/executor/marks.rs`, `src/dag/resource_graph.rs`, `src/dag/validation.rs`), which refuse them until T4 or walk them for references; `tests/eval_test.rs` (the refusal tests at :42-51, :63, :103 and :706 now check the load-time refusals, and the `LifecycleConfig` literal at :522); `tests/tf_json_test.rs` (the `provider_meta` refusal at :679-684, now accepted); new `tests/modules_config_test.rs`, `tests/fixtures/modules/config/**` | T1 | 6 d |
+| T2 Config tree and syntax | `src/config/mod.rs`, new `src/config/module_source.rs` (local paths only), `src/hcl/parser.rs`, `src/hcl/mod.rs`, `src/hcl/json_parser.rs`, `src/config/types.rs`, `src/config/loader.rs` (`load_workspace` keeps the refusal; a public `load_tree` without it, and the `allow-modules` test switch), `src/config/yaml_converter.rs` (the `ModuleRef` literal, :31); match arms for the new `Expression` and `TemplatePart` variants wherever a `match` must be exhaustive (`src/executor/eval.rs`, `src/executor/marks.rs` (deleted in 0003 step 5), `src/dag/resource_graph.rs`, `src/dag/validation.rs`), which refuse them until T4 or walk them for references; `tests/eval_test.rs` (the refusal tests at :42-51, :63, :103 and :706 now check the load-time refusals, and the `LifecycleConfig` literal at :522); `tests/tf_json_test.rs` (the `provider_meta` refusal at :679-684, now accepted); new `tests/modules_config_test.rs`, `tests/fixtures/modules/config/**` | T1 | 6 d |
 | T3 Functions | new `src/executor/functions.rs`, `src/executor/mod.rs`, `Cargo.toml`, `Cargo.lock`; in `src/executor/eval.rs` the `BUILTINS` list, the fallback in `builtin()` and the CIDR code it moves out; `tests/fixture_eval_test.rs` (expects `md5()` to be unknown, :51-52); new `tests/functions_test.rs` | T2 | 6 d |
-| T4 Module evaluation | `src/executor/eval.rs`, `src/executor/marks.rs`, `src/executor/unknown.rs`, `src/main.rs` (the one `Marks::config_of` call, :2475), the load-time refusals of `dynamic`, directives and argument expansion in `src/config/loader.rs`, new `tests/modules_eval_test.rs` | T2, T3 | 6 d |
+| T4 Module evaluation | `src/executor/eval.rs`, `src/executor/unknown.rs` (marks: on values since 0003 step 5, which deleted `src/executor/marks.rs`), `src/main.rs` (`configured_marks_of` in `state export`, which replaced the one `Marks::config_of` call), the load-time refusals of `dynamic`, directives and argument expansion in `src/config/loader.rs`, new `tests/modules_eval_test.rs` | T2, T3 | 6 d |
 | T5 Graph and expansion | `src/dag/resource_graph.rs` (keeping the old entry points as wrappers), `src/dag/validation.rs`, the `DagNode` literal in `add_orphans` (`src/executor/engine.rs:4101`), new `tests/modules_graph_test.rs` | T4 | 5 d |
 | T6 Engine | `src/executor/engine.rs`, `src/executor/mod.rs`, new `src/executor/builtin_provider.rs`, `src/provider/manager.rs`, `src/provider/protocol.rs` (the `MoveResourceState` call), `src/state/models.rs` (`tfstate_provider` and `provider_instance` for the built-in provider), the `Forget` arms in `src/output/formatter.rs` (:166-174, :176-183, :746-750), the remaining load-time refusals in `src/config/loader.rs`, `src/main.rs` (plan, apply, destroy, graph, drift, blast-radius, `import resource`, `store_outputs`, `config_digest`, `configured_providers`), new `tests/modules_engine_test.rs`, `tests/fixtures/modules/engine/**` | T1, T5 | 9 d |
 | T7 Plan output | `src/output/formatter.rs`, new `tests/modules_plan_json_test.rs` | T6 | 2 d |
