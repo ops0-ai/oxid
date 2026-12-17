@@ -604,6 +604,58 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   past f64 by every digit). 36 cases marked `@unsupported` (number precision, `-0`, sentinel
   text) now give OpenTofu's recorded value and are no longer marked so.
 
+### 5.6 As built in step 4
+
+- `src/executor/funcspec.rs` holds one row per function (`SPECS`): its parameters with their
+  types and go-cty `Allow*` flags, its variadic parameter and its return type.
+  `scripts/gen-funcspec.py` prints the rows from `tofu metadata functions -json`, with the
+  flags transcribed into the script from the Go source (go-cty v1.17.0 `stdlib`, OpenTofu
+  1.11.5 `lang/funcs` as `lang/functions.go` maps each name, go-cty-yaml v1.1.0); it checks
+  them against the metadata's `is_nullable`. `funcspec::call` does what hclsyntax's
+  `FunctionCallExpr` and go-cty's `Function.Call` do: arity, conversion of each argument to its
+  parameter's type, then 5.3's rules in go-cty's order (the null and dynamic-type checks stop
+  at the first argument of dynamic type its parameter does not allow), the return type, and
+  the implementation. An error about one argument (go-cty's `ArgError`) names the parameter as
+  hclsyntax does (`Invalid value for "start_index" parameter: ...`). An error of a call whose
+  arguments carry a mark anywhere is `SENSITIVE_ERROR`, as in step 3, also where the
+  parameter allows marks.
+- The adapter is gone, and so is `eval.rs`'s `builtin`: every function is in `functions.rs` on
+  `Value`, with go-cty's type function (`return_type`, for the functions whose return type
+  depends on the arguments) and implementation (`implementation`). The functions of 5.3's
+  list are ported from their Go sources, including where OpenTofu's differs from go-cty's
+  (`length`, `index`, `lookup`, `coalesce`, `matchkeys`, `one`, `sum`, `transpose`,
+  `alltrue`/`anytrue`, `startswith`) and its quirks (`element` of an unknown list is unknown
+  without the list's marks; `matchkeys` with an unknown comparison is an empty list). Two
+  refinements that make a value known are followed, since the corpus shows them: `sort` of a
+  known list holding unknowns is a list of that many unknown strings, and `setproduct` whose
+  arguments' length bounds multiply to 0 is a known empty collection. The primitive functions
+  keep their bodies behind typed argument helpers; a parameter that allows marks (`file`'s
+  path, `base64decode`) gives its marks to the result, as each Go implementation does.
+  `format`, `formatlist`'s rows and `yamlencode` still format from oxid's JSON of their
+  (wholly known) arguments, and refuse a number JSON cannot hold as `Unsupported`, as before;
+  `yamldecode` reads its result with the JSON's implied type (go-cty-yaml's). What those
+  bodies build as JSON is read as cty reads JSON text (`json_value`), so a result equal to the
+  unknown sentinel is a string, not an unknown. `jsondecode` is `cty::json::implied_type` then
+  `decode`, refusing an object key not in NFC as before; JSON nested past `MAX_DEPTH` is now
+  `Unsupported` (Go has no limit), so `try` and `can` do not take it for an ordinary error.
+  `issensitive` is implemented (the value's own mark; unknown for an unknown).
+- Numbers keep the precision go-cty gives them: a function passing a value through keeps it,
+  `length`, `index`, `signum` and `timecmp` give 64 bits, `pow` and `log` 53, `parseint` the
+  integer's bits, and `abs`, `ceil`, `floor`, `sum`, `min`, `max` and `range` compute at their
+  arguments'. So `pow` no longer refuses results that are not short decimals.
+- The one special case of step 3 (the length of a map or object with unknown values) is gone:
+  `length` allows unknowns and reads the type.
+- The corpus test compares, besides the value, the type (`type(expr)`) and the marked paths
+  read from the value as the generator walks them (`sensitive_paths`, `None` for a wholly
+  unknown result), and compares values by their cty text with every digit (before, numbers
+  compared as f64s). That exposed three bare literals (`-0`, `1.0000000000000001`, `1e-400`)
+  that were never read exactly; they are step 6's and are listed in `gaps.txt` under it. Every
+  step 4 entry of `gaps.txt` closed, and 30 cases marked `@unsupported` (number precision,
+  `-0`, sets of numbers in `setproduct`, the unknown sentinel's text, `issensitive`) give
+  OpenTofu's recorded value and are no longer marked. The generator read an object type's key
+  that starts with a space without it (`csvdecode(" a,b\n1,2\n")`); it reads the indentation
+  now, and that case's recorded type is corrected.
+
 ## 6. Provider boundary
 
 ### 6.1 Encoding
