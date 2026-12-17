@@ -78,8 +78,9 @@ pub struct PlannedChange {
     /// Provider private data for `prior_state` (stored, or from the refresh).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_private: Vec<u8>,
-    /// Set when the stored state's schema version was older or unknown: apply saves the
-    /// prior state with this version even when nothing else changes.
+    /// Set when the stored state's schema version was older or unknown, or the refresh
+    /// changed it: apply saves the prior state with this version even when nothing else
+    /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgraded_schema_version: Option<i32>,
     /// Count index (0, 1, ...) or for_each key for indexed resources.
@@ -1103,8 +1104,8 @@ impl ResourceEngine {
                         let Some(planned_action) = changed_addresses.get(address) else {
                             // Refreshed during plan: dependents were planned with these values,
                             // not the stored ones (drift).
-                            // shortcut: the refreshed state is not saved, as Terraform's apply
-                            // does; the next refresh finds the same drift.
+                            // Its refreshed state, if changed, is saved after the walk
+                            // (`save_upgraded_states`), checked against its row version.
                             let stored_marks = stored
                                 .map(|s| s.sensitive_attrs.as_slice())
                                 .unwrap_or_default();
@@ -2557,6 +2558,7 @@ impl NodePlanner {
                 let stored = self.prior_states.get(address);
                 let mut prior_private = stored.map(|s| s.private.clone()).unwrap_or_default();
                 let mut upgraded_schema_version = None;
+                let mut stored_current = None;
                 let prior_state_padded = match stored {
                     Some(stored) => {
                         let (state, upgraded) = upgrade_stored(
@@ -2569,7 +2571,9 @@ impl NodePlanner {
                         .await
                         .with_context(|| format!("{}: upgrading state failed", address))?;
                         upgraded_schema_version = upgraded;
-                        Some(pad(&state))
+                        let padded = pad(&state);
+                        stored_current = Some(state);
+                        Some(padded)
                     }
                     None => None,
                 };
@@ -2591,6 +2595,13 @@ impl NodePlanner {
                         prior_private = read.private;
                         match read.new_state {
                             Some(refreshed) => {
+                                // Changed outside oxid (or by another resource): apply saves
+                                // it if nothing else changes it, as Terraform saves refreshes.
+                                if stored_current.as_ref() != Some(&refreshed) {
+                                    upgraded_schema_version = upgraded_schema_version
+                                        .or(stored.and_then(|s| s.schema_version))
+                                        .or(schema.as_deref().and_then(schema_version_of));
+                                }
                                 let marks = &stored.map(|s| s.sensitive_attrs.clone());
                                 let typed = self.scope.state_value(
                                     address,
@@ -5309,10 +5320,10 @@ async fn destroy_instance(
 }
 
 /// Save the prior states this plan upgraded to (or first recorded) the provider's current
-/// schema version for resources it leaves unchanged (apply writes the changed ones), so later runs need no upgrade,
-/// and the schema marks they lack (`missing_marks`).
-/// Each write is checked against the row version the plan was made from
-/// (`planned_versions`); a resource written since is left as it is.
+/// schema version, or refreshed to other values, for resources it leaves unchanged (apply
+/// writes the changed ones), so later runs need no upgrade and see no drift, and the schema
+/// marks they lack (`missing_marks`). Each write is checked against the row version the plan
+/// was made from (`planned_versions`); a resource written since is left as it is.
 pub async fn save_upgraded_states(
     backend: &dyn StateBackend,
     workspace_id: &str,
@@ -5333,44 +5344,74 @@ pub async fn save_upgraded_states(
         if upgraded.is_none() && change.missing_marks.is_empty() && change.resave_marks.is_empty() {
             continue;
         }
-        // Another run holds it: leave it to that run (it may be about to re-check versions)
-        let ws_lock = crate::state::models::WORKSPACE_LOCK_ADDRESS;
-        if backend
-            .is_locked(&change.address, workspace_id)
-            .await?
-            .is_some()
-            || backend.is_locked(ws_lock, workspace_id).await?.is_some()
+        // Locked for the write, so a run that locks it next sees the new version and refuses
+        // its plan as stale; one that holds it (or the workspace) keeps it.
+        let lock = match backend
+            .acquire_locks(
+                workspace_id,
+                std::slice::from_ref(&change.address),
+                crate::state::lock::process_holder(),
+                crate::state::lock::run_lock_ttl_secs(),
+            )
+            .await
         {
-            continue;
-        }
-        let Some(mut row) = backend.get_resource(workspace_id, &change.address).await? else {
-            continue;
-        };
-        if let Some((schema_version, state)) = upgraded {
-            row.attributes_json = serde_json::to_string(state)?;
-            row.private = change.prior_private.clone();
-            row.schema_version = Some(schema_version);
-        }
-        if !change.resave_marks.is_empty() {
-            row.sensitive_attrs = change.resave_marks.clone();
-        }
-        row.sensitive_attrs
-            .extend(change.missing_marks.iter().cloned());
-        row.sensitive_attrs.sort();
-        row.sensitive_attrs.dedup();
-        row.updated_at = chrono::Utc::now().to_rfc3339();
-        match backend.upsert_resource_checked(&row, Some(expected)).await {
-            Ok(_) => info!(address = %change.address, "Saved upgraded state or marks"),
+            Ok(lock) => lock,
             Err(e)
                 if matches!(
                     e.downcast_ref::<crate::state::error::StateError>(),
-                    Some(crate::state::error::StateError::StaleResource { .. })
+                    Some(crate::state::error::StateError::LockHeld { .. })
                 ) =>
             {
-                debug!(address = %change.address, "State changed since the plan, not saving upgrade");
+                continue;
             }
             Err(e) => return Err(e),
+        };
+        let ids: Vec<String> = lock.iter().map(|l| l.lock_id.clone()).collect();
+        let saved = save_unchanged_row(backend, workspace_id, change, expected).await;
+        backend.release_locks(&ids).await?;
+        saved?;
+    }
+    Ok(())
+}
+
+/// Write `change`'s upgraded or refreshed prior state and its marks over the stored row, if
+/// the row is still at version `expected` (see [`save_upgraded_states`]).
+async fn save_unchanged_row(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    change: &PlannedChange,
+    expected: i64,
+) -> Result<()> {
+    let upgraded = change
+        .upgraded_schema_version
+        .zip(change.prior_state.as_ref());
+    let Some(mut row) = backend.get_resource(workspace_id, &change.address).await? else {
+        return Ok(());
+    };
+    if let Some((schema_version, state)) = upgraded {
+        row.attributes_json = serde_json::to_string(state)?;
+        row.private = change.prior_private.clone();
+        row.schema_version = Some(schema_version);
+    }
+    if !change.resave_marks.is_empty() {
+        row.sensitive_attrs = change.resave_marks.clone();
+    }
+    row.sensitive_attrs
+        .extend(change.missing_marks.iter().cloned());
+    row.sensitive_attrs.sort();
+    row.sensitive_attrs.dedup();
+    row.updated_at = chrono::Utc::now().to_rfc3339();
+    match backend.upsert_resource_checked(&row, Some(expected)).await {
+        Ok(_) => info!(address = %change.address, "Saved upgraded state or marks"),
+        Err(e)
+            if matches!(
+                e.downcast_ref::<crate::state::error::StateError>(),
+                Some(crate::state::error::StateError::StaleResource { .. })
+            ) =>
+        {
+            debug!(address = %change.address, "State changed since the plan, not saving upgrade");
         }
+        Err(e) => return Err(e),
     }
     Ok(())
 }

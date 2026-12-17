@@ -4957,14 +4957,10 @@ fn count_errors_match_opentofu() {
     }
 }
 
-/// A dependency that drifted (refresh returns other values than state) but is unchanged: apply
-/// passes on the refreshed values its dependents were planned with, instead of the stored ones,
-/// which made every apply refuse ("differs from the approved plan"). Needs Docker: its provider
-/// refreshes from the live object.
-#[test]
-fn apply_uses_refreshed_values_of_unchanged_dependencies() {
+/// Whether the Docker daemon answers.
+fn docker_up() -> bool {
     // `docker info` hangs while the daemon is down: give it 10s.
-    let docker_up = Command::new("docker")
+    Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -4979,8 +4975,16 @@ fn apply_uses_refreshed_values_of_unchanged_dependencies() {
             let _ = c.kill();
             let _ = c.wait();
             false
-        });
-    if !docker_up {
+        })
+}
+
+/// A dependency that drifted (refresh returns other values than state) but is unchanged: apply
+/// passes on the refreshed values its dependents were planned with, instead of the stored ones,
+/// which made every apply refuse ("differs from the approved plan"). Needs Docker: its provider
+/// refreshes from the live object.
+#[test]
+fn apply_uses_refreshed_values_of_unchanged_dependencies() {
+    if !docker_up() {
         eprintln!("skipped: docker unavailable");
         return;
     }
@@ -6577,4 +6581,54 @@ resource "null_resource" "n" {{ triggers = {{ pw = var.pw, d = var.d }} }}
         // The values given, as in Terraform's plan JSON.
         assert_eq!(plan["variables"]["pw"]["value"], "Leak3dByVar");
     }
+}
+
+/// Apply saves the refreshed state of a resource it leaves unchanged, as Terraform does, so
+/// what the refresh found is not reported as drift ever after. Needs Docker: its provider
+/// refreshes from the live object.
+#[test]
+fn apply_saves_refreshed_state_of_unchanged_resources() {
+    if !docker_up() {
+        eprintln!("skipped: docker unavailable");
+        return;
+    }
+    let name = format!(
+        "oxid-test-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let dir = project(&format!(
+        r#"
+terraform {{
+  required_providers {{
+    docker = {{ source = "kreuzwerker/docker", version = "3.6.2" }}
+  }}
+}}
+resource "docker_network" "n" {{ name = "{name}" }}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    // State that differs from the live network, in a computed attribute: no change planned.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET attributes_json = json_set(attributes_json, '$.scope', 'drifted')
+         WHERE address = 'docker_network.n'",
+        [],
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["drift"]);
+    let drift = text(&o);
+    let applied = oxid(dir.path(), &["apply", "--auto-approve"]);
+    let after = oxid(dir.path(), &["drift"]);
+    let scope = attributes(dir.path(), "docker_network.n")["scope"].clone();
+    let _ = oxid(dir.path(), &["destroy", "--auto-approve"]);
+    let _ = Command::new("docker")
+        .args(["network", "rm", &name])
+        .output();
+    assert_eq!(o.status.code(), Some(2), "{drift}");
+    let t = ok(applied);
+    assert!(t.contains("No changes"), "{t}");
+    assert!(!t.contains("changed"), "{t}");
+    assert_eq!(scope, "local");
+    assert_eq!(after.status.code(), Some(0), "{}", text(&after));
 }

@@ -2975,6 +2975,8 @@ async fn upgraded_states_are_saved_only_when_safe() {
         .unwrap();
     let a = b.get_resource(&ws, "t.a").await.unwrap().unwrap();
     assert_eq!(a.attributes_json, r#"{"id":"t.a","new":true}"#);
+    // Locked only for the write
+    assert!(b.is_locked("t.a", &ws).await.unwrap().is_none());
     assert_eq!(
         (a.schema_version, a.private.as_slice()),
         (Some(2), &b"pp"[..])
