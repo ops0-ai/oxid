@@ -549,32 +549,44 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
 - `is_set_expr` is deleted: `for_each` is judged by the value's type, as OpenTofu's
   `performTypeAndValueChecks` does (a set of dynamic element type, `toset([])`, is accepted;
   a set of another element type names it). Known keys with unknown values are still refused.
-- In oxid's JSON (7.2) a value at a `Dynamic` position is plain JSON when that JSON reads
-  back as the value's own type, counting a null or an unknown as fitting any type (it reads
-  back as of dynamic type: looser, never another value, so whether a value is wrapped does not
-  depend on whether it is known), and otherwise cty's `{"value": .., "type": ..}` form; a value
-  holding an object of that shape anywhere is wrapped too. `from_oxid_json` unwraps such a
-  value wherever a value of its type or any type goes, so a reader without a schema
-  (`store_outputs`) finds wrappers at any depth; `from_plain_json` reads plain JSON (the
-  configuration in `decode_config`, a function's result) without unwrapping. So a list, set or
-  map a provider returns for a dynamic attribute and a number JSON cannot hold keep their type
-  through plans, journals and rows (a typed null or unknown there reads back as of dynamic
-  type, as before this step); `current_stored_state` writes an old `[type, value]` pair in
-  that form when needed. This replaces 6.2a's refusal of such numbers. The plan display, plan
-  JSON (`before`, `after`, `planned_values`) and `state show` strip the wrappers
-  (`strip_wrappers`), as Terraform shows a dynamic value, before masking; `history`, `oxid
-  query` and `state export` show what is stored. `from_oxid_json` refuses JSON nested more
-  than `MAX_DEPTH`, as the decoders do (`jsondecode` of 101 levels), and the evaluator at that
-  depth runs on a 2 MiB thread (`tests/typed_eval_test.rs`).
+- In oxid's JSON (7.2) a value at a `Dynamic` position is plain JSON unless its type holds a
+  list, set or map, or it holds a number JSON cannot hold; then it is written with its type as
+  `{"\u0000oxid:typed": [type, value]}` (`cty::json::TYPED_KEY`, a key with NUL bytes, as the
+  unknown sentinel has, so no configuration or provider value is taken for one, and one in a
+  value is refused at the boundary). The form is decided by the type, so a value is written
+  alike whether or not it is known yet and an approved plan's value matches the plan at apply
+  (`known_values_match`). `from_oxid_json` reads it back wherever it is, so a reader without a
+  schema finds it at any depth; `from_plain_json` (the configuration in `decode_config`, a
+  function's result) is the same reader. So a list, set or map a provider returns for a
+  dynamic attribute, a typed null or unknown of one, and such a number keep their type through
+  plans, journals and rows; `current_stored_state` writes an old `[type, value]` pair or cty's
+  `{"value", "type"}` (rows imported from Terraform) in that form when needed. This replaces
+  6.2a's refusal of such numbers. The plan display, plan JSON (`before`, `after`,
+  `planned_values`), `state show` and the secrets collected from stored marks
+  (`masked_strings`) see the plain value (`strip_wrappers`); `state export` writes cty's form
+  (`wrappers_as_cty`), as Terraform state holds dynamic values; `history` and `oxid query`
+  show what is stored. `from_oxid_json` refuses JSON nested more than `MAX_DEPTH`, as the
+  decoders do (`jsondecode` of 101 levels), and the evaluator at that depth runs on a 2 MiB
+  thread (`tests/typed_eval_test.rs`). A row written by an earlier version holds such a value
+  plain; with `-refresh=false` the first plan may show an update with no visible change, which
+  the apply that saves it in this form ends.
+- `store_outputs` reads the states with the schemas' types and marks
+  (`ResourceEngine::state_types`), as plan did, so outputs after apply evaluate as at plan.
+- References to undeclared variables, locals, resources and data sources are
+  `InvalidReference` (OpenTofu rejects them before evaluating), so they fail in a conditional's
+  result not taken too.
 - `||` and `&&` follow hclsyntax's short-circuit: both operands are evaluated, and one that
-  decides gives the result alone, unmarked, even beside an unknown or a failed one
+  decides gives the result, with the marks of the operands that evaluated, even beside an
+  unknown or a failed one
   (`u || true` is true, `[1][5] || true` true); a known non-bool operand, an unsupported
   feature or an invalid reference fails. Null operands keep oxid's earlier rule.
 - An unknown tuple indexed by a known number checks the index against its type's length and
   gives that element's type; a splat on an unknown non-sequence evaluates what follows `[*]`
   on an unknown of its type, for its errors. `coalesce` of arguments whose types unify only to
-  dynamic returns the first non-null, non-empty argument as it is (go-cty converts each to
-  dynamic). A schema whose implied type cannot be had still gives its sensitive attributes
+  dynamic returns the first non-null argument as it is (go-cty converts each to dynamic;
+  `""` is passed over only for a string result). Indexing an object by a marked key does not
+  mark the result (hcl's `Index` unmarks the key there); a template converts an unknown part's
+  type too, so an unknown list there is an error, as in hcl. A schema whose implied type cannot be had still gives its sensitive attributes
   (the type is then dynamic). Locals are not cached, so a local used in both results of a
   conditional is evaluated twice (as it already is per reference).
 - `config_digest` hashes each variable's cty JSON with its type, so a plan saved by an earlier

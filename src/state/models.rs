@@ -934,8 +934,10 @@ impl TfState {
                 crate::config::address::Key::Int(n) => serde_json::Value::from(n),
                 crate::config::address::Key::Str(k) => serde_json::Value::String(k),
             });
-            let attributes = serde_json::from_str(&r.attributes_json)
+            let mut attributes = serde_json::from_str(&r.attributes_json)
                 .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
+            // Dynamic values oxid keeps with their type, in Terraform's form.
+            crate::cty::json::wrappers_as_cty(&mut attributes);
             let instance = TfInstance {
                 index_key,
                 status,

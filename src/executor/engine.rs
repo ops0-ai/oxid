@@ -3242,14 +3242,28 @@ fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
 // shortcut: an `id` the provider schema marks sensitive does not mask other values showing
 // it; take `id` back if a provider ever marks it sensitive.
 pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<String>) {
+    if keys.iter().all(|k| k == "id") {
+        return;
+    }
+    // A dynamic value written with its type: its value, not the type's words.
+    let mut state = state.clone();
+    crate::cty::json::strip_wrappers(&mut state);
     for k in keys.iter().filter(|k| *k != "id") {
-        if let Some(v) = super::marks::marked_value(state, k) {
+        if let Some(v) = super::marks::marked_value(&state, k) {
             strings(v, out);
         }
     }
 }
 
 impl ResourceEngine {
+    /// The type and schema marks of every resource's and data source's states (see
+    /// `EvalScope::types`), for evaluating outputs after an apply as plan evaluated them.
+    pub async fn state_types(&self, workspace: &WorkspaceConfig) -> HashMap<String, StateType> {
+        self.schema_marks(workspace, &build_provider_map(workspace))
+            .await
+            .1
+    }
+
     /// Schema-sensitive attributes of each resource and data source, by base address (see
     /// `EvalScope::schema_marks`), and the type and schema marks of their states (see
     /// `EvalScope::types`).

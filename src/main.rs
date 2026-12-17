@@ -1491,6 +1491,7 @@ async fn cmd_apply(
             engine.shutdown().await?;
             bail!("Apply cancelled.");
         }
+        let types = engine.state_types(&workspace).await;
         engine.shutdown().await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
 
@@ -1502,7 +1503,16 @@ async fn cmd_apply(
                 .filter(|c| c.address.starts_with("data."))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
-            store_outputs(&workspace, &backend, &ws.id, &data_states, &plan, None).await?;
+            store_outputs(
+                &workspace,
+                &backend,
+                &ws.id,
+                &data_states,
+                &plan,
+                None,
+                types,
+            )
+            .await?;
         }
 
         return Ok(());
@@ -1613,6 +1623,7 @@ async fn cmd_apply(
                 &data_states,
                 &plan,
                 Some(state::lock::process_holder()),
+                engine.state_types(&workspace).await,
             )
             .await?;
         }
@@ -1999,11 +2010,14 @@ async fn store_outputs(
     plan: &executor::engine::PlanSummary,
     // The lock holder outputs are fenced on (see `StateBackend::set_output`); none without locks
     fence: Option<&str>,
+    // The states' types and schema marks, as plan read them (see `EvalScope::types`)
+    types: std::collections::HashMap<String, executor::engine::StateType>,
 ) -> Result<()> {
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
-    // Typed by their JSON (no schemas here), and marked as stored.
+    // Typed with their schemas' types, and marked as stored and by the schemas.
+    let types = executor::engine::EvalScope::default().with_types(types);
     let resource_states: Arc<dashmap::DashMap<String, crate::cty::Value>> =
         Arc::new(dashmap::DashMap::new());
     let resources = backend
@@ -2014,14 +2028,12 @@ async fn store_outputs(
         .await?;
     for r in &resources {
         if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
-            let marks = r.sensitive_attrs.iter().map(String::as_str);
-            let state = executor::eval::typed_state(&attrs, None, marks);
+            let state = types.state_value(&r.address, &attrs, &r.sensitive_attrs);
             resource_states.insert(r.address.clone(), state);
         }
     }
     for (address, state) in data_states {
-        let state = executor::eval::typed_state(state, None, std::iter::empty());
-        resource_states.insert(address.clone(), state);
+        resource_states.insert(address.clone(), types.state_value(address, state, &[]));
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;

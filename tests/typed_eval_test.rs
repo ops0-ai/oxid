@@ -94,6 +94,49 @@ variable "ln" {
 }
 
 #[test]
+fn review_cases_match_opentofu() {
+    let w = ws("variable \"s\" {\n  default   = true\n  sensitive = true\n}\n");
+    let vars = build_variable_defaults(&w).unwrap();
+    let ctx = EvalContext::for_workspace(&w, vars, Arc::default());
+    let ev = |src: &str| eval_in(&ctx, src);
+    // `tofu console`: an undeclared name fails even in the result not taken.
+    assert!(ev("true ? 1 : nosuch.x").is_err());
+    // `coalesce(null, "", ["a"])` is "" (go-cty passes "" over only for a string result).
+    assert_eq!(ev(r#"coalesce(null, "", ["a"])"#).unwrap(), s(""));
+    // A deciding operand keeps the operands' marks (`sensitive(true) || false` is sensitive).
+    assert_eq!(ev("var.s || false").unwrap().marks(), Marks::SENSITIVE);
+    // An object indexed by a marked key is not marked by it.
+    assert_eq!(
+        ev(r#"{a = 1}[sensitive("a")]"#).unwrap().marks(),
+        Marks::NONE
+    );
+    // A wrapper-shaped object a provider returns is data, whatever is around it.
+    let mut v = json!({"tags": {"type": "string", "value": "v"}});
+    oxid::cty::json::strip_wrappers(&mut v);
+    assert_eq!(v, json!({"tags": {"type": "string", "value": "v"}}));
+    // A dynamic value is written alike whether or not it is known yet, so the plan at apply
+    // agrees with the approved one.
+    let ty = Type::object([("d".to_string(), Type::Dynamic)].into_iter().collect());
+    let obj = |v: Value| Value::object([("d".to_string(), v)].into_iter().collect());
+    let inner = |v: Value| Value::object([("a".to_string(), v)].into_iter().collect());
+    let (planned, _) =
+        to_oxid_json(&obj(inner(Value::unknown(Type::list(Type::String)))), &ty).unwrap();
+    let list = Value::list(Type::String, vec![s("x")]).unwrap();
+    let (applied, _) = to_oxid_json(&obj(inner(list)), &ty).unwrap();
+    assert!(
+        oxid::executor::unknown::known_values_match(&planned, &applied),
+        "{planned} {applied}"
+    );
+    // State export writes it in Terraform's form.
+    let mut t = applied.clone();
+    oxid::cty::json::wrappers_as_cty(&mut t);
+    assert_eq!(
+        t,
+        json!({"d": {"value": {"a": ["x"]}, "type": ["object", {"a": ["list", "string"]}]}})
+    );
+}
+
+#[test]
 fn logic_operators_short_circuit_as_hcl() {
     let w = ws("resource \"x_thing\" \"u\" {}\n");
     let ctx = EvalContext::for_workspace(&w, HashMap::new(), Arc::default());
@@ -144,7 +187,7 @@ resource "x_thing" "fe" {
 "#);
     let schema = schema();
     let a = states::state(
-        &json!({"id": "i-1", "input": {"value": ["p"], "type": ["list", "string"]},
+        &json!({"id": "i-1", "input": {oxid::cty::json::TYPED_KEY: [["list", "string"], ["p"]]},
                 "secret": "pw", "tags": {"t": "v"}, "names": ["n"]}),
         Some(&schema),
         &[r#"tags["t"]"#],
@@ -204,22 +247,21 @@ fn dynamic_values_keep_their_types_in_oxids_json() {
         let (j, _) = to_oxid_json(&obj(v.clone()), &ty).unwrap();
         assert_eq!(from_oxid_json(&j, &ty).unwrap(), obj(v.clone()), "{j}");
     }
-    // Values whose JSON is their type stay plain, and so do nulls and unknowns (read back as
-    // of dynamic type: looser, never another value), so plans and approvals do not depend on
-    // whether a value is known.
-    for (v, want) in [
-        (Value::tuple(vec![s("plain")]), json!(["plain"])),
-        (Value::null(Type::list(Type::String)), json!(null)),
-        (
-            Value::unknown(Type::map(Type::String)),
-            json!(oxid::cty::json::UNKNOWN_SENTINEL),
-        ),
+    // Values whose type holds no list, set or map stay plain; a typed null or unknown of one
+    // is written with its type too, so whether a value is known does not change its form.
+    let (j, _) = to_oxid_json(&obj(Value::tuple(vec![s("plain")])), &ty).unwrap();
+    assert_eq!(j, json!({"input": ["plain"]}));
+    for v in [
+        Value::null(Type::list(Type::String)),
+        Value::unknown(Type::map(Type::String)),
     ] {
-        let (j, _) = to_oxid_json(&obj(v), &ty).unwrap();
-        assert_eq!(j, json!({ "input": want }));
+        let (j, _) = to_oxid_json(&obj(v.clone()), &ty).unwrap();
+        assert_eq!(from_oxid_json(&j, &ty).unwrap(), obj(v), "{j}");
     }
     // Read without a schema (outputs after apply), a wrapped value at any depth has its type.
-    let row = json!({"input": {"value": {"k": ["a"]}, "type": ["map", ["list", "string"]]}});
+    let row = json!({"input": {
+        oxid::cty::json::TYPED_KEY: [["map", ["list", "string"]], {"k": ["a"]}]
+    }});
     let v = oxid::executor::eval::typed_state(&row, None, std::iter::empty());
     assert_eq!(
         v.get_attr("input").unwrap().ty(),

@@ -201,12 +201,11 @@ pub(crate) fn call(
         }
         return Ok(Value::unknown(ret).mark(marks));
     }
-    // Arguments of no common type each keep their own (go-cty converts them to dynamic): the
-    // first that is neither null nor "" is the result, as it is.
+    // Arguments whose types unify only to dynamic (a null beside a list) each keep their own
+    // (go-cty converts them to dynamic): the first that is not null is the result, as it is
+    // (`""` is passed over only for a string result).
     if unified == Some(Type::Dynamic) {
-        let first = unmarked
-            .iter()
-            .find(|v| !v.is_null() && **v != Value::string(""));
+        let first = unmarked.iter().find(|v| !v.is_null());
         return match first {
             Some(v) => Ok(v.clone().mark(marks)),
             None => bail!("no non-null, non-empty-string arguments"),

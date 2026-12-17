@@ -991,7 +991,7 @@ fn binary(op: BinOp, left: &Expression, right: &Expression, ctx: &EvalContext) -
 
 /// `||` (`or`) or `&&`, as hclsyntax's short-circuit evaluates them: both operands are
 /// evaluated, and one that decides (`true` for `||`, `false` for `&&`) gives the result alone,
-/// unmarked, even when the other failed or is unknown (`u || true` is true); an unknown beside
+/// with the marks of the operands that evaluated, even when the other failed or is unknown (`u || true` is true); an unknown beside
 /// the other value is unknown. A known operand that is not a bool, an unsupported feature or
 /// an invalid reference fails even so. A null operand: `null || true` is true, `x && null`
 /// false, `null || false` an error, as in Terraform.
@@ -1012,17 +1012,23 @@ fn logic(or: bool, left: &Expression, right: &Expression, ctx: &EvalContext) -> 
     };
     let (lk, l) = side(left, "left")?;
     let (rk, r) = side(right, "right")?;
+    // Every result carries the marks of the operands that evaluated (hcl's `WithMarks`).
+    let marks = [&l, &r]
+        .iter()
+        .filter_map(|x| x.as_ref().ok())
+        .fold(Marks::NONE, |m, v| m.union(v.clone().unmark_deep().1));
     if lk == Some(Some(or)) || rk == Some(Some(or)) {
-        return Ok(Value::Bool(or));
+        return Ok(Value::Bool(or).mark(marks));
     }
     match (lk, rk) {
         // An unknown decides beside a value that does not; a failed one fails.
-        (None, Some(Some(_))) | (None, None) if l.is_ok() => return Ok(Value::unknown(Type::Bool)),
-        (Some(Some(_)), None) if r.is_ok() => return Ok(Value::unknown(Type::Bool)),
+        (None, Some(Some(_))) | (None, None) if l.is_ok() => {
+            return Ok(Value::unknown(Type::Bool).mark(marks))
+        }
+        (Some(Some(_)), None) if r.is_ok() => return Ok(Value::unknown(Type::Bool).mark(marks)),
         _ => {}
     }
-    let (l, r) = (l?, r?);
-    let marks = l.clone().unmark_deep().1.union(r.clone().unmark_deep().1);
+    let (_, _) = (l?, r?);
     let (Some(a), Some(b)) = (lk, rk) else {
         return Ok(Value::unknown(Type::Bool).mark(marks));
     };
@@ -1289,11 +1295,8 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Value> {
                 if v.is_null() {
                     bail!("cannot include a null value in a string template");
                 }
-                if !v.is_known() {
-                    any_unknown = true;
-                    continue;
-                }
                 match convert(&v, &Type::String) {
+                    Ok(_) if !v.is_known() => any_unknown = true,
                     Ok(Value::String(s)) => out.push_str(&s),
                     _ => bail!(
                         "cannot include a {} in a string template",
@@ -1373,13 +1376,19 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
                     "variable `{n}` has no value: set a default, a .tfvars entry, or TF_VAR_{n}"
                 )))
             } else {
-                bail!("reference to undeclared variable `var.{}`", n)
+                Err(invalid_reference(format!(
+                    "reference to undeclared variable `var.{}`",
+                    n
+                )))
             }
         }
         "local" => {
             let n = name()?;
             let Some(expr) = ctx.scope.locals.get(n) else {
-                bail!("reference to undeclared local value `local.{}`", n);
+                return Err(invalid_reference(format!(
+                    "reference to undeclared local value `local.{}`",
+                    n
+                )));
             };
             let v = eval_local(n, expr, ctx)?;
             traverse(v, &parts[2..], ctx)
@@ -1444,7 +1453,10 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         ))),
         "data" => {
             if parts.len() < 3 || parts[1].starts_with('[') || parts[2].starts_with('[') {
-                bail!("invalid data source reference `{}`", join_ref(parts));
+                return Err(invalid_reference(format!(
+                    "invalid data source reference `{}`",
+                    join_ref(parts)
+                )));
             }
             let base = format!("data.{}.{}", parts[1], parts[2]);
             let declared = ctx.scope.data_sources.contains(&base);
@@ -1518,7 +1530,10 @@ fn resolve_resource(
             // Declared but not created/read yet: known only after apply
             traverse(ctx.scope.unplanned(base), rest, ctx)
         } else {
-            bail!("reference to undeclared resource `{}`", base)
+            Err(invalid_reference(format!(
+                "reference to undeclared resource `{}`",
+                base
+            )))
         }
     };
     if ctx.scope.strict && !declared {
@@ -1806,8 +1821,9 @@ fn index_value(coll: &Value, key: &Value) -> Result<Value> {
                 return Err(invalid(""));
             };
             match c {
+                // The key's marks are dropped, as hcl's `Index` drops them for an object.
                 Value::Object(m) => match m.get(&**name) {
-                    Some(v) => v.clone(),
+                    Some(v) => return Ok(v.clone().mark(coll.marks())),
                     None => {
                         let hint = match was_number {
                             true => {

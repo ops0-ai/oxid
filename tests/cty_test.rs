@@ -1229,7 +1229,7 @@ fn test_oxid_json_boundary() {
     assert_eq!(j, serde_json::json!(18446744073709551615u64));
     // Where the type is dynamic such a number is written with its type, and reads back.
     let (j, _) = json::to_oxid_json(&third, &Type::Dynamic).unwrap();
-    assert_eq!(j["type"], serde_json::json!("number"));
+    assert_eq!(j[json::TYPED_KEY][0], serde_json::json!("number"));
     assert_eq!(json::from_oxid_json(&j, &Type::Dynamic).unwrap(), third);
     // Where the type is dynamic an unknown is of no known type.
     assert_eq!(

@@ -281,27 +281,28 @@ fn old_dynamic_rows_read_back_with_their_type() {
         current_stored_state(&mut row, &ty);
         assert_eq!(row, before);
     }
-    // The value converts to the stored type, which oxid's JSON keeps in cty's form where the
-    // value's JSON would read back as another type.
+    // The value converts to the stored type, which oxid's JSON keeps beside it where the type
+    // holds a list, set or map.
+    const TYPED: &str = oxid::cty::json::TYPED_KEY;
     let enc = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
     for (row, want) in [
         (
             json!([enc(r#"["list","string"]"#), [1, "p"]]),
-            json!({"value": ["1", "p"], "type": ["list", "string"]}),
+            json!({ TYPED: [["list", "string"], ["1", "p"]] }),
         ),
         (
             json!([enc(r#"["set","string"]"#), ["b", "a", "a"]]),
-            json!({"value": ["a", "b"], "type": ["set", "string"]}),
+            json!({ TYPED: [["set", "string"]  , ["a", "b"]] }),
         ),
         (
             json!([enc(r#"["map","number"]"#), {"k": "1"}]),
-            json!({"value": {"k": 1}, "type": ["map", "number"]}),
+            json!({ TYPED: [["map", "number"], {"k": 1}] }),
         ),
         (json!([enc(r#"["tuple",["string"]]"#), ["p"]]), json!(["p"])),
         // Rows imported from Terraform state hold cty's {"value", "type"}
         (
             json!({"value": ["b", "a"], "type": ["set", "string"]}),
-            json!({"value": ["a", "b"], "type": ["set", "string"]}),
+            json!({ TYPED: [["set", "string"], ["a", "b"]] }),
         ),
     ] {
         let mut row = json!({ "body": row });
@@ -334,13 +335,15 @@ fn old_version_states_send_dynamic_values_as_cty_json() {
         ("none", Type::Dynamic),
         ("kept", Type::Dynamic),
         ("like", Type::Dynamic),
+        ("typed", Type::Dynamic),
         ("n", Type::Number),
     ]);
     let b64 = base64::engine::general_purpose::STANDARD.encode(r#"["list","string"]"#);
     let raw = json!({
         "body": {"a": [1, "x"]}, "old": [b64, ["p"]], "none": null, "n": 2, "gone": 1,
         "kept": {"value": "v", "type": "string"},
-        "like": {"value": 1, "type": "nonsense"}
+        "like": {"value": 1, "type": "nonsense"},
+        "typed": {oxid::cty::json::TYPED_KEY: [["list", "string"], ["q"]]}
     });
     let out: Value =
         serde_json::from_slice(&old_version_state_json(raw.to_string().as_bytes(), &ty).unwrap())
@@ -355,6 +358,8 @@ fn old_version_states_send_dynamic_values_as_cty_json() {
             "kept": {"value": "v", "type": "string"},
             "like": {"value": {"type": "nonsense", "value": 1},
                      "type": ["object", {"type": "string", "value": "number"}]},
+            // Kept by oxid with its type: written in cty's form
+            "typed": {"value": ["q"], "type": ["list", "string"]},
             "n": 2,
             // The old schema is not known: what the current one lacks goes as stored
             "gone": 1

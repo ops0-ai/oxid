@@ -15,15 +15,19 @@ pub fn state(
     schema: Option<&serde_json::Value>,
     marks: &[&str],
 ) -> Value {
-    let ty = schema.map(|s| Type::implied_by_block(&s["block"]).unwrap());
-    let schema_marks = schema
-        .map(oxid::executor::engine::schema_sensitive_keys)
+    use oxid::executor::engine::{schema_sensitive_keys, EvalScope, StateType};
+    // As the engine does: the schema's type and marks in the scope, read by `state_value`.
+    let types = schema
+        .map(|s| {
+            let ty = Type::implied_by_block(&s["block"]).unwrap();
+            let sensitive = schema_sensitive_keys(s);
+            [("x.y".to_string(), StateType { ty, sensitive })].into()
+        })
         .unwrap_or_default();
-    let all = schema_marks
-        .iter()
-        .map(String::as_str)
-        .chain(marks.iter().copied());
-    oxid::executor::eval::typed_state(state, ty.as_ref(), all)
+    let marks: Vec<String> = marks.iter().map(|m| m.to_string()).collect();
+    EvalScope::default()
+        .with_types(types)
+        .state_value("x.y", state, &marks)
 }
 
 /// The shared map of states by address.
