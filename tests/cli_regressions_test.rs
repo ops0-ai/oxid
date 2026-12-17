@@ -2754,12 +2754,16 @@ resource "time_sleep" "s" {{
     std::fs::write(dir.path().join("main.tf"), config("3s", "b")).unwrap();
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("must be replaced"), "{plan}");
-    // The map's marker is on its closing brace.
+    // The map's marker is on its opening brace, as OpenTofu shows it.
     let marked: Vec<&str> = plan
         .lines()
         .filter(|l| l.contains("# forces replacement"))
         .collect();
-    assert_eq!(marked, ["        } # forces replacement"], "{plan}");
+    assert_eq!(
+        marked,
+        ["      ~ triggers        = { # forces replacement"],
+        "{plan}"
+    );
 }
 
 // ─── Docs audit regressions ─────────────────────────────────────────────────
@@ -6578,12 +6582,12 @@ resource "null_resource" "n" {{ triggers = {{ pw = var.pw, d = var.d }} }}
         let vars = &plan["configuration"]["root_module"]["variables"];
         assert_eq!(
             vars["pw"],
-            serde_json::json!({"sensitive": true}),
+            serde_json::json!({"type": "string", "required": true, "sensitive": true}),
             "{config}"
         );
         assert_eq!(
             vars["d"],
-            serde_json::json!({"default": "declared", "sensitive": true}),
+            serde_json::json!({"type": "string", "default": "declared", "sensitive": true}),
             "{config}"
         );
         // The values given, as in Terraform's plan JSON.

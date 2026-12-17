@@ -282,7 +282,10 @@ resource "null_resource" "a" {{}}
     assert_eq!(count(dir.path(), "pending_ops"), 0);
 
     let plan = ok(oxid(dir.path(), &["plan"]));
-    assert!(plan.contains("null_resource.a must be replaced"), "{plan}");
+    assert!(
+        plan.contains("null_resource.a is tainted, so it must be replaced"),
+        "{plan}"
+    );
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     let rows = query(dir.path(), "SELECT status, attributes_json FROM resources");
     assert_eq!(rows[0]["status"], "created");

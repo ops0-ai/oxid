@@ -1,4 +1,4 @@
-use crate::executor::unknown::{contains_unknown, is_unknown, strip_unknowns};
+use crate::executor::unknown::{contains_unknown, is_unknown};
 use colored::Colorize;
 
 use crate::executor::engine::{PlanSummary, PlannedChange, ResourceAction};
@@ -49,12 +49,13 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
 
     // Check if there are any actionable changes (engine already filtered by target).
     // Data sources already read during the plan are not actions.
-    let actionable: Vec<&PlannedChange> = plan
+    let mut actionable: Vec<&PlannedChange> = plan
         .changes
         .iter()
         .filter(|c| c.action != ResourceAction::NoOp || c.moved_from.is_some())
         .filter(|c| !(c.action == ResourceAction::Read && c.planned_state.is_some()))
         .collect();
+    actionable.sort_by_cached_key(|c| tofu_order(&c.address));
 
     if !actionable.is_empty() {
         // Legend
@@ -77,35 +78,39 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         };
         let has_reads = actionable.iter().any(|c| c.action == ResourceAction::Read);
 
+        // In OpenTofu's order.
         if has_creates {
             println!("  {} create", "+".green().bold());
         }
         if has_updates {
-            println!("  {} update in-place", "~".yellow().bold());
+            println!(
+                "  {} update in-place (current -> planned)",
+                "~".yellow().bold()
+            );
+        }
+        if has_deletes {
+            println!("  {} destroy", "-".red().bold());
         }
         if has_replaces(false) {
             println!(
-                "  {} destroy and then create replacement",
+                "{} destroy and then create replacement",
                 "-/+".magenta().bold()
             );
         }
         if has_replaces(true) {
             println!(
-                "  {} create replacement and then destroy",
+                "{} create replacement and then destroy",
                 "+/-".magenta().bold()
             );
         }
-        if has_deletes {
-            println!("  {} destroy", "-".red().bold());
+        if has_reads {
+            println!(" {} read (data resources)", "<=".cyan().bold());
         }
         if actionable
             .iter()
             .any(|c| c.action == ResourceAction::Forget)
         {
             println!("  . forget");
-        }
-        if has_reads {
-            println!(" {} read (data resources)", "<=".cyan().bold());
         }
 
         println!();
@@ -133,7 +138,7 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
                 ResourceAction::Delete => ("-", |s: &str| s.red()),
                 _ => ("+", |s: &str| s.green()),
             };
-            let new = output.value.as_ref().filter(|_| output.value_known);
+            let new = output.value.as_ref();
             let value_display = match (&output.action, &output.prior) {
                 (ResourceAction::Delete, _) if output.sensitive => {
                     "(sensitive value) -> null".to_string()
@@ -166,21 +171,93 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     }
 }
 
-/// Print a single resource change with its attributes.
-fn print_resource_change(change: &PlannedChange) {
-    if let Some(ref from) = change.moved_from {
-        // As Terraform shows an implied move; a change at the new address follows.
-        println!(
-            "  {} {} has moved to {}",
-            "#".dimmed(),
-            from.bold(),
-            change.address.bold()
-        );
-        if change.action == ResourceAction::NoOp {
-            println!();
-            return;
+/// OpenTofu's order of resource instances (`AbsResourceInstance.Less`), in which it lists
+/// changes: shorter module paths first, then by module call and key, data sources before
+/// managed resources, then type, name and key (none, then numbers, then strings).
+fn tofu_order(address: &str) -> impl Ord {
+    use crate::config::address::{Address, Key, Mode};
+    fn key(k: &Option<Key>) -> (u8, u64, String) {
+        match k {
+            None => (0, 0, String::new()),
+            Some(Key::Int(i)) => (1, *i, String::new()),
+            Some(Key::Str(s)) => (2, 0, s.clone()),
         }
     }
+    match Address::parse(address) {
+        Ok(a) => {
+            let steps: Vec<_> = (a.module_instance().0.iter())
+                .map(|(name, k)| (name.clone(), key(k)))
+                .collect();
+            let leaf = (a.mode == Mode::Managed, a.type_, a.name, key(&a.key));
+            (0, steps.len(), steps, leaf)
+        }
+        Err(_) => (
+            1,
+            0,
+            Vec::new(),
+            (true, address.to_string(), String::new(), key(&None)),
+        ),
+    }
+}
+
+/// The header line under `# <address> ...` giving OpenTofu's reason for an action.
+fn reason_line(change: &PlannedChange) -> Option<String> {
+    use crate::config::address::{Address, Key};
+    let a = Address::parse(&change.address).ok()?;
+    let resource = match a.mode {
+        crate::config::address::Mode::Data => format!("data.{}.{}", a.type_, a.name),
+        crate::config::address::Mode::Managed => format!("{}.{}", a.type_, a.name),
+    };
+    let why = match change.action_reason.as_deref()? {
+        "delete_because_no_resource_config" => format!("{resource} is not in configuration"),
+        "delete_because_no_module" => format!("{} is not in configuration", a.module),
+        "delete_because_count_index" => {
+            format!("index {} is out of range for count", a.key?)
+        }
+        "delete_because_each_key" => format!("key {} is not in for_each map", a.key?),
+        "delete_because_wrong_repetition" => match a.key {
+            None => "resource uses count or for_each".to_string(),
+            Some(Key::Int(_)) => "resource does not use count".to_string(),
+            Some(Key::Str(_)) => "resource does not use for_each".to_string(),
+        },
+        "read_because_config_unknown" => {
+            return Some("(config refers to values not yet known)".into())
+        }
+        "read_because_dependency_pending" => {
+            return Some("(depends on a resource or a module with changes pending)".into())
+        }
+        _ => return None,
+    };
+    Some(format!("(because {why})"))
+}
+
+/// Attributes OpenTofu shows even when unchanged.
+fn important(name: &str) -> bool {
+    matches!(name, "id" | "name" | "tags")
+}
+
+/// Print a single resource change with its attributes, as OpenTofu shows it.
+fn print_resource_change(change: &PlannedChange) {
+    let action_desc = match (&change.action, change.action_reason.as_deref()) {
+        (ResourceAction::NoOp, _) => match change.moved_from {
+            Some(ref from) => format!("{from} has moved to {}", change.address),
+            None => return,
+        },
+        (ResourceAction::Create, _) => "will be created".into(),
+        (ResourceAction::Update, _) => "will be updated in-place".into(),
+        (ResourceAction::Delete, _) => "will be destroyed".into(),
+        (ResourceAction::Replace, Some("replace_by_triggers")) => {
+            "will be replaced due to changes in replace_triggered_by".into()
+        }
+        (ResourceAction::Replace, Some("replace_because_tainted")) => {
+            "is tainted, so it must be replaced".into()
+        }
+        (ResourceAction::Replace, _) => "must be replaced".into(),
+        (ResourceAction::Read, _) => "will be read during apply".into(),
+        (ResourceAction::Forget, _) => {
+            "will be removed from the state but will not be destroyed".into()
+        }
+    };
     let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match change.action {
         ResourceAction::Create => ("+", |s: &str| s.green()),
         ResourceAction::Update => ("~", |s: &str| s.yellow()),
@@ -189,18 +266,17 @@ fn print_resource_change(change: &PlannedChange) {
         ResourceAction::Replace => ("-/+", |s: &str| s.magenta()),
         ResourceAction::Read => ("<=", |s: &str| s.cyan()),
         ResourceAction::Forget => (".", |s: &str| s.normal()),
-        ResourceAction::NoOp => return,
+        ResourceAction::NoOp => ("", |s: &str| s.normal()),
     };
-
-    let action_desc = match change.action {
-        ResourceAction::Create => "will be created",
-        ResourceAction::Update => "will be updated in-place",
-        ResourceAction::Delete => "will be destroyed",
-        ResourceAction::Replace => "must be replaced",
-        ResourceAction::Read => "will be read during apply",
-        ResourceAction::Forget => "will be removed from the state but will not be destroyed",
-        ResourceAction::NoOp => return,
-    };
+    // Attributes holding a dynamic value of an object type show as objects (unquoted keys).
+    let objects: std::collections::HashSet<String> = [&change.prior_state, &change.planned_state]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_object())
+        .flat_map(|m| m.iter())
+        .filter(|(_, v)| crate::cty::json::is_wrapped_object(v))
+        .map(|(k, _)| k.clone())
+        .collect();
     // Marked parts of an attribute show as "(sensitive value)", one that changes as another
     // marker so the change shows (marked attributes are masked whole below).
     let mut shown = change.clone();
@@ -229,250 +305,183 @@ fn print_resource_change(change: &PlannedChange) {
     }
     let change = &shown;
 
-    // Header: # aws_vpc.main will be created
-    println!(
-        "  {} {} {}",
-        "#".dimmed(),
-        change.address.bold(),
-        action_desc.dimmed()
-    );
-
-    // Resource block: + resource "aws_vpc" "main" {
-    let is_data = change.address.starts_with("data.");
-    let (block_type, res_type, res_name) = if is_data {
-        // data.aws_ami.amazon_linux → data "aws_ami" "amazon_linux"
-        let stripped = change
-            .address
-            .strip_prefix("data.")
-            .unwrap_or(&change.address);
-        let parts: Vec<&str> = stripped.splitn(2, '.').collect();
-        if parts.len() == 2 {
-            ("data", parts[0], parts[1])
-        } else {
-            ("data", change.resource_type.as_str(), stripped)
-        }
-    } else {
-        let parts: Vec<&str> = change.address.splitn(2, '.').collect();
-        if parts.len() == 2 {
-            ("resource", parts[0], parts[1])
-        } else {
-            (
-                "resource",
-                change.resource_type.as_str(),
-                change.address.as_str(),
-            )
-        }
-    };
-    let header = format!(
-        "  {} {} \"{}\" \"{}\" {{",
-        icon, block_type, res_type, res_name
-    );
-    println!("{}", color_fn(&header));
-
-    // Collect user-specified keys for identification
-    let user_keys: std::collections::HashSet<String> = change
-        .user_config
+    match change.action {
+        // A move alone: the header names both addresses.
+        ResourceAction::NoOp => println!("  {} {}", "#".dimmed(), action_desc.bold()),
+        _ => println!(
+            "  {} {} {}",
+            "#".dimmed(),
+            change.address.bold(),
+            action_desc.dimmed()
+        ),
+    }
+    if let Some(from) = change
+        .moved_from
         .as_ref()
-        .and_then(|v| v.as_object())
-        .map(|obj| {
-            obj.keys()
-                .filter(|k| {
-                    let v = &obj[k.as_str()];
-                    !v.is_null()
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Print attributes from planned state
-    if let Some(ref planned) = change.planned_state {
-        if let Some(obj) = planned.as_object() {
-            let prior_obj = change.prior_state.as_ref().and_then(|v| v.as_object());
-
-            // Sort keys: user-specified first, then alphabetical
-            let mut keys: Vec<&String> = obj.keys().collect();
-            keys.sort_by(|a, b| {
-                let a_user = user_keys.contains(a.as_str());
-                let b_user = user_keys.contains(b.as_str());
-                match (a_user, b_user) {
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    _ => a.cmp(b),
-                }
-            });
-
-            // Find max key length for alignment
-            let max_key_len = keys.iter().map(|k| k.len()).max().unwrap_or(0).min(50);
-
-            for key in &keys {
-                let value = &obj[key.as_str()];
-
-                // Skip null values that aren't user-specified (reduce noise)
-                if value.is_null() && !user_keys.contains(key.as_str()) {
-                    continue;
-                }
-
-                // Skip very large nested objects/arrays unless user-specified
-                if !user_keys.contains(key.as_str()) {
-                    match value {
-                        serde_json::Value::Object(m) if m.len() > 8 => continue,
-                        serde_json::Value::Array(a) if a.len() > 10 => continue,
-                        _ => {}
-                    }
-                }
-
-                let masked = change.sensitive_attrs.iter().any(|k| k == key.as_str());
-                // Updates and replacements show `old -> new` for what changes.
-                let changed_from = match change.action {
-                    ResourceAction::Update | ResourceAction::Replace => prior_obj
-                        .and_then(|p| p.get(key.as_str()))
-                        .filter(|p| *p != value),
-                    _ => None,
-                };
-                let mut display_val = match changed_from {
-                    _ if masked => "(sensitive value)".to_string(),
-                    Some(old) if !old.is_null() => format_change(old, value),
-                    // What an update keeps is not being added: no `+` on its map entries.
-                    _ if matches!(
-                        change.action,
-                        ResourceAction::Update | ResourceAction::Replace
-                    ) && prior_obj.and_then(|p| p.get(key.as_str())) == Some(value) =>
-                    {
-                        format_value(value, ' ')
-                    }
-                    _ => format_value_short(value),
-                };
-                if change.action == ResourceAction::Replace
-                    // A nested path marks its top-level attribute, the one shown here.
-                    && change
-                        .requires_replace
-                        .iter()
-                        .any(|k| crate::cty::path::path_steps(k).0 == key.as_str())
-                {
-                    display_val.push_str(" # forces replacement");
-                }
-                let attr_icon = match change.action {
-                    ResourceAction::Update | ResourceAction::Replace => {
-                        if changed_from.is_some() {
-                            "~"
-                        } else {
-                            " "
-                        }
-                    }
-                    _ => "+",
-                };
-
-                let line = format!(
-                    "      {} {:<width$} = {}",
-                    attr_icon,
-                    key,
-                    display_val,
-                    width = max_key_len
-                );
-                println!("{}", color_fn(&line));
-            }
-        }
-    } else if matches!(
-        change.action,
-        ResourceAction::Create | ResourceAction::Replace | ResourceAction::Read
-    ) {
-        // No planned state yet — show user config
-        if let Some(ref config) = change.user_config {
-            if let Some(obj) = config.as_object() {
-                let max_key_len = obj.keys().map(|k| k.len()).max().unwrap_or(0).min(50);
-                for (key, value) in obj {
-                    if value.is_null() {
-                        continue;
-                    }
-                    let display_val = if change.sensitive_attrs.iter().any(|k| k == key) {
-                        "(sensitive value)".to_string()
-                    } else {
-                        format_value_short(value)
-                    };
-                    let line = format!(
-                        "      + {:<width$} = {}",
-                        key,
-                        display_val,
-                        width = max_key_len
-                    );
-                    println!("{}", color_fn(&line));
-                }
-            }
-        }
-    } else if change.action == ResourceAction::Delete {
-        // What is destroyed: the prior attributes
-        if let Some(obj) = change.prior_state.as_ref().and_then(|v| v.as_object()) {
-            let mut keys: Vec<&String> =
-                obj.keys().filter(|k| !obj[k.as_str()].is_null()).collect();
-            keys.sort();
-            let max_key_len = keys.iter().map(|k| k.len()).max().unwrap_or(0).min(50);
-            for key in keys {
-                let display_val = if change.sensitive_attrs.iter().any(|k| k == key) {
-                    "(sensitive value)".to_string()
-                } else {
-                    format_value(&obj[key.as_str()], '-')
-                };
-                let line = format!(
-                    "      - {:<width$} = {} -> null",
-                    key,
-                    display_val,
-                    width = max_key_len
-                );
-                println!("{}", color_fn(&line));
-            }
-        }
+        .filter(|_| change.action != ResourceAction::NoOp)
+    {
+        println!(
+            "  {} {}",
+            "#".dimmed(),
+            format!("(moved from {from})").dimmed()
+        );
+    }
+    if let Some(why) = reason_line(change).filter(|_| change.action != ResourceAction::Forget) {
+        println!("  {} {}", "#".dimmed(), why.dimmed());
     }
 
-    let closing = format!(
-        "  {} }}",
-        if change.action == ResourceAction::Delete {
-            "-"
-        } else {
-            " "
+    // Block: `+ resource "aws_vpc" "main" {`, the type and name without module or key.
+    let parsed = crate::config::address::Address::parse(&change.address).ok();
+    let (block_type, res_type, res_name) = match parsed {
+        Some(ref a) => {
+            let block = match a.mode {
+                crate::config::address::Mode::Data => "data",
+                crate::config::address::Mode::Managed => "resource",
+            };
+            (block, a.type_.as_str(), a.name.as_str())
         }
-    );
-    println!("{}", color_fn(&closing));
+        None => (
+            "resource",
+            change.resource_type.as_str(),
+            change.address.as_str(),
+        ),
+    };
+    let header = format!("{icon:>3} {block_type} \"{res_type}\" \"{res_name}\" {{");
+    println!("{}", color_fn(&header));
+    let body = attribute_lines(change, &objects);
+    match change.action {
+        // As OpenTofu 1.11.5 prints a forgotten object: four columns to the left.
+        ResourceAction::Forget => {
+            for line in body.iter().flat_map(|l| l.lines()) {
+                println!("{}", color_fn(line.strip_prefix("    ").unwrap_or(line)));
+            }
+            println!("{}", color_fn("}"));
+        }
+        _ => {
+            for line in body {
+                println!("{}", color_fn(&line));
+            }
+            println!("{}", color_fn("    }"));
+        }
+    }
     println!();
 }
 
-/// `old -> new`; for two maps, only the keys that change, one per line, as Terraform shows them.
-fn format_change(old: &serde_json::Value, new: &serde_json::Value) -> String {
-    // Two lists of blocks of one length: the changed blocks, each as its changed keys.
-    if let (Some(o), Some(n)) = (old.as_array(), new.as_array()) {
-        if o.len() == n.len() && o.iter().chain(n).all(|v| v.is_object()) {
-            let mut lines = vec!["[".to_string()];
-            for (a, b) in o.iter().zip(n).filter(|(a, b)| a != b) {
-                let block = format_change(a, b).replace('\n', "\n    ");
-                lines.push(format!("          ~ {block},"));
+/// The attribute lines of a change's block (each may span lines), as OpenTofu shows them:
+/// sorted by name, null ones left out; an update or a move shows what changes, its unchanged
+/// `id`, `name` and `tags`, and how many other attributes it hides.
+// shortcut: without the provider schema, nested blocks show as attributes holding a list of
+// objects, every object's keys are quoted as map keys, and hidden blocks count as
+// attributes; pass the schema with the change to show them as OpenTofu does.
+fn attribute_lines(
+    change: &PlannedChange,
+    objects: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    use serde_json::Value as Json;
+    let empty = serde_json::Map::new();
+    fn object<'a>(
+        s: &'a Option<Json>,
+        empty: &'a serde_json::Map<String, Json>,
+    ) -> &'a serde_json::Map<String, Json> {
+        s.as_ref().and_then(|v| v.as_object()).unwrap_or(empty)
+    }
+    let object = |s| object(s, &empty);
+    let (prior, planned) = (object(&change.prior_state), object(&change.planned_state));
+    let after = match (&change.action, &change.planned_state) {
+        // Read during apply: what its configuration gives.
+        (ResourceAction::Read, None) => object(&change.user_config),
+        _ => planned,
+    };
+    let masked = |k: &str| change.sensitive_attrs.iter().any(|s| s == k);
+    let forces = |k: &str| {
+        change.action == ResourceAction::Replace
+            // A nested path marks its top-level attribute, the one shown here.
+            && (change.requires_replace.iter()).any(|p| crate::cty::path::path_steps(p).0 == k)
+    };
+    let null = Json::Null;
+    let maps = |k: &str| !objects.contains(k);
+    // An unchanged attribute with marks in an update may be what changes (its marks only):
+    // shown, where OpenTofu also prints a warning about the marks.
+    let marks_change = |k: &str| {
+        change.action == ResourceAction::Update
+            && (change.sensitive_attrs.iter().chain(&change.new_sensitive))
+                .any(|p| crate::cty::path::path_steps(p).0 == k)
+    };
+    // (sign, name, value) of each attribute shown.
+    let mut lines: Vec<(char, &str, String)> = Vec::new();
+    let mut hidden = 0;
+    match change.action {
+        ResourceAction::Create | ResourceAction::Read => {
+            for (k, v) in after.iter().filter(|(_, v)| !v.is_null()) {
+                let v = match masked(k) {
+                    true => "(sensitive value)".to_string(),
+                    false => render_as(v, '+', 1, maps(k)),
+                };
+                lines.push(('+', k, v));
             }
-            lines.push("        ]".to_string());
-            return lines.join("\n");
+        }
+        ResourceAction::Delete | ResourceAction::Forget => {
+            let (sign, end) = match change.action {
+                ResourceAction::Delete => ('-', " -> null"),
+                _ => (' ', ""),
+            };
+            for (k, v) in prior.iter().filter(|(_, v)| !v.is_null()) {
+                let v = match masked(k) {
+                    true => "(sensitive value)".to_string(),
+                    false => render_as(v, sign, 1, maps(k)),
+                };
+                lines.push((sign, k, format!("{v}{end}")));
+            }
+        }
+        ResourceAction::Update | ResourceAction::Replace | ResourceAction::NoOp => {
+            let mut keys: Vec<&String> = prior.keys().chain(planned.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let (old, new) = (
+                    prior.get(k).unwrap_or(&null),
+                    planned.get(k).unwrap_or(&null),
+                );
+                if old.is_null() && new.is_null() {
+                    continue;
+                }
+                let (sign, v) = match (old == new, masked(k)) {
+                    (true, _) if !important(k) && !marks_change(k) => {
+                        hidden += 1;
+                        continue;
+                    }
+                    (true, true) => (' ', "(sensitive value)".to_string()),
+                    (true, false) => (' ', render_as(new, ' ', 1, maps(k))),
+                    (false, true) => ('~', "(sensitive value)".to_string()),
+                    _ if old.is_null() => ('+', render_as(new, '+', 1, maps(k))),
+                    _ if new.is_null() => {
+                        ('-', format!("{} -> null", render_as(old, '-', 1, maps(k))))
+                    }
+                    _ => ('~', diff_as(old, new, 1, maps(k))),
+                };
+                lines.push((sign, k, v));
+            }
         }
     }
-    let (Some(o), Some(n)) = (old.as_object(), new.as_object()) else {
-        return format!("{} -> {}", format_value_short(old), format_value_short(new));
-    };
-    let mut keys: Vec<&String> = o.keys().chain(n.keys()).collect();
-    keys.sort();
-    keys.dedup();
-    let mut lines = vec!["{".to_string()];
-    for k in keys {
-        let line = match (o.get(k), n.get(k)) {
-            (Some(a), Some(b)) if a == b => continue,
-            (Some(a), Some(b)) => format!(
-                "~ \"{k}\" = {} -> {}",
-                format_value_short(a),
-                format_value_short(b)
-            ),
-            (None, Some(b)) => format!("+ \"{k}\" = {}", format_value_short(b)),
-            (Some(a), None) => format!("- \"{k}\" = {}", format_value_short(a)),
-            (None, None) => continue,
-        };
-        lines.push(format!("          {line}"));
+    let width = lines.iter().map(|l| l.1.chars().count()).max().unwrap_or(0);
+    let mut out: Vec<String> = lines
+        .into_iter()
+        .map(|(sign, k, v)| {
+            let mut v = v;
+            if forces(k) {
+                // After the first line: `= { # forces replacement`.
+                let at = v.find('\n').unwrap_or(v.len());
+                v.insert_str(at, " # forces replacement");
+            }
+            format!("      {sign} {k:<width$} = {v}")
+        })
+        .collect();
+    match hidden {
+        0 => {}
+        1 => out.push("        # (1 unchanged attribute hidden)".into()),
+        n => out.push(format!("        # ({n} unchanged attributes hidden)")),
     }
-    lines.push("        }".to_string());
-    lines.join("\n")
+    out
 }
 
 /// Format a JSON value for short inline display.
@@ -530,21 +539,15 @@ fn format_value(value: &serde_json::Value, sign: char) -> String {
     }
 }
 
-/// A string quoted as OpenTofu shows it (`"say \"hi\""`).
+/// A string quoted as OpenTofu shows it: Go's `strconv.Quote` (`"say \"hi\""`, `"a\x01"`).
 fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    crate::cty::set::go_quote(s)
+}
+
+/// The object or list a string holds as JSON, which OpenTofu shows as `jsonencode(...)`.
+fn json_text(v: &serde_json::Value) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_str(v.as_str()?).ok()?;
+    (parsed.is_object() || parsed.is_array()).then_some(parsed)
 }
 
 /// An object key as OpenTofu shows it: quoted unless it is an identifier.
@@ -616,12 +619,23 @@ fn indents(depth: usize) -> (String, String) {
 /// An output value as OpenTofu shows it in a plan at nesting `depth`, `sign` before each
 /// element (`+` added, `-` removed, ` ` unchanged).
 fn render(v: &serde_json::Value, sign: char, depth: usize) -> String {
+    render_as(v, sign, depth, false)
+}
+
+/// [`render`]; `maps`: objects are maps, whose keys are quoted (a resource's attributes).
+fn render_as(v: &serde_json::Value, sign: char, depth: usize, maps: bool) -> String {
     use serde_json::Value as Json;
     if is_unknown(v) {
         return "(known after apply)".to_string();
     }
+    let key = |k: &str| if maps { quote(k) } else { key(k) };
     let (inner, close) = indents(depth);
+    if let Some(j) = json_text(v) {
+        let j = render_as(&j, sign, depth + 1, false);
+        return format!("jsonencode(\n{inner}  {j}\n{close})");
+    }
     match v {
+        Json::String(s) if s == MASKED || s == MASKED_NEW => "(sensitive value)".to_string(),
         Json::String(s) if s.contains('\n') => {
             let lines: String = heredoc_lines(s)
                 .iter()
@@ -633,7 +647,7 @@ fn render(v: &serde_json::Value, sign: char, depth: usize) -> String {
         Json::Array(a) if !a.is_empty() => {
             let items: String = a
                 .iter()
-                .map(|v| format!("{inner}{sign} {},\n", render(v, sign, depth + 1)))
+                .map(|v| format!("{inner}{sign} {},\n", render_as(v, sign, depth + 1, maps)))
                 .collect();
             format!("[\n{items}{close}]")
         }
@@ -642,7 +656,7 @@ fn render(v: &serde_json::Value, sign: char, depth: usize) -> String {
             let items: String = m
                 .iter()
                 .map(|(k, v)| {
-                    let v = render(v, sign, depth + 1);
+                    let v = render_as(v, sign, depth + 1, maps);
                     format!("{inner}{sign} {:<width$} = {v}\n", key(k))
                 })
                 .collect();
@@ -659,8 +673,26 @@ fn render(v: &serde_json::Value, sign: char, depth: usize) -> String {
 // shortcut: maps and objects both say "attribute" (OpenTofu says "element" for maps), and
 // lists of objects pair a removed and an added element by position, not by similarity.
 fn diff(old: &serde_json::Value, new: &serde_json::Value, depth: usize) -> String {
+    diff_as(old, new, depth, false)
+}
+
+/// [`diff`]; `maps` as for [`render_as`].
+fn diff_as(old: &serde_json::Value, new: &serde_json::Value, depth: usize, maps: bool) -> String {
     use serde_json::Value as Json;
+    let masked = |v: &Json| v.as_str().is_some_and(|s| s == MASKED || s == MASKED_NEW);
+    if masked(old) || masked(new) {
+        return "(sensitive value)".to_string();
+    }
+    let render = |v: &Json, sign: char, depth: usize| render_as(v, sign, depth, maps);
+    let diff = |a: &Json, b: &Json, depth: usize| diff_as(a, b, depth, maps);
+    let key = |k: &str| if maps { quote(k) } else { key(k) };
     let (inner, close) = indents(depth);
+    if let (Some(a), Some(b)) = (json_text(old), json_text(new)) {
+        if a != b {
+            let d = diff_as(&a, &b, depth + 1, false);
+            return format!("jsonencode(\n{inner}~ {d}\n{close})");
+        }
+    }
     let hidden = |n: usize, what: &str| match n {
         0 => String::new(),
         1 => format!("{inner}  # (1 unchanged {what} hidden)\n"),
@@ -679,9 +711,11 @@ fn diff(old: &serde_json::Value, new: &serde_json::Value, depth: usize) -> Strin
                     (Some(a), Some(b)) => lines.push(('~', key(k), diff(a, b, depth + 1))),
                     (None, Some(b)) => lines.push(('+', key(k), render(b, '+', depth + 1))),
                     (Some(Json::Null), None) => lines.push(('-', key(k), "null".to_string())),
+                    // An output's object loses the attribute; a map's element becomes null.
                     (Some(a), None) => {
                         let a = render(a, '-', depth + 1);
-                        lines.push(('-', key(k), format!("{a} -> null")));
+                        let end = if maps { " -> null" } else { "" };
+                        lines.push(('-', key(k), format!("{a}{end}")));
                     }
                     (None, None) => {}
                 }
@@ -691,7 +725,8 @@ fn diff(old: &serde_json::Value, new: &serde_json::Value, depth: usize) -> Strin
                 .iter()
                 .map(|(s, k, v)| format!("{inner}{s} {k:<width$} = {v}\n"))
                 .collect();
-            let hidden = hidden(keys.len() - lines.len(), "attribute");
+            let what = if maps { "element" } else { "attribute" };
+            let hidden = hidden(keys.len() - lines.len(), what);
             format!("{{\n{shown}{hidden}{close}}}")
         }
         (Json::Array(o), Json::Array(n)) => {
@@ -799,51 +834,46 @@ fn action_to_tf_actions(action: &ResourceAction) -> Vec<&'static str> {
     }
 }
 
-/// Build `after_unknown` — marks fields in planned_state that are unknown (null in planned
-/// but not explicitly set by user config).
+/// `after_unknown` of a planned object, as OpenTofu writes it: `true` for an unknown value,
+/// the same structure for a collection (known primitives left out of objects and maps,
+/// `false` in lists), `{}` for none.
 fn build_after_unknown(planned: Option<&serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value as Json;
+    let nested = |v: &Json| is_unknown(v) || v.is_object() || v.is_array();
     match planned {
-        Some(v) if is_unknown(v) => serde_json::Value::Bool(true),
-        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(
+        Some(v) if is_unknown(v) => Json::Bool(true),
+        Some(Json::Object(map)) => Json::Object(
             map.iter()
-                .filter(|(_, v)| contains_unknown(v))
+                .filter(|(_, v)| nested(v))
                 .map(|(k, v)| (k.clone(), build_after_unknown(Some(v))))
                 .collect(),
         ),
-        Some(serde_json::Value::Array(items)) if items.iter().any(contains_unknown) => {
-            serde_json::Value::Array(
-                items
-                    .iter()
-                    .map(|v| {
-                        if contains_unknown(v) {
-                            build_after_unknown(Some(v))
-                        } else {
-                            serde_json::Value::Bool(false)
-                        }
-                    })
-                    .collect(),
-            )
-        }
+        Some(Json::Array(items)) => Json::Array(
+            items
+                .iter()
+                .map(|v| match nested(v) {
+                    true => build_after_unknown(Some(v)),
+                    false => Json::Bool(false),
+                })
+                .collect(),
+        ),
         _ => serde_json::json!({}),
     }
 }
 
-/// Parse address into (type, name) — e.g. "aws_vpc.main" → ("aws_vpc", "main")
-/// Strips index suffix [0] or ["key"] from name for Terraform JSON compatibility.
-fn parse_address(address: &str) -> (&str, &str) {
-    // Handle data sources: "data.aws_ami.name" → type="aws_ami", name="name"
-    let addr = address.strip_prefix("data.").unwrap_or(address);
-    if let Some(dot) = addr.find('.') {
-        let name = &addr[dot + 1..];
-        // Strip index suffix: "nat[0]" → "nat", "bucket[\"key\"]" → "bucket"
-        let clean_name = if let Some(bracket) = name.find('[') {
-            &name[..bracket]
-        } else {
-            name
-        };
-        (&addr[..dot], clean_name)
-    } else {
-        (addr, "")
+/// The module address, mode, type and name of a resource instance address, as plan JSON
+/// writes them (`module.a[0]`, `managed`, `aws_vpc`, `main`).
+fn address_parts(address: &str) -> (String, &'static str, String, String) {
+    use crate::config::address::{Address, Mode};
+    match Address::parse(address) {
+        Ok(a) => {
+            let mode = match a.mode {
+                Mode::Data => "data",
+                Mode::Managed => "managed",
+            };
+            (a.module, mode, a.type_, a.name)
+        }
+        Err(_) => (String::new(), "managed", address.to_string(), String::new()),
     }
 }
 
@@ -858,146 +888,290 @@ fn normalize_provider_name(source: &str) -> String {
     }
 }
 
-/// Print the plan as Terraform-compatible JSON (matches `terraform show -json tfplan`).
-pub fn print_plan_json(plan: &PlanSummary) {
-    let version = env!("CARGO_PKG_VERSION");
+/// `v` without its unknown parts, as OpenTofu writes planned values (`omitUnknowns`): an
+/// unknown attribute or map element is left out, an unknown list element is null.
+fn omit_unknowns(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match v {
+        v if is_unknown(v) => Json::Null,
+        Json::Object(m) => Json::Object(
+            m.iter()
+                .filter(|(_, v)| !is_unknown(v))
+                .map(|(k, v)| (k.clone(), omit_unknowns(v)))
+                .collect(),
+        ),
+        Json::Array(a) => Json::Array(a.iter().map(omit_unknowns).collect()),
+        v => v.clone(),
+    }
+}
 
-    // Build resource_changes array (Terraform format)
-    let resource_changes: Vec<serde_json::Value> = plan
-        .changes
+/// `after_unknown` of a value: `false` when wholly known, `true` when wholly unknown, else
+/// the structure of its unknown parts.
+fn after_unknown(v: Option<&serde_json::Value>) -> serde_json::Value {
+    match v {
+        Some(v) if contains_unknown(v) => build_after_unknown(Some(v)),
+        _ => serde_json::json!(false),
+    }
+}
+
+/// A resource instance in plan JSON's `planned_values` or `prior_state` (`values: None`: a
+/// forgotten one, which OpenTofu lists without values).
+fn resource_json(c: &PlannedChange, values: Option<&serde_json::Value>) -> serde_json::Value {
+    let (_, mode, resource_type, name) = address_parts(&c.address);
+    let mut entry = serde_json::json!({
+        "address": c.address,
+        "mode": mode,
+        "type": resource_type,
+        "name": name,
+        "provider_name": normalize_provider_name(&c.provider_source),
+        "schema_version": 0,
+        "sensitive_values": marked_sensitive_values(values, c),
+    });
+    if let Some(ref idx) = c.index {
+        entry["index"] = idx.clone();
+    }
+    // None known yet: no `values`, as OpenTofu writes it.
+    let values = values.map(omit_unknowns);
+    if let Some(v) = values.filter(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
+        entry["values"] = v;
+    }
+    entry
+}
+
+/// Resource objects (with the module address of each, in the order given) nested by module
+/// instance as plan JSON writes a module: `resources`, and `child_modules` with their
+/// `address`, every module between a resource and the root included.
+fn module_tree(resources: Vec<(String, serde_json::Value)>) -> serde_json::Value {
+    use crate::config::address::ModuleInstance;
+    let parent = |m: &str| {
+        let mut steps = ModuleInstance::parse(m).unwrap_or_default();
+        steps.0.pop();
+        steps.to_string()
+    };
+    let mut modules: Vec<String> = Vec::new();
+    for (m, _) in &resources {
+        let mut m = m.clone();
+        while !m.is_empty() && !modules.contains(&m) {
+            modules.push(m.clone());
+            m = parent(&m);
+        }
+    }
+    // By address text (`module.a[10]` before `module.a[2]`), as OpenTofu sorts them.
+    modules.sort();
+    fn build(
+        at: &str,
+        resources: &[(String, serde_json::Value)],
+        modules: &[String],
+        parent: &dyn Fn(&str) -> String,
+    ) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        if !at.is_empty() {
+            out.insert("address".into(), at.into());
+        }
+        let own: Vec<_> = (resources.iter())
+            .filter(|(m, _)| m == at)
+            .map(|(_, r)| r.clone())
+            .collect();
+        if !own.is_empty() {
+            out.insert("resources".into(), own.into());
+        }
+        let children: Vec<_> = (modules.iter())
+            .filter(|m| parent(m) == at)
+            .map(|m| build(m, resources, modules, parent))
+            .collect();
+        if !children.is_empty() {
+            out.insert("child_modules".into(), children.into());
+        }
+        out.into()
+    }
+    build("", &resources, &modules, &parent)
+}
+
+/// A read whose result the plan already has (read during the plan): part of the prior
+/// state, not a change.
+fn read_in_plan(c: &PlannedChange) -> bool {
+    c.action == ResourceAction::Read && c.planned_state.is_some()
+}
+
+/// Print the plan as JSON, as `tofu show -json <plan>` writes it.
+pub fn print_plan_json(plan: &PlanSummary) {
+    use serde_json::json;
+    let version = env!("CARGO_PKG_VERSION");
+    // Dynamic values as Terraform shows them, without oxid's type wrapper; in OpenTofu's
+    // order of resource instances.
+    let mut changes: Vec<PlannedChange> = plan.changes.clone();
+    for c in &mut changes {
+        for state in [&mut c.prior_state, &mut c.planned_state, &mut c.user_config] {
+            state.iter_mut().for_each(crate::cty::json::strip_wrappers);
+        }
+    }
+    changes.sort_by_cached_key(|c| tofu_order(&c.address));
+    // A read during apply: what its configuration gives.
+    let after = |c: &PlannedChange| match (&c.action, &c.planned_state) {
+        (ResourceAction::Read, None) => c.user_config.clone(),
+        _ => c.planned_state.clone(),
+    };
+
+    let resource_changes: Vec<serde_json::Value> = changes
         .iter()
-        .filter(|c| c.action != ResourceAction::Read || c.address.starts_with("data."))
+        .filter(|c| !read_in_plan(c))
         .map(|c| {
-            // Dynamic values as Terraform shows them, without oxid's type wrapper.
-            let mut c = c.clone();
-            for state in [&mut c.prior_state, &mut c.planned_state, &mut c.user_config] {
-                state.iter_mut().for_each(crate::cty::json::strip_wrappers);
-            }
-            let c = &c;
-            let (resource_type, name) = parse_address(&c.address);
-            let mode = if c.address.starts_with("data.") {
-                "data"
-            } else {
-                "managed"
-            };
+            let (module, mode, resource_type, name) = address_parts(&c.address);
             let actions = match c.action {
                 ResourceAction::Replace if c.create_before_destroy => vec!["create", "delete"],
                 _ => action_to_tf_actions(&c.action),
             };
-            let provider_name = normalize_provider_name(&c.provider_source);
-
-            let before_sensitive = marked_sensitive_values(c.prior_state.as_ref(), c);
-            let after_sensitive = marked_sensitive_values(c.planned_state.as_ref(), c);
-
-            let mut entry = serde_json::json!({
+            let after = after(c);
+            let mut entry = json!({
                 "address": c.address,
                 "mode": mode,
                 "type": resource_type,
                 "name": name,
-                "provider_name": provider_name,
+                "provider_name": normalize_provider_name(&c.provider_source),
                 "change": {
                     "actions": actions,
                     "before": c.prior_state,
-                    "after": c.planned_state.as_ref().map(strip_unknowns),
-                    "after_unknown": build_after_unknown(c.planned_state.as_ref()),
-                    "before_sensitive": before_sensitive,
-                    "after_sensitive": after_sensitive,
+                    "after": after.as_ref().map(omit_unknowns),
+                    "after_unknown": match after.as_ref().is_some_and(contains_unknown) {
+                        true => build_after_unknown(after.as_ref()),
+                        false => json!({}),
+                    },
+                    "before_sensitive": marked_sensitive_values(c.prior_state.as_ref(), c),
+                    "after_sensitive": marked_sensitive_values(after.as_ref(), c),
                 }
             });
+            if !module.is_empty() {
+                entry["module_address"] = json!(module);
+            }
             if let Some(ref idx) = c.index {
                 entry["index"] = idx.clone();
             }
             if let Some(ref from) = c.moved_from {
-                entry["previous_address"] = serde_json::json!(from);
+                entry["previous_address"] = json!(from);
+            }
+            if let Some(ref why) = c.action_reason {
+                entry["action_reason"] = json!(why);
+            }
+            if c.action == ResourceAction::Replace && !c.requires_replace.is_empty() {
+                let paths: Vec<serde_json::Value> = (c.requires_replace.iter())
+                    .map(|p| {
+                        let (top, steps) = crate::cty::path::path_steps(p);
+                        let mut path = vec![json!(top)];
+                        path.extend(steps.unwrap_or_default());
+                        path.into()
+                    })
+                    .collect();
+                entry["change"]["replace_paths"] = paths.into();
             }
             entry
         })
         .collect();
 
-    // Build planned_values.root_module.resources
-    let planned_resources: Vec<serde_json::Value> = plan
-        .changes
+    // What the plan leaves in state; forgotten objects listed without values.
+    let planned_resources: Vec<(String, serde_json::Value)> = changes
         .iter()
-        .filter(|c| {
-            !c.address.starts_with("data.")
-                && matches!(
-                    c.action,
-                    ResourceAction::Create
-                        | ResourceAction::Update
-                        | ResourceAction::Replace
-                        | ResourceAction::NoOp
-                )
-        })
+        .filter(|c| !read_in_plan(c) && c.action != ResourceAction::Delete)
         .map(|c| {
-            let mut c = c.clone();
-            c.planned_state
-                .iter_mut()
-                .for_each(crate::cty::json::strip_wrappers);
-            let c = &c;
-            let (resource_type, name) = parse_address(&c.address);
-            let provider_name = normalize_provider_name(&c.provider_source);
-            let mut entry = serde_json::json!({
-                "address": c.address,
-                "mode": "managed",
-                "type": resource_type,
-                "name": name,
-                "provider_name": provider_name,
-                "schema_version": 0,
-                "values": c.planned_state.as_ref().map(strip_unknowns),
-                "sensitive_values": marked_sensitive_values(c.planned_state.as_ref(), c),
-            });
-            if let Some(ref idx) = c.index {
-                entry["index"] = idx.clone();
-            }
-            entry
+            let values = match c.action {
+                ResourceAction::Forget => None,
+                _ => after(c),
+            };
+            (
+                address_parts(&c.address).0,
+                resource_json(c, values.as_ref()),
+            )
         })
         .collect();
+    let mut planned_resources = planned_resources;
+    // `planned_values` sorts by address text (`x[10]` before `x[2]`), as OpenTofu does.
+    planned_resources.sort_by(|a, b| a.1["address"].as_str().cmp(&b.1["address"].as_str()));
 
-    // Build planned_values.outputs (Terraform: just {"sensitive": false} per output)
+    // Outputs: known values with their types.
     let mut planned_outputs = serde_json::Map::new();
-    for output in &plan.outputs {
-        let mut planned = serde_json::json!({ "sensitive": output.sensitive });
+    let mut prior_outputs = serde_json::Map::new();
+    for output in plan
+        .outputs
+        .iter()
+        .filter(|o| o.action != ResourceAction::Delete)
+    {
+        let mut planned = json!({ "sensitive": output.sensitive });
         if let Some(v) = output.value.as_ref().filter(|_| output.value_known) {
             planned["value"] = v.clone();
+            if let Some(ref t) = output.value_type {
+                planned["type"] = t.clone();
+            }
+            // OpenTofu's prior state holds the outputs evaluated during the plan.
+            prior_outputs.insert(output.name.clone(), planned.clone());
         }
         planned_outputs.insert(output.name.clone(), planned);
     }
-
-    // Build output_changes (Terraform format: map of name → change object)
     let mut output_changes = serde_json::Map::new();
     for output in &plan.outputs {
-        let actions = action_to_tf_actions(&output.action);
-        output_changes.insert(
-            output.name.clone(),
-            serde_json::json!({
-                "actions": actions,
-                "before": null,
-                "after": output.value.as_ref().filter(|_| output.value_known),
-                "after_unknown": !output.value_known,
-                "after_sensitive": output.sensitive,
-                "before_sensitive": false,
-            }),
-        );
+        let mut change = json!({
+            "actions": action_to_tf_actions(&output.action),
+            "before": output.prior,
+            "after_unknown": after_unknown(output.value.as_ref()),
+            "before_sensitive": output.sensitive,
+            "after_sensitive": output.sensitive,
+        });
+        match &output.value {
+            Some(v) => change["after"] = omit_unknowns(v),
+            // Wholly unknown: no `after`, as OpenTofu writes it.
+            None if !output.value_known => change["after_unknown"] = json!(true),
+            None => change["after"] = json!(null),
+        }
+        output_changes.insert(output.name.clone(), change);
     }
 
-    let mut json = serde_json::json!({
+    let mut json = json!({
         "format_version": "1.2",
         "terraform_version": format!("oxid-{}", version),
-        "applyable": plan.creates > 0 || plan.updates > 0 || plan.deletes > 0 || plan.replaces > 0,
+        "applyable": plan.has_changes()
+            || plan.outputs.iter().any(|o| o.action != ResourceAction::NoOp),
         "complete": true,
         "errored": false,
-        "variables": plan.variables,
         "planned_values": {
-            "outputs": planned_outputs,
-            "root_module": {
-                "resources": planned_resources,
-            }
+            "root_module": module_tree(planned_resources),
         },
-        "resource_changes": resource_changes,
-        "output_changes": output_changes,
     });
-
-    // Include configuration section if available (matches Terraform's `configuration` block)
+    // Empty sections are left out, as OpenTofu writes them.
+    if !planned_outputs.is_empty() {
+        json["planned_values"]["outputs"] = planned_outputs.into();
+    }
+    if !output_changes.is_empty() {
+        json["output_changes"] = output_changes.into();
+    }
+    if !resource_changes.is_empty() {
+        json["resource_changes"] = resource_changes.into();
+    }
+    if !plan.variables.is_empty() {
+        json["variables"] = json!(plan.variables);
+    }
+    if let Some(ts) = plan.plan_timestamp {
+        json["timestamp"] = json!(ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    // The state the plan was made from (refreshed, data sources read), as OpenTofu writes
+    // it; none for an empty state.
+    let prior: Vec<(String, serde_json::Value)> = changes
+        .iter()
+        .filter_map(|c| {
+            let values = match read_in_plan(c) {
+                true => c.planned_state.as_ref(),
+                false => c.prior_state.as_ref(),
+            }?;
+            Some((address_parts(&c.address).0, resource_json(c, Some(values))))
+        })
+        .collect();
+    if !prior.is_empty() || !prior_outputs.is_empty() {
+        json["prior_state"] = json!({
+            "format_version": "1.0",
+            "terraform_version": format!("oxid-{}", version),
+            "values": {
+                "outputs": prior_outputs,
+                "root_module": module_tree(prior),
+            },
+        });
+    }
     if !plan.configuration.is_null() {
         json["configuration"] = plan.configuration.clone();
     }
@@ -1187,14 +1361,57 @@ mod tests {
         colored::control::set_override(false);
         let old = serde_json::json!([{"source": "d1", "key": MASKED, "mode": "rw"}]);
         let new = serde_json::json!([{"source": "d2", "key": MASKED, "mode": "rw"}]);
-        let shown = format_change(&old, &new);
+        let shown = diff_as(&old, &new, 1, true);
         assert!(shown.contains(r#"~ "source" = "d1" -> "d2""#), "{shown}");
         assert!(!shown.contains("mode") && !shown.contains("key"), "{shown}");
         let new = serde_json::json!([{"source": "d1", "key": MASKED_NEW, "mode": "rw"}]);
-        let shown = format_change(&old, &new);
-        assert!(
-            shown.contains(r#"~ "key" = (sensitive value) -> (sensitive value)"#),
-            "{shown}"
+        let shown = diff_as(&old, &new, 1, true);
+        assert!(shown.contains(r#"~ "key" = (sensitive value)"#), "{shown}");
+    }
+
+    /// OpenTofu's order of resource instances: the root first, shorter module paths
+    /// before longer ones, data sources before managed resources, keys by number.
+    #[test]
+    fn changes_sort_as_opentofu_lists_them() {
+        let mut a = vec![
+            "module.a.null_resource.x",
+            "null_resource.x[10]",
+            "module.a.module.b.null_resource.x",
+            "null_resource.x[2]",
+            "data.null_data_source.d",
+            "module.a[\"k\"].null_resource.x",
+            "module.a[0].null_resource.x",
+            "aws_s3_bucket.b",
+        ];
+        a.sort_by_cached_key(|s| tofu_order(s));
+        assert_eq!(
+            a,
+            [
+                "data.null_data_source.d",
+                "aws_s3_bucket.b",
+                "null_resource.x[2]",
+                "null_resource.x[10]",
+                "module.a.null_resource.x",
+                "module.a[0].null_resource.x",
+                "module.a[\"k\"].null_resource.x",
+                "module.a.module.b.null_resource.x",
+            ]
+        );
+    }
+
+    /// Unknown parts are left out of objects and null in lists, as OpenTofu writes planned
+    /// values; `after_unknown` keeps the shape of collections.
+    #[test]
+    fn unknowns_in_plan_json() {
+        let u = serde_json::json!(crate::executor::unknown::UNKNOWN_SENTINEL);
+        let v = serde_json::json!({"id": u, "m": {"a": u, "b": "x"}, "l": ["k", u], "k": {}});
+        assert_eq!(
+            omit_unknowns(&v),
+            serde_json::json!({"m": {"b": "x"}, "l": ["k", null], "k": {}})
+        );
+        assert_eq!(
+            build_after_unknown(Some(&v)),
+            serde_json::json!({"id": true, "m": {"a": true}, "l": [false, true], "k": {}})
         );
     }
 }

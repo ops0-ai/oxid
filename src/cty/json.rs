@@ -879,6 +879,12 @@ pub fn strip_wrappers(j: &mut Json) {
     }
 }
 
+/// Whether `j` is a value written with its type (see [`TYPED_KEY`]) whose type is an object
+/// type: shown as an object, not as a map.
+pub fn is_wrapped_object(j: &Json) -> bool {
+    matches!(wrapped_json(j), Some((Type::Object(_), _)))
+}
+
 /// oxid's JSON as cty's (Terraform state's): each value written with its type (see
 /// [`TYPED_KEY`]) as `{"value": .., "type": ..}`. Other dynamic values stay plain JSON.
 pub fn wrappers_as_cty(j: &mut Json) {

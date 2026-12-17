@@ -441,7 +441,10 @@ resource "null_resource" "a" {}
     ok(oxid_env(d, &["import", "tfstate", "t.tfstate"], &b_env));
     assert_eq!(rows(&sqlite(d), "b").0[0].status, "tainted");
     let plan = ok(oxid_env(d, &["plan"], &b_env));
-    assert!(plan.contains("null_resource.a must be replaced"), "{plan}");
+    assert!(
+        plan.contains("null_resource.a is tainted, so it must be replaced"),
+        "{plan}"
+    );
 
     rt.block_on(b.add_pending_op(&PendingOp {
         id: uuid::Uuid::new_v4().to_string(),

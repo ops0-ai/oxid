@@ -1795,6 +1795,7 @@ async fn cmd_apply(
                 &plan,
                 None,
                 types,
+                None,
             )
             .await?;
         }
@@ -1932,12 +1933,10 @@ async fn cmd_apply(
                 (status == "failed").then_some("apply_failed"),
             )
             .await?;
-        println!();
-        println!("{}", summary);
-
         // Outputs (and dropping those no longer configured) still under the locks, from the
         // state this run saved: not once another run may hold them. Not after a failure, an
-        // interrupt or lost locks (the run stopped).
+        // interrupt or lost locks (the run stopped). The summary follows the outputs'
+        // evaluation, as in OpenTofu: an output that fails reports only its error.
         if summary.failed == 0 && !state::lock::stop_requested() {
             let data_states: Vec<(String, serde_json::Value)> = summary
                 .results
@@ -1953,8 +1952,12 @@ async fn cmd_apply(
                 &plan,
                 Some(state::lock::process_holder()),
                 engine.state_types(&workspace).await,
+                Some(&summary),
             )
             .await?;
+        } else {
+            println!();
+            println!("{}", summary);
         }
         Ok(summary)
     })
@@ -2405,6 +2408,7 @@ async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::L
     }
 }
 
+#[allow(clippy::too_many_arguments)] // each is a part of the run it stores for
 async fn store_outputs(
     workspace: &config::types::WorkspaceConfig,
     backend: &Arc<dyn StateBackend>,
@@ -2418,7 +2422,15 @@ async fn store_outputs(
     fence: Option<&str>,
     // The states' types and schema marks, as plan read them (see `EvalScope::types`)
     types: std::collections::HashMap<String, executor::engine::StateType>,
+    // The apply's summary, printed once every output evaluated, before they are shown
+    summary: Option<&dyn std::fmt::Display>,
 ) -> Result<()> {
+    let print_summary = || {
+        if let Some(s) = summary {
+            println!();
+            println!("{s}");
+        }
+    };
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
@@ -2528,6 +2540,7 @@ async fn store_outputs(
         .filter(|o| plan.outputs.iter().any(|p| p.name == o.name))
         .collect();
     if outputs.is_empty() {
+        print_summary();
         return Ok(());
     }
 
@@ -2552,6 +2565,7 @@ async fn store_outputs(
         values.push((output, value));
     }
 
+    print_summary();
     println!();
     println!("{}:", "Outputs".bold());
     println!();

@@ -3441,7 +3441,7 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
 
 /// An `optional(type, default)` default, which OpenTofu evaluates without references or
 /// function calls.
-fn optional_default(d: &hcl::Expression) -> Result<Value> {
+pub(crate) fn optional_default(d: &hcl::Expression) -> Result<Value> {
     let d = crate::hcl::parser::hcl_expr_to_expression(d)?;
     crate::hcl::parser::check_constant(&d)
         .context("Invalid default value for optional attribute")?;

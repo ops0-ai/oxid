@@ -461,15 +461,12 @@ fn test_conditions_and_replace_triggered_by_match_tofu() {
         "{out}"
     );
     for a in [
-        "null_resource.a",
-        "null_resource.b",
-        "null_resource.c",
-        "terraform_data.t",
+        "null_resource.a must be replaced",
+        "null_resource.b will be replaced due to changes in replace_triggered_by",
+        "null_resource.c will be replaced due to changes in replace_triggered_by",
+        "terraform_data.t must be replaced",
     ] {
-        assert!(
-            out.contains(&format!("# {a} must be replaced")),
-            "{a}: {out}"
-        );
+        assert!(out.contains(&format!("# {a}")), "{a}: {out}");
     }
     let out = ok(oxid(dir.path(), &["apply", "-auto-approve", "-var", "n=2"]));
     assert!(out.contains("t = \"2\""), "{out}");

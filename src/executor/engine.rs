@@ -132,6 +132,11 @@ pub struct PlannedChange {
     /// propagated from a dependent): shown as `+/-`, JSON actions `["create", "delete"]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub create_before_destroy: bool,
+    /// Why it is deleted, replaced or read during apply: OpenTofu's `action_reason` in plan
+    /// JSON (`delete_because_no_module`, `replace_by_triggers`, ...), which the plan also
+    /// shows under the change's header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_reason: Option<String>,
 }
 
 /// A planned output change.
@@ -149,6 +154,9 @@ pub struct PlannedOutput {
     /// The stored value it changes or removes (`sensitive`: either is).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<serde_json::Value>,
+    /// The cty type of a wholly known `value`, as plan JSON writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<serde_json::Value>,
 }
 
 /// Summary of a plan operation.
@@ -549,7 +557,7 @@ impl ResourceEngine {
                     }
                 }
                 // Evaluate now so a broken output fails the plan, not the apply.
-                let (mut value, mut sensitive) = (None, false);
+                let (mut value, mut value_type, mut sensitive) = (None, None, false);
                 if let Some(out) = workspace.outputs.iter().find(|o| &o.name == name) {
                     sensitive = out.sensitive;
                     let ctx = EvalContext::with_states(
@@ -564,13 +572,17 @@ impl ResourceEngine {
                     refuse_sensitive_output(out, &typed)?;
                     let v = super::eval::to_json(&typed)
                         .with_context(|| format!("in output \"{name}\""))?;
-                    value = Some(v).filter(|v| !contains_unknown(v));
+                    // Partly known values are kept: plan shows and plan JSON writes their
+                    // known parts.
+                    value = Some(v).filter(|v| !super::unknown::is_unknown(v));
+                    value_type = typed.is_wholly_known().then(|| typed.ty().to_json());
                 }
                 outputs.push(PlannedOutput {
                     name: name.clone(),
                     action: ResourceAction::Create,
-                    value_known: value.is_some(),
+                    value_known: value.as_ref().is_some_and(|v| !contains_unknown(v)),
                     value,
+                    value_type,
                     sensitive,
                     prior: None,
                 });
@@ -578,10 +590,15 @@ impl ResourceEngine {
         }
 
         // Forgotten: shown as stored, no provider involved (its provider may be gone).
+        // Why each is deleted, as OpenTofu tells it (a destroy gives none).
+        let reason = |address: &str| {
+            (!destroy).then(|| delete_reason(workspace, &built_scopes, address).to_string())
+        };
         for row in &forgets {
             let stored = &planner.prior_states[&row.address];
             let mut change = orphan_change(row, stored, stored.state.clone());
             change.action = ResourceAction::Forget;
+            change.action_reason = reason(&row.address);
             change.provider_source = stored_provider_instance(row, &provider_map);
             eprintln!(
                 "\n{} Resource going to be removed from the state: After this plan gets applied, the resource {} will not be managed anymore by oxid. In case you want to manage the resource again, you will have to import it.",
@@ -609,6 +626,7 @@ impl ResourceEngine {
             };
             let mut change = orphan_change(row, stored, state);
             change.provider_source = source;
+            change.action_reason = reason(&row.address);
             changes.push(change);
         }
 
@@ -787,6 +805,7 @@ impl ResourceEngine {
                     action: ResourceAction::Delete,
                     value_known: true,
                     value: None,
+                    value_type: None,
                     sensitive: prior.sensitive,
                     prior: value,
                 });
@@ -3437,6 +3456,42 @@ fn orphan_change(
         moved_from: None,
         moved_object: None,
         create_before_destroy: false,
+        action_reason: None,
+    }
+}
+
+/// OpenTofu's reason for deleting (or forgetting) the stored object at `address` that the
+/// configuration no longer has; `instances`: every module instance the graph expanded.
+fn delete_reason(
+    workspace: &WorkspaceConfig,
+    instances: &HashMap<String, Arc<EvalScope>>,
+    address: &str,
+) -> &'static str {
+    use crate::config::address::{Address, Key, Mode};
+    let Ok(a) = Address::parse(address) else {
+        return "delete_because_no_resource_config";
+    };
+    let path: Vec<String> = (a.module_instance().0.iter())
+        .map(|(name, _)| format!("module.{name}"))
+        .collect();
+    let declared = module_config(workspace, &path.join(".")).and_then(|ws| {
+        let all = match a.mode {
+            Mode::Managed => &ws.resources,
+            Mode::Data => &ws.data_sources,
+        };
+        all.iter()
+            .find(|r| r.resource_type == a.type_ && r.name == a.name)
+    });
+    let Some(r) = declared else {
+        return "delete_because_no_resource_config";
+    };
+    if !instances.contains_key(&a.module) {
+        return "delete_because_no_module";
+    }
+    match (&a.key, r.count.is_some(), r.for_each.is_some()) {
+        (Some(Key::Int(_)), true, _) => "delete_because_count_index",
+        (Some(Key::Str(_)), _, true) => "delete_because_each_key",
+        _ => "delete_because_wrong_repetition",
     }
 }
 
@@ -4035,18 +4090,22 @@ impl NodePlanner {
                 };
                 // A tainted object (a create that failed part way) is replaced, as in OpenTofu,
                 // and so is one whose `replace_triggered_by` names a change.
-                let action = match action {
+                let (action, action_reason) = match action {
                     ResourceAction::NoOp | ResourceAction::Update
                         if stored.is_some_and(|s| s.tainted) =>
                     {
-                        ResourceAction::Replace
+                        (ResourceAction::Replace, Some("replace_because_tainted"))
                     }
                     ResourceAction::NoOp | ResourceAction::Update
                         if !self.destroy && self.replace_triggered(node, &eval_ctx)? =>
                     {
-                        ResourceAction::Replace
+                        (ResourceAction::Replace, Some("replace_by_triggers"))
                     }
-                    a => a,
+                    ResourceAction::Replace => (
+                        ResourceAction::Replace,
+                        Some("replace_because_cannot_update"),
+                    ),
+                    a => (a, None),
                 };
                 // Provider validation (ValidateResourceConfig), as Terraform runs before
                 // planning, but only for resources that change: on an unchanged one it costs
@@ -4130,6 +4189,7 @@ impl NodePlanner {
                     moved_from: None,
                     moved_object: None,
                     create_before_destroy,
+                    action_reason: action_reason.map(String::from),
                 }))
             }
             DagNode::DataSource {
@@ -4163,6 +4223,7 @@ impl NodePlanner {
                     moved_from: None,
                     moved_object: None,
                     create_before_destroy: false,
+                    action_reason: None,
                 };
 
                 // --refresh=false: skip data source cloud reads, use cached state
@@ -4214,13 +4275,17 @@ impl NodePlanner {
                 // Config depends on values known only after apply, or on changes not made
                 // yet: read during apply
                 let deferred = match contains_unknown(&user_config) {
-                    true => Some("config depends on unknown values"),
-                    false if pending && !self.destroy => {
-                        Some("depends on a resource with changes pending")
-                    }
+                    true => Some((
+                        "config depends on unknown values",
+                        "read_because_config_unknown",
+                    )),
+                    false if pending && !self.destroy => Some((
+                        "depends on a resource with changes pending",
+                        "read_because_dependency_pending",
+                    )),
                     false => None,
                 };
-                if let Some(why) = deferred {
+                if let Some((why, reason)) = deferred {
                     println!(
                         "{}: {}",
                         address,
@@ -4230,8 +4295,15 @@ impl NodePlanner {
                     // its marks (OpenTofu's `PlannedDataResourceObject`).
                     let base = super::eval::type_key(address);
                     let planned = planned_data_object(self.scope().unplanned(&base), &configured);
+                    // Shown as that object, every attribute of the schema, as OpenTofu does.
+                    let shown = super::eval::to_json(&planned)
+                        .ok()
+                        .filter(|p| p.is_object())
+                        .unwrap_or(user_config);
                     resource_states.insert(address.clone(), planned);
-                    return Ok(Some(read_change(None, Some(user_config), configured_marks)));
+                    let mut change = read_change(None, Some(shown), configured_marks);
+                    change.action_reason = Some(reason.to_string());
+                    return Ok(Some(change));
                 }
 
                 println!("{}: {}", address, "Reading...".cyan());
@@ -4316,29 +4388,33 @@ fn build_plan_configuration(
         } else {
             provider.source.clone()
         };
+        let blocks = provider.block_paths.clone().unwrap_or_default();
         let mut expressions = serde_json::Map::new();
         for (key, expr) in &provider.config {
-            expressions.insert(key.clone(), expr_to_config_json(expr));
+            expressions.insert(key.clone(), argument_config_json(expr, key, &blocks));
         }
         let key = if let Some(ref alias) = provider.alias {
             format!("{}.{}", provider.name, alias)
         } else {
             provider.name.clone()
         };
-        provider_config.insert(
-            key,
-            serde_json::json!({
-                "name": provider.name,
-                "full_name": full_name,
-                "expressions": expressions
-            }),
-        );
+        let mut entry = serde_json::json!({ "name": provider.name, "full_name": full_name });
+        if let Some(ref alias) = provider.alias {
+            entry["alias"] = serde_json::json!(alias);
+        }
+        if !expressions.is_empty() {
+            entry["expressions"] = serde_json::Value::Object(expressions);
+        }
+        provider_config.insert(key, entry);
     }
 
     // --- Variables ---
     let mut variables = serde_json::Map::new();
     for var in &workspace.variables {
         let mut var_obj = serde_json::Map::new();
+        if let Some(t) = variable_type_json(var) {
+            var_obj.insert("type".into(), t);
+        }
         if let Some(ref desc) = var.description {
             var_obj.insert("description".into(), serde_json::json!(desc));
         }
@@ -4361,24 +4437,33 @@ fn build_plan_configuration(
                     .remove(&var.name)
             }),
         };
-        if let Some(ref default) = declared {
-            var_obj.insert(
+        match declared {
+            Some(ref default) => var_obj.insert(
                 "default".into(),
                 super::eval::to_json(default).unwrap_or(serde_json::Value::Null),
-            );
-        }
+            ),
+            None => var_obj.insert("required".into(), serde_json::json!(true)),
+        };
         if var.sensitive {
             var_obj.insert("sensitive".into(), serde_json::json!(true));
         }
         variables.insert(var.name.clone(), serde_json::Value::Object(var_obj));
     }
 
-    let mut root = module_configuration(workspace, "", &HashMap::new(), &mut provider_config);
-    root.insert("variables".into(), serde_json::Value::Object(variables));
-    serde_json::json!({
-        "provider_config": provider_config,
-        "root_module": root,
-    })
+    // Children take the root's default configurations, declared or implied.
+    let defaults: HashMap<String, String> = (workspace.providers.iter())
+        .filter(|p| p.alias.is_none())
+        .map(|p| (provider_fqn(&p.source), p.name.clone()))
+        .collect();
+    let mut root = module_configuration(workspace, "", &defaults, &mut provider_config);
+    if !variables.is_empty() {
+        root.insert("variables".into(), serde_json::Value::Object(variables));
+    }
+    let mut out = serde_json::json!({ "root_module": root });
+    if !provider_config.is_empty() {
+        out["provider_config"] = serde_json::Value::Object(provider_config);
+    }
+    out
 }
 
 /// The `resources` and `module_calls` of the module `ws` at the path `path` (no instance
@@ -4399,9 +4484,6 @@ fn module_configuration(
             .provider_ref
             .as_deref()
             .unwrap_or_else(|| r.resource_type.split('_').next().unwrap_or("aws"));
-        if path.is_empty() {
-            return local.to_string();
-        }
         let source = local_sources
             .get(local)
             .cloned()
@@ -4410,15 +4492,19 @@ fn module_configuration(
         if let Some(k) = keys.get(&fqn).filter(|_| !local.contains('.')) {
             return k.clone();
         }
-        let key = format!("{path}:{local}");
-        provider_config.insert(
-            key.clone(),
-            serde_json::json!({
-                "name": local.split('.').next().unwrap_or(local),
-                "full_name": fqn,
-                "module_address": path,
-            }),
-        );
+        // The root's are keyed by their local names (`aws`, `aws.west`), its implied ones too.
+        let key = match path {
+            "" => local.to_string(),
+            _ => format!("{path}:{local}"),
+        };
+        let mut entry = serde_json::json!({
+            "name": local.split('.').next().unwrap_or(local),
+            "full_name": fqn,
+        });
+        if !path.is_empty() {
+            entry["module_address"] = serde_json::json!(path);
+        }
+        provider_config.entry(key.clone()).or_insert(entry);
         if !local.contains('.') {
             keys.insert(fqn, key.clone());
         }
@@ -4430,7 +4516,8 @@ fn module_configuration(
     {
         let mut expressions = serde_json::Map::new();
         for (key, expr) in &resource.attributes {
-            expressions.insert(key.clone(), expr_to_config_json(expr));
+            let e = argument_config_json(expr, key, &resource.block_paths);
+            expressions.insert(key.clone(), e);
         }
         let mode = if data { "data" } else { "managed" };
         let prefix = if data { "data." } else { "" };
@@ -4440,38 +4527,63 @@ fn module_configuration(
             "type": resource.resource_type,
             "name": resource.name,
             "provider_config_key": provider_key(resource),
-            "expressions": expressions,
             "schema_version": 0
         });
-        if let Some(ref count_expr) = resource.count {
-            entry["count_expression"] = expr_to_config_json(count_expr);
+        if !expressions.is_empty() {
+            entry["expressions"] = serde_json::Value::Object(expressions);
         }
-        if let Some(ref each_expr) = resource.for_each {
-            entry["for_each_expression"] = expr_to_config_json(each_expr);
-        }
+        set_expression(&mut entry, "count_expression", resource.count.as_ref());
+        set_expression(
+            &mut entry,
+            "for_each_expression",
+            resource.for_each.as_ref(),
+        );
         if !data && !resource.depends_on.is_empty() {
             entry["depends_on"] = serde_json::json!(resource.depends_on);
         }
         resources.push(entry);
     }
+    // Managed resources then data sources, each by address, as OpenTofu lists them.
+    resources.sort_by(|a, b| {
+        let key = |r: &serde_json::Value| (r["mode"] == "data", r["address"].to_string());
+        key(a).cmp(&key(b))
+    });
     let mut out = serde_json::Map::new();
-    out.insert("resources".into(), serde_json::Value::Array(resources));
+    if !resources.is_empty() {
+        out.insert("resources".into(), serde_json::Value::Array(resources));
+    }
+    let mut outputs = serde_json::Map::new();
+    for o in &ws.outputs {
+        let mut entry = serde_json::json!({ "expression": expr_to_config_json(&o.value) });
+        if o.sensitive {
+            entry["sensitive"] = serde_json::json!(true);
+        }
+        if let Some(ref d) = o.description {
+            entry["description"] = serde_json::json!(d);
+        }
+        if !o.depends_on.is_empty() {
+            entry["depends_on"] = serde_json::json!(o.depends_on);
+        }
+        outputs.insert(o.name.clone(), entry);
+    }
+    if !outputs.is_empty() {
+        out.insert("outputs".into(), serde_json::Value::Object(outputs));
+    }
     let mut calls = serde_json::Map::new();
     for m in &ws.modules {
         let mut expressions = serde_json::Map::new();
         for (key, expr) in &m.variables {
             expressions.insert(key.clone(), expr_to_config_json(expr));
         }
-        let mut call = serde_json::json!({ "source": m.source, "expressions": expressions });
+        let mut call = serde_json::json!({ "source": m.source });
+        if !expressions.is_empty() {
+            call["expressions"] = serde_json::Value::Object(expressions);
+        }
         if let Some(ref v) = m.version {
             call["version_constraint"] = serde_json::json!(v);
         }
-        if let Some(ref e) = m.count {
-            call["count_expression"] = expr_to_config_json(e);
-        }
-        if let Some(ref e) = m.for_each {
-            call["for_each_expression"] = expr_to_config_json(e);
-        }
+        set_expression(&mut call, "count_expression", m.count.as_ref());
+        set_expression(&mut call, "for_each_expression", m.for_each.as_ref());
         if !m.depends_on.is_empty() {
             call["depends_on"] = serde_json::json!(m.depends_on);
         }
@@ -4491,6 +4603,9 @@ fn module_configuration(
                     Some(Ok(d)) => entry.insert("default".into(), d),
                     _ => entry.insert("required".into(), serde_json::json!(true)),
                 };
+                if let Some(t) = variable_type_json(v) {
+                    entry.insert("type".into(), t);
+                }
                 if let Some(ref d) = v.description {
                     entry.insert("description".into(), serde_json::json!(d));
                 }
@@ -4499,7 +4614,9 @@ fn module_configuration(
                 }
                 variables.insert(v.name.clone(), serde_json::Value::Object(entry));
             }
-            module.insert("variables".into(), serde_json::Value::Object(variables));
+            if !variables.is_empty() {
+                module.insert("variables".into(), serde_json::Value::Object(variables));
+            }
             call["module"] = serde_json::Value::Object(module);
         }
         calls.insert(m.name.clone(), call);
@@ -4510,156 +4627,254 @@ fn module_configuration(
     out
 }
 
-/// Convert a literal Value to Terraform config JSON, detecting `${var.xxx}` references.
-fn value_to_config_json(val: &crate::config::types::Value) -> serde_json::Value {
-    use crate::config::types::Value;
-    match val {
-        Value::String(s) => {
-            // Detect "${var.name}" or "${resource.name.attr}" patterns
-            let refs = extract_interpolation_refs(s);
-            if refs.is_empty() {
-                serde_json::json!({"constant_value": s})
-            } else {
-                serde_json::json!({"references": refs})
-            }
-        }
-        Value::Map(entries) => {
-            let mut block = serde_json::Map::new();
-            for (k, v) in entries {
-                block.insert(k.clone(), value_to_config_json(v));
-            }
-            serde_json::json!([serde_json::Value::Object(block)])
-        }
-        Value::List(items) if items.iter().all(|i| matches!(i, Value::Map(_))) => {
-            let blocks: Vec<serde_json::Value> = items
+/// A variable's declared type as plan JSON's `configuration` writes it.
+fn variable_type_json(var: &VariableConfig) -> Option<serde_json::Value> {
+    let ty = var.var_type.as_ref()?;
+    let constraint = crate::cty::typeexpr::parse(ty, &super::eval::optional_default).ok()?;
+    Some(constraint.ty.to_json())
+}
+
+/// Sets `entry[field]` to `expr` as [`expr_to_config_json`] writes it, unless that is `{}`
+/// (OpenTofu leaves such a `count` or `for_each` out).
+fn set_expression(
+    entry: &mut serde_json::Value,
+    field: &str,
+    expr: Option<&crate::config::types::Expression>,
+) {
+    let e = expr.map(expr_to_config_json);
+    if let Some(e) = e.filter(|e| e.as_object().is_none_or(|m| !m.is_empty())) {
+        entry[field] = e;
+    }
+}
+
+/// An argument of a resource or provider in plan JSON's `configuration`: a nested block (its
+/// dotted path in `blocks`) as the list of its bodies, each body's arguments by name; any
+/// other argument as [`expr_to_config_json`].
+fn argument_config_json(
+    expr: &crate::config::types::Expression,
+    path: &str,
+    blocks: &HashSet<String>,
+) -> serde_json::Value {
+    use crate::config::types::{Expression, Value};
+    let as_expr = |v: &Value| match v {
+        Value::Expr(e) => (**e).clone(),
+        v => Expression::Literal(v.clone()),
+    };
+    let bodies: Vec<&Value> = match expr {
+        _ if !blocks.contains(path) => return expr_to_config_json(expr),
+        Expression::Literal(v @ Value::Map(_)) => vec![v],
+        Expression::Literal(Value::List(items)) => items.iter().collect(),
+        _ => vec![],
+    };
+    let bodies = bodies.into_iter().map(|b| match b {
+        Value::Map(entries) => serde_json::Value::Object(
+            entries
                 .iter()
-                .map(|item| {
-                    if let Value::Map(entries) = item {
-                        let mut block = serde_json::Map::new();
-                        for (k, v) in entries {
-                            block.insert(k.clone(), value_to_config_json(v));
-                        }
-                        serde_json::Value::Object(block)
-                    } else {
-                        serde_json::json!({})
-                    }
+                .map(|(k, v)| {
+                    let at = format!("{path}.{k}");
+                    (k.clone(), argument_config_json(&as_expr(v), &at, blocks))
                 })
-                .collect();
-            serde_json::Value::Array(blocks)
-        }
-        Value::List(items) => {
-            // Check if any list items contain references
-            let mut all_refs = Vec::new();
-            for item in items {
-                if let Value::String(s) = item {
-                    all_refs.extend(extract_interpolation_refs(s));
-                }
-            }
-            if all_refs.is_empty() {
-                serde_json::json!({"constant_value": val.to_json()})
-            } else {
-                serde_json::json!({"references": all_refs})
-            }
-        }
-        Value::Expr(expr) => expr_to_config_json(expr),
-        _ => serde_json::json!({"constant_value": val.to_json()}),
-    }
-}
-
-/// Extract variable/resource references from `${...}` interpolation patterns in a string.
-fn extract_interpolation_refs(s: &str) -> Vec<String> {
-    let mut refs = Vec::new();
-    let mut rest = s;
-    while let Some(start) = rest.find("${") {
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find('}') {
-            let inner = after[..end].trim();
-            if !inner.is_empty() {
-                refs.push(inner.to_string());
-            }
-            rest = &after[end + 1..];
-        } else {
-            break;
-        }
-    }
-    refs
-}
-
-/// Convert a config Expression to Terraform JSON config format.
-/// Literals → `{"constant_value": ...}`, References → `{"references": [...]}`.
-fn expr_to_config_json(expr: &crate::config::types::Expression) -> serde_json::Value {
-    use crate::config::types::{Expression, TemplatePart, Value};
-    match expr {
-        Expression::Literal(val) => match val {
-            // Nested blocks (maps) → array of expression objects
-            Value::Map(entries) => {
-                let mut block = serde_json::Map::new();
-                for (k, v) in entries {
-                    block.insert(k.clone(), value_to_config_json(v));
-                }
-                serde_json::json!([serde_json::Value::Object(block)])
-            }
-            // Lists of maps → array of block expression objects
-            Value::List(items) if items.iter().all(|i| matches!(i, Value::Map(_))) => {
-                let blocks: Vec<serde_json::Value> = items
-                    .iter()
-                    .map(|item| {
-                        if let Value::Map(entries) = item {
-                            let mut block = serde_json::Map::new();
-                            for (k, v) in entries {
-                                block.insert(k.clone(), value_to_config_json(v));
-                            }
-                            serde_json::Value::Object(block)
-                        } else {
-                            serde_json::json!({})
-                        }
-                    })
-                    .collect();
-                serde_json::Value::Array(blocks)
-            }
-            _ => value_to_config_json(val),
-        },
-        Expression::Reference(parts) => {
-            serde_json::json!({"references": [parts.join(".")]})
-        }
-        Expression::Template(parts) => {
-            // Directives' expressions too.
-            let mut refs = Vec::new();
-            collect_expr_refs(expr, &mut refs);
-            if refs.is_empty() {
-                let s: String = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        TemplatePart::Literal(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                serde_json::json!({"constant_value": s})
-            } else {
-                serde_json::json!({"references": refs})
-            }
-        }
-        _ => {
-            // For complex expressions, extract any references
-            let mut refs = Vec::new();
-            collect_expr_refs(expr, &mut refs);
-            if refs.is_empty() {
-                serde_json::json!({})
-            } else {
-                serde_json::json!({"references": refs})
-            }
-        }
-    }
-}
-
-/// Recursively collect variable/resource references from an expression: every nested one,
-/// in template directives and `dynamic` blocks too.
-fn collect_expr_refs(expr: &crate::config::types::Expression, refs: &mut Vec<String>) {
-    expr.walk(&mut |e| {
-        if let crate::config::types::Expression::Reference(parts) = e {
-            refs.push(parts.join("."));
-        }
+                .collect(),
+        ),
+        // `dynamic` blocks: their references.
+        v => expr_to_config_json(&as_expr(v)),
     });
+    serde_json::Value::Array(bodies.collect())
+}
+
+/// An expression as plan JSON's `configuration` writes it (OpenTofu's `marshalExpression`):
+/// its references (see [`config_references`]); else, with no function calls, its value; else
+/// `{}`.
+fn expr_to_config_json(expr: &crate::config::types::Expression) -> serde_json::Value {
+    let mut refs = Vec::new();
+    config_references(expr, &mut Vec::new(), &mut refs);
+    if !refs.is_empty() {
+        return serde_json::json!({ "references": refs });
+    }
+    let constant = crate::hcl::parser::check_constant(expr).ok().and_then(|_| {
+        super::eval::eval_expression(expr, &EvalContext::plan_only(HashMap::new())).ok()
+    });
+    match constant {
+        Some(v) => serde_json::json!({ "constant_value": v }),
+        None => serde_json::json!({}),
+    }
+}
+
+/// The references of `expr` in source order, as OpenTofu lists them in plan JSON: each
+/// reference, then the shorter traversals it is made of down to the object it names
+/// (`var.m.a.b`, `var.m.a`, `var.m`), then the resource or module call of a keyed instance
+/// or of an output (`null_resource.c[0]` adds `null_resource.c`, `module.c.o` adds
+/// `module.c`). Names `bound` by `for`, splats and `dynamic` are not references.
+fn config_references(
+    expr: &crate::config::types::Expression,
+    bound: &mut Vec<String>,
+    out: &mut Vec<String>,
+) {
+    use crate::config::types::{Expression, TemplatePart, Value};
+    fn value(v: &Value, bound: &mut Vec<String>, out: &mut Vec<String>) {
+        match v {
+            Value::Expr(e) => config_references(e, bound, out),
+            Value::List(items) => items.iter().for_each(|i| value(i, bound, out)),
+            Value::Map(entries) => {
+                for (k, v) in entries {
+                    // A key written as an expression (`(local.k) = 1`) is a template.
+                    if k.contains("${") || k.contains("%{") {
+                        if let Ok(e) = crate::hcl::parser::parse_template(k) {
+                            config_references(&e, bound, out);
+                        }
+                    }
+                    value(v, bound, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn template(parts: &[TemplatePart], bound: &mut Vec<String>, out: &mut Vec<String>) {
+        for p in parts {
+            match p {
+                TemplatePart::Literal(_) => {}
+                TemplatePart::Interpolation(e) => config_references(e, bound, out),
+                TemplatePart::If {
+                    condition,
+                    then_parts,
+                    else_parts,
+                } => {
+                    config_references(condition, bound, out);
+                    template(then_parts, bound, out);
+                    template(else_parts, bound, out);
+                }
+                TemplatePart::For {
+                    key_var,
+                    value_var,
+                    collection,
+                    body,
+                } => {
+                    config_references(collection, bound, out);
+                    let n = bound.len();
+                    bound.extend(key_var.iter().cloned().chain([value_var.clone()]));
+                    template(body, bound, out);
+                    bound.truncate(n);
+                }
+            }
+        }
+    }
+    let mut each = |e: &Expression, bound: &mut Vec<String>| config_references(e, bound, out);
+    match expr {
+        Expression::Literal(v) => value(v, bound, out),
+        Expression::Reference(parts) => reference_traversals(parts, bound, out),
+        Expression::FunctionCall { args, .. } => args.iter().for_each(|a| each(a, bound)),
+        Expression::Conditional {
+            condition,
+            true_val,
+            false_val,
+        } => [condition, true_val, false_val]
+            .into_iter()
+            .for_each(|e| each(e, bound)),
+        Expression::ForExpr {
+            collection,
+            key_var,
+            val_var,
+            key_expr,
+            value_expr,
+            condition,
+            ..
+        } => {
+            each(collection, bound);
+            let n = bound.len();
+            bound.extend(key_var.iter().cloned().chain([val_var.clone()]));
+            for e in [key_expr.as_ref(), Some(value_expr), condition.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                each(e, bound);
+            }
+            bound.truncate(n);
+        }
+        Expression::Template(parts) => template(parts, bound, out),
+        Expression::Index { collection, key } => {
+            each(collection, bound);
+            each(key, bound);
+        }
+        Expression::GetAttr { object, .. } => each(object, bound),
+        Expression::BinaryOp { left, right, .. } => {
+            each(left, bound);
+            each(right, bound);
+        }
+        Expression::UnaryOp { operand, .. } => each(operand, bound),
+        Expression::Splat { source, each: item } => {
+            each(source, bound);
+            bound.push(super::eval::SPLAT_ITEM.to_string());
+            each(item, bound);
+            bound.pop();
+        }
+        Expression::DynamicBlocks {
+            for_each,
+            iterator,
+            content,
+        } => {
+            each(for_each, bound);
+            bound.push(iterator.clone());
+            each(content, bound);
+            bound.pop();
+        }
+    }
+}
+
+/// [`config_references`] of one reference's parts (`["null_resource", "c", "[0]", "id"]`).
+fn reference_traversals(parts: &[String], bound: &mut Vec<String>, out: &mut Vec<String>) {
+    // A literal key (`[0]`, `["k"]`) continues the traversal; an expression or a splat ends it.
+    let literal = |p: &str| {
+        p.strip_prefix('[')
+            .and_then(|p| p.strip_suffix(']'))
+            .is_some_and(|k| {
+                k.parse::<u64>().is_ok()
+                    || (k.len() >= 2 && k.starts_with('"') && k.ends_with('"') && !k.contains("${"))
+            })
+    };
+    let index = |p: &str| p.starts_with('[');
+    let join = |ps: &[String]| {
+        let mut s = String::new();
+        for p in ps {
+            if !s.is_empty() && !index(p) {
+                s.push('.');
+            }
+            s.push_str(p);
+        }
+        s
+    };
+    if !bound.contains(&parts[0]) && parts.len() > 1 {
+        // The object named: the subject, and an address it adds after the traversals.
+        let named = match parts[0].as_str() {
+            "data" => 3,
+            _ => 2,
+        }
+        .min(parts.len());
+        let keyed = parts.get(named).is_some_and(|p| literal(p));
+        let mut subject = named + usize::from(keyed);
+        let mut extra = keyed.then(|| join(&parts[..named]));
+        if parts[0] == "module" {
+            // `module.c.o` / `module.c[0].o`: the output, then the call instance.
+            if parts.get(subject).is_some_and(|p| !index(p)) {
+                extra = Some(join(&parts[..subject]));
+                subject += 1;
+            }
+        }
+        let end = (subject..parts.len())
+            .find(|&i| index(&parts[i]) && !literal(&parts[i]))
+            .unwrap_or(parts.len());
+        for i in (subject + 1..=end).rev() {
+            out.push(join(&parts[..i]));
+        }
+        out.push(join(&parts[..subject.min(parts.len())]));
+        out.extend(extra);
+    }
+    // Index expressions, in order.
+    for i in crate::config::types::reference_indexes(parts).filter(|i| !literal(&format!("[{i}]")))
+    {
+        if let Ok(e) = crate::hcl::parser::parse_expression_str(i) {
+            config_references(&e, bound, out);
+        }
+    }
 }
 
 /// Build the full provider config object with all schema attributes.
