@@ -1222,6 +1222,7 @@ impl ResourceEngine {
                 &c.address,
             );
             new_row.provider_source = object.provider_source.clone();
+            new_row.index_key = to.key.as_ref().map(|k| k.stored());
             new_row.status = row.status.clone();
             new_row.attributes_json = serde_json::to_string(&object.state)?;
             new_row.private = object.private.clone();
