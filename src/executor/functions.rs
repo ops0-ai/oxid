@@ -104,9 +104,11 @@ fn big_whole(v: &Value, what: &str) -> Result<i128> {
         .to_dec()
         .filter(Dec::is_int)
         .ok_or_else(|| anyhow!("value must be a whole number"))?;
-    d.trunc()
-        .to_i128()
-        .ok_or_else(|| unsupported(format!("{what}: numbers past 128 bits are not supported")))
+    d.trunc().to_i128().ok_or_else(|| {
+        unsupported(format!(
+            "{what}: numbers of 128 bits or more are not supported"
+        ))
+    })
 }
 
 /// A number as gocty converts it to a Go `float64`: the nearest one.
@@ -2812,7 +2814,7 @@ pub(crate) fn implementation(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -
         "signum" => vint(whole(&a[0])?.signum()),
         "parseint" => {
             let text = self::text(&a[0])?;
-            let base = whole(&a[1])?;
+            let base = whole(&a[1]).map_err(|e| arg_error("base", e))?;
             if !(2..=62).contains(&base) {
                 bail!(
                     "Invalid value for \"base\" parameter: base must be a whole number between \
@@ -2984,7 +2986,10 @@ fn primitive(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -> Result<Value> 
         )?)?,
         "cidrnetmask" => json(cidrnetmask(s(0)?)?)?,
         "cidrsubnets" => {
-            let bits = a[1..].iter().map(whole).collect::<Result<Vec<_>>>()?;
+            let bits = a[1..]
+                .iter()
+                .map(|v| whole(v).map_err(|e| arg_error("newbits", e)))
+                .collect::<Result<Vec<_>>>()?;
             json(cidrsubnets(s(0)?, &bits)?)?
         }
         "cidrcontains" => json(cidrcontains(s(0)?, s(1)?)?)?,
@@ -3065,11 +3070,6 @@ fn to_type(v: &Value, want: &Type) -> Result<Value> {
             }
         }
         bad(match (&got, want) {
-            _ if v.has_marks() => format!(
-                "cannot convert this sensitive {} to {}",
-                got.friendly_name(),
-                want.friendly_name_for_constraint()
-            ),
             (Type::String, Type::Bool) => format!(
                 "cannot convert {} to bool; only the strings \"true\" or \"false\" are allowed",
                 match &val {
@@ -4227,7 +4227,11 @@ fn args_json(name: &str, a: &[Value]) -> Result<Vec<Json>> {
 /// A number in `v` that a JSON number does not hold exactly.
 fn inexact_number(v: &Value) -> Option<&Number> {
     match v.unmarked() {
-        Value::Number(n) => crate::cty::json::json_number(n).is_none().then_some(n),
+        // `-0` is a JSON number, but those implementations would print it as `0`.
+        Value::Number(n) => {
+            let neg_zero = n.is_negative() && n.as_i64() == Some(0);
+            (neg_zero || crate::cty::json::json_number(n).is_none()).then_some(n)
+        }
         Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
             items.iter().find_map(inexact_number)
         }

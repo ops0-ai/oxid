@@ -309,6 +309,15 @@ fn test_numbers_keep_their_precision_through_functions() {
         eval("tostring(pow(1.5, 1750))"),
         json!(big("14444527745742024", 309))
     );
+    // `format` and friends print from JSON, where `-0` would lose its sign (OpenTofu: "-0").
+    for src in [
+        r#"format("%v", jsondecode("-0"))"#,
+        r#"formatlist("%v", [jsondecode("-0")])"#,
+        r#"yamlencode(jsondecode("-0"))"#,
+    ] {
+        let e = eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap_err();
+        assert!(e.downcast_ref::<Unsupported>().is_some(), "{src}: {e:#}");
+    }
 }
 
 #[test]
