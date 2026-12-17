@@ -1019,3 +1019,56 @@ fn test_null_default_with_nullable_false_is_refused() {
         );
     }
 }
+
+// ─── Parser regressions ─────────────────────────────────────────────────────
+
+/// A conditional broken across lines inside an object `for` (key, value or `if`); hcl-edit
+/// before 0.10.1 rejected it. Values are `tofu console`'s.
+#[test]
+fn test_multiline_conditional_in_object_for_matches_tofu_console() {
+    let (_d, ws) = tree(&[(
+        "main.tf",
+        "locals {\n  a = { for k in [\"x\"] : k => true ? 1 :\n  2 }\n  b = { for k in [\"x\", \"y\"] : k == \"x\" ? \"p\" :\n    k => k == \"x\" ? 1 :\n    2 if k !=\n    \"z\" }\n  c = [for k in [\"x\"] : true ? 1 :\n  2]\n}\n",
+    )]);
+    let c = ctx(&ws.unwrap());
+    for (expr, want) in [
+        ("local.a", json!({"x": 1})),
+        ("local.b", json!({"p": 1, "y": 2})),
+        ("local.c", json!([1])),
+    ] {
+        assert_eq!(ev(&c, expr).unwrap(), want, "{expr}");
+    }
+}
+
+/// cloudposse/terraform-null-label 0.25.0, vendored unchanged; values are `tofu console`'s.
+#[test]
+fn test_cloudposse_label_matches_tofu_console() {
+    let ws = load_tree(Path::new("tests/fixtures/modules/eval/cloudposse-label")).unwrap();
+    let c = ctx(&ws);
+    let tags = |name: &str, attrs: &str| json!({"Attributes": attrs, "Name": name, "Namespace": "Eg", "Stage": "Prod", "Team": "core"});
+    for (expr, want) in [
+        ("module.label.id", json!("Eg-Prod-App-Blue-Xy")),
+        ("module.label.attributes", json!(["Blue", "Xy"])),
+        ("module.label.tags", tags("Eg-Prod-App-Blue-Xy", "Blue-Xy")),
+        ("module.label.descriptors", json!({"stack": "Prod/App"})),
+        (
+            "module.label.tags_as_list_of_maps",
+            json!([
+                {"key": "Attributes", "value": "Blue-Xy"},
+                {"key": "Name", "value": "Eg-Prod-App-Blue-Xy"},
+                {"key": "Namespace", "value": "Eg"},
+                {"key": "Stage", "value": "Prod"},
+                {"key": "Team", "value": "core"},
+            ]),
+        ),
+        ("module.child.id", json!("Eg-Prod-Db-Blue-Xy-Replica")),
+        ("module.child.id_full", json!("Eg-Prod-Db-Blue-Xy-Replica")),
+        (
+            "module.child.tags",
+            tags("Eg-Prod-Db-Blue-Xy-Replica", "Blue-Xy-Replica"),
+        ),
+    ] {
+        let got = ev(&c, expr).unwrap_or_else(|e| panic!("{expr}: {e:#}"));
+        assert_eq!(got, want, "{expr}");
+    }
+}
