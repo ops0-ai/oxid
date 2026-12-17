@@ -319,23 +319,45 @@ fn test_secrets_in_child_errors_are_hidden() {
 /// be determined until apply"; refused, not planned as unknown.
 #[test]
 fn test_unknown_module_expansion_is_refused() {
-    for arg in [
-        "count = a_b.r.n == \"\" ? 1 : 2",
-        "for_each = { k = a_b.r.n }",
-    ] {
-        let (_d, ws) = tree(&[
-            (
-                "main.tf",
-                &format!("resource \"a_b\" \"r\" {{}}\nmodule \"x\" {{\n  source = \"./m\"\n  {arg}\n}}\n"),
-            ),
-            ("m/main.tf", "output \"o\" { value = 1 }\n"),
-        ]);
-        let c = ctx(&ws.unwrap());
-        let e = err_of(ev(&c, "module.x"));
-        assert!(e.contains("cannot be determined until apply"), "{arg}: {e}");
-        let e = err_of(oxid::executor::eval::validate_locals(&c));
-        assert!(e.contains("cannot be determined until apply"), "{arg}: {e}");
-    }
+    // Evaluation leaves an unknown expansion unknown; the graph builder refuses it (or waits
+    // for the data sources it reads), as `tofu plan` refuses it.
+    let (_d, ws) = tree(&[
+        (
+            "main.tf",
+            "resource \"a_b\" \"r\" {}\nmodule \"x\" {\n  source = \"./m\"\n  count = a_b.r.n == \"\" ? 1 : 2\n}\n",
+        ),
+        ("m/main.tf", "output \"o\" { value = 1 }\n"),
+    ]);
+    let ws = ws.unwrap();
+    let c = ctx(&ws);
+    assert!(oxid::executor::unknown::is_unknown(
+        &ev(&c, "module.x").unwrap()
+    ));
+    oxid::executor::eval::validate_locals(&c).unwrap();
+    let vars = build_variable_defaults(&ws).unwrap();
+    let e = err_of(oxid::dag::resource_graph::build_resource_dag(
+        &ws,
+        &oxid::executor::engine::build_provider_map(&ws),
+        &vars,
+    ));
+    assert!(
+        e.contains("module.x: Invalid count or for_each argument"),
+        "{e}"
+    );
+    assert!(e.contains("cannot be determined until apply"), "{e}");
+
+    // Known keys with unknown values expand, as `tofu plan` plans them.
+    let (_d, ws) = tree(&[
+        (
+            "main.tf",
+            "resource \"a_b\" \"r\" {}\nmodule \"x\" {\n  source = \"./m\"\n  for_each = { k = a_b.r.n }\n}\n",
+        ),
+        ("m/main.tf", "output \"o\" { value = 1 }\n"),
+    ]);
+    assert_eq!(
+        ev(&ctx(&ws.unwrap()), "module.x").unwrap(),
+        json!({"k": {"o": 1}})
+    );
 }
 
 /// tofu fails on an undeclared name in an `error_message` even when the condition holds.

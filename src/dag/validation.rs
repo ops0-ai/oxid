@@ -60,10 +60,26 @@ pub fn print_validation_errors(errors: &[ValidationError]) {
 ///
 /// Terraform requires that when a resource has `count` or `for_each`, any reference to it
 /// must use an index (e.g. `aws_instance.main[0].id`) or splat (`aws_instance.main[*].id`).
-/// A bare reference like `aws_instance.main.id` is invalid.
+/// A bare reference like `aws_instance.main.id` is invalid. Every module of the tree is
+/// checked, each against its own resources.
 pub fn validate_count_references(workspace: &WorkspaceConfig) -> Vec<ValidationError> {
     let mut errors = Vec::new();
+    validate_module(workspace, "", &mut errors);
+    errors
+}
 
+/// [`validate_count_references`] for the module `workspace` at `prefix` (`""`, or
+/// `module.a.module.b.`), and the modules it calls.
+fn validate_module(workspace: &WorkspaceConfig, prefix: &str, errors: &mut Vec<ValidationError>) {
+    check_module(workspace, prefix, errors);
+    for m in &workspace.modules {
+        if let Some(child) = &m.child {
+            validate_module(child, &format!("{prefix}module.{}.", m.name), errors);
+        }
+    }
+}
+
+fn check_module(workspace: &WorkspaceConfig, prefix: &str, errors: &mut Vec<ValidationError>) {
     // Build set of multi-instance resources (those with count or for_each)
     let mut multi_instance: HashSet<String> = HashSet::new();
     for resource in &workspace.resources {
@@ -81,20 +97,14 @@ pub fn validate_count_references(workspace: &WorkspaceConfig) -> Vec<ValidationE
     }
 
     if multi_instance.is_empty() {
-        return errors;
+        return;
     }
 
     // Check resource attributes
     for resource in &workspace.resources {
-        let source_addr = format!("{}.{}", resource.resource_type, resource.name);
+        let source_addr = format!("{prefix}{}.{}", resource.resource_type, resource.name);
         for (attr_name, expr) in &resource.attributes {
-            check_expression(
-                expr,
-                &multi_instance,
-                &source_addr,
-                Some(attr_name),
-                &mut errors,
-            );
+            check_expression(expr, &multi_instance, &source_addr, Some(attr_name), errors);
         }
         if let Some(ref count_expr) = resource.count {
             check_expression(
@@ -102,7 +112,7 @@ pub fn validate_count_references(workspace: &WorkspaceConfig) -> Vec<ValidationE
                 &multi_instance,
                 &source_addr,
                 Some("count"),
-                &mut errors,
+                errors,
             );
         }
         if let Some(ref for_each_expr) = resource.for_each {
@@ -111,44 +121,41 @@ pub fn validate_count_references(workspace: &WorkspaceConfig) -> Vec<ValidationE
                 &multi_instance,
                 &source_addr,
                 Some("for_each"),
-                &mut errors,
+                errors,
             );
         }
     }
 
     // Check data source attributes
     for data_source in &workspace.data_sources {
-        let source_addr = format!("data.{}.{}", data_source.resource_type, data_source.name);
+        let source_addr = format!(
+            "{prefix}data.{}.{}",
+            data_source.resource_type, data_source.name
+        );
         for (attr_name, expr) in &data_source.attributes {
-            check_expression(
-                expr,
-                &multi_instance,
-                &source_addr,
-                Some(attr_name),
-                &mut errors,
-            );
+            check_expression(expr, &multi_instance, &source_addr, Some(attr_name), errors);
+        }
+    }
+
+    // Check the arguments of module calls
+    for m in &workspace.modules {
+        let source_addr = format!("{prefix}module.{}", m.name);
+        for (name, expr) in &m.variables {
+            check_expression(expr, &multi_instance, &source_addr, Some(name), errors);
         }
     }
 
     // Check output values
     for output in &workspace.outputs {
-        let source_addr = format!("output.{}", output.name);
-        check_expression(
-            &output.value,
-            &multi_instance,
-            &source_addr,
-            None,
-            &mut errors,
-        );
+        let source_addr = format!("{prefix}output.{}", output.name);
+        check_expression(&output.value, &multi_instance, &source_addr, None, errors);
     }
 
     // Check locals
     for (name, expr) in &workspace.locals {
-        let source_addr = format!("local.{}", name);
-        check_expression(expr, &multi_instance, &source_addr, None, &mut errors);
+        let source_addr = format!("{prefix}local.{}", name);
+        check_expression(expr, &multi_instance, &source_addr, None, errors);
     }
-
-    errors
 }
 
 fn check_expression(

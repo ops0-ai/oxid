@@ -1,9 +1,12 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use crate::config::types::{Expression, ResourceConfig, ResourceIndex, WorkspaceConfig};
+use crate::config::types::{Expression, ModuleRef, ResourceConfig, ResourceIndex, WorkspaceConfig};
 use crate::cty::{Type, Value};
 use crate::executor::engine::{EvalContext, EvalScope};
 use crate::executor::eval::{eval, mask_error};
@@ -12,8 +15,11 @@ use crate::executor::eval::{eval, mask_error};
 #[derive(Debug, Clone)]
 pub enum DagNode {
     Resource {
+        /// With the module instance path: `module.a[0].aws_vpc.main`.
         address: String,
         base_address: String,
+        /// The module instance path (`""` at the root, `module.a[0].module.b`).
+        module: String,
         resource_type: String,
         name: String,
         provider_source: String,
@@ -23,6 +29,7 @@ pub enum DagNode {
     DataSource {
         address: String,
         base_address: String,
+        module: String,
         resource_type: String,
         name: String,
         provider_source: String,
@@ -59,6 +66,14 @@ impl DagNode {
             DagNode::Output { .. } => None,
         }
     }
+
+    /// The module instance path (`""` at the root).
+    pub fn module(&self) -> &str {
+        match self {
+            DagNode::Resource { module, .. } | DagNode::DataSource { module, .. } => module,
+            DagNode::Output { module_path, .. } => module_path,
+        }
+    }
 }
 
 /// The type of dependency between nodes.
@@ -77,6 +92,56 @@ pub enum DependencyEdge {
 /// A resource-level dependency graph.
 pub type ResourceGraph = DiGraph<DagNode, DependencyEdge>;
 
+/// What a `count` or `for_each` that waits for data sources expands to (design 0002, 4.3).
+#[derive(Debug, Clone, Copy)]
+pub enum Expansion<'a> {
+    /// Plan and apply: the data source values known so far, by instance address (typed and
+    /// marked, as `resource_states` holds them; every instance of a data source or none). An
+    /// expansion that reads a data source not among them is returned in
+    /// [`BuiltGraph::pending`].
+    Data(&'a HashMap<String, Value>),
+    /// Every other caller: such an expansion takes the instances the stored rows (their
+    /// addresses) hold under its address.
+    State(&'a [String]),
+}
+
+/// A `count` or `for_each` not known yet because it reads data sources not read yet.
+#[derive(Debug, Clone)]
+pub struct PendingExpansion {
+    /// The resource, data source or module call: `data.x.y`, `module.a[0].aws_x.y`,
+    /// `module.a[0].module.b`.
+    pub address: String,
+    /// What it waits for: the data source instances it reads (`data.x.y[0]`), and the
+    /// addresses of expansions it reads that are pending too.
+    pub waits_for: Vec<String>,
+    /// The error to report when it is still unknown once they are read.
+    pub error: String,
+}
+
+/// The graph of a configuration tree (see [`build_graph`]).
+pub struct BuiltGraph {
+    pub graph: ResourceGraph,
+    /// Node by address.
+    pub nodes: HashMap<String, NodeIndex>,
+    /// Expansions still waiting for data sources (only with [`Expansion::Data`]). Nothing is
+    /// expanded below a pending module call, so the graph is incomplete: read the data
+    /// sources and build again, and never plan from it (its rows would look like orphans).
+    pub pending: Vec<PendingExpansion>,
+    /// The scope of each module instance expanded, by its address (`""` for the root). An
+    /// instance's `each.value` is as known when the graph was built.
+    pub scopes: HashMap<String, Arc<EvalScope>>,
+}
+
+impl BuiltGraph {
+    /// The graph, or the error of the first expansion still pending.
+    fn complete(self) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
+        if let Some(p) = self.pending.first() {
+            bail!("{}", p.error);
+        }
+        Ok((self.graph, self.nodes))
+    }
+}
+
 /// Build a resource-level dependency graph from a WorkspaceConfig.
 ///
 /// This replaces the module-level DAG with individual resource nodes,
@@ -87,7 +152,15 @@ pub fn build_resource_dag(
     provider_map: &HashMap<String, String>,
     var_values: &HashMap<String, Value>,
 ) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
-    build_dag(workspace, provider_map, var_values, false)
+    let none = HashMap::new();
+    build_graph(
+        workspace,
+        provider_map,
+        var_values,
+        Expansion::Data(&none),
+        false,
+    )?
+    .complete()
 }
 
 /// [`build_resource_dag`] for a destroy, which a sensitive `for_each` does not block.
@@ -96,273 +169,935 @@ pub fn build_destroy_dag(
     provider_map: &HashMap<String, String>,
     var_values: &HashMap<String, Value>,
 ) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
-    build_dag(workspace, provider_map, var_values, true)
+    let none = HashMap::new();
+    build_graph(
+        workspace,
+        provider_map,
+        var_values,
+        Expansion::Data(&none),
+        true,
+    )?
+    .complete()
 }
 
-fn build_dag(
+/// The graph of a configuration tree (design 0002, 4.3): every resource and data source
+/// instance of every module instance, module calls expanded by their `count` / `for_each`
+/// (evaluated in the caller), with edges through module inputs and outputs, `depends_on`
+/// of resources, outputs and module calls, and each node's provider configuration as the
+/// module tree passes and inherits them. `destroy`: a sensitive `for_each` is taken, and every
+/// reference to a multi-instance resource links every instance.
+pub fn build_graph(
     workspace: &WorkspaceConfig,
     provider_map: &HashMap<String, String>,
     var_values: &HashMap<String, Value>,
+    expansion: Expansion<'_>,
     destroy: bool,
-) -> Result<(ResourceGraph, HashMap<String, NodeIndex>)> {
-    let mut graph = DiGraph::new();
-    let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
-    // Maps base_address -> Vec<NodeIndex> for expanded resources
-    let mut base_to_indices: HashMap<String, Vec<NodeIndex>> = HashMap::new();
+) -> Result<BuiltGraph> {
+    let providers = ModuleProviders::new(workspace, provider_map)?;
     // Splats over resources without instances are known (empty), as in OpenTofu.
     let empty = statically_empty(workspace, var_values);
-    let eval_ctx = EvalContext::plan_only(var_values.clone()).with_scope(std::sync::Arc::new(
+    let states = dashmap::DashMap::new();
+    if let Expansion::Data(values) = expansion {
+        for (address, v) in values {
+            states.insert(address.clone(), v.clone());
+        }
+    }
+    let ctx = EvalContext::with_states(var_values.clone(), Arc::new(states)).with_scope(Arc::new(
         EvalScope::from_workspace(workspace).with_empty(&empty),
     ));
-
-    // Add all resources as nodes (expanding count/for_each)
-    for resource in &workspace.resources {
-        let base_address = format!("{}.{}", resource.resource_type, resource.name);
-        let provider_source = resolve_provider_source(resource, provider_map);
-
-        if let Some(count) =
-            evaluate_count(resource, &eval_ctx).map_err(|e| mask_error(e, &eval_ctx.secrets()))?
-        {
-            for i in 0..count {
-                let address = format!("{}[{}]", base_address, i);
-                let node = DagNode::Resource {
-                    address: address.clone(),
-                    base_address: base_address.clone(),
-                    resource_type: resource.resource_type.clone(),
-                    name: resource.name.clone(),
-                    provider_source: provider_source.clone(),
-                    config: resource.clone(),
-                    index: Some(ResourceIndex::Count(i)),
-                };
-                let idx = graph.add_node(node);
-                insert_node(&mut node_map, address, idx)?;
-                base_to_indices
-                    .entry(base_address.clone())
-                    .or_default()
-                    .push(idx);
-            }
-        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx, !destroy)
-            .map_err(|e| mask_error(e, &eval_ctx.secrets()))?
-        {
-            for (key, value) in keys {
-                let address = format!("{}[\"{}\"]", base_address, key);
-                let node = DagNode::Resource {
-                    address: address.clone(),
-                    base_address: base_address.clone(),
-                    resource_type: resource.resource_type.clone(),
-                    name: resource.name.clone(),
-                    provider_source: provider_source.clone(),
-                    config: resource.clone(),
-                    index: Some(ResourceIndex::ForEach(key, std::sync::Arc::new(value))),
-                };
-                let idx = graph.add_node(node);
-                insert_node(&mut node_map, address, idx)?;
-                base_to_indices
-                    .entry(base_address.clone())
-                    .or_default()
-                    .push(idx);
-            }
-        } else {
-            let node = DagNode::Resource {
-                address: base_address.clone(),
-                base_address: base_address.clone(),
-                resource_type: resource.resource_type.clone(),
-                name: resource.name.clone(),
-                provider_source: provider_source.clone(),
-                config: resource.clone(),
-                index: None,
-            };
-            let idx = graph.add_node(node);
-            insert_node(&mut node_map, base_address.clone(), idx)?;
-            base_to_indices
-                .entry(base_address.clone())
-                .or_default()
-                .push(idx);
-        }
-    }
-
-    // Add all data sources as nodes (expanding count/for_each)
-    for data_source in &workspace.data_sources {
-        let base_address = format!("data.{}.{}", data_source.resource_type, data_source.name);
-        let provider_source = resolve_provider_source(data_source, provider_map);
-        if data_source.count.is_some() || data_source.for_each.is_some() {
-            bail!(
-                "{}: count / for_each on data sources is not supported yet",
-                base_address
-            );
-        }
-
-        let node = DagNode::DataSource {
-            address: base_address.clone(),
-            base_address: base_address.clone(),
-            resource_type: data_source.resource_type.clone(),
-            name: data_source.name.clone(),
-            provider_source,
-            config: data_source.clone(),
-            index: None,
-        };
-        let idx = graph.add_node(node);
-        insert_node(&mut node_map, base_address.clone(), idx)?;
-        base_to_indices
-            .entry(base_address.clone())
-            .or_default()
-            .push(idx);
-    }
-
-    // Add output nodes
-    for output in &workspace.outputs {
-        let node = DagNode::Output {
-            name: output.name.clone(),
-            module_path: String::new(),
-        };
-        let idx = graph.add_node(node);
-        insert_node(&mut node_map, format!("output.{}", output.name), idx)?;
-    }
-
-    // `depends_on` must name declared resources or data sources (`count = 0` ones included)
-    let declared: std::collections::HashSet<String> = workspace
-        .resources
-        .iter()
-        .map(|r| format!("{}.{}", r.resource_type, r.name))
-        .chain(
-            workspace
-                .data_sources
-                .iter()
-                .map(|d| format!("data.{}.{}", d.resource_type, d.name)),
-        )
-        .collect();
-    let check_dep = |owner: &str, dep: &str| -> Result<()> {
-        // A resource or data source, or one instance of it with a literal key; nothing after.
-        let Some(address) = crate::config::address::Address::parse(dep)
-            .ok()
-            .filter(|a| a.module.is_empty())
-        else {
-            bail!(
-                "{owner}: depends_on entry `{dep}` must name a resource or data source, or one \
-                 instance of it with a literal key (no attributes)"
-            );
-        };
-        if !declared.contains(&address.base()) {
-            bail!(
-                "{}: depends_on refers to `{}`, which is not declared in the configuration",
-                owner,
-                dep
-            );
-        }
-        Ok(())
+    let mut b = Builder {
+        graph: DiGraph::new(),
+        node_map: HashMap::new(),
+        base_to_indices: HashMap::new(),
+        insts: Vec::new(),
+        waiting: Vec::new(),
+        waiting_at: HashSet::new(),
+        provider_map,
+        providers,
+        empty,
+        expansion,
+        destroy,
+        memo: RefCell::default(),
+        visiting: RefCell::default(),
     };
-
-    // Add explicit and implicit dependencies
-    for resource in workspace
-        .resources
-        .iter()
-        .chain(workspace.data_sources.iter())
-    {
-        let is_data = workspace
-            .data_sources
-            .iter()
-            .any(|d| d.resource_type == resource.resource_type && d.name == resource.name);
-        let base_address = if is_data {
-            format!("data.{}.{}", resource.resource_type, resource.name)
-        } else {
-            format!("{}.{}", resource.resource_type, resource.name)
-        };
-
-        // Get all node indices for this resource (may be multiple if count/for_each expanded)
-        let to_indices: Vec<NodeIndex> = base_to_indices
-            .get(&base_address)
-            .cloned()
-            .unwrap_or_default();
-
-        if to_indices.is_empty() {
-            continue;
-        }
-
-        // Explicit depends_on
-        for dep in &resource.depends_on {
-            check_dep(&base_address, dep)?;
-            let from_indices = resolve_dep_indices(dep, &node_map, &base_to_indices);
-            for &from_idx in &from_indices {
-                for &to_idx in &to_indices {
-                    if from_idx != to_idx {
-                        graph.add_edge(from_idx, to_idx, DependencyEdge::Explicit);
-                    }
-                }
-            }
-        }
-
-        // Implicit dependencies from expressions (including through locals)
-        let mut refs = extract_references_from_attributes(&resource.attributes);
-        for expr in resource.count.iter().chain(resource.for_each.iter()) {
-            refs.extend(extract_references_from_expression(expr));
-        }
-        let mut refs = resolve_through_locals(refs, &workspace.locals);
-        refs.sort_unstable();
-        refs.dedup();
-        for ref_address in &refs {
-            for &to_idx in &to_indices {
-                let at = graph[to_idx].index().cloned();
-                // A reference to its own resource links every instance (a cycle, as for
-                // destroy), never one sibling.
-                let own = ref_address.split('[').next() == Some(base_address.as_str());
-                let from_indices = resolve_ref_indices(
-                    ref_address,
-                    at.as_ref(),
-                    !destroy && !own,
-                    &node_map,
-                    &base_to_indices,
-                );
-                for from_idx in from_indices {
-                    if from_idx != to_idx {
-                        graph.add_edge(from_idx, to_idx, DependencyEdge::Implicit);
-                    }
-                }
-            }
-        }
-    }
-
-    // Add output dependencies
-    for output in &workspace.outputs {
-        let output_address = format!("output.{}", output.name);
-        if let Some(&to_idx) = node_map.get(&output_address) {
-            for dep in &output.depends_on {
-                check_dep(&output_address, dep)?;
-                let from_indices = resolve_dep_indices(dep, &node_map, &base_to_indices);
-                for &from_idx in &from_indices {
-                    graph.add_edge(from_idx, to_idx, DependencyEdge::Explicit);
-                }
-            }
-
-            // Preconditions are checked with the value, so what they reference comes first.
-            let refs = resolve_through_locals(
-                std::iter::once(&output.value)
-                    .chain(
-                        output
-                            .preconditions
-                            .iter()
-                            .flat_map(|p| [&p.condition, &p.error_message]),
-                    )
-                    .flat_map(extract_references_from_expression)
-                    .collect(),
-                &workspace.locals,
-            );
-            for ref_address in &refs {
-                let from_indices =
-                    resolve_ref_indices(ref_address, None, !destroy, &node_map, &base_to_indices);
-                for from_idx in from_indices {
-                    graph.add_edge(from_idx, to_idx, DependencyEdge::Implicit);
-                }
-            }
-        }
-    }
+    b.expand(workspace, ctx, None, None)?;
+    let pending = b.settle()?;
+    b.add_edges(workspace)?;
 
     // Verify no cycles
-    if petgraph::algo::is_cyclic_directed(&graph) {
+    if petgraph::algo::is_cyclic_directed(&b.graph) {
         bail!("Circular dependency detected in resource graph");
     }
-    propagate_create_before_destroy(&mut graph);
+    propagate_create_before_destroy(&mut b.graph);
+    let scopes = b
+        .insts
+        .iter()
+        .map(|i| (i.ctx.scope.module.clone(), i.ctx.scope.clone()))
+        .collect();
+    Ok(BuiltGraph {
+        graph: b.graph,
+        nodes: b.node_map,
+        pending,
+        scopes,
+    })
+}
 
-    Ok((graph, node_map))
+/// One module instance as the builder expanded it.
+struct Inst<'w> {
+    ws: &'w WorkspaceConfig,
+    /// Its context, at module level.
+    ctx: EvalContext,
+    /// The calling instance and the call (`None` at the root).
+    parent: Option<(usize, &'w ModuleRef)>,
+    /// Its instance key in the call.
+    key: Option<ResourceIndex>,
+    /// The instances of each call it makes, as expanded.
+    calls: HashMap<&'w str, Vec<(Option<ResourceIndex>, usize)>>,
+    /// Its own resource and data source nodes.
+    nodes: Vec<NodeIndex>,
+}
+
+/// What an expansion not known yet belongs to.
+enum Expanding<'w> {
+    Resource(&'w ResourceConfig, bool),
+    Call(&'w ModuleRef),
+}
+
+/// An expansion not known yet: of `what` in the instance `inst`, at `address`.
+struct Waiting<'w> {
+    inst: usize,
+    what: Expanding<'w>,
+    address: String,
+    error: String,
+}
+
+/// What references reach: nodes, and expansions still pending (by address).
+#[derive(Default, Clone)]
+struct Found {
+    nodes: Vec<NodeIndex>,
+    pending: Vec<String>,
+}
+
+impl Found {
+    fn extend(&mut self, other: &Found) {
+        self.nodes.extend_from_slice(&other.nodes);
+        self.pending.extend_from_slice(&other.pending);
+    }
+}
+
+struct Builder<'w> {
+    graph: ResourceGraph,
+    node_map: HashMap<String, NodeIndex>,
+    /// Absolute base address (`module.a[0].aws_x.y`) to its instances' nodes.
+    base_to_indices: HashMap<String, Vec<NodeIndex>>,
+    insts: Vec<Inst<'w>>,
+    waiting: Vec<Waiting<'w>>,
+    /// The addresses of `waiting`'s and settled pending expansions.
+    waiting_at: HashSet<String>,
+    provider_map: &'w HashMap<String, String>,
+    providers: ModuleProviders,
+    /// The root's `count` / `for_each` resources known to have no instances.
+    empty: HashSet<String>,
+    expansion: Expansion<'w>,
+    destroy: bool,
+    /// What a module variable (`(inst, "var.x")`) or output (`(inst, "output.o")`) reaches.
+    memo: RefCell<HashMap<(usize, String), Found>>,
+    /// The module variables and outputs being resolved: one reached again is a cycle, which
+    /// evaluation reports, so it is cut here.
+    visiting: RefCell<HashSet<(usize, String)>>,
+}
+
+/// `address` in the module instance `module`.
+fn absolute<'a>(module: &str, address: &'a str) -> Cow<'a, str> {
+    match module {
+        "" => Cow::Borrowed(address),
+        m => Cow::Owned(format!("{m}.{address}")),
+    }
+}
+
+/// An instance key's text in an address: `[0]`, `["k"]`.
+fn key_text(key: &ResourceIndex) -> String {
+    match key {
+        ResourceIndex::Count(i) => format!("[{i}]"),
+        ResourceIndex::ForEach(k, _) => format!("[\"{k}\"]"),
+    }
+}
+
+impl<'w> Builder<'w> {
+    /// Expand the module instance of `ws` whose context is `ctx`, and the calls it makes.
+    fn expand(
+        &mut self,
+        ws: &'w WorkspaceConfig,
+        ctx: EvalContext,
+        parent: Option<(usize, &'w ModuleRef)>,
+        key: Option<ResourceIndex>,
+    ) -> Result<usize> {
+        let id = self.insts.len();
+        self.insts.push(Inst {
+            ws,
+            ctx,
+            parent,
+            key,
+            calls: HashMap::new(),
+            nodes: Vec::new(),
+        });
+        for r in &ws.resources {
+            self.expand_resource(id, r, false)?;
+        }
+        for d in &ws.data_sources {
+            self.expand_resource(id, d, true)?;
+        }
+        for m in &ws.modules {
+            self.expand_call(id, m)?;
+        }
+        Ok(id)
+    }
+
+    fn expand_resource(&mut self, id: usize, r: &'w ResourceConfig, is_data: bool) -> Result<()> {
+        let rel = relative_base(r, is_data);
+        let address = absolute(&self.insts[id].ctx.scope.module, &rel).into_owned();
+        let keys = instance_keys(
+            &address,
+            r.count.as_ref(),
+            r.for_each.as_ref(),
+            &self.insts[id].ctx,
+            !self.destroy,
+        )?;
+        match keys {
+            Ok(keys) => self.add_nodes(id, r, is_data, keys),
+            Err(error) => {
+                self.wait(id, Expanding::Resource(r, is_data), address, error);
+                Ok(())
+            }
+        }
+    }
+
+    fn add_nodes(
+        &mut self,
+        id: usize,
+        r: &'w ResourceConfig,
+        is_data: bool,
+        keys: Vec<Option<ResourceIndex>>,
+    ) -> Result<()> {
+        let module = self.insts[id].ctx.scope.module.clone();
+        let base_address = absolute(&module, &relative_base(r, is_data)).into_owned();
+        let provider_source = match module.as_str() {
+            "" => resolve_provider_source(r, self.provider_map),
+            _ => self
+                .providers
+                .resolve(&config_path(&module), r)
+                .with_context(|| base_address.clone())?,
+        };
+        for index in keys {
+            let address = match &index {
+                Some(k) => format!("{base_address}{}", key_text(k)),
+                None => base_address.clone(),
+            };
+            let (base_address, module, provider_source) = (
+                base_address.clone(),
+                module.clone(),
+                provider_source.clone(),
+            );
+            let (resource_type, name, config) =
+                (r.resource_type.clone(), r.name.clone(), r.clone());
+            let node = match is_data {
+                false => DagNode::Resource {
+                    address: address.clone(),
+                    base_address,
+                    module,
+                    resource_type,
+                    name,
+                    provider_source,
+                    config,
+                    index,
+                },
+                true => DagNode::DataSource {
+                    address: address.clone(),
+                    base_address,
+                    module,
+                    resource_type,
+                    name,
+                    provider_source,
+                    config,
+                    index,
+                },
+            };
+            let idx = self.graph.add_node(node);
+            insert_node(&mut self.node_map, address, idx)?;
+            self.base_to_indices
+                .entry(self.graph[idx].base_address().to_string())
+                .or_default()
+                .push(idx);
+            self.insts[id].nodes.push(idx);
+        }
+        Ok(())
+    }
+
+    fn expand_call(&mut self, id: usize, m: &'w ModuleRef) -> Result<()> {
+        let Some(child) = m.child.as_deref() else {
+            // The tree was not loaded (`parse_directory`): nothing to expand.
+            return Ok(());
+        };
+        let address = absolute(
+            &self.insts[id].ctx.scope.module,
+            &format!("module.{}", m.name),
+        )
+        .into_owned();
+        let keys = instance_keys(
+            &address,
+            m.count.as_ref(),
+            m.for_each.as_ref(),
+            &self.insts[id].ctx,
+            !self.destroy,
+        )?;
+        match keys {
+            Ok(keys) => self.add_instances(id, m, child, keys),
+            Err(_) => {
+                // OpenTofu's message for a module call.
+                let error = format!("{address}: {UNKNOWN_EXPANSION}");
+                self.wait(id, Expanding::Call(m), address, error);
+                Ok(())
+            }
+        }
+    }
+
+    fn add_instances(
+        &mut self,
+        id: usize,
+        m: &'w ModuleRef,
+        child: &'w WorkspaceConfig,
+        keys: Vec<Option<ResourceIndex>>,
+    ) -> Result<()> {
+        for key in keys {
+            let Some(ctx) = self.insts[id].ctx.module_instance(&m.name, key.as_ref()) else {
+                continue;
+            };
+            let cid = self.expand(child, ctx, Some((id, m)), key.clone())?;
+            self.insts[id]
+                .calls
+                .entry(m.name.as_str())
+                .or_default()
+                .push((key, cid));
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, inst: usize, what: Expanding<'w>, address: String, error: String) {
+        self.waiting_at.insert(address.clone());
+        self.waiting.push(Waiting {
+            inst,
+            what,
+            address,
+            error,
+        });
+    }
+
+    /// Settle the expansions not known: one that reads no data source not read yet fails;
+    /// with [`Expansion::State`] the others expand to the instances state holds; with
+    /// [`Expansion::Data`] they are returned.
+    fn settle(&mut self) -> Result<Vec<PendingExpansion>> {
+        self.retry_with_instances()?;
+        let mut pending = Vec::new();
+        let mut next = 0;
+        while next < self.waiting.len() {
+            let (inst, address, error) = {
+                let w = &self.waiting[next];
+                (w.inst, w.address.clone(), w.error.clone())
+            };
+            let (count, for_each) = match self.waiting[next].what {
+                Expanding::Resource(r, _) => (r.count.as_ref(), r.for_each.as_ref()),
+                Expanding::Call(m) => (m.count.as_ref(), m.for_each.as_ref()),
+            };
+            let exprs: Vec<&Expression> = count.into_iter().chain(for_each).collect();
+            let found = self.reached(inst, exprs.into_iter(), None);
+            let mut waits_for: Vec<String> = found
+                .nodes
+                .iter()
+                .filter(|&&i| matches!(self.graph[i], DagNode::DataSource { .. }))
+                .map(|&i| self.graph[i].address().to_string())
+                .filter(|a| match self.expansion {
+                    Expansion::Data(known) => !known.contains_key(a),
+                    Expansion::State(_) => true,
+                })
+                .chain(found.pending.into_iter().filter(|p| *p != address))
+                .collect();
+            waits_for.sort();
+            waits_for.dedup();
+            if waits_for.is_empty() {
+                bail!("{error}");
+            }
+            match self.expansion {
+                Expansion::Data(_) => pending.push(PendingExpansion {
+                    address,
+                    waits_for,
+                    error,
+                }),
+                Expansion::State(rows) => {
+                    let module = self.insts[inst].ctx.scope.module.clone();
+                    match self.waiting[next].what {
+                        Expanding::Resource(r, is_data) => {
+                            let keys = stored_keys(rows, &address, None, count.is_some());
+                            self.add_nodes(inst, r, is_data, keys)?;
+                        }
+                        Expanding::Call(m) => {
+                            let keys = stored_keys(rows, &module, Some(&m.name), count.is_some());
+                            if let Some(child) = m.child.as_deref() {
+                                self.add_instances(inst, m, child, keys)?;
+                            }
+                        }
+                    }
+                }
+            }
+            next += 1;
+        }
+        Ok(pending)
+    }
+
+    /// Evaluate the expansions not known again, now that the instances of everything else
+    /// are: `for_each = data.x.y` over a data source with `for_each` has the data source's
+    /// keys (its values unknown), as OpenTofu expands it. Until nothing more expands.
+    fn retry_with_instances(&mut self) -> Result<()> {
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let (id, address) = (self.waiting[i].inst, self.waiting[i].address.clone());
+                let (count, for_each) = match self.waiting[i].what {
+                    Expanding::Resource(r, _) => (r.count.as_ref(), r.for_each.as_ref()),
+                    Expanding::Call(m) => (m.count.as_ref(), m.for_each.as_ref()),
+                };
+                let ctx = self.insts[id].ctx.clone().with_scope(self.known_scope(id));
+                let Ok(keys) = instance_keys(&address, count, for_each, &ctx, !self.destroy)?
+                else {
+                    i += 1;
+                    continue;
+                };
+                let w = self.waiting.remove(i);
+                self.waiting_at.remove(&w.address);
+                match w.what {
+                    Expanding::Resource(r, is_data) => self.add_nodes(id, r, is_data, keys)?,
+                    Expanding::Call(m) => {
+                        if let Some(child) = m.child.as_deref() {
+                            self.add_instances(id, m, child, keys)?;
+                        }
+                    }
+                }
+                progressed = true;
+            }
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The scope of the instance `id` knowing the instances of its `count` / `for_each`
+    /// resources and data sources expanded so far (see [`EvalScope::instances`]).
+    fn known_scope(&self, id: usize) -> Arc<EvalScope> {
+        let inst = &self.insts[id];
+        let mut scope = match inst.parent {
+            None => EvalScope::from_workspace(inst.ws).with_empty(&self.empty),
+            Some((caller, _)) => EvalScope::instance(
+                inst.ctx.scope.config.clone(),
+                self.known_scope(caller),
+                inst.key.clone(),
+            ),
+        };
+        let all = (inst.ws.resources.iter().map(|r| (r, false)))
+            .chain(inst.ws.data_sources.iter().map(|d| (d, true)));
+        for (r, is_data) in all.filter(|(r, _)| r.count.is_some() || r.for_each.is_some()) {
+            let rel = relative_base(r, is_data);
+            let abs = absolute(&scope.module, &rel).into_owned();
+            if self.waiting_at.contains(&abs) {
+                continue;
+            }
+            let mut keys: Vec<ResourceIndex> = (self.base_to_indices.get(&abs).into_iter())
+                .flatten()
+                .filter_map(|&i| self.graph[i].index().cloned())
+                .collect();
+            keys.sort_by(|a, b| match (a, b) {
+                (ResourceIndex::Count(x), ResourceIndex::Count(y)) => x.cmp(y),
+                (x, y) => index_json(x).to_string().cmp(&index_json(y).to_string()),
+            });
+            let keys = keys.iter().map(index_json).collect();
+            scope.instances.insert(rel, (r.count.is_some(), keys));
+        }
+        Arc::new(scope)
+    }
+
+    // ─── Edges ──────────────────────────────────────────────────────────────
+
+    fn add_edges(&mut self, workspace: &WorkspaceConfig) -> Result<()> {
+        for id in 0..self.insts.len() {
+            let ws = self.insts[id].ws;
+            let module = self.insts[id].ctx.scope.module.clone();
+            // Checked here, as nothing else may read them: the `depends_on` of the calls this
+            // instance makes and of its outputs (a child's, read through `module.x.o`).
+            for m in &ws.modules {
+                let owner = absolute(&module, &format!("module.{}", m.name)).into_owned();
+                for dep in &m.depends_on {
+                    self.dep_nodes(id, &owner, dep)?;
+                }
+            }
+            for o in ws.outputs.iter().filter(|_| id > 0) {
+                let owner = absolute(&module, &format!("output.{}", o.name)).into_owned();
+                for dep in &o.depends_on {
+                    self.dep_nodes(id, &owner, dep)?;
+                }
+            }
+            let (call_deps, call_refs) = self.call_deps(id)?;
+            for (r, is_data) in (ws.resources.iter().map(|r| (r, false)))
+                .chain(ws.data_sources.iter().map(|d| (d, true)))
+            {
+                let rel = relative_base(r, is_data);
+                let base_address = absolute(&module, &rel).into_owned();
+                let Some(to_indices) = self.base_to_indices.get(&base_address).cloned() else {
+                    continue;
+                };
+                let mut explicit = call_deps.clone();
+                for dep in &r.depends_on {
+                    explicit.extend(self.dep_nodes(id, &base_address, dep)?);
+                }
+                for &from in &explicit {
+                    for &to in &to_indices {
+                        if from != to {
+                            self.graph.add_edge(from, to, DependencyEdge::Explicit);
+                        }
+                    }
+                }
+                for &from in &call_refs {
+                    for &to in &to_indices {
+                        self.graph.add_edge(from, to, DependencyEdge::Implicit);
+                    }
+                }
+
+                // Implicit dependencies from expressions (including through locals)
+                let mut refs = extract_references_from_attributes(&r.attributes);
+                for expr in r.count.iter().chain(r.for_each.iter()) {
+                    refs.extend(extract_references_from_expression(expr));
+                }
+                let mut refs = resolve_through_locals(refs, &ws.locals);
+                refs.sort_unstable();
+                refs.dedup();
+                for &to in &to_indices {
+                    let at = self.graph[to].index().cloned();
+                    let mut found = Found::default();
+                    for reference in &refs {
+                        // A reference to its own resource links every instance (a cycle, as
+                        // for destroy), never one sibling.
+                        let own = reference.split('[').next() == Some(rel.as_str());
+                        let exact = !self.destroy && !own;
+                        self.reference(id, reference, at.as_ref(), exact, &mut found);
+                    }
+                    for from in found.nodes {
+                        if from != to {
+                            self.graph.add_edge(from, to, DependencyEdge::Implicit);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Root outputs
+        for output in &workspace.outputs {
+            let output_address = format!("output.{}", output.name);
+            let to = self.graph.add_node(DagNode::Output {
+                name: output.name.clone(),
+                module_path: String::new(),
+            });
+            insert_node(&mut self.node_map, output_address.clone(), to)?;
+            for dep in &output.depends_on {
+                for from in self.dep_nodes(0, &output_address, dep)? {
+                    self.graph.add_edge(from, to, DependencyEdge::Explicit);
+                }
+            }
+            // Preconditions are checked with the value, so what they reference comes first.
+            let found = self.reached(0, output_expressions(output), None);
+            for from in found.nodes {
+                self.graph.add_edge(from, to, DependencyEdge::Implicit);
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes and pending expansions the expressions `exprs` of the instance `id` reach,
+    /// for its instance `at`.
+    fn reached<'e>(
+        &self,
+        id: usize,
+        exprs: impl Iterator<Item = &'e Expression>,
+        at: Option<&ResourceIndex>,
+    ) -> Found {
+        let refs = exprs.flat_map(extract_references_from_expression).collect();
+        let mut refs = resolve_through_locals(refs, &self.insts[id].ws.locals);
+        refs.sort_unstable();
+        refs.dedup();
+        let mut found = Found::default();
+        for r in &refs {
+            self.reference(id, r, at, !self.destroy, &mut found);
+        }
+        found
+    }
+
+    /// What the reference `r` (as [`collect_references`] gives it, locals expanded) of the
+    /// instance `id` reaches, for its instance `at`. With `exact`, an index known before
+    /// planning links only the instance it names (see [`resolve_ref_indices`]).
+    fn reference(
+        &self,
+        id: usize,
+        r: &str,
+        at: Option<&ResourceIndex>,
+        exact: bool,
+        found: &mut Found,
+    ) {
+        let inst = &self.insts[id];
+        if let Some(name) = r.strip_prefix("var.") {
+            // A child's variable: what the call's argument reads in the caller, for this
+            // instance's `count.index` / `each`.
+            let Some((caller, call)) = inst.parent else {
+                return;
+            };
+            let Some(arg) = call.variables.get(name) else {
+                return;
+            };
+            let key = inst.key.clone();
+            self.memoized(id, r, found, || {
+                self.reached(caller, std::iter::once(arg), key.as_ref())
+            });
+            return;
+        }
+        if let Some(rest) = r.strip_prefix(MODULE_REF) {
+            let mut parts = rest.splitn(3, '\0');
+            let (name, index, output) = (
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+            );
+            let Some(instances) = inst.calls.get(name) else {
+                let call = format!("module.{name}");
+                let call = absolute(&inst.ctx.scope.module, &call).into_owned();
+                if self.waiting_at.contains(&call) {
+                    found.pending.push(call);
+                }
+                return;
+            };
+            // `module.c[k].o` reads one instance when `k` is known before planning.
+            let key = match index {
+                "" => None,
+                i => static_key(&i[1..i.len() - 1], at).filter(|_| exact),
+            };
+            for (k, cid) in instances {
+                let selected = match (&key, k) {
+                    (None, _) => true,
+                    (Some(want), Some(k)) => index_json(k) == *want,
+                    (Some(_), None) => true,
+                };
+                if !selected {
+                    continue;
+                }
+                let child = self.insts[*cid].ws;
+                let outputs: Vec<&str> = match output {
+                    "" => child.outputs.iter().map(|o| o.name.as_str()).collect(),
+                    o => vec![o],
+                };
+                for o in outputs {
+                    let Some(out) = child.outputs.iter().find(|x| x.name == o) else {
+                        continue;
+                    };
+                    let slot = format!("output.{o}");
+                    self.memoized(*cid, &slot, found, || {
+                        let mut f = self.reached(*cid, output_expressions(out), None);
+                        for dep in &out.depends_on {
+                            // `depends_on` was checked with the child's other nodes.
+                            f.nodes
+                                .extend(self.dep_nodes(*cid, "", dep).unwrap_or_default());
+                        }
+                        f
+                    });
+                }
+            }
+            return;
+        }
+        let module = &inst.ctx.scope.module;
+        let nodes =
+            resolve_ref_indices(module, r, at, exact, &self.node_map, &self.base_to_indices);
+        if nodes.is_empty() {
+            let base = r.split('[').next().unwrap_or(r);
+            let base = absolute(module, base);
+            if self.waiting_at.contains(base.as_ref()) {
+                found.pending.push(base.into_owned());
+            }
+        }
+        found.nodes.extend(nodes);
+    }
+
+    /// `found` extended by what `make` gives for `(id, slot)`, computed once.
+    fn memoized(&self, id: usize, slot: &str, found: &mut Found, make: impl FnOnce() -> Found) {
+        let key = (id, slot.to_string());
+        if let Some(f) = self.memo.borrow().get(&key) {
+            found.extend(f);
+            return;
+        }
+        if !self.visiting.borrow_mut().insert(key.clone()) {
+            return;
+        }
+        let f = make();
+        self.visiting.borrow_mut().remove(&key);
+        found.extend(&f);
+        self.memo.borrow_mut().insert(key, f);
+    }
+
+    /// The nodes the `depends_on` entry `dep` of `owner` (empty: checked already) in the
+    /// instance `id` names: a resource or data source (or one instance of it), or a module
+    /// call, whose every node it names.
+    fn dep_nodes(&self, id: usize, owner: &str, dep: &str) -> Result<Vec<NodeIndex>> {
+        let inst = &self.insts[id];
+        if let Some(name) = dep.strip_prefix("module.").filter(|n| is_identifier(n)) {
+            if !owner.is_empty() && !inst.ws.modules.iter().any(|m| m.name == name) {
+                bail!(
+                    "{owner}: depends_on refers to `{dep}`, which is not declared in the \
+                     configuration"
+                );
+            }
+            let mut out = Vec::new();
+            let mut stack: Vec<usize> = inst
+                .calls
+                .get(name)
+                .map(|c| c.iter().map(|(_, i)| *i).collect())
+                .unwrap_or_default();
+            while let Some(c) = stack.pop() {
+                out.extend_from_slice(&self.insts[c].nodes);
+                stack.extend(self.insts[c].calls.values().flatten().map(|(_, i)| *i));
+            }
+            return Ok(out);
+        }
+        if !owner.is_empty() {
+            check_dep(inst.ws, owner, dep)?;
+        }
+        Ok(resolve_dep_indices(
+            &inst.ctx.scope.module,
+            dep,
+            &self.node_map,
+            &self.base_to_indices,
+        ))
+    }
+
+    /// The nodes every node of the instance `id` waits for through the calls that made it and
+    /// its callers: what their `depends_on` names, and (as OpenTofu's module expansion node)
+    /// what their `count` / `for_each` read.
+    fn call_deps(&self, id: usize) -> Result<(Vec<NodeIndex>, Vec<NodeIndex>)> {
+        let (mut explicit, mut implicit) = (Vec::new(), Vec::new());
+        let mut at = id;
+        while let Some((caller, call)) = self.insts[at].parent {
+            let module = &self.insts[caller].ctx.scope.module;
+            let owner = absolute(module, &format!("module.{}", call.name)).into_owned();
+            for dep in &call.depends_on {
+                explicit.extend(self.dep_nodes(caller, &owner, dep)?);
+            }
+            let expansion = call.count.iter().chain(&call.for_each);
+            implicit.extend(self.reached(caller, expansion, None).nodes);
+            at = caller;
+        }
+        for v in [&mut explicit, &mut implicit] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        Ok((explicit, implicit))
+    }
+}
+
+/// What a module call reference is written as among the references [`collect_references`]
+/// gives: `"\0module\0" name "\0" index "\0" output` (index `[k]` and output may be empty),
+/// so that an index holding dots or brackets is kept whole.
+const MODULE_REF: &str = "\0module\0";
+
+/// OpenTofu's refusal of a module call's `count` or `for_each` not known at plan.
+const UNKNOWN_EXPANSION: &str = "Invalid count or for_each argument: the value depends on \
+     resource attributes that cannot be determined until apply";
+
+fn output_expressions(
+    output: &crate::config::types::OutputConfig,
+) -> impl Iterator<Item = &Expression> {
+    std::iter::once(&output.value).chain(
+        output
+            .preconditions
+            .iter()
+            .flat_map(|p| [&p.condition, &p.error_message]),
+    )
+}
+
+/// `aws_vpc.main` or `data.aws_ami.x`.
+fn relative_base(r: &ResourceConfig, is_data: bool) -> String {
+    match is_data {
+        false => format!("{}.{}", r.resource_type, r.name),
+        true => format!("data.{}.{}", r.resource_type, r.name),
+    }
+}
+
+/// A module path without instance keys (`module.a.module.b` of `module.a[0].module.b["k"]`).
+fn config_path(module: &str) -> String {
+    match crate::config::address::ModuleInstance::parse(module) {
+        Ok(m) => {
+            m.0.iter()
+                .map(|(name, _)| format!("module.{name}"))
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+        Err(_) => module.to_string(),
+    }
+}
+
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn index_json(k: &ResourceIndex) -> serde_json::Value {
+    match k {
+        ResourceIndex::Count(i) => serde_json::Value::from(*i),
+        ResourceIndex::ForEach(k, _) => serde_json::Value::String(k.clone()),
+    }
+}
+
+/// `depends_on` must name a declared resource or data source (`count = 0` ones included), or
+/// one instance of it with a literal key; nothing after.
+fn check_dep(ws: &WorkspaceConfig, owner: &str, dep: &str) -> Result<()> {
+    let Some(address) = crate::config::address::Address::parse(dep)
+        .ok()
+        .filter(|a| a.module.is_empty())
+    else {
+        bail!(
+            "{owner}: depends_on entry `{dep}` must name a resource, data source or module \
+             call, or one instance of a resource or data source with a literal key (no \
+             attributes)"
+        );
+    };
+    let base = address.base();
+    let declared = ws
+        .resources
+        .iter()
+        .map(|r| relative_base(r, false))
+        .chain(ws.data_sources.iter().map(|d| relative_base(d, true)))
+        .any(|b| b == base);
+    if !declared {
+        bail!(
+            "{}: depends_on refers to `{}`, which is not declared in the configuration",
+            owner,
+            dep
+        );
+    }
+    Ok(())
+}
+
+/// The keys of a `count` / `for_each` (`None` for neither: one instance), or `Err` with the
+/// error to give when its value is not known yet. A sensitive `for_each` is refused with
+/// `refuse_sensitive`; evaluation errors fail, without the run's secrets.
+#[allow(clippy::type_complexity)] // the outer error fails; the inner one waits
+fn instance_keys(
+    addr: &str,
+    count: Option<&Expression>,
+    for_each: Option<&Expression>,
+    ctx: &EvalContext,
+    refuse_sensitive: bool,
+) -> Result<std::result::Result<Vec<Option<ResourceIndex>>, String>> {
+    let masked = |e: anyhow::Error| mask_error(e, &ctx.secrets());
+    if let Some(e) = count {
+        let val = eval(e, ctx)
+            .with_context(|| format!("{addr}: in `count`"))
+            .map_err(masked)?;
+        let (val, _) = val.unmark_deep();
+        if !val.is_wholly_known() {
+            return Ok(Err(format!(
+                "{addr}: `count` depends on values that are not known until apply"
+            )));
+        }
+        let n = count_value(addr, &val)?;
+        return Ok(Ok((0..n).map(|i| Some(ResourceIndex::Count(i))).collect()));
+    }
+    if let Some(e) = for_each {
+        let val = eval(e, ctx)
+            .with_context(|| format!("{addr}: in `for_each`"))
+            .map_err(masked)?;
+        // First: no other check shows the value, but an error must not be reported before it.
+        if refuse_sensitive {
+            refuse_sensitive_for_each(addr, &val)?;
+        }
+        if !for_each_keys_known(&val) {
+            return Ok(Err(format!(
+                "{addr}: `for_each` depends on values that are not known until apply"
+            )));
+        }
+        let keys = for_each_value(addr, val)?;
+        return Ok(Ok(keys
+            .into_iter()
+            .map(|(k, v)| Some(ResourceIndex::ForEach(k, Arc::new(v))))
+            .collect()));
+    }
+    Ok(Ok(vec![None]))
+}
+
+/// Whether the keys of a `for_each` value are known: a map or object is (its values need not
+/// be, as in OpenTofu), a set only when wholly known.
+pub fn for_each_keys_known(v: &Value) -> bool {
+    match v.unmarked() {
+        Value::Unknown(..) => false,
+        Value::Set(..) => v.is_wholly_known(),
+        _ => true,
+    }
+}
+
+/// The instance keys the stored rows `rows` hold for the resource or data source `address`
+/// (`call`: `None`), or for the call `call` of the module instance `address`: count keys when
+/// `is_count`, else for_each keys (whose `each.value` is unknown).
+fn stored_keys(
+    rows: &[String],
+    address: &str,
+    call: Option<&str>,
+    is_count: bool,
+) -> Vec<Option<ResourceIndex>> {
+    use crate::config::address::{Address, Key, ModuleInstance};
+    let caller = match call {
+        Some(_) => ModuleInstance::parse(address).unwrap_or_default(),
+        None => ModuleInstance::default(),
+    };
+    let mut keys: Vec<Key> = rows
+        .iter()
+        .filter_map(|row| Address::parse(row).ok())
+        .filter_map(|a| match call {
+            None => (Address {
+                key: None,
+                ..a.clone()
+            }
+            .to_string()
+                == address)
+                .then_some(a.key)
+                .flatten(),
+            Some(name) => {
+                let path = a.module_instance().0;
+                let step = path.get(caller.0.len())?;
+                (path.starts_with(&caller.0) && step.0 == name)
+                    .then(|| step.1.clone())
+                    .flatten()
+            }
+        })
+        .collect();
+    keys.sort_by(|a, b| match (a, b) {
+        (Key::Int(x), Key::Int(y)) => x.cmp(y),
+        (x, y) => x.stored().cmp(&y.stored()),
+    });
+    keys.dedup();
+    keys.into_iter()
+        .filter_map(|k| match (k, is_count) {
+            (Key::Int(i), true) => Some(Some(ResourceIndex::Count(i as usize))),
+            (Key::Str(s), false) => Some(Some(ResourceIndex::ForEach(
+                s,
+                Arc::new(Value::unknown(Type::Dynamic)),
+            ))),
+            _ => None,
+        })
+        .collect()
 }
 
 /// As Terraform does, every resource a `create_before_destroy` resource depends on,
@@ -391,34 +1126,38 @@ fn propagate_create_before_destroy(graph: &mut ResourceGraph) {
     }
 }
 
-/// Resolve a dependency address to node indices. Tries exact match first, then base_address.
+/// Resolve a dependency address (relative to the module instance `module`) to node indices.
+/// Tries exact match first, then base_address.
 fn resolve_dep_indices(
+    module: &str,
     dep: &str,
     node_map: &HashMap<String, NodeIndex>,
     base_to_indices: &HashMap<String, Vec<NodeIndex>>,
 ) -> Vec<NodeIndex> {
+    let abs = absolute(module, dep);
     // Exact match (e.g. "aws_vpc.main" or "aws_instance.main[0]")
-    if let Some(&idx) = node_map.get(dep) {
+    if let Some(&idx) = node_map.get(abs.as_ref()) {
         return vec![idx];
     }
     // Base address match (e.g. "aws_instance.main" resolves to all expanded instances)
-    if let Some(indices) = base_to_indices.get(dep) {
+    if let Some(indices) = base_to_indices.get(abs.as_ref()) {
         return indices.clone();
     }
     // An instance that is not configured (`x[0]` of a resource without `count`): wait for the
     // whole resource rather than for nothing.
     if let Some((base, _)) = dep.split_once('[') {
-        return resolve_dep_indices(base, node_map, base_to_indices);
+        return resolve_dep_indices(module, base, node_map, base_to_indices);
     }
     vec![]
 }
 
 /// The nodes an expression reference (`aws_vpc.main`, or `aws_instance.web[<index>]` as
-/// [`collect_references`] gives it) needs, for the instance `at` of the referring resource.
-/// With `exact`, an index known before planning (a literal, `count.index`, `each.key`,
-/// `each.value`) that names a configured instance links that instance only, as evaluation
-/// reads only it; any other index links every instance.
+/// [`collect_references`] gives it) of the module instance `module` needs, for the instance
+/// `at` of the referring resource. With `exact`, an index known before planning (a literal,
+/// `count.index`, `each.key`, `each.value`) that names a configured instance links that
+/// instance only, as evaluation reads only it; any other index links every instance.
 fn resolve_ref_indices(
+    module: &str,
     reference: &str,
     at: Option<&ResourceIndex>,
     exact: bool,
@@ -426,15 +1165,15 @@ fn resolve_ref_indices(
     base_to_indices: &HashMap<String, Vec<NodeIndex>>,
 ) -> Vec<NodeIndex> {
     let Some((base, index)) = reference.strip_suffix(']').and_then(|r| r.split_once('[')) else {
-        return resolve_dep_indices(reference, node_map, base_to_indices);
+        return resolve_dep_indices(module, reference, node_map, base_to_indices);
     };
     let instance = static_key(index, at)
         .filter(|_| exact)
         .and_then(|key| crate::executor::eval::instance_address(base, &key).ok())
-        .and_then(|address| node_map.get(&address));
+        .and_then(|address| node_map.get(absolute(module, &address).as_ref()));
     match instance {
         Some(&idx) => vec![idx],
-        None => resolve_dep_indices(base, node_map, base_to_indices),
+        None => resolve_dep_indices(module, base, node_map, base_to_indices),
     }
 }
 
@@ -473,46 +1212,30 @@ pub fn statically_empty(
     var_values: &HashMap<String, Value>,
 ) -> HashSet<String> {
     let mut empty = HashSet::new();
+    let all = (workspace.resources.iter().map(|r| (r, false)))
+        .chain(workspace.data_sources.iter().map(|d| (d, true)));
+    let multi: Vec<(String, &ResourceConfig)> = all
+        .filter(|(r, _)| r.count.is_some() || r.for_each.is_some())
+        .map(|(r, is_data)| (relative_base(r, is_data), r))
+        .collect();
     loop {
-        let ctx = EvalContext::plan_only(var_values.clone()).with_scope(std::sync::Arc::new(
+        let ctx = EvalContext::plan_only(var_values.clone()).with_scope(Arc::new(
             EvalScope::from_workspace(workspace).with_empty(&empty),
         ));
         let before = empty.len();
-        for r in &workspace.resources {
-            let base = format!("{}.{}", r.resource_type, r.name);
-            let is_empty = match (&r.count, &r.for_each) {
-                _ if empty.contains(&base) => continue,
-                (Some(_), _) => matches!(evaluate_count(r, &ctx), Ok(Some(0))),
-                (_, Some(_)) => {
-                    evaluate_for_each(r, &ctx, true).is_ok_and(|k| k.is_some_and(|k| k.is_empty()))
-                }
-                _ => false,
-            };
-            if is_empty {
-                empty.insert(base);
+        for (base, r) in &multi {
+            if empty.contains(base) {
+                continue;
+            }
+            let keys = instance_keys(base, r.count.as_ref(), r.for_each.as_ref(), &ctx, false);
+            if matches!(keys, Ok(Ok(k)) if k.is_empty()) {
+                empty.insert(base.clone());
             }
         }
         if empty.len() == before {
             return empty;
         }
     }
-}
-
-/// Evaluate the count expression and return the count, or None if no count is set.
-fn evaluate_count(resource: &ResourceConfig, ctx: &EvalContext) -> Result<Option<usize>> {
-    let Some(ref count_expr) = resource.count else {
-        return Ok(None);
-    };
-    let addr = format!("{}.{}", resource.resource_type, resource.name);
-    let val = eval(count_expr, ctx).with_context(|| format!("{}: in `count`", addr))?;
-    let (val, _) = val.unmark_deep();
-    if !val.is_wholly_known() {
-        bail!(
-            "{}: `count` depends on values that are not known until apply",
-            addr
-        );
-    }
-    count_value(&addr, &val).map(Some)
 }
 
 /// The number of instances a known, unmarked `count` value `val` of `addr` gives.
@@ -573,9 +1296,9 @@ pub fn refuse_sensitive_for_each(addr: &str, v: &Value) -> Result<()> {
 }
 
 /// Evaluate the for_each expression and return its keys and `each.value`s, or None if not
-/// set: a map or object's elements by key, or a set of strings' elements, each its own value.
-/// `refuse_sensitive`: a sensitive value is refused (see [`refuse_sensitive_for_each`]); a
-/// destroy takes it.
+/// set: a map or object's elements by key (their values may be unknown), or a set of strings'
+/// elements, each its own value. `refuse_sensitive`: a sensitive value is refused (see
+/// [`refuse_sensitive_for_each`]); a destroy takes it.
 pub fn evaluate_for_each(
     resource: &ResourceConfig,
     ctx: &EvalContext,
@@ -590,9 +1313,7 @@ pub fn evaluate_for_each(
     if refuse_sensitive {
         refuse_sensitive_for_each(&addr, &val)?;
     }
-    // shortcut: known keys with unknown values are refused too, as before T5 (design 0003,
-    // section 11) expands them.
-    if !val.is_wholly_known() {
+    if !for_each_keys_known(&val) {
         bail!(
             "{}: `for_each` depends on values that are not known until apply",
             addr
@@ -701,14 +1422,31 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
                 // Skip "var.", "each.", "count.", "path.", "terraform."; locals are
                 // returned as `local.NAME` and expanded by resolve_through_locals.
                 match first.as_str() {
-                    "var" | "each" | "count" | "path" | "terraform" | "self" => {}
+                    "each" | "count" | "path" | "terraform" | "self" => {}
+                    // A child's variable: resolved through its call's argument.
+                    "var" => refs.push(format!("var.{}", parts[1])),
                     "local" => refs.push(format!("local.{}", parts[1])),
                     "data" if parts.len() >= 3 => {
-                        refs.push(format!("data.{}.{}", parts[1], parts[2]));
+                        let base = format!("data.{}.{}", parts[1], parts[2]);
+                        match parts.get(3) {
+                            Some(i) if i.starts_with('[') && i != "[*]" => {
+                                refs.push(format!("{base}{i}"))
+                            }
+                            _ => refs.push(base),
+                        }
                     }
-                    "module" if parts.len() >= 2 => {
-                        // Module references are tracked but don't resolve to
-                        // individual resource addresses (modules are opaque).
+                    "module" => {
+                        // `module.c`, `module.c[k]`, `module.c.o`, `module.c[k].o`; a splat
+                        // reads every instance.
+                        let (index, output) = match parts.get(2) {
+                            Some(i) if i.starts_with('[') => {
+                                let i = if i == "[*]" { "" } else { i.as_str() };
+                                (i, parts.get(3).filter(|o| !o.starts_with('[')))
+                            }
+                            other => ("", other),
+                        };
+                        let output = output.map(String::as_str).unwrap_or_default();
+                        refs.push(format!("{MODULE_REF}{}\0{index}\0{output}", parts[1]));
                     }
                     _ => {
                         // resource_type.name, with its instance index if one follows
@@ -764,7 +1502,12 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
             let shadows = |v: &str| v == "count" || v == "each";
             if shadows(val_var) || key_var.as_deref().is_some_and(shadows) {
                 for r in &mut refs[start..] {
-                    if let Some(i) = r.find('[') {
+                    if let Some(rest) = r.strip_prefix(MODULE_REF) {
+                        let mut parts = rest.splitn(3, '\0');
+                        let (name, _, output) = (parts.next(), parts.next(), parts.next());
+                        let (name, output) = (name.unwrap_or_default(), output.unwrap_or_default());
+                        *r = format!("{MODULE_REF}{name}\0\0{output}");
+                    } else if let Some(i) = r.find('[') {
                         r.truncate(i);
                     }
                 }
@@ -848,7 +1591,6 @@ fn extract_refs_from_interpolation(s: &str, refs: &mut Vec<String>) {
     // Split on word boundaries to find resource-like references (type.name patterns).
     // We look for sequences of word chars separated by dots that look like resource addresses.
     let skip = [
-        "var",
         "each",
         "count",
         "path",
@@ -878,6 +1620,12 @@ fn extract_refs_from_interpolation(s: &str, refs: &mut Vec<String>) {
             match type_name {
                 t if skip.contains(&t) => {}
                 "local" => refs.push(format!("local.{}", name)),
+                "var" => refs.push(format!("var.{}", name)),
+                "module" => {
+                    let output = parts.get(2).map(|o| o.split('[').next().unwrap_or(o));
+                    let output = output.unwrap_or_default();
+                    refs.push(format!("{MODULE_REF}{name}\0\0{output}"));
+                }
                 "data" if parts.len() >= 3 => {
                     let data_name = parts[2].split('[').next().unwrap_or(parts[2]);
                     refs.push(format!("data.{}.{}", name, data_name));
@@ -935,6 +1683,243 @@ pub fn resolve_provider_source(
             .cloned()
             .unwrap_or_else(|| format!("hashicorp/{}", prefix))
     }
+}
+
+// ─── Providers in modules ───────────────────────────────────────────────────
+
+/// A provider source compared by registry address (`hashicorp/aws` and
+/// `registry.terraform.io/hashicorp/aws` are one provider).
+fn provider_fqn(source: &str) -> String {
+    let s = source.to_ascii_lowercase();
+    match s.matches('/').count() {
+        1 => format!("registry.terraform.io/{s}"),
+        _ => s,
+    }
+}
+
+/// `aws.west` as (`aws`, `Some("west")`).
+fn split_alias(name: &str) -> (&str, Option<&str>) {
+    match name.split_once('.') {
+        Some((n, a)) => (n, Some(a)),
+        None => (name, None),
+    }
+}
+
+/// The provider configurations each module of a configuration tree can use (design 0002,
+/// 4.3), as OpenTofu resolves them (`ProviderTransformer`, `validateProviderConfigs`): a
+/// module's own `provider` blocks, then what its call's `providers` passes, then for a
+/// default (unaliased) configuration the caller's of the same provider, up to the root. An
+/// aliased configuration is never inherited.
+pub struct ModuleProviders {
+    /// By module path without instance keys.
+    by_path: HashMap<String, ProviderTable>,
+}
+
+struct ProviderTable {
+    /// The caller's module path (`None` at the root).
+    parent: Option<String>,
+    /// Local name to source (`required_providers` and `provider` blocks).
+    local: HashMap<String, String>,
+    /// By provider and alias: the provider instance (see
+    /// [`crate::provider::manager::instance_source`]); one configured in a child is written
+    /// as tfstate writes it, `module.net.provider["hashicorp/aws"]` (plus `.alias`).
+    configs: HashMap<(String, Option<String>), String>,
+}
+
+impl ProviderTable {
+    fn source(&self, name: &str) -> String {
+        self.local
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("hashicorp/{name}"))
+    }
+}
+
+impl ModuleProviders {
+    /// The tables of every module of `root`, whose provider map is `provider_map`, checked as
+    /// OpenTofu checks them: a passed configuration must exist in the caller and be of the
+    /// child's provider, a child's non-empty `provider` block cannot also be passed, a
+    /// `configuration_aliases` entry must be configured or passed, and a call with `count`,
+    /// `for_each` or `depends_on` cannot reach a module with its own `provider` block.
+    pub fn new(root: &WorkspaceConfig, provider_map: &HashMap<String, String>) -> Result<Self> {
+        let mut configs = HashMap::new();
+        if let Some(tf) = &root.terraform_settings {
+            for (name, req) in &tf.required_providers {
+                let source = provider_map.get(name).unwrap_or(&req.source);
+                configs.insert((provider_fqn(source), None), source.clone());
+            }
+        }
+        let mut table = ProviderTable {
+            parent: None,
+            local: provider_map.clone(),
+            configs,
+        };
+        for p in &root.providers {
+            let source = table.source(&p.name);
+            let instance = crate::provider::manager::instance_source(&source, p.alias.as_deref());
+            table
+                .configs
+                .insert((provider_fqn(&source), p.alias.clone()), instance);
+        }
+        let mut by_path = HashMap::new();
+        by_path.insert(String::new(), table);
+        let mut out = Self { by_path };
+        out.add_children(root, "")?;
+        Ok(out)
+    }
+
+    fn add_children(&mut self, ws: &WorkspaceConfig, path: &str) -> Result<()> {
+        for m in &ws.modules {
+            let Some(child) = m.child.as_deref() else {
+                continue;
+            };
+            let child_path = absolute(path, &format!("module.{}", m.name)).into_owned();
+            let table = self.child_table(path, &child_path, m, child)?;
+            self.by_path.insert(child_path.clone(), table);
+            self.add_children(child, &child_path)?;
+        }
+        Ok(())
+    }
+
+    fn child_table(
+        &self,
+        caller: &str,
+        path: &str,
+        m: &ModuleRef,
+        child: &WorkspaceConfig,
+    ) -> Result<ProviderTable> {
+        let parent = &self.by_path[caller];
+        let caller_text = match caller {
+            "" => "the root module",
+            c => c,
+        };
+        if (m.count.is_some() || m.for_each.is_some() || !m.depends_on.is_empty())
+            && has_provider_blocks(child)
+        {
+            bail!(
+                "{path}: Module is incompatible with count, for_each and depends_on: the module \
+                 is a legacy module which contains its own local provider configurations, and \
+                 so calls to it may not use the count, for_each or depends_on arguments"
+            );
+        }
+        let mut table = ProviderTable {
+            parent: Some(caller.to_string()),
+            local: crate::executor::engine::build_provider_map(child),
+            configs: HashMap::new(),
+        };
+        for p in &child.providers {
+            let key = match &p.alias {
+                Some(a) => format!("{}.{a}", p.name),
+                None => p.name.clone(),
+            };
+            if m.providers.contains_key(&key) {
+                // An empty block stands for the configuration passed in.
+                if !p.config.is_empty() {
+                    bail!(
+                        "{path}: Cannot override provider configuration: the configuration of \
+                         {path} has its own local configuration for {key}, and so it cannot \
+                         accept an overridden configuration provided by {caller_text}"
+                    );
+                }
+                continue;
+            }
+            let source = table.source(&p.name);
+            let mut instance = format!("{path}.provider[\"{source}\"]");
+            if let Some(a) = &p.alias {
+                instance.push_str(&format!(".{a}"));
+            }
+            table
+                .configs
+                .insert((provider_fqn(&source), p.alias.clone()), instance);
+        }
+        let mut passed: Vec<(&String, &String)> = m.providers.iter().collect();
+        passed.sort();
+        for (in_child, in_parent) in passed {
+            let (cn, ca) = split_alias(in_child);
+            let (pn, pa) = split_alias(in_parent);
+            let (cf, pf) = (
+                provider_fqn(&table.source(cn)),
+                provider_fqn(&parent.source(pn)),
+            );
+            if cf != pf {
+                bail!(
+                    "{path}: Provider type mismatch: the local name \"{in_parent}\" in \
+                     {caller_text} represents provider \"{pf}\", but \"{in_child}\" in {path} \
+                     represents \"{cf}\""
+                );
+            }
+            let Some(instance) = parent.configs.get(&(pf.clone(), pa.map(String::from))) else {
+                let mut missing = format!("provider[\"{pf}\"]");
+                if let Some(a) = pa {
+                    missing.push_str(&format!(".{a}"));
+                }
+                bail!("{path}: missing provider {}", absolute(caller, &missing));
+            };
+            table
+                .configs
+                .insert((cf, ca.map(String::from)), instance.clone());
+        }
+        let required = child.terraform_settings.as_ref();
+        for (name, req) in required.iter().flat_map(|tf| &tf.required_providers) {
+            for alias in &req.configuration_aliases {
+                let a = split_alias(alias).1.unwrap_or(alias);
+                if !table
+                    .configs
+                    .contains_key(&(provider_fqn(&req.source), Some(a.to_string())))
+                {
+                    bail!(
+                        "{path}: Missing required provider configuration: the child module \
+                         requires an additional configuration for provider {}, with the local \
+                         name \"{name}.{a}\"; add an entry for {name}.{a} in the \"providers\" \
+                         meta-argument in the module block",
+                        req.source
+                    );
+                }
+            }
+        }
+        Ok(table)
+    }
+
+    /// The provider instance the resource or data source `r` of the module `module` (an
+    /// instance path or not) uses.
+    pub fn resolve(&self, module: &str, r: &ResourceConfig) -> Result<String> {
+        let path = config_path(module);
+        let Some(mut table) = self.by_path.get(&path) else {
+            bail!("{module}: not in the configuration");
+        };
+        let (name, alias) = match &r.provider_ref {
+            Some(p) => split_alias(p),
+            None => (provider_local_name(r), None),
+        };
+        let source = table.source(name);
+        let key = (provider_fqn(&source), alias.map(String::from));
+        loop {
+            if let Some(instance) = table.configs.get(&key) {
+                return Ok(instance.clone());
+            }
+            if let Some(a) = alias {
+                bail!(
+                    "Provider configuration not present: {name}.{a} is neither configured in \
+                     {path} nor passed to it in its call's `providers`"
+                );
+            }
+            match &table.parent {
+                Some(p) => table = &self.by_path[p],
+                // The root's implied default configuration.
+                None => return Ok(source),
+            }
+        }
+    }
+}
+
+/// Whether `ws` or a module it calls has a non-empty `provider` block.
+fn has_provider_blocks(ws: &WorkspaceConfig) -> bool {
+    ws.providers.iter().any(|p| !p.config.is_empty())
+        || ws
+            .modules
+            .iter()
+            .filter_map(|m| m.child.as_deref())
+            .any(has_provider_blocks)
 }
 
 /// Get a topological ordering of the graph (dependencies before dependents).

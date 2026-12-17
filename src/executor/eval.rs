@@ -37,8 +37,8 @@ pub fn is_uncatchable(e: &anyhow::Error) -> bool {
 }
 
 use crate::config::types::{
-    BinOp, Expression, OutputConfig, ResourceIndex, TemplatePart, UnaryOp, Value as Lit,
-    VariableConfig, WorkspaceConfig,
+    BinOp, Expression, OutputConfig, ResourceConfig, ResourceIndex, TemplatePart, UnaryOp,
+    Value as Lit, VariableConfig, WorkspaceConfig,
 };
 pub use crate::cty::number::number_string;
 use crate::cty::{convert, Marks, Number, Path, Step, Type, Value};
@@ -62,7 +62,7 @@ pub struct ConfigScope {
     pub resources: HashSet<String>,
     /// Data source base addresses, e.g. `data.aws_ami.ubuntu`.
     pub data_sources: HashSet<String>,
-    /// count / for_each resources (base address → is `count`).
+    /// count / for_each resources and data sources (base address → is `count`).
     multi_instance: HashMap<String, bool>,
     pub outputs: HashMap<String, OutputConfig>,
     /// The module calls, by name.
@@ -123,11 +123,13 @@ impl ConfigScope {
                 .iter()
                 .map(|d| format!("data.{}.{}", d.resource_type, d.name))
                 .collect(),
-            multi_instance: ws
-                .resources
-                .iter()
-                .filter(|r| r.count.is_some() || r.for_each.is_some())
-                .map(|r| (format!("{}.{}", r.resource_type, r.name), r.count.is_some()))
+            multi_instance: (ws.resources.iter().map(|r| (r, "")))
+                .chain(ws.data_sources.iter().map(|d| (d, "data.")))
+                .filter(|(r, _)| r.count.is_some() || r.for_each.is_some())
+                .map(|(r, mode)| {
+                    let base = format!("{mode}{}.{}", r.resource_type, r.name);
+                    (base, r.count.is_some())
+                })
                 .collect(),
             outputs: ws
                 .outputs
@@ -321,7 +323,8 @@ impl EvalScope {
         self
     }
 
-    /// Record the expanded instances of every `count` / `for_each` resource.
+    /// Record the expanded instances of every `count` / `for_each` resource and data source
+    /// of this module instance.
     pub fn with_graph(mut self, graph: &crate::dag::resource_graph::ResourceGraph) -> Self {
         // From the config, not the graph: `count = 0` has no nodes but is still known
         let multi: Vec<(String, bool)> = self
@@ -333,20 +336,26 @@ impl EvalScope {
         for (base, is_count) in multi {
             self.instances.insert(base, (is_count, Vec::new()));
         }
+        let prefix = match self.module.as_str() {
+            "" => String::new(),
+            m => format!("{m}."),
+        };
         for node in graph.node_weights() {
-            if let crate::dag::resource_graph::DagNode::Resource {
-                base_address,
-                index: Some(index),
-                ..
-            } = node
-            {
-                let key = match index {
-                    ResourceIndex::Count(i) => Json::from(*i),
-                    ResourceIndex::ForEach(k, _) => Json::String(k.clone()),
-                };
-                if let Some((_, keys)) = self.instances.get_mut(base_address) {
-                    keys.push(key);
-                }
+            let (Some(index), Some(base)) = (
+                node.index(),
+                node.base_address().strip_prefix(prefix.as_str()),
+            ) else {
+                continue;
+            };
+            if node.module() != self.module {
+                continue;
+            }
+            let key = match index {
+                ResourceIndex::Count(i) => Json::from(*i),
+                ResourceIndex::ForEach(k, _) => Json::String(k.clone()),
+            };
+            if let Some((_, keys)) = self.instances.get_mut(base) {
+                keys.push(key);
             }
         }
         for (_, keys) in self.instances.values_mut() {
@@ -558,6 +567,34 @@ impl EvalContext {
     /// Whether functions run at apply (a condition not known then is an error).
     fn at_apply(&self) -> bool {
         self.fn_env.phase == Some(super::functions::Phase::Apply)
+    }
+
+    /// The context of the instance `key` of the module call `name` this context's module
+    /// makes (sharing this context's caches, as a reference to its outputs does), or `None`
+    /// when no such call's configuration is loaded. The graph builder expands calls with it.
+    pub fn module_instance(&self, name: &str, key: Option<&ResourceIndex>) -> Option<Self> {
+        let child = self.scope.config.calls.get(name)?.child.as_ref()?;
+        Some(child_context(child, key, &self.module_level()))
+    }
+
+    /// [`Self::with_index`] for the instance `index` of `resource`, whose `each.value` the
+    /// graph had before its dependencies were planned or applied: when not wholly known then,
+    /// it is the element of the `for_each` evaluated now (as OpenTofu expands a resource once
+    /// its dependencies are complete).
+    pub fn with_instance(self, resource: &ResourceConfig, index: Option<&ResourceIndex>) -> Self {
+        let fresh = match (index, &resource.for_each) {
+            (Some(ResourceIndex::ForEach(k, v)), Some(e)) if !v.is_wholly_known() => {
+                eval_expr(e, &self.module_level())
+                    .ok()
+                    // Its marks go to each value, as when the graph expanded it.
+                    .and_then(|all| crate::dag::resource_graph::for_each_value("", all).ok())
+                    .and_then(|all| all.into_iter().find(|(key, _)| key == k))
+                    .map(|(key, v)| ResourceIndex::ForEach(key, Arc::new(v)))
+            }
+            _ => None,
+        };
+        let index = fresh.as_ref().or(index);
+        self.with_index(index)
     }
 
     /// Set count.index / each.key / each.value for an expanded resource instance.
@@ -1745,26 +1782,27 @@ fn uncatchable(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// OpenTofu's refusal of a module call's `count` or `for_each` not known at plan.
-const UNKNOWN_EXPANSION: &str = "Invalid count or for_each argument: the value depends on \
-     resource attributes that cannot be determined until apply";
-
 /// The instances of a module call, from its `count` or `for_each` in the caller's scope.
 enum CallInstances {
     One,
+    /// `count` or `for_each` not known yet: the graph builder refuses it, or waits for the
+    /// data sources it reads.
+    Unknown,
     /// (is `count`, the instance keys)
     Keys(bool, Vec<ResourceIndex>),
 }
 
 fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<CallInstances> {
     use crate::dag::resource_graph::{count_value, for_each_value, refuse_sensitive_for_each};
+    // shortcut: a sensitive `for_each` is refused here for every command, destroy included,
+    // where the graph builder takes it for a destroy; lift if destroying such a module matters.
     let addr = ctx.scope.absolute(&format!("module.{name}"));
     let mctx = ctx.module_level();
     if let Some(e) = &call.count {
         let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `count`"))?;
         let (v, _) = v.unmark_deep();
         if !v.is_wholly_known() {
-            bail!("{addr}: {UNKNOWN_EXPANSION}");
+            return Ok(CallInstances::Unknown);
         }
         let n = count_value(&addr, &v)?;
         return Ok(CallInstances::Keys(
@@ -1775,9 +1813,9 @@ fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<Ca
     if let Some(e) = &call.for_each {
         let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `for_each`"))?;
         refuse_sensitive_for_each(&addr, &v)?;
-        // shortcut: known keys with unknown values are refused too, until T5 expands them
-        if !v.is_wholly_known() {
-            bail!("{addr}: {UNKNOWN_EXPANSION}");
+        // Known keys with unknown values expand, as in OpenTofu.
+        if !crate::dag::resource_graph::for_each_keys_known(&v) {
+            return Ok(CallInstances::Unknown);
         }
         let keys = for_each_value(&addr, v)?
             .into_iter()
@@ -1813,6 +1851,7 @@ fn resolve_module(
     };
     let (is_count, keys) = match call_instances(name, call, ctx).map_err(uncatchable)? {
         CallInstances::One => return one(None, rest),
+        CallInstances::Unknown => return Ok(Value::unknown(Type::Dynamic)),
         CallInstances::Keys(is_count, keys) => (is_count, keys),
     };
     if let Some(first) = rest.first().filter(|p| p.starts_with('[') && *p != "[*]") {
@@ -2893,22 +2932,51 @@ fn template_roots(e: &Expression, bound: &mut Vec<String>, out: &mut Vec<String>
 /// errors `plan` would stop on that need no values (unknown functions, undeclared names).
 pub fn check_workspace_static(workspace: &WorkspaceConfig) -> Result<()> {
     let ctx = EvalContext::for_workspace(workspace, HashMap::new(), Arc::new(DashMap::new()));
-    for r in workspace.resources.iter().chain(&workspace.data_sources) {
-        let addr = format!("{}.{}", r.resource_type, r.name);
+    check_module_static(workspace, &ctx)?;
+    // Provider configurations passed to and inherited by modules (design 0002, 4.3).
+    let providers = super::engine::build_provider_map(workspace);
+    crate::dag::resource_graph::ModuleProviders::new(workspace, &providers)?;
+    Ok(())
+}
+
+/// [`check_workspace_static`] for the module `ws` whose scope `ctx` has, and the modules it
+/// calls.
+fn check_module_static(ws: &WorkspaceConfig, ctx: &EvalContext) -> Result<()> {
+    let at = |addr: String| ctx.scope.absolute(&addr);
+    for (r, mode) in
+        (ws.resources.iter().map(|r| (r, ""))).chain(ws.data_sources.iter().map(|d| (d, "data.")))
+    {
+        let addr = at(format!("{mode}{}.{}", r.resource_type, r.name));
         let exprs = r
             .count
             .iter()
             .chain(&r.for_each)
             .chain(r.attributes.values());
         for e in exprs {
-            check_static(e, &ctx).with_context(|| addr.clone())?;
+            check_static(e, ctx).with_context(|| addr.clone())?;
         }
     }
-    for o in &workspace.outputs {
-        check_static(&o.value, &ctx).with_context(|| format!("output.{}", o.name))?;
+    for o in &ws.outputs {
+        check_static(&o.value, ctx).with_context(|| at(format!("output.{}", o.name)))?;
     }
-    for (name, e) in &workspace.locals {
-        check_static(e, &ctx).with_context(|| format!("local.{name}"))?;
+    for (name, e) in &ws.locals {
+        check_static(e, ctx).with_context(|| at(format!("local.{name}")))?;
+    }
+    for m in &ws.modules {
+        let addr = at(format!("module.{}", m.name));
+        let exprs = m
+            .count
+            .iter()
+            .chain(&m.for_each)
+            .chain(m.variables.values());
+        for e in exprs {
+            check_static(e, ctx).with_context(|| addr.clone())?;
+        }
+        let call = ctx.scope.config.calls.get(&m.name);
+        if let (Some(child), Some(config)) = (&m.child, call.and_then(|c| c.child.clone())) {
+            let scope = EvalScope::instance(config, ctx.scope.clone(), None);
+            check_module_static(child, &ctx.clone().with_scope(Arc::new(scope)))?;
+        }
     }
     Ok(())
 }
@@ -3270,6 +3338,7 @@ fn validate_scope(ctx: &EvalContext) -> Result<()> {
         };
         let keys = match call_instances(name, call, ctx).map_err(uncatchable)? {
             CallInstances::One => vec![None],
+            CallInstances::Unknown => continue,
             CallInstances::Keys(_, keys) => keys.into_iter().map(Some).collect(),
         };
         for key in &keys {

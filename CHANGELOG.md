@@ -9,9 +9,12 @@
 - **Template directives** run: `%{ if }`/`%{ else }`/`%{ endif }` and `%{ for k, v in ... }`/`%{ endfor }`, with `~` strip markers, as OpenTofu renders them (checked with `tofu console`).
 - **Argument expansion** `f(a, list...)` runs: the last argument's elements (a list, set or tuple) are passed as arguments, as in OpenTofu. Not in `try(...)` or `can(...)`, which refuse it as unsupported.
 - **`templatefile(path, vars)` and `templatestring(template, vars)`**, as OpenTofu evaluates them: the template sees only `vars`, which must name everything it refers to; `templatefile` reads its path relative to the working directory (`"${path.module}/x.tpl"`). A template file calling `templatefile` may nest 16 deep (OpenTofu allows 1024); deeper is refused as unsupported.
+- **Data sources take `count` and `for_each`**, as in OpenTofu: `data.x.y[0]`, `data.x.y["k"]`, `data.x.y[*].id` and `length(data.x.y)` read their instances; they were refused.
 
 ### Changed
 
+- **A `for_each` whose keys are known but whose values are not known until apply plans**, as in OpenTofu (`for_each = { a = random_pet.p.id }`): each instance's `each.value` is read once its dependencies are applied. It was refused as not known until apply.
+- **`count` and `for_each` over a resource or data source that has `count` or `for_each` expand by its instances' keys**, as in OpenTofu (`for_each = null_resource.a`, `for_each = data.local_file.f`, `count = length(null_resource.a)`, whose keys are known before its values); they were refused as not known until apply.
 - **A null `default` with `nullable = false` is refused** when the configuration loads, as OpenTofu refuses it ("A null default value is not valid when nullable=false.").
 - **`validation` and `precondition` error messages are evaluated** (`error_message = "got ${var.x}"`), as in OpenTofu; they were printed as written. A message that refers to a sensitive value is not shown.
 

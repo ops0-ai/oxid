@@ -1,0 +1,812 @@
+//! The graph of a configuration tree (design 0002, track T5): module calls expanded by their
+//! `count` / `for_each`, data source `count` / `for_each`, expansions that wait for data
+//! sources, edges through module inputs and outputs and `depends_on`, and provider
+//! configurations passed to and inherited by modules.
+//!
+//! Each edge was checked against `tofu graph -type=plan` (OpenTofu 1.11.5) on the same
+//! configuration. OpenTofu's graph has one node per configured object, oxid's one per
+//! instance, so where OpenTofu links a whole module (`module.c[count.index].o` waits for
+//! `module.c (close)`), oxid links the instance's output only, as evaluation reads only it.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use oxid::config::loader::load_tree;
+use oxid::config::types::WorkspaceConfig;
+use oxid::cty::Value;
+use oxid::dag::resource_graph::{build_graph, BuiltGraph, DagNode, Expansion};
+use oxid::executor::engine::{build_provider_map, build_variable_defaults};
+
+/// A configuration directory with `files`, loaded as a tree.
+fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceConfig) {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, src) in files {
+        let p = dir.path().join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    let ws = load_tree(dir.path()).unwrap();
+    (dir, ws)
+}
+
+fn build(ws: &WorkspaceConfig, expansion: Expansion<'_>) -> anyhow::Result<BuiltGraph> {
+    let vars = build_variable_defaults(ws).unwrap();
+    build_graph(ws, &build_provider_map(ws), &vars, expansion, false)
+}
+
+fn graph(files: &[(&str, &str)]) -> BuiltGraph {
+    let (_dir, ws) = tree(files);
+    build(&ws, Expansion::Data(&HashMap::new())).unwrap()
+}
+
+fn err(files: &[(&str, &str)]) -> String {
+    let (_dir, ws) = tree(files);
+    match build(&ws, Expansion::Data(&HashMap::new())) {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+fn addresses(g: &BuiltGraph) -> Vec<String> {
+    let mut a: Vec<String> = g.nodes.keys().cloned().collect();
+    a.sort();
+    a
+}
+
+/// The addresses `to` depends on, sorted.
+fn deps(g: &BuiltGraph, to: &str) -> Vec<String> {
+    let idx = *g.nodes.get(to).unwrap_or_else(|| panic!("no node {to}"));
+    let mut d: Vec<String> = g
+        .graph
+        .neighbors_directed(idx, petgraph::Direction::Incoming)
+        .map(|i| g.graph[i].address().to_string())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    d.sort();
+    d
+}
+
+fn provider_of(g: &BuiltGraph, address: &str) -> String {
+    match &g.graph[g.nodes[address]] {
+        DagNode::Resource {
+            provider_source, ..
+        }
+        | DagNode::DataSource {
+            provider_source, ..
+        } => provider_source.clone(),
+        DagNode::Output { .. } => panic!("an output"),
+    }
+}
+
+// ─── Expansion ──────────────────────────────────────────────────────────────
+
+#[test]
+fn test_nested_count_and_for_each_modules_expand_per_instance() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"module "a" {
+  source = "./a"
+  count  = 2
+  n      = count.index
+}"#,
+        ),
+        (
+            "a/main.tf",
+            r#"variable "n" {}
+module "b" {
+  source   = "../b"
+  for_each = toset(["x", "y"])
+  tag      = "${var.n}-${each.key}"
+}"#,
+        ),
+        (
+            "b/main.tf",
+            r#"variable "tag" {}
+resource "null_resource" "r" {
+  count    = 1
+  triggers = { t = var.tag }
+}
+data "null_data_source" "d" {
+  for_each = toset([var.tag])
+  inputs   = {}
+}"#,
+        ),
+    ]);
+    let mut want = Vec::new();
+    for i in 0..2 {
+        for k in ["x", "y"] {
+            want.push(format!(
+                "module.a[{i}].module.b[\"{k}\"].data.null_data_source.d[\"{i}-{k}\"]"
+            ));
+            want.push(format!(
+                "module.a[{i}].module.b[\"{k}\"].null_resource.r[0]"
+            ));
+        }
+    }
+    want.sort();
+    assert_eq!(addresses(&g), want);
+    let node = &g.graph[g.nodes["module.a[1].module.b[\"y\"].null_resource.r[0]"]];
+    assert_eq!(node.module(), "module.a[1].module.b[\"y\"]");
+    assert_eq!(
+        node.base_address(),
+        "module.a[1].module.b[\"y\"].null_resource.r"
+    );
+    assert!(g.scopes.contains_key("module.a[1].module.b[\"y\"]"));
+    assert!(g.pending.is_empty());
+}
+
+#[test]
+fn test_module_for_each_with_known_keys_and_unknown_values_expands() {
+    // `tofu plan` plans both instances; their `each.value` is unknown until apply.
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"resource "random_pet" "p" {}
+module "m" {
+  source   = "./m"
+  for_each = { a = random_pet.p.id, b = random_pet.p.id }
+  v        = each.value
+}
+resource "null_resource" "fe" {
+  for_each = { a = random_pet.p.id }
+}"#,
+        ),
+        (
+            "m/main.tf",
+            r#"variable "v" {}
+resource "null_resource" "r" { triggers = { v = var.v } }"#,
+        ),
+    ]);
+    assert_eq!(
+        deps(&g, "module.m[\"b\"].null_resource.r"),
+        ["random_pet.p"],
+        "through the argument and the call's for_each"
+    );
+    assert!(g.nodes.contains_key("null_resource.fe[\"a\"]"));
+    // A set's elements are its keys: unknown ones are refused.
+    let e = err(&[(
+        "main.tf",
+        r#"resource "random_pet" "p" {}
+resource "null_resource" "s" { for_each = toset([random_pet.p.id]) }"#,
+    )]);
+    assert!(
+        e.contains("`for_each` depends on values that are not known until apply"),
+        "{e}"
+    );
+}
+
+#[test]
+fn test_data_source_count_and_for_each_at_the_root() {
+    let g = graph(&[(
+        "main.tf",
+        r#"data "null_data_source" "c" {
+  count  = 2
+  inputs = { i = count.index }
+}
+data "null_data_source" "f" {
+  for_each = { k = "v" }
+  inputs   = { v = data.null_data_source.c[1].outputs.i, e = each.value }
+}
+resource "null_resource" "r" {
+  triggers = { all = join(",", data.null_data_source.c[*].outputs.i) }
+}"#,
+    )]);
+    assert_eq!(
+        deps(&g, "data.null_data_source.f[\"k\"]"),
+        ["data.null_data_source.c[1]"]
+    );
+    assert_eq!(
+        deps(&g, "null_resource.r"),
+        ["data.null_data_source.c[0]", "data.null_data_source.c[1]"]
+    );
+}
+
+#[test]
+fn test_an_expansion_that_reads_a_data_source_waits_for_it() {
+    let files = [
+        (
+            "main.tf",
+            r#"data "null_data_source" "zones" { inputs = { a = "x", b = "y" } }
+locals { n = length(data.null_data_source.zones.outputs) }
+resource "null_resource" "per_zone" { count = local.n }
+module "m" {
+  source = "./m"
+  names  = keys(data.null_data_source.zones.outputs)
+}
+resource "null_resource" "known" {}"#,
+        ),
+        (
+            "m/main.tf",
+            r#"variable "names" {}
+data "null_data_source" "each" {
+  for_each = toset(var.names)
+  inputs   = {}
+}"#,
+        ),
+    ];
+    let (_dir, ws) = tree(&files);
+
+    // Nothing read yet: both wait for the data source, which is in the graph to be read.
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    let mut pending: Vec<(String, Vec<String>)> = g
+        .pending
+        .iter()
+        .map(|p| (p.address.clone(), p.waits_for.clone()))
+        .collect();
+    pending.sort();
+    assert_eq!(
+        pending,
+        [
+            (
+                "module.m.data.null_data_source.each".to_string(),
+                vec!["data.null_data_source.zones".to_string()]
+            ),
+            (
+                "null_resource.per_zone".to_string(),
+                vec!["data.null_data_source.zones".to_string()]
+            ),
+        ]
+    );
+    assert!(g.nodes.contains_key("data.null_data_source.zones"));
+    assert!(!g
+        .nodes
+        .keys()
+        .any(|a| a.starts_with("null_resource.per_zone")));
+    // The old entry point gives today's error.
+    let vars = build_variable_defaults(&ws).unwrap();
+    let e = oxid::dag::resource_graph::build_resource_dag(&ws, &build_provider_map(&ws), &vars)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("`count` depends on values that are not known until apply"),
+        "{e:#}"
+    );
+
+    // Read: they expand.
+    let outputs = Value::object(
+        [("a", "x"), ("b", "y")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::string(v)))
+            .collect(),
+    );
+    let read = HashMap::from([(
+        "data.null_data_source.zones".to_string(),
+        Value::object([("outputs".to_string(), outputs)].into_iter().collect()),
+    )]);
+    let g = build(&ws, Expansion::Data(&read)).unwrap();
+    assert!(g.pending.is_empty());
+    for a in [
+        "null_resource.per_zone[0]",
+        "null_resource.per_zone[1]",
+        "module.m.data.null_data_source.each[\"a\"]",
+        "module.m.data.null_data_source.each[\"b\"]",
+    ] {
+        assert!(g.nodes.contains_key(a), "{a}: {:?}", addresses(&g));
+    }
+
+    // From state: the instances stored rows hold under each address.
+    let rows = [
+        "null_resource.per_zone[0]".to_string(),
+        "null_resource.per_zone[3]".to_string(),
+        "null_resource.known".to_string(),
+    ];
+    let g = build(&ws, Expansion::State(&rows)).unwrap();
+    assert!(g.pending.is_empty());
+    let per_zone: Vec<String> = addresses(&g)
+        .into_iter()
+        .filter(|a| a.contains("per_zone") || a.contains("each"))
+        .collect();
+    assert_eq!(
+        per_zone,
+        ["null_resource.per_zone[0]", "null_resource.per_zone[3]"]
+    );
+}
+
+#[test]
+fn test_an_expansion_waiting_for_a_managed_resource_fails() {
+    let e = err(&[(
+        "main.tf",
+        r#"resource "random_pet" "p" {}
+resource "null_resource" "r" { count = length(random_pet.p.id) }"#,
+    )]);
+    assert!(
+        e.contains("null_resource.r: `count` depends on values that are not known until apply"),
+        "{e}"
+    );
+    let e = err(&[
+        (
+            "main.tf",
+            r#"resource "random_pet" "p" {}
+module "m" {
+  source = "./m"
+  count  = length(random_pet.p.id)
+}"#,
+        ),
+        ("m/main.tf", ""),
+    ]);
+    assert!(
+        e.contains("module.m: Invalid count or for_each argument"),
+        "{e}"
+    );
+}
+
+#[test]
+fn test_a_module_call_waiting_for_a_data_source_expands_from_state() {
+    let files = [
+        (
+            "main.tf",
+            r#"data "null_data_source" "d" { inputs = { n = "2" } }
+module "m" {
+  source = "./m"
+  count  = tonumber(data.null_data_source.d.outputs.n)
+}"#,
+        ),
+        ("m/main.tf", r#"resource "null_resource" "r" {}"#),
+    ];
+    let (_dir, ws) = tree(&files);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(g.pending.len(), 1);
+    assert_eq!(g.pending[0].address, "module.m");
+    let rows = ["module.m[1].null_resource.r".to_string()];
+    let g = build(&ws, Expansion::State(&rows)).unwrap();
+    assert!(g.nodes.contains_key("module.m[1].null_resource.r"));
+    assert!(!g.nodes.contains_key("module.m[0].null_resource.r"));
+}
+
+#[test]
+fn test_each_value_not_known_in_the_graph_is_read_once_known() {
+    let (_dir, ws) = tree(&[(
+        "main.tf",
+        r#"resource "random_pet" "p" {}
+resource "null_resource" "fe" { for_each = { k = random_pet.p.id } }"#,
+    )]);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    let DagNode::Resource { config, index, .. } = &g.graph[g.nodes["null_resource.fe[\"k\"]"]]
+    else {
+        panic!("a resource");
+    };
+    let states = dashmap::DashMap::new();
+    let pet = Value::object(
+        [("id".to_string(), Value::string("bold-cat"))]
+            .into_iter()
+            .collect(),
+    );
+    states.insert("random_pet.p".to_string(), pet);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let ctx = oxid::executor::engine::EvalContext::for_workspace(&ws, vars, states.into());
+    let each = oxid::hcl::parser::parse_expression_str("each.value").unwrap();
+    assert!(oxid::executor::unknown::is_unknown(
+        &oxid::executor::engine::eval_expression(&each, &ctx.clone().with_index(index.as_ref()))
+            .unwrap()
+    ));
+    let ctx = ctx.with_instance(config, index.as_ref());
+    assert_eq!(
+        oxid::executor::engine::eval_expression(&each, &ctx).unwrap(),
+        serde_json::json!("bold-cat")
+    );
+}
+
+// ─── Edges ──────────────────────────────────────────────────────────────────
+
+/// Checked with `tofu graph -type=plan`: `module.c.var.in -> null_resource.src`,
+/// `module.c.null_resource.a -> module.c.var.in` (not `b`), `module.c.output.o ->
+/// module.c.null_resource.a`, `module.c.output.p -> module.c.null_resource.dep` (its
+/// `depends_on`), `module.d (expand) -> null_resource.other` with every node of `module.d`
+/// after it, `null_resource.after_d -> module.d (close)`.
+const EDGES: &[(&str, &str)] = &[
+    (
+        "main.tf",
+        r#"resource "null_resource" "src" {}
+resource "null_resource" "other" {}
+module "c" {
+  source = "./c"
+  count  = 2
+  in     = "${null_resource.src.id}-${count.index}"
+}
+module "d" {
+  source     = "./d"
+  depends_on = [null_resource.other]
+}
+module "e" {
+  source = "./c"
+  in     = "z"
+}
+resource "null_resource" "reader" {
+  count    = 2
+  triggers = { o = module.c[count.index].o }
+}
+resource "null_resource" "lit" { triggers = { o = module.c[0].o } }
+resource "null_resource" "plain" { triggers = { o = module.e.o } }
+resource "null_resource" "via_p" { triggers = { p = module.e.p } }
+resource "null_resource" "whole" { triggers = { all = jsonencode(module.e) } }
+resource "null_resource" "after_d" { depends_on = [module.d] }
+output "p" { value = module.c[0].p }"#,
+    ),
+    (
+        "c/main.tf",
+        r#"variable "in" {}
+resource "null_resource" "a" { triggers = { v = var.in } }
+resource "null_resource" "b" {}
+resource "null_resource" "dep" {}
+output "o" { value = null_resource.a.id }
+output "p" {
+  value      = "x"
+  depends_on = [null_resource.dep]
+}"#,
+    ),
+    (
+        "d/main.tf",
+        r#"resource "null_resource" "x" {}
+data "null_data_source" "y" { inputs = {} }
+module "inner" { source = "./inner" }"#,
+    ),
+    ("d/inner/main.tf", r#"resource "null_resource" "z" {}"#),
+];
+
+#[test]
+fn test_edges_through_module_inputs_and_outputs() {
+    let g = graph(EDGES);
+    // An argument links what it reads to what reads the variable.
+    assert_eq!(
+        deps(&g, "module.c[1].null_resource.a"),
+        ["null_resource.src"]
+    );
+    assert!(deps(&g, "module.c[1].null_resource.b").is_empty());
+    // An output links exactly what it reads, per instance.
+    for i in 0..2 {
+        assert_eq!(
+            deps(&g, &format!("null_resource.reader[{i}]")),
+            [format!("module.c[{i}].null_resource.a")]
+        );
+    }
+    assert_eq!(
+        deps(&g, "null_resource.lit"),
+        ["module.c[0].null_resource.a"]
+    );
+    assert_eq!(
+        deps(&g, "null_resource.plain"),
+        ["module.e.null_resource.a"]
+    );
+    // An output's `depends_on`.
+    assert_eq!(
+        deps(&g, "null_resource.via_p"),
+        ["module.e.null_resource.dep"]
+    );
+    assert_eq!(deps(&g, "output.p"), ["module.c[0].null_resource.dep"]);
+    // The whole module object reads every output.
+    assert_eq!(
+        deps(&g, "null_resource.whole"),
+        ["module.e.null_resource.a", "module.e.null_resource.dep"]
+    );
+}
+
+#[test]
+fn test_depends_on_a_module_and_on_a_module_call() {
+    let g = graph(EDGES);
+    // `depends_on` on the call: every node under it, nested modules too.
+    for a in [
+        "module.d.null_resource.x",
+        "module.d.data.null_data_source.y",
+        "module.d.module.inner.null_resource.z",
+    ] {
+        assert_eq!(deps(&g, a), ["null_resource.other"], "{a}");
+    }
+    // `depends_on = [module.d]`: every node under every instance.
+    assert_eq!(
+        deps(&g, "null_resource.after_d"),
+        [
+            "module.d.data.null_data_source.y",
+            "module.d.module.inner.null_resource.z",
+            "module.d.null_resource.x",
+        ]
+    );
+    let e = err(&[(
+        "main.tf",
+        r#"resource "null_resource" "r" { depends_on = [module.nope] }"#,
+    )]);
+    assert!(e.contains("depends_on refers to `module.nope`"), "{e}");
+}
+
+#[test]
+fn test_destroy_order_is_the_reverse_across_modules() {
+    let (_dir, ws) = tree(EDGES);
+    let vars = build_variable_defaults(&ws).unwrap();
+    let (g, n) =
+        oxid::dag::resource_graph::build_destroy_dag(&ws, &build_provider_map(&ws), &vars).unwrap();
+    let order = oxid::dag::resource_graph::reverse_topological_order(&g).unwrap();
+    let pos = |a: &str| order.iter().position(|i| *i == n[a]).unwrap();
+    // What reads a module output is destroyed before what the output reads.
+    assert!(pos("null_resource.reader[0]") < pos("module.c[0].null_resource.a"));
+    assert!(pos("module.c[1].null_resource.a") < pos("null_resource.src"));
+    assert!(pos("null_resource.after_d") < pos("module.d.module.inner.null_resource.z"));
+    assert!(pos("module.d.null_resource.x") < pos("null_resource.other"));
+}
+
+// ─── Providers ──────────────────────────────────────────────────────────────
+
+const PROVIDERS: &str = r#"terraform {
+  required_providers {
+    null = { source = "hashicorp/null" }
+  }
+}
+provider "null" { alias = "two" }
+"#;
+
+#[test]
+fn test_provider_inheritance_and_passing() {
+    let g = graph(&[
+        (
+            "main.tf",
+            &format!(
+                r#"{PROVIDERS}
+module "inherits" {{ source = "./plain" }}
+module "passed" {{
+  source    = "./aliased"
+  providers = {{ null.other = null.two }}
+}}
+module "as_default" {{
+  source    = "./plain"
+  providers = {{ null = null.two }}
+}}"#
+            ),
+        ),
+        (
+            "plain/main.tf",
+            r#"resource "null_resource" "r" {}
+module "deeper" { source = "./deeper" }"#,
+        ),
+        ("plain/deeper/main.tf", r#"resource "null_resource" "r" {}"#),
+        (
+            "aliased/main.tf",
+            r#"terraform {
+  required_providers {
+    null = {
+      source                = "hashicorp/null"
+      configuration_aliases = [null.other]
+    }
+  }
+}
+resource "null_resource" "r" { provider = null.other }
+resource "null_resource" "d" {}"#,
+        ),
+    ]);
+    assert_eq!(
+        provider_of(&g, "module.inherits.null_resource.r"),
+        "hashicorp/null"
+    );
+    assert_eq!(
+        provider_of(&g, "module.inherits.module.deeper.null_resource.r"),
+        "hashicorp/null"
+    );
+    assert_eq!(
+        provider_of(&g, "module.passed.null_resource.r"),
+        "hashicorp/null.two"
+    );
+    assert_eq!(
+        provider_of(&g, "module.passed.null_resource.d"),
+        "hashicorp/null"
+    );
+    // A passed default reaches the modules it calls by inheritance.
+    assert_eq!(
+        provider_of(&g, "module.as_default.null_resource.r"),
+        "hashicorp/null.two"
+    );
+    assert_eq!(
+        provider_of(&g, "module.as_default.module.deeper.null_resource.r"),
+        "hashicorp/null.two"
+    );
+}
+
+#[test]
+fn test_a_child_provider_block_configures_its_module() {
+    let g = graph(&[
+        ("main.tf", r#"module "own" { source = "./own" }"#),
+        (
+            "own/main.tf",
+            r#"provider "null" {}
+provider "random" { alias = "x" }
+resource "null_resource" "r" {}
+resource "random_pet" "p" { provider = random.x }
+module "below" { source = "./below" }"#,
+        ),
+        ("own/below/main.tf", r#"resource "null_resource" "r" {}"#),
+    ]);
+    // An empty block in a child not passed a configuration is the child's own.
+    assert_eq!(
+        provider_of(&g, "module.own.null_resource.r"),
+        "module.own.provider[\"hashicorp/null\"]"
+    );
+    assert_eq!(
+        provider_of(&g, "module.own.random_pet.p"),
+        "module.own.provider[\"hashicorp/random\"].x"
+    );
+    assert_eq!(
+        provider_of(&g, "module.own.module.below.null_resource.r"),
+        "module.own.provider[\"hashicorp/null\"]"
+    );
+}
+
+#[test]
+fn test_provider_refusals_match_opentofu() {
+    // A configuration_aliases entry not passed (tofu: "Missing required provider
+    // configuration").
+    let e = err(&[
+        (
+            "main.tf",
+            &format!("{PROVIDERS}\nmodule \"m\" {{ source = \"./m\" }}"),
+        ),
+        (
+            "m/main.tf",
+            r#"terraform {
+  required_providers {
+    null = {
+      source                = "hashicorp/null"
+      configuration_aliases = [null.other]
+    }
+  }
+}"#,
+        ),
+    ]);
+    assert!(
+        e.contains("module.m: Missing required provider configuration"),
+        "{e}"
+    );
+
+    // An alias neither configured nor passed (tofu: "Provider configuration not present").
+    let e = err(&[
+        ("main.tf", r#"module "m" { source = "./m" }"#),
+        (
+            "m/main.tf",
+            r#"resource "null_resource" "r" { provider = null.nope }"#,
+        ),
+    ]);
+    assert!(e.contains("Provider configuration not present"), "{e}");
+
+    // A provider block in a module called with count (tofu: "Module is incompatible with
+    // count, for_each, enabled and depends_on"), also deeper down.
+    for call in [
+        "count = 1",
+        "for_each = toset([])",
+        "depends_on = [null_resource.x]",
+    ] {
+        let e = err(&[
+            (
+                "main.tf",
+                &format!(
+                    "resource \"null_resource\" \"x\" {{}}\nmodule \"m\" {{\n  source = \"./m\"\n  {call}\n}}"
+                ),
+            ),
+            ("m/main.tf", r#"module "n" { source = "./n" }"#),
+            ("m/n/main.tf", r#"provider "null" { foo = "bar" }"#),
+        ]);
+        assert!(
+            e.contains("Module is incompatible with count, for_each and depends_on"),
+            "{e}"
+        );
+    }
+
+    // Passing a configuration the caller does not have (tofu: "missing provider
+    // module.a.provider[...]").
+    let e = err(&[
+        (
+            "main.tf",
+            &format!("{PROVIDERS}\nmodule \"a\" {{ source = \"./a\" }}"),
+        ),
+        (
+            "a/main.tf",
+            r#"module "b" {
+  source    = "../b"
+  providers = { null = null }
+}"#,
+        ),
+        ("b/main.tf", r#"resource "null_resource" "x" {}"#),
+    ]);
+    assert!(
+        e.contains("module.a.module.b: missing provider module.a.provider["),
+        "{e}"
+    );
+
+    // A non-empty block cannot also be passed (tofu: "Cannot override provider
+    // configuration").
+    let e = err(&[
+        (
+            "main.tf",
+            &format!(
+                "{PROVIDERS}\nmodule \"m\" {{\n  source = \"./m\"\n  providers = {{ null = null }}\n}}"
+            ),
+        ),
+        ("m/main.tf", r#"provider "null" { foo = "bar" }"#),
+    ]);
+    assert!(e.contains("Cannot override provider configuration"), "{e}");
+}
+
+// ─── Validation ─────────────────────────────────────────────────────────────
+
+#[test]
+fn test_static_checks_see_inside_children() {
+    let (_dir, ws) = tree(&[
+        ("main.tf", r#"module "m" { source = "./m" }"#),
+        (
+            "m/main.tf",
+            r#"resource "null_resource" "r" { triggers = { v = var.undeclared } }"#,
+        ),
+    ]);
+    let e = format!(
+        "{:#}",
+        oxid::executor::eval::check_workspace_static(&ws).unwrap_err()
+    );
+    assert!(e.contains("module.m.null_resource.r"), "{e}");
+    assert!(e.contains("var.undeclared"), "{e}");
+
+    let (_dir, ws) = tree(&[
+        ("main.tf", r#"module "m" { source = "./m" }"#),
+        (
+            "m/main.tf",
+            r#"resource "null_resource" "n" { count = 2 }
+output "o" { value = null_resource.n.id }"#,
+        ),
+    ]);
+    let errors = oxid::dag::validation::validate_count_references(&ws);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].source, "module.m.output.o");
+    assert_eq!(errors[0].ref_address, "null_resource.n");
+}
+
+// ─── Scale ──────────────────────────────────────────────────────────────────
+
+/// Shaped like terraform-aws-modules/security-group: 53 calls of one root module through
+/// `../../`, each with several resources counting over its inputs.
+#[test]
+fn test_fifty_three_calls_build_in_bounded_time() {
+    let mut files: Vec<(String, String)> = vec![(
+        "main.tf".into(),
+        r#"variable "rules" {
+  default = ["a", "b", "c", "d"]
+}
+resource "null_resource" "base" {
+  count    = length(var.rules)
+  triggers = { r = var.rules[count.index] }
+}
+resource "null_resource" "named" {
+  for_each = toset(var.rules)
+  triggers = { id = null_resource.base[0].id }
+}
+output "ids" { value = null_resource.base[*].id }"#
+            .into(),
+    )];
+    let mut root = String::new();
+    for i in 0..53 {
+        files.push((
+            format!("modules/m{i}/main.tf"),
+            format!(
+                r#"variable "rules" {{ default = [] }}
+module "sg" {{
+  source = "../../"
+  rules  = concat(var.rules, ["x{i}"])
+}}
+output "ids" {{ value = module.sg.ids }}"#
+            ),
+        ));
+        root.push_str(&format!(
+            "module \"m{i}\" {{\n  source = \"./pkg/modules/m{i}\"\n  rules = [\"r{i}\"]\n}}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, src) in &files {
+        let p = dir.path().join("pkg").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    std::fs::write(dir.path().join("main.tf"), root).unwrap();
+    // `../../` of each pkg/modules/m{i} is the package root: the security group itself.
+    let ws = load_tree(dir.path()).unwrap();
+    let started = Instant::now();
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    let took = started.elapsed();
+    // 53 calls of the package, each with 2 + 2 resources (4 `count` and 2 `for_each`
+    // instances over two rules).
+    assert_eq!(g.nodes.len(), 53 * 4);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}

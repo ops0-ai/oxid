@@ -1096,7 +1096,7 @@ impl ResourceEngine {
                             Arc::clone(&resource_states),
                         )
                         .with_scope(scope)
-                        .with_index(index.as_ref());
+                        .with_instance(config, index.as_ref());
                         let schema = pm
                             .get_resource_schema(provider_source, resource_type)
                             .await
@@ -1683,7 +1683,7 @@ impl ResourceEngine {
                             Arc::clone(&resource_states),
                         )
                         .with_scope(scope)
-                        .with_index(index.as_ref());
+                        .with_instance(config, index.as_ref());
                         let mut marks = plan_sensitive.get(address).cloned().unwrap_or_default();
                         if let Some(state) =
                             approved.get(address).and_then(|c| c.planned_state.clone())
@@ -2518,10 +2518,15 @@ impl NodePlanner {
         }
     }
 
-    fn eval_ctx(&self, index: Option<&crate::config::types::ResourceIndex>) -> EvalContext {
+    /// The context of the instance `index` of `config` (see [`EvalContext::with_instance`]).
+    fn instance_ctx(
+        &self,
+        config: &crate::config::types::ResourceConfig,
+        index: Option<&crate::config::types::ResourceIndex>,
+    ) -> EvalContext {
         EvalContext::with_states(self.var_defaults.clone(), Arc::clone(&self.resource_states))
             .with_scope(Arc::clone(&self.scope))
-            .with_index(index)
+            .with_instance(config, index)
     }
 
     /// `pending`: a data source's dependencies have changes pending.
@@ -2537,7 +2542,7 @@ impl NodePlanner {
                 index,
                 ..
             } => {
-                let eval_ctx = self.eval_ctx(index.as_ref());
+                let eval_ctx = self.instance_ctx(config, index.as_ref());
 
                 // Build the proposed config as JSON; what it marks marks the planned state.
                 let configured = attributes_to_value(&config.attributes, &eval_ctx)
@@ -2840,9 +2845,11 @@ impl NodePlanner {
                     });
                 }
 
-                let configured =
-                    attributes_to_value(&config.attributes, &self.eval_ctx(index.as_ref()))
-                        .with_context(|| format!("{}: invalid configuration", address))?;
+                let configured = attributes_to_value(
+                    &config.attributes,
+                    &self.instance_ctx(config, index.as_ref()),
+                )
+                .with_context(|| format!("{}: invalid configuration", address))?;
                 super::eval::note_marked(&configured);
                 let user_config = super::eval::to_json(&configured)
                     .with_context(|| format!("{}: invalid configuration", address))?;
@@ -3922,7 +3929,7 @@ pub fn configured_marks_of(
         };
         let ctx = EvalContext::with_states(var_values.clone(), Arc::clone(&states))
             .with_scope(Arc::clone(&scope))
-            .with_index(index.as_ref());
+            .with_instance(config, index.as_ref());
         let value = attributes_to_value(&config.attributes, &ctx)
             .with_context(|| format!("{address}: invalid configuration"))?;
         // Under an attribute `ignore_changes` keeps, the stored object's value and marks stay
@@ -4708,7 +4715,7 @@ fn destroy_executor(
             };
             let eval_ctx = EvalContext::with_states(var_defaults, resource_states)
                 .with_scope(scope)
-                .with_index(index.as_ref());
+                .with_instance(config, index.as_ref());
 
             let schema = pm
                 .get_resource_schema(provider_source, resource_type)
@@ -5004,6 +5011,7 @@ fn add_orphans(
                 .next()
                 .unwrap_or_default()
                 .to_string(),
+            module: row.module_path.clone(),
             resource_type: row.resource_type.clone(),
             name: row.resource_name.clone(),
             provider_source: stored_provider_instance(row, provider_map),

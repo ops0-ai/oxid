@@ -497,6 +497,88 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
 - **Validation.** `validate_count_references` (`src/dag/validation.rs`) and
   `check_workspace_static` (`src/executor/eval.rs:1173`) walk children with their scopes.
 
+As built in T5 (where the design was unclear or wrong against the code, the safer reading):
+
+- **Interface.** `build_graph(workspace, provider_map, var_values, expansion, destroy) ->
+  BuiltGraph { graph, nodes, pending, scopes }` in `src/dag/resource_graph.rs`; `scopes` holds
+  each module instance's `EvalScope` by its address. `build_resource_dag` and `build_destroy_dag`
+  keep their signatures: they build with no data values and fail with the first pending
+  expansion's error, which is today's (`x: `count` depends on values that are not known until
+  apply`; for a module call OpenTofu's "Invalid count or for_each argument"). `DagNode::{Resource,
+  DataSource}` carry `module`, and `address`/`base_address` include it; `DagNode::module()`.
+- **`Expansion`.** `Expansion::Data(&HashMap<String, Value>)`: typed, marked values by instance
+  address, as `resource_states` holds them, not the contract's JSON, so that a sensitive
+  attribute in a `for_each` is still refused and types hold. Every instance of a data source or
+  none (a whole multi-instance data source is read from the instances it finds).
+  `Expansion::State(&[String])` takes the stored rows' addresses. `PendingExpansion { address,
+  waits_for, error }`: `waits_for` lists the data source instances it reads (through variables,
+  locals and module outputs) that are not in the map, and the addresses of pending expansions it
+  reads (a chain of them). An expansion that reads none fails at once. Nothing is expanded under
+  a pending module call, so the graph is incomplete: T6 must not plan, find orphans or resolve
+  `-target` from a graph with pending expansions (rows under a pending call would look like
+  orphans and be planned for deletion).
+- **Expansion order.** Everything is expanded once top-down; an expansion whose value is not
+  known is evaluated again with the instance keys of every resource and data source of its module
+  expanded so far, until nothing more expands (`EvalScope::instances`), so `for_each =
+  null_resource.a`, `for_each = data.x.y` and `count = length(null_resource.a)` over a
+  `count`/`for_each` object expand by its keys, as OpenTofu expands after it. Before T5 those
+  were refused at the root (now in the CHANGELOG). Only then are the rest pending, failed, or
+  (with `State`) expanded from the rows; children created then are not evaluated again.
+- **Known keys, unknown values** (the release blocker of 4.2) expand for resources, data sources
+  and module calls (`for_each_keys_known`: a known map or object, or a wholly known set).
+  `each.value` is then unknown in the node's index, so `EvalContext::with_instance(config,
+  index)` evaluates the `for_each` again when the index's value is not wholly known; the
+  engine's five `with_index` calls became `with_instance` (one-line changes in `engine.rs`,
+  T6's file; without them apply sent the unknown). `call_instances` (`eval.rs`) leaves a call
+  whose keys are unknown as an unknown value; the builder refuses or defers it. T6: the module
+  instance scopes in `BuiltGraph::scopes` hold `each.value` as known at build; evaluate the
+  call's `for_each` again (or build again with the plan's values) before using them at apply.
+- **Edges.** `collect_references` returns `var.x` and module references (written
+  `"\0module\0" name "\0" index "\0" output`, so an index holding dots stays whole); a
+  child's `var.x` reaches what its call's argument reads in the caller for that instance's
+  `count.index`/`each`; `module.c.o` and `module.c[k].o` what that output's value,
+  preconditions and `depends_on` reach in each selected instance; `module.c`, `module.c[*]` and
+  an index not known before planning every instance, and without an output every output.
+  Memoized per instance and variable or output. OpenTofu's graph has one node per configured
+  object, so `module.c[count.index].o` waits there for `module.c (close)`, all of `c`; oxid links
+  the one instance's output, as for resources. A call's `count`/`for_each` references are
+  implicit edges to every node of its instances (OpenTofu's module expansion node), its
+  `depends_on` explicit ones, nested calls included; `depends_on = [module.x]` names every node
+  under every instance of `x` (`module.x[0]` is refused). Data source references now keep their
+  index (`data.x.y[1]` links that instance). The `depends_on` of calls and child outputs is
+  checked even where nothing reads it. Checked against `tofu graph -type=plan`
+  (`tests/modules_graph_test.rs`, `EDGES`).
+- **Providers.** `ModuleProviders::new(root, provider_map)` builds one table per module path,
+  checked as `validateProviderConfigs` and `ProviderTransformer` do: a module's own `provider`
+  blocks; what its call's `providers` passes, which must exist at the caller's own level (a
+  configuration the caller only inherits is "missing provider module.a.provider[...]", as `tofu
+  plan` says); for a default configuration, the caller's of the same provider source (compared
+  with `registry.terraform.io` as the default host), up to the root, whose implied default is
+  the resource's own source. An empty block in a child is replaced by a passed configuration;
+  one not passed is the child's own, as in OpenTofu; a non-empty one that is also passed is
+  refused. Root resources resolve exactly as before (`resolve_provider_source`). A child's own
+  configuration is written as tfstate writes it, `module.own.provider["hashicorp/null"]` (plus
+  `.alias`); T6 starts it. Refused with OpenTofu's summaries: a `configuration_aliases` entry
+  neither configured nor passed, an alias a module uses but neither configures nor receives
+  ("Provider configuration not present"), `count`/`for_each`/`depends_on` on a call whose subtree
+  has a non-empty `provider` block, a type mismatch. `oxid validate` runs the same checks
+  (`check_workspace_static`). `terraform_data`'s built-in address stays T6's (4.4); the T5 test
+  list's line for it contradicts 4.4.
+- **Validation.** `validate_count_references` walks children (sources such as
+  `module.m.output.o`) and checks call arguments; `check_workspace_static` walks children with
+  instance scopes (key `None`) and checks call arguments, `count` and `for_each`.
+  `ConfigScope::multi_instance` and `EvalScope::with_graph` include data sources, and
+  `with_graph` records only the nodes of the scope's own module, by relative address.
+- **Bench** (`bench/run.sh`, oxid only, destroy left out by the session's policy): N=1000,
+  medians of three, main then T5: first apply 0.98 s / 0.98 s, no-op plan 0.37 s / 0.37 s
+  (refresh on), 0.27 s / 0.28 s (off); N=5000 once: 3.75 s / 3.76 s, 1.80 s / 1.74 s,
+  1.35 s / 1.31 s.
+- **Left for T6:** the plan's data-source loop over `pending` and apply from the plan's data
+  values; `Expansion::State` for the commands of 4.3; per-node scopes (the builder's child
+  scopes know no statically empty resources, types or secrets); starting child-configured
+  providers; `terraform_data`; a sensitive module `for_each` is refused by evaluation for
+  destroy too (`call_instances`, a `shortcut:`).
+
 ### 4.4 Engine (T6)
 
 - **Scopes per node.** One `EvalScope` per workspace is built today in plan, apply, destroy and
