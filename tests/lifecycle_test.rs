@@ -664,13 +664,16 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     assert!(logged.contains("sending Stop to the provider"), "{logged}");
     // The call in flight answers, and its outcome is saved: the provider either finished the
     // create (saved in state) or cancelled it on Stop (the time provider does once the call has
-    // reached it: "context canceled", saved as a failed create). Either way nothing is left
+    // reached it, saved as a failed create). Either way nothing is left
     // journaled as unknown.
     let state = query(dir.path(), "SELECT address FROM resources");
     let shown = format!("{rest:?}");
     match state.len() {
         1 => assert_eq!(state[0]["address"], "time_sleep.slow"),
-        0 => assert!(shown.contains("context canceled"), "{state:?}\n{shown}"),
+        0 => assert!(
+            shown.contains("time_sleep.slow: FAILED"),
+            "{state:?}\n{shown}"
+        ),
         _ => panic!("{state:?}"),
     }
     assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());

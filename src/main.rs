@@ -1127,17 +1127,29 @@ fn warn_targeting(
     workspace: &config::types::WorkspaceConfig,
     targets: &[String],
     plan: &executor::engine::PlanSummary,
-) -> Result<()> {
-    if !targets.is_empty() {
-        print_targeting(&left_out_dependents(workspace, plan)?);
+) {
+    if targets.is_empty() {
+        return;
     }
-    Ok(())
+    // Only a warning: a failure to work out the list does not stop the run.
+    let stale = left_out_dependents(workspace, plan).unwrap_or_else(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "Failed to list the dependents -target leaves out");
+        Vec::new()
+    });
+    print_targeting(&stale, false);
 }
 
-/// The `-target` warning, listing `stale`: dependents left out (see [`warn_targeting`]).
-fn print_targeting(stale: &[String]) {
+/// The `-target` warning, listing `stale`: dependents left out (see [`warn_targeting`]). A
+/// destroy takes the targets' dependents too.
+fn print_targeting(stale: &[String], destroy: bool) {
     let warning = "warning:".yellow().bold();
-    if stale.is_empty() {
+    if destroy {
+        eprintln!(
+            "\n{warning} Resource targeting is in effect: only the targeted resources and those \
+             that depend on them are planned for destruction; run `oxid plan` to see what else \
+             is pending.\n"
+        );
+    } else if stale.is_empty() {
         eprintln!(
             "\n{warning} Resource targeting is in effect: only the targeted resources and what \
              they depend on are planned; run `oxid plan` to see what else is pending.\n"
@@ -1181,7 +1193,10 @@ fn left_out_dependents(
         .filter_map(|c| node_map.get(c.address.as_str()))
         .flat_map(|&idx| graph.edges_directed(idx, petgraph::Direction::Outgoing))
         .filter(|e| matches!(e.weight(), dag::resource_graph::DependencyEdge::Implicit))
-        .map(|e| graph[petgraph::visit::EdgeRef::target(&e)].address())
+        .map(|e| &graph[petgraph::visit::EdgeRef::target(&e)])
+        // Outputs depending on the targets are planned with them.
+        .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
+        .map(|n| n.address())
         .filter(|a| !planned.contains(a))
         .map(str::to_string)
         .collect();
@@ -1308,7 +1323,10 @@ async fn cmd_plan(
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
-    warn_targeting(&workspace, targets, &plan)?;
+    match destroy {
+        true if !targets.is_empty() => print_targeting(&[], true),
+        _ => warn_targeting(&workspace, targets, &plan),
+    }
     Ok(plan.has_changes()
         || plan
             .outputs
@@ -1467,8 +1485,8 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
     #[derive(serde::Deserialize)]
     struct Made {
         oxid_version: String,
-        #[serde(default)]
-        targets: Vec<String>,
+        // Absent from files of versions that did not record it.
+        targets: Option<Vec<String>>,
     }
     let made: Made = serde_json::from_str(&file.body)
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
@@ -1476,10 +1494,18 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
         return Err(state::error::Refused::error(
             "saved_plan_mismatch",
             format!(
-                "{path} was made by oxid {}, this is oxid {}. {}",
+                "{path} was made by oxid {}, this is oxid {}. {}{}",
                 made.oxid_version,
                 env!("CARGO_PKG_VERSION"),
-                replan_advice(&made.targets, Some(path), true)
+                replan_advice(
+                    made.targets.as_deref().unwrap_or_default(),
+                    Some(path),
+                    true
+                ),
+                match made.targets {
+                    Some(_) => "",
+                    None => " Add the -target options it was made with, if any.",
+                }
             ),
         ));
     }
@@ -1610,9 +1636,9 @@ async fn cmd_apply(
     let replan = replan_advice(&targets, plan_file, auto_approve);
     // Shown before the prompt; applied without one, once the locks are taken and the plan is
     // known not to be stale, so a refused apply prints only the refusal.
-    let show_plan = || -> Result<()> {
+    let show_plan = || {
         output::formatter::print_resource_plan(&plan, &[]);
-        warn_targeting(&workspace, &targets, &plan)
+        warn_targeting(&workspace, &targets, &plan);
     };
     // Resource versions the plan is based on (read with the states it planned from);
     // re-checked after locking so a concurrent apply between plan and lock cannot be
@@ -1627,7 +1653,7 @@ async fn cmd_apply(
         })
         .collect();
     if !auto_approve {
-        show_plan()?;
+        show_plan();
     }
     reap_dead_runs(&*backend, &ws.id).await?;
     if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), true).await {
@@ -1637,7 +1663,7 @@ async fn cmd_apply(
 
     if !plan.has_changes() {
         if auto_approve {
-            show_plan()?;
+            show_plan();
         }
         // Output changes alone are saved below (the plan listed them), once confirmed.
         if plan
@@ -1721,7 +1747,7 @@ async fn cmd_apply(
             return Err(record_refusal(&*backend, &ws.id, e).await);
         }
         if auto_approve {
-            show_plan()?;
+            show_plan();
         }
 
         let run_id = backend
@@ -2485,7 +2511,7 @@ async fn cmd_destroy(
     );
     if !targets.is_empty() {
         // Destroying a target destroys its dependents too: none is left out.
-        print_targeting(&[]);
+        print_targeting(&[], true);
     }
     if !auto_approve {
         require_input(cli)?;

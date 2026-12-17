@@ -214,7 +214,8 @@ need `-auto-approve`) go before or after the subcommand.
 one-line hint to add `.oxid/`, `tfplan` and `*.tfplan` to `.gitignore`: the state database and
 saved plans hold secrets. It does not write `.gitignore` itself.
 
-`-target` (`-t`) plans only the targeted resources and what they depend on, so several runs can each
+`-target` (`-t`) plans only the targeted resources and what they depend on (a destroy: and what
+depends on them), so several runs can each
 work on their own resources. It warns, in one line, that other changes may be pending. When the run
 updates or replaces a targeted resource that other resources read (`triggers = { a = x.id }`, not a
 plain `depends_on`), the warning lists those it leaves out: they keep values computed from the old

@@ -920,7 +920,12 @@ impl StateBackend for SqliteBackend {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        // Refused because the database stayed busy: one attempt, no waiting for it again.
+        let busy = error_code == "state_busy";
+        if busy {
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+        }
+        let inserted = conn.execute(
             "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
                 resources_planned, error_message, holder, agent_id, error_code)
              VALUES (?1, ?2, ?3, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
@@ -935,7 +940,12 @@ impl StateBackend for SqliteBackend {
                 agent_id,
                 error_code
             ],
-        )?;
+        );
+        if busy {
+            // rusqlite's default.
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        }
+        inserted?;
         Ok(id)
     }
 

@@ -5980,6 +5980,9 @@ resource "null_resource" "b" {{
 resource "null_resource" "c" {{
   depends_on = [null_resource.a]
 }}
+output "a_id" {{
+  value = null_resource.a.id
+}}
 "#
     ));
     ok(oxid(dir.path(), &["init"]));
@@ -5994,8 +5997,12 @@ resource "null_resource" "c" {{
             out.contains("leaves out resources that read") && out.contains("  - null_resource.b"),
             "{out}"
         );
-        // `c` only waits for `a` (depends_on): it reads nothing of it.
-        assert!(!out.contains("  - null_resource.c"), "{out}");
+        // `c` only waits for `a` (depends_on): it reads nothing of it. The output is planned
+        // with its target.
+        assert!(
+            !out.contains("  - null_resource.c") && !out.contains("  - a_id"),
+            "{out}"
+        );
     }
     let out = ok(oxid_env(
         dir.path(),
@@ -6007,6 +6014,11 @@ resource "null_resource" "c" {{
         "{out}"
     );
     assert!(!out.contains("leaves out"), "{out}");
+    let out = ok(oxid(
+        dir.path(),
+        &["plan", "-destroy", "-target=null_resource.a"],
+    ));
+    assert!(out.contains("and those that depend on them"), "{out}");
 }
 
 /// An apply refused by a held lock prints only the refusal (no plan), and is recorded as a
@@ -6092,7 +6104,9 @@ fn validate_refuses_terraform_data_as_plan_does() {
 fn init_hints_at_gitignore_in_a_repository() {
     let dir = project(NULL_ONLY);
     let out = ok(oxid(dir.path(), &["init"]));
-    assert!(!out.contains(".gitignore"), "not a repository: {out}");
+    if !dir.path().ancestors().any(|a| a.join(".git").exists()) {
+        assert!(!out.contains(".gitignore"), "not a repository: {out}");
+    }
     let git = Command::new("git")
         .args(["init", "-q"])
         .current_dir(dir.path())

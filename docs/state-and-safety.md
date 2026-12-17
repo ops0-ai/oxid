@@ -70,7 +70,8 @@ replaced twice can read 12.
 **`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died; `completed_at`
 stays empty, since when it stopped is unknown) or `refused` (an apply refused before it changed
 anything, with `error_code` `lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or
-`pending_operations`). Which agent changed what is one join:
+`pending_operations`). A failed apply or destroy has `error_code` `apply_failed`, or
+`state_write_failed` when saving state failed. Which agent changed what is one join:
 
 ```sql
 SELECT h.captured_at, h.address, h.action, r.agent_id, r.status
