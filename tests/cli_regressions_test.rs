@@ -6632,3 +6632,32 @@ resource "docker_network" "n" {{ name = "{name}" }}
     assert_eq!(scope, "local");
     assert_eq!(after.status.code(), Some(0), "{}", text(&after));
 }
+
+/// A resource a change reads, saved by another apply with the values this plan refreshed (a
+/// new version, the same object), does not make the plan stale; other values still do.
+#[test]
+fn read_dependency_saved_with_refreshed_values_is_not_stale() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{ type = string }}
+resource "null_resource" "x" {{}}
+resource "null_resource" "y" {{ triggers = {{ x = null_resource.x.id, v = var.v }} }}
+"#
+    ));
+    let v = |s| [("TF_VAR_v", s)];
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid_env(dir.path(), &["apply", "--auto-approve"], &v("1")));
+    let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    let bump = |sql: &str| db.execute(sql, []).unwrap();
+    ok(oxid_env(dir.path(), &["plan", "-out", "p"], &v("2")));
+    bump("UPDATE resources SET version = version + 1 WHERE address = 'null_resource.x'");
+    ok(oxid_env(dir.path(), &["apply", "p"], &v("2")));
+    ok(oxid_env(dir.path(), &["plan", "-out", "p"], &v("3")));
+    bump(
+        "UPDATE resources SET version = version + 1,
+         attributes_json = json_set(attributes_json, '$.triggers', json('{\"z\":\"1\"}'))
+         WHERE address = 'null_resource.x'",
+    );
+    let t = text(&oxid_env(dir.path(), &["apply", "p"], &v("3")));
+    assert!(t.contains("changed in state after this plan"), "{t}");
+}

@@ -898,13 +898,20 @@ impl ResourceEngine {
             }
             for dep in deps {
                 if let Some(p) = planned.get(graph[dep].address()) {
-                    if p.action == ResourceAction::NoOp && p.moved_from.is_none() {
-                        read_deps
-                            .entry(c.address.clone())
-                            .or_default()
-                            .push((p.address.clone(), p.prior_version));
+                    let unchanged = p.action == ResourceAction::NoOp && p.moved_from.is_none();
+                    // Another apply saved the state this plan refreshed (`save_upgraded_states`):
+                    // the same object and values, at a new version.
+                    let saved_as_refreshed = unchanged
+                        && stored_states
+                            .get(&p.address)
+                            .is_some_and(|s| p.prior_state.as_ref() == Some(&s.state));
+                    if unchanged {
+                        read_deps.entry(c.address.clone()).or_default().push((
+                            p.address.clone(),
+                            stored_states.get(&p.address).map(|s| s.version),
+                        ));
                     }
-                    if !unchanged_since_plan(p) {
+                    if !unchanged_since_plan(p) && !saved_as_refreshed {
                         return Err(crate::state::error::Refused::error(
                             "plan_stale",
                             format!(
@@ -1154,9 +1161,21 @@ impl ResourceEngine {
                             let names: Vec<String> = deps.iter().map(|(a, _)| a.clone()).collect();
                             refuse_changing_reads(&*backend, &ws_id, &names, Some(address)).await?;
                             let now = backend.get_resource_versions(&ws_id, &names).await?;
-                            if let Some((dep, _)) =
-                                deps.iter().find(|(a, v)| now.get(a) != v.as_ref())
-                            {
+                            let mut changed = None;
+                            for (dep, v) in deps.iter().filter(|(a, v)| now.get(a) != v.as_ref()) {
+                                // Another apply saved the state this plan refreshed: same values.
+                                let row = backend.get_resource(&ws_id, dep).await?;
+                                let saved = row
+                                    .map(|r| serde_json::from_str(&r.attributes_json))
+                                    .transpose()?;
+                                let refreshed =
+                                    approved.get(dep).and_then(|c| c.prior_state.as_ref());
+                                if v.is_none() || saved.is_none() || saved.as_ref() != refreshed {
+                                    changed = Some(dep);
+                                    break;
+                                }
+                            }
+                            if let Some(dep) = changed {
                                 crate::state::lock::request_stop();
                                 anyhow::bail!(
                                     "{dep} (read by {address}) changed in state while this apply \
@@ -1213,7 +1232,9 @@ impl ResourceEngine {
                                 )
                                 .await
                                 .with_context(|| format!("{}: upgrading state failed", address))?;
-                                record_version = version;
+                                // Or the refresh changed it (see `save_upgraded_states`).
+                                record_version =
+                                    version.or(approved.and_then(|c| c.upgraded_schema_version));
                                 Some(match approved_prior.and_then(|c| c.prior_state.as_ref()) {
                                     Some(prior) => prior.clone(),
                                     None => pad(&state),
@@ -2597,6 +2618,8 @@ impl NodePlanner {
                             Some(refreshed) => {
                                 // Changed outside oxid (or by another resource): apply saves
                                 // it if nothing else changes it, as Terraform saves refreshes.
+                                // shortcut: new private data alone is not saved; compare it
+                                // too if a provider relies on it.
                                 if stored_current.as_ref() != Some(&refreshed) {
                                     upgraded_schema_version = upgraded_schema_version
                                         .or(stored.and_then(|s| s.schema_version))
@@ -5346,6 +5369,9 @@ pub async fn save_upgraded_states(
         }
         // Locked for the write, so a run that locks it next sees the new version and refuses
         // its plan as stale; one that holds it (or the workspace) keeps it.
+        // shortcut: a run that reads it (not locking it) and checks it during this write's few
+        // milliseconds stops as if it were being changed; a fenced write without a lock row
+        // would avoid that if it shows up.
         let lock = match backend
             .acquire_locks(
                 workspace_id,
@@ -5364,7 +5390,11 @@ pub async fn save_upgraded_states(
             {
                 continue;
             }
-            Err(e) => return Err(e),
+            // Best effort (SQLite busy with another run, say): the next apply saves it.
+            Err(e) => {
+                debug!(address = %change.address, error = %format!("{e:#}"), "Not saving the refreshed or upgraded state");
+                continue;
+            }
         };
         let ids: Vec<String> = lock.iter().map(|l| l.lock_id.clone()).collect();
         let saved = save_unchanged_row(backend, workspace_id, change, expected).await;
