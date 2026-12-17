@@ -178,6 +178,12 @@ impl ProviderSchema {
         })
     }
 
+    /// The schema of an in-process provider (the built-in `terraform` provider), as its
+    /// GetProviderSchema would answer.
+    pub fn from_v5(response: super::tfplugin5::get_provider_schema::Response) -> Result<Self> {
+        Self::new(RawSchema::V5(response))
+    }
+
     /// Decode a response previously serialized with [`ProviderSchema::encode`].
     pub fn decode(protocol: ProtocolVersion, bytes: &[u8]) -> Result<Self> {
         use prost::Message;
@@ -1161,6 +1167,98 @@ impl ProviderConnection {
         Ok(self
             .normalize_state(type_name, Some(upgraded))
             .unwrap_or_default())
+    }
+
+    /// Move a stored object of another resource type into `target_type` (MoveResourceState):
+    /// the object as the provider makes it, and its private data. A provider that does not
+    /// implement the call, or refuses the source type, fails it.
+    #[allow(clippy::too_many_arguments)] // the RPC's fields
+    pub async fn move_resource_state(
+        &self,
+        source_provider: &str,
+        source_type: &str,
+        source_version: i64,
+        source_json: &[u8],
+        source_private: &[u8],
+        target_type: &str,
+    ) -> Result<(serde_json::Value, Vec<u8>)> {
+        let timeout_dur = std::time::Duration::from_secs(30);
+        let timed_out = || {
+            anyhow::anyhow!(
+                "MoveResourceState RPC timed out after 30s for {}",
+                target_type
+            )
+        };
+        let failed = |e: tonic::Status| match e.code() {
+            tonic::Code::Unimplemented => anyhow::anyhow!(
+                "Unable to Move Resource State: the provider of {target_type} does not support \
+                 moving resource state from another resource type"
+            ),
+            _ => anyhow::anyhow!("MoveResourceState RPC failed for {}: {}", target_type, e),
+        };
+        let ty = self.schema()?.resource_type(target_type)?;
+        let (state, private) = match self.protocol_version {
+            ProtocolVersion::V5 => {
+                let mut client = self.v5_client.as_ref().context("No v5 client")?.clone();
+                let request = super::tfplugin5::move_resource_state::Request {
+                    source_provider_address: source_provider.to_string(),
+                    source_type_name: source_type.to_string(),
+                    source_schema_version: source_version,
+                    source_state: Some(super::tfplugin5::RawState {
+                        json: source_json.to_vec(),
+                        flatmap: Default::default(),
+                    }),
+                    target_type_name: target_type.to_string(),
+                    source_private: source_private.to_vec(),
+                    ..Default::default()
+                };
+                let inner = tokio::time::timeout(timeout_dur, client.move_resource_state(request))
+                    .await
+                    .map_err(|_| timed_out())?
+                    .map_err(failed)?
+                    .into_inner();
+                check_diagnostics_v5(&inner.diagnostics)?;
+                let state = inner
+                    .target_state
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "moved state"))
+                    .transpose()?;
+                (state, inner.target_private)
+            }
+            ProtocolVersion::V6 => {
+                let mut client = self.v6_client.as_ref().context("No v6 client")?.clone();
+                let request = super::tfplugin6::move_resource_state::Request {
+                    source_provider_address: source_provider.to_string(),
+                    source_type_name: source_type.to_string(),
+                    source_schema_version: source_version,
+                    source_state: Some(super::tfplugin6::RawState {
+                        json: source_json.to_vec(),
+                        flatmap: Default::default(),
+                    }),
+                    target_type_name: target_type.to_string(),
+                    source_private: source_private.to_vec(),
+                    ..Default::default()
+                };
+                let inner = tokio::time::timeout(timeout_dur, client.move_resource_state(request))
+                    .await
+                    .map_err(|_| timed_out())?
+                    .map_err(failed)?
+                    .into_inner();
+                check_diagnostics_v6(&inner.diagnostics)?;
+                let state = inner
+                    .target_state
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "moved state"))
+                    .transpose()?;
+                (state, inner.target_private)
+            }
+        };
+        let state = state
+            .filter(|v| !v.is_null())
+            .with_context(|| format!("MoveResourceState returned no state for {target_type}"))?;
+        Ok((
+            self.normalize_state(target_type, Some(state))
+                .unwrap_or_default(),
+            private,
+        ))
     }
 
     /// Read a data source.

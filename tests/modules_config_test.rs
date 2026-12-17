@@ -793,55 +793,30 @@ terraform {
     assert_eq!(aws.configuration_aliases, ["aws.west"]);
 }
 
-// ─── Refused at load until the track that runs them ──────────────────────────
+// ─── Loaded since T6 runs them ───────────────────────────────────────────────
 
+/// `moved`, `removed`, pre- and postconditions, `replace_triggered_by` and `ignore_changes`
+/// paths load since T6 runs them (they were refused at load until then), in children too.
 #[test]
-fn test_new_constructs_are_refused_at_load() {
+fn test_lifecycle_moved_and_removed_load() {
     let cases = [
-        ("moved {\n  from = a_b.x\n  to = a_b.y\n}", "`moved` blocks are not supported yet"),
-        ("removed {\n  from = a_b.x\n}", "`removed` blocks are not supported yet"),
-        (
-            "data \"a_b\" \"x\" {\n  lifecycle {\n    postcondition {\n      condition = true\n    }\n  }\n}",
-            "data.a_b.x: lifecycle precondition and postcondition blocks are not supported yet",
-        ),
-        (
-            "resource \"a_b\" \"x\" {\n  lifecycle {\n    precondition {\n      condition = true\n    }\n  }\n}",
-            "precondition and postcondition blocks are not supported yet",
-        ),
-        (
-            "resource \"a_b\" \"x\" {\n  lifecycle {\n    replace_triggered_by = [a_b.y]\n  }\n}",
-            "replace_triggered_by is not supported yet",
-        ),
-        (
-            "resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a[0].b]\n  }\n}",
-            "only top-level attribute names are supported yet, got `a[0].b`",
-        ),
+        "moved {\n  from = a_b.x\n  to = a_b.y\n}",
+        "removed {\n  from = a_b.x\n}",
+        "data \"a_b\" \"x\" {\n  lifecycle {\n    postcondition {\n      condition = true\n    }\n  }\n}",
+        "resource \"a_b\" \"x\" {\n  lifecycle {\n    precondition {\n      condition = true\n    }\n  }\n}",
+        "resource \"a_b\" \"x\" {\n  lifecycle {\n    replace_triggered_by = [a_b.y]\n  }\n}",
+        "resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [a[0].b]\n  }\n}",
     ];
-    for (src, want) in cases {
-        hcl(src).unwrap();
+    for src in cases {
         let dir = dir_with(&[("main.tf", src)]);
-        let e = err_of(load_workspace(dir.path()));
-        assert!(e.contains(want), "{src}\n{e}");
+        load_workspace(dir.path()).unwrap_or_else(|e| panic!("{src}: {e:#}"));
     }
-
-    // Top-level `ignore_changes` names still load.
-    let dir = dir_with(&[(
-        "main.tf",
-        "resource \"a_b\" \"x\" {\n  lifecycle {\n    ignore_changes = [tags]\n  }\n}",
-    )]);
-    load_workspace(dir.path()).unwrap();
-
-    // In a child, the error names the module.
     let dir = dir_with(&[
         ("main.tf", "module \"a\" {\n  source = \"./a\"\n}\n"),
         ("a/main.tf", "module \"b\" {\n  source = \"./b\"\n}\n"),
         ("a/b/main.tf", "moved {\n  from = a_b.x\n  to = a_b.y\n}"),
     ]);
-    let e = err_of(load_tree(dir.path()));
-    assert!(
-        e.contains("module.a.module.b: `moved` blocks are not supported yet"),
-        "{e}"
-    );
+    load_tree(dir.path()).unwrap();
 }
 
 /// T4 evaluates `dynamic` blocks, template directives and argument expansion, so they load

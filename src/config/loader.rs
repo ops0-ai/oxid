@@ -179,34 +179,6 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
             );
         }
     }
-    if !workspace.moved.is_empty() {
-        anyhow::bail!("{at}`moved` blocks are not supported yet");
-    }
-    if !workspace.removed.is_empty() {
-        anyhow::bail!("{at}`removed` blocks are not supported yet");
-    }
-    for (r, data) in workspace
-        .resources
-        .iter()
-        .map(|r| (r, ""))
-        .chain(workspace.data_sources.iter().map(|r| (r, "data.")))
-    {
-        let addr = format!("{data}{}.{}", r.resource_type, r.name);
-        let lc = &r.lifecycle;
-        if !lc.preconditions.is_empty() || !lc.postconditions.is_empty() {
-            anyhow::bail!(
-                "{at}{addr}: lifecycle precondition and postcondition blocks are not supported yet"
-            );
-        }
-        if !lc.replace_triggered_by.is_empty() {
-            anyhow::bail!("{at}{addr}: lifecycle.replace_triggered_by is not supported yet");
-        }
-        if let Some(p) = lc.ignore_changes.iter().find(|p| p.contains(['.', '['])) {
-            anyhow::bail!(
-                "{at}{addr}: lifecycle.ignore_changes: only top-level attribute names are supported yet, got `{p}`"
-            );
-        }
-    }
     for m in &workspace.modules {
         if let Some(child) = &m.child {
             let addr = match module_path {

@@ -33,6 +33,8 @@ pub enum ResourceAction {
     Replace,
     Read,
     NoOp,
+    /// Removed from state, not destroyed (a `removed` block without `destroy = true`).
+    Forget,
 }
 
 impl std::fmt::Display for ResourceAction {
@@ -44,6 +46,7 @@ impl std::fmt::Display for ResourceAction {
             ResourceAction::Replace => write!(f, "-/+"),
             ResourceAction::Read => write!(f, "<="),
             ResourceAction::NoOp => write!(f, "(no changes)"),
+            ResourceAction::Forget => write!(f, "."),
         }
     }
 }
@@ -59,6 +62,7 @@ impl ResourceAction {
             ResourceAction::Replace => action::REPLACE,
             ResourceAction::Read => action::READ,
             ResourceAction::NoOp => action::NOOP,
+            ResourceAction::Forget => "forget",
         }
     }
 }
@@ -120,6 +124,10 @@ pub struct PlannedChange {
     /// `x[0]` when `count` is added or removed); apply rewrites it first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
+    /// The object a `moved` block moved to another resource type (MoveResourceState), which
+    /// apply writes at `address` in place of the row at `moved_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_object: Option<MovedObject>,
     /// A replacement made create-new-then-destroy-old (`create_before_destroy`, set or
     /// propagated from a dependent): shown as `+/-`, JSON actions `["create", "delete"]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -153,12 +161,18 @@ pub struct PlanSummary {
     pub deletes: usize,
     pub replaces: usize,
     pub no_ops: usize,
+    /// Objects removed from state without being destroyed (`removed` blocks).
+    #[serde(default)]
+    pub forgets: usize,
     /// Variable values for JSON plan output.
     #[serde(default)]
     pub variables: std::collections::HashMap<String, serde_json::Value>,
     /// Terraform-compatible `configuration` section for JSON plan output.
     #[serde(default)]
     pub configuration: serde_json::Value,
+    /// When the plan started: `plantimestamp()`, the same at apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PlanSummary {
@@ -172,7 +186,7 @@ impl PlanSummary {
 
     /// Whether applying this plan changes anything (resources or addresses in state).
     pub fn has_changes(&self) -> bool {
-        self.creates + self.updates + self.deletes + self.replaces + self.moves() > 0
+        self.creates + self.updates + self.deletes + self.replaces + self.forgets + self.moves() > 0
     }
 }
 
@@ -184,11 +198,16 @@ impl std::fmt::Display for PlanSummary {
             // A replacement both adds and destroys, as Terraform counts it.
             write!(
                 f,
-                "Plan: {} to add, {} to change, {} to destroy.",
+                "Plan: {} to add, {} to change, {} to destroy",
                 self.creates + self.replaces,
                 self.updates,
                 self.deletes + self.replaces
-            )
+            )?;
+            // As OpenTofu: only when there is something to forget.
+            match self.forgets {
+                0 => write!(f, "."),
+                n => write!(f, ", {n} to forget."),
+            }
         }
     }
 }
@@ -200,6 +219,8 @@ pub struct ApplySummary {
     pub added: usize,
     pub changed: usize,
     pub destroyed: usize,
+    /// Removed from state without being destroyed (`removed` blocks).
+    pub forgotten: usize,
     pub failed: usize,
     pub skipped: usize,
     pub elapsed_secs: u64,
@@ -226,6 +247,9 @@ impl std::fmt::Display for ApplySummary {
                 "{} complete! Resources: {} added, {} changed, {} destroyed",
                 action, self.added, self.changed, self.destroyed,
             )?;
+            if self.forgotten > 0 {
+                write!(f, ", {} forgotten", self.forgotten)?;
+            }
         }
         if self.failed > 0 {
             write!(f, ", {} failed", self.failed)?;
@@ -308,15 +332,45 @@ impl ResourceEngine {
             backend.list_outputs(workspace_id, Some("")),
         );
         initialized?;
+        let mut rows = rows?;
 
         // The schemas' types and sensitive attributes, which mark the states (design 0003).
         let types = self.state_types_of(workspace, &provider_map).await;
+        let env = super::functions::FnEnv::new(super::functions::Phase::Plan, chrono::Utc::now());
+        let stored: HashMap<String, StoredInstance> = rows
+            .iter()
+            .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
+            .collect::<Result<_>>()?;
+        let secrets = stored_secrets(&stored);
+        let root_scope = || {
+            EvalScope::from_workspace(workspace)
+                .with_secrets(secrets.clone())
+                .with_types(types.clone())
+                .with_fn_env(env.clone())
+        };
+        // Prior states, then planned ones; the data sources read to expand come first.
+        let resource_states = Arc::new(DashMap::new());
         // A sensitive `for_each` is refused (from its value) before it is expanded, so its
         // keys never show.
-        let (graph, node_map) = match destroy {
-            true => resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?,
-            false => resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?,
-        };
+        let (built, pre_read) = self
+            .expanded_graph(
+                workspace,
+                &provider_map,
+                &var_defaults,
+                &rows,
+                &stored,
+                &resource_states,
+                &root_scope,
+                refresh,
+                destroy,
+            )
+            .await?;
+        let resource_graph::BuiltGraph {
+            graph,
+            nodes: node_map,
+            scopes: built_scopes,
+            ..
+        } = built;
 
         // Target filter: the targets plus their transitive dependencies, or for destroy their
         // transitive dependents (what `destroy -target` removes, see `destroy_addresses`).
@@ -342,23 +396,31 @@ impl ResourceEngine {
 
         // Pre-load existing resource states once: prior states for planning, and the shared
         // map so cross-resource references resolve.
-        let resource_states = Arc::new(DashMap::new());
         let mut prior_states = HashMap::new();
-        let mut rows = rows?;
-        // `x` <-> `x[0]` when `count` was added or removed: planned at the new address.
-        let moves = implied_moves(&graph, &mut rows);
+        // `moved` blocks first, then Terraform's implied moves fill the gaps (`x` <-> `x[0]`
+        // when `count` was added or removed): planned at the new address. A destroy deletes
+        // the stored objects wherever they are.
+        let (mut moves, moved_objects) = match destroy {
+            false => {
+                let pm = &self.provider_manager;
+                explicit_moves(pm, workspace, &graph, &node_map, &mut rows).await?
+            }
+            true => Default::default(),
+        };
+        for (to, from) in implied_moves(&graph, &mut rows) {
+            let original = moves.remove(&from).unwrap_or(from);
+            moves.insert(to, original);
+        }
         // A destroy plan refreshes what destroy removes, as destroy does: objects gone outside
         // oxid drop out, the rest are planned from their current state.
         let mut refreshed = Refreshed::new();
         let to_destroy = match destroy {
-            true => destroy_addresses(workspace, targets, &managed_addresses(&rows))?,
+            true => destroy_addresses_in(&graph, targets, &managed_addresses(&rows)),
             false => Vec::new(),
         };
-        // Before the refresh, which would start a module's provider or drop a gone row.
-        refuse_module_deletes(rows.iter().filter(|r| to_destroy.contains(&r.address)))?;
         if destroy && refresh {
             refreshed = self
-                .refresh_for_destroy(workspace, &rows, &to_destroy)
+                .refresh_rows(&graph, &node_map, workspace, &rows, &to_destroy)
                 .await?;
             rows.retain(|r| refreshed.get(&r.address).is_none_or(|c| !c.state.is_null()));
         }
@@ -369,14 +431,18 @@ impl ResourceEngine {
             };
             prior_states.insert(res.address.clone(), stored);
         }
-        let scope = Arc::new(
-            EvalScope::from_workspace(workspace)
-                .with_graph(&graph)
-                .with_secrets(stored_secrets(&prior_states))
-                .with_types(types),
-        );
+        let scopes = Arc::new(NodeScopes::new(
+            root_scope().with_graph(&graph),
+            &built_scopes,
+        ));
         for (address, stored) in &prior_states {
-            let state = scope.state_value(address, &stored.state, &stored.sensitive_attrs);
+            // A data source read to expand keeps the value read.
+            if pre_read.contains_key(address) {
+                continue;
+            }
+            let state = scopes
+                .root()
+                .state_value(address, &stored.state, &stored.sensitive_attrs);
             resource_states.insert(address.clone(), state);
         }
         // As destroy refuses: those gone outside oxid are only forgotten.
@@ -387,9 +453,16 @@ impl ResourceEngine {
             .collect();
         check_destroy_prevent_destroy(&graph, &to_destroy_set)?;
         // In state but no longer configured: planned for deletion, by their stored provider.
-        let orphans = orphan_rows(&graph, &rows, targets);
-        let destroyed = rows.iter().filter(|r| to_destroy_set.contains(&r.address));
-        refuse_module_deletes(orphans.iter().copied().chain(destroyed))?;
+        let forget = match destroy {
+            true => HashSet::new(),
+            false => forgotten_rows(workspace, &graph, &rows)?,
+        };
+        let (forgets, orphans): (Vec<_>, Vec<_>) = orphan_rows(&graph, &rows, targets)
+            .into_iter()
+            .partition(|r| forget.contains(&r.address));
+        if !destroy {
+            refuse_collapsed_rows(backend, workspace_id, workspace, &orphans, targets).await?;
+        }
         check_orphans_prevent_destroy(workspace, &orphans)?;
         let orphan_graph = orphan_graph(&orphans, &provider_map);
         self.start_orphan_providers(workspace, &orphan_graph)
@@ -398,74 +471,26 @@ impl ResourceEngine {
         // Fail on cycles or bad references in locals before planning anything
         validate_locals(
             &EvalContext::with_states(var_defaults.clone(), Arc::clone(&resource_states))
-                .with_scope(Arc::clone(&scope)),
+                .with_scope(Arc::clone(scopes.root())),
         )?;
 
         let planner = Arc::new(NodePlanner {
             pm: Arc::clone(&self.provider_manager),
             var_defaults: var_defaults.clone(),
-            scope,
+            scopes: Arc::clone(&scopes),
             resource_states,
+            pre_read,
             prior_states,
             refresh,
             destroy,
             targets: target_indices.clone(),
-            data_deps: graph
-                .node_indices()
-                .filter(|&i| matches!(graph[i], DagNode::DataSource { .. }))
-                .map(|i| {
-                    let deps = graph.neighbors_directed(i, petgraph::Direction::Incoming);
-                    (i, deps.collect())
-                })
-                .collect(),
+            data_deps: data_deps(&graph),
+            nodes: node_map.clone(),
+            bases: bases_of(&graph),
             changes: Default::default(),
             errors: Default::default(),
         });
-        let walker_planner = Arc::clone(&planner);
-        let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
-            let planner = Arc::clone(&walker_planner);
-            Box::pin(async move { planner.run(idx, node).await })
-        });
-        // Under -target only the target set is walked: what lies outside plans nothing, and
-        // the set holds what its nodes depend on (destroy: what plans before them is unused).
-        let mut walker = DagWalker::new(self.parallelism);
-        if let Some(ref t) = target_indices {
-            walker = walker.only(t.clone());
-        }
-        let results = walker
-            .walk(
-                &graph,
-                Arc::new(executor),
-                crate::dag::walker::WalkMode::Plan,
-            )
-            .await?;
-
-        let order = resource_graph::topological_order(&graph)?;
-        let mut errors = std::mem::take(&mut *lock(&planner.errors));
-        // Failures that never reached the planner (a panicking node)
-        for r in results {
-            if let NodeStatus::Failed(msg) = r.status {
-                errors
-                    .entry(r.node_index)
-                    .or_insert_with(|| anyhow::anyhow!("{}: {}", r.address, msg));
-            }
-        }
-        if !errors.is_empty() {
-            // Report the first failure in dependency order, so the error is deterministic.
-            let first = order
-                .iter()
-                .position(|i| errors.contains_key(i))
-                .map(|p| order[p])
-                .context("plan failed")?;
-            let err = errors.remove(&first).context("plan failed")?;
-            if errors.is_empty() {
-                return Err(err);
-            }
-            return Err(err.context(format!(
-                "plan failed ({} more resource(s) failed too)",
-                errors.len()
-            )));
-        }
+        let order = self.walk_planner(&graph, &planner).await?;
         let mut planned = std::mem::take(&mut *lock(&planner.changes));
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
@@ -499,7 +524,7 @@ impl ResourceEngine {
                         var_defaults.clone(),
                         Arc::clone(&planner.resource_states),
                     )
-                    .with_scope(Arc::clone(&planner.scope));
+                    .with_scope(Arc::clone(planner.scopes.root()));
                     // Preconditions first, as in OpenTofu: they guard the value.
                     check_output_preconditions(out, &ctx, false)?;
                     let typed = super::eval::eval(&out.value, &ctx)
@@ -520,6 +545,19 @@ impl ResourceEngine {
             }
         }
 
+        // Forgotten: shown as stored, no provider involved (its provider may be gone).
+        for row in &forgets {
+            let stored = &planner.prior_states[&row.address];
+            let mut change = orphan_change(row, stored, stored.state.clone());
+            change.action = ResourceAction::Forget;
+            change.provider_source = stored_provider_instance(row, &provider_map);
+            eprintln!(
+                "\n{} Resource going to be removed from the state: After this plan gets applied, the resource {} will not be managed anymore by oxid. In case you want to manage the resource again, you will have to import it.",
+                "Warning:".yellow().bold(),
+                row.address
+            );
+            changes.push(change);
+        }
         for row in &orphans {
             let stored = &planner.prior_states[&row.address];
             let source = stored_provider_instance(row, &provider_map);
@@ -533,35 +571,13 @@ impl ResourceEngine {
                 upgrade_stored(pm, &source, &row.resource_type, stored, schema.as_deref())
                     .await
                     .with_context(|| format!("{}: upgrading state failed", row.address))?;
-            changes.push(PlannedChange {
-                address: row.address.clone(),
-                action: ResourceAction::Delete,
-                resource_type: row.resource_type.clone(),
-                provider_source: source,
-                planned_state: None,
-                prior_state: Some(match schema {
-                    Some(ref s) => build_full_resource_config(&state, s),
-                    None => state,
-                }),
-                user_config: None,
-                requires_replace: vec![],
-                planned_private: vec![],
-                prior_private: stored.private.clone(),
-                upgraded_schema_version: None,
-                index: row.index_key.as_ref().map(|k| match k.parse::<u64>() {
-                    Ok(n) => serde_json::Value::from(n),
-                    Err(_) => serde_json::Value::String(k.trim_matches('"').to_string()),
-                }),
-                sensitive_attrs: Vec::new(),
-                new_sensitive: Vec::new(),
-                schema_sensitive: Vec::new(),
-                missing_marks: Vec::new(),
-                resave_marks: Vec::new(),
-                prior_version: Some(stored.version),
-                prior_fingerprint: Some(stored.fingerprint),
-                moved_from: None,
-                create_before_destroy: false,
-            });
+            let state = match schema {
+                Some(ref s) => build_full_resource_config(&state, s),
+                None => state,
+            };
+            let mut change = orphan_change(row, stored, state);
+            change.provider_source = source;
+            changes.push(change);
         }
 
         // Per address: blocks counted whole by the schema, and the paths of their sensitive parts.
@@ -569,7 +585,8 @@ impl ResourceEngine {
         let mut schemas = HashMap::new();
         for change in &mut changes {
             change.moved_from = moves.get(&change.address).cloned();
-            let schema = if change.address.starts_with("data.") {
+            change.moved_object = moved_objects.get(&change.address).cloned();
+            let schema = if is_data_address(&change.address) {
                 self.provider_manager
                     .get_data_source_schema(&change.provider_source, &change.resource_type)
                     .await
@@ -641,7 +658,7 @@ impl ResourceEngine {
                 .as_ref()
                 .or(change.prior_state.as_ref());
             let extra = |marks: &[String]| -> std::collections::HashSet<String> {
-                marked_parts(&planner.scope, &change.address, object, marks)
+                marked_parts(planner.scopes.root(), &change.address, object, marks)
                     .iter()
                     .filter(|k| !change.schema_sensitive.contains(k))
                     .filter(|k| !parts.is_some_and(|p| p.contains(k)))
@@ -765,6 +782,8 @@ impl ResourceEngine {
         let deletes = count(ResourceAction::Delete);
         let replaces = count(ResourceAction::Replace);
         let no_ops = count(ResourceAction::NoOp);
+        let forgets = count(ResourceAction::Forget);
+        warn_possible_moves(&changes);
 
         // Build variables map from workspace config (resolved defaults)
         let mut variables = std::collections::HashMap::new();
@@ -797,9 +816,184 @@ impl ResourceEngine {
             deletes,
             replaces,
             no_ops,
+            forgets,
             variables,
             configuration,
+            plan_timestamp: env.plan_timestamp,
         })
+    }
+
+    /// Plan the nodes of `graph` through the DAG walker (`parallelism` at a time; under
+    /// `-target` only the planner's targets). Returns the topological order, or the first
+    /// failure in it, so the error reported does not depend on timing.
+    async fn walk_planner(
+        &self,
+        graph: &resource_graph::ResourceGraph,
+        planner: &Arc<NodePlanner>,
+    ) -> Result<Vec<NodeIndex>> {
+        let walker_planner = Arc::clone(planner);
+        let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
+            let planner = Arc::clone(&walker_planner);
+            Box::pin(async move { planner.run(idx, node).await })
+        });
+        // Under -target only the target set is walked: what lies outside plans nothing, and
+        // the set holds what its nodes depend on (destroy: what plans before them is unused).
+        let mut walker = DagWalker::new(self.parallelism);
+        if let Some(ref t) = planner.targets {
+            walker = walker.only(t.clone());
+        }
+        let results = walker
+            .walk(
+                graph,
+                Arc::new(executor),
+                crate::dag::walker::WalkMode::Plan,
+            )
+            .await?;
+
+        let order = resource_graph::topological_order(graph)?;
+        let mut errors = std::mem::take(&mut *lock(&planner.errors));
+        // Failures that never reached the planner (a panicking node)
+        for r in results {
+            if let NodeStatus::Failed(msg) = r.status {
+                errors
+                    .entry(r.node_index)
+                    .or_insert_with(|| anyhow::anyhow!("{}: {}", r.address, msg));
+            }
+        }
+        if !errors.is_empty() {
+            // Report the first failure in dependency order, so the error is deterministic.
+            let first = order
+                .iter()
+                .position(|i| errors.contains_key(i))
+                .map(|p| order[p])
+                .context("plan failed")?;
+            let err = errors.remove(&first).context("plan failed")?;
+            if errors.is_empty() {
+                return Err(err);
+            }
+            return Err(err.context(format!(
+                "plan failed ({} more resource(s) failed too)",
+                errors.len()
+            )));
+        }
+        Ok(order)
+    }
+
+    /// The graph of `workspace` to plan (design 0002, 4.3). For a destroy, a `count` or
+    /// `for_each` waiting for data sources takes the instances the stored `rows` hold.
+    /// Otherwise the data sources such expansions wait for are read first (with what they
+    /// read, which must be data sources too) and the graph is built again, until none waits;
+    /// one still waiting fails with its error. Never a graph with expansions waiting: its
+    /// rows below a call not expanded would look like orphans. Returns the graph and the
+    /// reads as planned changes (their values are in `states`).
+    #[allow(clippy::too_many_arguments)]
+    async fn expanded_graph(
+        &self,
+        workspace: &WorkspaceConfig,
+        provider_map: &HashMap<String, String>,
+        var_defaults: &HashMap<String, Value>,
+        rows: &[crate::state::models::ResourceState],
+        stored: &HashMap<String, StoredInstance>,
+        states: &Arc<DashMap<String, Value>>,
+        root_scope: &dyn Fn() -> EvalScope,
+        refresh: bool,
+        destroy: bool,
+    ) -> Result<(resource_graph::BuiltGraph, HashMap<String, PlannedChange>)> {
+        use resource_graph::Expansion;
+        if destroy {
+            let addresses: Vec<String> = rows.iter().map(|r| r.address.clone()).collect();
+            let built = resource_graph::build_graph(
+                workspace,
+                provider_map,
+                var_defaults,
+                Expansion::State(&addresses),
+                true,
+            )?;
+            return Ok((built, HashMap::new()));
+        }
+        let mut values: HashMap<String, Value> = HashMap::new();
+        let mut read: HashMap<String, PlannedChange> = HashMap::new();
+        loop {
+            let built = resource_graph::build_graph(
+                workspace,
+                provider_map,
+                var_defaults,
+                Expansion::Data(&values),
+                false,
+            )?;
+            let Some(first) = built.pending.first() else {
+                return Ok((built, read));
+            };
+            let error = first.error.clone();
+            let graph = &built.graph;
+            // Every instance of each data source waited for, and what it reads.
+            let waited: HashSet<&str> = (built.pending.iter())
+                .flat_map(|p| &p.waits_for)
+                .filter_map(|a| built.nodes.get(a))
+                .map(|&i| graph[i].base_address())
+                .collect();
+            let mut wanted = HashSet::new();
+            for i in graph.node_indices() {
+                if matches!(graph[i], DagNode::DataSource { .. })
+                    && waited.contains(graph[i].base_address())
+                {
+                    collect_reachable(graph, i, petgraph::Direction::Incoming, &mut wanted);
+                }
+            }
+            // Only data sources: one reading a managed resource would be read at apply
+            // (OpenTofu reads it at plan when that resource has no change pending; oxid
+            // does not), so the expansion stays unknown.
+            if wanted.is_empty()
+                || wanted
+                    .iter()
+                    .any(|&i| !matches!(graph[i], DagNode::DataSource { .. }))
+            {
+                anyhow::bail!("{error}");
+            }
+            let planner = Arc::new(NodePlanner {
+                pm: Arc::clone(&self.provider_manager),
+                var_defaults: var_defaults.clone(),
+                scopes: Arc::new(NodeScopes::new(
+                    root_scope().with_graph(graph),
+                    &built.scopes,
+                )),
+                resource_states: Arc::clone(states),
+                pre_read: read.clone(),
+                prior_states: (rows.iter())
+                    .filter(|r| r.resource_mode == "data")
+                    .filter_map(|r| Some((r.address.clone(), stored.get(&r.address)?.clone())))
+                    .collect(),
+                refresh,
+                destroy: false,
+                targets: Some(wanted.clone()),
+                data_deps: data_deps(graph),
+                nodes: built.nodes.clone(),
+                bases: bases_of(graph),
+                changes: Default::default(),
+                errors: Default::default(),
+            });
+            self.walk_planner(graph, &planner).await?;
+            let mut progressed = false;
+            for (_, c) in std::mem::take(&mut *lock(&planner.changes)) {
+                if c.planned_state.is_none() || read.contains_key(&c.address) {
+                    continue;
+                }
+                if let Some(v) = states.get(&c.address) {
+                    values.insert(c.address.clone(), v.clone());
+                    read.insert(c.address.clone(), c);
+                    progressed = true;
+                }
+            }
+            // Every instance of a data source or none (one read only at apply): the graph
+            // takes a data source's values whole.
+            let complete = wanted
+                .iter()
+                .filter(|&&i| waited.contains(graph[i].base_address()))
+                .all(|&i| values.contains_key(graph[i].address()));
+            if !progressed || !complete {
+                anyhow::bail!("{error}");
+            }
+        }
     }
 
     /// Apply all planned changes using the event-driven DAG walker.
@@ -816,8 +1010,12 @@ impl ResourceEngine {
         self.initialize_providers(workspace).await?;
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (mut graph, node_map) =
-            resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+        let types = self.state_types_of(workspace, &provider_map).await;
+        // `plantimestamp()` is the plan's.
+        let env = super::functions::FnEnv::new(
+            super::functions::Phase::Apply,
+            plan.plan_timestamp.unwrap_or_else(chrono::Utc::now),
+        );
 
         let pm = Arc::clone(&self.provider_manager);
         let ws_id = workspace_id.to_string();
@@ -837,13 +1035,17 @@ impl ResourceEngine {
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
-        let types = self.state_types_of(workspace, &provider_map).await;
-        let scope = Arc::new(
-            EvalScope::from_workspace(workspace)
-                .with_graph(&graph)
-                .with_secrets(stored_secrets(&stored_states))
-                .with_types(types),
-        );
+        let root_scope = EvalScope::from_workspace(workspace)
+            .with_secrets(stored_secrets(&stored_states))
+            .with_types(types)
+            .with_fn_env(env);
+        // The instances the plan expanded: from the data it read (design 0002, 4.3).
+        let built = plan_graph(workspace, &provider_map, &var_defaults, plan, &root_scope)?;
+        let (mut graph, node_map) = (built.graph, built.nodes);
+        let scopes = Arc::new(NodeScopes::new(
+            root_scope.with_graph(&graph),
+            &built.scopes,
+        ));
 
         // The approved plan must be applied to the objects it was made from: refuse if any
         // changed (or moved) address now holds another object (or none), e.g. replaced by
@@ -852,8 +1054,12 @@ impl ResourceEngine {
             let address = c.moved_from.as_ref().unwrap_or(&c.address);
             match (stored_states.get(address), c.prior_version) {
                 (None, None) => true,
+                // An object moved to another type was planned from what MoveResourceState
+                // made of it: its version is what is checked.
                 (Some(s), Some(v)) => {
-                    s.version == v && c.prior_fingerprint.is_none_or(|f| f == s.fingerprint)
+                    s.version == v
+                        && (c.moved_object.is_some()
+                            || c.prior_fingerprint.is_none_or(|f| f == s.fingerprint))
                 }
                 _ => false,
             }
@@ -944,42 +1150,114 @@ impl ResourceEngine {
                 .collect(),
         );
 
-        // Implied moves first (`x` <-> `x[0]`): the stored object, at its new address.
+        // Moves first (`moved` blocks and implied ones), before anything else is applied:
+        // every move of an object within its type in one transaction (a module move is all or
+        // nothing); an object moved to another type is written at its new address in place of
+        // the old row, each in one transaction.
+        let mut moving = Vec::new();
+        let mut across = Vec::new();
         for c in &plan.changes {
             let Some(ref from) = c.moved_from else {
                 continue;
             };
-            let Some(row) = rows.iter_mut().find(|r| r.address == *from) else {
+            let Some(row) = rows.iter().find(|r| r.address == *from) else {
                 continue;
             };
-            let mut moved = row.clone();
-            moved.address = c.address.clone();
-            moved.index_key = c.index.as_ref().map(|i| match i {
-                serde_json::Value::String(k) => k.clone(),
-                i => i.to_string(),
-            });
-            // One write: an interrupted move must not leave the object at both addresses.
-            moved.version = backend
-                .move_resource(
-                    workspace_id,
-                    from,
-                    &moved.address,
-                    &moved.resource_name,
-                    moved.index_key.as_deref(),
-                    row.version,
-                )
-                .await?;
-            // A state write like the move itself: fatal (nothing has been applied yet).
-            backend
-                .record_resource_history(workspace_id, &c.address, "move", None, run_id)
-                .await
-                .with_context(|| format!("{}: saving the move to history failed", c.address))?;
-            info!(from = %from, to = %c.address, "Moved resource instance");
-            if let Some(mut stored) = stored_states.remove(from) {
-                stored.version = moved.version;
-                stored_states.insert(c.address.clone(), stored);
+            match c.moved_object {
+                Some(ref object) => across.push((c, row.clone(), object)),
+                None => moving.push(crate::state::models::Move {
+                    from: from.clone(),
+                    to: c.address.clone(),
+                    expected_version: row.version,
+                }),
             }
-            *row = moved;
+        }
+        let versions = match moving.is_empty() {
+            true => Vec::new(),
+            false => backend.move_resources(workspace_id, &moving).await?,
+        };
+        let mut moved: Vec<(String, String, i64)> = (moving.iter().zip(versions))
+            .map(|(m, v)| (m.from.clone(), m.to.clone(), v))
+            .collect();
+        for (c, row, object) in across {
+            let to = crate::config::address::Address::parse(&c.address)?;
+            let mut new_row = crate::state::models::ResourceState::new(
+                workspace_id,
+                &c.resource_type,
+                &to.name,
+                &c.address,
+            );
+            new_row.provider_source = object.provider_source.clone();
+            new_row.status = row.status.clone();
+            new_row.attributes_json = serde_json::to_string(&object.state)?;
+            new_row.private = object.private.clone();
+            new_row.schema_version = object.schema_version;
+            new_row.sensitive_attrs = row.sensitive_attrs.clone();
+            let change = |address, write| {
+                crate::state::models::BatchWrite::Change(crate::state::models::ChangeCommit {
+                    workspace_id,
+                    address,
+                    run_id,
+                    write,
+                    history_action: "move",
+                    history_attributes: None,
+                    clears: crate::state::models::JournalClear::Nothing,
+                    journal: None,
+                })
+            };
+            let written = backend
+                .commit_batch(
+                    &[
+                        change(&c.address, RowWrite::Upsert(&new_row, None)),
+                        change(&row.address, RowWrite::Delete(row.version)),
+                    ],
+                    None,
+                )
+                .await
+                .with_context(|| format!("{}: moving {} failed", c.address, row.address))?;
+            let version = written.first().copied().flatten().unwrap_or(row.version);
+            moved.push((row.address.clone(), c.address.clone(), version));
+            let new_stored = StoredInstance::from_row(&new_row)?;
+            stored_states.insert(row.address.clone(), new_stored);
+        }
+        for (from, to, version) in moved {
+            // A state write like the move itself: fatal (nothing has been applied yet).
+            if !plan
+                .changes
+                .iter()
+                .any(|c| c.address == to && c.moved_object.is_some())
+            {
+                backend
+                    .record_resource_history(workspace_id, &to, "move", None, run_id)
+                    .await
+                    .with_context(|| format!("{to}: saving the move to history failed"))?;
+            }
+            info!(from = %from, to = %to, "Moved resource instance");
+            if let Some(mut stored) = stored_states.remove(&from) {
+                stored.version = version;
+                stored_states.insert(to.clone(), stored);
+            }
+            if let Some(row) = rows.iter_mut().find(|r| r.address == from) {
+                row.address = to;
+                row.version = version;
+            }
+        }
+
+        // Forgotten (`removed` blocks): removed from state, never destroyed.
+        let mut forgotten = 0;
+        for c in plan
+            .changes
+            .iter()
+            .filter(|c| c.action == ResourceAction::Forget)
+        {
+            let Some(version) = stored_states.get(&c.address).map(|s| s.version) else {
+                continue;
+            };
+            StateWriter::new(Arc::clone(&backend), workspace_id, run_id)
+                .commit(&c.address, RowWrite::Delete(version), "forget", None, None)
+                .await?;
+            stored_states.remove(&c.address);
+            forgotten += 1;
         }
 
         // Build a map of addresses that have actual changes (non-NoOp) with their action
@@ -1013,7 +1291,6 @@ impl ResourceEngine {
             .into_iter()
             .filter(|r| orphan_set.contains(&r.address))
             .collect();
-        refuse_module_deletes(orphans.iter().copied())?;
         check_orphans_prevent_destroy(workspace, &orphans)?;
         self.start_orphan_providers(workspace, &orphan_graph(&orphans, &provider_map))
             .await?;
@@ -1031,7 +1308,7 @@ impl ResourceEngine {
             writer.clone(),
             workspace_id.to_string(),
             var_defaults.clone(),
-            Arc::clone(&scope),
+            Arc::clone(&scopes),
             Arc::new(DashMap::new()),
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
@@ -1073,7 +1350,7 @@ impl ResourceEngine {
             let backend = Arc::clone(&backend_clone);
             let resource_states = Arc::clone(&resource_states);
             let var_defaults = var_defaults.clone();
-            let scope = Arc::clone(&scope);
+            let scopes = Arc::clone(&scopes);
             let changed_addresses = Arc::clone(&changed_addresses);
             let stored_states = Arc::clone(&stored_states);
             let plan_sensitive = Arc::clone(&plan_sensitive);
@@ -1091,12 +1368,7 @@ impl ResourceEngine {
                         ref index,
                         ..
                     } => {
-                        let eval_ctx = EvalContext::with_states(
-                            var_defaults.clone(),
-                            Arc::clone(&resource_states),
-                        )
-                        .with_scope(scope)
-                        .with_instance(config, index.as_ref());
+                        let eval_ctx = scopes.context(&var_defaults, &resource_states, &node);
                         let schema = pm
                             .get_resource_schema(provider_source, resource_type)
                             .await
@@ -1184,6 +1456,10 @@ impl ResourceEngine {
                             }
                         }
 
+                        // Checked again before the change, where they must be known.
+                        let lc = &config.lifecycle;
+                        let kind = format!("{address}: Resource precondition failed");
+                        super::eval::check_conditions(&lc.preconditions, &eval_ctx, &kind, true)?;
                         let configured = attributes_to_value(&config.attributes, &eval_ctx)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         // Its marked values mask provider text and log lines.
@@ -1243,6 +1519,12 @@ impl ResourceEngine {
                             None => None,
                         };
 
+                        let config_json = match prior_state {
+                            Some(ref prior) => {
+                                ignored_config(&config_json, prior, &lc.ignore_changes)
+                            }
+                            None => config_json,
+                        };
                         let proposed = match prior_state {
                             Some(ref prior) => proposed_state(
                                 schema.as_deref(),
@@ -1610,6 +1892,10 @@ impl ResourceEngine {
                                     destroy_after.as_ref(),
                                 )
                                 .await?;
+                            // On the new object, saved first (as OpenTofu saves it).
+                            let kind = format!("{address}: Resource postcondition failed");
+                            let ctx = eval_ctx.clone().with_self(typed);
+                            super::eval::check_conditions(&lc.postconditions, &ctx, &kind, true)?;
 
                             let resource_id =
                                 new_state.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1669,7 +1955,6 @@ impl ResourceEngine {
                         ref resource_type,
                         ref provider_source,
                         ref config,
-                        ref index,
                         ..
                     } => {
                         // Not in the plan: left out by `-target`
@@ -1678,12 +1963,7 @@ impl ResourceEngine {
                         }
                         // Read during plan: apply uses what the approved plan used, as
                         // Terraform does (a new read can return something else).
-                        let eval_ctx = EvalContext::with_states(
-                            var_defaults.clone(),
-                            Arc::clone(&resource_states),
-                        )
-                        .with_scope(scope)
-                        .with_instance(config, index.as_ref());
+                        let eval_ctx = scopes.context(&var_defaults, &resource_states, &node);
                         let mut marks = plan_sensitive.get(address).cloned().unwrap_or_default();
                         if let Some(state) =
                             approved.get(address).and_then(|c| c.planned_state.clone())
@@ -1692,6 +1972,9 @@ impl ResourceEngine {
                             resource_states.insert(address.clone(), typed);
                             return Ok(Some(state));
                         }
+                        let lc = &config.lifecycle;
+                        let kind = format!("{address}: Resource precondition failed");
+                        super::eval::check_conditions(&lc.preconditions, &eval_ctx, &kind, true)?;
                         let configured = attributes_to_value(&config.attributes, &eval_ctx)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         super::eval::note_marked(&configured);
@@ -1723,7 +2006,10 @@ impl ResourceEngine {
                         // Store data source state for dependent resources
                         let typed = eval_ctx.scope.state_value(address, &state, &marks);
                         super::eval::note_marked(&typed);
-                        resource_states.insert(address.clone(), typed);
+                        resource_states.insert(address.clone(), typed.clone());
+                        let kind = format!("{address}: Resource postcondition failed");
+                        let ctx = eval_ctx.with_self(typed);
+                        super::eval::check_conditions(&lc.postconditions, &ctx, &kind, true)?;
                         Ok(Some(state))
                     }
                     DagNode::Output { .. } => {
@@ -1810,6 +2096,7 @@ impl ResourceEngine {
             added,
             changed,
             destroyed,
+            forgotten,
             failed,
             skipped,
             elapsed_secs,
@@ -1836,8 +2123,6 @@ impl ResourceEngine {
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
-        let (graph, _node_map) =
-            resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
 
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
@@ -1849,6 +2134,8 @@ impl ResourceEngine {
                 &crate::state::models::ResourceFilter::default(),
             )
             .await?;
+        let built = state_graph(workspace, &rows, true)?;
+        let graph = built.graph;
         // At the addresses plan moves them to (`x` <-> `x[0]`), so `prevent_destroy` applies.
         let moves = implied_moves(&graph, &mut rows);
         // Refreshed objects are deleted as they are now; those gone are only removed from state.
@@ -1872,18 +2159,21 @@ impl ResourceEngine {
             stored_states.insert(res.address.clone(), stored);
         }
         let types = self.state_types_of(workspace, &provider_map).await;
-        let scope = Arc::new(
-            EvalScope::from_workspace(workspace)
-                .with_graph(&graph)
-                .with_secrets(stored_secrets(&stored_states))
-                .with_types(types),
-        );
+        let env = super::functions::FnEnv::new(super::functions::Phase::Apply, chrono::Utc::now());
+        let mut root = EvalScope::from_workspace(workspace)
+            .with_graph(&graph)
+            .with_secrets(stored_secrets(&stored_states))
+            .with_types(types)
+            .with_fn_env(env);
+        root.destroying = true;
+        let scopes = Arc::new(NodeScopes::new(root, &built.scopes));
         for (address, stored) in &stored_states {
-            let state = scope.state_value(address, &stored.state, &stored.sensitive_attrs);
+            let state =
+                (scopes.root()).state_value(address, &stored.state, &stored.sensitive_attrs);
             resource_states.insert(address.clone(), state);
         }
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
-            destroy_addresses(workspace, targets, &managed_addresses(&rows))?
+            destroy_addresses_in(&graph, targets, &managed_addresses(&rows))
                 .into_iter()
                 .filter(|a| !gone.contains_key(a))
                 .collect(),
@@ -1934,7 +2224,7 @@ impl ResourceEngine {
             writer.clone(),
             workspace_id.to_string(),
             var_defaults,
-            scope,
+            scopes,
             resource_states,
             stored_states,
             Arc::clone(&to_destroy),
@@ -1997,6 +2287,7 @@ impl ResourceEngine {
             added: 0,
             changed: 0,
             destroyed,
+            forgotten: 0,
             failed,
             skipped,
             elapsed_secs,
@@ -2015,13 +2306,24 @@ impl ResourceEngine {
         rows: &[crate::state::models::ResourceState],
         addresses: &[String],
     ) -> Result<Refreshed> {
+        let built = state_graph(workspace, rows, true)?;
+        self.refresh_rows(&built.graph, &built.nodes, workspace, rows, addresses)
+            .await
+    }
+
+    /// [`Self::refresh_for_destroy`] with the destroy graph `graph` (nodes by address `node_map`).
+    async fn refresh_rows(
+        &self,
+        graph: &resource_graph::ResourceGraph,
+        node_map: &HashMap<String, NodeIndex>,
+        workspace: &WorkspaceConfig,
+        rows: &[crate::state::models::ResourceState],
+        addresses: &[String],
+    ) -> Result<Refreshed> {
         use futures::StreamExt;
         let provider_map = build_provider_map(workspace);
-        let var_defaults = build_variable_defaults(workspace)?;
-        let (graph, node_map) =
-            resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?;
         let wanted: HashSet<&str> = addresses.iter().map(String::as_str).collect();
-        let orphans: Vec<_> = orphan_rows(&graph, rows, &[])
+        let orphans: Vec<_> = orphan_rows(graph, rows, &[])
             .into_iter()
             .filter(|r| wanted.contains(r.address.as_str()))
             .collect();
@@ -2031,7 +2333,6 @@ impl ResourceEngine {
 
         let pm = &self.provider_manager;
         let provider_map = &provider_map;
-        let (graph, node_map) = (&graph, &node_map);
         let mut read: Vec<(&String, Result<StoredInstance>)> =
             futures::stream::iter(rows.iter().filter(|r| wanted.contains(r.address.as_str())))
                 .map(|row| async move {
@@ -2122,6 +2423,12 @@ impl ResourceEngine {
             if running.contains(&pm.instance_key(provider_source)?) {
                 continue;
             }
+            // Configured in a module no longer called: OpenTofu's error.
+            if crate::provider::manager::instance_module(provider_source).is_some() {
+                anyhow::bail!(
+                    "Provider configuration not present: To work with {address} its original provider configuration at {provider_source} is required, but it has been removed. This occurs when a provider configuration is removed while objects created by that provider still exist in the state. Re-add the provider configuration to destroy {address}, after which you can remove the provider configuration again."
+                );
+            }
             let (source, alias) = crate::provider::manager::split_instance(provider_source);
             if let Some(alias) = alias {
                 anyhow::bail!(
@@ -2164,6 +2471,7 @@ impl ResourceEngine {
         use crate::provider::manager::instance_source;
         use futures::{StreamExt, TryStreamExt};
 
+        refuse_builtin_unsupported(workspace)?;
         // Build variable defaults map for resolving var.xxx / local.xxx references
         let var_defaults = build_variable_defaults(workspace)?;
         let ctx = EvalContext::plan_only(var_defaults)
@@ -2213,6 +2521,73 @@ impl ResourceEngine {
             ));
         }
 
+        // The `provider` blocks of child modules that are their own (not standing for a
+        // configuration passed in), each one instance written as tfstate writes it
+        // (`module.a.provider["registry.terraform.io/hashicorp/aws"]`), configured in the
+        // module's scope (a module with a non-empty block has one instance, design 0002 4.3).
+        let tree = config_tree(workspace);
+        for (path, ws) in tree.iter().skip(1) {
+            let (call_path, name) = path
+                .rsplit_once(".module.")
+                .map_or_else(|| ("", path.trim_start_matches("module.")), |(c, n)| (c, n));
+            let caller = tree.iter().find(|(p, _)| p == call_path).map(|(_, w)| *w);
+            let passed = caller
+                .and_then(|c| c.modules.iter().find(|m| m.name == name))
+                .map(|m| &m.providers);
+            let local = build_provider_map(ws);
+            for provider in &ws.providers {
+                let key = match &provider.alias {
+                    Some(a) => format!("{}.{a}", provider.name),
+                    None => provider.name.clone(),
+                };
+                if passed.is_some_and(|p| p.contains_key(&key)) {
+                    continue;
+                }
+                let source = local
+                    .get(&provider.name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("hashicorp/{}", provider.name));
+                let mut instance = format!("{path}.provider[\"{}\"]", provider_fqn(&source));
+                if let Some(a) = &provider.alias {
+                    instance.push_str(&format!(".{a}"));
+                }
+                let label = format!("{path}.provider.{key}");
+                if !keys.insert(pm.instance_key(&instance)?) {
+                    continue;
+                }
+                let user_config = match provider.config.is_empty() {
+                    true => serde_json::json!({}),
+                    false => {
+                        let mut mctx = ctx.clone();
+                        for step in path
+                            .split(".module.")
+                            .map(|s| s.trim_start_matches("module."))
+                        {
+                            mctx = mctx.module_instance(step, None).with_context(|| {
+                                format!("{label}: the module instance is not known")
+                            })?;
+                        }
+                        let configured = attributes_to_value(&provider.config, &mctx)
+                            .with_context(|| format!("{label}: invalid configuration"))?;
+                        super::eval::note_marked(&configured);
+                        super::eval::to_json(&configured)
+                            .with_context(|| format!("{label}: invalid configuration"))?
+                    }
+                };
+                let version = provider
+                    .version_constraint
+                    .clone()
+                    .unwrap_or_else(|| version_constraint(workspace, &source));
+                instances.push((
+                    instance,
+                    version,
+                    label,
+                    user_config,
+                    provider.block_paths.as_ref(),
+                ));
+            }
+        }
+
         // Providers used by resources but without a `provider` block get an empty config;
         // an alias must have its block.
         let provider_map = build_provider_map(workspace);
@@ -2234,35 +2609,30 @@ impl ResourceEngine {
                         alias
                     );
                 }
-                continue;
             }
-            if workspace
-                .providers
-                .iter()
-                .any(|p| p.name == local_name && p.alias.is_none())
-            {
-                continue;
+        }
+        // Every module's resources, by the configuration the tree gives them (checked when
+        // the graph is built): the root's implied defaults start unconfigured.
+        let providers = resource_graph::ModuleProviders::new(workspace, &provider_map)?;
+        for (path, ws) in &tree {
+            for r in ws.resources.iter().chain(&ws.data_sources) {
+                let source = match path.as_str() {
+                    "" => resource_graph::resolve_provider_source(r, &provider_map),
+                    p => providers.resolve(p, r)?,
+                };
+                if source.starts_with("module.")
+                    || crate::provider::manager::split_instance(&source)
+                        .1
+                        .is_some()
+                {
+                    continue; // a `provider` block's, started above
+                }
+                if !keys.insert(pm.instance_key(&source)?) {
+                    continue;
+                }
+                let version = version_constraint(workspace, &source);
+                instances.push((source.clone(), version, source, serde_json::json!({}), None));
             }
-            let source = resource_graph::resolve_provider_source(r, &provider_map);
-            if source == "hashicorp/terraform" {
-                anyhow::bail!(
-                    "the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet"
-                );
-            }
-            if !keys.insert(pm.instance_key(&source)?) {
-                continue;
-            }
-            let version = workspace
-                .terraform_settings
-                .as_ref()
-                .and_then(|tf| {
-                    tf.required_providers
-                        .values()
-                        .find(|r| r.source == source)
-                        .and_then(|r| r.version.clone())
-                })
-                .unwrap_or_else(|| ">= 0.0.0".to_string());
-            instances.push((source.clone(), version, source, serde_json::json!({}), None));
         }
 
         futures::stream::iter(&instances)
@@ -2468,13 +2838,710 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The instances of each resource of `graph`, by base address.
+fn bases_of(graph: &resource_graph::ResourceGraph) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for n in graph.node_weights() {
+        if matches!(n, DagNode::Resource { .. }) {
+            let base = n.base_address().to_string();
+            out.entry(base).or_default().push(n.address().to_string());
+        }
+    }
+    out
+}
+
+/// The part of `v` at the reference steps `path` (`name`, `[0]`, `["k"]`).
+fn json_at<'v>(v: &'v serde_json::Value, path: &[String]) -> Option<&'v serde_json::Value> {
+    let mut at = v;
+    for step in path {
+        at = match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(i) => match i.parse::<usize>() {
+                Ok(n) => at.get(n)?,
+                Err(_) => at.get(serde_json::from_str::<String>(i).ok()?)?,
+            },
+            None => at.get(step)?,
+        };
+    }
+    Some(at)
+}
+
+/// What each data source of `graph` depends on (explicitly or by reference).
+fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Vec<NodeIndex>> {
+    graph
+        .node_indices()
+        .filter(|&i| matches!(graph[i], DagNode::DataSource { .. }))
+        .map(|i| {
+            let deps = graph.neighbors_directed(i, petgraph::Direction::Incoming);
+            (i, deps.collect())
+        })
+        .collect()
+}
+
+/// A provider source by registry address, as the graph builder writes a child's own
+/// configuration (`registry.terraform.io/hashicorp/aws`).
+fn provider_fqn(source: &str) -> String {
+    let s = source.to_ascii_lowercase();
+    match s.matches('/').count() {
+        1 => format!("registry.terraform.io/{s}"),
+        _ => s,
+    }
+}
+
+/// The version constraint of the provider `source` from every module's
+/// `required_providers` (joined, as each module's must hold), `>= 0.0.0` without one.
+fn version_constraint(workspace: &WorkspaceConfig, source: &str) -> String {
+    let want = provider_fqn(source);
+    let mut found: Vec<String> = Vec::new();
+    for (_, ws) in config_tree(workspace) {
+        let required = ws
+            .terraform_settings
+            .iter()
+            .flat_map(|tf| tf.required_providers.values());
+        for r in required.filter(|r| provider_fqn(&r.source) == want) {
+            if let Some(v) = r.version.as_ref().filter(|v| !found.contains(v)) {
+                found.push(v.clone());
+            }
+        }
+    }
+    match found.is_empty() {
+        true => ">= 0.0.0".to_string(),
+        false => found.join(", "),
+    }
+}
+
+/// Refuses what the built-in `terraform` provider does not run (design 0002, 4.4): its
+/// `terraform_remote_state` data source, and any resource type but `terraform_data`.
+pub fn refuse_builtin_unsupported(workspace: &WorkspaceConfig) -> Result<()> {
+    let provider_map = build_provider_map(workspace);
+    let providers = resource_graph::ModuleProviders::new(workspace, &provider_map)?;
+    for (path, ws) in config_tree(workspace) {
+        let all = (ws.resources.iter().map(|r| ("", r)))
+            .chain(ws.data_sources.iter().map(|r| ("data.", r)));
+        for (mode, r) in all {
+            let source = match path.as_str() {
+                "" => resource_graph::resolve_provider_source(r, &provider_map),
+                p => providers.resolve(p, r)?,
+            };
+            if !super::builtin_provider::is_builtin(&source) {
+                continue;
+            }
+            let at = match path.as_str() {
+                "" => String::new(),
+                p => format!("{p}."),
+            };
+            match (mode, r.resource_type.as_str()) {
+                ("", "terraform_data") => {}
+                ("data.", "terraform_remote_state") => anyhow::bail!(
+                    "{at}data.terraform_remote_state.{}: the built-in `terraform` provider's terraform_remote_state is not supported yet",
+                    r.name
+                ),
+                _ => anyhow::bail!(
+                    "{at}{mode}{}.{}: The provider terraform.io/builtin/terraform does not support {} type \"{}\"",
+                    r.resource_type,
+                    r.name,
+                    if mode.is_empty() { "resource" } else { "data source" },
+                    r.resource_type
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+// ─── moved and removed blocks ───────────────────────────────────────────────
+
+/// One end of a `moved` or `removed` block, relative to the declaring module.
+#[derive(Debug, Clone, PartialEq)]
+enum Endpoint {
+    /// A managed resource (`key: None`) or one instance of it.
+    Resource(crate::config::address::Address),
+    /// A module call (its last step without a key) or module instance.
+    Module(crate::config::address::ModuleInstance),
+}
+
+impl Endpoint {
+    fn parse(s: &str) -> Result<Self> {
+        use crate::config::address::{Address, ModuleInstance};
+        match Address::parse(s) {
+            Ok(a) => Ok(Endpoint::Resource(a)),
+            Err(_) => Ok(Endpoint::Module(ModuleInstance::parse(s)?)),
+        }
+    }
+}
+
+/// A `moved` block, by the module path (no instance keys) that declares it.
+struct MoveStatement {
+    path: String,
+    from: Endpoint,
+    to: Endpoint,
+    from_text: String,
+    to_text: String,
+}
+
+/// An object `moved` blocks moved to another resource type, through the destination
+/// provider's MoveResourceState: apply writes it at its new address in place of the old row.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MovedObject {
+    pub state: serde_json::Value,
+    #[serde(default)]
+    pub private: Vec<u8>,
+    pub schema_version: Option<i32>,
+    pub provider_source: String,
+}
+
+/// The instance `address` relative to its first module steps that are an instance of the
+/// module path `path`: (that module instance, the rest of the address), or `None` when the
+/// address is not in such a module.
+fn split_at_path(
+    path: &str,
+    address: &crate::config::address::Address,
+) -> Option<(
+    crate::config::address::ModuleInstance,
+    crate::config::address::Address,
+)> {
+    use crate::config::address::ModuleInstance;
+    let names: Vec<&str> = match path {
+        "" => Vec::new(),
+        p => p.split('.').filter(|s| *s != "module").collect(),
+    };
+    let m = address.module_instance();
+    if m.0.len() < names.len() || (m.0.iter().zip(&names)).any(|((n, _), want)| n != want) {
+        return None;
+    }
+    let prefix = ModuleInstance(m.0[..names.len()].to_vec());
+    let rest = ModuleInstance(m.0[names.len()..].to_vec());
+    let mut rel = address.clone();
+    rel.module = rest.to_string();
+    Some((prefix, rel))
+}
+
+/// `rel` (relative to the module instance `prefix`) as an absolute address.
+fn join_at(
+    prefix: &crate::config::address::ModuleInstance,
+    mut rel: crate::config::address::Address,
+) -> String {
+    let mut steps = prefix.0.clone();
+    steps.extend(rel.module_instance().0);
+    rel.module = crate::config::address::ModuleInstance(steps).to_string();
+    rel.to_string()
+}
+
+/// Where the statement `from` -> `to` puts the object at `rel` (relative to the declaring
+/// module's instance), as OpenTofu's `MoveEndpointInModule.MoveDestination`: `None` when
+/// `from` does not match it. Keys not named are kept; a module call without a key on both
+/// sides moves every instance.
+fn move_destination(
+    from: &Endpoint,
+    to: &Endpoint,
+    rel: &crate::config::address::Address,
+) -> Option<crate::config::address::Address> {
+    use crate::config::address::{Address, Mode, ModuleInstance};
+    match (from, to) {
+        (Endpoint::Resource(f), Endpoint::Resource(t)) => {
+            let same = rel.mode == Mode::Managed
+                && rel.module == f.module
+                && rel.type_ == f.type_
+                && rel.name == f.name;
+            let key = match (&f.key, &t.key) {
+                (None, None) => Some(rel.key.clone()),
+                (f_key, t_key) => (rel.key == *f_key).then(|| t_key.clone()),
+            }?;
+            same.then(|| Address {
+                module: t.module.clone(),
+                mode: Mode::Managed,
+                type_: t.type_.clone(),
+                name: t.name.clone(),
+                key,
+            })
+        }
+        (Endpoint::Module(f), Endpoint::Module(t)) => {
+            let m = rel.module_instance();
+            if m.0.len() < f.0.len() || f.0.is_empty() {
+                return None;
+            }
+            let last = f.0.len() - 1;
+            let whole_call = f.0[last].1.is_none() && t.0.last().is_some_and(|s| s.1.is_none());
+            let matches =
+                (f.0.iter().zip(&m.0).enumerate()).all(|(i, ((fname, fkey), (mname, mkey)))| {
+                    fname == mname && (fkey == mkey || (i == last && whole_call))
+                });
+            if !matches {
+                return None;
+            }
+            let mut steps = t.0.clone();
+            if whole_call {
+                if let Some(s) = steps.last_mut() {
+                    s.1 = m.0[last].1.clone();
+                }
+            }
+            steps.extend(m.0[f.0.len()..].iter().cloned());
+            Some(Address {
+                module: ModuleInstance(steps).to_string(),
+                ..rel.clone()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Every `moved` block of the tree, checked as OpenTofu checks them: both ends of one kind,
+/// no two moving to one address.
+fn move_statements(workspace: &WorkspaceConfig) -> Result<Vec<MoveStatement>> {
+    let mut out: Vec<MoveStatement> = Vec::new();
+    for (path, ws) in config_tree(workspace) {
+        let at = |a: &str| match path.as_str() {
+            "" => a.to_string(),
+            p => format!("{p}.{a}"),
+        };
+        for m in &ws.moved {
+            let (from, to) = (Endpoint::parse(&m.from)?, Endpoint::parse(&m.to)?);
+            let kinds_match = matches!(
+                (&from, &to),
+                (Endpoint::Resource(_), Endpoint::Resource(_))
+                    | (Endpoint::Module(_), Endpoint::Module(_))
+            );
+            if !kinds_match {
+                anyhow::bail!(
+                    "{}: Invalid \"moved\" addresses: The \"from\" and \"to\" addresses must either both refer to resources or both refer to modules.",
+                    at(&m.from)
+                );
+            }
+            if let Some(other) = out.iter().find(|o| o.path == path && o.to_text == m.to) {
+                anyhow::bail!(
+                    "Ambiguous move statements: A statement declared that {} moved to {}, but this statement instead declares that {} moved there. Each resource can have moved from only one source resource.",
+                    at(&other.from_text),
+                    at(&m.to),
+                    at(&m.from)
+                );
+            }
+            out.push(MoveStatement {
+                path: path.clone(),
+                from,
+                to,
+                from_text: m.from.clone(),
+                to_text: m.to.clone(),
+            });
+        }
+    }
+    // A statement moving to where another moves from goes first, so chains collapse.
+    let mut ordered: Vec<MoveStatement> = Vec::new();
+    while !out.is_empty() {
+        let next = (0..out.len())
+            .find(|&i| {
+                !out.iter()
+                    .enumerate()
+                    .any(|(j, o)| j != i && o.path == out[i].path && o.to_text == out[i].from_text)
+            })
+            .context(
+                "Cyclic dependency in move statements: moved blocks move objects in a cycle",
+            )?;
+        ordered.push(out.remove(next));
+    }
+    Ok(ordered)
+}
+
+/// The rows `moved` blocks move (design 0002, 4.4): each statement, in order, moves the
+/// stored objects its `from` matches in every instance of its module to `to` (in memory, as
+/// [`implied_moves`] does). A `from` still configured is an error, a `to` already in state is
+/// skipped with a warning, and a move to another resource type goes through the destination
+/// provider's MoveResourceState when the object is in state. Returns the moves (new address
+/// -> stored address) and the objects moved across types.
+async fn explicit_moves(
+    pm: &ProviderManager,
+    workspace: &WorkspaceConfig,
+    graph: &resource_graph::ResourceGraph,
+    nodes: &HashMap<String, NodeIndex>,
+    rows: &mut [crate::state::models::ResourceState],
+) -> Result<(HashMap<String, String>, HashMap<String, MovedObject>)> {
+    use crate::config::address::Address;
+    let statements = move_statements(workspace)?;
+    let mut moves: HashMap<String, String> = HashMap::new();
+    let mut objects: HashMap<String, MovedObject> = HashMap::new();
+    if statements.is_empty() {
+        return Ok((moves, objects));
+    }
+    // A `from` the configuration still declares (an instance the graph has).
+    for st in &statements {
+        for n in graph.node_weights() {
+            let Ok(a) = Address::parse(n.address()) else {
+                continue;
+            };
+            let Some((_, rel)) = split_at_path(&st.path, &a) else {
+                continue;
+            };
+            if move_destination(&st.from, &st.to, &rel).is_some() {
+                anyhow::bail!(
+                    "Moved object still exists: This statement declares a move from {}, but that resource is still declared. Change your configuration so that this resource will be declared as {} instead.",
+                    st.from_text,
+                    st.to_text
+                );
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    for st in &statements {
+        for i in 0..rows.len() {
+            let Ok(a) = Address::parse(&rows[i].address) else {
+                continue;
+            };
+            let Some((prefix, rel)) = split_at_path(&st.path, &a) else {
+                continue;
+            };
+            let Some(dest) = move_destination(&st.from, &st.to, &rel) else {
+                continue;
+            };
+            let to = join_at(&prefix, dest);
+            if rows.iter().any(|r| r.address == to) {
+                warnings.push(format!("  - {} could not move to {to}", rows[i].address));
+                continue;
+            }
+            let to_address = Address::parse(&to)?;
+            let row = &mut rows[i];
+            let original = moves
+                .remove(&row.address)
+                .unwrap_or_else(|| row.address.clone());
+            if to_address.type_ != row.resource_type {
+                let Some(DagNode::Resource {
+                    provider_source, ..
+                }) = nodes.get(&to).map(|&n| &graph[n])
+                else {
+                    anyhow::bail!(
+                        "{to}: moving {} to another resource type needs {to} in the configuration",
+                        row.address
+                    );
+                };
+                let source = provider_fqn(
+                    crate::provider::manager::split_instance(
+                        &crate::state::models::provider_instance(&row.provider_source),
+                    )
+                    .0,
+                );
+                let stored = StoredInstance::from_row(row)?;
+                let (state, private) = pm
+                    .move_resource_state(
+                        provider_source,
+                        &source,
+                        &row.resource_type,
+                        i64::from(row.schema_version.unwrap_or(0)),
+                        &stored.state,
+                        &row.private,
+                        &to_address.type_,
+                    )
+                    .await
+                    .with_context(|| format!("{to}: moving {} failed", row.address))?;
+                let schema = pm
+                    .get_resource_schema(provider_source, &to_address.type_)
+                    .await;
+                let schema_version = schema.ok().flatten().as_deref().and_then(schema_version_of);
+                row.attributes_json = serde_json::to_string(&state)?;
+                row.private = private.clone();
+                row.schema_version = schema_version;
+                row.provider_source = provider_source.clone();
+                row.resource_type = to_address.type_.clone();
+                objects.insert(
+                    to.clone(),
+                    MovedObject {
+                        state,
+                        private,
+                        schema_version,
+                        provider_source: provider_source.clone(),
+                    },
+                );
+            }
+            row.address = to.clone();
+            row.module_path = to_address.module.clone();
+            row.resource_name = to_address.name.clone();
+            row.index_key = to_address.key.as_ref().map(|k| k.stored());
+            if original != to {
+                moves.insert(to, original);
+            }
+        }
+    }
+    if !warnings.is_empty() {
+        eprintln!(
+            "\n{} Unresolved resource instance address changes: some moves did not succeed due to existing objects already at the intended addresses:\n{}\nThese objects are planned as they are; resolve the conflicts with `oxid state` commands, then plan again.\n",
+            "Warning:".yellow().bold(),
+            warnings.join("\n")
+        );
+    }
+    Ok((moves, objects))
+}
+
+/// The planned change of a stored object no longer configured (`state`: as shown): a delete.
+fn orphan_change(
+    row: &crate::state::models::ResourceState,
+    stored: &StoredInstance,
+    state: serde_json::Value,
+) -> PlannedChange {
+    PlannedChange {
+        address: row.address.clone(),
+        action: ResourceAction::Delete,
+        resource_type: row.resource_type.clone(),
+        provider_source: String::new(),
+        planned_state: None,
+        prior_state: Some(state),
+        user_config: None,
+        requires_replace: vec![],
+        planned_private: vec![],
+        prior_private: stored.private.clone(),
+        upgraded_schema_version: None,
+        index: row.index_key.as_ref().map(|k| match k.parse::<u64>() {
+            Ok(n) => serde_json::Value::from(n),
+            Err(_) => serde_json::Value::String(k.trim_matches('"').to_string()),
+        }),
+        sensitive_attrs: Vec::new(),
+        new_sensitive: Vec::new(),
+        schema_sensitive: Vec::new(),
+        missing_marks: Vec::new(),
+        resave_marks: Vec::new(),
+        prior_version: Some(stored.version),
+        prior_fingerprint: Some(stored.fingerprint),
+        moved_from: None,
+        moved_object: None,
+        create_before_destroy: false,
+    }
+}
+
+/// Warns when a delete and a create of the same resource type, name and key differ only in
+/// module path (design 0002, 4.4): likely a move written without a `moved` block.
+fn warn_possible_moves(changes: &[PlannedChange]) {
+    use crate::config::address::Address;
+    let key = |a: &Address| (a.mode, a.type_.clone(), a.name.clone(), a.key.clone());
+    let creates: Vec<Address> = (changes.iter())
+        .filter(|c| c.action == ResourceAction::Create)
+        .filter_map(|c| Address::parse(&c.address).ok())
+        .collect();
+    for c in changes
+        .iter()
+        .filter(|c| c.action == ResourceAction::Delete)
+    {
+        let Ok(gone) = Address::parse(&c.address) else {
+            continue;
+        };
+        for new in creates
+            .iter()
+            .filter(|n| key(n) == key(&gone) && n.module != gone.module)
+        {
+            eprintln!(
+                "\n{} possible move: {gone} is destroyed and {new} created; add a moved block, or run `oxid state mv {gone} {new}`, to keep the object.",
+                "Warning:".yellow().bold()
+            );
+        }
+    }
+}
+
+/// Refuses deleting a root row that may be one an earlier oxid collapsed (design 0002, 7):
+/// imported (its first history entry is an import), of the type and name of a resource in a
+/// configured module, and not named by `-target`. `moved` and `removed` blocks have been
+/// applied already, so a row they cover is not among `orphans`.
+async fn refuse_collapsed_rows(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    workspace: &WorkspaceConfig,
+    orphans: &[&crate::state::models::ResourceState],
+    targets: &[String],
+) -> Result<()> {
+    let in_modules: HashSet<(&str, &str)> = config_tree(workspace)
+        .into_iter()
+        .skip(1)
+        .flat_map(|(_, ws)| ws.resources.iter())
+        .map(|r| (r.resource_type.as_str(), r.name.as_str()))
+        .collect();
+    for row in orphans.iter().filter(|r| r.module_path.is_empty()) {
+        if !in_modules.contains(&(row.resource_type.as_str(), row.resource_name.as_str())) {
+            continue;
+        }
+        if targets.iter().any(|t| target_selects(t, &row.address)) {
+            continue;
+        }
+        let history = backend
+            .get_resource_history(workspace_id, &row.address, usize::MAX >> 1)
+            .await?;
+        let first = history
+            .iter()
+            .min_by(|a, b| a.captured_at.cmp(&b.captured_at));
+        if first.is_some_and(|h| h.action == "import") {
+            anyhow::bail!(
+                "{a} was imported at a root address and has the type and name of a resource in a module this configuration calls: it may be a row an earlier oxid collapsed from a module (design 0002, section 7), so it is not deleted. Add a `moved` block to the module's address, remove it from state with `oxid state rm {a}`, or delete it on purpose with a targeted destroy (`-target={a}`).",
+                a = row.address
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A `removed` block, by the module path that declares it.
+struct RemoveStatement {
+    path: String,
+    from: Endpoint,
+    from_text: String,
+    destroy: Option<bool>,
+}
+
+/// The stored objects `removed` blocks forget (design 0002, 4.4): those a block without
+/// `destroy = true` matches, in every instance of its module. A `from` still configured is an
+/// error; one without a `lifecycle` block forgets, with OpenTofu's warning.
+fn forgotten_rows(
+    workspace: &WorkspaceConfig,
+    graph: &resource_graph::ResourceGraph,
+    rows: &[crate::state::models::ResourceState],
+) -> Result<HashSet<String>> {
+    use crate::config::address::Address;
+    let mut statements = Vec::new();
+    for (path, ws) in config_tree(workspace) {
+        for r in &ws.removed {
+            statements.push(RemoveStatement {
+                path: path.clone(),
+                from: Endpoint::parse(&r.from)?,
+                from_text: r.from.clone(),
+                destroy: r.destroy,
+            });
+        }
+    }
+    let matches = |st: &RemoveStatement, address: &str| -> bool {
+        let Ok(a) = Address::parse(address) else {
+            return false;
+        };
+        let Some((_, rel)) = split_at_path(&st.path, &a) else {
+            return false;
+        };
+        let to = st.from.clone();
+        move_destination(&st.from, &to, &rel).is_some()
+    };
+    let mut out = HashSet::new();
+    for st in &statements {
+        if graph.node_weights().any(|n| matches(st, n.address())) {
+            let what = match st.from {
+                Endpoint::Resource(_) => "resource",
+                Endpoint::Module(_) => "module",
+            };
+            anyhow::bail!(
+                "Removed {what} block still exists: This statement declares a removal of the {what} {}, but this {what} block still exists in the configuration. Please remove the {what} block.",
+                st.from_text
+            );
+        }
+        if st.destroy.is_none() {
+            eprintln!(
+                "\n{} Missing lifecycle from the removed block: It is recommended for each 'removed' block configured to have also the 'lifecycle' block defined (removed {{ from = {} }}). By not specifying if the resource should be destroyed or not, could lead to unwanted behavior.",
+                "Warning:".yellow().bold(),
+                st.from_text
+            );
+        }
+        if st.destroy == Some(true) {
+            continue;
+        }
+        for r in rows.iter().filter(|r| r.resource_mode != "data") {
+            if matches(st, &r.address) {
+                out.insert(r.address.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ─── Module tree ────────────────────────────────────────────────────────────
+
+/// Every module of the configuration tree with its path without instance keys
+/// (`module.a.module.b`), the root (`""`) first.
+pub fn config_tree(workspace: &WorkspaceConfig) -> Vec<(String, &WorkspaceConfig)> {
+    let mut out = vec![(String::new(), workspace)];
+    let mut i = 0;
+    while i < out.len() {
+        let (path, ws) = (out[i].0.clone(), out[i].1);
+        for m in &ws.modules {
+            if let Some(child) = m.child.as_deref() {
+                let p = match path.as_str() {
+                    "" => format!("module.{}", m.name),
+                    p => format!("{p}.module.{}", m.name),
+                };
+                out.push((p, child));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The module of the tree at the path `path` (module calls by name, no instance keys).
+pub fn module_config<'w>(
+    workspace: &'w WorkspaceConfig,
+    path: &str,
+) -> Option<&'w WorkspaceConfig> {
+    config_tree(workspace)
+        .into_iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, ws)| ws)
+}
+
+/// The scope of every module instance of a graph (design 0002, 4.4), made from the run's root
+/// scope (its types, secrets and phase) and the instances the graph builder expanded.
+pub struct NodeScopes {
+    by_module: HashMap<String, Arc<EvalScope>>,
+}
+
+impl NodeScopes {
+    /// `root`: the run's root scope; `built`: [`resource_graph::BuiltGraph::scopes`].
+    pub fn new(mut root: EvalScope, built: &HashMap<String, Arc<EvalScope>>) -> Self {
+        if let Some(r) = built.get("") {
+            root.expanded = r.expanded.clone();
+        }
+        let mut by_module = HashMap::new();
+        by_module.insert(String::new(), Arc::new(root));
+        let mut children: Vec<&Arc<EvalScope>> =
+            built.values().filter(|s| !s.module.is_empty()).collect();
+        // Callers first: an instance's path is longer than its caller's.
+        children.sort_by_key(|s| s.module.len());
+        for s in children {
+            let caller = s.caller().map(|c| c.module.clone()).unwrap_or_default();
+            let Some(caller) = by_module.get(&caller).cloned() else {
+                continue;
+            };
+            by_module.insert(s.module.clone(), Arc::new(s.called_by(caller)));
+        }
+        Self { by_module }
+    }
+
+    pub fn root(&self) -> &Arc<EvalScope> {
+        &self.by_module[""]
+    }
+
+    /// The scope of the module instance `module` (the root's for one not expanded: an
+    /// orphan's, whose configuration is empty).
+    pub fn get(&self, module: &str) -> &Arc<EvalScope> {
+        self.by_module.get(module).unwrap_or_else(|| self.root())
+    }
+
+    /// The context of `node`: its module instance's scope (with `each.value` of its module
+    /// instances evaluated again where it was not known, see [`EvalScope::refreshed`]) and
+    /// its instance (see [`EvalContext::with_instance`]).
+    pub fn context(
+        &self,
+        var_values: &HashMap<String, Value>,
+        states: &Arc<DashMap<String, Value>>,
+        node: &DagNode,
+    ) -> EvalContext {
+        let base = EvalContext::with_states(var_values.clone(), Arc::clone(states));
+        let scope = self.get(node.module()).refreshed(&base);
+        let ctx = base.with_scope(scope);
+        match node {
+            DagNode::Resource { config, index, .. } | DagNode::DataSource { config, index, .. } => {
+                ctx.with_instance(config, index.as_ref())
+            }
+            DagNode::Output { .. } => ctx,
+        }
+    }
+}
+
 /// Plans one DAG node at a time for the walker; shared by all plan tasks.
 struct NodePlanner {
     pm: Arc<ProviderManager>,
     var_defaults: HashMap<String, Value>,
-    scope: Arc<EvalScope>,
+    scopes: Arc<NodeScopes>,
     /// Prior states, then planned states as nodes finish (read by dependents).
     resource_states: Arc<DashMap<String, Value>>,
+    /// Data sources read already to expand a `count` / `for_each` (their values are in
+    /// `resource_states`): planned as read then.
+    pre_read: HashMap<String, PlannedChange>,
     /// Stored states, as loaded at the start of the plan.
     prior_states: HashMap<String, StoredInstance>,
     refresh: bool,
@@ -2482,6 +3549,10 @@ struct NodePlanner {
     targets: Option<std::collections::HashSet<NodeIndex>>,
     /// What each data source depends on (explicitly or by reference).
     data_deps: HashMap<NodeIndex, Vec<NodeIndex>>,
+    /// The graph's nodes by address, and resources' instances by base address (for
+    /// `replace_triggered_by`).
+    nodes: HashMap<String, NodeIndex>,
+    bases: HashMap<String, Vec<String>>,
     changes: std::sync::Mutex<HashMap<NodeIndex, PlannedChange>>,
     errors: std::sync::Mutex<HashMap<NodeIndex, anyhow::Error>>,
 }
@@ -2492,6 +3563,10 @@ impl NodePlanner {
         // Every node still plans after a failure (plan is read-only), so the error reported
         // first in dependency order does not depend on timing.
         if skip {
+            return Ok(None);
+        }
+        if let Some(change) = self.pre_read.get(node.address()) {
+            lock(&self.changes).insert(idx, change.clone());
             return Ok(None);
         }
         // A data source depending on pending changes is read during apply, as in OpenTofu
@@ -2518,15 +3593,83 @@ impl NodePlanner {
         }
     }
 
-    /// The context of the instance `index` of `config` (see [`EvalContext::with_instance`]).
-    fn instance_ctx(
-        &self,
-        config: &crate::config::types::ResourceConfig,
-        index: Option<&crate::config::types::ResourceIndex>,
-    ) -> EvalContext {
-        EvalContext::with_states(self.var_defaults.clone(), Arc::clone(&self.resource_states))
-            .with_scope(Arc::clone(&self.scope))
-            .with_instance(config, index)
+    /// The context of `node` (see [`NodeScopes::context`]).
+    fn instance_ctx(&self, node: &DagNode) -> EvalContext {
+        self.scopes
+            .context(&self.var_defaults, &self.resource_states, node)
+    }
+
+    /// Whether a reference in `node`'s `lifecycle.replace_triggered_by` names a change
+    /// planned already (its dependencies plan first), as OpenTofu decides it: a resource
+    /// instance (or any instance of a whole resource) planned to be created, updated or
+    /// replaced; an attribute of one whose value changes or is not known yet.
+    fn replace_triggered(&self, node: &DagNode, ctx: &EvalContext) -> Result<bool> {
+        let DagNode::Resource {
+            address, config, ..
+        } = node
+        else {
+            return Ok(false);
+        };
+        let invalid = || {
+            anyhow::anyhow!(
+                "{address}: Invalid replace_triggered_by expression: only references to managed \
+                 resources, their instances and attributes are allowed"
+            )
+        };
+        for expr in &config.lifecycle.replace_triggered_by {
+            let crate::config::types::Expression::Reference(parts) = expr else {
+                return Err(invalid());
+            };
+            if parts.len() < 2 || parts[0] == "data" || parts[1].starts_with('[') {
+                return Err(invalid());
+            }
+            let base = match node.module() {
+                "" => format!("{}.{}", parts[0], parts[1]),
+                m => format!("{m}.{}.{}", parts[0], parts[1]),
+            };
+            let (instances, path) = match parts.get(2).filter(|p| p.starts_with('[')) {
+                Some(index) => {
+                    let inner = &index[1..index.len() - 1];
+                    let key = crate::hcl::parser::parse_expression_str(inner)
+                        .and_then(|e| super::eval::eval_expression(&e, ctx))
+                        .with_context(|| format!("{address}: in replace_triggered_by"))?;
+                    let one = super::eval::instance_address(&base, &key)?;
+                    (vec![one], &parts[3..])
+                }
+                None => (
+                    self.bases.get(&base).cloned().unwrap_or_default(),
+                    &parts[2..],
+                ),
+            };
+            let changes = lock(&self.changes);
+            for instance in &instances {
+                let Some(c) = self.nodes.get(instance).and_then(|i| changes.get(i)) else {
+                    continue;
+                };
+                let triggered = match path.is_empty() {
+                    true => matches!(
+                        c.action,
+                        ResourceAction::Create | ResourceAction::Update | ResourceAction::Replace
+                    ),
+                    false => {
+                        let at = |v: &Option<serde_json::Value>| {
+                            v.as_ref().and_then(|v| json_at(v, path)).cloned()
+                        };
+                        let after = at(&c.planned_state);
+                        after.as_ref().is_some_and(contains_unknown) || at(&c.prior_state) != after
+                    }
+                };
+                if triggered {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The root scope, whose types read any instance's state (see [`EvalScope::state_value`]).
+    fn scope(&self) -> &Arc<EvalScope> {
+        self.scopes.root()
     }
 
     /// `pending`: a data source's dependencies have changes pending.
@@ -2542,7 +3685,14 @@ impl NodePlanner {
                 index,
                 ..
             } => {
-                let eval_ctx = self.instance_ctx(config, index.as_ref());
+                let eval_ctx = self.instance_ctx(node);
+                let lc = &config.lifecycle;
+                // Preconditions before the resource is planned, as in OpenTofu; one not known
+                // yet is checked at apply.
+                if !self.destroy {
+                    let kind = format!("{address}: Resource precondition failed");
+                    super::eval::check_conditions(&lc.preconditions, &eval_ctx, &kind, false)?;
+                }
 
                 // Build the proposed config as JSON; what it marks marks the planned state.
                 let configured = attributes_to_value(&config.attributes, &eval_ctx)
@@ -2631,7 +3781,7 @@ impl NodePlanner {
                                         .or(schema.as_deref().and_then(schema_version_of));
                                 }
                                 let marks = &stored.map(|s| s.sensitive_attrs.clone());
-                                let typed = self.scope.state_value(
+                                let typed = self.scope().state_value(
                                     address,
                                     &refreshed,
                                     marks.as_deref().unwrap_or_default(),
@@ -2652,7 +3802,7 @@ impl NodePlanner {
                         // --refresh=false (or refreshed already): the prior state as loaded
                         let marks = stored.map(|s| s.sensitive_attrs.as_slice());
                         let typed =
-                            self.scope
+                            self.scope()
                                 .state_value(address, &padded, marks.unwrap_or_default());
                         resource_states.insert(address.clone(), typed);
                         Some(padded)
@@ -2665,6 +3815,12 @@ impl NodePlanner {
                 if self.destroy && prior_state.is_none() {
                     return Ok(None);
                 }
+                // The ignored parts of the configuration are the prior object's, in what is
+                // sent as the configuration too (a replacement keeps them), as in OpenTofu.
+                let config_json = match prior_state {
+                    Some(ref prior) => ignored_config(&config_json, prior, &lc.ignore_changes),
+                    None => config_json,
+                };
                 let proposed_new = if self.destroy {
                     None
                 } else {
@@ -2705,10 +3861,16 @@ impl NodePlanner {
                         &plan_result.requires_replace,
                     )
                 };
-                // A tainted object (a create that failed part way) is replaced, as in OpenTofu.
+                // A tainted object (a create that failed part way) is replaced, as in OpenTofu,
+                // and so is one whose `replace_triggered_by` names a change.
                 let action = match action {
                     ResourceAction::NoOp | ResourceAction::Update
                         if stored.is_some_and(|s| s.tainted) =>
+                    {
+                        ResourceAction::Replace
+                    }
+                    ResourceAction::NoOp | ResourceAction::Update
+                        if !self.destroy && self.replace_triggered(node, &eval_ctx)? =>
                     {
                         ResourceAction::Replace
                     }
@@ -2758,10 +3920,15 @@ impl NodePlanner {
                         if let Some(k) = kept {
                             marks.extend(kept_parts(&k.sensitive_attrs, &k.state, ignore));
                         }
-                        let typed = self.scope.state_value(address, planned, &marks);
+                        let typed = self.scope().state_value(address, planned, &marks);
                         resource_states.insert(address.clone(), typed.clone());
                         // Its marked values mask provider text and log lines.
                         super::eval::note_marked(&typed);
+                        // Postconditions on the planned object (`self`); one not known yet
+                        // is checked at apply.
+                        let kind = format!("{address}: Resource postcondition failed");
+                        let ctx = eval_ctx.clone().with_self(typed);
+                        super::eval::check_conditions(&lc.postconditions, &ctx, &kind, false)?;
                     }
                 }
 
@@ -2789,6 +3956,7 @@ impl NodePlanner {
                     prior_version: stored.map(|s| s.version),
                     prior_fingerprint: stored.map(|s| s.fingerprint),
                     moved_from: None,
+                    moved_object: None,
                     create_before_destroy,
                 }))
             }
@@ -2821,6 +3989,7 @@ impl NodePlanner {
                     prior_version: None,
                     prior_fingerprint: None,
                     moved_from: None,
+                    moved_object: None,
                     create_before_destroy: false,
                 };
 
@@ -2845,11 +4014,14 @@ impl NodePlanner {
                     });
                 }
 
-                let configured = attributes_to_value(
-                    &config.attributes,
-                    &self.instance_ctx(config, index.as_ref()),
-                )
-                .with_context(|| format!("{}: invalid configuration", address))?;
+                let data_ctx = self.instance_ctx(node);
+                let lc = &config.lifecycle;
+                if !self.destroy {
+                    let kind = format!("{address}: Resource precondition failed");
+                    super::eval::check_conditions(&lc.preconditions, &data_ctx, &kind, false)?;
+                }
+                let configured = attributes_to_value(&config.attributes, &data_ctx)
+                    .with_context(|| format!("{}: invalid configuration", address))?;
                 super::eval::note_marked(&configured);
                 let user_config = super::eval::to_json(&configured)
                     .with_context(|| format!("{}: invalid configuration", address))?;
@@ -2884,8 +4056,8 @@ impl NodePlanner {
                     );
                     // Read at apply: unknown, but for what its configuration gives, which keeps
                     // its marks (OpenTofu's `PlannedDataResourceObject`).
-                    let base = address.split('[').next().unwrap_or_default();
-                    let planned = planned_data_object(self.scope.unplanned(base), &configured);
+                    let base = super::eval::type_key(address);
+                    let planned = planned_data_object(self.scope().unplanned(&base), &configured);
                     resource_states.insert(address.clone(), planned);
                     return Ok(Some(read_change(None, Some(user_config), configured_marks)));
                 }
@@ -2922,10 +4094,13 @@ impl NodePlanner {
                     id_str,
                 );
                 let typed = self
-                    .scope
+                    .scope()
                     .state_value(address, &data_state, &configured_marks);
                 super::eval::note_marked(&typed);
-                resource_states.insert(address.clone(), typed);
+                resource_states.insert(address.clone(), typed.clone());
+                let kind = format!("{address}: Resource postcondition failed");
+                let ctx = data_ctx.with_self(typed);
+                super::eval::check_conditions(&lc.postconditions, &ctx, &kind, false)?;
                 Ok(Some(read_change(
                     Some(data_state),
                     Some(user_config),
@@ -3392,39 +4567,53 @@ impl ResourceEngine {
         provider_map: &HashMap<String, String>,
     ) -> HashMap<String, StateType> {
         let mut types = HashMap::new();
-        let configs = workspace.resources.iter().map(|r| (r, false));
-        for (r, data) in configs.chain(workspace.data_sources.iter().map(|d| (d, true))) {
-            let source = resource_graph::resolve_provider_source(r, provider_map);
-            let pm = &self.provider_manager;
-            let (base, schema) = match data {
-                true => (
-                    format!("data.{}.{}", r.resource_type, r.name),
-                    pm.get_data_source_schema(&source, &r.resource_type).await,
-                ),
-                false => (
-                    format!("{}.{}", r.resource_type, r.name),
-                    pm.get_resource_schema(&source, &r.resource_type).await,
-                ),
-            };
-            let keys = schema
-                .ok()
-                .flatten()
-                .as_deref()
-                .map(schema_sensitive_keys)
-                .unwrap_or_default();
-            let ty = match data {
-                true => pm.data_source_type(&source, &r.resource_type).await,
-                false => pm.resource_type(&source, &r.resource_type).await,
-            };
-            // Without a type the states keep their JSON's, but the schema's marks still apply.
-            if ty.is_ok() || !keys.is_empty() {
-                types.insert(
-                    base,
-                    StateType {
-                        ty: ty.unwrap_or(crate::cty::Type::Dynamic),
-                        sensitive: keys,
+        let providers = resource_graph::ModuleProviders::new(workspace, provider_map).ok();
+        for (path, ws) in config_tree(workspace) {
+            let configs = ws.resources.iter().map(|r| (r, false));
+            for (r, data) in configs.chain(ws.data_sources.iter().map(|d| (d, true))) {
+                let source = match (path.as_str(), &providers) {
+                    ("", _) => resource_graph::resolve_provider_source(r, provider_map),
+                    (p, Some(providers)) => match providers.resolve(p, r) {
+                        Ok(s) => s,
+                        Err(_) => continue,
                     },
-                );
+                    (_, None) => continue,
+                };
+                let pm = &self.provider_manager;
+                let prefix = match path.as_str() {
+                    "" => String::new(),
+                    p => format!("{p}."),
+                };
+                let (base, schema) = match data {
+                    true => (
+                        format!("{prefix}data.{}.{}", r.resource_type, r.name),
+                        pm.get_data_source_schema(&source, &r.resource_type).await,
+                    ),
+                    false => (
+                        format!("{prefix}{}.{}", r.resource_type, r.name),
+                        pm.get_resource_schema(&source, &r.resource_type).await,
+                    ),
+                };
+                let keys = schema
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .map(schema_sensitive_keys)
+                    .unwrap_or_default();
+                let ty = match data {
+                    true => pm.data_source_type(&source, &r.resource_type).await,
+                    false => pm.resource_type(&source, &r.resource_type).await,
+                };
+                // Without a type the states keep their JSON's, but the schema's marks still apply.
+                if ty.is_ok() || !keys.is_empty() {
+                    types.insert(
+                        base,
+                        StateType {
+                            ty: ty.unwrap_or(crate::cty::Type::Dynamic),
+                            sensitive: keys,
+                        },
+                    );
+                }
             }
         }
         types
@@ -3542,9 +4731,21 @@ fn own_marks(
         let top = crate::cty::path::path_steps(m).0;
         ignore.iter().any(|i| i == "all" || i == top)
     };
+    // Under a path (`a[0].b`) the configuration's marks and the kept ones both stay: more
+    // marks, never fewer.
+    let in_path = |m: &String| {
+        let top = crate::cty::path::path_steps(m).0;
+        (ignore.iter().filter(|i| i.contains(['.', '['])))
+            .any(|i| i.split(['.', '[']).next() == Some(top))
+    };
     let mut out: Vec<String> = match kept {
         Some(prior) => (configured.iter().filter(|m| !ignored(m)))
-            .chain(prior.sensitive_attrs.iter().filter(|m| ignored(m)))
+            .chain(
+                prior
+                    .sensitive_attrs
+                    .iter()
+                    .filter(|m| ignored(m) || in_path(m)),
+            )
             .cloned()
             .collect(),
         None => configured.to_vec(),
@@ -3886,23 +5087,36 @@ pub fn configured_marks_of(
     rows: &[crate::state::models::ResourceState],
     schemas: &HashMap<String, Arc<serde_json::Value>>,
 ) -> Result<HashMap<String, Vec<String>>> {
-    let (graph, _) =
-        resource_graph::build_resource_dag(workspace, &build_provider_map(workspace), var_values)?;
+    let built = resource_graph::build_graph(
+        workspace,
+        &build_provider_map(workspace),
+        var_values,
+        resource_graph::Expansion::State(
+            &rows.iter().map(|r| r.address.clone()).collect::<Vec<_>>(),
+        ),
+        false,
+    )?;
+    let graph = &built.graph;
     let types = schemas
         .iter()
         .map(|(base, schema)| {
             let ty = schema.get("block").map(crate::cty::Type::implied_by_block);
             let ty = ty.and_then(Result::ok).unwrap_or(crate::cty::Type::Dynamic);
             let sensitive = schema_sensitive_keys(schema);
-            (base.clone(), StateType { ty, sensitive })
+            (
+                super::eval::type_key(base).into_owned(),
+                StateType { ty, sensitive },
+            )
         })
         .collect();
-    let scope = Arc::new(
+    let scopes = NodeScopes::new(
         EvalScope::from_workspace(workspace)
-            .with_graph(&graph)
+            .with_graph(graph)
             .with_secrets(row_secrets(rows))
             .with_types(types),
+        &built.scopes,
     );
+    let scope = scopes.root();
     let states: Arc<DashMap<String, Value>> = Arc::new(DashMap::new());
     for r in rows {
         if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
@@ -3913,23 +5127,15 @@ pub fn configured_marks_of(
     let mut out = HashMap::new();
     for node in graph.node_weights() {
         let (DagNode::Resource {
-            address,
-            config,
-            index,
-            ..
+            address, config, ..
         }
         | DagNode::DataSource {
-            address,
-            config,
-            index,
-            ..
+            address, config, ..
         }) = node
         else {
             continue;
         };
-        let ctx = EvalContext::with_states(var_values.clone(), Arc::clone(&states))
-            .with_scope(Arc::clone(&scope))
-            .with_instance(config, index.as_ref());
+        let ctx = scopes.context(var_values, &states, node);
         let value = attributes_to_value(&config.attributes, &ctx)
             .with_context(|| format!("{address}: invalid configuration"))?;
         // Under an attribute `ignore_changes` keeps, the stored object's value and marks stay
@@ -4554,14 +5760,54 @@ fn targeted_nodes(
     let mut included = std::collections::HashSet::new();
     for idx in graph.node_indices() {
         let node = &graph[idx];
-        if targets
-            .iter()
-            .any(|t| node.address() == t || node.base_address() == t)
-        {
+        if matches!(node, DagNode::Output { .. }) {
+            continue;
+        }
+        if targets.iter().any(|t| target_selects(t, node.address())) {
             collect_reachable(graph, idx, direction, &mut included);
         }
     }
     included
+}
+
+/// Whether the `-target` address `target` selects the instance `address` (design 0002, 4.4):
+/// a resource (`module.a.x.y`) selects its instances, an instance (`x.y[0]`) itself, a module
+/// (`module.a`, `module.a[0]`) everything in it and in the modules it calls. A module step
+/// without a key selects every instance of the call, as `tofu plan -target` does
+/// (`module.b.x.y` selects `module.b["k"].x.y`).
+pub fn target_selects(target: &str, address: &str) -> bool {
+    use crate::config::address::{Address, ModuleInstance};
+    let Ok(a) = Address::parse(address) else {
+        return target == address || address.split('[').next() == Some(target);
+    };
+    let m = a.module_instance();
+    let within = |t: &ModuleInstance, whole: bool| {
+        (if whole {
+            t.0.len() == m.0.len()
+        } else {
+            t.0.len() <= m.0.len()
+        }) && (t.0.iter().zip(&m.0))
+            .all(|((tn, tk), (mn, mk))| tn == mn && (tk.is_none() || tk == mk))
+    };
+    if let Ok(t) = Address::parse(target) {
+        return t.mode == a.mode
+            && t.type_ == a.type_
+            && t.name == a.name
+            && (t.key.is_none() || t.key == a.key)
+            && within(&t.module_instance(), true);
+    }
+    match ModuleInstance::parse(target) {
+        Ok(t) => !t.is_root() && within(&t, false),
+        Err(_) => false,
+    }
+}
+
+/// Whether the address `a` (stored or configured) is a data source's.
+pub fn is_data_address(a: &str) -> bool {
+    match crate::config::address::Address::parse(a) {
+        Ok(a) => a.mode == crate::config::address::Mode::Data,
+        Err(_) => a.starts_with("data."),
+    }
 }
 
 /// Fail if another run is changing one of the `read` resources (it holds a lock, or has an
@@ -4675,7 +5921,7 @@ fn destroy_executor(
     writer: StateWriter,
     ws_id: String,
     var_defaults: HashMap<String, Value>,
-    scope: Arc<EvalScope>,
+    scopes: Arc<NodeScopes>,
     resource_states: Arc<DashMap<String, Value>>,
     stored_states: Arc<HashMap<String, StoredInstance>>,
     to_destroy: Arc<std::collections::HashSet<String>>,
@@ -4687,7 +5933,7 @@ fn destroy_executor(
         let ws_id = ws_id.clone();
         let writer = writer.clone();
         let var_defaults = var_defaults.clone();
-        let scope = Arc::clone(&scope);
+        let scopes = Arc::clone(&scopes);
         let resource_states = Arc::clone(&resource_states);
         let stored_states = Arc::clone(&stored_states);
         let to_destroy = Arc::clone(&to_destroy);
@@ -4699,7 +5945,6 @@ fn destroy_executor(
                 ref resource_type,
                 ref provider_source,
                 ref config,
-                ref index,
                 ..
             } = node
             else {
@@ -4713,9 +5958,7 @@ fn destroy_executor(
                 debug!(address = %address, "Not selected for destroy, skipping");
                 return Ok(None);
             };
-            let eval_ctx = EvalContext::with_states(var_defaults, resource_states)
-                .with_scope(scope)
-                .with_instance(config, index.as_ref());
+            let eval_ctx = scopes.context(&var_defaults, &resource_states, &node);
 
             let schema = pm
                 .get_resource_schema(provider_source, resource_type)
@@ -4825,36 +6068,10 @@ fn orphan_rows<'a>(
         .map(|n| n.address())
         .collect();
     rows.iter()
-        .filter(|r| r.resource_mode != "data" && !r.address.starts_with("data."))
+        .filter(|r| r.resource_mode != "data" && !is_data_address(&r.address))
         .filter(|r| !declared.contains(r.address.as_str()))
-        .filter(|r| {
-            let base = r.address.split('[').next().unwrap_or(&r.address);
-            targets.is_empty() || targets.iter().any(|t| *t == r.address || t == base)
-        })
+        .filter(|r| targets.is_empty() || targets.iter().any(|t| target_selects(t, &r.address)))
         .collect()
-}
-
-/// Refuses deleting rows in modules (`module_path` set): until configurations with modules
-/// load, plan, apply and destroy cannot address them correctly (type, mode, `-target`).
-pub fn refuse_module_deletes<'a>(
-    rows: impl IntoIterator<Item = &'a crate::state::models::ResourceState>,
-) -> Result<()> {
-    let mut in_modules: Vec<&str> = rows
-        .into_iter()
-        .filter(|r| !r.module_path.is_empty())
-        .map(|r| r.address.as_str())
-        .collect();
-    if in_modules.is_empty() {
-        return Ok(());
-    }
-    in_modules.sort();
-    anyhow::bail!(
-        "This would delete resources in modules: {}. Oxid cannot plan changes to resources in \
-         modules yet; configurations with modules arrive in a later release. Nothing was \
-         changed. To stop tracking them without destroying anything, run `oxid state rm \
-         <address>` (a module instance such as `module.a` removes every row in it).",
-        in_modules.join(", ")
-    )
 }
 
 /// The provider instance recorded for a stored resource: oxid's `hashicorp/aws[.alias]`, or
@@ -4931,13 +6148,66 @@ pub fn implied_destroy_moves(
     workspace: &WorkspaceConfig,
     rows: &mut [crate::state::models::ResourceState],
 ) -> Result<HashMap<String, String>> {
-    let var_defaults = build_variable_defaults(workspace)?;
-    let (graph, _) = resource_graph::build_destroy_dag(
+    let graph = state_graph(workspace, rows, true)?.graph;
+    Ok(implied_moves(&graph, rows))
+}
+
+/// The graph of `workspace` for the commands that read no data source (design 0002, 4.3): a
+/// `count` or `for_each` waiting for one takes the instances the stored `rows` hold under its
+/// address. `destroy`: a sensitive `for_each` is taken.
+pub fn state_graph(
+    workspace: &WorkspaceConfig,
+    rows: &[crate::state::models::ResourceState],
+    destroy: bool,
+) -> Result<resource_graph::BuiltGraph> {
+    let addresses: Vec<String> = rows.iter().map(|r| r.address.clone()).collect();
+    resource_graph::build_graph(
         workspace,
         &build_provider_map(workspace),
-        &var_defaults,
+        &build_variable_defaults(workspace)?,
+        resource_graph::Expansion::State(&addresses),
+        destroy,
+    )
+}
+
+/// The graph `plan` was made from (design 0002, 4.3): a `count` or `for_each` that waited for
+/// data sources expands from the values the plan read, so apply expands the instances plan
+/// expanded. `scope` types the values.
+pub fn plan_graph(
+    workspace: &WorkspaceConfig,
+    provider_map: &HashMap<String, String>,
+    var_defaults: &HashMap<String, Value>,
+    plan: &PlanSummary,
+    scope: &EvalScope,
+) -> Result<resource_graph::BuiltGraph> {
+    let read = |c: &&PlannedChange| c.action == ResourceAction::Read;
+    // Whole data sources only: one with an instance read at apply is not taken.
+    let unread: HashSet<String> = (plan.changes.iter().filter(read))
+        .filter(|c| c.planned_state.is_none())
+        .map(|c| super::eval::type_key(&c.address).into_owned())
+        .collect();
+    let values: HashMap<String, Value> = (plan.changes.iter().filter(read))
+        .filter(|c| !unread.contains(super::eval::type_key(&c.address).as_ref()))
+        .filter_map(|c| {
+            let state = c.planned_state.as_ref()?;
+            let marks = &c.new_sensitive;
+            Some((
+                c.address.clone(),
+                scope.state_value(&c.address, state, marks),
+            ))
+        })
+        .collect();
+    let built = resource_graph::build_graph(
+        workspace,
+        provider_map,
+        var_defaults,
+        resource_graph::Expansion::Data(&values),
+        false,
     )?;
-    Ok(implied_moves(&graph, rows))
+    if let Some(p) = built.pending.first() {
+        anyhow::bail!("{}", p.error);
+    }
+    Ok(built)
 }
 
 /// Graph of orphaned instances to destroy (see [`add_orphans`]).
@@ -5083,15 +6353,23 @@ pub fn destroy_addresses(
     targets: &[String],
     in_state: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>> {
-    let var_defaults = build_variable_defaults(workspace)?;
-    let (graph, _) = resource_graph::build_destroy_dag(
-        workspace,
-        &build_provider_map(workspace),
-        &var_defaults,
-    )?;
+    let rows: Vec<crate::state::models::ResourceState> = in_state
+        .iter()
+        .map(|a| crate::state::models::ResourceState::new("", "", "", a))
+        .collect();
+    let graph = state_graph(workspace, &rows, true)?.graph;
+    Ok(destroy_addresses_in(&graph, targets, in_state))
+}
+
+/// [`destroy_addresses`] in the destroy graph `graph`.
+fn destroy_addresses_in(
+    graph: &resource_graph::ResourceGraph,
+    targets: &[String],
+    in_state: &std::collections::HashSet<String>,
+) -> Vec<String> {
     let reached: std::collections::HashSet<NodeIndex> = match targets.is_empty() {
         true => graph.node_indices().collect(),
-        false => targeted_nodes(&graph, targets, petgraph::Direction::Outgoing),
+        false => targeted_nodes(graph, targets, petgraph::Direction::Outgoing),
     };
     let mut addresses: Vec<String> = reached
         .into_iter()
@@ -5111,15 +6389,12 @@ pub fn destroy_addresses(
     addresses.extend(
         in_state
             .iter()
-            .filter(|a| !a.starts_with("data.") && !declared.contains(a.as_str()))
-            .filter(|a| {
-                let base = a.split('[').next().unwrap_or(a);
-                targets.is_empty() || targets.iter().any(|t| t == *a || t == base)
-            })
+            .filter(|a| !is_data_address(a) && !declared.contains(a.as_str()))
+            .filter(|a| targets.is_empty() || targets.iter().any(|t| target_selects(t, a)))
             .cloned(),
     );
     addresses.sort();
-    Ok(addresses)
+    addresses
 }
 
 /// Convert a ResourceIndex to a JSON value for the plan output.
@@ -5152,25 +6427,88 @@ pub fn proposed_state(
     apply_ignore_changes(&proposed, prior, ignore)
 }
 
-/// Replace ignored top-level attributes in the proposed config with prior state values
-/// (`lifecycle.ignore_changes`, Terraform semantics; `all` ignores every attribute).
+/// Replace ignored attributes in the proposed config with prior state values
+/// (`lifecycle.ignore_changes`, Terraform semantics; `all` ignores every attribute). A path
+/// (`scaling_config[0].desired_size`, `tags["k"]`) replaces that part only, where both have it.
 pub fn apply_ignore_changes(
     config: &serde_json::Value,
     prior: &serde_json::Value,
     ignore: &[String],
 ) -> serde_json::Value {
-    let (Some(cfg), Some(prior)) = (config.as_object(), prior.as_object()) else {
+    let (Some(cfg), Some(prior_obj)) = (config.as_object(), prior.as_object()) else {
         return config.clone();
     };
     let mut out = cfg.clone();
     for (key, value) in out.iter_mut() {
         if ignore.iter().any(|i| i == "all" || i == key) {
-            if let Some(p) = prior.get(key) {
+            if let Some(p) = prior_obj.get(key) {
                 *value = p.clone();
             }
         }
     }
-    serde_json::Value::Object(out)
+    let mut out = serde_json::Value::Object(out);
+    for path in ignore.iter().filter(|i| i.contains(['.', '['])) {
+        let steps = ignore_path_steps(path);
+        if let Some(p) = json_at(prior, &steps).cloned() {
+            if let Some(slot) = json_at_mut(&mut out, &steps) {
+                *slot = p;
+            }
+        }
+    }
+    out
+}
+
+/// The configuration sent to the provider when the object exists: the parts
+/// `ignore_changes` names are the prior object's, as OpenTofu's `processIgnoreChanges` sends
+/// them (a replacement keeps them too). `all` changes only the proposed value.
+fn ignored_config(
+    config: &serde_json::Value,
+    prior: &serde_json::Value,
+    ignore: &[String],
+) -> serde_json::Value {
+    let named: Vec<String> = ignore.iter().filter(|i| *i != "all").cloned().collect();
+    apply_ignore_changes(config, prior, &named)
+}
+
+/// An `ignore_changes` path (`a[0].b`, `a["k"]`) as reference steps (`a`, `[0]`, `b`, `["k"]`).
+fn ignore_path_steps(path: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    let mut rest = path;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('[') {
+            let end = match r.strip_prefix('"') {
+                // A quoted key: up to its closing quote (keys hold no escapes, as T2 checks).
+                Some(q) => q.find('"').map(|e| e + 2).unwrap_or(r.len()),
+                None => r.find(']').unwrap_or(r.len()),
+            };
+            steps.push(format!("[{}]", &r[..end.min(r.len())]));
+            rest = r.get(end + 1..).unwrap_or_default();
+        } else {
+            let r = rest.strip_prefix('.').unwrap_or(rest);
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            steps.push(r[..end].to_string());
+            rest = &r[end..];
+        }
+    }
+    steps
+}
+
+/// [`json_at`], mutable.
+fn json_at_mut<'v>(
+    v: &'v mut serde_json::Value,
+    path: &[String],
+) -> Option<&'v mut serde_json::Value> {
+    let mut at = v;
+    for step in path {
+        at = match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(i) => match i.parse::<usize>() {
+                Ok(n) => at.get_mut(n)?,
+                Err(_) => at.get_mut(serde_json::from_str::<String>(i).ok()?)?,
+            },
+            None => at.get_mut(step.as_str())?,
+        };
+    }
+    Some(at)
 }
 
 /// Refuse `lifecycle.ignore_changes` entries naming an attribute the resource schema does
@@ -5253,11 +6591,15 @@ fn check_orphans_prevent_destroy(
     orphans: &[&crate::state::models::ResourceState],
 ) -> Result<()> {
     for row in orphans {
-        let base = row.address.split('[').next().unwrap_or(&row.address);
-        if let Some(r) = workspace
-            .resources
-            .iter()
-            .find(|r| format!("{}.{}", r.resource_type, r.name) == base)
+        let Ok(a) = crate::config::address::Address::parse(&row.address) else {
+            continue;
+        };
+        let path = super::eval::config_path(&a.module_instance());
+        let Some(ws) = module_config(workspace, &path) else {
+            continue;
+        };
+        if let Some(r) =
+            (ws.resources.iter()).find(|r| r.resource_type == a.type_ && r.name == a.name)
         {
             check_prevent_destroy(&row.address, &ResourceAction::Delete, &r.lifecycle)?;
         }

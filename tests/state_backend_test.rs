@@ -2947,6 +2947,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         prior_version: Some(1),
         prior_fingerprint: None,
         moved_from: None,
+        moved_object: None,
         create_before_destroy: false,
     };
     let plan = PlanSummary {
@@ -2957,8 +2958,10 @@ async fn upgraded_states_are_saved_only_when_safe() {
         deletes: 0,
         replaces: 0,
         no_ops: 3,
+        forgets: 0,
         variables: Default::default(),
         configuration: serde_json::Value::Null,
+        plan_timestamp: None,
     };
     let planned: std::collections::HashMap<String, i64> = [("t.a", 1), ("t.b", 1), ("t.c", 1)]
         .map(|(a, v)| (a.to_string(), v))

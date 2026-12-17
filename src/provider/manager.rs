@@ -24,8 +24,16 @@ pub fn instance_source(source: &str, alias: Option<&str>) -> String {
 }
 
 /// Split an instance source into the registry source and the alias (provider types
-/// cannot contain dots, so a dot in the last segment starts the alias).
+/// cannot contain dots, so a dot in the last segment starts the alias). A child module's own
+/// configuration, `module.a.provider["registry.terraform.io/hashicorp/aws"].west`, gives its
+/// source and alias too (see [`instance_module`]).
 pub fn split_instance(instance: &str) -> (&str, Option<&str>) {
+    if let Some(at) = module_provider_at(instance) {
+        let rest = &instance[at + ".provider[\"".len()..];
+        if let Some((source, after)) = rest.split_once("\"]") {
+            return (source, after.strip_prefix('.').filter(|a| !a.is_empty()));
+        }
+    }
     let type_start = instance.rfind('/').map_or(0, |i| i + 1);
     match instance[type_start..].find('.') {
         Some(dot) => (
@@ -34,6 +42,20 @@ pub fn split_instance(instance: &str) -> (&str, Option<&str>) {
         ),
         None => (instance, None),
     }
+}
+
+/// Where `.provider["` starts in a child module's own configuration (`module.a.provider["…"]`).
+fn module_provider_at(instance: &str) -> Option<usize> {
+    instance
+        .starts_with("module.")
+        .then(|| instance.find(".provider[\""))
+        .flatten()
+}
+
+/// The module path of a child module's own configuration (`module.a` of
+/// `module.a.provider["…"]`), `None` for a configuration of the root.
+pub fn instance_module(instance: &str) -> Option<&str> {
+    module_provider_at(instance).map(|at| &instance[..at])
 }
 
 /// Manages provider lifecycles: discovery, download, startup, and connection pooling.
@@ -119,7 +141,12 @@ impl ProviderManager {
         };
         // Aliases are case-sensitive in Terraform; the registry address is not.
         let base = format!("{}/{}/{}", host, namespace, provider_type).to_ascii_lowercase();
-        Ok(instance_source(&base, alias))
+        let key = instance_source(&base, alias);
+        // A child module's own configuration is its own instance.
+        Ok(match instance_module(instance) {
+            Some(module) => format!("{module}.provider[\"{key}\"]"),
+            None => key,
+        })
     }
 
     /// A source without a host (`hashicorp/null`) is from the default registry, unless the
@@ -291,6 +318,10 @@ impl ProviderManager {
         if self.connections.read().await.contains_key(&key) {
             return Ok(());
         }
+        // In process: nothing to start or configure.
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return Ok(());
+        }
         let provider = self
             .ensure_provider(split_instance(instance).0, version_constraint)
             .await?;
@@ -377,6 +408,9 @@ impl ProviderManager {
         config: &serde_json::Value,
     ) -> Result<()> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return Ok(());
+        }
         let conns = self.connections.read().await;
         let conn = conns
             .get(&key)
@@ -396,6 +430,14 @@ impl ProviderManager {
         prior_private: &[u8],
     ) -> Result<super::protocol::PlanResult> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            let _ = (config, prior_private);
+            return crate::executor::builtin_provider::plan(
+                type_name,
+                prior_state,
+                proposed_new_state,
+            );
+        }
 
         let conns = self.connections.read().await;
         let conn = conns.get(&key).context(format!(
@@ -425,6 +467,10 @@ impl ProviderManager {
         planned_private: &[u8],
     ) -> Result<super::protocol::ApplyResult> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            let _ = (prior_state, config, planned_private);
+            return crate::executor::builtin_provider::apply(type_name, planned_state);
+        }
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -450,6 +496,13 @@ impl ProviderManager {
         private: &[u8],
     ) -> Result<super::protocol::ReadResult> {
         let key = self.instance_key(source)?;
+        // The object is its state.
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return Ok(super::protocol::ReadResult {
+                new_state: Some(current_state.clone()),
+                private: private.to_vec(),
+            });
+        }
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -468,6 +521,9 @@ impl ProviderManager {
         raw_json: &[u8],
     ) -> Result<serde_json::Value> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return crate::executor::builtin_provider::upgrade(type_name, version, raw_json);
+        }
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -486,6 +542,9 @@ impl ProviderManager {
         id: &str,
     ) -> Result<Vec<super::protocol::ImportedResource>> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return crate::executor::builtin_provider::import(type_name, id);
+        }
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -493,6 +552,45 @@ impl ProviderManager {
             .context(format!("Provider {} not connected", key))?;
 
         conn.import_resource(type_name, id).await
+    }
+
+    /// Move a stored object of `source_type` (provider `source_provider`, a full address)
+    /// into `target_type` of the provider instance `source` (MoveResourceState).
+    #[allow(clippy::too_many_arguments)] // the RPC's fields
+    pub async fn move_resource_state(
+        &self,
+        source: &str,
+        source_provider: &str,
+        source_type: &str,
+        source_version: i64,
+        source_state: &serde_json::Value,
+        source_private: &[u8],
+        target_type: &str,
+    ) -> Result<(serde_json::Value, Vec<u8>)> {
+        let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            let state = crate::executor::builtin_provider::move_state(
+                source_provider,
+                source_type,
+                source_state,
+                target_type,
+            )?;
+            return Ok((state, Vec::new()));
+        }
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        let json = serde_json::to_vec(source_state)?;
+        conn.move_resource_state(
+            source_provider,
+            source_type,
+            source_version,
+            &json,
+            source_private,
+            target_type,
+        )
+        .await
     }
 
     /// Read a data source.
@@ -503,6 +601,10 @@ impl ProviderManager {
         config: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            let _ = config;
+            anyhow::bail!("data source {type_name}: not supported by the built-in provider yet");
+        }
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -519,6 +621,9 @@ impl ProviderManager {
         type_name: &str,
     ) -> Result<Option<Arc<serde_json::Value>>> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return Ok(crate::executor::builtin_provider::schema().resource(type_name));
+        }
 
         let conns = self.connections.read().await;
         let conn = conns
@@ -531,6 +636,9 @@ impl ProviderManager {
     /// The implied type of a resource's objects (cached per type).
     pub async fn resource_type(&self, source: &str, type_name: &str) -> Result<crate::cty::Type> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return crate::executor::builtin_provider::schema().resource_type(type_name);
+        }
         let conns = self.connections.read().await;
         let conn = conns
             .get(&key)
@@ -545,6 +653,9 @@ impl ProviderManager {
         type_name: &str,
     ) -> Result<crate::cty::Type> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return crate::executor::builtin_provider::schema().data_source_type(type_name);
+        }
         let conns = self.connections.read().await;
         let conn = conns
             .get(&key)
@@ -560,6 +671,9 @@ impl ProviderManager {
         data: bool,
     ) -> Result<Option<Arc<crate::executor::engine::ConfigSpec>>> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return crate::executor::builtin_provider::schema().config_spec(type_name, data);
+        }
         let conns = self.connections.read().await;
         let conn = conns
             .get(&key)
@@ -574,6 +688,9 @@ impl ProviderManager {
         type_name: &str,
     ) -> Result<Option<Arc<serde_json::Value>>> {
         let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return Ok(crate::executor::builtin_provider::schema().data_source(type_name));
+        }
 
         let conns = self.connections.read().await;
         let conn = conns

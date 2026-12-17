@@ -189,16 +189,30 @@ pub struct EvalScope {
     pub root_dir: String,
     /// `terraform.workspace`, the root's in every module.
     pub workspace_name: String,
-    /// See [`EvalScope::with_secrets`].
-    pub secrets: Vec<String>,
+    /// See [`EvalScope::with_secrets`]; a module instance's scope has its caller's.
+    pub secrets: Arc<Vec<String>>,
     /// The type each resource's and data source's state has (its schema's implied type) and
-    /// the saved marks its schema gives every state, by base address; see [`StateType`].
-    pub types: HashMap<String, StateType>,
+    /// the saved marks its schema gives every state, by base address with the module path
+    /// without instance keys (`aws_vpc.main`, `module.net.aws_vpc.main`); see [`StateType`].
+    /// Shared with the module instances' scopes made from this one.
+    pub types: Arc<HashMap<String, StateType>>,
     /// The graph builder's instance keys of the `count` / `for_each` resources and data
     /// sources it has expanded, by absolute base address, shared by every module instance's
     /// scope it makes (and the scopes made from them), as [`EvalScope::instances`] is not.
     pub expanded: Option<Arc<Expanded>>,
+    /// The functions' phase and plan timestamp for every context made with this scope (and
+    /// the module instances' scopes made from it); `None`: the context's own.
+    pub fn_env: Option<Arc<super::functions::FnEnv>>,
+    /// A destroy: a sensitive module `for_each` is taken, as the graph builder takes one.
+    pub destroying: bool,
+    /// The `for_each` values [`EvalContext::with_instance`] evaluated again, by the resource's
+    /// base address: every instance of a resource waits for the same dependencies, so one
+    /// evaluation serves all of them while this scope lives (one plan or apply).
+    for_each_values: std::sync::Mutex<HashMap<String, Arc<ForEachValues>>>,
 }
+
+/// A `for_each` value's keys and `each.value`s (see [`EvalScope::for_each_values`]).
+type ForEachValues = Vec<(String, Value)>;
 
 /// See [`EvalScope::expanded`]: absolute base address to (is `count`, keys).
 pub type Expanded = std::sync::Mutex<HashMap<String, (bool, Vec<Json>)>>;
@@ -250,9 +264,69 @@ impl EvalScope {
             root_dir: caller.root_dir.clone(),
             workspace_name: caller.workspace_name.clone(),
             expanded: caller.expanded.clone(),
+            secrets: caller.secrets.clone(),
+            types: caller.types.clone(),
+            fn_env: caller.fn_env.clone(),
+            destroying: caller.destroying,
             caller: Some((caller, key)),
             ..Self::default()
         }
+    }
+
+    /// The instance key this module instance was called with (`None` at the root and for a
+    /// call without `count` or `for_each`).
+    pub fn key(&self) -> Option<&ResourceIndex> {
+        self.caller.as_ref().and_then(|(_, k)| k.as_ref())
+    }
+
+    /// The scope of the module instance that calls this one (`None` at the root).
+    pub fn caller(&self) -> Option<&Arc<EvalScope>> {
+        self.caller.as_ref().map(|(c, _)| c)
+    }
+
+    /// This module instance's scope as `caller` (the caller's scope made again) calls it,
+    /// with the same key.
+    pub fn called_by(&self, caller: Arc<EvalScope>) -> EvalScope {
+        let mut s = EvalScope::instance(self.config.clone(), caller, self.key().cloned());
+        s.instances = self.instances.clone();
+        s
+    }
+
+    /// This scope with the `each.value` of every module instance on its path that was not
+    /// wholly known when the graph was built evaluated again in `ctx` (its states), as
+    /// OpenTofu expands a module call once what its `for_each` reads is complete (every node
+    /// of the instance waits for it). The same scope when nothing was unknown.
+    pub fn refreshed(self: &Arc<Self>, ctx: &EvalContext) -> Arc<Self> {
+        let Some((caller, key)) = &self.caller else {
+            return self.clone();
+        };
+        let fresh = caller.refreshed(ctx);
+        let stale = match key {
+            Some(ResourceIndex::ForEach(k, v)) if !v.is_wholly_known() => Some(k),
+            _ => None,
+        };
+        if stale.is_none() && Arc::ptr_eq(&fresh, caller) {
+            return self.clone();
+        }
+        let mut s = self.called_by(fresh.clone());
+        if let Some(k) = stale {
+            let call = fresh.config.calls.get(&self.config.name);
+            let at_caller = ctx.module_level().with_scope(fresh.clone());
+            let value = call
+                .and_then(|c| c.for_each.as_ref())
+                .and_then(|e| eval_expr(e, &at_caller).ok())
+                .and_then(|all| crate::dag::resource_graph::for_each_value("", all).ok())
+                .and_then(|all| all.into_iter().find(|(key, _)| key == k));
+            if let Some((k, v)) = value {
+                s = EvalScope::instance(
+                    self.config.clone(),
+                    fresh,
+                    Some(ResourceIndex::ForEach(k, Arc::new(v))),
+                );
+                s.instances = self.instances.clone();
+            }
+        }
+        Arc::new(s)
     }
 
     /// `address` (relative to this module) as the state map keys it: with the module's path.
@@ -275,24 +349,29 @@ impl EvalScope {
     /// attributes (see `masked_strings`).
     pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
         note_run_secrets(&secrets);
-        self.secrets = secrets;
+        self.secrets = Arc::new(secrets);
         self
     }
 
     /// See [`EvalScope::types`].
     pub fn with_types(mut self, types: HashMap<String, StateType>) -> Self {
-        self.types = types;
+        self.types = Arc::new(types);
         self
     }
 
-    /// The state of the instance `address` as a typed value, as references read it (design
-    /// 0003, 6.3 and 7.1): `state` (oxid's JSON) read with its schema's type, marked where the
-    /// schema marks every state and at `marks` (saved marks: those stored with a row, or those
-    /// the configuration gives a planned or new state). Without a schema the JSON's own type is
-    /// used, as before.
+    /// See [`EvalScope::fn_env`].
+    pub fn with_fn_env(mut self, env: super::functions::FnEnv) -> Self {
+        self.fn_env = Some(Arc::new(env));
+        self
+    }
+
+    /// The state of the instance `address` (absolute) as a typed value, as references read it
+    /// (design 0003, 6.3 and 7.1): `state` (oxid's JSON) read with its schema's type, marked
+    /// where the schema marks every state and at `marks` (saved marks: those stored with a row,
+    /// or those the configuration gives a planned or new state). Without a schema the JSON's
+    /// own type is used, as before.
     pub fn state_value(&self, address: &str, state: &Json, marks: &[String]) -> Value {
-        let base = base_address(address);
-        let ty = self.types.get(base);
+        let ty = self.types.get(type_key(address).as_ref());
         let schema = ty.map(|t| t.sensitive.as_slice()).unwrap_or_default();
         typed_state(
             state,
@@ -306,10 +385,14 @@ impl EvalScope {
     /// planned data objects), marked as the schema marks every state; an unknown of dynamic
     /// type without a schema.
     pub fn unplanned(&self, base: &str) -> Value {
+        let key = match self.config.path.as_str() {
+            "" => std::borrow::Cow::Borrowed(base),
+            p => std::borrow::Cow::Owned(format!("{p}.{base}")),
+        };
         let Some(StateType {
             ty: Type::Object(o),
             sensitive,
-        }) = self.types.get(base)
+        }) = self.types.get(key.as_ref())
         else {
             return Value::unknown(Type::Dynamic);
         };
@@ -381,6 +464,37 @@ fn base_address(address: &str) -> &str {
     address.split('[').next().unwrap_or(address)
 }
 
+/// The key of [`EvalScope::types`] for the absolute instance address `address`: its base
+/// address with the module path's instance keys left out (`module.a.aws_x.y` of
+/// `module.a[0].aws_x.y["k"]`).
+pub fn type_key(address: &str) -> std::borrow::Cow<'_, str> {
+    if !address.starts_with("module.") {
+        return std::borrow::Cow::Borrowed(base_address(address));
+    }
+    match crate::config::address::Address::parse(address) {
+        Ok(a) => {
+            let mut key = config_path(&a.module_instance());
+            key.push('.');
+            if a.mode == crate::config::address::Mode::Data {
+                key.push_str("data.");
+            }
+            key.push_str(&format!("{}.{}", a.type_, a.name));
+            std::borrow::Cow::Owned(key)
+        }
+        Err(_) => std::borrow::Cow::Borrowed(base_address(address)),
+    }
+}
+
+/// A module instance's path without its instance keys (`module.a.module.b`).
+pub fn config_path(module: &crate::config::address::ModuleInstance) -> String {
+    let names: Vec<String> = module
+        .0
+        .iter()
+        .map(|(n, _)| format!("module.{n}"))
+        .collect();
+    names.join(".")
+}
+
 /// `state` (oxid's JSON) as a value of `ty` (its JSON's own type without one, or when it does
 /// not conform: a state written by an older provider), marked at the saved marks `marks`.
 pub fn typed_state<'a>(
@@ -433,7 +547,7 @@ fn resolves(v: &Value, steps: &[Step]) -> bool {
     }
 }
 
-pub(crate) fn instance_address(base: &str, key: &Json) -> Result<String> {
+pub fn instance_address(base: &str, key: &Json) -> Result<String> {
     Ok(match key {
         Json::Number(n) if n.as_u64().is_some() => format!("{}[{}]", base, n),
         Json::String(s) => format!("{}[\"{}\"]", base, s),
@@ -531,7 +645,7 @@ impl EvalContext {
     /// The values errors must not show: sensitive variables', the scope's secrets, and those
     /// of the marked parts of every state (but a state's `id`, see `masked_strings`).
     pub fn secrets(&self) -> Vec<String> {
-        let mut out = self.scope.secrets.clone();
+        let mut out = (*self.scope.secrets).clone();
         // `var_values` are the root module's; a child's variables carry their marks.
         let root_vars = self.scope.config.variables.values();
         for var in root_vars.filter(|v| v.sensitive && self.scope.module.is_empty()) {
@@ -546,6 +660,9 @@ impl EvalContext {
     }
 
     pub fn with_scope(mut self, scope: Arc<EvalScope>) -> Self {
+        if let Some(env) = &scope.fn_env {
+            self.fn_env = env.clone();
+        }
         self.scope = scope;
         self.locals = Arc::default();
         self.children = Arc::default();
@@ -592,22 +709,35 @@ impl EvalContext {
     ///
     /// An evaluation that fails leaves the graph's value, which is still unknown: apply then
     /// refuses the configuration as unknown during apply.
-    // shortcut: each instance evaluates the whole `for_each` again (k keys: k evaluations);
-    // cache it per resource and phase if a large map of unknown values shows in the bench.
+    /// The whole `for_each` is evaluated once per resource and scope (see
+    /// [`EvalScope::for_each_values`]).
     pub fn with_instance(self, resource: &ResourceConfig, index: Option<&ResourceIndex>) -> Self {
         let fresh = match (index, &resource.for_each) {
             (Some(ResourceIndex::ForEach(k, v)), Some(e)) if !v.is_wholly_known() => {
-                eval_expr(e, &self.module_level())
-                    .ok()
-                    // Its marks go to each value, as when the graph expanded it.
-                    .and_then(|all| crate::dag::resource_graph::for_each_value("", all).ok())
-                    .and_then(|all| all.into_iter().find(|(key, _)| key == k))
+                let base = format!("{}.{}", resource.resource_type, resource.name);
+                let cached = lock_map(&self.scope.for_each_values).get(&base).cloned();
+                let all = cached.or_else(|| {
+                    let all = eval_expr(e, &self.module_level())
+                        .ok()
+                        // Its marks go to each value, as when the graph expanded it.
+                        .and_then(|all| crate::dag::resource_graph::for_each_value("", all).ok())
+                        .map(Arc::new)?;
+                    lock_map(&self.scope.for_each_values).insert(base, all.clone());
+                    Some(all)
+                });
+                all.and_then(|all| all.iter().find(|(key, _)| key == k).cloned())
                     .map(|(key, v)| ResourceIndex::ForEach(key, Arc::new(v)))
             }
             _ => None,
         };
         let index = fresh.as_ref().or(index);
         self.with_index(index)
+    }
+
+    /// `self` bound to `object`, as in a postcondition.
+    pub fn with_self(mut self, object: Value) -> Self {
+        self.bindings.insert("self".to_string(), object);
+        self
     }
 
     /// Set count.index / each.key / each.value for an expanded resource instance.
@@ -622,6 +752,10 @@ impl EvalContext {
         }
         self
     }
+}
+
+fn lock_map<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Adds the marked string leaves of `v` (see [`marked_strings_of`]) to [`RUN_SECRETS`]: a
@@ -1807,8 +1941,6 @@ enum CallInstances {
 
 fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<CallInstances> {
     use crate::dag::resource_graph::{count_value, for_each_value, refuse_sensitive_for_each};
-    // shortcut: a sensitive `for_each` is refused here for every command, destroy included,
-    // where the graph builder takes it for a destroy; lift if destroying such a module matters.
     let addr = ctx.scope.absolute(&format!("module.{name}"));
     let mctx = ctx.module_level();
     if let Some(e) = &call.count {
@@ -1825,7 +1957,10 @@ fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<Ca
     }
     if let Some(e) = &call.for_each {
         let v = eval_expr(e, &mctx).with_context(|| format!("{addr}: in `for_each`"))?;
-        refuse_sensitive_for_each(&addr, &v)?;
+        // A destroy takes it, as the graph builder does.
+        if !ctx.scope.destroying {
+            refuse_sensitive_for_each(&addr, &v)?;
+        }
         // Known keys with unknown values expand, as in OpenTofu.
         if !crate::dag::resource_graph::for_each_keys_known(&v) {
             return Ok(CallInstances::Unknown);
@@ -3339,6 +3474,34 @@ pub fn check_output_preconditions(
         }
     }
     Ok(())
+}
+
+/// Check a resource's or data source's `precondition` or `postcondition` blocks (`kind`:
+/// OpenTofu's summary, `Resource precondition failed`), as OpenTofu does. Returns whether
+/// every condition was known: one that is not is left for apply (`at_apply`: then it must be
+/// known). In a postcondition `self` is the object (see [`EvalContext::with_self`]).
+pub fn check_conditions(
+    rules: &[crate::config::types::ValidationRule],
+    ctx: &EvalContext,
+    kind: &str,
+    at_apply: bool,
+) -> Result<bool> {
+    let mut known = true;
+    for rule in rules {
+        let what = || format!("in a condition: {kind}");
+        let ok = eval(&rule.condition, ctx).with_context(what)?;
+        if !ok.is_wholly_known() {
+            if at_apply {
+                bail!("{kind}: the condition is still unknown after apply");
+            }
+            known = false;
+            continue;
+        }
+        if !condition_true(&ok).with_context(what)? {
+            bail!("{kind}: {}", error_message(&rule.error_message, ctx)?);
+        }
+    }
+    Ok(known)
 }
 
 /// Evaluate every local once (unknowns allowed) so cycles and bad references fail up front,

@@ -1,3 +1,4 @@
+pub mod builtin_provider;
 pub mod engine;
 pub mod eval;
 mod funcspec;

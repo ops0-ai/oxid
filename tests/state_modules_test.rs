@@ -918,38 +918,22 @@ fn module_state_export_round_trips() {
     let want: Vec<&str> = ROWS.iter().map(|r| r.0).collect();
     assert_eq!(listed(&out), want);
 
-    // The root-only configuration would delete the managed module rows: plan, apply and
-    // destroy refuse, naming them, until module configurations are supported.
+    // The root-only configuration deletes the managed module rows, as OpenTofu plans them
+    // for a removed module call (design 0002, T6).
     let managed_in_modules: Vec<&str> = ROWS
         .iter()
         .filter(|r| !r.1.is_empty() && r.2 == "managed")
         .map(|r| r.0)
         .collect();
-    for args in [
-        &["plan"][..],
-        &["plan", "-destroy"],
-        &["apply", "-auto-approve"],
-        &["destroy", "-auto-approve"],
-        &["destroy", "-auto-approve", "-target=module.c"],
-    ] {
-        let out = fails(oxid(d, args));
+    let out = ok(oxid(d, &["plan", "-refresh=false"]));
+    for a in &managed_in_modules {
         assert!(
-            out.contains("This would delete resources in modules"),
-            "{args:?}: {out}"
+            out.contains(&format!("# {a} will be destroyed")),
+            "{a}: {out}"
         );
-        assert!(out.contains("in a later release"), "{out}");
-        assert!(!out.contains("will be destroyed"), "{out}");
-        let named = managed_in_modules
-            .iter()
-            .filter(|a| out.contains(**a))
-            .count();
-        assert!(named > 0, "{args:?}: {out}");
-        if args == ["plan"] {
-            assert_eq!(named, managed_in_modules.len(), "{out}");
-        }
     }
     assert_eq!(cli_rows(d).len(), 7, "nothing deleted");
-    // What deletes nothing in a module still plans.
+    // What deletes nothing in a module plans nothing in one.
     let plan = ok(oxid(d, &["plan", "-target=null_resource.x"]));
     assert!(!plan.contains("will be destroyed"), "{plan}");
 
@@ -981,14 +965,12 @@ fn module_state_export_round_trips() {
         .find(|r| r["module"] == "module.b")
         .unwrap();
     assert_eq!(b["provider"], IN_CHILD);
-    // Plan stops before it would start a child module's provider, deleting nothing.
-    // `plan -destroy` too: refused before its refresh would start that provider.
+    // Its provider configuration is gone with its module: plan stops before deleting it, as
+    // OpenTofu does ("Provider configuration not present"). `plan -destroy` too.
     for args in [&["plan"][..], &["plan", "-destroy"]] {
         let out = fails(oxid_env(d, args, &env));
-        assert!(
-            out.contains("This would delete resources in modules"),
-            "{out}"
-        );
+        assert!(out.contains("Provider configuration not present"), "{out}");
+        assert!(out.contains(IN_CHILD), "{out}");
+        assert!(!out.contains("will be destroyed"), "{out}");
     }
-    assert!(!out.contains("will be destroyed"), "{out}");
 }

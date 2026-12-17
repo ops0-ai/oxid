@@ -803,6 +803,32 @@ fn configured_providers(
     providers
 }
 
+/// The stored rows of the selected workspace, from which commands that read no data source
+/// expand a `count` or `for_each` waiting for one (design 0002, 4.3); none before `oxid init`.
+async fn rows_for_graph(cli: &Cli) -> Result<Vec<ResourceState>> {
+    let sqlite = matches!(resolve_backend_config(), StateBackendConfig::Sqlite { ref path }
+        if !Path::new(&format!("{}/{}", cli.working_dir, path)).exists());
+    if sqlite {
+        return Ok(Vec::new());
+    }
+    let backend = open_backend(&cli.working_dir).await?;
+    let Some(ws) = backend
+        .get_workspace(&selected_workspace_name(cli)?)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    backend
+        .list_resources(&ws.id, &ResourceFilter::default())
+        .await
+}
+
+/// A stored row's module path (`module.a[0]`) without instance keys (`module.a`).
+fn config_path_of(module_path: &str) -> String {
+    let m = config::address::ModuleInstance::parse(module_path).unwrap_or_default();
+    executor::eval::config_path(&m)
+}
+
 fn provider_manager(working_dir: &str) -> ProviderManager {
     let cache_dir = std::path::PathBuf::from(format!("{}/providers", working_dir));
     ProviderManager::new(cache_dir)
@@ -1199,8 +1225,11 @@ fn left_out_dependents(
     }
     let provider_map = executor::engine::build_provider_map(workspace);
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    let (graph, node_map) =
-        dag::resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+    // For a warning: data values untyped (a set read as a list) only fail it.
+    let scope = executor::engine::EvalScope::default();
+    let built =
+        executor::engine::plan_graph(workspace, &provider_map, &var_defaults, plan, &scope)?;
+    let (graph, node_map) = (built.graph, built.nodes);
     let planned: std::collections::HashSet<&str> =
         plan.changes.iter().map(|c| c.address.as_str()).collect();
     let mut stale: Vec<String> = plan
@@ -1702,7 +1731,7 @@ async fn cmd_apply(
             let data_states: Vec<(String, serde_json::Value)> = plan
                 .changes
                 .iter()
-                .filter(|c| c.address.starts_with("data."))
+                .filter(|c| executor::engine::is_data_address(&c.address))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
             store_outputs(
@@ -1860,7 +1889,7 @@ async fn cmd_apply(
             let data_states: Vec<(String, serde_json::Value)> = summary
                 .results
                 .iter()
-                .filter(|r| r.address.starts_with("data."))
+                .filter(|r| executor::engine::is_data_address(&r.address))
                 .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
                 .collect();
             store_outputs(
@@ -2354,11 +2383,11 @@ async fn store_outputs(
         if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
             // A value `ignore_changes` keeps marked whole keeps its parts marked, as plan and
             // apply read it (see `kept_parts`).
-            let ignore = workspace
-                .resources
-                .iter()
+            let module =
+                executor::engine::module_config(workspace, &config_path_of(&r.module_path));
+            let ignore = (module.into_iter().flat_map(|m| &m.resources))
                 .find(|c| c.resource_type == r.resource_type && c.name == r.resource_name)
-                .filter(|_| r.module_path.is_empty() && r.resource_mode != "data")
+                .filter(|_| r.resource_mode != "data")
                 .map(|c| c.lifecycle.ignore_changes.as_slice())
                 .unwrap_or_default();
             let mut marks = r.sensitive_attrs.clone();
@@ -2381,16 +2410,20 @@ async fn store_outputs(
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    let (graph, _) = dag::resource_graph::build_resource_dag(
-        workspace,
-        &executor::engine::build_provider_map(workspace),
-        &var_defaults,
-    )?;
-    let scope = Arc::new(
-        executor::engine::EvalScope::from_workspace(workspace)
-            .with_graph(&graph)
-            .with_secrets(executor::engine::row_secrets(&resources)),
+    let provider_map = executor::engine::build_provider_map(workspace);
+    // The instances the plan expanded, and its phase (`plantimestamp()` the plan's).
+    let built =
+        executor::engine::plan_graph(workspace, &provider_map, &var_defaults, plan, &types)?;
+    let env = executor::functions::FnEnv::new(
+        executor::functions::Phase::Apply,
+        plan.plan_timestamp.unwrap_or_else(chrono::Utc::now),
     );
+    let root = executor::engine::EvalScope::from_workspace(workspace)
+        .with_graph(&built.graph)
+        .with_secrets(executor::engine::row_secrets(&resources))
+        .with_fn_env(env);
+    let root = executor::engine::NodeScopes::new(root, &built.scopes);
+    let scope = Arc::clone(root.root());
     // A fresh context each time: a context keeps the values of the locals it evaluated.
     let context = || {
         executor::engine::EvalContext::with_states(
@@ -2615,9 +2648,6 @@ async fn cmd_destroy(
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
     let in_state = executor::engine::managed_addresses(&rows);
     let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
-    executor::engine::refuse_module_deletes(
-        rows.iter().filter(|r| to_destroy.contains(&r.address)),
-    )?;
     if to_destroy.is_empty() {
         if targets.is_empty() {
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
@@ -3656,12 +3686,10 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
 
         ImportCommands::Resource { address, id } => {
             let workspace = load_selected_workspace(cli)?;
-            let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
-            let (graph, _) = dag::resource_graph::build_resource_dag(
-                &workspace,
-                &executor::engine::build_provider_map(&workspace),
-                &var_defaults,
-            )?;
+            let rows = backend
+                .list_resources(&ws.id, &ResourceFilter::default())
+                .await?;
+            let graph = executor::engine::state_graph(&workspace, &rows, false)?.graph;
             let Some((resource_type, provider_source, config, index)) =
                 graph.node_weights().find_map(|n| match n {
                     dag::resource_graph::DagNode::Resource {
@@ -3943,10 +3971,8 @@ async fn cmd_graph(cli: &Cli, graph_type: &str) -> Result<()> {
 
     match graph_type {
         "resource" => {
-            let provider_map = executor::engine::build_provider_map(&workspace);
-            let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
-            let (graph, _) =
-                dag::resource_graph::build_resource_dag(&workspace, &provider_map, &var_defaults)?;
+            let rows = rows_for_graph(cli).await?;
+            let graph = executor::engine::state_graph(&workspace, &rows, false)?.graph;
             let dot = dag::resource_graph::to_dot(&graph);
             println!("{}", dot);
         }
@@ -4551,10 +4577,9 @@ async fn cmd_blast_radius(
     }
 
     let workspace = load_selected_workspace(cli)?;
-    let provider_map = executor::engine::build_provider_map(&workspace);
-    let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
-    let (graph, node_map) =
-        dag::resource_graph::build_resource_dag(&workspace, &provider_map, &var_defaults)?;
+    let rows = rows_for_graph(cli).await?;
+    let built = executor::engine::state_graph(&workspace, &rows, false)?;
+    let (graph, node_map) = (built.graph, built.nodes);
 
     // Build both directions: dependents (downstream) and dependencies (upstream)
     let mut dependents: std::collections::HashMap<
@@ -4956,13 +4981,9 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         // rows written before aliases were supported store the source without its alias.
         // A config the DAG cannot be built from still gets drift from state alone.
         let config_sources: std::collections::HashMap<String, String> =
-            match executor::engine::build_variable_defaults(&workspace).and_then(|vars| {
-                dag::resource_graph::build_resource_dag(
-                    &workspace,
-                    &executor::engine::build_provider_map(&workspace),
-                    &vars,
-                )
-            }) {
+            match executor::engine::state_graph(&workspace, &resources, false)
+                .map(|b| (b.graph, b.nodes))
+            {
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "Cannot map resources to provider configurations; using the providers stored in state");
                     Default::default()
@@ -5099,56 +5120,15 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .list_resources(&ws.id, &ResourceFilter::default())
         .await?;
 
-    // Resources in config (expanded for count/for_each)
-    let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
-    let mut config_addresses: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for r in &workspace.resources {
-        let base = format!("{}.{}", r.resource_type, r.name);
-        if let Some(ref count_expr) = r.count {
-            let ctx = executor::engine::EvalContext::for_workspace(
-                &workspace,
-                var_defaults.clone(),
-                Default::default(),
-            );
-            let val = executor::engine::eval_expression(count_expr, &ctx)?;
-            // As `count` converts: a numeric string too.
-            let n = match &val {
-                serde_json::Value::Number(n) => n.as_u64(),
-                serde_json::Value::String(s) => s.parse().ok(),
-                _ => None,
-            };
-            if let Some(n) = n {
-                for i in 0..n as usize {
-                    config_addresses.insert(format!("{}[{}]", base, i));
-                }
-            } else {
-                config_addresses.insert(base);
-            }
-        } else if let Some(ref for_each_expr) = r.for_each {
-            let ctx = executor::engine::EvalContext::for_workspace(
-                &workspace,
-                var_defaults.clone(),
-                Default::default(),
-            );
-            // Keys not known before apply: the resource as a whole, as before.
-            let value = executor::eval::eval(for_each_expr, &ctx)?;
-            if !dag::resource_graph::for_each_keys_known(&value)
-                && !value.marks().contains(cty::Marks::SENSITIVE)
-            {
-                config_addresses.insert(base);
-                continue;
-            }
-            // As plan expands it (a sensitive value and a list are refused), so a key made from
-            // a secret is never shown.
-            for (key, _) in
-                dag::resource_graph::evaluate_for_each(r, &ctx, true)?.unwrap_or_default()
-            {
-                config_addresses.insert(format!("{}[\"{}\"]", base, key));
-            }
-        } else {
-            config_addresses.insert(base);
-        }
-    }
+    // Resources in config: every instance, in every module instance, as plan expands them
+    // (a `count` / `for_each` waiting for a data source: the instances state holds).
+    let config_addresses: std::collections::HashSet<String> =
+        executor::engine::state_graph(&workspace, &resources, false)?
+            .graph
+            .node_weights()
+            .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
+            .map(|n| n.address().to_string())
+            .collect();
 
     // Resources in state
     let state_addresses: std::collections::HashSet<String> =
@@ -5554,29 +5534,7 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
     executor::eval::check_workspace_static(&workspace)?;
 
     // As plan refuses them, so a configuration that validates also plans.
-    // shortcut: mirrors the check in `ResourceEngine`'s provider setup; share it if it grows.
-    let provider_map = executor::engine::build_provider_map(&workspace);
-    let all = (workspace.resources.iter().map(|r| ("", r)))
-        .chain(workspace.data_sources.iter().map(|r| ("data.", r)));
-    for (mode, r) in all {
-        let local_name = dag::resource_graph::provider_local_name(r);
-        let aliased = r.provider_ref.as_deref().is_some_and(|p| p.contains('.'));
-        let configured = workspace
-            .providers
-            .iter()
-            .any(|p| p.name == local_name && p.alias.is_none());
-        if !aliased
-            && !configured
-            && dag::resource_graph::resolve_provider_source(r, &provider_map)
-                == "hashicorp/terraform"
-        {
-            bail!(
-                "{mode}{}.{}: the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet",
-                r.resource_type,
-                r.name
-            );
-        }
-    }
+    executor::engine::refuse_builtin_unsupported(&workspace)?;
 
     // Validate provider sources
     for provider in &workspace.providers {

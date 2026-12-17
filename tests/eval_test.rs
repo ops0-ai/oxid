@@ -61,17 +61,13 @@ fn unsupported_top_level_blocks_error() {
         assert!(e.contains("not supported yet"), "{}: {}", block, e);
         assert!(e.contains(block), "{}", e);
     }
-    // Parsed, and refused when loaded until moves and removals run.
-    for (block, src) in [
-        ("moved", "moved {\n  from = a_b.x\n  to = a_b.y\n}\n"),
-        ("removed", "removed {\n  from = a_b.x\n}\n"),
+    // Parsed and loaded (T6 runs them).
+    for src in [
+        "moved {\n  from = a_b.x\n  to = a_b.y\n}\n",
+        "removed {\n  from = a_b.x\n}\n",
     ] {
         parse(src).unwrap();
-        let e = err_of(load(src));
-        assert!(
-            e.contains(&format!("`{block}` blocks are not supported yet")),
-            "{e}"
-        );
+        load(src).unwrap();
     }
     let e = err_of(parse("bogus \"x\" {\n}\n"));
     assert!(e.contains("unknown top-level block type `bogus`"), "{}", e);
@@ -124,12 +120,7 @@ resource "a_b" "y" {
   lifecycle { replace_triggered_by = [a_b.y] }
 }"#;
     parse(src).unwrap();
-    let e = err_of(load(src));
-    assert!(
-        e.contains("replace_triggered_by is not supported yet"),
-        "{}",
-        e
-    );
+    load(src).unwrap();
 }
 
 // ─── Functions and operators ───────────────────────────────────────────────

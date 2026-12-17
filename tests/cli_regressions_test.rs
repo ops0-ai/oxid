@@ -2584,9 +2584,10 @@ resource "null_resource" "ok" {{
 "#
     ));
     ok(oxid(dir.path(), &["init"]));
-    // Exit 2: nothing is applied yet, so drift reports the configured resource as new.
+    // Expanded as plan expands it: `ok` has no instances (`z` has none), so there is no
+    // drift (exit 0); before T6 drift reported the whole resource as new.
     let o = oxid(dir.path(), &["drift"]);
-    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 }
 
 /// A provider that crashes mid-call fails the apply (OpenTofu: "Plugin did not respond")
@@ -6102,14 +6103,21 @@ fn query_schema_and_column_hints() {
     );
 }
 
-/// `validate` refuses what `plan` refuses: the built-in `terraform` provider.
+/// `validate` accepts `terraform_data` (the built-in provider runs it) and refuses what plan
+/// refuses: its `terraform_remote_state`.
 #[test]
-fn validate_refuses_terraform_data_as_plan_does() {
+fn validate_takes_terraform_data_and_refuses_remote_state() {
     let dir = project("resource \"terraform_data\" \"x\" {\n  input = \"hi\"\n}\n");
+    ok(oxid(dir.path(), &["validate"]));
+    std::fs::write(
+        dir.path().join("remote.tf"),
+        "data \"terraform_remote_state\" \"r\" {\n  backend = \"local\"\n}\n",
+    )
+    .unwrap();
     let o = oxid(dir.path(), &["validate"]);
     let out = text(&o);
     assert!(
-        !o.status.success() && out.contains("terraform_data.x: the built-in `terraform` provider"),
+        !o.status.success() && out.contains("data.terraform_remote_state.r: the built-in"),
         "{out}"
     );
 }

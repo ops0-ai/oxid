@@ -98,6 +98,12 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         if has_deletes {
             println!("  {} destroy", "-".red().bold());
         }
+        if actionable
+            .iter()
+            .any(|c| c.action == ResourceAction::Forget)
+        {
+            println!("  . forget");
+        }
         if has_reads {
             println!(" {} read (data resources)", "<=".cyan().bold());
         }
@@ -182,6 +188,7 @@ fn print_resource_change(change: &PlannedChange) {
         ResourceAction::Replace if change.create_before_destroy => ("+/-", |s: &str| s.magenta()),
         ResourceAction::Replace => ("-/+", |s: &str| s.magenta()),
         ResourceAction::Read => ("<=", |s: &str| s.cyan()),
+        ResourceAction::Forget => (".", |s: &str| s.normal()),
         ResourceAction::NoOp => return,
     };
 
@@ -191,6 +198,7 @@ fn print_resource_change(change: &PlannedChange) {
         ResourceAction::Delete => "will be destroyed",
         ResourceAction::Replace => "must be replaced",
         ResourceAction::Read => "will be read during apply",
+        ResourceAction::Forget => "will be removed from the state but will not be destroyed",
         ResourceAction::NoOp => return,
     };
     // Marked parts of an attribute show as "(sensitive value)", one that changes as another
@@ -787,6 +795,7 @@ fn action_to_tf_actions(action: &ResourceAction) -> Vec<&'static str> {
         ResourceAction::Replace => vec!["delete", "create"],
         ResourceAction::Read => vec!["read"],
         ResourceAction::NoOp => vec!["no-op"],
+        ResourceAction::Forget => vec!["forget"],
     }
 }
 

@@ -74,7 +74,10 @@ async fn plan(
         .plan(&workspace(), backend, ws_id, refresh, &[], destroy)
         .await
         .unwrap();
-    serde_json::to_value(&plan).unwrap()
+    let mut v = serde_json::to_value(&plan).unwrap();
+    // When each plan started.
+    v.as_object_mut().unwrap().remove("plan_timestamp");
+    v
 }
 
 fn schema_cache_files(dir: &Path) -> Vec<PathBuf> {

@@ -205,6 +205,7 @@ pub fn build_graph(
     let expanded: Arc<crate::executor::eval::Expanded> = Arc::default();
     let mut root = EvalScope::from_workspace(workspace).with_empty(&empty);
     root.expanded = Some(expanded.clone());
+    root.destroying = destroy;
     let ctx =
         EvalContext::with_states(var_values.clone(), Arc::new(states)).with_scope(Arc::new(root));
     let mut b = Builder {
@@ -684,7 +685,14 @@ impl<'w> Builder<'w> {
 
                 // Implicit dependencies from expressions (including through locals)
                 let mut refs = extract_references_from_attributes(&r.attributes);
-                for expr in r.count.iter().chain(r.for_each.iter()) {
+                let lc = &r.lifecycle;
+                // What conditions and `replace_triggered_by` read is planned first (T6).
+                let conditions = (lc.preconditions.iter().chain(&lc.postconditions))
+                    .flat_map(|c| [&c.condition, &c.error_message]);
+                for expr in (r.count.iter().chain(r.for_each.iter()))
+                    .chain(conditions)
+                    .chain(&lc.replace_triggered_by)
+                {
                     refs.extend(extract_references_from_expression(expr));
                 }
                 let mut refs = resolve_through_locals(refs, &ws.locals);
@@ -1752,7 +1760,7 @@ pub fn resolve_provider_source(
         let source = provider_map
             .get(base)
             .cloned()
-            .unwrap_or_else(|| format!("hashicorp/{}", base));
+            .unwrap_or_else(|| default_source(base));
         crate::provider::manager::instance_source(&source, alias)
     } else {
         // Derive from resource type: "aws_vpc" → "aws"
@@ -1764,7 +1772,16 @@ pub fn resolve_provider_source(
         provider_map
             .get(prefix)
             .cloned()
-            .unwrap_or_else(|| format!("hashicorp/{}", prefix))
+            .unwrap_or_else(|| default_source(prefix))
+    }
+}
+
+/// The source of the provider local name `name` without `required_providers`:
+/// `hashicorp/<name>`, and for `terraform` the built-in provider (`terraform_data`).
+pub fn default_source(name: &str) -> String {
+    match name {
+        "terraform" => crate::executor::builtin_provider::SOURCE.to_string(),
+        _ => format!("hashicorp/{name}"),
     }
 }
 
@@ -1814,7 +1831,7 @@ impl ProviderTable {
         self.local
             .get(name)
             .cloned()
-            .unwrap_or_else(|| format!("hashicorp/{name}"))
+            .unwrap_or_else(|| default_source(name))
     }
 }
 
