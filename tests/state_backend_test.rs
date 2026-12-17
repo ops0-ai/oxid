@@ -2962,6 +2962,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         variables: Default::default(),
         configuration: serde_json::Value::Null,
         plan_timestamp: None,
+        files_read: Default::default(),
     };
     let planned: std::collections::HashMap<String, i64> = [("t.a", 1), ("t.b", 1), ("t.c", 1)]
         .map(|(a, v)| (a.to_string(), v))

@@ -8,3 +8,8 @@ resource "random_id" "id" {
 output "id" {
   value = random_id.id.hex
 }
+
+resource "local_file" "f" {
+  filename = "${path.module}/out-${var.prefix}.txt"
+  content  = random_id.id.hex
+}

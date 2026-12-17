@@ -770,37 +770,62 @@ async fn state_secrets(
     executor::engine::Secrets::new(&hidden)
 }
 
-/// Providers the configuration needs, by local name: (source, version constraint), merging
-/// `provider` blocks (source defaults to hashicorp/<name>) with `required_providers`, which
-/// takes precedence (the correct source for non-hashicorp providers), and, as in OpenTofu,
-/// those only implied by resource and data source types (`null_resource`: hashicorp/null).
+/// Providers the configuration needs, in every module, by registry address: (source,
+/// version constraint), merging `provider` blocks (source defaults to hashicorp/<name>) with
+/// `required_providers`, which takes precedence (the correct source for non-hashicorp
+/// providers), and, as in OpenTofu, those only implied by resource and data source types
+/// (`null_resource`: hashicorp/null). Each module's constraints all hold (joined).
 fn configured_providers(
     workspace: &config::types::WorkspaceConfig,
 ) -> std::collections::BTreeMap<String, (String, Option<String>)> {
-    let mut providers = std::collections::BTreeMap::new();
-    for provider in &workspace.providers {
-        providers.insert(
-            provider.name.clone(),
-            (provider.source.clone(), provider.version_constraint.clone()),
-        );
-    }
-    if let Some(ref tf) = workspace.terraform_settings {
-        for (name, req) in &tf.required_providers {
-            let existing_version = providers.get(name).and_then(|(_, v)| v.clone());
+    let mut out: std::collections::BTreeMap<String, (String, Option<String>)> =
+        std::collections::BTreeMap::new();
+    for (_, ws) in executor::engine::config_tree(workspace) {
+        let mut providers = std::collections::BTreeMap::new();
+        for provider in &ws.providers {
             providers.insert(
-                name.clone(),
-                (req.source.clone(), req.version.clone().or(existing_version)),
+                provider.name.clone(),
+                (provider.source.clone(), provider.version_constraint.clone()),
             );
         }
-    }
-    for r in workspace.resources.iter().chain(&workspace.data_sources) {
-        let name = dag::resource_graph::provider_local_name(r);
-        // `terraform` is built in (terraform_data), not a registry provider.
-        if name != "terraform" && !providers.contains_key(name) {
-            providers.insert(name.to_string(), (format!("hashicorp/{name}"), None));
+        if let Some(ref tf) = ws.terraform_settings {
+            for (name, req) in &tf.required_providers {
+                let existing_version = providers.get(name).and_then(|(_, v)| v.clone());
+                providers.insert(
+                    name.clone(),
+                    (req.source.clone(), req.version.clone().or(existing_version)),
+                );
+            }
+        }
+        for r in ws.resources.iter().chain(&ws.data_sources) {
+            let name = dag::resource_graph::provider_local_name(r);
+            if !providers.contains_key(name) {
+                providers.insert(
+                    name.to_string(),
+                    (dag::resource_graph::default_source(name), None),
+                );
+            }
+        }
+        for (source, version) in providers.into_values() {
+            // The built-in `terraform` provider (terraform_data) is not a registry provider.
+            if executor::builtin_provider::is_builtin(&source) {
+                continue;
+            }
+            let key = match source.matches('/').count() {
+                1 => format!("registry.terraform.io/{}", source.to_ascii_lowercase()),
+                _ => source.to_ascii_lowercase(),
+            };
+            let entry = out.entry(key).or_insert((source, None));
+            if let Some(v) = version {
+                entry.1 = match entry.1.take() {
+                    Some(have) if have.split(", ").any(|h| h == v) => Some(have),
+                    Some(have) => Some(format!("{have}, {v}")),
+                    None => Some(v),
+                };
+            }
         }
     }
-    providers
+    out
 }
 
 /// The stored rows of the selected workspace, from which commands that read no data source
@@ -1471,6 +1496,34 @@ fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Resul
         let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
         // Name, length, contents: no two file sets hash the same input.
         h.update(file.file_name().unwrap_or_default().as_encoded_bytes());
+        h.update([0]);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(&data);
+    }
+    // Every module's configuration files (by path) and the installed modules' manifest.
+    let mut dirs: Vec<std::path::PathBuf> = executor::engine::config_tree(workspace)
+        .into_iter()
+        .flat_map(|(_, ws)| ws.modules.iter().map(|m| m.dir.clone()))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let mut module_files: Vec<std::path::PathBuf> = Vec::new();
+    for dir in &dirs {
+        for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let p = e?.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if p.is_file() && hcl::is_config_file(name) {
+                module_files.push(p);
+            }
+        }
+    }
+    module_files.sort();
+    module_files.push(Path::new(".terraform/modules/modules.json").to_path_buf());
+    for file in &module_files {
+        let Ok(data) = std::fs::read(file) else {
+            continue; // no manifest: only local modules
+        };
+        h.update(file.as_os_str().as_encoded_bytes());
         h.update([0]);
         h.update((data.len() as u64).to_le_bytes());
         h.update(&data);
@@ -5121,14 +5174,25 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         .await?;
 
     // Resources in config: every instance, in every module instance, as plan expands them
-    // (a `count` / `for_each` waiting for a data source: the instances state holds).
+    // (a `count` / `for_each` waiting for a data source: the instances state holds). One that
+    // cannot be expanded before apply leaves out the address comparison, as plan would fail.
     let config_addresses: std::collections::HashSet<String> =
-        executor::engine::state_graph(&workspace, &resources, false)?
-            .graph
-            .node_weights()
-            .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
-            .map(|n| n.address().to_string())
-            .collect();
+        match executor::engine::state_graph(&workspace, &resources, false) {
+            Ok(built) => built
+                .graph
+                .node_weights()
+                .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
+                .map(|n| n.address().to_string())
+                .collect(),
+            Err(e) => {
+                eprintln!(
+                    "{} the configuration's instances cannot be worked out ({e:#}): only the \
+                     resources in state are compared",
+                    "warning:".yellow().bold()
+                );
+                resources.iter().map(|r| r.address.clone()).collect()
+            }
+        };
 
     // Resources in state
     let state_addresses: std::collections::HashSet<String> =

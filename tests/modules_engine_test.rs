@@ -1,5 +1,5 @@
 //! The engine over a module tree (design 0002, track T6), through the CLI against the real
-//! hashicorp/null and random providers (downloaded on first use, so these tests need network
+//! hashicorp/null, random, time and local providers (downloaded on first use, so these tests need network
 //! access), with modules allowed by the debug switch `OXID_TEST_FAULT=allow-modules:load`.
 //!
 //! Expected addresses and plans were taken from `tofu apply` / `tofu plan` (OpenTofu 1.11.5)
@@ -122,20 +122,25 @@ fn test_nested_modules_apply_replan_destroy() {
     copy_dir(Path::new(NESTED), dir.path());
     ok(oxid(dir.path(), &["init"]));
     let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
-    assert!(out.contains("6 added"), "{out}");
+    assert!(out.contains("10 added"), "{out}");
     assert!(out.contains("\"x\" = \"x:ok\""), "{out}");
     // tofu state list
     assert_eq!(
         addresses(dir.path()),
         [
             "module.app[\"x\"].module.leaf.null_resource.l",
+            "module.app[\"x\"].module.leaf.time_static.t",
             "module.app[\"x\"].null_resource.a",
             "module.app[\"y\"].module.leaf.null_resource.l",
+            "module.app[\"y\"].module.leaf.time_static.t",
             "module.app[\"y\"].null_resource.a",
+            "module.net[0].local_file.f",
             "module.net[0].random_id.id",
+            "module.net[1].local_file.f",
             "module.net[1].random_id.id",
         ]
     );
+    assert!(dir.path().join("modules/net/out-n1.txt").exists());
     let rows = query(
         dir.path(),
         "SELECT module_path FROM resources WHERE address LIKE '%leaf%' ORDER BY address",
@@ -155,6 +160,7 @@ fn test_nested_modules_apply_replan_destroy() {
         planned(&out),
         [
             "module.app[\"y\"].module.leaf.null_resource.l will be destroyed",
+            "module.app[\"y\"].module.leaf.time_static.t will be destroyed",
             "module.app[\"y\"].null_resource.a will be destroyed",
         ],
         "{out}"
@@ -162,6 +168,7 @@ fn test_nested_modules_apply_replan_destroy() {
 
     ok(oxid(dir.path(), &["destroy", "-auto-approve"]));
     assert!(addresses(dir.path()).is_empty());
+    assert!(!dir.path().join("modules/net/out-n1.txt").exists());
 }
 
 /// `-target` with module addresses selects as `tofu plan -target` does: a module call every
@@ -179,19 +186,25 @@ fn test_target_module_addresses() {
     assert_eq!(
         targeted("module.net"),
         [
+            "module.net[0].local_file.f will be created",
             "module.net[0].random_id.id will be created",
+            "module.net[1].local_file.f will be created",
             "module.net[1].random_id.id will be created"
         ]
     );
     assert_eq!(
         targeted("module.net[1]"),
-        ["module.net[1].random_id.id will be created"]
+        [
+            "module.net[1].local_file.f will be created",
+            "module.net[1].random_id.id will be created"
+        ]
     );
     // With what it depends on: both `net` instances.
     assert_eq!(
         targeted("module.app[\"x\"].module.leaf"),
         [
             "module.app[\"x\"].module.leaf.null_resource.l will be created",
+            "module.app[\"x\"].module.leaf.time_static.t will be created",
             "module.app[\"x\"].null_resource.a will be created",
             "module.net[0].random_id.id will be created",
             "module.net[1].random_id.id will be created",
@@ -518,6 +531,17 @@ resource "terraform_data" "d" {
         rows[0]["attributes_json"]["triggers"],
         serde_json::json!({"a": "1", "b": "2"})
     );
+
+    // An orphaned `terraform_data` is destroyed by the built-in provider.
+    let main = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
+    let kept = &main[..main.find("resource \"terraform_data\"").unwrap()];
+    std::fs::write(dir.path().join("main.tf"), kept).unwrap();
+    let out = ok(oxid(
+        dir.path(),
+        &["apply", "-auto-approve", "-var", "a=2", "-var", "b=2"],
+    ));
+    assert!(out.contains("1 destroyed"), "{out}");
+    assert_eq!(addresses(dir.path()), ["null_resource.x"]);
 }
 
 // ─── moved and removed blocks ───────────────────────────────────────────────
@@ -812,4 +836,154 @@ fn test_unmarked_moves_warn_and_collapsed_rows_are_kept() {
     // Named by -target: deleted on purpose.
     let out = ok(oxid(dir.path(), &["plan", "-target=null_resource.r"]));
     assert!(out.contains("# null_resource.r will be destroyed"), "{out}");
+}
+
+// ─── Saved plans and plan JSON ──────────────────────────────────────────────
+
+/// A saved plan is refused before anything changes when a child module's configuration, or a
+/// file a function read during plan, changed since; `plantimestamp()` is the plan's at apply.
+#[test]
+fn test_saved_plans_check_module_files_and_function_reads() {
+    let dir = project(&[
+        ("main.tf", "module \"m\" {\n  source = \"./m\"\n}\n"),
+        (
+            "m/main.tf",
+            "resource \"null_resource\" \"x\" {\n  triggers = {\n    f = file(\"${path.module}/data.txt\")\n    t = plantimestamp()\n  }\n}\n",
+        ),
+        ("m/data.txt", "a"),
+    ]);
+    let d = dir.path();
+    ok(oxid(d, &["plan", "-out=p.plan"]));
+    std::fs::write(d.join("m/extra.tf"), "# a comment\n").unwrap();
+    let out = fails(oxid(d, &["apply", "p.plan"]));
+    assert!(out.contains("configuration"), "{out}");
+    assert!(addresses(d).is_empty());
+
+    ok(oxid(d, &["plan", "-out=p.plan"]));
+    std::fs::write(d.join("m/data.txt"), "b").unwrap();
+    let out = fails(oxid(d, &["apply", "p.plan"]));
+    assert!(
+        out.contains("data.txt (read by a function during plan) changed"),
+        "{out}"
+    );
+    assert!(addresses(d).is_empty());
+
+    // Applied as planned: the planned `plantimestamp()` is the one applied.
+    ok(oxid(d, &["plan", "-out=p.plan"]));
+    ok(oxid(d, &["apply", "p.plan"]));
+    assert_eq!(addresses(d), ["module.m.null_resource.x"]);
+}
+
+/// `configuration.root_module.module_calls` in plan JSON, as `tofu show -json` writes it for
+/// the same configuration (source, arguments, `count` / `for_each`, the child module with its
+/// resources, provider keys, variables and calls).
+#[test]
+fn test_plan_json_module_calls_match_tofu() {
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(NESTED), dir.path());
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["plan", "--json"]));
+    let plan: serde_json::Value =
+        serde_json::Deserializer::from_str(&out[out.find('{').unwrap()..])
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+    let calls = &plan["configuration"]["root_module"]["module_calls"];
+    assert_eq!(calls["app"]["source"], "./modules/app");
+    assert_eq!(
+        calls["app"]["for_each_expression"],
+        serde_json::json!({"references": ["var.names"]})
+    );
+    assert_eq!(
+        calls["app"]["expressions"]["name"],
+        serde_json::json!({"references": ["each.key"]})
+    );
+    assert_eq!(
+        calls["net"]["count_expression"],
+        serde_json::json!({"constant_value": 2})
+    );
+    let app = &calls["app"]["module"];
+    assert_eq!(app["resources"][0]["address"], "null_resource.a");
+    assert_eq!(
+        app["resources"][0]["provider_config_key"],
+        "module.app:null"
+    );
+    assert_eq!(
+        app["variables"]["name"],
+        serde_json::json!({"required": true})
+    );
+    let leaf = &app["module_calls"]["leaf"];
+    assert_eq!(leaf["source"], "../leaf");
+    // The caller's configuration of the same provider, as tofu keys it.
+    assert_eq!(
+        leaf["module"]["resources"][0]["provider_config_key"],
+        "module.app:null"
+    );
+    let providers = &plan["configuration"]["provider_config"];
+    assert_eq!(providers["module.app:null"]["module_address"], "module.app");
+    assert_eq!(providers["module.net:random"]["name"], "random");
+}
+
+/// A module `for_each` whose keys are known at plan but whose values are not: each instance's
+/// `each.value` is evaluated again at apply, once what it reads is applied (T5's scopes held
+/// the value as known when the graph was built), as `tofu apply` applies it.
+#[test]
+fn test_module_each_value_known_only_at_apply() {
+    let dir = project(&[
+        (
+            "main.tf",
+            r#"
+resource "random_pet" "p" {}
+module "m" {
+  source   = "./mod"
+  for_each = { a = random_pet.p.id }
+  v        = each.value
+}
+output "v" { value = module.m["a"].v }
+"#,
+        ),
+        (
+            "mod/main.tf",
+            "variable \"v\" {}\nresource \"null_resource\" \"r\" {\n  triggers = { v = var.v }\n}\noutput \"v\" { value = null_resource.r.triggers.v }\n",
+        ),
+    ]);
+    let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let pet = query(
+        dir.path(),
+        "SELECT attributes_json FROM resources WHERE address = 'random_pet.p'",
+    )[0]["attributes_json"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(out.contains(&format!("v = \"{pet}\"")), "{out}");
+    no_changes(dir.path());
+}
+
+/// An explicit move comes before the implied one: `a[0]` goes where the `moved` block says,
+/// not to `a` (which loses its `count`), as `tofu plan` plans it.
+#[test]
+fn test_explicit_moves_before_implied_ones() {
+    let dir = project(&[(
+        "main.tf",
+        "resource \"null_resource\" \"a\" {\n  count = 1\n}\n",
+    )]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    write(
+        dir.path(),
+        &[(
+            "main.tf",
+            "resource \"null_resource\" \"a\" {}\nresource \"null_resource\" \"b\" {}\nmoved {\n  from = null_resource.a[0]\n  to   = null_resource.b\n}\n",
+        )],
+    );
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        out.contains("# null_resource.a[0] has moved to null_resource.b"),
+        "{out}"
+    );
+    assert_eq!(planned(&out), ["null_resource.a will be created"], "{out}");
+    assert!(
+        out.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
+        "{out}"
+    );
 }

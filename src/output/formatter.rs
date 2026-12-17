@@ -1085,7 +1085,13 @@ pub fn print_resource_list(resources: &[ResourceState]) {
         };
 
         let provider = crate::state::models::provider_instance(&resource.provider_source);
-        let provider_short = provider.split('/').next_back().unwrap_or(&provider);
+        // A child module's own configuration (`module.a.provider["…/aws"]`) too.
+        let (source, alias) = crate::provider::manager::split_instance(&provider);
+        let name = source.split('/').next_back().unwrap_or(source);
+        let provider_short = match alias {
+            Some(a) => format!("{name}.{a}"),
+            None => name.to_string(),
+        };
 
         println!(
             "  {:<35} {:<20} {:<12} {}",

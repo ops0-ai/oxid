@@ -50,6 +50,9 @@ pub struct FnEnv {
     /// `plantimestamp()`: when the plan started (kept in a saved plan for apply).
     pub plan_timestamp: Option<DateTime<Utc>>,
     pub phase: Option<Phase>,
+    /// The files functions read (path as read, SHA-256 of the contents), when kept: a saved
+    /// plan records those its plan read, and apply checks them before changing anything.
+    pub reads: Option<std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>>,
 }
 
 impl FnEnv {
@@ -57,6 +60,7 @@ impl FnEnv {
         Self {
             plan_timestamp: Some(plan_timestamp),
             phase: Some(phase),
+            reads: None,
         }
     }
 
@@ -1647,8 +1651,8 @@ fn file_path(path: &str) -> Result<PathBuf> {
 }
 
 /// The text of the file at `path`, as `file()` reads it.
-pub(crate) fn read_text_file(path: &str) -> Result<String> {
-    String::from_utf8(read_file(path)?).map_err(|_| {
+pub(crate) fn read_text_file(path: &str, env: &FnEnv) -> Result<String> {
+    String::from_utf8(read_file(path, env)?).map_err(|_| {
         anyhow!(
             "contents of {path} are not valid UTF-8; use the filebase64 function to obtain the \
              Base64 encoded contents"
@@ -1656,15 +1660,22 @@ pub(crate) fn read_text_file(path: &str) -> Result<String> {
     })
 }
 
-fn read_file(path: &str) -> Result<Vec<u8>> {
+fn read_file(path: &str, env: &FnEnv) -> Result<Vec<u8>> {
     let p = file_path(path)?;
-    std::fs::read(&p).map_err(|e| match e.kind() {
+    let data = std::fs::read(&p).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => anyhow!(
             "no file exists at {path}; this function works only with files that are \
              distributed as part of the configuration source code"
         ),
         _ => anyhow!("failed to read {path}: {e}"),
-    })
+    })?;
+    if let Some(reads) = &env.reads {
+        use sha2::Digest;
+        let digest = hex::encode(sha2::Sha256::digest(&data));
+        let mut reads = reads.lock().unwrap_or_else(|e| e.into_inner());
+        reads.insert(p.to_string_lossy().into_owned(), digest);
+    }
+    Ok(data)
 }
 
 fn fileexists(path: &str) -> Result<Json> {
@@ -3004,13 +3015,13 @@ fn primitive(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -> Result<Value> 
         }
         "cidrcontains" => json(cidrcontains(s(0)?, s(1)?)?)?,
         // Filesystem
-        "file" => vstr(read_text_file(s(0)?)?),
-        "filebase64" => vstr(base64_encode(&read_file(s(0)?)?)),
+        "file" => vstr(read_text_file(s(0)?, env)?),
+        "filebase64" => vstr(base64_encode(&read_file(s(0)?, env)?)),
         "filemd5" | "filesha1" | "filesha256" | "filesha512" => {
-            vstr(hex::encode(hash(&name[4..], &read_file(s(0)?)?)))
+            vstr(hex::encode(hash(&name[4..], &read_file(s(0)?, env)?)))
         }
         "filebase64sha256" | "filebase64sha512" => {
-            vstr(base64_encode(&hash(&name[10..], &read_file(s(0)?)?)))
+            vstr(base64_encode(&hash(&name[10..], &read_file(s(0)?, env)?)))
         }
         "fileexists" => json(fileexists(s(0)?)?)?,
         "fileset" => json(fileset(s(0)?, s(1)?)?)?,

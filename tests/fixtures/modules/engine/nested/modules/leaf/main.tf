@@ -7,3 +7,7 @@ resource "null_resource" "l" {
 output "out" {
   value = null_resource.l.id
 }
+
+resource "time_static" "t" {
+  triggers = { in = var.in }
+}

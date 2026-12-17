@@ -173,6 +173,10 @@ pub struct PlanSummary {
     /// When the plan started: `plantimestamp()`, the same at apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    /// The files functions read during the plan (`file()`, `templatefile()`, ...), path to
+    /// SHA-256: apply refuses the plan if one changed since.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub files_read: std::collections::BTreeMap<String, String>,
 }
 
 impl PlanSummary {
@@ -336,8 +340,12 @@ impl ResourceEngine {
 
         // The schemas' types and sensitive attributes, which mark the states (design 0003).
         let types = self.state_types_of(workspace, &provider_map).await;
-        let env = super::functions::FnEnv::new(super::functions::Phase::Plan, chrono::Utc::now());
-        let stored: HashMap<String, StoredInstance> = rows
+        let mut env =
+            super::functions::FnEnv::new(super::functions::Phase::Plan, chrono::Utc::now());
+        // The files functions read, for a saved plan to check at apply.
+        env.reads = Some(Arc::default());
+        // Parsed once: the data sources read to expand and the prior states take them.
+        let mut stored: HashMap<String, StoredInstance> = rows
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
@@ -425,11 +433,18 @@ impl ResourceEngine {
             rows.retain(|r| refreshed.get(&r.address).is_none_or(|c| !c.state.is_null()));
         }
         for res in &rows {
-            let stored = match refreshed.remove(&res.address) {
-                Some(current) => current,
-                None => StoredInstance::from_row(res)?,
+            // Parsed above at the address it was stored at, unless moved to another type.
+            let at = moves.get(&res.address).unwrap_or(&res.address);
+            let parsed = match moved_objects.contains_key(&res.address) {
+                true => None,
+                false => stored.remove(at),
             };
-            prior_states.insert(res.address.clone(), stored);
+            let current = match (refreshed.remove(&res.address), parsed) {
+                (Some(current), _) => current,
+                (None, Some(s)) => s,
+                (None, None) => StoredInstance::from_row(res)?,
+            };
+            prior_states.insert(res.address.clone(), current);
         }
         let scopes = Arc::new(NodeScopes::new(
             root_scope().with_graph(&graph),
@@ -820,6 +835,11 @@ impl ResourceEngine {
             variables,
             configuration,
             plan_timestamp: env.plan_timestamp,
+            files_read: env
+                .reads
+                .as_ref()
+                .map(|r| lock(r).clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -1006,6 +1026,20 @@ impl ResourceEngine {
         // The run its history rows belong to
         run_id: Option<&str>,
     ) -> Result<ApplySummary> {
+        // What the plan's functions read must be what they would read now: nothing is
+        // changed otherwise.
+        for (path, sha) in &plan.files_read {
+            use sha2::Digest;
+            let now = std::fs::read(path).map(|d| hex::encode(sha2::Sha256::digest(&d)));
+            if now.ok().as_ref() != Some(sha) {
+                return Err(crate::state::error::Refused::error(
+                    "plan_stale",
+                    format!(
+                        "{path} (read by a function during plan) changed after this plan was made."
+                    ),
+                ));
+            }
+        }
         // Already running after a plan in this process; a saved plan starts them here.
         self.initialize_providers(workspace).await?;
         let provider_map = build_provider_map(workspace);
@@ -2420,7 +2454,9 @@ impl ResourceEngine {
                 continue;
             };
             let running = pm.list_running().await;
-            if running.contains(&pm.instance_key(provider_source)?) {
+            let key = pm.instance_key(provider_source)?;
+            // The built-in provider runs in process.
+            if running.contains(&key) || super::builtin_provider::is_builtin(&key) {
                 continue;
             }
             // Configured in a module no longer called: OpenTofu's error.
@@ -4201,23 +4237,73 @@ fn build_plan_configuration(
         variables.insert(var.name.clone(), serde_json::Value::Object(var_obj));
     }
 
-    // --- Resources ---
-    let mut resources = Vec::new();
-    for resource in &workspace.resources {
-        let provider_key = resource
+    let mut root = module_configuration(workspace, "", &HashMap::new(), &mut provider_config);
+    root.insert("variables".into(), serde_json::Value::Object(variables));
+    serde_json::json!({
+        "provider_config": provider_config,
+        "root_module": root,
+    })
+}
+
+/// The `resources` and `module_calls` of the module `ws` at the path `path` (no instance
+/// keys) in plan JSON's `configuration`, as `tofu show -json` writes them; a child's
+/// `variables` too (the root's are the caller's). A resource's `provider_config_key` is its
+/// caller's for the same provider (`inherited`, by registry address), else `<path>:<name>`,
+/// added to `provider_config` with its `module_address`.
+fn module_configuration(
+    ws: &WorkspaceConfig,
+    path: &str,
+    inherited: &HashMap<String, String>,
+    provider_config: &mut serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let local_sources = build_provider_map(ws);
+    let mut keys = inherited.clone();
+    let mut provider_key = |r: &crate::config::types::ResourceConfig| {
+        let local = r
             .provider_ref
             .as_deref()
-            .unwrap_or_else(|| resource.resource_type.split('_').next().unwrap_or("aws"));
+            .unwrap_or_else(|| r.resource_type.split('_').next().unwrap_or("aws"));
+        if path.is_empty() {
+            return local.to_string();
+        }
+        let source = local_sources
+            .get(local)
+            .cloned()
+            .unwrap_or_else(|| resource_graph::default_source(local));
+        let fqn = provider_fqn(&source);
+        if let Some(k) = keys.get(&fqn).filter(|_| !local.contains('.')) {
+            return k.clone();
+        }
+        let key = format!("{path}:{local}");
+        provider_config.insert(
+            key.clone(),
+            serde_json::json!({
+                "name": local.split('.').next().unwrap_or(local),
+                "full_name": fqn,
+                "module_address": path,
+            }),
+        );
+        if !local.contains('.') {
+            keys.insert(fqn, key.clone());
+        }
+        key
+    };
+    let mut resources = Vec::new();
+    for (resource, data) in
+        (ws.resources.iter().map(|r| (r, false))).chain(ws.data_sources.iter().map(|d| (d, true)))
+    {
         let mut expressions = serde_json::Map::new();
         for (key, expr) in &resource.attributes {
             expressions.insert(key.clone(), expr_to_config_json(expr));
         }
+        let mode = if data { "data" } else { "managed" };
+        let prefix = if data { "data." } else { "" };
         let mut entry = serde_json::json!({
-            "address": format!("{}.{}", resource.resource_type, resource.name),
-            "mode": "managed",
+            "address": format!("{prefix}{}.{}", resource.resource_type, resource.name),
+            "mode": mode,
             "type": resource.resource_type,
             "name": resource.name,
-            "provider_config_key": provider_key,
+            "provider_config_key": provider_key(resource),
             "expressions": expressions,
             "schema_version": 0
         });
@@ -4227,40 +4313,65 @@ fn build_plan_configuration(
         if let Some(ref each_expr) = resource.for_each {
             entry["for_each_expression"] = expr_to_config_json(each_expr);
         }
-        if !resource.depends_on.is_empty() {
+        if !data && !resource.depends_on.is_empty() {
             entry["depends_on"] = serde_json::json!(resource.depends_on);
         }
         resources.push(entry);
     }
-
-    // --- Data sources ---
-    for ds in &workspace.data_sources {
-        let provider_key = ds
-            .provider_ref
-            .as_deref()
-            .unwrap_or_else(|| ds.resource_type.split('_').next().unwrap_or("aws"));
+    let mut out = serde_json::Map::new();
+    out.insert("resources".into(), serde_json::Value::Array(resources));
+    let mut calls = serde_json::Map::new();
+    for m in &ws.modules {
         let mut expressions = serde_json::Map::new();
-        for (key, expr) in &ds.attributes {
+        for (key, expr) in &m.variables {
             expressions.insert(key.clone(), expr_to_config_json(expr));
         }
-        resources.push(serde_json::json!({
-            "address": format!("data.{}.{}", ds.resource_type, ds.name),
-            "mode": "data",
-            "type": ds.resource_type,
-            "name": ds.name,
-            "provider_config_key": provider_key,
-            "expressions": expressions,
-            "schema_version": 0
-        }));
-    }
-
-    serde_json::json!({
-        "provider_config": provider_config,
-        "root_module": {
-            "resources": resources,
-            "variables": variables
+        let mut call = serde_json::json!({ "source": m.source, "expressions": expressions });
+        if let Some(ref v) = m.version {
+            call["version_constraint"] = serde_json::json!(v);
         }
-    })
+        if let Some(ref e) = m.count {
+            call["count_expression"] = expr_to_config_json(e);
+        }
+        if let Some(ref e) = m.for_each {
+            call["for_each_expression"] = expr_to_config_json(e);
+        }
+        if !m.depends_on.is_empty() {
+            call["depends_on"] = serde_json::json!(m.depends_on);
+        }
+        if let Some(child) = m.child.as_deref() {
+            let child_path = match path {
+                "" => format!("module.{}", m.name),
+                p => format!("{p}.module.{}", m.name),
+            };
+            let mut module = module_configuration(child, &child_path, &keys, provider_config);
+            let mut variables = serde_json::Map::new();
+            for v in &child.variables {
+                let mut entry = serde_json::Map::new();
+                let default = v.default.as_ref().map(|d| {
+                    super::eval::eval_expression(d, &EvalContext::plan_only(HashMap::new()))
+                });
+                match default {
+                    Some(Ok(d)) => entry.insert("default".into(), d),
+                    _ => entry.insert("required".into(), serde_json::json!(true)),
+                };
+                if let Some(ref d) = v.description {
+                    entry.insert("description".into(), serde_json::json!(d));
+                }
+                if v.sensitive {
+                    entry.insert("sensitive".into(), serde_json::json!(true));
+                }
+                variables.insert(v.name.clone(), serde_json::Value::Object(entry));
+            }
+            module.insert("variables".into(), serde_json::Value::Object(variables));
+            call["module"] = serde_json::Value::Object(module);
+        }
+        calls.insert(m.name.clone(), call);
+    }
+    if !calls.is_empty() {
+        out.insert("module_calls".into(), serde_json::Value::Object(calls));
+    }
+    out
 }
 
 /// Convert a literal Value to Terraform config JSON, detecting `${var.xxx}` references.
@@ -4376,12 +4487,9 @@ fn expr_to_config_json(expr: &crate::config::types::Expression) -> serde_json::V
             serde_json::json!({"references": [parts.join(".")]})
         }
         Expression::Template(parts) => {
+            // Directives' expressions too.
             let mut refs = Vec::new();
-            for part in parts {
-                if let TemplatePart::Interpolation(inner) = part {
-                    collect_expr_refs(inner, &mut refs);
-                }
-            }
+            collect_expr_refs(expr, &mut refs);
             if refs.is_empty() {
                 let s: String = parts
                     .iter()
@@ -4408,64 +4516,14 @@ fn expr_to_config_json(expr: &crate::config::types::Expression) -> serde_json::V
     }
 }
 
-/// Recursively collect variable/resource references from an expression.
+/// Recursively collect variable/resource references from an expression: every nested one,
+/// in template directives and `dynamic` blocks too.
 fn collect_expr_refs(expr: &crate::config::types::Expression, refs: &mut Vec<String>) {
-    use crate::config::types::{Expression, TemplatePart};
-    match expr {
-        Expression::Reference(parts) => refs.push(parts.join(".")),
-        Expression::Template(parts) => {
-            for part in parts {
-                if let TemplatePart::Interpolation(inner) = part {
-                    collect_expr_refs(inner, refs);
-                }
-            }
+    expr.walk(&mut |e| {
+        if let crate::config::types::Expression::Reference(parts) = e {
+            refs.push(parts.join("."));
         }
-        Expression::FunctionCall { args, .. } => {
-            for arg in args {
-                collect_expr_refs(arg, refs);
-            }
-        }
-        Expression::GetAttr { object, .. } => collect_expr_refs(object, refs),
-        Expression::Index { collection, key } => {
-            collect_expr_refs(collection, refs);
-            collect_expr_refs(key, refs);
-        }
-        Expression::Conditional {
-            condition,
-            true_val,
-            false_val,
-        } => {
-            collect_expr_refs(condition, refs);
-            collect_expr_refs(true_val, refs);
-            collect_expr_refs(false_val, refs);
-        }
-        Expression::BinaryOp { left, right, .. } => {
-            collect_expr_refs(left, refs);
-            collect_expr_refs(right, refs);
-        }
-        Expression::UnaryOp { operand, .. } => collect_expr_refs(operand, refs),
-        Expression::Splat { source, each } => {
-            collect_expr_refs(source, refs);
-            collect_expr_refs(each, refs);
-        }
-        Expression::ForExpr {
-            collection,
-            value_expr,
-            key_expr,
-            condition,
-            ..
-        } => {
-            collect_expr_refs(collection, refs);
-            collect_expr_refs(value_expr, refs);
-            if let Some(key) = key_expr {
-                collect_expr_refs(key, refs);
-            }
-            if let Some(cond) = condition {
-                collect_expr_refs(cond, refs);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Build the full provider config object with all schema attributes.

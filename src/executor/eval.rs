@@ -2919,7 +2919,7 @@ pub(crate) fn render_template(
         }
     }
     let text = match file {
-        true => super::functions::read_text_file(&source)?,
+        true => super::functions::read_text_file(&source, env)?,
         false => source.to_string(),
     };
     let expr = crate::hcl::parser::parse_template_text(&text).map_err(|e| match file {
