@@ -48,7 +48,7 @@ EOF
 
 oxid init                     # download and verify the provider
 oxid apply --auto-approve     # create both resources
-oxid query "SELECT address, attributes_json->>'result' AS result FROM resources"
+oxid query "SELECT address, attributes_json->>'result' AS result FROM resources WHERE resource_type = 'random_password'"
 oxid plan --detailed-exitcode # exit 0: nothing left to change
 ```
 
@@ -81,7 +81,7 @@ oxid drift                           # exit 2 when real infrastructure drifted
 - Standard output holds only the JSON; progress and errors go to standard error.
 - Each apply locks only the resources it changes, so agents on different resources run at the same time. A blocked run names the agent that holds the lock (`OXID_AGENT_ID` is self-reported, not authenticated).
 - An apply whose plan went stale is refused instead of writing over newer work, and the error gives the exact command to plan again.
-- `runs.agent_id` records which agent ran what, refused applies included (with why: `lock_held`, `plan_stale`, ...), and the next command reports a run that crashed and what it left unsaved.
+- `runs.agent_id` records which agent ran what, refused applies included, and `runs.error_code` why a run failed or was refused (`lock_held`, `plan_stale`, ...). The next command reports a run that crashed and what it left unsaved.
 - For a human checkpoint: `oxid plan -out=tfplan`, review with `oxid show tfplan`, then `oxid apply tfplan` applies exactly that plan, or refuses if anything changed since.
 - `plan --json`, `show --json` and saved plan files contain secret values, as Terraform's do: keep them out of chat transcripts and commits.
 

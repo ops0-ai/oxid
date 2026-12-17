@@ -1,6 +1,6 @@
 # Benchmarks
 
-Oxid against Terraform 1.17.3 and OpenTofu 1.13.11. Summary in the [README](../README.md#speed).
+Oxid against Terraform 1.17.3 and OpenTofu 1.13.11.
 
 **The real-AWS benchmark is the one to quote.** Like-for-like runs in eu-central-1 with Oxid 0.5.1 (destroy refreshing, as the others do), the same provider binary, parallelism 5 and equal AWS API calls: [60 resources](../bench/results/2026-12-14-aws-fair-small.md), [300 resources](../bench/results/2026-12-14-aws-fair-large.md), harness in [`bench/aws-fair/`](../bench/aws-fair/README.md). Everything below that comes from earlier runs: synthetic providers that make no network calls (they measure engine overhead only), and an earlier 50-parameter AWS run that is superseded.
 
