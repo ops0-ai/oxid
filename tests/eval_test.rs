@@ -1346,8 +1346,8 @@ fn terraform_functions_used_in_validations() {
     }
     for (expr, needle) in [
         (r#"regex("^b", "abc")"#, "did not match"),
-        (r#"one([1, 2])"#, "at most one"),
-        (r#"one(null)"#, "must be a list"),
+        (r#"one([1, 2])"#, "either zero or one elements"),
+        (r#"one(null)"#, "argument must not be null"),
         (r#"min()"#, "at least one"),
         (r#"sum([])"#, "empty"),
         (r#"toset([1, true])"#, "any single type"),
@@ -1356,7 +1356,7 @@ fn terraform_functions_used_in_validations() {
         (r#"true || 1"#, "a bool is required"),
         (r#"false && "x""#, "a bool is required"),
         (r#"null || false"#, "must not be null"),
-        (r#"alltrue([1])"#, "a bool is required"),
+        (r#"alltrue([1])"#, "element 0: bool required"),
         // can() catches runtime errors only, not mistakes in the configuration
         (r#"can(regexx("a", "b"))"#, "regexx()"),
     ] {

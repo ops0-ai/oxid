@@ -1,11 +1,13 @@
-//! OpenTofu's built-in functions beyond the core set in `eval.rs`, and the argument conversions
-//! both share.
+//! OpenTofu's built-in functions on typed values.
 //!
 //! Each function follows OpenTofu 1.11.5 (cty's stdlib and OpenTofu's own `lang/funcs`): the
-//! same value, or an error where OpenTofu errors. What oxid cannot reproduce exactly raises
-//! [`Unsupported`], which `try` and `can` do not catch. Unknown arguments never reach these
-//! functions: the evaluator returns unknown for them. tests/functions_test.rs compares every
-//! function with values captured from `tofu console` (tests/fixtures/functions/corpus.json).
+//! same value, type and marks, or an error where OpenTofu errors. Every call goes through the
+//! wrapper in `funcspec.rs` (go-cty's `Function.Call`), which converts the arguments to their
+//! parameters' types and decides what nulls, unknowns and marks do, so an implementation here
+//! sees an unknown or a marked argument only where its parameter allows one. What oxid cannot
+//! reproduce exactly raises [`Unsupported`], which `try` and `can` do not catch.
+//! tests/functions_test.rs compares every function with values captured from `tofu console`
+//! (tests/fixtures/functions/corpus.json).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -22,10 +24,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::eval::{type_name, Unsupported};
 use super::number::{self, Dec};
-use super::unknown::unknown;
 use crate::cty::json::json_text;
 use crate::cty::number::{dyadic, float_text};
-pub(crate) use crate::cty::set::{check_unicode15, set_order};
+pub(crate) use crate::cty::set::{check_unicode15, go_quote, set_order};
+use crate::cty::{convert, unify, Marks, Number, Type, Value};
 
 fn unsupported(msg: impl Into<String>) -> anyhow::Error {
     Unsupported(msg.into()).into()
@@ -67,90 +69,74 @@ impl FnEnv {
     }
 }
 
-/// Functions implemented here.
-pub const NAMES: &[&str] = &[
-    "abs",
-    "abspath",
-    "base64decode",
-    "base64encode",
-    "base64gunzip",
-    "base64gzip",
-    "base64sha256",
-    "base64sha512",
-    "basename",
-    "bcrypt",
-    "ceil",
-    "chomp",
-    "chunklist",
-    "cidrcontains",
-    "cidrhost",
-    "cidrnetmask",
-    "cidrsubnet",
-    "cidrsubnets",
-    "coalescelist",
-    "csvdecode",
-    "dirname",
-    "ephemeralasnull",
-    "file",
-    "filebase64",
-    "filebase64sha256",
-    "filebase64sha512",
-    "fileexists",
-    "filemd5",
-    "fileset",
-    "filesha1",
-    "filesha256",
-    "filesha512",
-    "floor",
-    "format",
-    "formatdate",
-    "formatlist",
-    "indent",
-    "index",
-    "issensitive",
-    "log",
-    "matchkeys",
-    "md5",
-    "parseint",
-    "pathexpand",
-    "plantimestamp",
-    "pow",
-    "range",
-    "rsadecrypt",
-    "setintersection",
-    "setproduct",
-    "setsubtract",
-    "setunion",
-    "sha1",
-    "sha256",
-    "sha512",
-    "signum",
-    "sort",
-    "strrev",
-    "templatefile",
-    "templatestring",
-    "textdecodebase64",
-    "textencodebase64",
-    "timeadd",
-    "timecmp",
-    "timestamp",
-    "title",
-    "transpose",
-    "trimprefix",
-    "trimsuffix",
-    "urldecode",
-    "urlencode",
-    "uuid",
-    "uuidv5",
-    "yamldecode",
-    "yamlencode",
-];
+// ─── Arguments ──────────────────────────────────────────────────────────────
 
-pub fn is_function(name: &str) -> bool {
-    NAMES.contains(&name)
+/// A string argument (the wrapper converted it, and it is known and not null).
+fn text(v: &Value) -> Result<&str> {
+    match v.unmarked() {
+        Value::String(s) => Ok(s),
+        v => bail!("a string is required, got {}", v.ty().friendly_name()),
+    }
 }
 
-// ─── Argument conversion (cty's, for typed parameters) ──────────────────────
+fn num(v: &Value) -> Result<&Number> {
+    match v.unmarked() {
+        Value::Number(n) => Ok(n),
+        v => bail!("a number is required, got {}", v.ty().friendly_name()),
+    }
+}
+
+/// A number as gocty converts it to a Go `int`.
+fn whole(v: &Value) -> Result<i64> {
+    let n = num(v)?;
+    match n.is_int().then(|| n.as_i64()).flatten() {
+        Some(i) => Ok(i),
+        None => bail!(
+            "value must be a whole number, between -9223372036854775808 and 9223372036854775807"
+        ),
+    }
+}
+
+/// A whole number of any size (gocty to `*big.Int`), as far as oxid holds it.
+fn big_whole(v: &Value, what: &str) -> Result<i128> {
+    use num_traits::ToPrimitive;
+    let d = num(v)?
+        .to_dec()
+        .filter(Dec::is_int)
+        .ok_or_else(|| anyhow!("value must be a whole number"))?;
+    d.trunc()
+        .to_i128()
+        .ok_or_else(|| unsupported(format!("{what}: numbers past 128 bits are not supported")))
+}
+
+/// A number as gocty converts it to a Go `float64`: the nearest one.
+fn float(v: &Value) -> Result<f64> {
+    let n = num(v)?;
+    match n.as_f64() {
+        Some(f) => Ok(f),
+        None => Ok(n.text().parse::<f64>()?),
+    }
+}
+
+/// An error about one argument (go-cty's `ArgError`), as hclsyntax prints it: named by its
+/// parameter. `Unsupported` stays as it is.
+fn arg_error(param: &str, e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<Unsupported>() {
+        Some(_) => e,
+        None => anyhow!("Invalid value for {param:?} parameter: {e}."),
+    }
+}
+
+fn vstr(s: impl AsRef<str>) -> Value {
+    Value::string(s.as_ref())
+}
+
+/// cty's `NumberIntVal`: 64 bits.
+fn vint(i: i64) -> Value {
+    Value::Number(Number::int(i))
+}
+
+// `format` reads its arguments as JSON.
 
 fn not_null<'a>(v: &'a Json, what: &str) -> Result<&'a Json> {
     match v {
@@ -159,21 +145,8 @@ fn not_null<'a>(v: &'a Json, what: &str) -> Result<&'a Json> {
     }
 }
 
-/// A `string` parameter: strings, and numbers and bools converted as cty converts them.
-pub(crate) fn str_arg(v: &Json, what: &str) -> Result<String> {
-    match not_null(v, what)? {
-        Json::String(s) => Ok(s.clone()),
-        Json::Number(n) => number::to_text(n),
-        Json::Bool(b) => Ok(b.to_string()),
-        other => bail!(
-            "invalid value for \"{what}\": string required, but have {}",
-            type_name(other)
-        ),
-    }
-}
-
-/// A `number` parameter: numbers, and strings that are decimal numbers.
-pub(crate) fn num_arg(v: &Json, what: &str) -> Result<serde_json::Number> {
+/// A `number` argument of `format`: numbers, and strings that are decimal numbers.
+fn num_arg(v: &Json, what: &str) -> Result<serde_json::Number> {
     match not_null(v, what)? {
         Json::Number(n) => Ok(n.clone()),
         Json::String(s) => match number::parse_text(s)? {
@@ -187,37 +160,7 @@ pub(crate) fn num_arg(v: &Json, what: &str) -> Result<serde_json::Number> {
     }
 }
 
-/// An exact `number` parameter.
-pub(crate) fn dec_arg(v: &Json, what: &str) -> Result<Dec> {
-    number::exact(&num_arg(v, what)?)
-}
-
-/// A whole-number parameter, as gocty converts to a Go `int`.
-pub(crate) fn int_arg(v: &Json, what: &str) -> Result<i64> {
-    let d = dec_arg(v, what)?;
-    use num_traits::ToPrimitive;
-    match d.is_int().then(|| d.trunc().to_i64()).flatten() {
-        Some(i) => Ok(i),
-        None => bail!(
-            "invalid value for \"{what}\": value must be a whole number, between \
-             -9223372036854775808 and 9223372036854775807"
-        ),
-    }
-}
-
-/// A whole number of any size (gocty to `*big.Int`), as far as oxid holds it.
-fn big_int_arg(v: &Json, what: &str) -> Result<i128> {
-    let d = dec_arg(v, what)?;
-    if !d.is_int() {
-        bail!("value must be a whole number");
-    }
-    use num_traits::ToPrimitive;
-    d.trunc()
-        .to_i128()
-        .ok_or_else(|| unsupported(format!("{what}: numbers past 128 bits are not supported")))
-}
-
-pub(crate) fn bool_arg(v: &Json, what: &str) -> Result<bool> {
+fn bool_arg(v: &Json, what: &str) -> Result<bool> {
     match not_null(v, what)? {
         Json::Bool(b) => Ok(*b),
         Json::String(s) if s == "true" || s == "1" => Ok(true),
@@ -226,30 +169,8 @@ pub(crate) fn bool_arg(v: &Json, what: &str) -> Result<bool> {
     }
 }
 
-/// A list, set or tuple parameter.
-pub(crate) fn list_arg<'a>(v: &'a Json, what: &str) -> Result<&'a Vec<Json>> {
-    match not_null(v, what)? {
-        Json::Array(a) => Ok(a),
-        other => bail!(
-            "invalid value for \"{what}\": list required, but have {}",
-            type_name(other)
-        ),
-    }
-}
-
-fn arity(name: &str, a: &[Json], n: usize) -> Result<()> {
-    if a.len() != n {
-        bail!("{name}() expects {n} argument(s), got {}", a.len());
-    }
-    Ok(())
-}
-
 fn string(s: impl Into<String>) -> Json {
     Json::String(s.into())
-}
-
-fn int(i: i64) -> Json {
-    Json::from(i)
 }
 
 // ─── Text ───────────────────────────────────────────────────────────────────
@@ -752,141 +673,6 @@ fn go_float(v: &Verb, negative: bool, text: &str) -> String {
     } else {
         format!("{}{sign}{text}", " ".repeat(pad))
     }
-}
-
-/// cty's `formatlist`.
-fn formatlist(fmt: &str, args: &[Json]) -> Result<Json> {
-    if args.is_empty() {
-        return Ok(Json::Array(vec![string(format(fmt, args)?)]));
-    }
-    let mut len: Option<(usize, usize)> = None;
-    for (i, a) in args.iter().enumerate() {
-        if let Json::Array(items) = a {
-            match len {
-                None => len = Some((items.len(), i)),
-                Some((l, j)) if l != items.len() => bail!(
-                    "argument {} has length {}, which is inconsistent with argument {} of \
-                     length {}",
-                    i + 1,
-                    items.len(),
-                    j + 1,
-                    l
-                ),
-                _ => {}
-            }
-        }
-    }
-    let n = len.map_or(1, |(l, _)| l);
-    let mut out = Vec::with_capacity(n);
-    for k in 0..n {
-        let row: Vec<Json> = args
-            .iter()
-            .map(|a| match a {
-                Json::Array(items) => items[k].clone(),
-                other => other.clone(),
-            })
-            .collect();
-        let s = format(fmt, &row).with_context(|| format!("error on format iteration {k}"))?;
-        out.push(string(s));
-    }
-    Ok(Json::Array(out))
-}
-
-// ─── Sets ───────────────────────────────────────────────────────────────────
-
-/// The arguments of a set function, unified to one element type as cty converts them.
-fn set_args(name: &str, a: &[Json]) -> Result<Vec<Vec<Json>>> {
-    let lists = a
-        .iter()
-        .map(|v| list_arg(v, "sets").cloned())
-        .collect::<Result<Vec<_>>>()?;
-    let all: Vec<Json> = lists.iter().flatten().cloned().collect();
-    let unified = super::eval::unify_elements(&all)
-        .with_context(|| format!("{name}: given sets must all have compatible element types"))?;
-    let mut it = unified.into_iter();
-    Ok(lists
-        .iter()
-        .map(|l| it.by_ref().take(l.len()).collect())
-        .collect())
-}
-
-fn set_op(name: &str, a: &[Json]) -> Result<Json> {
-    if a.is_empty() {
-        bail!("{name}() needs at least one argument");
-    }
-    let sets = set_args(name, a)?;
-    let eq = super::eval::values_equal;
-    let mut acc: Vec<Json> = sets[0].clone();
-    for s in &sets[1..] {
-        acc = match name {
-            "setunion" => acc.into_iter().chain(s.iter().cloned()).collect(),
-            "setintersection" => acc
-                .into_iter()
-                .filter(|x| s.iter().any(|y| eq(x, y)))
-                .collect(),
-            _ => acc
-                .into_iter()
-                .filter(|x| !s.iter().any(|y| eq(x, y)))
-                .collect(),
-        };
-    }
-    Ok(Json::Array(set_order(acc, None)?))
-}
-
-fn setproduct(a: &[Json]) -> Result<Json> {
-    if a.len() < 2 {
-        bail!("at least two arguments are required");
-    }
-    let sets = a
-        .iter()
-        .map(|v| match v {
-            Json::Array(items) => Ok(items.clone()),
-            _ => bail!("a set or a list is required"),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // Each argument's elements are one type (cty converts a tuple's to their common type).
-    let sets = sets
-        .iter()
-        .map(|s| super::eval::unify_elements(s).context("all elements must be of the same type"))
-        .collect::<Result<Vec<_>>>()?;
-    let mut product: Vec<Vec<Json>> = vec![Vec::new()];
-    for s in &sets {
-        product = product
-            .into_iter()
-            .flat_map(|p| {
-                s.iter().map(move |x| {
-                    let mut p = p.clone();
-                    p.push(x.clone());
-                    p
-                })
-            })
-            .collect();
-    }
-    if sets.iter().any(Vec::is_empty) {
-        return Ok(Json::Array(Vec::new()));
-    }
-    let tuples: Vec<Json> = product.into_iter().map(Json::Array).collect();
-    // cty returns a list when every argument is a list, else a set in its own order. Oxid
-    // holds sets as lists in set order, so an argument not in that order is a list; when one
-    // might be a set, the two orders must agree.
-    let all_lists = sets
-        .iter()
-        .all(|s| set_order(s.clone(), None).map_or(true, |o| &o != s));
-    // cty hashes each tuple with each argument's element type.
-    let tuple_ty = super::eval::Ty::Tuple(
-        sets.iter()
-            .map(|s| {
-                super::eval::unify_types(&s.iter().map(super::eval::ty_of).collect::<Vec<_>>())
-            })
-            .collect::<Result<_>>()?,
-    );
-    if !all_lists && set_order(tuples.clone(), Some(&tuple_ty))? != tuples {
-        return Err(unsupported(
-            "setproduct: oxid cannot tell whether these arguments are lists or sets, and the \
-             result's order depends on it",
-        ));
-    }
-    Ok(Json::Array(tuples))
 }
 
 // ─── Network (Go's net.IP and apparentlymart/go-cidr, as OpenTofu uses them) ──
@@ -2431,35 +2217,6 @@ fn csv_records(s: &str) -> Result<Vec<Vec<String>>> {
     Ok(records)
 }
 
-fn csvdecode(s: &str) -> Result<Json> {
-    let records = csv_records(s)?;
-    let Some((header, rows)) = records.split_first() else {
-        bail!("missing header line");
-    };
-    let mut seen = std::collections::HashSet::new();
-    for h in header {
-        if !seen.insert(h) {
-            bail!("duplicate column name {h:?}");
-        }
-    }
-    let mut out = Vec::new();
-    for (n, row) in rows.iter().enumerate() {
-        if row.len() != header.len() {
-            bail!(
-                "CSV parse error on record {}: wrong number of fields",
-                n + 2
-            );
-        }
-        let obj: serde_json::Map<String, Json> = header
-            .iter()
-            .cloned()
-            .zip(row.iter().map(|v| string(v.clone())))
-            .collect();
-        out.push(Json::Object(obj));
-    }
-    Ok(Json::Array(out))
-}
-
 // ─── YAML (go-cty-yaml) ─────────────────────────────────────────────────────
 
 fn yamlencode(v: &Json) -> Result<Json> {
@@ -2893,457 +2650,1797 @@ fn yaml_value(
 
 // ─── Dispatch ───────────────────────────────────────────────────────────────
 
-/// Calls the function `name` (without `core::`) on known arguments.
-pub fn call(name: &str, a: &[Json], env: &FnEnv) -> Result<Json> {
-    let s = |i: usize, what: &str| str_arg(&a[i], what);
+/// Calls the built-in function `name` (without `core::`) as OpenTofu does: through the wrapper
+/// of `funcspec.rs`, which converts the arguments to their parameters' types and applies
+/// go-cty's rules for nulls, unknowns and marks before [`implementation`] runs.
+pub fn call(name: &str, args: &[Value], env: &FnEnv) -> Result<Value> {
+    super::funcspec::call(name, args, env)
+}
+
+/// Whether `name` (without `core::`) is a built-in function.
+pub fn is_function(name: &str) -> bool {
+    super::funcspec::spec(name).is_some()
+}
+
+/// The return type of `name` for `a` (go-cty's `Spec.Type`, which may refuse the arguments),
+/// where it depends on them; else `declared`, the type the specification gives. The arguments
+/// are converted, and unmarked where their parameters do not allow marks.
+pub(crate) fn return_type(name: &str, a: &[Value], declared: &Type) -> Result<Type> {
+    let want = |t: Type| to_type_check(&a[0], &t).map(|_| t);
     Ok(match name {
-        // Numbers
+        "length" => match a[0].unmarked() {
+            Value::Bool(_)
+            | Value::Number(_)
+            | Value::Unknown(Type::Bool | Type::Number, _)
+            | Value::Null(Type::Bool | Type::Number) => {
+                bail!("argument must be a string, a collection type, or a structural type")
+            }
+            _ => Type::Number,
+        },
+        "contains" | "issensitive" => Type::Bool,
+        "index" | "sum" => Type::Number,
+        "concat" => concat_type(a)?,
+        "element" => element_type(a)?,
+        "coalesce" => {
+            unify(&types(a)).ok_or_else(|| anyhow!("all arguments must have the same type"))?
+        }
+        "coalescelist" => coalescelist_type(a)?,
+        "distinct" => a[0].ty(),
+        "chunklist" => Type::list(a[0].ty()),
+        "flatten" => flatten_type(&a[0])?,
+        "keys" => keys_type(&a[0])?,
+        "values" => values_type(&a[0])?,
+        "lookup" => lookup_type(a)?,
+        "matchkeys" => {
+            unify(&[a[1].ty(), a[2].ty()])
+                .ok_or_else(|| anyhow!("keys and searchset must be of the same type"))?;
+            a[0].ty()
+        }
+        "merge" => merge_type(a)?,
+        "one" => one_type(&a[0])?,
+        "reverse" => reverse_type(&a[0])?,
+        "setproduct" => setproduct_type(a)?,
+        "setunion" | "setintersection" | "setsubtract" => set_op_type(a)?,
+        "slice" => slice_type(a)?,
+        "zipmap" => zipmap_type(a)?,
+        "regex" | "regexall" => {
+            let ty = match a[0].unmarked() {
+                Value::String(p) => go_regex(p)
+                    .and_then(|re| regex_type(&re))
+                    .map_err(|e| arg_error("pattern", e))?,
+                _ => Type::Dynamic,
+            };
+            match name {
+                "regex" => ty,
+                _ => Type::list(ty),
+            }
+        }
+        "parseint" => match a[0].ty() {
+            Type::String => Type::Number,
+            t => bail!(
+                "Invalid value for \"number\" parameter: first argument must be a string, not {}.",
+                t.friendly_name()
+            ),
+        },
+        "tostring" => want(Type::String)?,
+        "tonumber" => want(Type::Number)?,
+        "tobool" => want(Type::Bool)?,
+        "tolist" => want(Type::list(Type::Dynamic))?,
+        "toset" => want(Type::set(Type::Dynamic))?,
+        "tomap" => want(Type::map(Type::Dynamic))?,
+        "sensitive" | "nonsensitive" | "ephemeralasnull" => a[0].ty(),
+        _ => declared.clone(),
+    })
+}
+
+/// Runs the function `name` on `a`, its arguments as the wrapper prepared them (converted,
+/// unmarked where the parameter does not allow marks, known where it does not allow unknowns),
+/// with `ret` from [`return_type`].
+pub(crate) fn implementation(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -> Result<Value> {
+    Ok(match name {
+        // Types and marks.
+        "tostring" | "tonumber" | "tobool" | "tolist" | "toset" | "tomap" => to_type(&a[0], ret)?,
+        "sensitive" => {
+            // Provider diagnostics and log lines are masked with it (see `RUN_SECRETS`).
+            let mut secrets = Vec::new();
+            super::eval::value_string_leaves(&a[0], &mut secrets);
+            super::eval::note_run_secrets(&secrets);
+            a[0].clone().mark(Marks::SENSITIVE)
+        }
+        // Removes the mark on the value itself only (`Unmark`).
+        "nonsensitive" => a[0].clone().unmark().0,
+        "issensitive" => match a[0].is_known() {
+            true => Value::Bool(a[0].marks().contains(Marks::SENSITIVE)),
+            false => Value::unknown(Type::Bool),
+        },
+        // No value is ephemeral: they are refused where they would be made.
+        "ephemeralasnull" => a[0].clone(),
+        // Collections.
+        "length" => length(&a[0])?,
+        "concat" => concat(a, ret)?,
+        "element" => element(a, ret)?,
+        "index" => index(a)?,
+        "keys" => keys(&a[0], ret)?,
+        "values" => values(&a[0], ret)?,
+        "lookup" => lookup(a, ret)?,
+        "merge" => merge(a, ret)?,
+        "flatten" => flatten(&a[0], ret)?,
+        "distinct" => distinct(&a[0], ret)?,
+        "contains" => contains(a)?,
+        "coalesce" => coalesce(a, ret)?,
+        "coalescelist" => coalescelist(a, ret)?,
+        "compact" => compact(&a[0])?,
+        "one" => one(&a[0], ret)?,
+        "reverse" => reverse(&a[0], ret)?,
+        "sort" => sort(&a[0])?,
+        "transpose" => transpose(&a[0])?,
+        "chunklist" => chunklist(a)?,
+        "matchkeys" => matchkeys(a, ret)?,
+        "range" => range(a)?,
+        "zipmap" => zipmap(a, ret)?,
+        "slice" => slice(a, ret)?,
+        "alltrue" | "anytrue" => all_any(name == "alltrue", &a[0])?,
+        "setunion" | "setintersection" | "setsubtract" => set_op(name, a, ret)?,
+        "setproduct" => setproduct(a, ret)?,
+        // Numbers, at the precision go-cty gives each result.
+        "sum" => sum(&a[0])?,
+        "min" | "max" => min_max(name == "min", a)?,
         "abs" => {
-            arity(name, a, 1)?;
-            let n = num_arg(&a[0], "num")?;
-            match number::ambiguous(&n) {
-                // Exact negation of what oxid holds.
-                true => number::float_json(n.as_f64().unwrap_or_default().abs())?,
-                false => Dec::from_json(&n).abs().to_json()?,
-            }
+            let (v, marks) = a[0].clone().unmark();
+            let n = num(&v)?;
+            let n = match n.is_negative() {
+                true => n.neg(),
+                false => n.clone(),
+            };
+            Value::Number(n).mark(marks)
         }
-        "ceil" | "floor" => {
-            arity(name, a, 1)?;
-            let n = num_arg(&a[0], "num")?;
-            if number::ambiguous(&n) {
-                let f = n.as_f64().unwrap_or_default();
-                let r = if name == "ceil" { f.ceil() } else { f.floor() };
-                // Near a whole number the digits oxid lacks decide.
-                if (f - f.round()).abs() < 1e-9 * f.abs().max(1.0) {
-                    return Err(unsupported(format!(
-                        "{name}: the number {n} is not held exactly"
-                    )));
-                }
-                number::float_json(r)?
-            } else {
-                let d = Dec::from_json(&n);
-                let i = if name == "ceil" { d.ceil() } else { d.floor() };
-                big_dec(i).to_json()?
-            }
-        }
+        "ceil" | "floor" => Value::Number(num(&a[0])?.round_whole(name == "ceil")),
         "log" => {
-            arity(name, a, 2)?;
-            let x = float_arg(&a[0], "num")?;
-            let b = float_arg(&a[1], "base")?;
+            let (x, b) = (float(&a[0])?, float(&a[1])?);
             // Go's math.Log is a polynomial whose rounding (and fused multiply-adds) oxid does
             // not reproduce: only log(1, b) = 0 and log(b, b) = 1 are certain.
-            // log(1, b) for b < 1 is 0 / negative, a negative zero oxid does not hold.
+            // log(1, b) for b < 1 is 0 / negative, a negative zero.
             if b > 0.0 && b != 1.0 && b.is_finite() && ((x == 1.0 && b > 1.0) || x == b) {
-                int(i64::from(x == b))
+                float_value(f64::from(u8::from(x == b)))?
             } else {
                 return Err(unsupported(format!(
                     "log({x}, {b}): oxid does not reproduce Go's math.Log"
                 )));
             }
         }
-        "pow" => {
-            arity(name, a, 2)?;
-            let x = float_arg(&a[0], "num")?;
-            let p = float_arg(&a[1], "power")?;
-            float_result(go_pow(x, p)?)?
-        }
-        "signum" => {
-            arity(name, a, 1)?;
-            int(int_arg(&a[0], "num")?.signum())
-        }
+        "pow" => float_value(go_pow(float(&a[0])?, float(&a[1])?)?)?,
+        "signum" => vint(whole(&a[0])?.signum()),
         "parseint" => {
-            arity(name, a, 2)?;
-            let Json::String(text) = not_null(&a[0], "number")? else {
-                bail!(
-                    "invalid value for \"number\": first argument must be a string, not {}",
-                    type_name(&a[0])
-                );
-            };
-            let base = int_arg(&a[1], "base")?;
+            let text = self::text(&a[0])?;
+            let base = whole(&a[1])?;
             if !(2..=62).contains(&base) {
-                bail!("invalid value for \"base\": base must be a whole number between 2 and 62 inclusive");
+                bail!(
+                    "Invalid value for \"base\" parameter: base must be a whole number between \
+                     2 and 62 inclusive."
+                );
             }
-            let parsed = parse_big_int(text, base as u32)
-                .ok_or_else(|| anyhow!("cannot parse {text:?} as a base {base} integer"))?;
-            big_dec(parsed).to_json()?
+            let parsed = parse_big_int(text, base as u32).ok_or_else(|| {
+                anyhow!(
+                    "Invalid value for \"number\" parameter: cannot parse {} as a base {base} \
+                     integer.",
+                    go_quote(text)
+                )
+            })?;
+            Value::Number(Number::big_int(parsed))
         }
-        "range" => range(a)?,
-        // Text
-        "chomp" => {
-            arity(name, a, 1)?;
-            string(chomp(&s(0, "str")?))
+        // Encoders and decoders.
+        "jsonencode" => match &a[0] {
+            v if !v.is_wholly_known() => Value::unknown(Type::String),
+            v if v.is_null() => vstr("null"),
+            v => vstr(crate::cty::json::encode(v, &v.ty())?),
+        },
+        "jsondecode" => {
+            let s = text(&a[0])?;
+            let ty = crate::cty::json::implied_type(s)?;
+            nfc_attributes(&ty)?;
+            crate::cty::json::decode(s, &ty)?
         }
-        "indent" => {
-            arity(name, a, 2)?;
-            string(indent(int_arg(&a[0], "spaces")?, &s(1, "str")?)?)
-        }
-        "strrev" => {
-            arity(name, a, 1)?;
-            let t = s(0, "str")?;
-            string(graphemes(&t)?.into_iter().rev().collect::<String>())
-        }
-        "title" => {
-            arity(name, a, 1)?;
-            string(title(&s(0, "str")?)?)
-        }
-        "trimprefix" | "trimsuffix" => {
-            arity(name, a, 2)?;
-            let (t, x) = (s(0, "str")?, s(1, "prefix")?);
-            let r = match name {
-                "trimprefix" => t.strip_prefix(x.as_str()),
-                _ => t.strip_suffix(x.as_str()),
+        "yamlencode" => match &a[0] {
+            v if !v.is_wholly_known() => Value::unknown(Type::String),
+            v => json_value(&yamlencode(&arg_json(name, v)?)?, &Type::String)?,
+        },
+        "yamldecode" => json_value(&yamldecode(text(&a[0])?)?, &Type::Dynamic)?,
+        "csvdecode" => csvdecode(text(&a[0])?)?,
+        // Text with typed results or unknowns.
+        "format" => match a[1..].iter().all(Value::is_wholly_known) {
+            true => vstr(format(text(&a[0])?, &args_json(name, &a[1..])?)?),
+            false => Value::unknown(Type::String),
+        },
+        "formatlist" => formatlist(text(&a[0])?, &a[1..])?,
+        "join" => join(a)?,
+        "split" => {
+            let (sep, s) = (text(&a[0])?, text(&a[1])?);
+            // Go's strings.Split: an empty separator splits into characters.
+            let parts: Vec<Value> = match sep.is_empty() {
+                true => s.chars().map(|c| vstr(c.to_string())).collect(),
+                false => s.split(sep).map(vstr).collect(),
             };
-            string(r.unwrap_or(&t))
+            Value::list(Type::String, parts)?
         }
-        "urlencode" => {
-            arity(name, a, 1)?;
-            string(query_escape(&s(0, "str")?))
+        "startswith" => match &a[0] {
+            _ if text(&a[1])?.is_empty() => Value::Bool(true),
+            v if !v.is_known() => Value::unknown(Type::Bool),
+            v => Value::Bool(text(v)?.starts_with(text(&a[1])?)),
+        },
+        "regex" | "regexall" => regex(name == "regexall", a, ret)?,
+        _ => {
+            // The rest take and give primitives. A parameter that allows marks (a file path)
+            // gives its marks to the result, as each Go implementation does itself.
+            let marks = a.iter().fold(Marks::NONE, |m, v| m.union(v.marks()));
+            primitive(name, a, ret, env)?.mark(marks)
         }
-        "urldecode" => {
-            arity(name, a, 1)?;
-            let t = s(0, "str")?;
-            string(query_unescape(&t).context("failed to decode URL")?)
+    })
+}
+
+/// The functions that take and give primitives (`ret`, a string, number, bool or a collection
+/// of strings).
+fn primitive(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -> Result<Value> {
+    let s = |i: usize| text(&a[i]);
+    let json = |j: Json| json_value(&j, ret);
+    Ok(match name {
+        // Text
+        "chomp" => vstr(chomp(s(0)?)),
+        "indent" => vstr(indent(whole(&a[0])?, s(1)?)?),
+        "strrev" => vstr(graphemes(s(0)?)?.into_iter().rev().collect::<String>()),
+        "title" => vstr(title(s(0)?)?),
+        "lower" => vstr(simple_case(s(0)?, false)?),
+        "upper" => vstr(simple_case(s(0)?, true)?),
+        "trimspace" => vstr(s(0)?.trim()),
+        "trim" => {
+            let cutset = s(1)?;
+            vstr(s(0)?.trim_matches(|c| cutset.contains(c)))
         }
-        "format" => {
-            if a.is_empty() {
-                bail!("format() needs a format string");
+        "trimprefix" => vstr(s(0)?.strip_prefix(s(1)?).unwrap_or(s(0)?)),
+        "trimsuffix" => vstr(s(0)?.strip_suffix(s(1)?).unwrap_or(s(0)?)),
+        "endswith" => Value::Bool(s(0)?.ends_with(s(1)?)),
+        "strcontains" => Value::Bool(s(0)?.contains(s(1)?)),
+        "substr" => vstr(substr(s(0)?, whole(&a[1])?, whole(&a[2])?)?),
+        "replace" => {
+            let (t, old, new) = (s(0)?, s(1)?, s(2)?);
+            if old.len() > 1 && old.starts_with('/') && old.ends_with('/') {
+                let re = go_regex(&old[1..old.len() - 1])?;
+                check_unicode15(t)?;
+                let template = go_template(new, &re);
+                vstr(re.replace_all(t, template.as_str()))
+            } else {
+                vstr(t.replace(old, new))
             }
-            string(format(&s(0, "format")?, &a[1..])?)
         }
-        "formatlist" => {
-            if a.is_empty() {
-                bail!("formatlist() needs a format string");
-            }
-            formatlist(&s(0, "format")?, &a[1..])?
-        }
+        "urlencode" => vstr(query_escape(s(0)?)),
+        "urldecode" => vstr(query_unescape(s(0)?).context("failed to decode URL")?),
         // Encoding
-        "base64encode" => {
-            arity(name, a, 1)?;
-            string(base64_encode(s(0, "str")?.as_bytes()))
-        }
+        "base64encode" => vstr(base64_encode(s(0)?.as_bytes())),
         "base64decode" => {
-            arity(name, a, 1)?;
-            let t = s(0, "str")?;
-            let bytes = base64_decode(&t)?;
-            string(String::from_utf8(bytes).map_err(|_| {
+            let bytes = base64_decode(s(0)?)?;
+            vstr(String::from_utf8(bytes).map_err(|_| {
                 anyhow!("the result of decoding the provided string is not valid UTF-8")
             })?)
         }
         "base64gzip" => {
-            arity(name, a, 1)?;
-            s(0, "str")?;
             return Err(unsupported(
                 "base64gzip: oxid cannot reproduce Go's gzip output byte for byte",
-            ));
+            ))
         }
-        "base64gunzip" => {
-            arity(name, a, 1)?;
-            gunzip(&s(0, "str")?)?
-        }
-        "textencodebase64" => {
-            arity(name, a, 2)?;
-            textencode(&s(0, "string")?, &s(1, "encoding")?)?
-        }
-        "textdecodebase64" => {
-            arity(name, a, 2)?;
-            textdecode(&s(0, "source")?, &s(1, "encoding")?)?
-        }
-        "csvdecode" => {
-            arity(name, a, 1)?;
-            csvdecode(&s(0, "str")?)?
-        }
-        "yamlencode" => {
-            arity(name, a, 1)?;
-            yamlencode(&a[0])?
-        }
-        "yamldecode" => {
-            arity(name, a, 1)?;
-            yamldecode(&s(0, "src")?)?
-        }
+        "base64gunzip" => json(gunzip(s(0)?)?)?,
+        "textencodebase64" => json(textencode(s(0)?, s(1)?)?)?,
+        "textdecodebase64" => json(textdecode(s(0)?, s(1)?)?)?,
         // Hashes and crypto
-        "md5" | "sha1" | "sha256" | "sha512" => {
-            arity(name, a, 1)?;
-            string(hex::encode(hash(name, s(0, "str")?.as_bytes())))
-        }
-        "base64sha256" | "base64sha512" => {
-            arity(name, a, 1)?;
-            string(base64_encode(&hash(&name[6..], s(0, "str")?.as_bytes())))
-        }
-        "uuidv5" => {
-            arity(name, a, 2)?;
-            uuidv5(&s(0, "namespace")?, &s(1, "name")?)?
-        }
-        "uuid" => {
-            arity(name, a, 0)?;
-            match env.phase(name)? {
-                Phase::Plan => unknown(),
-                Phase::Apply => string(uuid::Uuid::new_v4().hyphenated().to_string()),
-            }
-        }
+        "md5" | "sha1" | "sha256" | "sha512" => vstr(hex::encode(hash(name, s(0)?.as_bytes()))),
+        "base64sha256" | "base64sha512" => vstr(base64_encode(&hash(&name[6..], s(0)?.as_bytes()))),
+        "uuidv5" => json(uuidv5(s(0)?, s(1)?)?)?,
+        "uuid" => match env.phase(name)? {
+            Phase::Plan => Value::unknown(Type::String),
+            Phase::Apply => vstr(uuid::Uuid::new_v4().hyphenated().to_string()),
+        },
         "bcrypt" => {
-            if a.is_empty() || a.len() > 2 {
+            if a.len() > 2 {
                 bail!("bcrypt() takes one or two arguments");
             }
-            let t = s(0, "str")?;
-            let cost = a.get(1).map(|c| int_arg(c, "cost")).transpose()?;
+            let t = s(0)?;
+            let cost = a.get(1).map(whole).transpose()?;
             match env.phase(name)? {
-                Phase::Plan => unknown(),
-                Phase::Apply => bcrypt_hash(&t, cost)?,
+                Phase::Plan => Value::unknown(Type::String),
+                Phase::Apply => json(bcrypt_hash(t, cost)?)?,
             }
         }
-        "rsadecrypt" => {
-            arity(name, a, 2)?;
-            rsadecrypt(&s(0, "ciphertext")?, &s(1, "privatekey")?)?
-        }
+        "rsadecrypt" => json(rsadecrypt(s(0)?, s(1)?)?)?,
         // Time
-        "timestamp" => {
-            arity(name, a, 0)?;
-            match env.phase(name)? {
-                Phase::Plan => unknown(),
-                Phase::Apply => string(rfc3339(&Utc::now().fixed_offset())?),
+        "timestamp" => match env.phase(name)? {
+            Phase::Plan => Value::unknown(Type::String),
+            Phase::Apply => vstr(rfc3339(&Utc::now().fixed_offset())?),
+        },
+        "plantimestamp" => match (env.plan_timestamp, env.phase) {
+            (Some(t), _) => vstr(rfc3339(&t.fixed_offset())?),
+            (None, Some(_)) => Value::unknown(Type::String),
+            (None, None) => {
+                return Err(unsupported(
+                    "plantimestamp() needs the plan's start time, which this evaluation does \
+                     not have",
+                ))
             }
-        }
-        "plantimestamp" => {
-            arity(name, a, 0)?;
-            match (env.plan_timestamp, env.phase) {
-                (Some(t), _) => string(rfc3339(&t.fixed_offset())?),
-                (None, Some(_)) => unknown(),
-                (None, None) => return Err(unsupported(
-                    "plantimestamp() needs the plan's start time, which this evaluation does not have",
-                )),
-            }
-        }
-        "formatdate" => {
-            arity(name, a, 2)?;
-            string(formatdate(&s(0, "format")?, &s(1, "time")?)?)
-        }
-        "timeadd" => {
-            arity(name, a, 2)?;
-            timeadd(&s(0, "timestamp")?, &s(1, "duration")?)?
-        }
+        },
+        "formatdate" => vstr(formatdate(s(0)?, s(1)?)?),
+        "timeadd" => json(timeadd(s(0)?, s(1)?)?)?,
         "timecmp" => {
-            arity(name, a, 2)?;
-            let x = parse_go_rfc3339(&s(0, "timestamp_a")?)?;
-            let y = parse_go_rfc3339(&s(1, "timestamp_b")?)?;
-            int(match x.cmp(&y) {
+            let x = parse_go_rfc3339(s(0)?)?;
+            let y = parse_go_rfc3339(s(1)?)?;
+            vint(match x.cmp(&y) {
                 Ordering::Less => -1,
                 Ordering::Equal => 0,
                 Ordering::Greater => 1,
             })
         }
-        // Collections
-        "coalescelist" => {
-            if a.is_empty() {
-                bail!("at least one argument is required");
-            }
-            if a.iter().any(|v| !v.is_array()) {
-                bail!("coalescelist arguments must be lists or tuples");
-            }
-            a.iter()
-                .find(|v| v.as_array().is_some_and(|l| !l.is_empty()))
-                .cloned()
-                .ok_or_else(|| anyhow!("no non-null arguments"))?
-        }
-        "chunklist" => {
-            arity(name, a, 2)?;
-            let list = list_arg(&a[0], "list")?;
-            let size = int_arg(&a[1], "size").context("invalid size")?;
-            if size < 0 {
-                bail!("the size argument must be positive");
-            }
-            if list.is_empty() {
-                Json::Array(Vec::new())
-            } else if size == 0 {
-                Json::Array(vec![Json::Array(list.clone())])
-            } else {
-                Json::Array(
-                    list.chunks(size as usize)
-                        .map(|c| Json::Array(c.to_vec()))
-                        .collect(),
-                )
-            }
-        }
-        "index" => {
-            arity(name, a, 2)?;
-            let Json::Array(list) = &a[0] else {
-                bail!("argument must be a list or tuple");
-            };
-            if a[1].is_null() {
-                bail!("invalid value for \"value\": argument must not be null");
-            }
-            if list.is_empty() {
-                bail!("cannot search an empty list");
-            }
-            let i = list
-                .iter()
-                .position(|v| strict_equal(v, &a[1]))
-                .ok_or_else(|| anyhow!("item not found"))?;
-            int(i as i64)
-        }
-        "matchkeys" => {
-            arity(name, a, 3)?;
-            let values = list_arg(&a[0], "values")?;
-            let keys = list_arg(&a[1], "keys")?;
-            let search = list_arg(&a[2], "searchset")?;
-            if values.len() != keys.len() {
-                bail!("length of keys and values should be equal");
-            }
-            // keys and searchset convert to one element type.
-            let all: Vec<Json> = keys.iter().chain(search).cloned().collect();
-            let all =
-                super::eval::unify(&all).context("keys and searchset must be of the same type")?;
-            let (k, sset) = all.split_at(keys.len());
-            Json::Array(
-                k.iter()
-                    .zip(values)
-                    .filter(|(key, _)| sset.iter().any(|x| strict_equal(key, x)))
-                    .map(|(_, v)| v.clone())
-                    .collect(),
-            )
-        }
-        "setproduct" => setproduct(a)?,
-        "setunion" | "setintersection" | "setsubtract" => {
-            if name == "setsubtract" {
-                arity(name, a, 2)?;
-            }
-            set_op(name, a)?
-        }
-        "sort" => {
-            arity(name, a, 1)?;
-            let list = list_arg(&a[0], "list")?;
-            let mut out = list
-                .iter()
-                .enumerate()
-                .map(|(i, v)| match v {
-                    Json::Null => {
-                        bail!("given list element {i} is null; a null string cannot be sorted")
-                    }
-                    v => str_arg(v, "list"),
-                })
-                .collect::<Result<Vec<String>>>()?;
-            out.sort();
-            Json::Array(out.into_iter().map(string).collect())
-        }
-        "transpose" => {
-            arity(name, a, 1)?;
-            let Json::Object(m) = not_null(&a[0], "values")? else {
-                bail!("invalid value for \"values\": map of list of string required");
-            };
-            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (k, v) in m {
-                let Json::Array(items) = v else {
-                    bail!("invalid value for \"values\": element {k:?}: list of string required");
-                };
-                for item in items {
-                    let x = match item {
-                        Json::Null => bail!("cannot use null string for [{k:?}]"),
-                        v => str_arg(v, "values")?,
-                    };
-                    let e = out.entry(x).or_default();
-                    e.push(k.clone());
-                    e.sort();
-                }
-            }
-            Json::Object(
-                out.into_iter()
-                    .map(|(k, v)| (k, Json::Array(v.into_iter().map(string).collect())))
-                    .collect(),
-            )
-        }
         // Network
-        "cidrhost" => {
-            arity(name, a, 2)?;
-            cidrhost(&s(0, "prefix")?, big_int_arg(&a[1], "hostnum")?)?
-        }
-        "cidrsubnet" => {
-            arity(name, a, 3)?;
-            cidrsubnet(
-                &s(0, "prefix")?,
-                int_arg(&a[1], "newbits")?,
-                big_int_arg(&a[2], "netnum")?,
-            )?
-        }
-        "cidrnetmask" => {
-            arity(name, a, 1)?;
-            cidrnetmask(&s(0, "prefix")?)?
-        }
+        "cidrhost" => json(cidrhost(s(0)?, big_whole(&a[1], "hostnum")?)?)?,
+        "cidrsubnet" => json(cidrsubnet(
+            s(0)?,
+            whole(&a[1])?,
+            big_whole(&a[2], "netnum")?,
+        )?)?,
+        "cidrnetmask" => json(cidrnetmask(s(0)?)?)?,
         "cidrsubnets" => {
-            if a.is_empty() {
-                bail!("cidrsubnets() needs a prefix");
-            }
-            let prefix = s(0, "prefix")?;
-            let bits = a[1..]
-                .iter()
-                .map(|b| int_arg(b, "newbits"))
-                .collect::<Result<Vec<_>>>()?;
-            cidrsubnets(&prefix, &bits)?
+            let bits = a[1..].iter().map(whole).collect::<Result<Vec<_>>>()?;
+            json(cidrsubnets(s(0)?, &bits)?)?
         }
-        "cidrcontains" => {
-            arity(name, a, 2)?;
-            cidrcontains(
-                &s(0, "containing_prefix")?,
-                &s(1, "contained_ip_or_prefix")?,
-            )?
-        }
+        "cidrcontains" => json(cidrcontains(s(0)?, s(1)?)?)?,
         // Filesystem
         "file" => {
-            arity(name, a, 1)?;
-            let p = s(0, "path")?;
-            let bytes = read_file(&p)?;
-            string(String::from_utf8(bytes).map_err(|_| {
+            let p = s(0)?;
+            let bytes = read_file(p)?;
+            vstr(String::from_utf8(bytes).map_err(|_| {
                 anyhow!(
                     "contents of {p} are not valid UTF-8; use the filebase64 function to obtain \
                      the Base64 encoded contents"
                 )
             })?)
         }
-        "filebase64" => {
-            arity(name, a, 1)?;
-            string(base64_encode(&read_file(&s(0, "path")?)?))
-        }
+        "filebase64" => vstr(base64_encode(&read_file(s(0)?)?)),
         "filemd5" | "filesha1" | "filesha256" | "filesha512" => {
-            arity(name, a, 1)?;
-            string(hex::encode(hash(&name[4..], &read_file(&s(0, "path")?)?)))
+            vstr(hex::encode(hash(&name[4..], &read_file(s(0)?)?)))
         }
         "filebase64sha256" | "filebase64sha512" => {
-            arity(name, a, 1)?;
-            let bytes = read_file(&s(0, "path")?)?;
-            string(base64_encode(&hash(&name[10..], &bytes)))
+            vstr(base64_encode(&hash(&name[10..], &read_file(s(0)?)?)))
         }
-        "fileexists" => {
-            arity(name, a, 1)?;
-            fileexists(&s(0, "path")?)?
-        }
-        "fileset" => {
-            arity(name, a, 2)?;
-            fileset(&s(0, "path")?, &s(1, "pattern")?)?
-        }
-        "basename" => {
-            arity(name, a, 1)?;
-            string(basename(&s(0, "path")?))
-        }
-        "dirname" => {
-            arity(name, a, 1)?;
-            string(dirname(&s(0, "path")?))
-        }
-        "abspath" => {
-            arity(name, a, 1)?;
-            string(abspath(&s(0, "path")?)?)
-        }
-        "pathexpand" => {
-            arity(name, a, 1)?;
-            string(expand_home(&s(0, "path")?)?)
-        }
-        // Values
-        "ephemeralasnull" => {
-            arity(name, a, 1)?;
-            a[0].clone()
-        }
-        "templatefile" | "templatestring" | "issensitive" => {
+        "fileexists" => json(fileexists(s(0)?)?)?,
+        "fileset" => json(fileset(s(0)?, s(1)?)?)?,
+        "basename" => vstr(basename(s(0)?)),
+        "dirname" => vstr(dirname(s(0)?)),
+        "abspath" => vstr(abspath(s(0)?)?),
+        "pathexpand" => vstr(expand_home(s(0)?)?),
+        "templatefile" | "templatestring" => {
             return Err(unsupported(format!("{name}() is not supported yet")))
         }
         other => bail!("call to unknown function `{other}()` (not supported by oxid)"),
     })
+}
+
+// ─── Type conversion functions ──────────────────────────────────────────────
+
+/// OpenTofu's `MakeToFunc` type check: whether go-cty has an (unsafe) conversion of `v`'s type
+/// to `want`, with OpenTofu's messages.
+fn to_type_check(v: &Value, want: &Type) -> Result<()> {
+    let got = v.ty();
+    if got == *want || convert(&Value::unknown(got.clone()), want).is_ok() {
+        return Ok(());
+    }
+    bail!(
+        "Invalid value for \"v\" parameter: {}.",
+        match (&got, want) {
+            (Type::Tuple(_), Type::Tuple(_)) => format!(
+                "incompatible tuple type for conversion: {}",
+                crate::cty::convert::mismatch_message(&got, want)
+            ),
+            (Type::Object(_), Type::Object(_)) => format!(
+                "incompatible object type for conversion: {}",
+                crate::cty::convert::mismatch_message(&got, want)
+            ),
+            _ => format!(
+                "cannot convert {} to {}",
+                got.friendly_name(),
+                want.friendly_name_for_constraint()
+            ),
+        }
+    )
+}
+
+/// OpenTofu's `MakeToFunc`: `v` (known, maybe null) converted to `want`, its marks kept where
+/// they were.
+fn to_type(v: &Value, want: &Type) -> Result<Value> {
+    let got = v.ty();
+    let bad = |what: String| anyhow!("Invalid value for \"v\" parameter: {what}.");
+    convert(v, want).map_err(|_| {
+        let (val, _) = v.clone().unmark_deep();
+        // A decimal whose exponent oxid's numbers do not reach (`1e100000`) is a number to
+        // OpenTofu.
+        if let (Value::String(s), Type::Number) = (&val, want) {
+            if is_decimal(s) {
+                return unsupported(format!(
+                    "the number {s} is not supported (exponent too large)"
+                ));
+            }
+        }
+        bad(match (&got, want) {
+            _ if v.has_marks() => format!(
+                "cannot convert this sensitive {} to {}",
+                got.friendly_name(),
+                want.friendly_name_for_constraint()
+            ),
+            (Type::String, Type::Bool) => format!(
+                "cannot convert {} to bool; only the strings \"true\" or \"false\" are allowed",
+                match &val {
+                    Value::String(s) => go_quote(s),
+                    _ => "string".into(),
+                }
+            ),
+            (Type::String, Type::Number) => format!(
+                "cannot convert {} to number; given string must be a decimal representation of a \
+                 number",
+                match &val {
+                    Value::String(s) => go_quote(s),
+                    _ => "string".into(),
+                }
+            ),
+            _ => format!(
+                "cannot convert {} to {}",
+                got.friendly_name(),
+                want.friendly_name_for_constraint()
+            ),
+        })
+    })
+}
+
+/// Whether `s` is decimal number text: digits with an optional point, sign and exponent.
+fn is_decimal(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let digits = mant.replacen('.', "", 1);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && exp.is_none_or(|e| {
+            let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+// ─── Collections (go-cty's stdlib and OpenTofu's lang/funcs, on typed values) ─
+
+/// The elements of a known list, set or tuple (none for anything else).
+fn elements(v: &Value) -> &[Value] {
+    match v.unmarked() {
+        Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => items,
+        _ => &[],
+    }
+}
+
+/// The elements of a known collection or structural value, as cty's `ElementIterator` gives
+/// them (a map's or object's in key order).
+fn members(v: &Value) -> Vec<Value> {
+    match v.unmarked() {
+        Value::Map(_, m) | Value::Object(m) => m.values().cloned().collect(),
+        v => elements(v).to_vec(),
+    }
+}
+
+fn types(a: &[Value]) -> Vec<Type> {
+    a.iter().map(Value::ty).collect()
+}
+
+/// The element type of a list, set or map type (`Dynamic` for anything else).
+fn element_of(t: &Type) -> Type {
+    t.element_type().cloned().unwrap_or(Type::Dynamic)
+}
+
+/// `true` when `v` is known to equal `w` (cty's `Equals(...).True()` after `IsKnown`).
+fn equal(v: &Value, w: &Value) -> Option<bool> {
+    match v.equals(w).unmarked() {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+/// OpenTofu's `length`: a string's grapheme clusters, a collection's elements, a structural
+/// type's members (known from the type); the value's own marks on the result.
+fn length(v: &Value) -> Result<Value> {
+    let marks = v.marks();
+    let n = match v.unmarked() {
+        Value::Tuple(items) => items.len(),
+        Value::Object(m) => m.len(),
+        Value::String(s) => grapheme_count(s)?,
+        Value::Unknown(Type::Tuple(ts), _) => ts.len(),
+        Value::Unknown(Type::Object(o), _) => o.attrs.len(),
+        Value::Unknown(Type::String | Type::Dynamic, _) => {
+            return Ok(Value::unknown(Type::Number).mark(marks))
+        }
+        _ => return v.length(),
+    };
+    Ok(vint(n as i64).mark(marks))
+}
+
+fn concat_type(a: &[Value]) -> Result<Type> {
+    if a.is_empty() {
+        bail!("at least one argument is required");
+    }
+    let tys = types(a);
+    if tys.iter().all(|t| matches!(t, Type::List(_))) {
+        if let Some(t) = unify(&tys) {
+            return Ok(t);
+        }
+    }
+    let mut etys = Vec::new();
+    for (v, t) in a.iter().zip(tys) {
+        match t {
+            Type::Tuple(ts) => etys.extend(ts.iter().cloned()),
+            Type::List(e) if v.is_known() => {
+                etys.extend(std::iter::repeat_n((*e).clone(), elements(v).len()))
+            }
+            Type::List(_) => return Ok(Type::Dynamic),
+            t => bail!(
+                "Invalid value for \"seqs\" parameter: all arguments must be lists or tuples; got \
+                 {}.",
+                t.friendly_name()
+            ),
+        }
+    }
+    Ok(Type::tuple(etys))
+}
+
+/// go-cty's `concat`: lists converted to their unified type, else a tuple; each argument's own
+/// marks on the result, its elements' marks kept.
+fn concat(a: &[Value], ret: &Type) -> Result<Value> {
+    let mut marks = Marks::NONE;
+    let mut vals = Vec::new();
+    for v in a {
+        let v = match ret {
+            Type::List(_) => convert(v, ret)?,
+            _ => v.clone(),
+        };
+        let (v, m) = v.unmark();
+        marks = marks.union(m);
+        vals.extend(elements(&v).iter().cloned());
+    }
+    Ok(match ret {
+        Type::List(e) => Value::list((**e).clone(), vals)?,
+        _ => Value::tuple(vals),
+    }
+    .mark(marks))
+}
+
+fn element_type(a: &[Value]) -> Result<Type> {
+    match a[0].ty() {
+        Type::List(e) => Ok((*e).clone()),
+        Type::Tuple(ts) => {
+            if !a[1].is_known() {
+                return Ok(Type::Dynamic);
+            }
+            let i = whole(&a[1]).map_err(|e| anyhow!("invalid index: {e}"))?;
+            if ts.is_empty() {
+                bail!("cannot use element function with an empty list");
+            }
+            Ok(ts[i.rem_euclid(ts.len() as i64) as usize].clone())
+        }
+        t => bail!("cannot read elements from {}", t.friendly_name()),
+    }
+}
+
+/// go-cty's `element`: the index wraps around; the list's own marks on the element.
+fn element(a: &[Value], ret: &Type) -> Result<Value> {
+    let i = whole(&a[1]).map_err(|e| anyhow!("invalid index: {e}"))?;
+    let (list, marks) = a[0].clone().unmark();
+    if !list.is_known() {
+        return Ok(Value::unknown(ret.clone()));
+    }
+    let items = elements(&list);
+    if items.is_empty() {
+        bail!("cannot use element function with an empty list");
+    }
+    Ok(items[i.rem_euclid(items.len() as i64) as usize]
+        .clone()
+        .mark(marks))
+}
+
+/// OpenTofu's `index`: the first element equal to the value; unknown when an element before it
+/// may be.
+fn index(a: &[Value]) -> Result<Value> {
+    if !matches!(a[0].ty(), Type::List(_) | Type::Tuple(_)) {
+        bail!("argument must be a list or tuple");
+    }
+    if !a[0].is_known() {
+        return Ok(Value::unknown(Type::Number));
+    }
+    let items = elements(&a[0]);
+    if items.is_empty() {
+        bail!("cannot search an empty list");
+    }
+    for (i, v) in items.iter().enumerate() {
+        match equal(v, &a[1]) {
+            None => return Ok(Value::unknown(Type::Number)),
+            Some(true) => return Ok(vint(i as i64)),
+            Some(false) => {}
+        }
+    }
+    bail!("item not found")
+}
+
+fn keys_type(v: &Value) -> Result<Type> {
+    match v.ty() {
+        Type::Map(_) => Ok(Type::list(Type::String)),
+        Type::Object(o) => Ok(Type::tuple(vec![Type::String; o.attrs.len()])),
+        _ => bail!("Invalid value for \"inputMap\" parameter: must have map or object type."),
+    }
+}
+
+/// go-cty's `keys`: an object's attribute names come from its type, so an unknown object has
+/// known keys.
+fn keys(v: &Value, ret: &Type) -> Result<Value> {
+    let (m, marks) = v.clone().unmark();
+    Ok(match m.ty() {
+        Type::Object(o) => Value::tuple(o.attrs.keys().map(vstr).collect()),
+        _ => match &m {
+            Value::Map(_, entries) => {
+                Value::list(Type::String, entries.keys().map(vstr).collect())?
+            }
+            _ => Value::unknown(ret.clone()),
+        },
+    }
+    .mark(marks))
+}
+
+fn values_type(v: &Value) -> Result<Type> {
+    match v.ty() {
+        Type::Map(e) => Ok(Type::list((*e).clone())),
+        Type::Object(o) => Ok(Type::tuple(o.attrs.values().cloned().collect())),
+        _ => bail!("values() requires a map as the first argument"),
+    }
+}
+
+/// go-cty's `values`: in key order; the map's own marks on the result.
+fn values(v: &Value, ret: &Type) -> Result<Value> {
+    let (m, marks) = v.clone().unmark();
+    let vals: Vec<Value> = match &m {
+        Value::Map(_, entries) | Value::Object(entries) => entries.values().cloned().collect(),
+        _ => Vec::new(),
+    };
+    Ok(match ret {
+        Type::Tuple(_) => Value::tuple(vals),
+        t => Value::list(element_of(t), vals)?,
+    }
+    .mark(marks))
+}
+
+fn lookup_type(a: &[Value]) -> Result<Type> {
+    if a.len() > 3 {
+        bail!("lookup() takes two or three arguments, got {}", a.len());
+    }
+    match a[0].ty() {
+        Type::Object(o) => {
+            let Value::String(key) = a[1].unmarked() else {
+                return Ok(Type::Dynamic);
+            };
+            match (o.attrs.get(&**key), a.get(2)) {
+                (Some(t), _) => Ok(t.clone()),
+                (None, Some(default)) => Ok(default.ty()),
+                (None, None) => bail!(
+                    "Invalid value for \"inputMap\" parameter: the given object has no attribute \
+                     {}.",
+                    go_quote(key)
+                ),
+            }
+        }
+        Type::Map(e) => {
+            if let Some(default) = a.get(2) {
+                convert(default, &e).map_err(|_| {
+                    anyhow!(
+                        "Invalid value for \"default\" parameter: the default value must have \
+                         the same type as the map elements."
+                    )
+                })?;
+            }
+            Ok((*e).clone())
+        }
+        _ => bail!(
+            "Invalid value for \"inputMap\" parameter: lookup() requires a map as the first \
+             argument."
+        ),
+    }
+}
+
+/// OpenTofu's `lookup`: the map's and the key's own marks on the result.
+fn lookup(a: &[Value], ret: &Type) -> Result<Value> {
+    let (m, map_marks) = a[0].clone().unmark();
+    let key_marks = a[1].marks();
+    let marks = map_marks.union(key_marks);
+    let key = text(&a[1])?;
+    if !m.is_known() {
+        return Ok(Value::unknown(ret.clone()).mark(marks));
+    }
+    if let Value::Map(_, entries) | Value::Object(entries) = &m {
+        if let Some(v) = entries.get(key) {
+            return Ok(v.clone().mark(marks));
+        }
+    }
+    match a.get(2) {
+        Some(default) => Ok(convert(default, ret)?.mark(marks)),
+        None => bail!(
+            "lookup failed to find key {}",
+            match key_marks.is_empty() {
+                true => go_quote(key),
+                false => "(sensitive value)".into(),
+            }
+        ),
+    }
+}
+
+fn merge_type(a: &[Value]) -> Result<Type> {
+    let mut attrs = BTreeMap::new();
+    let mut first: Option<Type> = None;
+    let mut matching = true;
+    let mut attrs_known = true;
+    for v in a {
+        let ty = v.ty();
+        match &ty {
+            Type::Dynamic => return Ok(Type::Dynamic),
+            Type::Object(o) if !v.is_null() => {
+                attrs.extend(o.attrs.iter().map(|(k, t)| (k.clone(), t.clone())))
+            }
+            Type::Object(_) => {}
+            Type::Map(e) => match v.unmarked() {
+                Value::Null(_) => {}
+                Value::Map(_, entries) => {
+                    attrs.extend(entries.keys().map(|k| (k.clone(), (**e).clone())))
+                }
+                _ => attrs_known = false,
+            },
+            t => bail!(
+                "arguments must be maps or objects, got {:?}",
+                t.friendly_name()
+            ),
+        }
+        match &first {
+            None => first = Some(ty),
+            Some(f) => matching &= *f == ty,
+        }
+    }
+    Ok(match (first, matching, attrs_known) {
+        (None, ..) => Type::object(BTreeMap::new()),
+        (Some(f), true, _) => f,
+        (_, false, false) => Type::Dynamic,
+        (_, false, true) => Type::object(attrs),
+    })
+}
+
+/// go-cty's `merge`: later arguments win; each argument's own marks on the result.
+fn merge(a: &[Value], ret: &Type) -> Result<Value> {
+    let mut out = BTreeMap::new();
+    let mut marks = Marks::NONE;
+    for v in a.iter().filter(|v| !v.is_null()) {
+        let (v, m) = v.clone().unmark();
+        marks = marks.union(m);
+        if let Value::Map(_, entries) | Value::Object(entries) = &v {
+            out.extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+    Ok(match ret {
+        Type::Map(e) => Value::map((**e).clone(), out)?,
+        _ => Value::object(out),
+    }
+    .mark(marks))
+}
+
+/// Whether `v` is a list, set or tuple (of any known-ness).
+fn is_sequence(v: &Value) -> bool {
+    match v.unmarked() {
+        Value::List(..) | Value::Set(..) | Value::Tuple(_) => true,
+        Value::Null(t) | Value::Unknown(t, _) => {
+            matches!(t, Type::List(_) | Type::Set(_) | Type::Tuple(_))
+        }
+        _ => false,
+    }
+}
+
+/// go-cty's `flattener`: the elements, nested sequences flattened; the marks of every sequence
+/// flattened; `false` when a sequence's length is not known.
+fn flattener(v: &Value) -> Result<(Vec<Value>, Marks, bool)> {
+    let (list, mut marks) = v.clone().unmark();
+    if !list.is_known() || (matches!(list, Value::Set(..)) && !list.length()?.is_known()) {
+        return Ok((Vec::new(), marks, false));
+    }
+    let mut out = Vec::new();
+    let mut known = true;
+    for item in &members(&list) {
+        if matches!(item, Value::Unknown(Type::Dynamic, _)) {
+            known = false;
+        }
+        if !item.is_null() && is_sequence(item) {
+            if !item.is_known() {
+                known = false;
+                marks = marks.union(item.marks());
+                continue;
+            }
+            let (inner, m, k) = flattener(item)?;
+            marks = marks.union(m);
+            match k {
+                true => out.extend(inner),
+                false => known = false,
+            }
+        } else {
+            out.push(item.clone());
+        }
+    }
+    Ok((out, marks, known))
+}
+
+fn flatten_type(v: &Value) -> Result<Type> {
+    if !v.is_wholly_known() {
+        return Ok(Type::Dynamic);
+    }
+    if !is_sequence(v) {
+        bail!("can only flatten lists, sets and tuples");
+    }
+    Ok(match flattener(v)? {
+        (items, _, true) => Type::tuple(types(&items)),
+        _ => Type::Dynamic,
+    })
+}
+
+/// go-cty's `flatten`: a tuple of the elements of nested lists, sets and tuples.
+fn flatten(v: &Value, ret: &Type) -> Result<Value> {
+    if members(v).is_empty() {
+        return Ok(Value::tuple(Vec::new()).mark(v.marks()));
+    }
+    let (items, marks, known) = flattener(v)?;
+    Ok(match known {
+        true => Value::tuple(items),
+        false => Value::unknown(ret.clone()),
+    }
+    .mark(marks))
+}
+
+/// go-cty's `distinct`: the first of each set of equal elements.
+fn distinct(v: &Value, ret: &Type) -> Result<Value> {
+    if !v.is_wholly_known() {
+        return Ok(Value::unknown(ret.clone()));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for item in elements(v) {
+        if !out.iter().any(|o| equal(o, item) == Some(true)) {
+            out.push(item.clone());
+        }
+    }
+    Value::list(element_of(ret), out)
+}
+
+/// go-cty's `contains`: true when an element is known to equal the value, unknown when one may.
+fn contains(a: &[Value]) -> Result<Value> {
+    if !matches!(a[0].ty(), Type::List(_) | Type::Set(_) | Type::Tuple(_)) {
+        bail!("argument must be list, tuple, or set");
+    }
+    if a[0].is_null() {
+        bail!("cannot search a nil list or set");
+    }
+    if a[0].is_known() && elements(&a[0]).is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    if !a[0].is_known() || !a[1].is_known() {
+        return Ok(Value::unknown(Type::Bool));
+    }
+    let mut unknown = false;
+    for v in elements(&a[0]) {
+        match equal(&a[1], v) {
+            Some(true) => return Ok(Value::Bool(true)),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    Ok(match unknown {
+        true => Value::unknown(Type::Bool),
+        false => Value::Bool(false),
+    })
+}
+
+/// OpenTofu's `coalesce`: the first argument, converted to the unified type, that is not null
+/// (nor `""` for a string); unknown when an argument before it is.
+fn coalesce(a: &[Value], ret: &Type) -> Result<Value> {
+    for v in a {
+        let v = convert(v, ret).unwrap_or_else(|_| v.clone());
+        if !v.is_known() {
+            return Ok(Value::unknown(ret.clone()));
+        }
+        if v.is_null() || (*ret == Type::String && matches!(&v, Value::String(s) if s.is_empty())) {
+            continue;
+        }
+        return Ok(v);
+    }
+    bail!("no non-null, non-empty-string arguments")
+}
+
+fn coalescelist_type(a: &[Value]) -> Result<Type> {
+    if a.is_empty() {
+        bail!("at least one argument is required");
+    }
+    let mut tys = Vec::new();
+    for v in a {
+        if !v.is_known() {
+            return Ok(Type::Dynamic);
+        }
+        let t = v.ty();
+        if !matches!(t, Type::List(_) | Type::Tuple(_)) {
+            bail!("coalescelist arguments must be lists or tuples");
+        }
+        tys.push(t);
+    }
+    Ok(match tys.iter().all(|t| *t == tys[0]) {
+        true => tys.swap_remove(0),
+        false => Type::Dynamic,
+    })
+}
+
+/// go-cty's `coalescelist`: the first list or tuple that is not empty.
+fn coalescelist(a: &[Value], ret: &Type) -> Result<Value> {
+    for v in a {
+        if !v.is_known() {
+            return Ok(Value::unknown(ret.clone()));
+        }
+        if !v.is_null() && !elements(v).is_empty() {
+            return Ok(v.clone());
+        }
+    }
+    bail!("no non-null arguments")
+}
+
+/// go-cty's `compact`: the strings that are neither null nor empty.
+fn compact(v: &Value) -> Result<Value> {
+    if !v.is_wholly_known() {
+        return Ok(Value::unknown(Type::list(Type::String)));
+    }
+    let out = elements(v)
+        .iter()
+        .filter(|s| matches!(s, Value::String(s) if !s.is_empty()))
+        .cloned()
+        .collect();
+    Value::list(Type::String, out)
+}
+
+fn one_type(v: &Value) -> Result<Type> {
+    match v.ty() {
+        Type::List(e) | Type::Set(e) => Ok((*e).clone()),
+        Type::Tuple(ts) if ts.is_empty() => Ok(Type::Dynamic),
+        Type::Tuple(ts) if ts.len() == 1 => Ok(ts[0].clone()),
+        _ => bail!(
+            "Invalid value for \"list\" parameter: must be a list, set, or tuple value with \
+             either zero or one elements."
+        ),
+    }
+}
+
+/// OpenTofu's `one`: null for no element, the element for one.
+fn one(v: &Value, ret: &Type) -> Result<Value> {
+    if !v.length()?.is_known() {
+        return Ok(Value::unknown(ret.clone()));
+    }
+    match elements(v) {
+        [] => Ok(Value::null(ret.clone())),
+        [x] => Ok(x.clone()),
+        _ => bail!(
+            "Invalid value for \"list\" parameter: must be a list, set, or tuple value with \
+             either zero or one elements."
+        ),
+    }
+}
+
+fn reverse_type(v: &Value) -> Result<Type> {
+    match v.ty() {
+        Type::Tuple(ts) => Ok(Type::tuple(ts.iter().rev().cloned().collect())),
+        Type::List(e) | Type::Set(e) => Ok(Type::list((*e).clone())),
+        t => bail!(
+            "Invalid value for \"list\" parameter: can only reverse list or tuple values, not {}.",
+            t.friendly_name()
+        ),
+    }
+}
+
+/// go-cty's `reverse`: a set reversed in its order, as a list; the list's own marks on the
+/// result.
+fn reverse(v: &Value, ret: &Type) -> Result<Value> {
+    let (v, marks) = v.clone().unmark();
+    let out: Vec<Value> = elements(&v).iter().rev().cloned().collect();
+    Ok(match ret {
+        Type::Tuple(_) => Value::tuple(out),
+        t => Value::list(element_of(t), out)?,
+    }
+    .mark(marks))
+}
+
+/// go-cty's `sort`, by bytes. A list with unknown elements has a known length, so the result
+/// is that many unknown strings (go-cty refines its length, which makes it known).
+fn sort(v: &Value) -> Result<Value> {
+    let ty = Type::list(Type::String);
+    if !v.is_known() {
+        return Ok(Value::unknown(ty));
+    }
+    let items = elements(v);
+    if !v.is_wholly_known() {
+        return Value::list(
+            Type::String,
+            vec![Value::unknown(Type::String); items.len()],
+        );
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, s) in items.iter().enumerate() {
+        match s {
+            Value::String(s) => out.push(s.clone()),
+            _ => bail!("given list element {i} is null; a null string cannot be sorted"),
+        }
+    }
+    out.sort();
+    Value::list(Type::String, out.into_iter().map(Value::String).collect())
+}
+
+/// OpenTofu's `transpose`.
+fn transpose(v: &Value) -> Result<Value> {
+    let ty = Type::list(Type::String);
+    if !v.is_wholly_known() {
+        return Ok(Value::unknown(Type::map(ty)));
+    }
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Value::Map(_, m) = v {
+        for (k, list) in m.iter() {
+            if list.is_null() {
+                bail!(
+                    "Invalid value for \"values\" parameter: cannot use null list for [{}].",
+                    go_quote(k)
+                );
+            }
+            for (i, item) in elements(list).iter().enumerate() {
+                let Value::String(x) = item else {
+                    bail!(
+                        "Invalid value for \"values\" parameter: cannot use null string for \
+                         [{}][{i}].",
+                        go_quote(k)
+                    );
+                };
+                let e = out.entry(x.to_string()).or_default();
+                e.push(k.clone());
+                e.sort();
+            }
+        }
+    }
+    let out = out
+        .into_iter()
+        .map(|(k, v)| Ok((k, Value::list(Type::String, v.iter().map(vstr).collect())?)))
+        .collect::<Result<_>>()?;
+    Value::map(ty, out)
+}
+
+/// go-cty's `chunklist`: the list's and the size's own marks on the result.
+fn chunklist(a: &[Value]) -> Result<Value> {
+    let (list, list_marks) = a[0].clone().unmark();
+    let marks = list_marks.union(a[1].marks());
+    let size = whole(&a[1]).map_err(|e| anyhow!("invalid size: {e}"))?;
+    if size < 0 {
+        bail!("the size argument must be positive");
+    }
+    let list_ty = list.ty();
+    let items = elements(&list);
+    let out = if items.is_empty() {
+        Vec::new()
+    } else if size == 0 {
+        vec![list.clone()]
+    } else {
+        items
+            .chunks(size as usize)
+            .map(|c| Value::list(element_of(&list_ty), c.to_vec()))
+            .collect::<Result<_>>()?
+    };
+    Ok(Value::list(list_ty, out)?.mark(marks))
+}
+
+/// OpenTofu's `matchkeys`: an unknown comparison gives an empty list, as OpenTofu does.
+fn matchkeys(a: &[Value], ret: &Type) -> Result<Value> {
+    let ety = element_of(ret);
+    if !a[0].is_known() {
+        return Ok(Value::unknown(ret.clone()));
+    }
+    if elements(&a[0]).len() != elements(&a[1]).len() {
+        bail!("length of keys and values should be equal");
+    }
+    let ty = unify(&[a[1].ty(), a[2].ty()]).unwrap_or(Type::Dynamic);
+    let keys = convert(&a[1], &ty)?;
+    let search = convert(&a[2], &ty)?;
+    if elements(&search).is_empty() {
+        return Value::list(ety, Vec::new());
+    }
+    if !a[0].is_wholly_known() || !keys.is_wholly_known() {
+        return Ok(Value::unknown(ret.clone()));
+    }
+    let mut out = Vec::new();
+    for (key, v) in elements(&keys).iter().zip(elements(&a[0])) {
+        for s in elements(&search) {
+            match equal(key, s) {
+                None => return Value::list(ety, Vec::new()),
+                Some(true) => {
+                    out.push(v.clone());
+                    break;
+                }
+                Some(false) => {}
+            }
+        }
+    }
+    Value::list(ety, out)
+}
+
+/// go-cty's `range`, with go-cty's number arithmetic.
+fn range(a: &[Value]) -> Result<Value> {
+    let nums = a.iter().map(num).collect::<Result<Vec<_>>>()?;
+    let zero = Number::int(0);
+    let (one, minus_one) = (Number::int(1), Number::int(-1));
+    let less = |x: &Number, y: &Number| x.cmp_value(y) == Ordering::Less;
+    let (start, end, step) = match nums.as_slice() {
+        [e] if less(e, &zero) => (zero.clone(), (*e).clone(), minus_one),
+        [e] => (zero.clone(), (*e).clone(), one),
+        [s, e] if less(e, s) => ((*s).clone(), (*e).clone(), minus_one),
+        [s, e] => ((*s).clone(), (*e).clone(), one),
+        [s, e, st] => ((*s).clone(), (*e).clone(), (*st).clone()),
+        _ => bail!("must have one, two, or three arguments"),
+    };
+    let down = less(&step, &zero);
+    if down && less(&start, &end) {
+        bail!("end must be less than start when step is negative");
+    }
+    if !down && less(&end, &start) {
+        bail!("end must be greater than start when step is positive");
+    }
+    let mut out = Vec::new();
+    let mut n = start;
+    loop {
+        let stop = match down {
+            true => !less(&end, &n),
+            false => !less(&n, &end),
+        };
+        if stop {
+            break;
+        }
+        if out.len() >= 1024 {
+            bail!(
+                "more than 1024 values were generated; either decrease the difference between \
+                 start and end or use a smaller step"
+            );
+        }
+        let next = n.add(&step)?;
+        out.push(Value::Number(n));
+        n = next;
+    }
+    Value::list(Type::Number, out)
+}
+
+fn zipmap_type(a: &[Value]) -> Result<Type> {
+    match a[1].ty() {
+        Type::List(e) => Ok(Type::map((*e).clone())),
+        Type::Tuple(ts) => {
+            if !a[0].is_wholly_known() {
+                return Ok(Type::Dynamic);
+            }
+            let keys = elements(&a[0]);
+            if keys.len() != ts.len() {
+                bail!(
+                    "number of keys ({}) does not match number of values ({})",
+                    keys.len(),
+                    ts.len()
+                );
+            }
+            let mut attrs = BTreeMap::new();
+            for (i, (k, t)) in keys.iter().zip(ts.iter()).enumerate() {
+                let Value::String(k) = k.unmarked() else {
+                    bail!("keys list has null value at index {i}");
+                };
+                attrs.insert(k.to_string(), t.clone());
+            }
+            Ok(Type::object(attrs))
+        }
+        _ => bail!("values argument must be a list or tuple value"),
+    }
+}
+
+/// go-cty's `zipmap`: a repeated key takes its last value; the lists' and the keys' marks on
+/// the result.
+fn zipmap(a: &[Value], ret: &Type) -> Result<Value> {
+    let (keys, km) = a[0].clone().unmark();
+    let (vals, vm) = a[1].clone().unmark();
+    let mut marks = km.union(vm);
+    if !keys.is_wholly_known() {
+        return Ok(Value::unknown(ret.clone()).mark(marks));
+    }
+    let (keys, vals) = (elements(&keys), elements(&vals));
+    if keys.len() != vals.len() {
+        bail!(
+            "number of keys ({}) does not match number of values ({})",
+            keys.len(),
+            vals.len()
+        );
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in keys.iter().zip(vals) {
+        marks = marks.union(k.marks());
+        out.insert(text(k)?.to_string(), v.clone());
+    }
+    Ok(match ret {
+        Type::Map(e) => Value::map((**e).clone(), out)?,
+        _ => Value::object(out),
+    }
+    .mark(marks))
+}
+
+/// go-cty's `sliceIndexes`: the indexes when both are known, checked against the length when
+/// that is.
+fn slice_indexes(a: &[Value]) -> Result<Option<(usize, usize)>> {
+    let list = a[0].unmarked();
+    let len = match list.ty() {
+        Type::Tuple(ts) => Some(ts.len()),
+        _ if list.is_known() => Some(elements(list).len()),
+        _ => None,
+    };
+    let index = |v: &Value, what: &str| -> Result<Option<usize>> {
+        if !v.is_known() {
+            return Ok(None);
+        }
+        let param = format!("{what}_index");
+        let i = whole(v).map_err(|e| arg_error(&param, anyhow!("invalid {what} index: {e}")))?;
+        if i < 0 {
+            return Err(arg_error(
+                &param,
+                anyhow!("{what} index must not be less than zero"),
+            ));
+        }
+        if len.is_some_and(|l| i as u64 > l as u64) {
+            return Err(arg_error(
+                &param,
+                anyhow!("{what} index must not be greater than the length of the list"),
+            ));
+        }
+        Ok(Some(i as usize))
+    };
+    let (start, end) = (index(&a[1], "start")?, index(&a[2], "end")?);
+    Ok(match (start, end) {
+        (Some(s), Some(e)) if s > e => {
+            return Err(arg_error(
+                "start_index",
+                anyhow!("start index must not be greater than end index"),
+            ))
+        }
+        (Some(s), Some(e)) => Some((s, e)),
+        _ => None,
+    })
+}
+
+fn slice_type(a: &[Value]) -> Result<Type> {
+    let ty = a[0].ty();
+    match &ty {
+        Type::Set(_) => bail!(
+            "Invalid value for \"list\" parameter: cannot slice a set, because its elements do \
+             not have indices; explicitly convert to a list if the ordering of the result is not \
+             important."
+        ),
+        Type::List(_) | Type::Tuple(_) => {}
+        _ => bail!("Invalid value for \"list\" parameter: must be a list or tuple value."),
+    }
+    let idx = slice_indexes(a)?;
+    Ok(match (&ty, idx) {
+        (Type::Tuple(ts), Some((s, e))) => Type::tuple(ts[s..e].to_vec()),
+        (Type::Tuple(_), None) => Type::Dynamic,
+        _ => ty,
+    })
+}
+
+/// go-cty's `slice`: the list's own marks on the result.
+fn slice(a: &[Value], ret: &Type) -> Result<Value> {
+    let (list, marks) = a[0].clone().unmark();
+    if *ret == Type::Dynamic {
+        return Ok(Value::unknown(Type::Dynamic).mark(marks));
+    }
+    let (s, e) = slice_indexes(a)?.unwrap_or_default();
+    let out = elements(&list)[s..e].to_vec();
+    Ok(match ret {
+        Type::Tuple(_) => Value::tuple(out),
+        t => Value::list(element_of(t), out)?,
+    }
+    .mark(marks))
+}
+
+/// OpenTofu's `alltrue` and `anytrue`: a null element counts as false.
+fn all_any(all: bool, v: &Value) -> Result<Value> {
+    let mut unknown = false;
+    for b in elements(v) {
+        match b {
+            Value::Bool(b) if *b != all => return Ok(Value::Bool(!all)),
+            Value::Null(_) if all => return Ok(Value::Bool(false)),
+            Value::Unknown(..) if all => return Ok(Value::unknown(Type::Bool)),
+            Value::Unknown(..) => unknown = true,
+            _ => {}
+        }
+    }
+    Ok(match unknown {
+        true => Value::unknown(Type::Bool),
+        false => Value::Bool(all),
+    })
+}
+
+/// OpenTofu's `sum`: go-cty's addition, so the precision of the operands.
+fn sum(v: &Value) -> Result<Value> {
+    let ty = v.ty();
+    let bad = || {
+        anyhow!(
+            "Invalid value for \"list\" parameter: argument must be list, set, or tuple of number \
+             values."
+        )
+    };
+    let items: &[Value] = match v {
+        Value::List(..) | Value::Set(..) | Value::Tuple(_) => elements(v),
+        Value::Map(_, m) | Value::Object(m) if m.is_empty() => &[],
+        Value::Map(..) | Value::Object(_) => bail!(
+            "Invalid value for \"list\" parameter: argument must be list, set, or tuple. \
+             Received {}.",
+            ty.friendly_name()
+        ),
+        _ => bail!("Invalid value for \"list\" parameter: cannot sum noniterable."),
+    };
+    if items.is_empty() {
+        bail!("Invalid value for \"list\" parameter: cannot sum an empty list.");
+    }
+    if !v.is_wholly_known() {
+        return Ok(Value::unknown(Type::Number));
+    }
+    let mut total: Option<Number> = None;
+    for item in items {
+        if item.is_null() {
+            return Err(bad());
+        }
+        let n = match convert(item, &Type::Number).map_err(|_| bad())? {
+            Value::Number(n) => n,
+            _ => return Err(bad()),
+        };
+        total = Some(match total {
+            None => n,
+            Some(t) => t.add(&n)?,
+        });
+    }
+    Ok(Value::Number(total.ok_or_else(bad)?))
+}
+
+/// go-cty's `min` and `max`: the first of the least (greatest) numbers, at its own precision.
+fn min_max(min: bool, a: &[Value]) -> Result<Value> {
+    if a.is_empty() {
+        bail!("must pass at least one number");
+    }
+    let want = if min {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    let mut best: Option<&Number> = None;
+    for v in a {
+        let n = num(v)?;
+        if best.is_none_or(|b| n.cmp_value(b) == want) {
+            best = Some(n);
+        }
+    }
+    Ok(Value::Number(best.expect("one number").clone()))
+}
+
+// ─── Sets ───────────────────────────────────────────────────────────────────
+
+/// Whether the set elements `items` have one known to equal `v` (go-cty's `ValueSet.Has`).
+fn has(items: &[Value], v: &Value) -> bool {
+    let key = crate::cty::set::bucket_key(v).ok();
+    items
+        .iter()
+        .any(|w| crate::cty::set::bucket_key(w).ok() == key && equal(v, w) == Some(true))
+}
+
+/// go-cty's `setOperationReturnType`: the sets' element types unified, empty sets of dynamic
+/// element type left out.
+fn set_op_type(a: &[Value]) -> Result<Type> {
+    let mut etys = Vec::new();
+    for v in a {
+        let e = element_of(&v.ty());
+        if v.is_known() && elements(v).is_empty() && e == Type::Dynamic {
+            continue;
+        }
+        etys.push(e);
+    }
+    if etys.is_empty() {
+        return Ok(Type::set(Type::Dynamic));
+    }
+    let e =
+        unify(&etys).ok_or_else(|| anyhow!("given sets must all have compatible element types"))?;
+    Ok(Type::set(e))
+}
+
+/// go-cty's `setunion`, `setintersection` and `setsubtract`: only a union keeps unknown
+/// elements.
+fn set_op(name: &str, a: &[Value], ret: &Type) -> Result<Value> {
+    let mut acc: Option<Vec<Value>> = None;
+    for (i, v) in a.iter().enumerate() {
+        let param = if i == 0 { "first_set" } else { "other_sets" };
+        let param = if name == "setsubtract" {
+            ["a", "b"][i.min(1)]
+        } else {
+            param
+        };
+        let v = convert(v, ret).map_err(|e| arg_error(param, e.into()))?;
+        if name != "setunion" && !v.is_wholly_known() {
+            return Ok(Value::unknown(ret.clone()));
+        }
+        let items = elements(&v);
+        acc = Some(match acc {
+            None => items.to_vec(),
+            Some(mut acc) => match name {
+                "setunion" => {
+                    acc.extend(items.iter().cloned());
+                    acc
+                }
+                "setintersection" => acc.into_iter().filter(|x| has(items, x)).collect(),
+                _ => acc.into_iter().filter(|x| !has(items, x)).collect(),
+            },
+        });
+    }
+    Value::set(element_of(ret), acc.unwrap_or_default())
+}
+
+fn setproduct_type(a: &[Value]) -> Result<Type> {
+    if a.len() < 2 {
+        bail!("at least two arguments are required");
+    }
+    let mut lists = 0;
+    let mut etys = Vec::with_capacity(a.len());
+    for v in a {
+        etys.push(match v.ty() {
+            Type::Set(e) => (*e).clone(),
+            Type::List(e) => {
+                lists += 1;
+                (*e).clone()
+            }
+            Type::Tuple(ts) => {
+                lists += 1;
+                match ts.is_empty() {
+                    true => Type::Dynamic,
+                    false => unify(&ts).ok_or_else(|| {
+                        anyhow!(
+                            "Invalid value for \"sets\" parameter: all elements must be of the \
+                             same type."
+                        )
+                    })?,
+                }
+            }
+            _ => bail!("Invalid value for \"sets\" parameter: a set or a list is required."),
+        });
+    }
+    let tuple = Type::tuple(etys);
+    Ok(match lists == a.len() {
+        true => Type::list(tuple),
+        false => Type::set(tuple),
+    })
+}
+
+/// go-cty's `setproduct`: every combination, in the order of the arguments' elements (a set's
+/// in set order); each argument's own marks on the result.
+fn setproduct(a: &[Value], ret: &Type) -> Result<Value> {
+    let ety = element_of(ret);
+    let Type::Tuple(sub) = &ety else {
+        bail!("setproduct: unexpected return type {}", ret.friendly_name());
+    };
+    let mut marks = Marks::NONE;
+    let mut args = Vec::with_capacity(a.len());
+    let mut unknown_length = false;
+    for v in a {
+        let (v, m) = v.clone().unmark();
+        marks = marks.union(m);
+        unknown_length |= !(v.is_known() && v.length()?.is_known());
+        args.push(v);
+    }
+    let empty = |marks| -> Result<Value> {
+        Ok(match ret {
+            Type::List(_) => Value::list(ety.clone(), Vec::new())?,
+            _ => Value::set(ety.clone(), Vec::new())?,
+        }
+        .mark(marks))
+    };
+    if unknown_length {
+        // go-cty refines the result's length from the arguments' upper bounds (an unknown
+        // collection has none); a product of 0 makes it a known empty collection.
+        let mut max = 1usize;
+        for v in &args {
+            let bound = match v.ty() {
+                Type::Tuple(ts) => ts.len(),
+                _ if v.is_known() => elements(v).len(),
+                _ => return Ok(Value::unknown(ret.clone()).mark(marks)),
+            };
+            max *= bound;
+            if bound > 1024 || max > 2048 {
+                return Ok(Value::unknown(ret.clone()).mark(marks));
+            }
+        }
+        return match max {
+            0 => empty(marks),
+            _ => Ok(Value::unknown(ret.clone()).mark(marks)),
+        };
+    }
+    if args.iter().any(|v| elements(v).is_empty()) {
+        return empty(marks);
+    }
+    let mut product: Vec<Vec<Value>> = vec![Vec::new()];
+    for (v, t) in args.iter().zip(sub.iter()) {
+        let items = elements(v)
+            .iter()
+            .map(|x| Ok(convert(x, t)?))
+            .collect::<Result<Vec<_>>>()?;
+        product = product
+            .into_iter()
+            .flat_map(|p| {
+                items.iter().map(move |x| {
+                    let mut p = p.clone();
+                    p.push(x.clone());
+                    p
+                })
+            })
+            .collect();
+    }
+    let tuples = product.into_iter().map(Value::tuple).collect();
+    Ok(match ret {
+        Type::List(_) => Value::list(ety, tuples)?,
+        _ => Value::set(ety, tuples)?,
+    }
+    .mark(marks))
+}
+
+// ─── Typed encoders, decoders and text ──────────────────────────────────────
+
+/// The `{name}`'s argument `v` (known) as today's JSON, for the implementations that still read
+/// JSON (`format`, `formatlist`, `yamlencode`): sets as arrays in set order. A number a JSON
+/// number does not hold is refused, as those implementations would round it.
+fn arg_json(name: &str, v: &Value) -> Result<Json> {
+    if let Some(n) = inexact_number(v) {
+        return Err(unsupported(format!(
+            "{name}() of the number {} is not supported yet (it has more digits than oxid's \
+             implementation of {name}() holds)",
+            n.text()
+        )));
+    }
+    Ok(crate::cty::json::to_oxid_json(v, &v.ty())?.0)
+}
+
+fn args_json(name: &str, a: &[Value]) -> Result<Vec<Json>> {
+    a.iter().map(|v| arg_json(name, v)).collect()
+}
+
+/// A number in `v` that a JSON number does not hold exactly.
+fn inexact_number(v: &Value) -> Option<&Number> {
+    match v.unmarked() {
+        Value::Number(n) => crate::cty::json::json_number(n).is_none().then_some(n),
+        Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+            items.iter().find_map(inexact_number)
+        }
+        Value::Map(_, m) | Value::Object(m) => m.values().find_map(inexact_number),
+        _ => None,
+    }
+}
+
+/// The JSON an implementation built, read as cty reads JSON text (with `ty`, or its implied
+/// type for `Dynamic`): text that equals oxid's unknown marker or a typed wrapper is just text.
+fn json_value(j: &Json, ty: &Type) -> Result<Value> {
+    let text = serde_json::to_string(j)?;
+    let ty = match ty {
+        Type::Dynamic => crate::cty::json::implied_type(&text)?,
+        t => t.clone(),
+    };
+    crate::cty::json::decode(&text, &ty)
+}
+
+/// cty's `formatlist`: lists, sets and tuples are iterated together and other arguments
+/// repeated; a row holding an unknown gives an unknown string.
+fn formatlist(fmt: &str, args: &[Value]) -> Result<Value> {
+    if args.is_empty() {
+        return Value::list(Type::String, vec![vstr(format(fmt, &[])?)]);
+    }
+    let mut len: Option<(usize, usize)> = None;
+    let mut unknown = false;
+    let mut seqs = vec![false; args.len()];
+    for (i, a) in args.iter().enumerate() {
+        let ty = a.ty();
+        if !matches!(ty, Type::List(_) | Type::Set(_) | Type::Tuple(_)) || a.is_null() {
+            unknown |= matches!(a, Value::Unknown(Type::Dynamic, _));
+            continue;
+        }
+        let n = match &ty {
+            Type::Tuple(ts) => ts.len(),
+            _ if a.is_known() && a.length()?.is_known() => elements(a).len(),
+            _ => {
+                unknown = true;
+                continue;
+            }
+        };
+        match len {
+            None => len = Some((n, i)),
+            Some((l, j)) if l != n => bail!(
+                "Invalid value for \"args\" parameter: argument {} has length {n}, which is \
+                 inconsistent with argument {} of length {l}.",
+                i + 1,
+                j + 1
+            ),
+            _ => {}
+        }
+        unknown |= !a.is_known();
+        seqs[i] = true;
+    }
+    if unknown {
+        return Ok(Value::unknown(Type::list(Type::String)));
+    }
+    let n = len.map_or(1, |(l, _)| l);
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let row: Vec<Value> = args
+            .iter()
+            .zip(&seqs)
+            .map(|(a, seq)| match seq {
+                true => elements(a)[k].clone(),
+                false => a.clone(),
+            })
+            .collect();
+        if !row.iter().all(Value::is_wholly_known) {
+            out.push(Value::unknown(Type::String));
+            continue;
+        }
+        let s = format(fmt, &args_json("formatlist", &row)?)
+            .with_context(|| format!("error on format iteration {k}"))?;
+        out.push(vstr(s));
+    }
+    Value::list(Type::String, out)
+}
+
+/// go-cty's `join`.
+fn join(a: &[Value]) -> Result<Value> {
+    let sep = text(&a[0])?;
+    let lists = &a[1..];
+    if lists.is_empty() {
+        bail!("at least one list is required");
+    }
+    if !lists.iter().all(Value::is_wholly_known) {
+        return Ok(Value::unknown(Type::String));
+    }
+    let mut parts = Vec::new();
+    for (li, list) in lists.iter().enumerate() {
+        for (i, v) in elements(list).iter().enumerate() {
+            match v {
+                Value::String(s) => parts.push(&**s),
+                _ if lists.len() > 1 => bail!(
+                    "Invalid value for \"lists\" parameter: element {i} of list {} is null; \
+                     cannot concatenate null values.",
+                    li + 1
+                ),
+                _ => bail!(
+                    "Invalid value for \"lists\" parameter: element {i} is null; cannot \
+                     concatenate null values."
+                ),
+            }
+        }
+    }
+    Ok(vstr(parts.join(sep)))
+}
+
+/// The type of what `regex` gives for a pattern (go-cty's `regexPatternResultType`).
+fn regex_type(re: &regex::Regex) -> Result<Type> {
+    let names: Vec<Option<&str>> = re.capture_names().skip(1).collect();
+    let named = names.iter().filter(|n| n.is_some()).count();
+    Ok(match (names.len() - named, named) {
+        (0, 0) => Type::String,
+        (_, 0) => Type::tuple(vec![Type::String; names.len()]),
+        (0, _) => Type::object(
+            names
+                .iter()
+                .flatten()
+                .map(|n| (n.to_string(), Type::String))
+                .collect(),
+        ),
+        _ => bail!("invalid regexp pattern: cannot mix both named and unnamed capture groups"),
+    })
+}
+
+/// go-cty's `regex` and `regexall`: a group that did not take part in a match is a null
+/// string.
+fn regex(all: bool, a: &[Value], ret: &Type) -> Result<Value> {
+    let ety = match all {
+        true => element_of(ret),
+        false => ret.clone(),
+    };
+    if ety == Type::Dynamic {
+        return Ok(Value::unknown(ret.clone()));
+    }
+    let re = go_regex(text(&a[0])?)?;
+    let s = text(&a[1])?;
+    check_unicode15(s)?;
+    let result = |caps: regex::Captures| -> Value {
+        let group = |i: usize| match caps.get(i) {
+            Some(m) => vstr(m.as_str()),
+            None => Value::null(Type::String),
+        };
+        match &ety {
+            Type::Tuple(ts) => Value::tuple((1..=ts.len()).map(group).collect()),
+            Type::Object(_) => Value::object(
+                re.capture_names()
+                    .enumerate()
+                    .filter_map(|(i, n)| Some((n?.to_string(), group(i))))
+                    .collect(),
+            ),
+            _ => group(0),
+        }
+    };
+    match all {
+        true => Value::list(ety.clone(), re.captures_iter(s).map(result).collect()),
+        false => Ok(result(re.captures(s).ok_or_else(|| {
+            anyhow!("pattern did not match any part of the given string")
+        })?)),
+    }
+}
+
+/// go-cty's `csvdecode`: a list of objects whose attributes are the header's names.
+fn csvdecode(s: &str) -> Result<Value> {
+    let records = csv_records(s)?;
+    let Some((header, rows)) = records.split_first() else {
+        bail!("missing header line");
+    };
+    let mut attrs = BTreeMap::new();
+    for h in header {
+        if attrs.insert(h.clone(), Type::String).is_some() {
+            bail!("duplicate column name {}", go_quote(h));
+        }
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (n, row) in rows.iter().enumerate() {
+        if row.len() != header.len() {
+            bail!(
+                "CSV parse error on record {}: wrong number of fields",
+                n + 2
+            );
+        }
+        out.push(Value::object(
+            header.iter().cloned().zip(row.iter().map(vstr)).collect(),
+        ));
+    }
+    Value::list(Type::object(attrs), out)
+}
+
+/// Refuses object keys not in Unicode NFC, as go-cty's JSON decoder does: cty holds attribute
+/// names in NFC, so such a key names no attribute of the type the text implies.
+fn nfc_attributes(t: &Type) -> Result<()> {
+    match t {
+        Type::Object(o) => o.attrs.iter().try_for_each(|(k, t)| {
+            if !unicode_normalization::is_nfc(k) {
+                bail!(
+                    "jsondecode: unsupported attribute {} (keys must be in Unicode NFC)",
+                    go_quote(k)
+                );
+            }
+            nfc_attributes(t)
+        }),
+        Type::Tuple(ts) => ts.iter().try_for_each(nfc_attributes),
+        Type::List(e) | Type::Set(e) | Type::Map(e) => nfc_attributes(e),
+        _ => Ok(()),
+    }
+}
+
+// ─── Numbers ────────────────────────────────────────────────────────────────
+
+/// A float64 result, which cty holds with 53 bits (`NumberFloatVal`); NaN is an error.
+fn float_value(f: f64) -> Result<Value> {
+    Number::float(f)
+        .map(Value::Number)
+        .ok_or_else(|| anyhow!("panic in function implementation: Float.SetFloat64(NaN)"))
 }
 
 /// Go's `math.Pow` for whole powers (repeated squaring of the mantissa, as Go does it) and
@@ -3426,40 +4523,6 @@ fn go_pow(x: f64, y: f64) -> Result<f64> {
     Ok(m * 2f64.powi(e as i32))
 }
 
-/// A number for a function OpenTofu computes in float64 (`log`, `pow`).
-fn float_arg(v: &Json, what: &str) -> Result<f64> {
-    let n = num_arg(v, what)?;
-    Ok(n.as_f64().unwrap_or_default())
-}
-
-/// A float64 result, which cty holds with 53 bits: a whole number past 2^53 prints differently
-/// from its exact value, and NaN is an error.
-fn float_result(f: f64) -> Result<Json> {
-    if f.is_nan() {
-        bail!("panic in function implementation: Float.SetFloat64(NaN)");
-    }
-    if f.is_finite() && f.fract() == 0.0 && f.abs() > 9_007_199_254_740_992.0 {
-        return Err(unsupported(format!(
-            "the result {f} is past the 53 bits oxid holds a float result to"
-        )));
-    }
-    // cty holds the float64 itself: its exact binary value, which oxid can hold only when it
-    // is a short decimal (`0.5`, not `0.1000000000000000055…`).
-    if f.is_finite() && f.fract() != 0.0 {
-        let exact = Dec::parse(&format!("{f:.1100}")).unwrap_or_else(Dec::zero);
-        if exact.digits() > 15 {
-            return Err(unsupported(format!(
-                "the float result {f} is not a decimal oxid holds exactly"
-            )));
-        }
-    }
-    number::float_json(f)
-}
-
-fn big_dec(i: num_bigint_dig::BigInt) -> Dec {
-    Dec::parse(&i.to_string()).unwrap_or_else(Dec::zero)
-}
-
 /// Go's `big.Int.SetString(s, base)` for bases 2 to 62.
 fn parse_big_int(s: &str, base: u32) -> Option<num_bigint_dig::BigInt> {
     let (neg, digits) = match s.as_bytes().first() {
@@ -3485,66 +4548,6 @@ fn parse_big_int(s: &str, base: u32) -> Option<num_bigint_dig::BigInt> {
         v = v * base + d;
     }
     Some(if neg { -v } else { v })
-}
-
-/// cty's `range`.
-fn range(a: &[Json]) -> Result<Json> {
-    let nums = a
-        .iter()
-        .map(|v| dec_arg(v, "params"))
-        .collect::<Result<Vec<_>>>()?;
-    let one = Dec::from_i128(1);
-    let (start, end, step) = match nums.as_slice() {
-        [e] if e.is_negative() => (Dec::zero(), e.clone(), one.neg()),
-        [e] => (Dec::zero(), e.clone(), one),
-        [s, e] if e.cmp(s) == Ordering::Less => (s.clone(), e.clone(), one.neg()),
-        [s, e] => (s.clone(), e.clone(), one),
-        [s, e, st] => (s.clone(), e.clone(), st.clone()),
-        _ => bail!("must have one, two, or three arguments"),
-    };
-    let down = step.is_negative();
-    if down && end.cmp(&start) == Ordering::Greater {
-        bail!("end must be less than start when step is negative");
-    }
-    if !down && end.cmp(&start) == Ordering::Less {
-        bail!("end must be greater than start when step is positive");
-    }
-    let mut out = Vec::new();
-    let mut n = number::Sum::from_dec(&start);
-    loop {
-        let stop = match down {
-            true => n.cmp_dec(&end) != Ordering::Greater,
-            false => n.cmp_dec(&end) != Ordering::Less,
-        };
-        if stop {
-            break;
-        }
-        if out.len() >= 1024 {
-            bail!(
-                "more than 1024 values were generated; either decrease the difference between \
-                 start and end or use a smaller step"
-            );
-        }
-        out.push(n.value()?);
-        n.add_dec(&step);
-    }
-    Ok(Json::Array(out))
-}
-
-/// cty's `Equals` without conversion: values of different types are not equal.
-fn strict_equal(a: &Json, b: &Json) -> bool {
-    match (a, b) {
-        (Json::Number(x), Json::Number(y)) => number::compare(x, y) == Ordering::Equal,
-        (Json::Array(x), Json::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| strict_equal(p, q))
-        }
-        (Json::Object(x), Json::Object(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(k, v)| y.get(k).is_some_and(|w| strict_equal(v, w)))
-        }
-        _ => a == b,
-    }
 }
 
 // ─── Regular expressions (Go's RE2 syntax on Rust's regex) ──────────────────

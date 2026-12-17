@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde_json::Value as Json;
 
 use super::set::go_quote;
 use super::value::element_type_of;
-use super::{number, Number, Path, Step, Type, Value};
+use super::{Number, Path, Step, Type, Value};
 
 // ─── JSON values ────────────────────────────────────────────────────────────
 
@@ -118,60 +118,6 @@ fn unify_types_with(tys: &[Ty], null_ok: bool) -> Result<Ty> {
         return Ok(Ty::Map(Box::new(unify_types(&flat)?)));
     }
     bail!("the values have no common type")
-}
-
-/// `v` converted to `ty` (one `unify_types` gave).
-fn convert_value(v: &Json, ty: &Ty) -> Result<Json> {
-    Ok(match (v, ty) {
-        (Json::Null, _) | (_, Ty::Null) => v.clone(),
-        (Json::Number(n), Ty::Str) => Json::String(number::to_text(n)?),
-        (Json::Bool(b), Ty::Str) => Json::String(b.to_string()),
-        (Json::Array(a), Ty::List(e)) => Json::Array(
-            a.iter()
-                .map(|x| convert_value(x, e))
-                .collect::<Result<_>>()?,
-        ),
-        (Json::Array(a), Ty::Tuple(ts)) => Json::Array(
-            a.iter()
-                .zip(ts)
-                .map(|(x, t)| convert_value(x, t))
-                .collect::<Result<_>>()?,
-        ),
-        (Json::Object(m), Ty::Map(e)) => Json::Object(
-            m.iter()
-                .map(|(k, x)| Ok((k.clone(), convert_value(x, e)?)))
-                .collect::<Result<_>>()?,
-        ),
-        (Json::Object(m), Ty::Obj(ts)) => Json::Object(
-            m.iter()
-                .map(|(k, x)| {
-                    Ok((
-                        k.clone(),
-                        ts.get(k).map_or(Ok(x.clone()), |t| convert_value(x, t))?,
-                    ))
-                })
-                .collect::<Result<_>>()?,
-        ),
-        _ => v.clone(),
-    })
-}
-
-/// Elements of a list or set have one type: cty unifies them (`toset(["b", 1])` is
-/// `["1", "b"]`, `tolist([[1], ["a"]])` is `[["1"], ["a"]]`).
-/// The elements of a list or set (`tolist`, `toset`, `distinct`, the set functions): as
-/// [`unify`], and a bare `null` beside a list or object has no common type, as in cty.
-pub(crate) fn unify_elements(items: &[Json]) -> Result<Vec<Json>> {
-    let ty = unify_types(&items.iter().map(ty_of).collect::<Vec<_>>())
-        .context("cannot convert the values to a list or set of any single type")?;
-    items.iter().map(|v| convert_value(v, &ty)).collect()
-}
-
-/// Values unified as a map's (`tomap`) or arguments' (`coalesce`): a top-level `null` may
-/// stand beside lists and objects.
-pub(crate) fn unify_json(items: &[Json]) -> Result<Vec<Json>> {
-    let ty = unify_types_with(&items.iter().map(ty_of).collect::<Vec<_>>(), true)
-        .context("cannot convert the values to a list or set of any single type")?;
-    items.iter().map(|v| convert_value(v, &ty)).collect()
 }
 
 // ─── Typed conversion ───────────────────────────────────────────────────────

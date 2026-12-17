@@ -1,434 +1,305 @@
 //! The function call wrapper (design 0003, 5.3): every built-in function is called through
-//! [`call`], which applies what go-cty's `Function.Call` decides for it. In step 3 of T4a most
-//! functions still run on today's JSON implementations through an adapter: the typed arguments
-//! are unmarked and written as JSON, and the result is read back with the function's return
-//! type. A few whose results depend on types, marks or number precision are native here.
+//! [`call`], which does what hclsyntax's `FunctionCallExpr` and go-cty's `Function.Call` do
+//! around a function: it checks the number of arguments, converts each to its parameter's type,
+//! applies each parameter's `Allow*` flags (a null refused, a dynamic-typed argument making the
+//! result an unknown of dynamic type, an unknown argument making the result an unknown of the
+//! return type, marks removed deeply and put on the result), works out the return type, and
+//! calls the typed implementation in `functions.rs`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
-use serde_json::Value as Json;
 
-use crate::cty::{convert, Marks, Number, Type, Unsupported, Value};
+use crate::cty::{convert, Marks, Type, Unsupported, Value};
 use crate::executor::eval::SENSITIVE_ERROR;
+use crate::executor::functions::{self, FnEnv};
 
-/// Each function's return type, from `tofu metadata functions -json` (OpenTofu 1.11.5;
-/// `scripts/gen-funcspec.py` prints these rows). Where it is `dynamic`, or holds `dynamic`,
-/// OpenTofu works the type out from the arguments; the adapter takes it from the result.
-const RETURN_TYPES: &[(&str, &str)] = &[
-    ("abs", r#""number""#),
-    ("abspath", r#""string""#),
-    ("alltrue", r#""bool""#),
-    ("anytrue", r#""bool""#),
-    ("base64decode", r#""string""#),
-    ("base64encode", r#""string""#),
-    ("base64gunzip", r#""string""#),
-    ("base64gzip", r#""string""#),
-    ("base64sha256", r#""string""#),
-    ("base64sha512", r#""string""#),
-    ("basename", r#""string""#),
-    ("bcrypt", r#""string""#),
-    ("ceil", r#""number""#),
-    ("chomp", r#""string""#),
-    ("chunklist", r#"["list",["list","dynamic"]]"#),
-    ("cidrcontains", r#""bool""#),
-    ("cidrhost", r#""string""#),
-    ("cidrnetmask", r#""string""#),
-    ("cidrsubnet", r#""string""#),
-    ("cidrsubnets", r#"["list","string"]"#),
-    ("coalesce", r#""dynamic""#),
-    ("coalescelist", r#""dynamic""#),
-    ("compact", r#"["list","string"]"#),
-    ("concat", r#""dynamic""#),
-    ("contains", r#""dynamic""#),
-    ("csvdecode", r#""dynamic""#),
-    ("dirname", r#""string""#),
-    ("distinct", r#"["list","dynamic"]"#),
-    ("element", r#""dynamic""#),
-    ("endswith", r#""bool""#),
-    ("ephemeralasnull", r#""dynamic""#),
-    ("file", r#""string""#),
-    ("filebase64", r#""string""#),
-    ("filebase64sha256", r#""string""#),
-    ("filebase64sha512", r#""string""#),
-    ("fileexists", r#""bool""#),
-    ("filemd5", r#""string""#),
-    ("fileset", r#"["set","string"]"#),
-    ("filesha1", r#""string""#),
-    ("filesha256", r#""string""#),
-    ("filesha512", r#""string""#),
-    ("flatten", r#""dynamic""#),
-    ("floor", r#""number""#),
-    ("format", r#""string""#),
-    ("formatdate", r#""string""#),
-    ("formatlist", r#"["list","string"]"#),
-    ("indent", r#""string""#),
-    ("index", r#""dynamic""#),
-    ("issensitive", r#""bool""#),
-    ("join", r#""string""#),
-    ("jsondecode", r#""dynamic""#),
-    ("jsonencode", r#""string""#),
-    ("keys", r#""dynamic""#),
-    ("length", r#""number""#),
-    ("log", r#""number""#),
-    ("lookup", r#""dynamic""#),
-    ("lower", r#""string""#),
-    ("matchkeys", r#"["list","dynamic"]"#),
-    ("max", r#""number""#),
-    ("md5", r#""string""#),
-    ("merge", r#""dynamic""#),
-    ("min", r#""number""#),
-    ("nonsensitive", r#""dynamic""#),
-    ("one", r#""dynamic""#),
-    ("parseint", r#""dynamic""#),
-    ("pathexpand", r#""string""#),
-    ("plantimestamp", r#""string""#),
-    ("pow", r#""number""#),
-    ("range", r#"["list","number"]"#),
-    ("regex", r#""dynamic""#),
-    ("regexall", r#"["list","dynamic"]"#),
-    ("replace", r#""string""#),
-    ("reverse", r#""dynamic""#),
-    ("rsadecrypt", r#""string""#),
-    ("sensitive", r#""dynamic""#),
-    ("setintersection", r#"["set","dynamic"]"#),
-    ("setproduct", r#""dynamic""#),
-    ("setsubtract", r#"["set","dynamic"]"#),
-    ("setunion", r#"["set","dynamic"]"#),
-    ("sha1", r#""string""#),
-    ("sha256", r#""string""#),
-    ("sha512", r#""string""#),
-    ("signum", r#""number""#),
-    ("slice", r#""dynamic""#),
-    ("sort", r#"["list","string"]"#),
-    ("split", r#"["list","string"]"#),
-    ("startswith", r#""bool""#),
-    ("strcontains", r#""bool""#),
-    ("strrev", r#""string""#),
-    ("substr", r#""string""#),
-    ("sum", r#""dynamic""#),
-    ("templatefile", r#""dynamic""#),
-    ("templatestring", r#""dynamic""#),
-    ("textdecodebase64", r#""string""#),
-    ("textencodebase64", r#""string""#),
-    ("timeadd", r#""string""#),
-    ("timecmp", r#""number""#),
-    ("timestamp", r#""string""#),
-    ("title", r#""string""#),
-    ("tobool", r#""bool""#),
-    ("tolist", r#"["list","dynamic"]"#),
-    ("tomap", r#"["map","dynamic"]"#),
-    ("tonumber", r#""number""#),
-    ("toset", r#"["set","dynamic"]"#),
-    ("tostring", r#""string""#),
-    ("transpose", r#"["map",["list","string"]]"#),
-    ("trim", r#""string""#),
-    ("trimprefix", r#""string""#),
-    ("trimspace", r#""string""#),
-    ("trimsuffix", r#""string""#),
-    ("upper", r#""string""#),
-    ("urldecode", r#""string""#),
-    ("urlencode", r#""string""#),
-    ("uuid", r#""string""#),
-    ("uuidv5", r#""string""#),
-    ("values", r#""dynamic""#),
-    ("yamldecode", r#""dynamic""#),
-    ("yamlencode", r#""string""#),
-    ("zipmap", r#""dynamic""#),
+/// go-cty's `Parameter` flags: `AllowNull`, `AllowUnknown`, `AllowDynamicType`, `AllowMarked`.
+const N: u8 = 1;
+const U: u8 = 2;
+const D: u8 = 4;
+const M: u8 = 8;
+
+/// A parameter: name, type (cty's JSON type form) and flags.
+type ParamRow = (&'static str, &'static str, u8);
+
+/// Each function's parameters, variadic parameter and return type, from `tofu metadata
+/// functions -json` (OpenTofu 1.11.5), with the flags transcribed from the Go source:
+/// `scripts/gen-funcspec.py` prints these rows. Where the return type is or holds `dynamic`,
+/// the implementation works it out from the arguments ([`functions::return_type`]).
+#[rustfmt::skip]
+const SPECS: &[(&str, &[ParamRow], Option<ParamRow>, &str)] = &[
+    ("abs", &[("num", r#""number""#, D | M)], None, r#""number""#),
+    ("abspath", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("alltrue", &[("list", r#"["list","bool"]"#, 0)], None, r#""bool""#),
+    ("anytrue", &[("list", r#"["list","bool"]"#, 0)], None, r#""bool""#),
+    ("base64decode", &[("str", r#""string""#, M)], None, r#""string""#),
+    ("base64encode", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("base64gunzip", &[("str", r#""string""#, M)], None, r#""string""#),
+    ("base64gzip", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("base64sha256", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("base64sha512", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("basename", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("bcrypt", &[("str", r#""string""#, 0)], Some(("cost", r#""number""#, 0)), r#""string""#),
+    ("ceil", &[("num", r#""number""#, 0)], None, r#""number""#),
+    ("chomp", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("chunklist", &[("list", r#"["list","dynamic"]"#, M), ("size", r#""number""#, M)], None, r#"["list",["list","dynamic"]]"#),
+    ("cidrcontains", &[("containing_prefix", r#""string""#, 0), ("contained_ip_or_prefix", r#""string""#, 0)], None, r#""bool""#),
+    ("cidrhost", &[("prefix", r#""string""#, 0), ("hostnum", r#""number""#, 0)], None, r#""string""#),
+    ("cidrnetmask", &[("prefix", r#""string""#, 0)], None, r#""string""#),
+    ("cidrsubnet", &[("prefix", r#""string""#, 0), ("newbits", r#""number""#, 0), ("netnum", r#""number""#, 0)], None, r#""string""#),
+    ("cidrsubnets", &[("prefix", r#""string""#, 0)], Some(("newbits", r#""number""#, 0)), r#"["list","string"]"#),
+    ("coalesce", &[], Some(("vals", r#""dynamic""#, N | U | D)), r#""dynamic""#),
+    ("coalescelist", &[], Some(("vals", r#""dynamic""#, N | U | D)), r#""dynamic""#),
+    ("compact", &[("list", r#"["list","string"]"#, 0)], None, r#"["list","string"]"#),
+    ("concat", &[], Some(("seqs", r#""dynamic""#, M)), r#""dynamic""#),
+    ("contains", &[("list", r#""dynamic""#, 0), ("value", r#""dynamic""#, 0)], None, r#""dynamic""#),
+    ("csvdecode", &[("str", r#""string""#, 0)], None, r#""dynamic""#),
+    ("dirname", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("distinct", &[("list", r#"["list","dynamic"]"#, 0)], None, r#"["list","dynamic"]"#),
+    ("element", &[("list", r#""dynamic""#, M), ("index", r#""number""#, 0)], None, r#""dynamic""#),
+    ("endswith", &[("str", r#""string""#, 0), ("suffix", r#""string""#, 0)], None, r#""bool""#),
+    ("ephemeralasnull", &[("value", r#""dynamic""#, N | U | D | M)], None, r#""dynamic""#),
+    ("file", &[("path", r#""string""#, M)], None, r#""string""#),
+    ("filebase64", &[("path", r#""string""#, M)], None, r#""string""#),
+    ("filebase64sha256", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("filebase64sha512", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("fileexists", &[("path", r#""string""#, M)], None, r#""bool""#),
+    ("filemd5", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("fileset", &[("path", r#""string""#, M), ("pattern", r#""string""#, M)], None, r#"["set","string"]"#),
+    ("filesha1", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("filesha256", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("filesha512", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("flatten", &[("list", r#""dynamic""#, M)], None, r#""dynamic""#),
+    ("floor", &[("num", r#""number""#, 0)], None, r#""number""#),
+    ("format", &[("format", r#""string""#, 0)], Some(("args", r#""dynamic""#, N | U | D)), r#""string""#),
+    ("formatdate", &[("format", r#""string""#, 0), ("time", r#""string""#, 0)], None, r#""string""#),
+    ("formatlist", &[("format", r#""string""#, 0)], Some(("args", r#""dynamic""#, N | U | D)), r#"["list","string"]"#),
+    ("indent", &[("spaces", r#""number""#, 0), ("str", r#""string""#, 0)], None, r#""string""#),
+    ("index", &[("list", r#""dynamic""#, 0), ("value", r#""dynamic""#, 0)], None, r#""dynamic""#),
+    ("issensitive", &[("value", r#""dynamic""#, N | U | D | M)], None, r#""bool""#),
+    ("join", &[("separator", r#""string""#, 0)], Some(("lists", r#"["list","string"]"#, 0)), r#""string""#),
+    ("jsondecode", &[("str", r#""string""#, 0)], None, r#""dynamic""#),
+    ("jsonencode", &[("val", r#""dynamic""#, N | U | D)], None, r#""string""#),
+    ("keys", &[("inputMap", r#""dynamic""#, U | M)], None, r#""dynamic""#),
+    ("length", &[("value", r#""dynamic""#, U | D | M)], None, r#""number""#),
+    ("log", &[("num", r#""number""#, 0), ("base", r#""number""#, 0)], None, r#""number""#),
+    ("lookup", &[("inputMap", r#""dynamic""#, M), ("key", r#""string""#, M)], Some(("default", r#""dynamic""#, N | U | D | M)), r#""dynamic""#),
+    ("lower", &[("str", r#""string""#, D)], None, r#""string""#),
+    ("matchkeys", &[("values", r#"["list","dynamic"]"#, 0), ("keys", r#"["list","dynamic"]"#, 0), ("searchset", r#"["list","dynamic"]"#, 0)], None, r#"["list","dynamic"]"#),
+    ("max", &[], Some(("numbers", r#""number""#, D)), r#""number""#),
+    ("md5", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("merge", &[], Some(("maps", r#""dynamic""#, N | D | M)), r#""dynamic""#),
+    ("min", &[], Some(("numbers", r#""number""#, D)), r#""number""#),
+    ("nonsensitive", &[("value", r#""dynamic""#, N | U | D | M)], None, r#""dynamic""#),
+    ("one", &[("list", r#""dynamic""#, 0)], None, r#""dynamic""#),
+    ("parseint", &[("number", r#""dynamic""#, 0), ("base", r#""number""#, 0)], None, r#""dynamic""#),
+    ("pathexpand", &[("path", r#""string""#, 0)], None, r#""string""#),
+    ("plantimestamp", &[], None, r#""string""#),
+    ("pow", &[("num", r#""number""#, 0), ("power", r#""number""#, 0)], None, r#""number""#),
+    ("range", &[], Some(("params", r#""number""#, 0)), r#"["list","number"]"#),
+    ("regex", &[("pattern", r#""string""#, 0), ("string", r#""string""#, 0)], None, r#""dynamic""#),
+    ("regexall", &[("pattern", r#""string""#, 0), ("string", r#""string""#, 0)], None, r#"["list","dynamic"]"#),
+    ("replace", &[("str", r#""string""#, 0), ("substr", r#""string""#, 0), ("replace", r#""string""#, 0)], None, r#""string""#),
+    ("reverse", &[("list", r#""dynamic""#, M)], None, r#""dynamic""#),
+    ("rsadecrypt", &[("ciphertext", r#""string""#, 0), ("privatekey", r#""string""#, 0)], None, r#""string""#),
+    ("sensitive", &[("value", r#""dynamic""#, N | U | D | M)], None, r#""dynamic""#),
+    ("setintersection", &[("first_set", r#"["set","dynamic"]"#, D)], Some(("other_sets", r#"["set","dynamic"]"#, D)), r#"["set","dynamic"]"#),
+    ("setproduct", &[], Some(("sets", r#""dynamic""#, U | M)), r#""dynamic""#),
+    ("setsubtract", &[("a", r#"["set","dynamic"]"#, D), ("b", r#"["set","dynamic"]"#, D)], None, r#"["set","dynamic"]"#),
+    ("setunion", &[("first_set", r#"["set","dynamic"]"#, D)], Some(("other_sets", r#"["set","dynamic"]"#, D)), r#"["set","dynamic"]"#),
+    ("sha1", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("sha256", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("sha512", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("signum", &[("num", r#""number""#, 0)], None, r#""number""#),
+    ("slice", &[("list", r#""dynamic""#, M), ("start_index", r#""number""#, 0), ("end_index", r#""number""#, 0)], None, r#""dynamic""#),
+    ("sort", &[("list", r#"["list","string"]"#, U)], None, r#"["list","string"]"#),
+    ("split", &[("separator", r#""string""#, 0), ("str", r#""string""#, 0)], None, r#"["list","string"]"#),
+    ("startswith", &[("str", r#""string""#, U), ("prefix", r#""string""#, 0)], None, r#""bool""#),
+    ("strcontains", &[("str", r#""string""#, 0), ("substr", r#""string""#, 0)], None, r#""bool""#),
+    ("strrev", &[("str", r#""string""#, D)], None, r#""string""#),
+    ("substr", &[("str", r#""string""#, D), ("offset", r#""number""#, D), ("length", r#""number""#, D)], None, r#""string""#),
+    ("sum", &[("list", r#""dynamic""#, 0)], None, r#""dynamic""#),
+    ("templatefile", &[("path", r#""string""#, M), ("vars", r#""dynamic""#, 0)], None, r#""dynamic""#),
+    ("templatestring", &[("data", r#""string""#, M), ("vars", r#""dynamic""#, M)], None, r#""dynamic""#),
+    ("textdecodebase64", &[("source", r#""string""#, 0), ("encoding", r#""string""#, 0)], None, r#""string""#),
+    ("textencodebase64", &[("string", r#""string""#, 0), ("encoding", r#""string""#, 0)], None, r#""string""#),
+    ("timeadd", &[("timestamp", r#""string""#, 0), ("duration", r#""string""#, 0)], None, r#""string""#),
+    ("timecmp", &[("timestamp_a", r#""string""#, 0), ("timestamp_b", r#""string""#, 0)], None, r#""number""#),
+    ("timestamp", &[], None, r#""string""#),
+    ("title", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("tobool", &[("v", r#""dynamic""#, N | D | M)], None, r#""bool""#),
+    ("tolist", &[("v", r#""dynamic""#, N | D | M)], None, r#"["list","dynamic"]"#),
+    ("tomap", &[("v", r#""dynamic""#, N | D | M)], None, r#"["map","dynamic"]"#),
+    ("tonumber", &[("v", r#""dynamic""#, N | D | M)], None, r#""number""#),
+    ("toset", &[("v", r#""dynamic""#, N | D | M)], None, r#"["set","dynamic"]"#),
+    ("tostring", &[("v", r#""dynamic""#, N | D | M)], None, r#""string""#),
+    ("transpose", &[("values", r#"["map",["list","string"]]"#, 0)], None, r#"["map",["list","string"]]"#),
+    ("trim", &[("str", r#""string""#, 0), ("cutset", r#""string""#, 0)], None, r#""string""#),
+    ("trimprefix", &[("str", r#""string""#, 0), ("prefix", r#""string""#, 0)], None, r#""string""#),
+    ("trimspace", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("trimsuffix", &[("str", r#""string""#, 0), ("suffix", r#""string""#, 0)], None, r#""string""#),
+    ("upper", &[("str", r#""string""#, D)], None, r#""string""#),
+    ("urldecode", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("urlencode", &[("str", r#""string""#, 0)], None, r#""string""#),
+    ("uuid", &[], None, r#""string""#),
+    ("uuidv5", &[("namespace", r#""string""#, 0), ("name", r#""string""#, 0)], None, r#""string""#),
+    ("values", &[("mapping", r#""dynamic""#, M)], None, r#""dynamic""#),
+    ("yamldecode", &[("src", r#""string""#, 0)], None, r#""dynamic""#),
+    ("yamlencode", &[("value", r#""dynamic""#, N | D)], None, r#""string""#),
+    ("zipmap", &[("keys", r#"["list","string"]"#, M), ("values", r#""dynamic""#, M)], None, r#""dynamic""#),
 ];
 
-/// The return type of function `name` (dynamic for one the table lacks).
-pub(crate) fn return_type(name: &str) -> Type {
-    static TYPES: OnceLock<HashMap<&'static str, Type>> = OnceLock::new();
-    let types = TYPES.get_or_init(|| {
-        RETURN_TYPES
-            .iter()
-            .map(|(n, t)| {
-                let ty = serde_json::from_str(t)
-                    .ok()
-                    .and_then(|j| Type::from_json(&j).ok())
-                    .unwrap_or(Type::Dynamic);
-                (*n, ty)
-            })
-            .collect()
-    });
-    types.get(name).cloned().unwrap_or(Type::Dynamic)
+pub(crate) struct Param {
+    pub name: &'static str,
+    pub ty: Type,
+    flags: u8,
 }
 
-/// Functions whose implementation returns unknown for known arguments (during plan).
-const PHASE_FUNCTIONS: &[&str] = &["timestamp", "uuid", "bcrypt", "plantimestamp"];
+impl Param {
+    fn allows(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+}
 
-/// Call the built-in function `name` (without `core::`) on evaluated `args`, as go-cty's
-/// `Function.Call` does: natively for the functions [`native`] has, else through the adapter
-/// to `json_impl`, today's implementation on JSON. The adapter returns an unknown of the
-/// return type when an argument is not wholly known (more unknown than OpenTofu where a
-/// function keeps known parts, never less), and marks the result with every mark of every
-/// argument, whole.
-pub(crate) fn call(
-    name: &str,
-    args: &[Value],
-    json_impl: impl FnOnce(&[Json]) -> Result<Json>,
-) -> Result<Value> {
-    if let Some(v) = native(name, args)? {
-        return Ok(v);
+pub(crate) struct Spec {
+    params: Vec<Param>,
+    var: Option<Param>,
+    /// The return type the metadata gives (`dynamic` where it depends on the arguments).
+    pub ret: Type,
+}
+
+impl Spec {
+    /// The parameter argument `i` is for.
+    fn param(&self, i: usize) -> &Param {
+        self.params
+            .get(i)
+            .or(self.var.as_ref())
+            .expect("arity checked")
     }
-    // `coalesce`: its arguments' unified type (a list and a set give a list); `None` when
-    // they have none, which the implementation refuses.
-    let unified = (name == "coalesce")
-        .then(|| crate::cty::unify(&args.iter().map(Value::ty).collect::<Vec<_>>()))
-        .flatten();
-    let ret = unified.clone().unwrap_or_else(|| return_type(name));
-    let mut marks = Marks::NONE;
-    let unmarked: Vec<Value> = args
-        .iter()
-        .map(|a| {
-            let (v, m) = a.clone().unmark_deep();
-            marks = marks.union(m);
-            v
-        })
-        .collect();
-    if unmarked.iter().any(|a| !a.is_wholly_known()) {
-        // The length of a map or object with unknown values is known: `count` depends on it.
-        if let ("length", [v]) = (name, unmarked.as_slice()) {
-            match v {
-                Value::Map(..) => return Ok(v.length()?.mark(marks)),
-                Value::Object(attrs) => {
-                    return Ok(Value::Number(Number::int(attrs.len() as i64)).mark(marks))
-                }
-                _ => {}
-            }
-        }
-        return Ok(Value::unknown(ret).mark(marks));
-    }
-    // Arguments whose types unify only to dynamic (a null beside a list) each keep their own
-    // (go-cty converts them to dynamic): the first that is not null is the result, as it is
-    // (`""` is passed over only for a string result).
-    if unified == Some(Type::Dynamic) {
-        let first = unmarked.iter().find(|v| !v.is_null());
-        return match first {
-            Some(v) => Ok(v.clone().mark(marks)),
-            None => bail!("no non-null, non-empty-string arguments"),
-        };
-    }
-    let json = unmarked
-        .iter()
-        .map(|v| arg_json(name, v))
-        .collect::<Result<Vec<_>>>()?;
-    let out = match json_impl(&json) {
-        Ok(out) => out,
-        // Its text may quote a value derived from a secret.
-        Err(e) if !marks.is_empty() => {
-            return Err(match e.downcast_ref::<Unsupported>() {
-                Some(_) => Unsupported(SENSITIVE_ERROR.into()).into(),
-                None => anyhow!(SENSITIVE_ERROR),
-            })
-        }
-        Err(e) => return Err(e),
+}
+
+/// The specification of the built-in function `name` (without `core::`).
+pub(crate) fn spec(name: &str) -> Option<&'static Spec> {
+    static SPECS_BY_NAME: OnceLock<HashMap<&'static str, Spec>> = OnceLock::new();
+    let ty = |t: &str| {
+        serde_json::from_str(t)
+            .ok()
+            .and_then(|j| Type::from_json(&j).ok())
+            .unwrap_or(Type::Dynamic)
     };
-    // Only the phase functions return unknown for known arguments; any other unknown marker in
-    // a result came from input text (`base64decode` of its bytes).
-    if !PHASE_FUNCTIONS.contains(&name) && crate::executor::unknown::contains_unknown(&out) {
+    let param = |(name, t, flags): &ParamRow| Param {
+        name,
+        ty: ty(t),
+        flags: *flags,
+    };
+    SPECS_BY_NAME
+        .get_or_init(|| {
+            SPECS
+                .iter()
+                .map(|(name, params, var, ret)| {
+                    let spec = Spec {
+                        params: params.iter().map(param).collect(),
+                        var: var.as_ref().map(param),
+                        ret: ty(ret),
+                    };
+                    (*name, spec)
+                })
+                .collect()
+        })
+        .get(name)
+}
+
+/// Call the built-in function `name` (without `core::`) on evaluated `args`, as hclsyntax and
+/// go-cty's `Function.Call` do. An error, when any argument carries a mark, is the generic
+/// sensitive error: its text may quote a value derived from a secret.
+pub(crate) fn call(name: &str, args: &[Value], env: &FnEnv) -> Result<Value> {
+    let Some(spec) = spec(name) else {
         return Err(Unsupported(format!(
-            "{name}() produced text that is oxid's unknown-value marker"
+            "call to unknown function `{name}()` (not supported by oxid)"
         ))
         .into());
-    }
-    Ok(result(name, &out, &ret)?.mark(marks))
-}
-
-/// An argument as today's implementations take it: oxid's JSON, sets as arrays in set order.
-/// A number JSON does not hold exactly is refused, as those implementations would round it.
-fn arg_json(name: &str, v: &Value) -> Result<Json> {
-    if let Some(n) = inexact_number(v) {
-        return Err(Unsupported(format!(
-            "{name}() of the number {} is not supported yet (it has more digits than oxid's \
-             implementation of {name}() holds)",
-            n.text()
-        ))
-        .into());
-    }
-    Ok(crate::cty::json::to_oxid_json(v, &v.ty())?.0)
-}
-
-/// A number in `v` that a JSON number does not hold exactly.
-fn inexact_number(v: &Value) -> Option<&Number> {
-    match v.unmarked() {
-        Value::Number(n) => crate::cty::json::json_number(n).is_none().then_some(n),
-        Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
-            items.iter().find_map(inexact_number)
-        }
-        Value::Map(_, m) | Value::Object(m) => m.values().find_map(inexact_number),
-        _ => None,
-    }
-}
-
-/// A JSON result read back with the function's return type, and its numbers with the
-/// precision go-cty gives them: 64 bits for counts and indexes (`NumberIntVal`), 53 for `pow`
-/// and `log` (`NumberFloatVal`), as many bits as `parseint`'s integer has (at least 64), else
-/// 512, as JSON reads.
-fn result(name: &str, out: &Json, ret: &Type) -> Result<Value> {
-    let v = crate::cty::json::from_plain_json(out, &Type::Dynamic)?;
-    // A result the return type does not take keeps its JSON's type (an implementation that
-    // answers more loosely than OpenTofu's), rather than failing a call that works today.
-    let v = match ret {
-        Type::Dynamic => v,
-        ret => convert(&v, ret).unwrap_or(v),
     };
-    let Value::Number(n) = &v else {
-        return Ok(v);
-    };
-    let typed = match name {
-        "length" | "index" | "signum" | "timecmp" => n.as_i64().map(Number::int),
-        "pow" | "log" => n.as_f64().and_then(Number::float),
-        "parseint" => n
-            .to_dec()
-            .filter(|d| d.is_int())
-            .map(|d| Number::big_int(d.trunc())),
-        _ => None,
-    };
-    Ok(typed.map(Value::Number).unwrap_or(v))
-}
-
-/// The functions evaluated on typed values already, as their go-cty or OpenTofu
-/// implementations are: `None` for the others.
-fn native(name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let want = match name {
-        "tostring" => Type::String,
-        "tonumber" => Type::Number,
-        "tobool" => Type::Bool,
-        "tolist" => Type::list(Type::Dynamic),
-        "toset" => Type::set(Type::Dynamic),
-        "tomap" => Type::map(Type::Dynamic),
-        "sensitive" | "nonsensitive" => {
-            let [v] = args else {
-                bail!("{name}() expects 1 argument, got {}", args.len());
-            };
-            return Ok(Some(match name {
-                "sensitive" => {
-                    // Provider diagnostics and log lines are masked with it (see `RUN_SECRETS`).
-                    let mut secrets = Vec::new();
-                    crate::executor::eval::value_string_leaves(v, &mut secrets);
-                    crate::executor::eval::note_run_secrets(&secrets);
-                    v.clone().mark(Marks::SENSITIVE)
-                }
-                // Removes the mark on the value itself only (`Unmark`).
-                _ => v.clone().unmark().0,
-            }));
-        }
-        "ceil" | "floor" => return round_whole(name, args).map(Some),
-        _ => return Ok(None),
-    };
-    let [v] = args else {
-        bail!("{name}() expects 1 argument, got {}", args.len());
-    };
-    to_type(v, &want).map(Some)
-}
-
-/// OpenTofu's `MakeToFunc`: `v` converted to `want`, its marks kept where they were; an
-/// unknown argument gives an unknown of `want`.
-fn to_type(v: &Value, want: &Type) -> Result<Value> {
-    let got = v.ty();
-    let bad = |what: String| anyhow!("Invalid value for \"v\" parameter: {what}.");
-    if got != *want && !convertible(&got, want) {
-        return Err(bad(match (&got, want) {
-            (Type::Tuple(_), Type::Tuple(_)) => format!(
-                "incompatible tuple type for conversion: {}",
-                crate::cty::convert::mismatch_message(&got, want)
-            ),
-            (Type::Object(_), Type::Object(_)) => format!(
-                "incompatible object type for conversion: {}",
-                crate::cty::convert::mismatch_message(&got, want)
-            ),
-            _ => format!(
-                "cannot convert {} to {}",
-                got.friendly_name(),
-                want.friendly_name_for_constraint()
-            ),
-        }));
+    if let Some(missing) = spec.params.get(args.len()) {
+        let qual = if spec.var.is_some() { " at least" } else { "" };
+        bail!(
+            "Not enough function arguments: function {name:?} expects{qual} {} argument(s). \
+             Missing value for {:?}.",
+            spec.params.len(),
+            missing.name
+        );
     }
-    if !v.is_known() {
-        return Ok(Value::unknown(want.clone()));
+    if spec.var.is_none() && args.len() > spec.params.len() {
+        bail!(
+            "Too many function arguments: function {name:?} expects only {} argument(s).",
+            spec.params.len()
+        );
     }
-    convert(v, want).map_err(|_| {
-        let (val, _) = v.clone().unmark_deep();
-        // A decimal whose exponent oxid's numbers do not reach (`1e100000`) is a number to
-        // OpenTofu.
-        if let (Value::String(s), Type::Number) = (&val, want) {
-            if is_decimal(s) {
-                return Unsupported(format!(
-                    "the number {s} is not supported (exponent too large)"
-                ))
-                .into();
-            }
-        }
-        let quoted = |s: &str| crate::cty::set::go_quote(s);
-        bad(match (&got, want) {
-            _ if v.has_marks() => format!(
-                "cannot convert this sensitive {} to {}",
-                got.friendly_name(),
-                want.friendly_name_for_constraint()
-            ),
-            (Type::String, Type::Bool) => format!(
-                "cannot convert {} to bool; only the strings \"true\" or \"false\" are allowed",
-                match &val {
-                    Value::String(s) => quoted(s),
-                    _ => "string".into(),
-                }
-            ),
-            (Type::String, Type::Number) => format!(
-                "cannot convert {} to number; given string must be a decimal representation of a \
-                 number",
-                match &val {
-                    Value::String(s) => quoted(s),
-                    _ => "string".into(),
-                }
-            ),
-            _ => format!(
-                "cannot convert {} to {}",
-                got.friendly_name(),
-                want.friendly_name_for_constraint()
-            ),
-        })
+    let marked = args.iter().any(Value::has_marks);
+    apply(name, spec, args, env).map_err(|e| match marked {
+        false => e,
+        true => match e.downcast_ref::<Unsupported>() {
+            Some(_) => Unsupported(SENSITIVE_ERROR.into()).into(),
+            None => anyhow!(SENSITIVE_ERROR),
+        },
     })
 }
 
-/// Whether `s` is decimal number text: digits with an optional point, sign and exponent.
-fn is_decimal(s: &str) -> bool {
-    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (mant, exp) = match s.find(['e', 'E']) {
-        Some(i) => (&s[..i], Some(&s[i + 1..])),
-        None => (s, None),
-    };
-    let digits = mant.replacen('.', "", 1);
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && exp.is_none_or(|e| {
-            let e = e.strip_prefix(['+', '-']).unwrap_or(e);
-            !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+fn apply(name: &str, spec: &Spec, args: &[Value], env: &FnEnv) -> Result<Value> {
+    // hclsyntax: each argument converted to its parameter's type, marks kept where they are.
+    let mut args = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let p = spec.param(i);
+            match p.ty {
+                Type::Dynamic => Ok(a.clone()),
+                _ => convert(a, &p.ty)
+                    .map_err(|e| anyhow!("Invalid value for {:?} parameter: {e}.", p.name)),
+            }
         })
-}
-
-/// Whether go-cty has an (unsafe) conversion from `got` to `want`.
-fn convertible(got: &Type, want: &Type) -> bool {
-    // A null of `got` converts exactly when any value of it could.
-    convert(&Value::unknown(got.clone()), want).is_ok()
-}
-
-/// go-cty's `ceil` and `floor`: a known, non-null number, its marks on the result.
-fn round_whole(name: &str, args: &[Value]) -> Result<Value> {
-    let [v] = args else {
-        bail!("{name}() expects 1 argument, got {}", args.len());
-    };
-    let (v, marks) = v.clone().unmark_deep();
-    let v = match v {
-        Value::Null(_) => bail!("Invalid value for \"num\" parameter: argument must not be null."),
-        v => convert(&v, &Type::Number)
-            .map_err(|e| anyhow!("Invalid value for \"num\" parameter: {e}."))?,
-    };
-    Ok(match v {
-        Value::Number(n) => Value::Number(n.round_whole(name == "ceil")),
-        _ => Value::unknown(Type::Number),
+        .collect::<Result<Vec<_>>>()?;
+    // go-cty: in order, a null refused where the parameter does not allow it, until an argument
+    // of dynamic type that its parameter does not allow, which makes the result an unknown of
+    // dynamic type; an argument whose parameter does not allow marks unmarked deeply, its marks
+    // kept for the result; an unknown argument whose parameter does not allow unknowns makes
+    // the result an unknown of the return type.
+    let mut marks = Marks::NONE;
+    let mut dynamic = false;
+    let mut unknown = false;
+    for (i, a) in args.iter_mut().enumerate() {
+        let p = spec.param(i);
+        if !p.allows(M) && a.has_marks() {
+            let (v, m) = std::mem::replace(a, Value::null(Type::Dynamic)).unmark_deep();
+            *a = v;
+            marks = marks.union(m);
+        }
+        if !dynamic {
+            if a.is_null() && !p.allows(N) {
+                bail!(
+                    "Invalid value for {:?} parameter: argument must not be null.",
+                    p.name
+                );
+            }
+            dynamic = is_dynamic(a) && !p.allows(D);
+        }
+        unknown |= !a.is_known() && !p.allows(U);
     }
-    .mark(marks))
+    let ret = match dynamic {
+        true => Type::Dynamic,
+        false => functions::return_type(name, &args, &spec.ret)?,
+    };
+    if dynamic || unknown {
+        return Ok(Value::unknown(ret).mark(marks));
+    }
+    Ok(functions::implementation(name, &args, &ret, env)?.mark(marks))
+}
+
+/// Whether `v`'s type is `Dynamic` (only a null or unknown can be), without computing the type.
+fn is_dynamic(v: &Value) -> bool {
+    matches!(
+        v.unmarked(),
+        Value::Null(Type::Dynamic) | Value::Unknown(Type::Dynamic, _)
+    )
 }

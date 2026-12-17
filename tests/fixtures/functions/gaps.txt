@@ -3,30 +3,11 @@
 # tests/functions_test.rs fails on a listed case that passes and on an unlisted one that fails,
 # so this list only shrinks.
 
-# Step 4, native functions: known parts of partly unknown arguments, sets refused by list
-# functions, and the corpus reading sensitivity from values.
-4 length([terraform_data.u.output, 1])
-4 length([terraform_data.u.output, terraform_data.u.output])
-4 anytrue([terraform_data.u.output, true])
-4 coalesce("a", terraform_data.u.output)
-4 contains(["a", terraform_data.u.output], "a")
-4 element(["a", terraform_data.u.output], 0)
-4 index(["a", terraform_data.u.output], "a")
-4 keys({a = terraform_data.u.output, b = 1})
-4 lookup({a = "x", b = terraform_data.u.output}, "a", "d")
-4 matchkeys(["x", "y"], ["a", "b"], [terraform_data.u.output])
-4 slice(["a", terraform_data.u.output, "c"], 0, 1)
-4 startswith(terraform_data.u.output, "")
-4 element(var.ss, 0)
-4 index(var.ss, "a")
-4 slice(var.ss, 0, 1)
-4 [for v in local.l : v]
-4 {for k, v in local.m : k => v}
-4 local.l[*]
-4 [{a = var.s}, {a = "x"}][*].a
-4 lookup(var.mn, "z", "3")
-
-# Step 6, number literals read from their source text.
+# Step 6, number literals read from their source text. The bare literals compare equal to
+# OpenTofu's as f64s; they are listed since step 4 compares every digit.
+6 -0
+6 1.0000000000000001
+6 1e-400
 6 tostring(-0)
 6 tostring(1.0000000000000001)
 6 1.0000000000000001 == 1

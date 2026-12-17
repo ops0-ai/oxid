@@ -11,37 +11,17 @@ use std::sync::Arc;
 
 use chrono::TimeZone;
 use oxid::config::loader::load_workspace;
+use oxid::cty::Value as V;
 use oxid::executor::engine::{build_variable_defaults, eval_expression, EvalContext};
 use oxid::executor::eval::eval;
 use oxid::executor::eval::Unsupported;
 use oxid::executor::functions::{call, FnEnv, Phase};
 use oxid::executor::marks::Marks;
-use oxid::executor::unknown::is_unknown;
 use oxid::hcl::parser::parse_expression_str;
 use serde_json::{json, Value};
 
 #[path = "common/states.rs"]
 mod states;
-
-/// JSON values equal as cty values: numbers by value.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
-            (Some(p), Some(q)) => p == q,
-            _ => match (x.as_u64(), y.as_u64()) {
-                (Some(p), Some(q)) => p == q,
-                _ => x.as_f64() == y.as_f64(),
-            },
-        },
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
-        }
-        _ => a == b,
-    }
-}
 
 #[test]
 fn test_functions_match_opentofu_corpus() {
@@ -62,13 +42,12 @@ fn test_functions_match_opentofu_corpus() {
         // fails on an infinity), or unknown.
         let result = parse_expression_str(expr_text).and_then(|e| {
             let v = eval(&e, &ctx)?;
-            let mut marks = Marks::new(&ws, HashMap::new(), &vars, &HashSet::new());
-            let marks = marks.expr_paths(&e);
+            let (ty, marks) = (v.ty().to_json(), sensitive_paths(&v));
             if !v.is_wholly_known() {
-                return Ok((None, marks));
+                return Ok((None, ty, marks));
             }
             let (v, _) = v.unmark_deep();
-            Ok((Some(oxid::cty::json::encode(&v, &v.ty())?), marks))
+            Ok((Some(oxid::cty::json::encode(&v, &v.ty())?), ty, marks))
         });
         let fail = |why: String| (expr_text, why);
         if case["unsupported"] == json!(true) {
@@ -80,12 +59,12 @@ fn test_functions_match_opentofu_corpus() {
             continue;
         }
         if case.get("error").is_some() {
-            if let Ok((v, _)) = &result {
+            if let Ok((v, ..)) = &result {
                 failures.push(fail(format!("OpenTofu errors, oxid gave {v:?}")));
             }
             continue;
         }
-        let (v, marks) = match result {
+        let (v, ty, marks) = match result {
             Ok(r) => r,
             Err(e) => {
                 // A number past f64 (1e400), which oxid must refuse as unsupported.
@@ -98,19 +77,23 @@ fn test_functions_match_opentofu_corpus() {
                 continue;
             }
         };
-        let tofu_marks = case
-            .get("sensitive")
-            .and_then(Value::as_str)
-            .unwrap_or("none");
-        let oxid_marks = match marks.as_slice() {
-            [] => "none",
-            [m] if m.is_empty() => "whole",
-            _ => "part",
+        if case["type"] != ty {
+            failures.push(fail(format!("type: OpenTofu {}, oxid {ty}", case["type"])));
+        }
+        // The marked paths as the generator reads them (`None`: a wholly unknown result).
+        let tofu_marks = match case.get("sensitive").and_then(Value::as_str) {
+            Some("unknown") => None,
+            _ => Some(sorted(
+                case.get("sensitive_paths")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            )),
         };
-        // `unknown`: a wholly unknown result, whose marks `tofu console` cannot show.
-        if tofu_marks != "unknown" && tofu_marks != oxid_marks {
+        let oxid_marks = marks.map(sorted);
+        if tofu_marks != oxid_marks {
             failures.push(fail(format!(
-                "sensitivity: OpenTofu {tofu_marks}, oxid {oxid_marks} ({marks:?})"
+                "marked paths: OpenTofu {tofu_marks:?}, oxid {oxid_marks:?}"
             )));
         }
         let unknown = case["unknown"] == json!(true);
@@ -127,13 +110,9 @@ fn test_functions_match_opentofu_corpus() {
             (Some(v), false) => v,
         };
         let text = case["json"].as_str().unwrap();
-        // Numbers past f64 (1e400) are compared by their exact value.
-        match (
-            serde_json::from_str::<Value>(text),
-            serde_json::from_str::<Value>(&v),
-        ) {
-            (Ok(want), Ok(got)) if same(&want, &got) => {}
-            (Err(_), Err(_)) if exact(text) == exact(&v) => {}
+        // Values as cty reads them, numbers with every digit; JSON text either side.
+        match exact(text).zip(exact(&v)) {
+            Some((want, got)) if want == got => {}
             _ => failures.push(fail(format!("OpenTofu {text}, oxid {v}"))),
         }
     }
@@ -166,9 +145,8 @@ fn test_functions_match_opentofu_corpus() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     let eval = |src: &str| eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap();
-    // oxid today: a list with an unknown element may be a set whose unknowns merge, so its
-    // length is unknown (OpenTofu gives 2; gaps.txt, step 4). A map's is known.
-    assert!(is_unknown(&eval("length([terraform_data.u.output, 1])")));
+    // A list's length is known whatever its elements are; a map's too.
+    assert_eq!(eval("length([terraform_data.u.output, 1])"), json!(2));
     assert_eq!(eval("length({a = terraform_data.u.output})"), json!(1));
     // A literal fileset pattern is a path checked as written: on a case-insensitive file
     // system (macOS) it matches in any case, as doublestar's does in OpenTofu.
@@ -206,6 +184,44 @@ fn test_functions_match_opentofu_corpus() {
     check_abspath_keeps_symlinked_pwd(&dir);
 }
 
+/// Every marked path of `v` as tests/fixtures/functions/corpus.json records them (the
+/// generator's `marked_paths`): `[]` for the value itself, then keys and positions, through
+/// lists, tuples, maps and objects (a set holds no marks); `None` for an unknown value, and
+/// nothing below a value that is not known.
+fn sensitive_paths(v: &oxid::cty::Value) -> Option<Vec<Value>> {
+    use oxid::cty::Value as V;
+    if !v.is_known() {
+        return None;
+    }
+    let mut out = Vec::new();
+    if !v.marks().is_empty() {
+        out.push(json!([]));
+    }
+    let mut child = |step: Value, c: &V| {
+        for p in sensitive_paths(c).unwrap_or_default() {
+            let mut path = vec![step.clone()];
+            path.extend(p.as_array().unwrap().iter().cloned());
+            out.push(Value::Array(path));
+        }
+    };
+    match v.unmarked() {
+        V::List(_, items) | V::Tuple(items) => {
+            for (i, c) in items.iter().enumerate() {
+                child(json!(i), c);
+            }
+        }
+        V::Map(_, m) | V::Object(m) => m.iter().for_each(|(k, c)| child(json!(k), c)),
+        _ => {}
+    }
+    Some(out)
+}
+
+fn sorted(mut paths: Vec<Value>) -> Vec<String> {
+    let mut out: Vec<String> = paths.drain(..).map(|p| p.to_string()).collect();
+    out.sort();
+    out
+}
+
 /// JSON text as cty reads and writes it again: numbers with every digit.
 fn exact(text: &str) -> Option<String> {
     let ty = oxid::cty::json::implied_type(text).ok()?;
@@ -241,15 +257,23 @@ fn check_abspath_keeps_symlinked_pwd(dir: &Path) {
     std::os::unix::fs::symlink(dir, &link).unwrap();
     std::env::set_current_dir(&link).unwrap();
     std::env::set_var("PWD", &link);
-    let v = call("abspath", &[json!("x")], &FnEnv::default()).unwrap();
-    assert_eq!(v, json!(format!("{}/x", link.display())));
+    let v = call("abspath", &[V::string("x")], &FnEnv::default()).unwrap();
+    assert_eq!(v, V::string(&format!("{}/x", link.display())));
     // path.cwd too.
     let ctx = EvalContext::plan_only(HashMap::new());
     let cwd = eval_expression(&parse_expression_str("path.cwd").unwrap(), &ctx).unwrap();
     assert_eq!(cwd, json!(link.display().to_string()));
     std::env::set_var("PWD", "/nonexistent");
-    let v = call("abspath", &[json!("x")], &FnEnv::default()).unwrap();
-    assert!(!v.as_str().unwrap().contains("linked"), "{v}");
+    let v = call("abspath", &[V::string("x")], &FnEnv::default()).unwrap();
+    assert!(!text(&v).contains("linked"), "{v:?}");
+}
+
+/// A known string's text.
+fn text(v: &V) -> &str {
+    match v {
+        V::String(s) => s,
+        v => panic!("not a string: {v:?}"),
+    }
 }
 
 fn env(phase: Phase) -> FnEnv {
@@ -260,10 +284,28 @@ fn env(phase: Phase) -> FnEnv {
 }
 
 #[test]
+fn test_numbers_keep_their_precision_through_functions() {
+    // `pow` gives a 53-bit number; a function passing it on keeps those bits, so arithmetic on
+    // it rounds as OpenTofu's does (values from `tofu console`).
+    let ctx = EvalContext::plan_only(HashMap::new());
+    let eval = |src: &str| eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap();
+    let times3 = "4.2426406871192854364238655762164853513240814208984375";
+    let plus1 = "2.4142135623730951454746218587388284504413604736328125";
+    for (src, want) in [
+        ("tostring(element([pow(2, 0.5)], 0) * 3)", times3),
+        ("tostring(pow(2, 0.5) * 3)", times3),
+        ("tostring(coalesce(pow(2, 0.5)) + 1)", plus1),
+        ("tostring(max(pow(2, 0.5), 1) + 1)", plus1),
+    ] {
+        assert_eq!(eval(src), json!(want), "{src}");
+    }
+}
+
+#[test]
 fn test_plantimestamp_is_the_plan_start_in_both_phases() {
     for phase in [Phase::Plan, Phase::Apply] {
         let v = call("plantimestamp", &[], &env(phase)).unwrap();
-        assert_eq!(v, json!("2024-05-06T07:08:09Z"));
+        assert_eq!(v, V::string("2024-05-06T07:08:09Z"));
         // Constant within the run.
         assert_eq!(call("plantimestamp", &[], &env(phase)).unwrap(), v);
     }
@@ -272,26 +314,22 @@ fn test_plantimestamp_is_the_plan_start_in_both_phases() {
 #[test]
 fn test_impure_functions_are_unknown_during_plan_and_known_at_apply() {
     for name in ["timestamp", "uuid", "bcrypt"] {
-        let args: Vec<Value> = match name {
-            "bcrypt" => vec![json!("pw"), json!(4)],
+        let args = match name {
+            "bcrypt" => vec![V::string("pw"), V::Number(oxid::cty::Number::int(4))],
             _ => vec![],
         };
-        assert!(
-            is_unknown(&call(name, &args, &env(Phase::Plan)).unwrap()),
-            "{name}"
-        );
+        let v = call(name, &args, &env(Phase::Plan)).unwrap();
+        assert_eq!(v, V::unknown(oxid::cty::Type::String), "{name}");
         let v = call(name, &args, &env(Phase::Apply)).unwrap();
-        assert!(
-            v.as_str().is_some_and(|s| !s.is_empty()) && !is_unknown(&v),
-            "{name}"
-        );
+        assert!(!text(&v).is_empty(), "{name}");
     }
     let ts = call("timestamp", &[], &env(Phase::Apply)).unwrap();
     assert!(regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         .unwrap()
-        .is_match(ts.as_str().unwrap()));
-    let hash = call("bcrypt", &[json!("pw"), json!(4)], &env(Phase::Apply)).unwrap();
-    assert!(bcrypt::verify("pw", hash.as_str().unwrap()).unwrap());
+        .is_match(text(&ts)));
+    let args = [V::string("pw"), V::Number(oxid::cty::Number::int(4))];
+    let hash = call("bcrypt", &args, &env(Phase::Apply)).unwrap();
+    assert!(bcrypt::verify("pw", text(&hash)).unwrap());
 }
 
 /// A workspace loaded from `files` (name, content) in a new directory.
