@@ -1,14 +1,17 @@
 <p align="center">
   <h1 align="center">Oxid</h1>
   <p align="center">
-    <strong>An open-source engine for the Terraform language: run your existing Terraform configs, with state kept as versioned, per-resource rows in SQLite or PostgreSQL. Low overhead per command, against Terraform and OpenTofu alike.</strong>
+    <strong>Infrastructure as code, built for AI agents.</strong>
   </p>
   <p align="center">
-    <a href="https://oxid.sh/docs">Documentation</a> |
-    <a href="https://oxid.sh/docs/quickstart">Quick Start</a> |
-    <a href="https://oxid.sh/docs/blast-radius">Blast Radius</a> |
-    <a href="https://oxid.sh/docs/history">Resource History</a> |
-    <a href="https://oxid.sh/docs/logging">Observability</a>
+    An open-source engine in Rust that runs your Terraform-language configurations from one binary, with state in SQLite or PostgreSQL, one versioned row per resource.
+  </p>
+  <p align="center">
+    <a href="https://oxid.sh/docs/quickstart">Quick start</a> |
+    <a href="https://oxid.sh/for-agents">For agents</a> |
+    <a href="https://oxid.sh/terraform-state-database">State as a database</a> |
+    <a href="https://oxid.sh/security">Security</a> |
+    <a href="https://oxid.sh/docs">Docs</a>
   </p>
   <p align="center">
     <a href="https://github.com/ops0-ai/oxid/releases"><img src="https://img.shields.io/github/v/release/ops0-ai/oxid?style=flat-square&color=blue" alt="Release"></a>
@@ -19,11 +22,86 @@
 
 ---
 
-Oxid runs your existing Terraform and OpenTofu configurations with the same providers, without a Terraform or OpenTofu binary. Its state lives in SQLite or PostgreSQL as one versioned row per resource.
+Oxid is an open-source infrastructure-as-code engine for the agentic era: it runs Terraform and OpenTofu configurations with the same providers, from one binary, and keeps state in SQLite or PostgreSQL with a versioned row and a lock per resource, so AI agents and people can change infrastructure safely. It reads `.tf` files itself and talks to providers directly over gRPC, with no `terraform` or `tofu` binary underneath.
 
-- **State as a database.** Runs lock only the resources they change, stale plans are refused, every create, update and delete is journaled first so after a crash the next run lists what may exist but isn't in state, and you can query state with SQL.
-- **Low overhead.** Oxid starts each provider once per command and makes fewer provider calls per resource, so its own overhead per command is smaller than Terraform's and OpenTofu's. Against a real cloud, the cloud's API time dominates. See [Speed](#speed).
-- **Fails closed.** Provider downloads are signature-checked, secrets are masked, and anything Oxid can't evaluate stops the run with an error instead of a guess.
+- **Agent-ready CLI.** `--auto-approve`, JSON on standard output, exit codes to branch on, and `OXID_AGENT_ID` on every lock and run.
+- **State as a database.** SQLite locally or PostgreSQL for teams. One versioned row per resource, a lock per resource, a history of every change, and read-only SQL over all of it.
+- **Fails closed.** Anything Oxid can't evaluate stops the run with an error naming it. Secrets stay masked, provider downloads are signature-checked, and stale plans are refused.
+
+## Try it in 60 seconds
+
+No cloud account needed: this uses the `random` provider.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
+
+mkdir oxid-demo && cd oxid-demo
+cat > main.tf <<'EOF'
+resource "random_pet" "server" {
+  prefix = "web"
+}
+
+resource "random_password" "db" {
+  length = 20
+}
+EOF
+
+oxid init                     # download and verify the provider
+oxid apply --auto-approve     # create both resources
+oxid query "SELECT address, attributes_json->>'result' AS result FROM resources"
+oxid plan --detailed-exitcode # exit 0: nothing left to change
+```
+
+The query shows the password as `(sensitive value)`.
+
+## Use it on your project
+
+```bash
+cd your-terraform-project/
+oxid init      # download and verify providers, import existing Terraform state
+oxid plan      # preview changes (writes no resource state)
+oxid apply     # apply them
+```
+
+For a team, point Oxid at PostgreSQL: `export OXID_DATABASE_URL=postgres://...` ([details](docs/postgresql.md)).
+
+## Give it to your agent
+
+```bash
+export OXID_AGENT_ID=my-agent
+oxid plan --detailed-exitcode        # 0 no changes, 1 error, 2 changes
+oxid plan --json                     # Terraform's JSON plan format
+oxid apply --auto-approve -input=false -lock-timeout=5m
+oxid output --json
+oxid query --format json "SELECT address, resource_type FROM resources"
+oxid query --schema                  # the tables and columns a query can read
+oxid drift                           # exit 2 when real infrastructure drifted
+```
+
+- Standard output holds only the JSON; progress and errors go to standard error.
+- Each apply locks only the resources it changes, so agents on different resources run at the same time. A blocked run names the agent that holds the lock (`OXID_AGENT_ID` is self-reported, not authenticated).
+- An apply whose plan went stale is refused instead of writing over newer work, and the error gives the exact command to plan again.
+- `runs.agent_id` records which agent ran what, refused applies included (with why: `lock_held`, `plan_stale`, ...), and the next command reports a run that crashed and what it left unsaved.
+- For a human checkpoint: `oxid plan -out=tfplan`, review with `oxid show tfplan`, then `oxid apply tfplan` applies exactly that plan, or refuses if anything changed since.
+- `plan --json`, `show --json` and saved plan files contain secret values, as Terraform's do: keep them out of chat transcripts and commits.
+
+Exit codes, flags and an AGENTS.md snippet: [oxid.sh/for-agents](https://oxid.sh/for-agents).
+
+## State you can query
+
+```bash
+oxid query "SELECT resource_type, COUNT(*) FROM resources GROUP BY resource_type"
+oxid history aws_instance.api        # every change to one resource
+oxid blast-radius aws_vpc.main       # what depends on it
+```
+
+Every create, update and delete is journaled before the provider call, so after a crash the next run lists what may exist but is not in state and won't create it twice. [State, guardrails and crash safety](docs/state-and-safety.md).
+
+## Compatibility and limits
+
+Oxid reads `.tf`, `.tf.json`, `.tofu` and `.tofu.json` files, `.tfvars`, `-var`, `-var-file` and `TF_VAR_*`, and uses any provider from `registry.terraform.io` or `registry.opentofu.org` over plugin protocols 5 and 6. The built-in functions are checked against `tofu console` on 1,914 cases. `oxid init` imports existing Terraform state (the `default` workspace; others with `oxid import tfstate`); `oxid state export -out=terraform.tfstate` writes Oxid's state back out as a Terraform state file.
+
+Not supported yet, and Oxid stops with an error naming them: `module` blocks (coming in 0.7), `dynamic` blocks, template directives (`%{ if }`, `%{ for }`), provisioners, `moved`/`removed`/`import`/`check` blocks, override files and a few functions such as `templatefile`. Full list: [Language support](https://oxid.sh/docs/language-support). Run `oxid plan` on a configuration before relying on it.
 
 ## Install
 
@@ -31,68 +109,20 @@ Oxid runs your existing Terraform and OpenTofu configurations with the same prov
 curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
 ```
 
-macOS and Linux. Binaries and checksums are on the [releases page](https://github.com/ops0-ai/oxid/releases); to build from source you need Rust 1.93+ and `protoc`, then `cargo build --release`.
-
-## Quick start
-
-```bash
-cd your-terraform-project/
-oxid init       # download and verify providers, import existing Terraform state
-oxid plan       # preview changes
-oxid apply      # apply them
-oxid query "SELECT address, resource_type FROM resources"   # state is a database
-```
-
-For teams, point Oxid at PostgreSQL with `OXID_DATABASE_URL=postgres://...` ([details](docs/postgresql.md)). PostgreSQL users with sensitive outputs must set `OXID_STATE_ENCRYPTION_KEY` before their first 0.5 apply.
-
-## Speed
-
-Real AWS in eu-central-1: a VPC, subnets, route tables, security groups and rules, IAM roles and policies, S3 buckets, log groups and SSM parameters with real dependencies. Oxid 0.5.1 (with its schema cache cleared), OpenTofu 1.13.11 and Terraform 1.17.3, the same AWS provider binary, parallelism 5 for all, median seconds; every engine made the same AWS API calls, apart from 2 extra STS calls per destroy for Terraform and OpenTofu.
-
-| step | 60 resources (n=4): Oxid / OpenTofu / Terraform | 300 resources (n=3): Oxid / OpenTofu / Terraform |
-|---|---|---|
-| first apply | 27.4 / 26.9 / 28.1 (tie) | 68.1 / 70.1 / 72.0 (tie with OpenTofu) |
-| no-op plan | 7.8 / 7.9 / 8.1 (tie) | 22.0 / 22.8 / 22.1 (tie) |
-| plan, refresh off | **1.4** / 2.2 / 2.3 | **1.8** / 2.3 / 2.8 |
-| change 10% in place | **9.0** / 11.5 / 11.5 | **24.9** / 27.7 / 27.7 |
-| destroy (all refresh first) | **15.0** / 18.5 / 18.8 | **55.4** / 57.0 / 59.7 |
-
-Bold: the ranges don't overlap. Oxid saves a roughly fixed 0.5–4 s per command; where AWS's own time dominates (first apply, a plan that refreshes everything) the engines tie. The saving is engine-side, not the database: Oxid starts each provider once per command (Terraform and OpenTofu 3–5 times), and skips `UpgradeResourceState` when a schema version is unchanged and validation of resources that don't change, so it also runs fewer configuration checks than they do.
-
-Caveats: small samples (3–4 runs per cell, one laptop, one session; some gaps are about 0.5 s); init is not compared (not like-for-like); EC2 throttled subnet creation more often under Oxid (retried steps were kept, and the report shows the results without them too). Method, ranges, call counts and every caveat: [bench/results](bench/results/2026-12-14-aws-fair-small.md), [docs/benchmarks.md](docs/benchmarks.md).
-
-## Compatibility
-
-Oxid reads `.tf`, `.tf.json` and `.tofu` files, `.tfvars` and `TF_VAR_*`, and uses any provider from `registry.terraform.io` or `registry.opentofu.org` over plugin protocols 5 and 6.
-
-Not supported yet, and Oxid stops with an error naming them: modules, `dynamic` blocks, provisioners, `moved`/`import`/`removed`/`check` blocks, `replace_triggered_by`, template directives, splat expressions outside references and many built-in functions. Also missing: `-var`/`-var-file`, registry service discovery and private registry auth; integers past 64 bits are approximated. Run `oxid plan` on a configuration before relying on it.
-
-`oxid init` imports only Terraform's `default` workspace. For each other one, run `terraform workspace select <ws> && terraform state pull > <ws>.tfstate`, then `oxid workspace new <ws> && oxid import tfstate <ws>.tfstate`.
-
-## Using Oxid from an agent
-
-Oxid is built for runs nobody is watching. An agent can:
-
-- install it with `curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash`
-- apply without a prompt: `oxid apply --auto-approve`
-- read machine output: `oxid plan --json`, `oxid output --json`, `oxid query --format json "SELECT ..."` (stdout holds only the JSON; progress goes to stderr)
-- branch on exit codes: `oxid plan --detailed-exitcode` and `oxid drift` exit 0 for no changes or drift, 1 for an error, 2 when there are changes or drift; a declined apply prompt exits 1
-- name itself in lock messages and run history: set `OXID_AGENT_ID=<name>`, and a blocked run reports which agent holds the lock, while `runs.agent_id` records who ran what (refused applies included)
-- find its way around state: `oxid query --schema` lists the tables and columns
-- work alongside other agents on one state: runs lock only the resources they change, and an apply whose plan went stale is refused instead of overwriting newer work
+macOS and Linux (x86-64 and ARM64). The script checks the release's SHA-256. Binaries and checksums are on the [releases page](https://github.com/ops0-ai/oxid/releases). To build from source: Rust 1.93+ and `protoc`, then `cargo build --release`.
 
 ## Documentation
 
-- [oxid.sh/docs](https://oxid.sh/docs): full documentation
+- [oxid.sh/docs](https://oxid.sh/docs)
+- [Using Oxid from an agent](https://oxid.sh/for-agents)
+- [Commands and features](docs/commands.md)
 - [State, guardrails and crash safety](docs/state-and-safety.md)
-- [Commands and features](docs/commands.md), including locks, crash recovery and the errored-state file format
 - [PostgreSQL for teams](docs/postgresql.md)
-- [Benchmarks](docs/benchmarks.md) and [FAQ](docs/faq.md)
-- [CHANGELOG](CHANGELOG.md)
+- [FAQ](docs/faq.md) and [CHANGELOG](CHANGELOG.md)
 
 ## Contributing
 
-Run `oxid plan` against your projects and [open an issue](https://github.com/ops0-ai/oxid/issues) with what works and what doesn't. Pull requests are welcome; see [AGENTS.md](AGENTS.md) for the workflow and quality gates.
+Run `oxid plan` against your projects and [open an issue](https://github.com/ops0-ai/oxid/issues) with what works and what doesn't. Pull requests are welcome; see [AGENTS.md](AGENTS.md).
 
 ## License
 

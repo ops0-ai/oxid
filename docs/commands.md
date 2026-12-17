@@ -299,7 +299,7 @@ it is still at `expected_version`. The file is JSON:
 ```jsonc
 {
   "format_version": 1,
-  "oxid_version": "0.5.0",
+  "oxid_version": "0.6.0",
   "run_id": "…", "workspace": "default", "workspace_id": "…",
   "error": "the first state write that failed",
   "objects": [{
