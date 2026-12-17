@@ -500,6 +500,11 @@ impl StateWriter {
         if result.is_ok() && super::test_fault("kill-after-apply", address) {
             // SAFETY: signals this process.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            // Another thread may take the signal, and this one go on to save the outcome
+            // before it lands: wait for it here.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
         if let Err(e) = &result {
             // A failed replace-destroy keeps its row: the old object still exists and is in

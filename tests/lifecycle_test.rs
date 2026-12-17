@@ -599,7 +599,7 @@ resource "time_sleep" "t" {{ create_duration = "{duration}" }}
 }
 
 /// On the first interrupt providers are sent Stop (so they can cancel calls in flight), as
-/// Terraform does; a call in flight still answers and is saved (time_sleep ignores Stop).
+/// Terraform does; a call in flight still answers, and what it answers is saved.
 #[cfg(unix)]
 #[test]
 fn first_interrupt_sends_stop_to_providers() {
@@ -631,6 +631,25 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
         .map_while(Result::ok)
         .any(|l| l.contains("time_sleep.slow: Creating"));
     assert!(started, "apply never started time_sleep.slow");
+    // "Creating..." is printed before the operation starts, and an interrupt in between skips
+    // it: wait until its journal row, written just before the call to the provider, exists.
+    let db = dir.path().join(".oxid/oxid.db");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rusqlite::Connection::open(&db)
+        .and_then(|c| {
+            c.query_row("SELECT COUNT(*) FROM pending_ops", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
+        .unwrap_or(0)
+        == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the create never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // SAFETY: signals the oxid process this test started.
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     let rest: Vec<String> = lines.map_while(Result::ok).collect();
@@ -643,9 +662,16 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     );
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("sending Stop to the provider"), "{logged}");
-    // The time provider does not cancel on Stop: its create finishes and is saved.
+    // The call in flight answers, and its outcome is saved: the provider either finished the
+    // create (saved in state) or cancelled it on Stop (the time provider does once the call has
+    // reached it: "context canceled", saved as a failed create). Either way nothing is left
+    // journaled as unknown.
     let state = query(dir.path(), "SELECT address FROM resources");
-    assert_eq!(state.len(), 1, "{state:?}\n{rest:?}");
-    assert_eq!(state[0]["address"], "time_sleep.slow");
+    let shown = format!("{rest:?}");
+    match state.len() {
+        1 => assert_eq!(state[0]["address"], "time_sleep.slow"),
+        0 => assert!(shown.contains("context canceled"), "{state:?}\n{shown}"),
+        _ => panic!("{state:?}"),
+    }
     assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
 }
