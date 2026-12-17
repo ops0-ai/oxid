@@ -695,6 +695,124 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
 - **Data filters.** `starts_with("data.")` at `src/main.rs:1483`, `:1587` and
   `src/executor/engine.rs:393`, `:588`, `:3946` use the parsed address's mode.
 
+As built in T6 (where the design was unclear or wrong against the code, the safer reading):
+
+- **Interfaces.** In `src/executor/engine.rs`: `NodeScopes::new(root, &BuiltGraph::scopes)` makes
+  every module instance's scope again from the run's root scope (`get(module)`, `context(vars,
+  states, node)`); `config_tree(ws)` (every module with its path without keys) and
+  `module_config(ws, path)`; `state_graph(ws, rows, destroy)` (the graph from stored rows, for
+  destroy, `graph`, `drift`, `blast-radius`, `import resource`, `state export`'s marks) and
+  `plan_graph(ws, .., plan, scope)` (the graph from a plan's data values, for apply,
+  `store_outputs` and the `-target` warning); `target_selects(target, address)`;
+  `refuse_builtin_unsupported(ws)`. `PlannedChange::moved_object`, `ResourceAction::Forget`,
+  `PlanSummary::{forgets, plan_timestamp, files_read}`, `ApplySummary::forgotten`. In
+  `src/executor/eval.rs` (T4's file, small changes the scopes needed): `EvalScope::types` is an
+  `Arc` keyed by base address with the module path without keys (`module.a.aws_x.y`), so one map
+  types every module's states (`eval::type_key(address)`); `secrets`, `types`, `fn_env` and
+  `destroying` are inherited by `EvalScope::instance`; `key()`, `caller()`, `called_by(caller)`
+  and `refreshed(ctx)`; `check_conditions` and `EvalContext::with_self`. `FnEnv::reads`
+  (`functions.rs`) logs what the file functions read. `ProviderManager` reads a child's own
+  configuration, `module.a.provider["registry.terraform.io/hashicorp/aws"][.alias]`, as its own
+  instance (`split_instance`, `instance_module`), and gains `move_resource_state`
+  (`ProviderConnection::move_resource_state`, both protocols). `src/executor/builtin_provider.rs`
+  is the in-process provider; `ProviderSchema::from_v5` builds its schema.
+- **T5's hand-off.** (1) Plan builds with `Expansion::Data`; while expansions wait, it reads the
+  data sources they wait for (every instance of each, with what they read, which must be data
+  sources: one reading a managed resource leaves the expansion unknown and the plan fails with
+  its error) through the same planner, and builds again; the reads are reused, not read twice.
+  Apply builds from the plan's `Read` changes (whole data sources only), and so do
+  `store_outputs` and the `-target` warning; destroy and the commands above build from stored
+  rows. (2) No graph with waiting expansions is planned, searched for orphans or targeted: plan
+  fails first (`test_unexpanded_module_rows_are_not_orphans`). (3) Module instance scopes whose
+  key's `each.value` was not wholly known when the graph was built are made again per node with
+  the call's `for_each` evaluated in the caller (`EvalScope::refreshed`). (4) Child-configured
+  providers start in `initialize_providers` (configured in the module's scope; such a module has
+  one instance), and every module's resources start the root's implied defaults they resolve
+  to. (5) A destroy takes a sensitive module `for_each` (`EvalScope::destroying`). (6) The
+  `for_each` that `with_instance` evaluates again is cached per resource and scope (one plan or
+  apply): every instance waits for the same dependencies.
+- **`-target`** follows `tofu plan -target`, checked: a module step without a key selects every
+  instance of that call, also inside a resource address (`module.b.null_resource.r` selects
+  `module.b["k"].null_resource.r`); an instance key selects that instance.
+- **`moved`.** Statements are ordered so that one moving to another's `from` runs first (chains
+  collapse; a cycle is an error), then applied to the stored rows in memory, in every instance of
+  the declaring module; implied moves fill the gaps. Endpoints follow OpenTofu's
+  `MoveDestination`: unkeyed on both sides moves every instance with its key; a keyed side names
+  one instance (`module.gcr` to `module.gcr[0]` moves the instance without a key). Apply moves
+  every same-type row with one `move_resources` call; a cross-type move (only when `from` is in
+  state) is planned through the destination provider's MoveResourceState and applied as one
+  `commit_batch` (new row, old row deleted). The design's fake provider was not built: the
+  built-in provider's `null_resource` to `terraform_data` move (as OpenTofu's) and hashicorp/
+  random's refusal ("Unable to Move Resource State", its own diagnostic) are real both ways.
+  Destroy deletes rows where they are stored and ignores `moved` blocks (so `prevent_destroy` on
+  a `to` does not protect a row still at its `from` during a destroy).
+- **`removed`.** OpenTofu 1.11.5 checked: without `lifecycle` it forgets, with the warning "Missing
+  lifecycle from the removed block"; `Plan: ..., 2 to forget.` and `Apply complete! Resources:
+  ..., 2 forgotten.` only when something is forgotten. A forget calls no provider (its provider may
+  be gone, as in the Azure module), so the plan shows the stored object as stored. A module
+  `from` covers every instance of the call.
+- **Conditions** are checked again at apply only for resources with a change (unchanged ones
+  return before evaluation); errors are one line, `x: Resource precondition failed: <message>`,
+  where OpenTofu prints a diagnostic with the source range and values.
+- **`replace_triggered_by`** takes references only (`x.y`, `x.y[<index>]`, `x.y.attr...`, with
+  `count.index`/`each.key` in the index); a reference to a whole resource triggers on any
+  instance's create, update or replace, an attribute when its planned value differs from the prior
+  one or is unknown. Its references (and conditions') add graph edges (`resource_graph.rs`).
+- **`ignore_changes` paths** replace that part of the proposed value and, as OpenTofu's
+  `processIgnoreChanges`, of the configuration sent (`all` only of the proposed value): a
+  replacement keeps ignored parts. Marks under a path keep both the configuration's and the
+  stored ones (more marks, never fewer).
+- **`terraform_data`** follows `internal/builtin/providers/tf/resource_data.go`: create makes `id`
+  and `output` unknown (`output` null for a null `input`); a changed `triggers_replace` replaces
+  it; a changed `input` makes `output` unknown; apply sets `output` to `input` and a UUIDv4 `id`.
+  `resolve_provider_source` gives `terraform.io/builtin/terraform` for the local name
+  `terraform` (`resource_graph::default_source`); this resolves the contradiction between 4.4
+  and T5's test list: T6 owns it and tests it. Its dynamic values are stored as plain JSON (no
+  `{"value", "type"}` wrapper in a tfstate export, as OpenTofu writes them): T9.
+- **Orphans.** The refusal of root rows that look collapsed uses the oldest history row
+  (`get_resource_history`); a `-target` naming the row lets it be deleted. An orphan whose
+  provider was a removed child's own fails with OpenTofu's "Provider configuration not present".
+  The possible-move warning names `oxid state mv <old> <new>`.
+- **Saved plans.** `config_digest` also hashes every module directory's configuration files (by
+  path) and `.terraform/modules/modules.json`. `files_read` holds what `file`, `filebase64`,
+  `file*sha*`, `filemd5` and `templatefile` read during the plan (path, SHA-256); apply refuses
+  before changing anything if one changed (`plan_stale`). `fileexists` and `fileset` results are
+  not recorded. `FnEnv` now has the phase and plan timestamp in every plan, apply, destroy and
+  `store_outputs` context (on the root scope, inherited), so `timestamp()`, `uuid()`, `bcrypt()`
+  and `plantimestamp()` evaluate (a CHANGELOG entry).
+- **Plan JSON.** `configuration.root_module.module_calls` as `tofu show -json` writes it:
+  `source`, `version_constraint`, `expressions`, `count_expression`/`for_each_expression`,
+  `depends_on`, and `module` (resources, child variables as `{"default"}` or `{"required":
+  true}`, nested calls); a resource in a child takes its caller's `provider_config_key` for the
+  same provider, else `module.a:null`, added to `provider_config` with `module_address`, as
+  OpenTofu keys them. Reference collectors walk directives and `dynamic` contents. Root
+  `outputs` and the reference lists' extra whole-object entries (`null_resource.a.id` and
+  `null_resource.a`) are T7's.
+- **`configured_providers`** (init, `providers`) collects every module's providers, by registry
+  address, joining each module's version constraints; init installs a provider only a child uses.
+- **Also changed:** `drift` lists the instances the graph expands (state rows for waiting
+  expansions) in every module; a `for_each` over a resource with no instances has none (the old
+  code reported the whole resource as new, a test expected that). `state list` shows a child's
+  own provider by its type. `validate` accepts `terraform_data` and refuses
+  `terraform_remote_state` (and any other built-in type), as plan does.
+- **Compared with OpenTofu 1.11.5** (`tofu apply`, `tofu plan`, `tofu state list`, `tofu show
+  -json` on the same configurations, recorded in `tests/modules_engine_test.rs`): state
+  addresses of nested `count`/`for_each` modules and of a module `for_each` over a data source;
+  re-plans with no changes; `-target` selections; orphans of a removed instance; `moved` plans
+  (`has moved to`) and conflicts; cross-type moves; `removed` plans, counts and warnings;
+  condition messages; `replace_triggered_by` replacements; `terraform_data` plans and state;
+  `ignore_changes` paths; postconditions failing at apply; `module_calls` and `provider_config`.
+  Not compared (the session's hook refuses destroy commands): `tofu destroy` against `oxid
+  destroy`; oxid's destroys run in the tests only.
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at 64a7ba6 and of T6, destroy
+  left out by the session's policy): see the table below.
+- **Left for T7:** the human plan of a module resource (`resource "module" "a.null_resource.x"`
+  instead of `resource "null_resource" "x"`), OpenTofu's `(because module.b["k2"] is not in
+  configuration)` and `will be replaced due to changes in replace_triggered_by` lines, a
+  forgotten object's attributes; plan JSON's module addresses, root outputs and reference
+  lists. **For T9:** dynamic attributes (`terraform_data`'s) in msgpack and tfstate. **For T10:**
+  the loader refusal and the test switch; `tests/e2e/08-modules`; `modules_compat.sh`.
+
 ### 4.5 Plan output (T7)
 
 - Human plan: `# module.vpc.aws_vpc.this[0] will be created` and the
@@ -1084,8 +1202,9 @@ into the other.
   argument expansion; `issensitive`; `FnEnv` reaches the functions.
 - **T5:** expansion of nested `count`/`for_each` modules; data `count`/`for_each`; an expansion
   that waits for a data source; edges through inputs and outputs; `depends_on` both ways; provider
-  resolution (default, passed alias, child block, missing alias); `terraform_data` resolves to the
-  built-in provider; a module whose subtree has a `provider` block refuses `count`; a 53-call
+  resolution (default, passed alias, child block, missing alias); (`terraform_data` resolving to
+  the built-in provider is T6's, per 4.4); a module whose subtree has a `provider` block refuses
+  `count`; a 53-call
   fixture shaped like security-group builds in a bounded time; the old entry points still give
   today's graphs.
 - **T6:** with null, random, local and time providers: plan, apply, re-plan with no changes,
