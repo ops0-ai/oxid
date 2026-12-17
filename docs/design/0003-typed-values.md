@@ -681,13 +681,16 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
     marks of the configuration it applies, known then (with the plan's, never fewer), and
     `store_outputs` refuses an undeclared output whose value carries a mark again at apply;
   - `nonsensitive` of a value `ignore_changes` keeps from a row saved before this step, whose
-    inner marks were folded into the whole attribute's: its parts are marked in the value
-    (`kept_parts`, not saved), as `Marks` kept them.
+    inner marks were folded into the whole attribute's: its parts are marked (`kept_parts`),
+    as `Marks` kept them, and saved so, since `store_outputs` and later commands read the row
+    (the first cold review found the output leak when they were not saved).
 - The switch: `for_each` is refused from its value's own mark (`refuse_sensitive_for_each` in
   `resource_graph.rs`, first, before any other check; not for destroy; drift uses it too), so
   `nonsensitive(toset(var.l))` is taken. A `for_each` over a resource attribute is refused as
   not known until apply, as before, where `Marks` (with the schemas) named it sensitive first.
-  Outputs are refused from `has_marks()` of their value at plan and again at apply. Errors:
+  Outputs are refused from `has_marks()` of their value at plan and again at apply, where
+  every output is evaluated before any is shown or stored, and a data source read at apply
+  takes the marks of its configuration evaluated again. Errors:
   `eval_expr` counts, per thread, the values holding a mark that evaluation reads (each
   result, and each value a reference walks through), and hides an error whose node read one
   below it, or that fails inside `sensitive(...)`; a counter, not a walk of the expression,
@@ -699,7 +702,8 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   of each configuration before it is sent and of each state that is typed (`note_marked`).
   A data source read at apply is, until then, an unknown object marked as its configuration
   marks it. `state export` evaluates each instance's configuration against the stored rows
-  (`configured_marks_of`) and refuses when one fails. `marks.rs` is deleted; the path helpers
+  (`configured_marks_of`, leaving out what an attribute `ignore_changes` keeps takes from the
+  row) and refuses when one fails. `marks.rs` is deleted; the path helpers
   are `cty::path`.
 - Not done: the schema's marks are still whole top-level attributes, so an output reading a
   block's plain part (`attached_disk[0].source`) must still be declared sensitive (section 13);

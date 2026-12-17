@@ -1312,8 +1312,6 @@ impl ResourceEngine {
                             schema.as_deref(),
                             plan_result.planned_state.as_ref().or(prior_state.as_ref()),
                         );
-                        // What dependents read: with the parts of a kept value (`kept_parts`).
-                        let read_marks = [marks.clone(), kept_parts(kept, ignore)].concat();
 
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
@@ -1354,7 +1352,7 @@ impl ResourceEngine {
                                         )
                                         .await?;
                                 }
-                                let typed = eval_ctx.scope.state_value(address, prior, &read_marks);
+                                let typed = eval_ctx.scope.state_value(address, prior, &marks);
                                 resource_states.insert(address.clone(), typed);
                                 return Ok(Some(prior.clone()));
                             }
@@ -1554,7 +1552,7 @@ impl ResourceEngine {
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
                             // Insert into shared resource states for dependent resources
-                            let typed = eval_ctx.scope.state_value(address, new_state, &read_marks);
+                            let typed = eval_ctx.scope.state_value(address, new_state, &marks);
                             resource_states.insert(address.clone(), typed.clone());
                             // Its marked values mask provider text and log lines.
                             super::eval::note_marked(&typed);
@@ -1685,6 +1683,7 @@ impl ResourceEngine {
                             .with_context(|| format!("{}: reading data source failed", address))?;
                         // Store data source state for dependent resources
                         let typed = eval_ctx.scope.state_value(address, &state, &marks);
+                        super::eval::note_marked(&typed);
                         resource_states.insert(address.clone(), typed);
                         Ok(Some(state))
                     }
@@ -2695,8 +2694,7 @@ impl NodePlanner {
                 // Dependents planned later see this resource's planned values
                 if !self.destroy {
                     if let Some(ref planned) = plan_result.planned_state {
-                        let marks = [own_marks.clone(), kept_parts(kept, ignore)].concat();
-                        let typed = self.scope.state_value(address, planned, &marks);
+                        let typed = self.scope.state_value(address, planned, &own_marks);
                         resource_states.insert(address.clone(), typed.clone());
                         // Its marked values mask provider text and log lines.
                         super::eval::note_marked(&typed);
@@ -3422,15 +3420,17 @@ fn own_marks(
             .collect(),
         None => configured.to_vec(),
     };
+    out.extend(kept_parts(kept, ignore));
     out.sort();
     out.dedup();
     out
 }
 
-/// Marks for the value only (not saved): every part inside an attribute `ignore_changes` keeps
-/// from `kept` whose stored mark is the whole attribute. Rows saved before this version folded
-/// the marks inside a marked value into the whole one (`sensitive(["p", var.pw])` saved as
-/// `input` alone), so its parts stay marked under `nonsensitive`, as `Marks` kept them.
+/// Every part inside an attribute `ignore_changes` keeps from `kept` whose stored mark is the
+/// whole attribute. Rows saved before this version folded the marks inside a marked value into
+/// the whole one (`sensitive(["p", var.pw])` saved as `input` alone), so its parts stay marked
+/// under `nonsensitive`, as `Marks` kept them, and are saved so (the row then holds them for
+/// every reader, `store_outputs` included).
 fn kept_parts(kept: Option<&StoredInstance>, ignore: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let Some(prior) = kept else {
@@ -3805,8 +3805,16 @@ pub fn configured_marks_of(
             .with_index(index.as_ref());
         let value = attributes_to_value(&config.attributes, &ctx)
             .with_context(|| format!("{address}: invalid configuration"))?;
+        // Under an attribute `ignore_changes` keeps, the stored object's value and marks stay
+        // (the export adds the stored marks), not the configuration's.
+        let ignore = &config.lifecycle.ignore_changes;
+        let kept = |m: &String| {
+            let top = crate::cty::path::path_steps(m).0;
+            states.contains_key(address) && ignore.iter().any(|i| i == "all" || i == top)
+        };
         let mut marks: Vec<String> = (value.marked_paths().iter())
             .filter_map(|(p, _)| p.to_mark_text())
+            .filter(|m| !kept(m))
             .collect();
         marks.sort();
         out.insert(address.clone(), marks);

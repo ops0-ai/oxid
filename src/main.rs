@@ -2413,13 +2413,8 @@ async fn store_outputs(
         return Ok(());
     }
 
-    println!();
-    println!("{}:", "Outputs".bold());
-    println!();
-    let name_width = outputs.iter().map(|o| o.name.len()).max().unwrap_or(10);
-
-    // Every output is attempted; failures to store are reported together.
-    let mut unstored = Vec::new();
+    // Every output is evaluated (and refused) before any is shown or stored.
+    let mut values = Vec::new();
     for output in outputs {
         // Preconditions first, as in OpenTofu: they guard the value.
         executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
@@ -2436,6 +2431,16 @@ async fn store_outputs(
                 output.name
             );
         }
+        values.push((output, value));
+    }
+
+    println!();
+    println!("{}:", "Outputs".bold());
+    println!();
+    let name_width = values.iter().map(|(o, _)| o.name.len()).max().unwrap_or(10);
+    // Every output is attempted; failures to store are reported together.
+    let mut unstored = Vec::new();
+    for (output, value) in values {
         // As the plan decided: declared sensitive, or stored sensitive (it stays so, masked and
         // encrypted). An undeclared reference to a secret was refused above.
         let planned = plan.outputs.iter().find(|p| p.name == output.name);

@@ -6320,3 +6320,60 @@ resource "local_file" "f" {
     let log = std::fs::read_to_string(dir.path().join("oxid.log")).unwrap_or_default();
     assert!(!log.contains("DERIVEDSECRETXYZ"), "{log}");
 }
+
+/// A value `ignore_changes` keeps from a row saved before step 5 of design 0003, whose inner
+/// marks were folded into the whole attribute's (`["triggers"]`), keeps its parts marked under
+/// `nonsensitive`, also for an output known only at apply, and the row is saved with them.
+#[test]
+fn kept_values_of_older_rows_keep_their_parts_marked() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null   = { source = "hashicorp/null", version = "3.2.4" }
+    random = { source = "hashicorp/random", version = "3.7.2" }
+  }
+}
+variable "pw" {
+  sensitive = true
+  default   = "zebrapassXYZ"
+}
+"#;
+    let dir = project(&format!(
+        "{BASE}resource \"null_resource\" \"n\" {{\n  \
+         triggers = sensitive({{ p = \"plain\", s = var.pw }})\n  \
+         lifecycle {{ ignore_changes = [triggers] }}\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    // As an earlier version saved it.
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET sensitive_attrs = '[\"triggers\"]' WHERE address = 'null_resource.n'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{BASE}resource \"null_resource\" \"n\" {{\n  triggers = {{ p = \"q\" }}\n  \
+             lifecycle {{ ignore_changes = [triggers] }}\n}}\n\
+             resource \"random_pet\" \"u\" {{}}\n\
+             output \"o\" {{\n  value = tostring(random_pet.u.id == \"\" ? \"\" : \
+             nonsensitive(null_resource.n.triggers)[\"s\"])\n}}\n"
+        ),
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["apply", "--auto-approve"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("Output refers to sensitive values"), "{t}");
+    assert!(!t.contains("zebrapassXYZ"), "{t}");
+    let outputs = text(&oxid(dir.path(), &["output"]));
+    assert!(!outputs.contains("zebrapassXYZ"), "{outputs}");
+    assert!(
+        saved_marks(dir.path(), "null_resource.n").contains(&r#"triggers["s"]"#.to_string()),
+        "{:?}",
+        saved_marks(dir.path(), "null_resource.n")
+    );
+}
