@@ -197,3 +197,42 @@ fn test_failing_output_has_no_apply_summary() {
     assert!(out.contains("output \"o\""), "{out}");
     assert!(!out.contains("Apply complete!"), "{out}");
 }
+
+/// The `Changes to Outputs` section of a plan, up to its blank line.
+fn output_changes(plan: &str) -> String {
+    let start = plan.find("Changes to Outputs:").unwrap();
+    let end = plan[start..].find("\n\n").map_or(plan.len(), |e| e + start);
+    ids(&plan[start..end])
+}
+
+/// `tests/fixtures/modules/plan/refs`, a fresh plan: `configuration` with every form of
+/// reference OpenTofu lists (`references`), constants and function calls, data source
+/// `depends_on`, variable types (`any` without one), root providers named only by
+/// `required_providers` and inherited by a module, null and `jsonencode({})` outputs, against
+/// `tofu show -json` and `tofu plan`.
+#[test]
+fn test_configuration_references_match_tofu() {
+    let fixture = Path::new(FIXTURE).join("refs");
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(&fixture, dir.path());
+    for f in ["tofu-plan.txt", "tofu-plan.json"] {
+        std::fs::remove_file(dir.path().join(f)).unwrap();
+    }
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan", "-out", "p"]));
+    let expected = std::fs::read_to_string(fixture.join("tofu-plan.txt")).unwrap();
+    assert_same("the plan", &actions(&expected), &actions(&plan));
+    assert_same(
+        "the output changes",
+        &output_changes(&expected),
+        &output_changes(&plan),
+    );
+    let json = ok(oxid(dir.path(), &["show", "--json", "p"]));
+    let expected = std::fs::read_to_string(fixture.join("tofu-plan.json")).unwrap();
+    let pretty = |v: serde_json::Value| serde_json::to_string_pretty(&v).unwrap();
+    assert_same(
+        "the plan JSON",
+        &pretty(comparable(&expected)),
+        &pretty(comparable(&json)),
+    );
+}

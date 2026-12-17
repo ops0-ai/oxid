@@ -4457,11 +4457,23 @@ fn build_plan_configuration(
         variables.insert(var.name.clone(), serde_json::Value::Object(var_obj));
     }
 
-    // Children take the root's default configurations, declared or implied.
-    let defaults: HashMap<String, String> = (workspace.providers.iter())
-        .filter(|p| p.alias.is_none())
-        .map(|p| (provider_fqn(&p.source), p.name.clone()))
-        .collect();
+    // Every provider the root names (`required_providers`, `provider` blocks, aliased too) has
+    // a default configuration there, keyed by its type, which children take, as OpenTofu
+    // writes them.
+    let mut defaults: HashMap<String, String> = HashMap::new();
+    let required = (workspace.terraform_settings.iter())
+        .flat_map(|t| t.required_providers.values().map(|r| r.source.clone()));
+    for source in required.chain(workspace.providers.iter().map(|p| p.source.clone())) {
+        let fqn = provider_fqn(&source);
+        let name = fqn.rsplit('/').next().unwrap_or(&fqn).to_string();
+        provider_config
+            .entry(name.clone())
+            .or_insert_with(|| serde_json::json!({ "name": name, "full_name": fqn }));
+        defaults.entry(fqn).or_insert(name);
+    }
+    for p in workspace.providers.iter().filter(|p| p.alias.is_none()) {
+        defaults.insert(provider_fqn(&p.source), p.name.clone());
+    }
     let mut root = module_configuration(workspace, "", &defaults, &mut provider_config);
     if !variables.is_empty() {
         root.insert("variables".into(), serde_json::Value::Object(variables));
@@ -4545,7 +4557,7 @@ fn module_configuration(
             "for_each_expression",
             resource.for_each.as_ref(),
         );
-        if !data && !resource.depends_on.is_empty() {
+        if !resource.depends_on.is_empty() {
             entry["depends_on"] = serde_json::json!(resource.depends_on);
         }
         resources.push(entry);
@@ -4638,7 +4650,8 @@ fn module_configuration(
 fn variable_type_json(var: &VariableConfig) -> Option<serde_json::Value> {
     let ty = var.var_type.as_ref()?;
     let constraint = crate::cty::typeexpr::parse(ty, &super::eval::optional_default).ok()?;
-    Some(constraint.ty.to_json())
+    // `any` is written as no type.
+    (constraint.ty != crate::cty::types::Type::Dynamic).then(|| constraint.ty.to_json())
 }
 
 /// Sets `entry[field]` to `expr` as [`expr_to_config_json`] writes it, unless that is `{}`

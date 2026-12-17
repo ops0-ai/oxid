@@ -2425,12 +2425,23 @@ async fn store_outputs(
     // The apply's summary, printed once every output evaluated, before they are shown
     summary: Option<&dyn std::fmt::Display>,
 ) -> Result<()> {
-    let print_summary = || {
-        if let Some(s) = summary {
-            println!();
-            println!("{s}");
+    /// Prints the apply's summary when dropped, unless taken first: an error storing outputs
+    /// does not hide what was applied, an output that fails to evaluate does (as OpenTofu).
+    struct Summary<'a>(Option<&'a dyn std::fmt::Display>);
+    impl Summary<'_> {
+        fn print(&mut self) {
+            if let Some(s) = self.0.take() {
+                println!();
+                println!("{s}");
+            }
         }
-    };
+    }
+    impl Drop for Summary<'_> {
+        fn drop(&mut self) {
+            self.print();
+        }
+    }
+    let mut summary = Summary(summary);
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
@@ -2540,11 +2551,12 @@ async fn store_outputs(
         .filter(|o| plan.outputs.iter().any(|p| p.name == o.name))
         .collect();
     if outputs.is_empty() {
-        print_summary();
         return Ok(());
     }
 
     // Every output is evaluated (and refused) before any is shown or stored.
+    // From here an error is an output's own: the summary is not printed.
+    let pending = summary.0.take();
     let mut values = Vec::new();
     for output in outputs {
         // Preconditions first, as in OpenTofu: they guard the value.
@@ -2565,7 +2577,7 @@ async fn store_outputs(
         values.push((output, value));
     }
 
-    print_summary();
+    Summary(pending).print();
     println!();
     println!("{}:", "Outputs".bold());
     println!();

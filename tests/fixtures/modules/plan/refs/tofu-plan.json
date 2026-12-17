@@ -1,0 +1,1697 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.11.5",
+  "variables": {
+    "anyv": {
+      "value": 1
+    },
+    "l": {
+      "value": [
+        1,
+        2
+      ]
+    },
+    "m": {
+      "value": {
+        "a": {
+          "b": 1
+        }
+      }
+    },
+    "v": {
+      "value": "a"
+    }
+  },
+  "planned_values": {
+    "outputs": {
+      "r01": {
+        "sensitive": false,
+        "type": "string",
+        "value": "a"
+      },
+      "r02": {
+        "sensitive": false,
+        "type": "number",
+        "value": 1
+      },
+      "r03": {
+        "sensitive": false,
+        "type": "number",
+        "value": 1
+      },
+      "r04": {
+        "sensitive": false,
+        "type": "string",
+        "value": "x"
+      },
+      "r05": {
+        "sensitive": false
+      },
+      "r06": {
+        "sensitive": false
+      },
+      "r07": {
+        "sensitive": false
+      },
+      "r08": {
+        "sensitive": false
+      },
+      "r09": {
+        "sensitive": false
+      },
+      "r10": {
+        "sensitive": false
+      },
+      "r11": {
+        "sensitive": false,
+        "type": [
+          "map",
+          "string"
+        ],
+        "value": {
+          "a": "b"
+        }
+      },
+      "r12": {
+        "sensitive": false,
+        "type": "string",
+        "value": "b"
+      },
+      "r13": {
+        "sensitive": false,
+        "type": "number",
+        "value": 1
+      },
+      "r14": {
+        "sensitive": false,
+        "type": [
+          "object",
+          {
+            "o": "number"
+          }
+        ],
+        "value": {
+          "o": 1
+        }
+      },
+      "r15": {
+        "sensitive": false,
+        "type": "number",
+        "value": 1
+      },
+      "r16": {
+        "sensitive": false,
+        "type": [
+          "object",
+          {
+            "o": "number"
+          }
+        ],
+        "value": {
+          "o": 1
+        }
+      },
+      "r17": {
+        "sensitive": false,
+        "type": "string",
+        "value": "k"
+      },
+      "r18": {
+        "sensitive": false,
+        "type": [
+          "tuple",
+          [
+            "number",
+            "number"
+          ]
+        ],
+        "value": [
+          1,
+          1
+        ]
+      },
+      "r19": {
+        "sensitive": false,
+        "type": "string",
+        "value": "a-x-a"
+      },
+      "r20": {
+        "sensitive": false
+      },
+      "r21": {
+        "sensitive": false,
+        "type": "string",
+        "value": "."
+      },
+      "r22": {
+        "sensitive": false,
+        "type": "string",
+        "value": "default"
+      },
+      "r23": {
+        "sensitive": false,
+        "type": [
+          "tuple",
+          []
+        ],
+        "value": []
+      },
+      "r25": {
+        "sensitive": false,
+        "type": [
+          "object",
+          {
+            "k": "string",
+            "x": "number"
+          }
+        ],
+        "value": {
+          "k": "a",
+          "x": 1
+        }
+      },
+      "r26": {
+        "sensitive": false,
+        "type": [
+          "tuple",
+          [
+            "string",
+            "number"
+          ]
+        ],
+        "value": [
+          "a",
+          1
+        ]
+      },
+      "r27": {
+        "sensitive": false,
+        "type": [
+          "object",
+          {
+            "a": "number"
+          }
+        ],
+        "value": {
+          "a": 1
+        }
+      },
+      "r28": {
+        "sensitive": false
+      },
+      "r29": {
+        "sensitive": false,
+        "type": "string",
+        "value": "lit"
+      },
+      "r30": {
+        "sensitive": false,
+        "type": "number",
+        "value": 3
+      },
+      "r31": {
+        "sensitive": false,
+        "type": "dynamic",
+        "value": null
+      },
+      "r32": {
+        "sensitive": false,
+        "type": [
+          "list",
+          "string"
+        ],
+        "value": [
+          "a"
+        ]
+      },
+      "r33": {
+        "sensitive": false,
+        "type": "string",
+        "value": "y"
+      },
+      "r36": {
+        "sensitive": false,
+        "type": "string",
+        "value": "heredoc a\n"
+      },
+      "r37": {
+        "sensitive": false,
+        "type": "string",
+        "value": "{}"
+      },
+      "r38": {
+        "sensitive": false,
+        "type": "string",
+        "value": "[]"
+      }
+    },
+    "root_module": {
+      "resources": [
+        {
+          "address": "data.local_file.lf",
+          "mode": "data",
+          "type": "local_file",
+          "name": "lf",
+          "provider_name": "registry.opentofu.org/hashicorp/local",
+          "schema_version": 0,
+          "values": {
+            "filename": "./main.tf"
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "null_resource.c[0]",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "c",
+          "index": 0,
+          "provider_name": "registry.opentofu.org/hashicorp/null",
+          "schema_version": 0,
+          "values": {
+            "triggers": null
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "null_resource.c[1]",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "c",
+          "index": 1,
+          "provider_name": "registry.opentofu.org/hashicorp/null",
+          "schema_version": 0,
+          "values": {
+            "triggers": null
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "null_resource.f[\"k\"]",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "f",
+          "index": "k",
+          "provider_name": "registry.opentofu.org/hashicorp/null",
+          "schema_version": 0,
+          "values": {
+            "triggers": null
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "null_resource.x",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "x",
+          "provider_name": "registry.opentofu.org/hashicorp/null",
+          "schema_version": 0,
+          "values": {
+            "triggers": null
+          },
+          "sensitive_values": {}
+        }
+      ],
+      "child_modules": [
+        {
+          "resources": [
+            {
+              "address": "module.c.null_resource.n",
+              "mode": "managed",
+              "type": "null_resource",
+              "name": "n",
+              "provider_name": "registry.opentofu.org/hashicorp/null",
+              "schema_version": 0,
+              "values": {
+                "triggers": null
+              },
+              "sensitive_values": {}
+            }
+          ],
+          "address": "module.c"
+        },
+        {
+          "resources": [
+            {
+              "address": "module.cc[0].null_resource.n",
+              "mode": "managed",
+              "type": "null_resource",
+              "name": "n",
+              "provider_name": "registry.opentofu.org/hashicorp/null",
+              "schema_version": 0,
+              "values": {
+                "triggers": null
+              },
+              "sensitive_values": {}
+            }
+          ],
+          "address": "module.cc[0]"
+        },
+        {
+          "resources": [
+            {
+              "address": "module.cc[1].null_resource.n",
+              "mode": "managed",
+              "type": "null_resource",
+              "name": "n",
+              "provider_name": "registry.opentofu.org/hashicorp/null",
+              "schema_version": 0,
+              "values": {
+                "triggers": null
+              },
+              "sensitive_values": {}
+            }
+          ],
+          "address": "module.cc[1]"
+        },
+        {
+          "resources": [
+            {
+              "address": "module.fe[\"k\"].null_resource.n",
+              "mode": "managed",
+              "type": "null_resource",
+              "name": "n",
+              "provider_name": "registry.opentofu.org/hashicorp/null",
+              "schema_version": 0,
+              "values": {
+                "triggers": null
+              },
+              "sensitive_values": {}
+            }
+          ],
+          "address": "module.fe[\"k\"]"
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "data.local_file.lf",
+      "mode": "data",
+      "type": "local_file",
+      "name": "lf",
+      "provider_name": "registry.opentofu.org/hashicorp/local",
+      "change": {
+        "actions": [
+          "read"
+        ],
+        "before": null,
+        "after": {
+          "filename": "./main.tf"
+        },
+        "after_unknown": {
+          "content": true,
+          "content_base64": true,
+          "content_base64sha256": true,
+          "content_base64sha512": true,
+          "content_md5": true,
+          "content_sha1": true,
+          "content_sha256": true,
+          "content_sha512": true,
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      },
+      "action_reason": "read_because_dependency_pending"
+    },
+    {
+      "address": "null_resource.c[0]",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "c",
+      "index": 0,
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "null_resource.c[1]",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "c",
+      "index": 1,
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "null_resource.f[\"k\"]",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "f",
+      "index": "k",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "null_resource.x",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "x",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.c.null_resource.n",
+      "module_address": "module.c",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "n",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.cc[0].null_resource.n",
+      "module_address": "module.cc[0]",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "n",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.cc[1].null_resource.n",
+      "module_address": "module.cc[1]",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "n",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "module.fe[\"k\"].null_resource.n",
+      "module_address": "module.fe[\"k\"]",
+      "mode": "managed",
+      "type": "null_resource",
+      "name": "n",
+      "provider_name": "registry.opentofu.org/hashicorp/null",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "triggers": null
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    }
+  ],
+  "output_changes": {
+    "r01": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "a",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r02": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": 1,
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r03": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": 1,
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r04": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "x",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r05": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after_unknown": true,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r06": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "triggers": null
+      },
+      "after_unknown": {
+        "id": true
+      },
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r07": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after_unknown": true,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r08": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "triggers": null
+      },
+      "after_unknown": {
+        "id": true
+      },
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r09": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": [
+        null,
+        null
+      ],
+      "after_unknown": [
+        true,
+        true
+      ],
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r10": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after_unknown": true,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r11": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "a": "b"
+      },
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r12": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "b",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r13": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": 1,
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r14": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "o": 1
+      },
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r15": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": 1,
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r16": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "o": 1
+      },
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r17": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "k",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r18": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": [
+        1,
+        1
+      ],
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r19": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "a-x-a",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r20": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after_unknown": true,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r21": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": ".",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r22": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "default",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r23": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": [],
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r25": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "k": "a",
+        "x": 1
+      },
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r26": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": [
+        "a",
+        1
+      ],
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r27": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": {
+        "a": 1
+      },
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r28": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after_unknown": true,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r29": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "lit",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r30": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": 3,
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r31": {
+      "actions": [
+        "no-op"
+      ],
+      "before": null,
+      "after": null,
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r32": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": [
+        "a"
+      ],
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r33": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "y",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r36": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "heredoc a\n",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r37": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "{}",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    },
+    "r38": {
+      "actions": [
+        "create"
+      ],
+      "before": null,
+      "after": "[]",
+      "after_unknown": false,
+      "before_sensitive": false,
+      "after_sensitive": false
+    }
+  },
+  "prior_state": {
+    "format_version": "1.0",
+    "terraform_version": "1.11.5",
+    "values": {
+      "outputs": {
+        "r01": {
+          "sensitive": false,
+          "value": "a",
+          "type": "string"
+        },
+        "r02": {
+          "sensitive": false,
+          "value": 1,
+          "type": "number"
+        },
+        "r03": {
+          "sensitive": false,
+          "value": 1,
+          "type": "number"
+        },
+        "r04": {
+          "sensitive": false,
+          "value": "x",
+          "type": "string"
+        },
+        "r11": {
+          "sensitive": false,
+          "value": {
+            "a": "b"
+          },
+          "type": [
+            "map",
+            "string"
+          ]
+        },
+        "r12": {
+          "sensitive": false,
+          "value": "b",
+          "type": "string"
+        },
+        "r13": {
+          "sensitive": false,
+          "value": 1,
+          "type": "number"
+        },
+        "r14": {
+          "sensitive": false,
+          "value": {
+            "o": 1
+          },
+          "type": [
+            "object",
+            {
+              "o": "number"
+            }
+          ]
+        },
+        "r15": {
+          "sensitive": false,
+          "value": 1,
+          "type": "number"
+        },
+        "r16": {
+          "sensitive": false,
+          "value": {
+            "o": 1
+          },
+          "type": [
+            "object",
+            {
+              "o": "number"
+            }
+          ]
+        },
+        "r17": {
+          "sensitive": false,
+          "value": "k",
+          "type": "string"
+        },
+        "r18": {
+          "sensitive": false,
+          "value": [
+            1,
+            1
+          ],
+          "type": [
+            "tuple",
+            [
+              "number",
+              "number"
+            ]
+          ]
+        },
+        "r19": {
+          "sensitive": false,
+          "value": "a-x-a",
+          "type": "string"
+        },
+        "r21": {
+          "sensitive": false,
+          "value": ".",
+          "type": "string"
+        },
+        "r22": {
+          "sensitive": false,
+          "value": "default",
+          "type": "string"
+        },
+        "r23": {
+          "sensitive": false,
+          "value": [],
+          "type": [
+            "tuple",
+            []
+          ]
+        },
+        "r25": {
+          "sensitive": false,
+          "value": {
+            "k": "a",
+            "x": 1
+          },
+          "type": [
+            "object",
+            {
+              "k": "string",
+              "x": "number"
+            }
+          ]
+        },
+        "r26": {
+          "sensitive": false,
+          "value": [
+            "a",
+            1
+          ],
+          "type": [
+            "tuple",
+            [
+              "string",
+              "number"
+            ]
+          ]
+        },
+        "r27": {
+          "sensitive": false,
+          "value": {
+            "a": 1
+          },
+          "type": [
+            "object",
+            {
+              "a": "number"
+            }
+          ]
+        },
+        "r29": {
+          "sensitive": false,
+          "value": "lit",
+          "type": "string"
+        },
+        "r30": {
+          "sensitive": false,
+          "value": 3,
+          "type": "number"
+        },
+        "r32": {
+          "sensitive": false,
+          "value": [
+            "a"
+          ],
+          "type": [
+            "list",
+            "string"
+          ]
+        },
+        "r33": {
+          "sensitive": false,
+          "value": "y",
+          "type": "string"
+        },
+        "r36": {
+          "sensitive": false,
+          "value": "heredoc a\n",
+          "type": "string"
+        },
+        "r37": {
+          "sensitive": false,
+          "value": "{}",
+          "type": "string"
+        },
+        "r38": {
+          "sensitive": false,
+          "value": "[]",
+          "type": "string"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "data.null_data_source.d",
+            "mode": "data",
+            "type": "null_data_source",
+            "name": "d",
+            "provider_name": "registry.opentofu.org/hashicorp/null",
+            "schema_version": 0,
+            "values": {
+              "has_computed_default": "default",
+              "id": "static",
+              "inputs": {
+                "a": "b"
+              },
+              "outputs": {
+                "a": "b"
+              },
+              "random": "7078121125399544176"
+            },
+            "sensitive_values": {
+              "inputs": {},
+              "outputs": {}
+            }
+          }
+        ]
+      }
+    }
+  },
+  "configuration": {
+    "provider_config": {
+      "local": {
+        "name": "local",
+        "full_name": "registry.opentofu.org/hashicorp/local"
+      },
+      "null": {
+        "name": "null",
+        "full_name": "registry.opentofu.org/hashicorp/null"
+      }
+    },
+    "root_module": {
+      "outputs": {
+        "r01": {
+          "expression": {
+            "references": [
+              "var.v"
+            ]
+          }
+        },
+        "r02": {
+          "expression": {
+            "references": [
+              "var.m.a.b",
+              "var.m.a",
+              "var.m"
+            ]
+          }
+        },
+        "r03": {
+          "expression": {
+            "references": [
+              "var.l[0]",
+              "var.l"
+            ]
+          }
+        },
+        "r04": {
+          "expression": {
+            "references": [
+              "local.l"
+            ]
+          }
+        },
+        "r05": {
+          "expression": {
+            "references": [
+              "null_resource.x.id",
+              "null_resource.x"
+            ]
+          }
+        },
+        "r06": {
+          "expression": {
+            "references": [
+              "null_resource.x"
+            ]
+          }
+        },
+        "r07": {
+          "expression": {
+            "references": [
+              "null_resource.c[0].id",
+              "null_resource.c[0]",
+              "null_resource.c"
+            ]
+          }
+        },
+        "r08": {
+          "expression": {
+            "references": [
+              "null_resource.c[1]",
+              "null_resource.c"
+            ]
+          }
+        },
+        "r09": {
+          "expression": {
+            "references": [
+              "null_resource.c"
+            ]
+          }
+        },
+        "r10": {
+          "expression": {
+            "references": [
+              "null_resource.f[\"k\"].id",
+              "null_resource.f[\"k\"]",
+              "null_resource.f"
+            ]
+          }
+        },
+        "r11": {
+          "expression": {
+            "references": [
+              "data.null_data_source.d.outputs",
+              "data.null_data_source.d"
+            ]
+          }
+        },
+        "r12": {
+          "expression": {
+            "references": [
+              "data.null_data_source.d.outputs[\"a\"]",
+              "data.null_data_source.d.outputs",
+              "data.null_data_source.d"
+            ]
+          }
+        },
+        "r13": {
+          "expression": {
+            "references": [
+              "module.c.o",
+              "module.c"
+            ]
+          }
+        },
+        "r14": {
+          "expression": {
+            "references": [
+              "module.c"
+            ]
+          }
+        },
+        "r15": {
+          "expression": {
+            "references": [
+              "module.cc[0].o",
+              "module.cc[0]"
+            ]
+          }
+        },
+        "r16": {
+          "expression": {
+            "references": [
+              "module.cc[1]",
+              "module.cc"
+            ]
+          }
+        },
+        "r17": {
+          "expression": {
+            "references": [
+              "module.fe[\"k\"].o",
+              "module.fe[\"k\"]"
+            ]
+          }
+        },
+        "r18": {
+          "expression": {
+            "references": [
+              "module.cc"
+            ]
+          }
+        },
+        "r19": {
+          "expression": {
+            "references": [
+              "var.v",
+              "local.l",
+              "var.v"
+            ]
+          }
+        },
+        "r20": {
+          "expression": {
+            "references": [
+              "var.v",
+              "null_resource.x.id",
+              "null_resource.x",
+              "var.v"
+            ]
+          }
+        },
+        "r21": {
+          "expression": {
+            "references": [
+              "path.module"
+            ]
+          }
+        },
+        "r22": {
+          "expression": {
+            "references": [
+              "terraform.workspace"
+            ]
+          }
+        },
+        "r23": {
+          "expression": {
+            "references": [
+              "var.m",
+              "var.v"
+            ]
+          }
+        },
+        "r25": {
+          "expression": {
+            "references": [
+              "var.v",
+              "local.l"
+            ]
+          }
+        },
+        "r26": {
+          "expression": {
+            "constant_value": [
+              "a",
+              1
+            ]
+          }
+        },
+        "r27": {
+          "expression": {
+            "constant_value": {
+              "a": 1
+            }
+          }
+        },
+        "r28": {
+          "expression": {
+            "references": [
+              "null_resource.c",
+              "var.l[0]",
+              "var.l"
+            ]
+          }
+        },
+        "r29": {
+          "expression": {
+            "constant_value": "lit"
+          }
+        },
+        "r30": {
+          "expression": {
+            "constant_value": 3
+          }
+        },
+        "r31": {
+          "expression": {
+            "constant_value": null
+          }
+        },
+        "r32": {
+          "expression": {}
+        },
+        "r33": {
+          "expression": {
+            "references": [
+              "var.v"
+            ]
+          }
+        },
+        "r36": {
+          "expression": {
+            "references": [
+              "var.v"
+            ]
+          }
+        },
+        "r37": {
+          "expression": {}
+        },
+        "r38": {
+          "expression": {}
+        }
+      },
+      "resources": [
+        {
+          "address": "null_resource.c",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "c",
+          "provider_config_key": "null",
+          "schema_version": 0,
+          "count_expression": {
+            "constant_value": 2
+          }
+        },
+        {
+          "address": "null_resource.f",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "f",
+          "provider_config_key": "null",
+          "schema_version": 0
+        },
+        {
+          "address": "null_resource.x",
+          "mode": "managed",
+          "type": "null_resource",
+          "name": "x",
+          "provider_config_key": "null",
+          "schema_version": 0
+        },
+        {
+          "address": "data.local_file.lf",
+          "mode": "data",
+          "type": "local_file",
+          "name": "lf",
+          "provider_config_key": "local",
+          "expressions": {
+            "filename": {
+              "references": [
+                "path.module"
+              ]
+            }
+          },
+          "schema_version": 0,
+          "depends_on": [
+            "null_resource.f"
+          ]
+        },
+        {
+          "address": "data.null_data_source.d",
+          "mode": "data",
+          "type": "null_data_source",
+          "name": "d",
+          "provider_config_key": "null",
+          "expressions": {
+            "inputs": {
+              "constant_value": {
+                "a": "b"
+              }
+            }
+          },
+          "schema_version": 0
+        }
+      ],
+      "module_calls": {
+        "c": {
+          "source": "./m",
+          "module": {
+            "outputs": {
+              "o": {
+                "expression": {
+                  "references": [
+                    "var.i"
+                  ]
+                }
+              }
+            },
+            "resources": [
+              {
+                "address": "null_resource.n",
+                "mode": "managed",
+                "type": "null_resource",
+                "name": "n",
+                "provider_config_key": "null",
+                "schema_version": 0
+              }
+            ],
+            "variables": {
+              "i": {
+                "default": 1
+              }
+            }
+          }
+        },
+        "cc": {
+          "source": "./m",
+          "count_expression": {
+            "constant_value": 2
+          },
+          "module": {
+            "outputs": {
+              "o": {
+                "expression": {
+                  "references": [
+                    "var.i"
+                  ]
+                }
+              }
+            },
+            "resources": [
+              {
+                "address": "null_resource.n",
+                "mode": "managed",
+                "type": "null_resource",
+                "name": "n",
+                "provider_config_key": "null",
+                "schema_version": 0
+              }
+            ],
+            "variables": {
+              "i": {
+                "default": 1
+              }
+            }
+          }
+        },
+        "fe": {
+          "source": "./m",
+          "expressions": {
+            "i": {
+              "references": [
+                "each.key"
+              ]
+            }
+          },
+          "module": {
+            "outputs": {
+              "o": {
+                "expression": {
+                  "references": [
+                    "var.i"
+                  ]
+                }
+              }
+            },
+            "resources": [
+              {
+                "address": "null_resource.n",
+                "mode": "managed",
+                "type": "null_resource",
+                "name": "n",
+                "provider_config_key": "null",
+                "schema_version": 0
+              }
+            ],
+            "variables": {
+              "i": {
+                "default": 1
+              }
+            }
+          }
+        }
+      },
+      "variables": {
+        "anyv": {
+          "default": 1
+        },
+        "l": {
+          "default": [
+            1,
+            2
+          ]
+        },
+        "m": {
+          "default": {
+            "a": {
+              "b": 1
+            }
+          }
+        },
+        "v": {
+          "default": "a"
+        }
+      }
+    }
+  },
+  "relevant_attributes": [
+    {
+      "resource": "data.null_data_source.d",
+      "attribute": [
+        "outputs"
+      ]
+    },
+    {
+      "resource": "data.null_data_source.d",
+      "attribute": [
+        "outputs",
+        "a"
+      ]
+    },
+    {
+      "resource": "null_resource.c",
+      "attribute": []
+    },
+    {
+      "resource": "null_resource.c[0]",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "null_resource.c[1]",
+      "attribute": []
+    },
+    {
+      "resource": "null_resource.f[\"k\"]",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "null_resource.x",
+      "attribute": [
+        "id"
+      ]
+    },
+    {
+      "resource": "null_resource.x",
+      "attribute": []
+    }
+  ],
+  "timestamp": "2026-12-17T22:39:44Z",
+  "errored": false
+}

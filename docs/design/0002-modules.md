@@ -877,7 +877,8 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
   left out, unchanged ones hidden but `id`, `name`, `tags`, names padded to the longest non-null
   one, hidden ones included (inside objects and maps too), as OpenTofu pads them; a forgotten
   object as OpenTofu 1.11.5 prints it (four columns to the left, closing brace at column 0);
-  `jsonencode(...)` for strings holding a JSON object or list, diffed inside; Go's
+  `jsonencode(...)` for strings holding a JSON object or list, diffed inside (`jsonencode({})` on
+  one line); lists are never paired into one changed element (objects are); Go's
   `strconv.Quote` for strings (`cty::set::go_quote`); the legend in OpenTofu's order. A deferred
   read shows the schema's attributes: its `user_config` is the planned data object
   (configuration plus unknown computed attributes), which only display, plan JSON and marks
@@ -903,10 +904,15 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
   `expr_to_config_json` writes a constant only for an expression without references or function
   calls (`check_constant`), else `{}`; `argument_config_json` writes only `block_paths` as block
   lists; resources managed first, then data sources, each by address; variables with `type` and
-  `required`; root providers (declared and implied) keyed by local name and inherited by
-  children. All 33 reference forms of a probe configuration match.
+  `required` (no type for `any`); data sources with their `depends_on`; root providers keyed by
+  local name (implied ones from root resources) and, for every provider the root names in
+  `required_providers` or a `provider` block, a default configuration keyed by its type that
+  children inherit. The 33 reference forms of `tests/fixtures/modules/plan/refs` match
+  (`test_configuration_references_match_tofu`). `module_tree` groups once (maps by module and by
+  parent), so it stays linear in the number of module instances.
 - **Apply.** `store_outputs` prints the apply's summary after every output evaluated (the design's
-  "For T7" note in 4.2).
+  "For T7" note in 4.2), and before any other error it returns (a drop guard), so only an
+  output's own failure hides what was applied.
 - **Deliberate differences** (recorded in the CHANGELOG): oxid's name; `applyable` and `complete`
   kept; no `relevant_attributes`; no `depends_on` or `tainted` on `prior_state` objects (oxid
   keeps no dependencies in state); `schema_version` 0; without the provider schema in the plan,
@@ -917,7 +923,9 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
   change shows the attribute without OpenTofu's warning comment; a child module's implied
   provider inherits the root's key for the same provider even where the root resolves it
   through another local name (`rnd = { source = "hashicorp/random" }`: oxid `rnd`, OpenTofu
-  `random`); `terraform_data`'s object values show as maps until T9 stores their types (wrapped
+  `random`); under `-target`, `prior_state` holds only the targeted objects and their outputs
+  (the plan keeps no other rows; OpenTofu writes the whole state); a stored output's type in
+  `prior_state` is guessed from its JSON (a set reads as a tuple); `terraform_data`'s object values show as maps until T9 stores their types (wrapped
   dynamic values of an object type already show as objects). Not compared: `plan -destroy` (the
   session's hook refuses destroy commands).
 - **Found, not changed** (pre-existing, outside T7's files or scope): changing `count` to

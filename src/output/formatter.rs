@@ -643,8 +643,13 @@ fn render_as(v: &serde_json::Value, sign: char, depth: usize, maps: bool) -> Str
     let key = |k: &str| if maps { quote(k) } else { key(k) };
     let (inner, close) = indents(depth);
     if let Some(j) = json_text(v) {
+        let empty = j.as_object().is_some_and(|m| m.is_empty())
+            || j.as_array().is_some_and(|a| a.is_empty());
         let j = render_as(&j, sign, depth + 1, false);
-        return format!("jsonencode(\n{inner}  {j}\n{close})");
+        return match empty {
+            true => format!("jsonencode({j})"),
+            false => format!("jsonencode(\n{inner}  {j}\n{close})"),
+        };
     }
     match v {
         Json::String(s) if s == MASKED || s == MASKED_NEW => "(sensitive value)".to_string(),
@@ -747,11 +752,11 @@ fn diff_as(old: &serde_json::Value, new: &serde_json::Value, depth: usize, maps:
             format!("{{\n{shown}{hidden}{close}}}")
         }
         (Json::Array(o), Json::Array(n)) => {
-            // A removed object or list followed by an added one changes in place.
+            // A removed object followed by an added one changes in place (lists do not, as in
+            // OpenTofu).
             let mut ops: Vec<(char, &Json, Option<&Json>)> = Vec::new();
             for (s, v) in edits(o, n) {
-                let same_kind =
-                    |p: &Json| (p.is_object() && v.is_object()) || (p.is_array() && v.is_array());
+                let same_kind = |p: &Json| p.is_object() && v.is_object();
                 match ops.last_mut() {
                     Some((c @ '-', p, next @ None)) if s == '+' && same_kind(p) => {
                         (*c, *next) = ('~', Some(v));
@@ -959,49 +964,48 @@ fn resource_json(c: &PlannedChange, values: Option<&serde_json::Value>) -> serde
 /// instance as plan JSON writes a module: `resources`, and `child_modules` with their
 /// `address`, every module between a resource and the root included.
 fn module_tree(resources: Vec<(String, serde_json::Value)>) -> serde_json::Value {
-    use crate::config::address::ModuleInstance;
-    let parent = |m: &str| {
-        let mut steps = ModuleInstance::parse(m).unwrap_or_default();
-        steps.0.pop();
-        steps.to_string()
-    };
-    let mut modules: Vec<String> = Vec::new();
-    for (m, _) in &resources {
-        let mut m = m.clone();
-        while !m.is_empty() && !modules.contains(&m) {
-            modules.push(m.clone());
-            m = parent(&m);
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut own: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    for (m, r) in resources {
+        own.entry(m).or_default().push(r);
+    }
+    // Each module's children, every module between a resource and the root included; by
+    // address text (`module.a[10]` before `module.a[2]`), as OpenTofu sorts them.
+    let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for m in own.keys() {
+        let mut steps = crate::config::address::ModuleInstance::parse(m).unwrap_or_default();
+        let mut child = m.clone();
+        while !steps.0.is_empty() {
+            steps.0.pop();
+            let parent = steps.to_string();
+            let known = children.contains_key(&parent);
+            if !children.entry(parent.clone()).or_default().insert(child) || known {
+                break;
+            }
+            child = parent;
         }
     }
-    // By address text (`module.a[10]` before `module.a[2]`), as OpenTofu sorts them.
-    modules.sort();
     fn build(
         at: &str,
-        resources: &[(String, serde_json::Value)],
-        modules: &[String],
-        parent: &dyn Fn(&str) -> String,
+        own: &mut BTreeMap<String, Vec<serde_json::Value>>,
+        children: &BTreeMap<String, BTreeSet<String>>,
     ) -> serde_json::Value {
         let mut out = serde_json::Map::new();
         if !at.is_empty() {
             out.insert("address".into(), at.into());
         }
-        let own: Vec<_> = (resources.iter())
-            .filter(|(m, _)| m == at)
-            .map(|(_, r)| r.clone())
-            .collect();
-        if !own.is_empty() {
-            out.insert("resources".into(), own.into());
+        if let Some(rs) = own.remove(at) {
+            out.insert("resources".into(), rs.into());
         }
-        let children: Vec<_> = (modules.iter())
-            .filter(|m| parent(m) == at)
-            .map(|m| build(m, resources, modules, parent))
+        let kids: Vec<_> = (children.get(at).into_iter().flatten())
+            .map(|m| build(m, own, children))
             .collect();
-        if !children.is_empty() {
-            out.insert("child_modules".into(), children.into());
+        if !kids.is_empty() {
+            out.insert("child_modules".into(), kids.into());
         }
         out.into()
     }
-    build("", &resources, &modules, &parent)
+    build("", &mut own, &children)
 }
 
 /// A read whose result the plan already has (read during the plan): part of the prior
@@ -1115,8 +1119,9 @@ pub fn print_plan_json(plan: &PlanSummary) {
         .filter(|o| o.action != ResourceAction::Delete)
     {
         let mut planned = json!({ "sensitive": output.sensitive });
-        if let Some(v) = output.value.as_ref().filter(|_| output.value_known) {
-            planned["value"] = v.clone();
+        if output.value_known {
+            // A saved plan reads a null value back as none.
+            planned["value"] = output.value.clone().unwrap_or_default();
             if let Some(ref t) = output.value_type {
                 planned["type"] = t.clone();
             }
@@ -1398,7 +1403,11 @@ mod tests {
         assert!(!shown.contains("mode") && !shown.contains("key"), "{shown}");
         let new = serde_json::json!([{"source": "d1", "key": MASKED_NEW, "mode": "rw"}]);
         let shown = diff_as(&old, &new, 1, true);
-        assert!(shown.contains(r#"~ "key" = (sensitive value)"#), "{shown}");
+        // Padded to the hidden "source" too, as OpenTofu pads keys.
+        assert!(
+            shown.contains(r#"~ "key"    = (sensitive value)"#),
+            "{shown}"
+        );
     }
 
     /// OpenTofu's order of resource instances: the root first, shorter module paths
