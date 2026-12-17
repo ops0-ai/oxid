@@ -248,6 +248,9 @@ impl std::fmt::Display for ApplySummary {
                 "{} complete! Resources: {} destroyed",
                 action, self.destroyed,
             )?;
+            if self.forgotten > 0 {
+                write!(f, ", {} forgotten", self.forgotten)?;
+            }
         } else {
             write!(
                 f,
@@ -422,11 +425,19 @@ impl ResourceEngine {
             let original = moves.remove(&from).unwrap_or(from);
             moves.insert(to, original);
         }
+        if !destroy && !targets.is_empty() {
+            refuse_untargeted_moves(&moves, targets)?;
+        }
         // A destroy plan refreshes what destroy removes, as destroy does: objects gone outside
         // oxid drop out, the rest are planned from their current state.
         let mut refreshed = Refreshed::new();
+        // `removed` blocks without `destroy = true`: forgotten, never destroyed, a destroy too.
+        let forget = forgotten_rows(workspace, &graph, &rows)?;
         let to_destroy = match destroy {
-            true => destroy_addresses_in(&graph, targets, &managed_addresses(&rows)),
+            true => destroy_addresses_in(&graph, targets, &managed_addresses(&rows))
+                .into_iter()
+                .filter(|a| !forget.contains(a))
+                .collect(),
             false => Vec::new(),
         };
         if destroy && refresh {
@@ -471,10 +482,6 @@ impl ResourceEngine {
             .collect();
         check_destroy_prevent_destroy(&graph, &to_destroy_set)?;
         // In state but no longer configured: planned for deletion, by their stored provider.
-        let forget = match destroy {
-            true => HashSet::new(),
-            false => forgotten_rows(workspace, &graph, &rows)?,
-        };
         let (forgets, orphans): (Vec<_>, Vec<_>) = orphan_rows(&graph, &rows, targets)
             .into_iter()
             .partition(|r| forget.contains(&r.address));
@@ -2221,8 +2228,18 @@ impl ResourceEngine {
                 (scopes.root()).state_value(address, &stored.state, &stored.sensitive_attrs);
             resource_states.insert(address.clone(), state);
         }
+        // `removed` blocks without `destroy = true`: only forgotten, as those gone outside oxid.
+        let forget = forgotten_rows(workspace, &graph, &rows)?;
+        let selected = destroy_addresses_in(&graph, targets, &managed_addresses(&rows));
+        let forgotten = selected.iter().filter(|a| forget.contains(*a)).count();
+        for a in selected.iter().filter(|a| forget.contains(*a)) {
+            if let Some(r) = rows.iter().find(|r| &r.address == a) {
+                let row = moves.get(a).unwrap_or(a).clone();
+                gone.entry(a.clone()).or_insert((row, r.version));
+            }
+        }
         let to_destroy: Arc<std::collections::HashSet<String>> = Arc::new(
-            destroy_addresses_in(&graph, targets, &managed_addresses(&rows))
+            selected
                 .into_iter()
                 .filter(|a| !gone.contains_key(a))
                 .collect(),
@@ -2336,7 +2353,7 @@ impl ResourceEngine {
             added: 0,
             changed: 0,
             destroyed,
-            forgotten: 0,
+            forgotten,
             failed,
             skipped,
             elapsed_secs,
@@ -3027,6 +3044,24 @@ struct MoveStatement {
     to: Endpoint,
     from_text: String,
     to_text: String,
+    /// Both ends from the root (the declaring module's path, no keys, then the end as
+    /// written, normalized): two statements in different modules can name one address.
+    abs_from: String,
+    abs_to: String,
+}
+
+impl Endpoint {
+    /// This end of a statement declared in the module path `path`, from the root.
+    fn absolute(&self, path: &str) -> String {
+        let text = match self {
+            Endpoint::Resource(a) => a.to_string(),
+            Endpoint::Module(m) => m.to_string(),
+        };
+        match path {
+            "" => text,
+            p => format!("{p}.{text}"),
+        }
+    }
 }
 
 /// An object `moved` blocks moved to another resource type, through the destination
@@ -3140,15 +3175,19 @@ fn move_destination(
 /// module call (both ends without a key), or the instance without a key of a call without
 /// `count` or `for_each`. Instance endpoints are checked against the graph's instances.
 fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: &Endpoint) -> bool {
+    // The module the steps lead to, when each names the instance without a key of a call
+    // without `count` or `for_each` (that instance exists whatever the graph holds); `None`
+    // otherwise, and the graph's instances decide.
     let at = |steps: &[(String, Option<crate::config::address::Key>)]| {
-        let mut p = path.to_string();
-        for (n, _) in steps {
-            p = match p.as_str() {
-                "" => format!("module.{n}"),
-                q => format!("{q}.module.{n}"),
-            };
+        let mut ws = module_config(workspace, path)?;
+        for (n, key) in steps {
+            let call = ws.modules.iter().find(|m| &m.name == n)?;
+            if key.is_some() || call.count.is_some() || call.for_each.is_some() {
+                return None;
+            }
+            ws = call.child.as_deref()?;
         }
-        module_config(workspace, &p)
+        Some(ws)
     };
     match from {
         Endpoint::Resource(f) if f.key.is_none() => at(&f.module_instance().0).is_some_and(|ws| {
@@ -3194,12 +3233,13 @@ fn move_statements(workspace: &WorkspaceConfig) -> Result<Vec<MoveStatement>> {
                     at(&m.from)
                 );
             }
-            if let Some(other) = out.iter().find(|o| o.path == path && o.to_text == m.to) {
+            let (abs_from, abs_to) = (from.absolute(&path), to.absolute(&path));
+            if let Some(other) = out.iter().find(|o| o.abs_to == abs_to) {
                 anyhow::bail!(
                     "Ambiguous move statements: A statement declared that {} moved to {}, but this statement instead declares that {} moved there. Each resource can have moved from only one source resource.",
-                    at(&other.from_text),
-                    at(&m.to),
-                    at(&m.from)
+                    other.abs_from,
+                    abs_to,
+                    abs_from
                 );
             }
             out.push(MoveStatement {
@@ -3208,6 +3248,8 @@ fn move_statements(workspace: &WorkspaceConfig) -> Result<Vec<MoveStatement>> {
                 to,
                 from_text: m.from.clone(),
                 to_text: m.to.clone(),
+                abs_from,
+                abs_to,
             });
         }
     }
@@ -3218,7 +3260,7 @@ fn move_statements(workspace: &WorkspaceConfig) -> Result<Vec<MoveStatement>> {
             .find(|&i| {
                 !out.iter()
                     .enumerate()
-                    .any(|(j, o)| j != i && o.path == out[i].path && o.to_text == out[i].from_text)
+                    .any(|(j, o)| j != i && o.abs_to == out[i].abs_from)
             })
             .context(
                 "Cyclic dependency in move statements: moved blocks move objects in a cycle",
@@ -3398,15 +3440,47 @@ fn orphan_change(
     }
 }
 
+/// Refuses a targeted plan that leaves out an end of a move (`moved` blocks and implied
+/// moves), as OpenTofu does ("Moved resource instances excluded by targeting"), naming the
+/// resources to add as targets.
+fn refuse_untargeted_moves(moves: &HashMap<String, String>, targets: &[String]) -> Result<()> {
+    let selected = |a: &str| targets.iter().any(|t| target_selects(t, a));
+    let base = |a: &str| {
+        crate::config::address::Address::parse(a)
+            .map(|a| a.base())
+            .unwrap_or_else(|_| a.to_string())
+    };
+    let mut missing: Vec<String> = (moves.iter())
+        .filter(|(to, from)| !selected(to) || !selected(from))
+        .flat_map(|(to, from)| [base(from), base(to)])
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort();
+    missing.dedup();
+    let options: Vec<String> = missing
+        .iter()
+        .map(|m| format!("  -target=\"{m}\""))
+        .collect();
+    anyhow::bail!(
+        "Moved resource instances excluded by targeting: Resource instances in your current state have moved to new addresses in the latest configuration. Oxid must include those resource instances while planning in order to ensure a correct result, but your -target=... options do not fully cover all of those resource instances.\n\nTo create a valid plan, either remove your -target=... options altogether or add the following additional target options:\n{}",
+        options.join("\n")
+    )
+}
+
 /// Warns when a delete and a create of the same resource type, name and key differ only in
 /// module path (design 0002, 4.4): likely a move written without a `moved` block.
 fn warn_possible_moves(changes: &[PlannedChange]) {
     use crate::config::address::Address;
     let key = |a: &Address| (a.mode, a.type_.clone(), a.name.clone(), a.key.clone());
-    let creates: Vec<Address> = (changes.iter())
+    let mut creates: HashMap<_, Vec<Address>> = HashMap::new();
+    for a in (changes.iter())
         .filter(|c| c.action == ResourceAction::Create)
         .filter_map(|c| Address::parse(&c.address).ok())
-        .collect();
+    {
+        creates.entry(key(&a)).or_default().push(a);
+    }
     for c in changes
         .iter()
         .filter(|c| c.action == ResourceAction::Delete)
@@ -3414,10 +3488,8 @@ fn warn_possible_moves(changes: &[PlannedChange]) {
         let Ok(gone) = Address::parse(&c.address) else {
             continue;
         };
-        for new in creates
-            .iter()
-            .filter(|n| key(n) == key(&gone) && n.module != gone.module)
-        {
+        let same = creates.get(&key(&gone)).into_iter().flatten();
+        for new in same.filter(|n| n.module != gone.module) {
             eprintln!(
                 "\n{} possible move: {gone} is destroyed and {new} created; add a moved block, or run `oxid state mv {gone} {new}`, to keep the object.",
                 "Warning:".yellow().bold()
@@ -6513,7 +6585,32 @@ pub fn destroy_addresses(
         .map(|a| crate::state::models::ResourceState::new("", "", "", a))
         .collect();
     let graph = state_graph(workspace, &rows, true)?.graph;
-    Ok(destroy_addresses_in(&graph, targets, in_state))
+    let forget = forgotten_rows(workspace, &graph, &rows)?;
+    let mut out = destroy_addresses_in(&graph, targets, in_state);
+    out.retain(|a| !forget.contains(a));
+    Ok(out)
+}
+
+/// The stored objects a destroy only forgets (`removed` blocks without `destroy = true`),
+/// among `in_state` (with `targets`, the targeted ones), sorted.
+pub fn forgotten_addresses(
+    workspace: &WorkspaceConfig,
+    targets: &[String],
+    in_state: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
+    let rows: Vec<crate::state::models::ResourceState> = in_state
+        .iter()
+        .map(|a| crate::state::models::ResourceState::new("", "", "", a))
+        .collect();
+    let graph = state_graph(workspace, &rows, true)?.graph;
+    let forget = forgotten_rows(workspace, &graph, &rows)?;
+    let selected = destroy_addresses_in(&graph, targets, in_state);
+    let mut out: Vec<String> = selected
+        .into_iter()
+        .filter(|a| forget.contains(a))
+        .collect();
+    out.sort();
+    Ok(out)
 }
 
 /// [`destroy_addresses`] in the destroy graph `graph`.

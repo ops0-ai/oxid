@@ -1091,3 +1091,161 @@ fn test_moved_and_removed_from_still_declared_without_instances() {
     }
     assert_eq!(addresses(dir.path()), ["null_resource.a"]);
 }
+
+/// The built-in provider's `terraform_data` plans and applies as OpenTofu's
+/// `resource_data.go`: a create makes `id` and `output` unknown, apply sets `output` to `input`
+/// and a UUID `id`, a changed `input` makes `output` unknown, a changed `triggers_replace`
+/// replaces it, and an unchanged object plans as it is.
+#[test]
+fn test_builtin_terraform_data_plan_and_apply() {
+    use oxid::executor::builtin_provider::{apply, plan};
+    use oxid::executor::unknown::is_unknown;
+    use serde_json::json;
+    let t = "terraform_data";
+    let new = json!({"id": null, "input": 1, "output": null, "triggers_replace": null});
+    let planned = plan(t, None, Some(&new)).unwrap().planned_state.unwrap();
+    assert!(is_unknown(&planned["id"]) && is_unknown(&planned["output"]));
+    let applied = apply(t, Some(&planned)).unwrap().new_state.unwrap();
+    assert_eq!(applied["output"], json!(1));
+    assert_eq!(applied["id"].as_str().unwrap().len(), 36);
+    let input = json!({"id": applied["id"], "input": 2, "output": 1, "triggers_replace": null});
+    let p = plan(t, Some(&applied), Some(&input)).unwrap();
+    assert!(p.requires_replace.is_empty());
+    assert!(is_unknown(&p.planned_state.unwrap()["output"]));
+    let triggers = json!({"id": applied["id"], "input": 1, "output": 1, "triggers_replace": [1]});
+    let p = plan(t, Some(&applied), Some(&triggers)).unwrap();
+    assert_eq!(p.requires_replace, ["triggers_replace"]);
+    let same = plan(t, Some(&applied), Some(&applied))
+        .unwrap()
+        .planned_state
+        .unwrap();
+    assert_eq!(same, applied);
+}
+
+// ─── Found by the second review ─────────────────────────────────────────────
+
+/// A resource moved into the instance `[0]` of its module call, which gained `count`, as
+/// `tofu plan` moves it (the `from` names the instance without a key, no longer declared).
+#[test]
+fn test_moved_into_a_counted_module_instance() {
+    let dir = project(&[
+        ("main.tf", "module \"a\" {\n  source = \"./m\"\n}\n"),
+        ("m/main.tf", "resource \"null_resource\" \"x\" {}\n"),
+    ]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    write(
+        dir.path(),
+        &[(
+            "main.tf",
+            "module \"a\" {\n  source = \"./m\"\n  count  = 1\n}\nmoved {\n  from = module.a.null_resource.x\n  to   = module.a[0].null_resource.x\n}\n",
+        )],
+    );
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        out.contains("# module.a.null_resource.x has moved to module.a[0].null_resource.x"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Plan: 0 to add, 0 to change, 0 to destroy."),
+        "{out}"
+    );
+}
+
+/// A targeted plan that leaves out an end of a move (explicit or implied) is refused with
+/// OpenTofu's error and the targets to add; one covering it plans the move.
+#[test]
+fn test_targeted_plan_refused_when_a_move_is_left_out() {
+    let dir = project(&[(
+        "main.tf",
+        "resource \"null_resource\" \"a\" {}\nresource \"null_resource\" \"b\" {}\nresource \"null_resource\" \"x\" {}\n",
+    )]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    write(
+        dir.path(),
+        &[(
+            "main.tf",
+            "resource \"null_resource\" \"a\" {}\nresource \"null_resource\" \"c\" {}\nmoved {\n  from = null_resource.b\n  to   = null_resource.c\n}\nresource \"null_resource\" \"x\" {\n  count = 1\n}\n",
+        )],
+    );
+    let out = fails(oxid(dir.path(), &["plan", "-target=null_resource.a"]));
+    assert!(
+        out.contains("Moved resource instances excluded by targeting"),
+        "{out}"
+    );
+    for t in ["null_resource.b", "null_resource.c", "null_resource.x"] {
+        assert!(out.contains(&format!("-target=\"{t}\"")), "{t}: {out}");
+    }
+    let out = ok(oxid(
+        dir.path(),
+        &[
+            "plan",
+            "-target=null_resource.b",
+            "-target=null_resource.c",
+            "-target=null_resource.x",
+        ],
+    ));
+    assert!(
+        out.contains("# null_resource.b has moved to null_resource.c"),
+        "{out}"
+    );
+}
+
+/// A destroy only forgets what a `removed` block without `destroy = true` names: the object
+/// stays, its row goes, with a `forget` history row.
+#[test]
+fn test_destroy_forgets_what_removed_blocks_name() {
+    let dir = project(&[(
+        "main.tf",
+        "resource \"null_resource\" \"a\" {}\nresource \"null_resource\" \"b\" {}\n",
+    )]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    write(
+        dir.path(),
+        &[(
+            "main.tf",
+            "resource \"null_resource\" \"b\" {}\nremoved {\n  from = null_resource.a\n  lifecycle { destroy = false }\n}\n",
+        )],
+    );
+    let out = ok(oxid(dir.path(), &["plan", "-destroy"]));
+    assert!(
+        out.contains("null_resource.a will be removed from the state but will not be destroyed"),
+        "{out}"
+    );
+    let out = ok(oxid(dir.path(), &["destroy", "-auto-approve"]));
+    assert!(out.contains("1 destroyed, 1 forgotten"), "{out}");
+    assert!(addresses(dir.path()).is_empty());
+    let history = query(
+        dir.path(),
+        "SELECT action FROM resource_history WHERE address = 'null_resource.a' ORDER BY captured_at DESC",
+    );
+    assert_eq!(history[0]["action"], "forget");
+}
+
+/// Two `moved` blocks in different modules moving to one address are ambiguous, as in
+/// OpenTofu.
+#[test]
+fn test_moves_to_one_address_from_two_modules_are_ambiguous() {
+    let dir = project(&[
+        (
+            "main.tf",
+            "resource \"null_resource\" \"r\" {}\nmodule \"m\" {\n  source = \"./m\"\n}\n",
+        ),
+        ("m/main.tf", "resource \"null_resource\" \"x\" {}\n"),
+    ]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    write(
+        dir.path(),
+        &[
+            (
+                "main.tf",
+                "module \"m\" {\n  source = \"./m\"\n}\nmoved {\n  from = null_resource.r\n  to   = module.m.null_resource.y\n}\n",
+            ),
+            (
+                "m/main.tf",
+                "resource \"null_resource\" \"y\" {}\nmoved {\n  from = null_resource.x\n  to   = null_resource.y\n}\n",
+            ),
+        ],
+    );
+    let out = fails(oxid(dir.path(), &["plan"]));
+    assert!(out.contains("Ambiguous move statements"), "{out}");
+}

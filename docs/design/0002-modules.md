@@ -741,8 +741,13 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
   `module.a["y"].null_resource.ra`); oxid applies the same rule as for configured instances,
   so a targeted run deletes fewer orphans, never more.
 - **`moved`.** A `from` still declared is refused also when it has no instances (`count = 0`,
-  a module call), checked against the configuration as well as the graph; so is a `removed`
-  block's. Statements are ordered so that one moving to another's `from` runs first (chains
+  a module call), checked against the configuration (where its module steps name single
+  instances) as well as the graph; so is a `removed` block's. Endpoints are compared from the
+  root, so two blocks in different modules moving to one address are "Ambiguous move
+  statements" and chains across modules collapse. A plan with `-target` that does not select
+  both ends of every move (explicit or implied) is refused with OpenTofu's "Moved resource
+  instances excluded by targeting" and the `-target` options to add (checked with `tofu
+  plan`). Statements are ordered so that one moving to another's `from` runs first (chains
   collapse; a cycle is an error), then applied to the stored rows in memory, in every instance of
   the declaring module; implied moves fill the gaps. Endpoints follow OpenTofu's
   `MoveDestination`: unkeyed on both sides moves every instance with its key; a keyed side names
@@ -754,7 +759,11 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
   random's refusal ("Unable to Move Resource State", its own diagnostic) are real both ways.
   Destroy deletes rows where they are stored and ignores `moved` blocks (so `prevent_destroy` on
   a `to` does not protect a row still at its `from` during a destroy).
-- **`removed`.** OpenTofu 1.11.5 checked: without `lifecycle` it forgets, with the warning "Missing
+- **`removed`.** A destroy (and `plan -destroy`) also only forgets what a `removed` block
+  without `destroy = true` names (`Resources: 1 destroyed, 1 forgotten.`): not compared with
+  OpenTofu, whose destroy the session's hook refuses to run; forgetting is the reading that
+  cannot delete an object the configuration says to keep. OpenTofu 1.11.5 checked: without
+  `lifecycle` it forgets, with the warning "Missing
   lifecycle from the removed block"; `Plan: ..., 2 to forget.` and `Apply complete! Resources:
   ..., 2 forgotten.` only when something is forgotten. A forget calls no provider (its provider may
   be gone, as in the Azure module), so the plan shows the stored object as stored. A module

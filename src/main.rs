@@ -2701,7 +2701,9 @@ async fn cmd_destroy(
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
     let in_state = executor::engine::managed_addresses(&rows);
     let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
-    if to_destroy.is_empty() {
+    // `removed` blocks without `destroy = true`: only removed from state.
+    let forgotten = executor::engine::forgotten_addresses(&workspace, targets, &in_state)?;
+    if to_destroy.is_empty() && forgotten.is_empty() {
         if targets.is_empty() {
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
         } else {
@@ -2733,6 +2735,12 @@ async fn cmd_destroy(
     let gone: Vec<&String> = to_destroy.iter().filter(|a| is_gone(a)).collect();
 
     let deletes = to_destroy.len() - gone.len();
+    if !forgotten.is_empty() {
+        println!("\nRemoved from state but not destroyed (`removed` blocks):");
+        for address in &forgotten {
+            println!("    {}", address.dimmed());
+        }
+    }
     if deletes == 0 {
         // Nothing to approve, as in Terraform ("No changes"): the rows are only forgotten.
         println!(
@@ -2787,8 +2795,11 @@ async fn cmd_destroy(
     let lock_addresses = if targets.is_empty() {
         vec![state::models::WORKSPACE_LOCK_ADDRESS.to_string()]
     } else {
-        let stored = to_destroy.iter().filter_map(|a| moves.get(a));
-        to_destroy.iter().chain(stored).cloned().collect()
+        let stored = (to_destroy.iter().chain(&forgotten)).filter_map(|a| moves.get(a));
+        (to_destroy.iter().chain(&forgotten))
+            .chain(stored)
+            .cloned()
+            .collect()
     };
     let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await?;
     let destroyed = hold_run_locks(&*backend, &locks, async {
