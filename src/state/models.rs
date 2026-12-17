@@ -277,6 +277,12 @@ pub struct RunRecord {
     /// recorded before oxid stored it.
     #[serde(default)]
     pub holder: Option<String>,
+    /// `OXID_AGENT_ID` of the process that ran it, if set.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Why a failed or refused run stopped (`lock_held`, `plan_stale`, ...).
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +314,9 @@ pub mod run_status {
     /// Its process died without finishing it (found by a later run on the same host, or
     /// released with `oxid state unlock --run`).
     pub const CRASHED: &str = "crashed";
+    /// Refused before it changed anything (a held lock, a stale plan, ...): recorded as already
+    /// completed, and not a run anywhere oxid asks whether a workspace has run.
+    pub const REFUSED: &str = "refused";
 }
 
 // ─── Intent journal ─────────────────────────────────────────────────────────

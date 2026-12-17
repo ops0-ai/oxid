@@ -198,11 +198,16 @@ enum Commands {
     /// Run a SQL query against the state database
     Query {
         /// SQL query to execute (SELECT only)
-        sql: String,
+        #[arg(required_unless_present = "schema")]
+        sql: Option<String>,
 
         /// Output format: table, json, csv
         #[arg(short, long, default_value = "table")]
         format: String,
+
+        /// List the tables a query can read and their columns instead (JSON with --format json)
+        #[arg(long, conflicts_with = "sql")]
+        schema: bool,
     },
 
     /// Manage workspaces
@@ -567,7 +572,11 @@ async fn main() -> Result<()> {
         Commands::Query {
             ref sql,
             ref format,
-        } => cmd_query(&cli, sql, format).await,
+            schema,
+        } => match sql {
+            Some(sql) if !schema => cmd_query(&cli, sql, format).await,
+            _ => cmd_query_schema(&cli, format).await,
+        },
         Commands::Workspace { ref command } => cmd_workspace(&cli, command).await,
         Commands::Graph { ref graph_type } => cmd_graph(&cli, graph_type).await,
         Commands::Providers => cmd_providers(&cli).await,
@@ -948,7 +957,28 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
     }
 
     output::formatter::print_success("Project initialized successfully.");
+    hint_gitignore(working_dir);
     Ok(())
+}
+
+/// In a git repository where the working directory is not ignored: a one-line hint, since
+/// the state database and saved plans hold secrets in plain text. Writes nothing.
+fn hint_gitignore(working_dir: &str) {
+    // 1: in a repository, not ignored (0: ignored; 128 or no git: nothing to say).
+    let not_ignored = std::process::Command::new("git")
+        .args(["check-ignore", "-q", "--", working_dir])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.code() == Some(1));
+    if not_ignored {
+        let dir = working_dir.trim_start_matches("./");
+        println!(
+            "  {} git does not ignore {dir}/, which holds the state, secrets included: add \
+             `{dir}/`, `tfplan` and `*.tfplan` to .gitignore.",
+            "!".yellow()
+        );
+    }
 }
 
 /// The `terraform { backend }` of the configuration at `config_path`, if any.
@@ -1032,10 +1062,11 @@ async fn record_import(backend: &dyn StateBackend, ws_id: &str, imported: usize)
             "import",
             imported as i32,
             state::lock::process_holder(),
+            state::lock::agent_id(),
         )
         .await?;
     backend
-        .complete_run(&run_id, "succeeded", imported as i32, 0)
+        .complete_run(&run_id, "succeeded", imported as i32, 0, None)
         .await
 }
 
@@ -1084,15 +1115,107 @@ async fn check_state_imported(
     Ok(())
 }
 
-/// Terraform's warning for `-target`: the run may leave other changes of the configuration out.
-fn warn_targeting(targets: &[String]) {
+/// The warning for `-target` (as Terraform's), naming the resources the plan leaves out
+/// that read an attribute of an instance it updates or replaces: they keep values computed
+/// from the old object until they are planned too.
+fn warn_targeting(
+    workspace: &config::types::WorkspaceConfig,
+    targets: &[String],
+    plan: &executor::engine::PlanSummary,
+) -> Result<()> {
     if !targets.is_empty() {
+        print_targeting(&left_out_dependents(workspace, plan)?);
+    }
+    Ok(())
+}
+
+/// The `-target` warning, listing `stale`: dependents left out (see [`warn_targeting`]).
+fn print_targeting(stale: &[String]) {
+    let warning = "warning:".yellow().bold();
+    if stale.is_empty() {
         eprintln!(
-            "\n{} Resource targeting is in effect: this run may not include every change the \
-             configuration asks for. -target is for exceptional situations, such as recovering \
-             from errors or mistakes; run `oxid plan` afterwards to see what else is pending.\n",
-            "warning:".yellow().bold()
+            "\n{warning} Resource targeting is in effect: only the targeted resources and what \
+             they depend on are planned; run `oxid plan` to see what else is pending.\n"
         );
+    } else {
+        eprintln!(
+            "\n{warning} Resource targeting is in effect, and it leaves out resources that read \
+             an attribute this run changes. They keep the old values until they are planned too \
+             (add them with -target, or run `oxid plan`):"
+        );
+        for address in stale {
+            eprintln!("  - {address}");
+        }
+        eprintln!();
+    }
+}
+
+/// The resources a targeted plan leaves out whose configuration references an instance it
+/// updates or replaces, sorted.
+fn left_out_dependents(
+    workspace: &config::types::WorkspaceConfig,
+    plan: &executor::engine::PlanSummary,
+) -> Result<Vec<String>> {
+    use executor::engine::ResourceAction;
+    let changes = |c: &&executor::engine::PlannedChange| {
+        matches!(c.action, ResourceAction::Update | ResourceAction::Replace)
+    };
+    if !plan.changes.iter().any(|c| changes(&c)) {
+        return Ok(Vec::new());
+    }
+    let provider_map = executor::engine::build_provider_map(workspace);
+    let var_defaults = executor::engine::build_variable_defaults(workspace)?;
+    let (graph, node_map) =
+        dag::resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?;
+    let planned: std::collections::HashSet<&str> =
+        plan.changes.iter().map(|c| c.address.as_str()).collect();
+    let mut stale: Vec<String> = plan
+        .changes
+        .iter()
+        .filter(changes)
+        .filter_map(|c| node_map.get(c.address.as_str()))
+        .flat_map(|&idx| graph.edges_directed(idx, petgraph::Direction::Outgoing))
+        .filter(|e| matches!(e.weight(), dag::resource_graph::DependencyEdge::Implicit))
+        .map(|e| graph[petgraph::visit::EdgeRef::target(&e)].address())
+        .filter(|a| !planned.contains(a))
+        .map(str::to_string)
+        .collect();
+    stale.sort();
+    stale.dedup();
+    Ok(stale)
+}
+
+/// How to make a new plan in place of a stale one: the same command, with the same targets
+/// (and plan file). A plan made from a checkout older than the change that made this one stale
+/// would revert that change.
+fn replan_advice(targets: &[String], plan_file: Option<&str>, auto_approve: bool) -> String {
+    let t: String = targets
+        .iter()
+        .map(|t| format!(" {}", shell_word(&format!("-target={t}"))))
+        .collect();
+    let run = match plan_file {
+        Some(f) => {
+            let f = shell_word(f);
+            format!("`oxid plan{t} -out={f}`, then `oxid apply {f}`")
+        }
+        None => format!(
+            "`oxid apply{t}{}`",
+            if auto_approve { " -auto-approve" } else { "" }
+        ),
+    };
+    format!(
+        "Plan again: run {run}. Pull first if your checkout may be older than the change that \
+         made this plan stale: a plan made from it would revert that change."
+    )
+}
+
+/// `s` as one shell word: quoted unless every character is safe unquoted (brackets are not,
+/// in zsh).
+fn shell_word(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_-.,/:=@+".contains(c);
+    match s.chars().all(safe) {
+        true => s.to_string(),
+        false => format!("'{}'", s.replace('\'', "'\\''")),
     }
 }
 
@@ -1104,7 +1227,6 @@ async fn cmd_plan(
     destroy: bool,
     out_file: Option<&str>,
 ) -> Result<bool> {
-    warn_targeting(targets);
     let workspace = load_selected_workspace(cli)?;
     // Hashed with the configuration just loaded: an edit during the plan must not be bound to it.
     let digests = out_file.map(|_| digests(cli, &workspace)).transpose()?;
@@ -1155,6 +1277,7 @@ async fn cmd_plan(
             config_sha256,
             lock_sha256,
             destroy,
+            targets: targets.to_vec(),
             plan: &plan,
         };
         let body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
@@ -1179,6 +1302,7 @@ async fn cmd_plan(
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
+    warn_targeting(&workspace, targets, &plan)?;
     Ok(plan.has_changes()
         || plan
             .outputs
@@ -1238,6 +1362,9 @@ struct SavedPlan<P> {
     config_sha256: String,
     lock_sha256: Option<String>,
     destroy: bool,
+    /// The `-target`s it was made with, to name the command that makes it again.
+    #[serde(default)]
+    targets: Vec<String>,
     plan: P,
 }
 
@@ -1334,21 +1461,27 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
     #[derive(serde::Deserialize)]
     struct Made {
         oxid_version: String,
+        #[serde(default)]
+        targets: Vec<String>,
     }
     let made: Made = serde_json::from_str(&file.body)
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
     if made.oxid_version != env!("CARGO_PKG_VERSION") {
-        bail!(
-            "{path} was made by oxid {}, this is oxid {}: run `oxid plan -out` again.",
-            made.oxid_version,
-            env!("CARGO_PKG_VERSION")
-        );
+        return Err(state::error::Refused::error(
+            "saved_plan_mismatch",
+            format!(
+                "{path} was made by oxid {}, this is oxid {}. {}",
+                made.oxid_version,
+                env!("CARGO_PKG_VERSION"),
+                replan_advice(&made.targets, Some(path), true)
+            ),
+        ));
     }
     serde_json::from_str(&file.body)
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))
 }
 
-/// The plan in `path`, if it was made from what is here now (the oxid version is checked
+/// The plan in `path` and its targets, if it was made from what is here now (the oxid version is checked
 /// when it is read): the same selected workspace, configuration and variable values, and lock file. Row versions are checked
 /// later, under the locks, as for any plan.
 fn saved_plan_for(
@@ -1356,11 +1489,15 @@ fn saved_plan_for(
     // `digests` of the configuration loaded for this apply
     (config_sha256, lock_sha256): (String, Option<String>),
     ws: &state::models::Workspace,
-) -> Result<executor::engine::PlanSummary> {
+) -> Result<(executor::engine::PlanSummary, Vec<String>)> {
     let saved = read_plan_file(path)?;
     let stale = |what: &str| {
-        anyhow::anyhow!(
-            "Saved plan is stale: {what} changed since `oxid plan -out={path}`. Run `oxid plan -out` again."
+        state::error::Refused::error(
+            "saved_plan_mismatch",
+            format!(
+                "Saved plan is stale: {what} changed since it was made. {}",
+                replan_advice(&saved.targets, Some(path), true)
+            ),
         )
     };
     if saved.workspace_id != ws.id {
@@ -1379,7 +1516,7 @@ fn saved_plan_for(
     if saved.lock_sha256 != lock_sha256 {
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
     }
-    Ok(saved.plan)
+    Ok((saved.plan, saved.targets))
 }
 
 /// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
@@ -1426,7 +1563,6 @@ async fn cmd_apply(
     if plan_file.is_some() && !targets.is_empty() {
         bail!("-target cannot be used with a saved plan: plan with -target and -out instead.");
     }
-    warn_targeting(targets);
     // A saved plan was approved when it was saved, as in Terraform.
     let auto_approve = auto_approve || plan_file.is_some();
     if !auto_approve {
@@ -1452,13 +1588,25 @@ async fn cmd_apply(
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
 
     // Plan first, or the saved plan
-    let plan = match (plan_file, here) {
-        (Some(path), Some(here)) => saved_plan_for(path, here, &ws)?,
-        _ => {
+    let (plan, targets) = match (plan_file, here) {
+        (Some(path), Some(here)) => match saved_plan_for(path, here, &ws) {
+            Ok(saved) => saved,
+            Err(e) => return Err(record_refusal(&*backend, &ws.id, e).await),
+        },
+        _ => (
             engine
                 .plan(&workspace, &*backend, &ws.id, true, targets, false)
-                .await?
-        }
+                .await?,
+            targets.to_vec(),
+        ),
+    };
+    // A plan made stale by another run is made again with the same command.
+    let replan = replan_advice(&targets, plan_file, auto_approve);
+    // Shown before the prompt; applied without one, once the locks are taken and the plan is
+    // known not to be stale, so a refused apply prints only the refusal.
+    let show_plan = || -> Result<()> {
+        output::formatter::print_resource_plan(&plan, &[]);
+        warn_targeting(&workspace, &targets, &plan)
     };
     // Resource versions the plan is based on (read with the states it planned from);
     // re-checked after locking so a concurrent apply between plan and lock cannot be
@@ -1472,14 +1620,19 @@ async fn cmd_apply(
             Some((address.clone(), c.prior_version?))
         })
         .collect();
-    output::formatter::print_resource_plan(&plan, &[]);
+    if !auto_approve {
+        show_plan()?;
+    }
     reap_dead_runs(&*backend, &ws.id).await?;
     if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), true).await {
         engine.shutdown().await?;
-        return Err(e);
+        return Err(record_refusal(&*backend, &ws.id, e).await);
     }
 
     if !plan.has_changes() {
+        if auto_approve {
+            show_plan()?;
+        }
         // Output changes alone are saved below (the plan listed them), once confirmed.
         if plan
             .outputs
@@ -1538,19 +1691,31 @@ async fn cmd_apply(
         .flat_map(|c| [Some(c.address.clone()), c.moved_from.clone()])
         .flatten()
         .collect();
-    let locks = acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await?;
+    let locks = match acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await {
+        Ok(locks) => locks,
+        Err(e) => return Err(record_refusal(&*backend, &ws.id, e).await),
+    };
 
     let applied = hold_run_locks(&*backend, &locks, async {
         // Again under the locks: a run that held them while we planned may have died since.
-        check_pending(cli, &*backend, &ws.id, Some(&plan), false).await?;
+        if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), false).await {
+            return Err(record_refusal(&*backend, &ws.id, e).await);
+        }
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
-        for address in &changed {
-            if planned_versions.get(address) != current.get(address) {
-                bail!(
-                    "{} changed in state after this plan was made (another run?). Run `oxid plan -out` again.",
-                    address
-                );
-            }
+        if let Some(address) = changed
+            .iter()
+            .find(|a| planned_versions.get(*a) != current.get(*a))
+        {
+            let e = state::error::Refused::error(
+                "plan_stale",
+                format!(
+                    "{address} changed in state after this plan was made (another run?). {replan}"
+                ),
+            );
+            return Err(record_refusal(&*backend, &ws.id, e).await);
+        }
+        if auto_approve {
+            show_plan()?;
         }
 
         let run_id = backend
@@ -1559,10 +1724,11 @@ async fn cmd_apply(
                 "apply",
                 (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
                 state::lock::process_holder(),
+                state::lock::agent_id(),
             )
             .await?;
 
-        let summary = engine
+        let summary = match engine
             .apply(
                 &workspace,
                 Arc::clone(&backend),
@@ -1570,10 +1736,36 @@ async fn cmd_apply(
                 &plan,
                 Some(&run_id),
             )
-            .await?;
+            .await
+        {
+            Ok(summary) => summary,
+            Err(e) => {
+                // Refused by the engine's own staleness checks before it changed anything.
+                let refused = refusal(&e).map(|r| (r.code, r.message.clone()));
+                let (status, code) = match &refused {
+                    Some((code, _)) => (state::models::run_status::REFUSED, *code),
+                    None => ("failed", "apply_failed"),
+                };
+                let _ = backend
+                    .complete_run(&run_id, status, 0, 0, Some(code))
+                    .await;
+                return Err(match refused {
+                    Some((code, message)) => {
+                        state::error::Refused::error(code, format!("{message} {replan}"))
+                    }
+                    None => e,
+                });
+            }
+        };
         if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {
             let _ = backend
-                .complete_run(&run_id, "failed", 0, summary.failed as i32)
+                .complete_run(
+                    &run_id,
+                    "failed",
+                    0,
+                    summary.failed as i32,
+                    Some("state_write_failed"),
+                )
                 .await;
             return Err(e);
         }
@@ -1601,7 +1793,13 @@ async fn cmd_apply(
             })
             .count() as i32;
         backend
-            .complete_run(&run_id, status, total_succeeded, summary.failed as i32)
+            .complete_run(
+                &run_id,
+                status,
+                total_succeeded,
+                summary.failed as i32,
+                (status == "failed").then_some("apply_failed"),
+            )
             .await?;
         println!();
         println!("{}", summary);
@@ -1651,6 +1849,41 @@ fn in_workspace(name: &str) -> String {
         DEFAULT_WORKSPACE => String::new(),
         _ => format!(" in workspace \"{name}\""),
     }
+}
+
+/// The refusal in `e`'s chain, if it is one.
+fn refusal(e: &anyhow::Error) -> Option<&state::error::Refused> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<state::error::Refused>())
+}
+
+/// `e`, after recording it as a `refused` run when `apply` was refused before changing
+/// anything (a held lock, a busy database, a stale plan, journaled operations). Best effort:
+/// a failed write is logged and never replaces the refusal.
+async fn record_refusal(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let code = match refusal(&e) {
+        Some(r) => r.code,
+        None if state::sqlite::is_busy(&e) => "state_busy",
+        None => return e,
+    };
+    if let Err(w) = backend
+        .record_refused_run(
+            workspace_id,
+            "apply",
+            state::lock::process_holder(),
+            state::lock::agent_id(),
+            code,
+            &format!("{e:#}"),
+        )
+        .await
+    {
+        tracing::warn!(error = %format!("{w:#}"), "Failed to record the refused run");
+    }
+    e
 }
 
 /// With `-input=false` nothing may be asked: approval must come from `-auto-approve`.
@@ -1719,12 +1952,15 @@ async fn check_pending(
         .map(|c| c.address.as_str())
         .collect();
     if !blocked.is_empty() {
-        bail!(
-            "Refusing to create {}: an earlier run may already have created it (see `oxid plan` \
-             for what to do). Once it is imported or removed, or if it does not exist, run \
-             `oxid state pending clear <address>`.",
-            blocked.join(", ")
-        );
+        return Err(state::error::Refused::error(
+            "pending_operations",
+            format!(
+                "Refusing to create {}: an earlier run may already have created it (see `oxid plan` \
+                 for what to do). Once it is imported or removed, or if it does not exist, run \
+                 `oxid state pending clear <address>`.",
+                blocked.join(", ")
+            ),
+        ));
     }
     Ok(())
 }
@@ -1865,6 +2101,42 @@ async fn save_upgraded_states(
 
 use state::lock::run_lock_ttl_secs;
 
+/// For read-only commands, what a crash left, writing nothing: operations journaled by a run
+/// that died, errored-objects files, and runs still marked running whose process on this host
+/// is gone (the next plan or apply marks them crashed and releases their locks).
+async fn report_crashes(cli: &Cli, backend: &dyn StateBackend, workspace_id: &str) -> Result<()> {
+    let mut pending = backend
+        .list_pending_ops(workspace_id, state::lock::process_holder())
+        .await?;
+    for run in backend.list_runs(workspace_id, 50).await? {
+        let Some(holder) = run.holder.as_deref() else {
+            continue;
+        };
+        if run.status != state::models::run_status::RUNNING
+            || !state::lock::holder_is_dead_here(holder)
+        {
+            continue;
+        }
+        eprintln!(
+            "{} run {} ({}, started {}) is still marked running, but its process `{holder}` \
+             is gone (killed or crashed); the next plan or apply marks it crashed and \
+             releases its locks.",
+            "warning:".yellow().bold(),
+            run.id,
+            run.operation,
+            run.started_at
+        );
+        // Its locks, not yet released, still hide its journaled operations.
+        for op in backend.list_pending_ops(workspace_id, holder).await? {
+            if !pending.iter().any(|p| p.id == op.id) {
+                pending.push(op);
+            }
+        }
+    }
+    report_pending(cli, &pending);
+    Ok(())
+}
+
 /// Locks and `running` runs of oxid processes of this host that died (killed, crashed):
 /// released and marked crashed, with a warning. Other hosts' locks wait for their TTL.
 async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Result<()> {
@@ -1949,10 +2221,13 @@ async fn acquire_run_locks(
                 true => String::new(),
                 false => format!(" (gave up after {:.0?})", waited),
             };
-            bail!(
-                "Error acquiring the state lock{after}: {held}. Wait for that run to finish \
-                 (or retry with -lock-timeout=<duration>), or if it crashed run `oxid state unlock {address}`."
-            );
+            return Err(state::error::Refused::error(
+                "lock_held",
+                format!(
+                    "Error acquiring the state lock{after}: {held}. Wait for that run to finish \
+                     (or retry with -lock-timeout=<duration>), or if it crashed run `oxid state unlock {address}`."
+                ),
+            ));
         }
         tokio::time::sleep(delay.min(timeout - waited)).await;
         delay = (delay * 2).min(std::time::Duration::from_secs(16));
@@ -2147,7 +2422,13 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     let result = with_workspace_lock(cli, &*backend, &ws.id, async {
         // A run, as apply records, so the history rows of this sync share its id.
         let run_id = backend
-            .start_run(&ws.id, "sync", 0, state::lock::process_holder())
+            .start_run(
+                &ws.id,
+                "sync",
+                0,
+                state::lock::process_holder(),
+                state::lock::agent_id(),
+            )
             .await?;
         let synced = backend
             .sync_tfstate(&ws.id, &state_json, Some(&run_id))
@@ -2157,7 +2438,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
             Err(_) => ("failed", 0),
         };
         let completed = backend
-            .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()))
+            .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()), None)
             .await;
         let result = synced?;
         completed?;
@@ -2196,7 +2477,10 @@ async fn cmd_destroy(
         targets = ?targets,
         "Starting destroy"
     );
-    warn_targeting(targets);
+    if !targets.is_empty() {
+        // Destroying a target destroys its dependents too: none is left out.
+        print_targeting(&[]);
+    }
     if !auto_approve {
         require_input(cli)?;
     }
@@ -2334,6 +2618,7 @@ async fn cmd_destroy(
                 "destroy",
                 deletes as i32,
                 state::lock::process_holder(),
+                state::lock::agent_id(),
             )
             .await?;
         let summary = engine
@@ -2348,7 +2633,13 @@ async fn cmd_destroy(
             .await?;
         if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {
             let _ = backend
-                .complete_run(&run_id, "failed", 0, summary.failed as i32)
+                .complete_run(
+                    &run_id,
+                    "failed",
+                    0,
+                    summary.failed as i32,
+                    Some("state_write_failed"),
+                )
                 .await;
             return Err(e);
         }
@@ -2363,6 +2654,7 @@ async fn cmd_destroy(
                 status,
                 summary.destroyed as i32,
                 summary.failed as i32,
+                (status == "failed").then_some("apply_failed"),
             )
             .await?;
         anyhow::Ok(summary)
@@ -2652,6 +2944,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             };
 
             let resources = backend.list_resources(&ws.id, &resource_filter).await?;
+            report_crashes(cli, &*backend, &ws.id).await?;
             output::formatter::print_resource_list(&resources);
         }
 
@@ -2661,6 +2954,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 .await?
                 .context(format!("Resource '{}' not found in state.", address))?;
             resource.sensitive_attrs = shown_marks(cli, &resource).await;
+            report_crashes(cli, &*backend, &ws.id).await?;
             output::formatter::print_resource_detail(&resource);
         }
 
@@ -3368,7 +3662,21 @@ async fn cmd_query(cli: &Cli, sql: &str, format: &str) -> Result<()> {
 
     let fmt = QueryFormat::parse(format);
     let result = execute_query(&*backend, sql, fmt).await?;
+    // The selected workspace's crashes, if it exists (the query itself reads every workspace).
+    if let Ok(name) = selected_workspace_name(cli) {
+        if let Some(ws) = backend.get_workspace(&name).await? {
+            report_crashes(cli, &*backend, &ws.id).await?;
+        }
+    }
     println!("{}", result);
+    Ok(())
+}
+
+async fn cmd_query_schema(cli: &Cli, format: &str) -> Result<()> {
+    let backend = open_backend(&cli.working_dir).await?;
+    backend.initialize().await?;
+    let json = matches!(QueryFormat::parse(format), QueryFormat::Json);
+    println!("{}", state::query::format_schema(&*backend, json).await?);
     Ok(())
 }
 
@@ -3874,6 +4182,7 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     backend.initialize().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
+    report_crashes(cli, &*backend, &ws.id).await?;
 
     // One row past the limit tells whether there are more.
     let mut entries = backend
@@ -5141,6 +5450,26 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
     );
 
     executor::eval::check_workspace_static(&workspace)?;
+
+    // As plan refuses them, so a configuration that validates also plans.
+    let provider_map = executor::engine::build_provider_map(&workspace);
+    for r in workspace.resources.iter().chain(&workspace.data_sources) {
+        let local_name = dag::resource_graph::provider_local_name(r);
+        let configured = workspace
+            .providers
+            .iter()
+            .any(|p| p.name == local_name && p.alias.is_none());
+        if !configured
+            && dag::resource_graph::resolve_provider_source(r, &provider_map)
+                == "hashicorp/terraform"
+        {
+            bail!(
+                "{}.{}: the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet",
+                r.resource_type,
+                r.name
+            );
+        }
+    }
 
     // Validate provider sources
     for provider in &workspace.providers {

@@ -864,12 +864,16 @@ impl ResourceEngine {
                     || !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
             })
             .collect();
+        // Refused as `plan_stale`; `apply` adds the command that plans again.
         for c in &changing {
             if !unchanged_since_plan(c) {
-                anyhow::bail!(
-                    "{} changed in state after this plan was made (another run?). {PLAN_AGAIN}",
-                    c.moved_from.as_ref().unwrap_or(&c.address)
-                );
+                return Err(crate::state::error::Refused::error(
+                    "plan_stale",
+                    format!(
+                        "{} changed in state after this plan was made (another run?).",
+                        c.moved_from.as_ref().unwrap_or(&c.address)
+                    ),
+                ));
             }
         }
         // ...and so must the resources those changes read (directly or through data sources):
@@ -899,12 +903,14 @@ impl ResourceEngine {
                             .push((p.address.clone(), p.prior_version));
                     }
                     if !unchanged_since_plan(p) {
-                        anyhow::bail!(
-                            "{} (read by {}) changed in state after this plan was made \
-                             (another run?). {PLAN_AGAIN}",
-                            p.address,
-                            c.address
-                        );
+                        return Err(crate::state::error::Refused::error(
+                            "plan_stale",
+                            format!(
+                                "{} (read by {}) changed in state after this plan was made \
+                             (another run?).",
+                                p.address, c.address
+                            ),
+                        ));
                     }
                 }
             }
@@ -3370,11 +3376,6 @@ fn stored_secrets(stored: &HashMap<String, StoredInstance>) -> Vec<String> {
     }
     out
 }
-
-/// The way out of a plan made stale by another run: a new plan (`apply` makes one; a saved
-/// plan file cannot be applied again).
-const PLAN_AGAIN: &str =
-    "Plan again: run `oxid apply` (it plans anew), or `oxid plan -out` again for a saved plan.";
 
 /// What history shows (and, from 0.5.0, stores) for a sensitive value.
 pub const SENSITIVE_VALUE: &str = "(sensitive value)";

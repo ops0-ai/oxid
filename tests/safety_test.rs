@@ -363,6 +363,23 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     // The killed run leaves its locks; `state unlock --run` releases all of them.
     apply_killed_after(dir.path(), "null_resource.a");
     assert!(count(dir.path(), "resource_locks") > 0);
+    // Read-only commands report the dead run and the journaled create, and change nothing.
+    for args in [
+        &["state", "list"][..],
+        &["query", "SELECT COUNT(*) AS n FROM resources"],
+    ] {
+        let out = ok(oxid(dir.path(), args));
+        assert!(
+            out.contains("is still marked running, but its process")
+                && out.contains("may exist in reality but is not in state"),
+            "{out}"
+        );
+    }
+    assert!(count(dir.path(), "resource_locks") > 0);
+    assert_eq!(
+        query(dir.path(), "SELECT status FROM runs")[0]["status"],
+        "running"
+    );
     let run = query(dir.path(), "SELECT id FROM runs")[0]["id"]
         .as_str()
         .unwrap()
@@ -370,8 +387,10 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     let out = ok(oxid(dir.path(), &["state", "unlock", "--run", &run]));
     assert!(out.contains("Released 2 lock"), "{out}");
     assert_eq!(count(dir.path(), "resource_locks"), 0);
-    let runs = query(dir.path(), "SELECT status FROM runs");
+    let runs = query(dir.path(), "SELECT status, completed_at FROM runs");
     assert_eq!(runs[0]["status"], "crashed");
+    // It never completed: when it was noticed is not when it stopped.
+    assert!(runs[0]["completed_at"].is_null(), "{runs:?}");
 
     // The create is journaled: reported, and blocked until cleared.
     let plan = ok(oxid(dir.path(), &["plan"]));

@@ -96,21 +96,34 @@ $f$";
 /// A column of a query view of `table` (read as `r`): secrets redacted, as
 /// `sqlite::QUERY_REDACTIONS`. Sensitive attributes and outputs read `(sensitive value)`;
 /// provider private data and the journal's planned objects read NULL.
-fn query_view_column(views: &str, schema: &str, table: &str, column: &str) -> String {
+/// `columns` are all of the table's (a table from before migration 8 has no `stored_masked`).
+fn query_view_column(
+    views: &str,
+    schema: &str,
+    table: &str,
+    column: &str,
+    columns: &[String],
+) -> String {
     let quoted = format!("\"{}\"", column.replace('"', "\"\""));
     let expr = match (table, column) {
         ("resources", "attributes_json") => {
             format!("{views}.oxid_redact(r.attributes_json, r.sensitive_attrs)")
         }
         ("resources", "private") => "NULL::bytea".to_string(),
-        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks,
-        // or, once it is gone, show nothing but `id`.
+        // History is stored masked (0.5.0 on): rows marked so when written are shown as
+        // stored. Older rows are masked by the resource's marks, or, once it is gone, show
+        // nothing but `id`.
         ("resource_history", "attributes_json") => format!(
-            "{views}.oxid_redact(r.attributes_json, COALESCE((SELECT x.sensitive_attrs FROM \
+            "CASE WHEN {} THEN r.attributes_json ELSE \
+             {views}.oxid_redact(r.attributes_json, COALESCE((SELECT x.sensitive_attrs FROM \
              {schema}.resources x WHERE x.workspace_id = r.workspace_id AND x.address = \
              r.address), (SELECT COALESCE(jsonb_agg(k), '[]'::jsonb) FROM jsonb_object_keys(\
              CASE WHEN jsonb_typeof(r.attributes_json) = 'object' THEN r.attributes_json END) k \
-             WHERE k <> 'id')))"
+             WHERE k <> 'id'))) END",
+            match columns.iter().any(|c| c == "stored_masked") {
+                true => "r.stored_masked = 1",
+                false => "false",
+            }
         ),
         ("pending_ops", "planned_json") => "NULL::jsonb".to_string(),
         ("resource_outputs", "output_value") => {
@@ -119,6 +132,55 @@ fn query_view_column(views: &str, schema: &str, table: &str, column: &str) -> St
         _ => format!("r.{quoted}"),
     };
     format!("{expr} AS {quoted}")
+}
+
+/// The SELECT of the query view of `table`, from its columns as they are now.
+async fn query_view_select(
+    conn: &mut sqlx::PgConnection,
+    views: &str,
+    schema: &str,
+    table: &str,
+) -> Result<String> {
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_all(&mut *conn)
+    .await
+    .with_context(|| format!("Failed to read the columns of {schema}.{table}"))?;
+    let select: Vec<String> = columns
+        .iter()
+        .map(|c| query_view_column(views, schema, table, c, &columns))
+        .collect();
+    Ok(format!(
+        "SELECT {} FROM {schema}.{table} r",
+        select.join(", ")
+    ))
+}
+
+/// Migration 8, in code: the query views of `runs` and `resource_history`, if
+/// `setup-query-role` made them, get the new columns (and history's new redaction rule).
+/// `CREATE OR REPLACE` keeps the query role's grants (DROP would remove them); columns are
+/// only appended, which it allows.
+async fn v8_views(tx: &mut sqlx::PgConnection, schema: &str) -> Result<()> {
+    let views = query_view_schema(schema)?;
+    for table in ["runs", "resource_history"] {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(format!("{views}.{table}"))
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists {
+            let select = query_view_select(tx, &views, schema, table).await?;
+            sqlx::query(&format!(
+                "CREATE OR REPLACE VIEW {views}.{table} AS {select}"
+            ))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Said when a connection with TLS verified fails.
@@ -360,24 +422,9 @@ impl PostgresBackend {
             format!("CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {REDACT_FUNCTION_BODY}"),
         ];
         for table in &tables {
-            let columns: Vec<String> = sqlx::query_scalar(
-                "SELECT column_name::text FROM information_schema.columns
-                 WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
-            )
-            .bind(schema)
-            .bind(table)
-            .fetch_all(&mut *tx)
-            .await
-            .with_context(|| format!("Failed to read the columns of {schema}.{table}"))?;
-            let select: Vec<String> = columns
-                .iter()
-                .map(|c| query_view_column(&views, schema, table, c))
-                .collect();
+            let select = query_view_select(&mut tx, &views, schema, table).await?;
             statements.push(format!("DROP VIEW IF EXISTS {views}.{table}"));
-            statements.push(format!(
-                "CREATE VIEW {views}.{table} AS SELECT {} FROM {schema}.{table} r",
-                select.join(", ")
-            ));
+            statements.push(format!("CREATE VIEW {views}.{table} AS {select}"));
         }
         statements.push(format!("GRANT USAGE ON SCHEMA {views} TO {role}"));
         let view_names: Vec<String> = tables.iter().map(|t| format!("{views}.{t}")).collect();
@@ -896,6 +943,11 @@ impl StateBackend for PostgresBackend {
                     .await
                     .context("Postgres migration 6 failed")?;
             }
+            if *version == 8 {
+                v8_views(&mut tx, &self.schema)
+                    .await
+                    .context("Postgres migration 8 failed")?;
+            }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
                 .bind(version)
                 .bind(Self::now_dt())
@@ -1267,14 +1319,14 @@ impl StateBackend for PostgresBackend {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected() as usize;
+        // completed_at stays NULL: the run never completed, and when it stopped is unknown.
         sqlx::query(
-            "UPDATE runs SET status = $3, completed_at = $4
-             WHERE workspace_id = $1 AND holder = $2 AND status = $5",
+            "UPDATE runs SET status = $3
+             WHERE workspace_id = $1 AND holder = $2 AND status = $4",
         )
         .bind(workspace_id)
         .bind(holder)
         .bind(run_status::CRASHED)
-        .bind(Self::now_dt())
         .bind(run_status::RUNNING)
         .execute(&mut *tx)
         .await?;
@@ -1589,12 +1641,13 @@ impl StateBackend for PostgresBackend {
         operation: &str,
         resources_planned: i32,
         holder: &str,
+        agent_id: Option<&str>,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_dt();
         sqlx::query(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder)
-             VALUES ($1, $2, $3, 'running', $4, $5, $6)",
+            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder, agent_id)
+             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7)",
         )
         .bind(&id)
         .bind(workspace_id)
@@ -1602,6 +1655,7 @@ impl StateBackend for PostgresBackend {
         .bind(operation)
         .bind(resources_planned)
         .bind(holder)
+        .bind(agent_id)
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -1613,10 +1667,12 @@ impl StateBackend for PostgresBackend {
         status: &str,
         resources_succeeded: i32,
         resources_failed: i32,
+        error_code: Option<&str>,
     ) -> Result<()> {
         let now = Self::now_dt();
         sqlx::query(
-            "UPDATE runs SET completed_at = $2, status = $3, resources_succeeded = $4, resources_failed = $5
+            "UPDATE runs SET completed_at = $2, status = $3, resources_succeeded = $4, resources_failed = $5,
+                error_code = $6
              WHERE id = $1",
         )
         .bind(run_id)
@@ -1624,9 +1680,39 @@ impl StateBackend for PostgresBackend {
         .bind(status)
         .bind(resources_succeeded)
         .bind(resources_failed)
+        .bind(error_code)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn record_refused_run(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        holder: &str,
+        agent_id: Option<&str>,
+        error_code: &str,
+        message: &str,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
+                resources_planned, error_message, holder, agent_id, error_code)
+             VALUES ($1, $2, $3, $3, $4, $5, 0, $6, $7, $8, $9)",
+        )
+        .bind(&id)
+        .bind(workspace_id)
+        .bind(Self::now_dt())
+        .bind(run_status::REFUSED)
+        .bind(operation)
+        .bind(message)
+        .bind(holder)
+        .bind(agent_id)
+        .bind(error_code)
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
     }
 
     async fn record_resource_results(
@@ -1694,10 +1780,12 @@ impl StateBackend for PostgresBackend {
     async fn get_latest_run(&self, workspace_id: &str) -> Result<Option<RunRecord>> {
         let row = sqlx::query(
             "SELECT id, workspace_id, started_at, completed_at, status, operation,
-                    resources_planned, resources_succeeded, resources_failed, error_message, holder
-             FROM runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT 1",
+                    resources_planned, resources_succeeded, resources_failed, error_message, holder,
+                    agent_id, error_code
+             FROM runs WHERE workspace_id = $1 AND status <> $2 ORDER BY started_at DESC LIMIT 1",
         )
         .bind(workspace_id)
+        .bind(run_status::REFUSED)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1707,11 +1795,13 @@ impl StateBackend for PostgresBackend {
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         let rows = sqlx::query(
             "SELECT id, workspace_id, started_at, completed_at, status, operation,
-                    resources_planned, resources_succeeded, resources_failed, error_message, holder
-             FROM runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT $2",
+                    resources_planned, resources_succeeded, resources_failed, error_message, holder,
+                    agent_id, error_code
+             FROM runs WHERE workspace_id = $1 AND status <> $3 ORDER BY started_at DESC LIMIT $2",
         )
         .bind(workspace_id)
         .bind(limit as i64)
+        .bind(run_status::REFUSED)
         .fetch_all(&self.pool)
         .await?;
 
@@ -1732,8 +1822,8 @@ impl StateBackend for PostgresBackend {
         let now = Self::now_dt();
         let attrs = attributes_json.map(parse_json);
         sqlx::query(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 1)",
         )
         .bind(&id)
         .bind(workspace_id)
@@ -1943,6 +2033,32 @@ impl StateBackend for PostgresBackend {
         }
 
         Ok((columns, result))
+    }
+
+    async fn query_schema(&self) -> Result<Vec<(String, Vec<String>)>> {
+        // What `oxid query` reads: the redacted views, which exist once setup-query-role ran.
+        let views = query_view_schema(&self.schema)?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT table_name::text, column_name::text FROM information_schema.columns
+             WHERE table_schema = $1 ORDER BY table_name, ordinal_position",
+        )
+        .bind(&views)
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.is_empty() {
+            anyhow::bail!(
+                "oxid query is not set up on this PostgreSQL state yet: run `oxid state \
+                 setup-query-role` once as the oxid database user"
+            );
+        }
+        let mut schema: Vec<(String, Vec<String>)> = Vec::new();
+        for (table, column) in rows {
+            match schema.last_mut() {
+                Some((t, columns)) if *t == table => columns.push(column),
+                _ => schema.push((table, vec![column])),
+            }
+        }
+        Ok(schema)
     }
 
     // ─── Import ─────────────────────────────────────────────────────────────
@@ -2528,8 +2644,8 @@ async fn write_batch_by_set(
     if !changes.is_empty() {
         let now = PostgresBackend::now_dt();
         sqlx::query(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-             SELECT *, $7 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[])",
+            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
+             SELECT *, $7, 1 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[])",
         )
         .bind(
             changes
@@ -2673,8 +2789,8 @@ async fn insert_history(
     run_id: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 1)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(workspace_id)
@@ -2732,5 +2848,7 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
         resources_failed: row.try_get("resources_failed").unwrap_or_default(),
         error_message: row.try_get("error_message").unwrap_or_default(),
         holder: row.try_get("holder").unwrap_or_default(),
+        agent_id: row.try_get("agent_id").unwrap_or_default(),
+        error_code: row.try_get("error_code").unwrap_or_default(),
     }
 }

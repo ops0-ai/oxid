@@ -29,7 +29,12 @@ fn state_err(e: &anyhow::Error) -> &StateError {
 /// private data are redacted, and the tables themselves cannot be read around that.
 /// `bypasses` are queries that try to reach the unredacted tables: each must fail or show
 /// no secret.
-async fn check_query_redacts_secrets(b: &dyn StateBackend, bypasses: &[String]) {
+/// `legacy` makes every history row so far one written before oxid recorded `stored_masked`.
+async fn check_query_redacts_secrets(
+    b: &dyn StateBackend,
+    bypasses: &[String],
+    legacy: impl AsyncFnOnce(),
+) {
     let ws = b.create_workspace("redact").await.unwrap();
     let mut r = ResourceState::new(&ws, "random_password", "p", "random_password.p");
     let attrs = serde_json::json!({
@@ -47,6 +52,28 @@ async fn check_query_redacts_secrets(b: &dyn StateBackend, bypasses: &[String]) 
             .await
             .unwrap();
     }
+    legacy().await;
+    // A row stored masked, as every row is now, of a resource since replaced or deleted: shown
+    // as stored, its non-secret attributes included.
+    let masked = serde_json::json!({
+        "id": "m1", "triggers": {"gateway": "visible-trigger"}, "result": "(sensitive value)",
+    });
+    b.record_resource_history(
+        &ws,
+        "random_pet.gone",
+        "delete",
+        Some(&masked.to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let rows = b
+        .query_raw("SELECT address, attributes_json FROM resource_history ORDER BY address")
+        .await
+        .unwrap();
+    let row = |a: &str| &rows.iter().find(|r| r["address"] == a).unwrap()["attributes_json"];
+    assert_eq!(row("random_pet.gone"), &masked, "{rows:?}");
+    assert_eq!(row("random_password.gone")["length"], "(sensitive value)");
     b.add_pending_op(&oxid::state::models::PendingOp {
         id: "op-redact".into(),
         workspace_id: ws.clone(),
@@ -645,9 +672,9 @@ async fn check_locked_by_others(b: &dyn StateBackend, ws_name: &str) {
     b.acquire_locks(&other, &s(&["f"]), "them", 300)
         .await
         .unwrap();
-    let alive = b.start_run(&ws, "apply", 1, "them").await.unwrap();
-    let dead = b.start_run(&ws, "apply", 1, "gone").await.unwrap();
-    let mine = b.start_run(&ws, "apply", 1, "me").await.unwrap();
+    let alive = b.start_run(&ws, "apply", 1, "them", None).await.unwrap();
+    let dead = b.start_run(&ws, "apply", 1, "gone", None).await.unwrap();
+    let mine = b.start_run(&ws, "apply", 1, "me", None).await.unwrap();
     let rows = [
         (&ws, "e", Some(&alive)),
         (&ws, "e", Some(&alive)),
@@ -818,8 +845,8 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert!(pending_addresses(b, &ws).await.is_empty());
 
     // A dead holder: its locks go and its running runs become crashed; others stay.
-    let run = b.start_run(&ws, "apply", 1, "dead").await.unwrap();
-    let other = b.start_run(&ws, "apply", 1, "alive").await.unwrap();
+    let run = b.start_run(&ws, "apply", 1, "dead", None).await.unwrap();
+    let other = b.start_run(&ws, "apply", 1, "alive", None).await.unwrap();
     b.acquire_locks(&ws, &s(&["x", "y"]), "dead", 60)
         .await
         .unwrap();
@@ -835,7 +862,8 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(status(&other), "running");
     let dead = runs.iter().find(|r| r.id == run).unwrap();
     assert_eq!(dead.holder.as_deref(), Some("dead"));
-    assert!(dead.completed_at.is_some());
+    // It never completed: when it was noticed is not when it stopped.
+    assert!(dead.completed_at.is_none());
 }
 
 /// `commit_batch`: every write in one transaction, all or none.
@@ -946,7 +974,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
 async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     use oxid::state::models::ResourceResult;
     let ws = b.create_workspace(ws_name).await.unwrap();
-    let run = b.start_run(&ws, "apply", 2, "me").await.unwrap();
+    let run = b.start_run(&ws, "apply", 2, "me", None).await.unwrap();
     let result = |address: &str, status: &str, error: Option<&str>| ResourceResult {
         address: address.into(),
         action: "create".into(),
@@ -986,7 +1014,114 @@ async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(rows[1]["status"], "succeeded");
 }
 
+/// Runs record their agent and error code. Refused runs are recorded already completed and
+/// are not runs where oxid asks whether a workspace has run: a crashed run behind 60 refusals
+/// is still among the last 50 runs (so it is still reaped).
+async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    assert!(b.get_latest_run(&ws).await.unwrap().is_none());
+    let crashed = b
+        .start_run(&ws, "apply", 1, "gone", Some("agent-a"))
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        b.record_refused_run(&ws, "apply", "me", Some("agent-b"), "lock_held", "held")
+            .await
+            .unwrap();
+    }
+    let runs = b.list_runs(&ws, 50).await.unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].id, crashed);
+    assert_eq!(runs[0].agent_id.as_deref(), Some("agent-a"));
+    assert_eq!(b.get_latest_run(&ws).await.unwrap().unwrap().id, crashed);
+    let done = b.start_run(&ws, "apply", 1, "me", None).await.unwrap();
+    b.complete_run(&done, "failed", 0, 1, Some("apply_failed"))
+        .await
+        .unwrap();
+    let latest = b.get_latest_run(&ws).await.unwrap().unwrap();
+    assert_eq!(latest.id, done);
+    assert_eq!(latest.error_code.as_deref(), Some("apply_failed"));
+    assert_eq!(latest.agent_id, None);
+    let refused = b
+        .query_raw(
+            "SELECT status, agent_id, error_code, error_message, completed_at FROM runs \
+             WHERE status = 'refused'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.len(), 60);
+    assert_eq!(refused[0]["agent_id"], "agent-b");
+    assert_eq!(refused[0]["error_code"], "lock_held");
+    assert_eq!(refused[0]["error_message"], "held");
+    assert!(!refused[0]["completed_at"].is_null());
+}
+
+/// `query_schema` lists every table `oxid query` can read with its columns, and a query naming
+/// a column or table that does not exist is told the real ones.
+async fn check_query_schema(b: &dyn StateBackend) {
+    let schema = b.query_schema().await.unwrap();
+    let columns = |t: &str| &schema.iter().find(|(n, _)| n == t).unwrap().1;
+    for table in [
+        "workspaces",
+        "resources",
+        "resource_history",
+        "runs",
+        "run_resources",
+        "pending_ops",
+        "resource_outputs",
+        "resource_locks",
+        "schema_migrations",
+    ] {
+        assert!(
+            schema.iter().any(|(t, _)| t == table),
+            "{table}: {schema:?}"
+        );
+    }
+    assert!(columns("runs").iter().any(|c| c == "agent_id"));
+    assert!(columns("resource_history")
+        .iter()
+        .any(|c| c == "stored_masked"));
+    let e = execute_query(b, "SELECT id, agent FROM runs", QueryFormat::Json)
+        .await
+        .unwrap_err();
+    let text = format!("{e:#}");
+    assert!(text.contains("runs: id, workspace_id"), "{text}");
+    assert!(text.contains("agent_id"), "{text}");
+    assert!(!text.contains("resource_history:"), "{text}");
+    let e = execute_query(b, "SELECT * FROM locks", QueryFormat::Json)
+        .await
+        .unwrap_err();
+    let text = format!("{e:#}");
+    assert!(
+        text.contains("Tables: ") && text.contains("resource_locks"),
+        "{text}"
+    );
+    let json = oxid::state::query::format_schema(b, true).await.unwrap();
+    let map: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(map["runs"][0], "id");
+}
+
 // ─── SQLite ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sqlite_agent_and_refused_runs() {
+    check_agent_and_refused_runs(&sqlite().await, "ws").await;
+}
+
+/// The schema, and `sqlite_master` lists every table, also those the query does not name.
+#[tokio::test]
+async fn sqlite_query_schema() {
+    let b = sqlite().await;
+    check_query_schema(&b).await;
+    let rows = b
+        .query_raw("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .await
+        .unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    for table in ["resources", "runs", "pending_ops", "resource_history"] {
+        assert!(names.contains(&table), "{names:?}");
+    }
+}
 
 #[tokio::test]
 async fn sqlite_run_results() {
@@ -1191,8 +1326,17 @@ async fn sqlite_query_redacts_secrets() {
         "SELECT planned_json FROM main.pending_ops",
         "SELECT output_value FROM main.resource_outputs",
     ];
-    let b = sqlite().await;
-    check_query_redacts_secrets(&b, &s(&bypasses)).await;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    check_query_redacts_secrets(&b, &s(&bypasses), async || {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE resource_history SET stored_masked = NULL", [])
+            .unwrap();
+    })
+    .await;
     // Unqualified table names resolve to oxid's own tables again afterwards.
     let ws = b.get_workspace("redact").await.unwrap().unwrap().id;
     let r = b
@@ -1313,7 +1457,7 @@ async fn sqlite_upgrades_v044_in_place() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 7);
+    assert_eq!(rows[0]["v"], oxid::state::migration::LATEST_VERSION);
 }
 
 /// A database at migration 2 (v0.5 before provider private data).
@@ -1467,7 +1611,7 @@ async fn sqlite_v4_rewrites_imported_addresses() {
         row("SELECT MAX(version) AS v FROM schema_migrations")
             .await
             .unwrap()[0]["v"],
-        7
+        oxid::state::migration::LATEST_VERSION
     );
 }
 
@@ -1561,7 +1705,7 @@ async fn sqlite_v6_rewrites_imported_marks() {
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
         .await
         .unwrap();
-    assert_eq!(rows[0]["v"], 7);
+    assert_eq!(rows[0]["v"], oxid::state::migration::LATEST_VERSION);
 
     // A cty path left in a row (written by another tool) is still read as a mark.
     conn.execute(
@@ -1770,7 +1914,14 @@ mod pg {
         .iter()
         .map(|q| q.replace("SCHEMA", &t.name))
         .collect();
-        check_query_redacts_secrets(&b, &bypasses).await;
+        let legacy = format!(
+            "UPDATE {}.resource_history SET stored_masked = NULL",
+            t.name
+        );
+        check_query_redacts_secrets(&b, &bypasses, async || {
+            sqlx::query(&legacy).execute(&t.raw().await).await.unwrap();
+        })
+        .await;
         // Statistics on the tables are not readable either (no privilege on them): several
         // rows sharing a secret make it a most common value.
         let ws = b.get_workspace("redact").await.unwrap().unwrap().id;
@@ -1890,7 +2041,7 @@ mod pg {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, oxid::state::migration::LATEST_VERSION);
         pool.close().await;
         t.drop().await;
     }
@@ -1906,6 +2057,68 @@ mod pg {
     async fn pg_journal_and_holders() {
         let t = pg_or_skip!();
         check_journal_and_holders(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_agent_and_refused_runs() {
+        let t = pg_or_skip!();
+        check_agent_and_refused_runs(&t.query_backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    /// The schema of the query views; before setup-query-role, a refusal naming it.
+    #[tokio::test]
+    async fn pg_query_schema() {
+        let t = pg_or_skip!();
+        let e = t.backend().await.query_schema().await.unwrap_err();
+        assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
+        check_query_schema(&t.query_backend().await).await;
+        t.drop().await;
+    }
+
+    /// Migration 8 adds its columns to query views made before it, keeping the role's grants.
+    #[tokio::test]
+    async fn pg_v8_rebuilds_the_query_views() {
+        let t = pg_or_skip!();
+        let b = t.query_backend().await;
+        let raw = t.raw().await;
+        // Back to migration 7, with views made from its columns.
+        let undo = format!(
+            "ALTER TABLE {s}.runs DROP COLUMN agent_id CASCADE, DROP COLUMN error_code CASCADE; \
+             ALTER TABLE {s}.resource_history DROP COLUMN stored_masked CASCADE; \
+             DELETE FROM {s}.schema_migrations WHERE version = 8",
+            s = t.name
+        );
+        sqlx::raw_sql(&undo).execute(&raw).await.unwrap();
+        b.setup_query_role(None).await.unwrap();
+        assert!(b.query_raw("SELECT agent_id FROM runs").await.is_err());
+        b.initialize().await.unwrap();
+        let ws = b.get_workspace("default").await.unwrap();
+        let ws = match ws {
+            Some(w) => w.id,
+            None => b.create_workspace("default").await.unwrap(),
+        };
+        b.start_run(&ws, "apply", 0, "me", Some("agent-a"))
+            .await
+            .unwrap();
+        let rows = b.query_raw("SELECT agent_id FROM runs").await.unwrap();
+        assert_eq!(rows[0]["agent_id"], "agent-a");
+        b.record_resource_history(
+            &ws,
+            "a.b",
+            "create",
+            Some(r#"{"id":"x","t":"shown"}"#),
+            None,
+        )
+        .await
+        .unwrap();
+        let rows = b
+            .query_raw("SELECT attributes_json, stored_masked FROM resource_history")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["attributes_json"]["t"], "shown");
+        assert_eq!(rows[0]["stored_masked"], 1);
         t.drop().await;
     }
 
@@ -2037,7 +2250,7 @@ mod pg {
         );
         assert_eq!(
             one("SELECT MAX(version)::text FROM schema_migrations").await,
-            "7"
+            oxid::state::migration::LATEST_VERSION.to_string()
         );
         pool.close().await;
         t.drop().await;
@@ -2080,7 +2293,7 @@ mod pg {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(v, "7");
+        assert_eq!(v, oxid::state::migration::LATEST_VERSION.to_string());
 
         // A cty path left in a row (written by another tool) is still read as a mark.
         sqlx::query(

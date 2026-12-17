@@ -39,6 +39,27 @@ pub enum StateError {
     NotLocked { address: String },
 }
 
+/// A command refused before it changed anything, with a stable code (`lock_held`,
+/// `plan_stale`, `saved_plan_mismatch`, `pending_operations`): `apply` records it as a
+/// `refused` run. Displays as its message alone.
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct Refused {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refused {
+    /// A refusal as an error.
+    pub fn error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+        Refused {
+            code,
+            message: message.into(),
+        }
+        .into()
+    }
+}
+
 /// A transaction's COMMIT failed, so whether its writes were saved is unknown: they must not
 /// be written again (a replay would duplicate them, or see them as stale).
 #[derive(Debug, Error)]

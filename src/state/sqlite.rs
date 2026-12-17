@@ -500,14 +500,14 @@ impl StateBackend for SqliteBackend {
             "DELETE FROM resource_locks WHERE workspace_id = ?1 AND locked_by = ?2",
             params![workspace_id, holder],
         )?;
+        // completed_at stays NULL: the run never completed, and when it stopped is unknown.
         tx.execute(
-            "UPDATE runs SET status = ?3, completed_at = ?4
-             WHERE workspace_id = ?1 AND holder = ?2 AND status = ?5",
+            "UPDATE runs SET status = ?3
+             WHERE workspace_id = ?1 AND holder = ?2 AND status = ?4",
             params![
                 workspace_id,
                 holder,
                 run_status::CRASHED,
-                Self::now(),
                 run_status::RUNNING
             ],
         )?;
@@ -876,14 +876,15 @@ impl StateBackend for SqliteBackend {
         operation: &str,
         resources_planned: i32,
         holder: &str,
+        agent_id: Option<&str>,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder)
-             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6)",
-            params![id, workspace_id, now, operation, resources_planned, holder],
+            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder, agent_id)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7)",
+            params![id, workspace_id, now, operation, resources_planned, holder, agent_id],
         )?;
         Ok(id)
     }
@@ -894,15 +895,48 @@ impl StateBackend for SqliteBackend {
         status: &str,
         resources_succeeded: i32,
         resources_failed: i32,
+        error_code: Option<&str>,
     ) -> Result<()> {
         let now = Self::now();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE runs SET completed_at = ?2, status = ?3, resources_succeeded = ?4, resources_failed = ?5
+            "UPDATE runs SET completed_at = ?2, status = ?3, resources_succeeded = ?4, resources_failed = ?5,
+                error_code = ?6
              WHERE id = ?1",
-            params![run_id, now, status, resources_succeeded, resources_failed],
+            params![run_id, now, status, resources_succeeded, resources_failed, error_code],
         )?;
         Ok(())
+    }
+
+    async fn record_refused_run(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        holder: &str,
+        agent_id: Option<&str>,
+        error_code: &str,
+        message: &str,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Self::now();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
+                resources_planned, error_message, holder, agent_id, error_code)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                workspace_id,
+                now,
+                run_status::REFUSED,
+                operation,
+                message,
+                holder,
+                agent_id,
+                error_code
+            ],
+        )?;
+        Ok(id)
     }
 
     async fn record_resource_results(
@@ -944,10 +978,14 @@ impl StateBackend for SqliteBackend {
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE workspace_id = ?1 ORDER BY started_at DESC LIMIT ?2"
+            "SELECT {RUN_COLUMNS} FROM runs WHERE workspace_id = ?1 AND status <> ?3
+             ORDER BY started_at DESC LIMIT ?2"
         ))?;
         let rows = stmt
-            .query_map(params![workspace_id, limit as i64], run_from_row)?
+            .query_map(
+                params![workspace_id, limit as i64, run_status::REFUSED],
+                run_from_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1027,8 +1065,9 @@ impl StateBackend for SqliteBackend {
             let wanted = |t: &str| {
                 lower.contains(t) || (t == "resources" && lower.contains("resource_history"))
             };
-            for table in tables.iter().filter(|t| wanted(t)) {
-                copy_table(&tx, &isolated, table)
+            // The others as empty tables, so `sqlite_master` lists every table.
+            for table in &tables {
+                copy_table(&tx, &isolated, table, wanted(table))
                     .with_context(|| format!("Failed to read {table} for the query"))?;
             }
         }
@@ -1048,6 +1087,26 @@ impl StateBackend for SqliteBackend {
             _ => Authorization::Deny,
         }));
         query_read_only(&isolated, sql)
+    }
+
+    async fn query_schema(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut schema = Vec::new();
+        for table in tables {
+            let columns = conn
+                .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
+                .query_map([&table], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            schema.push((table, columns));
+        }
+        Ok(schema)
     }
 
     // ─── Import ─────────────────────────────────────────────────────────────
@@ -1333,8 +1392,9 @@ macro_rules! redact_sql {
 /// journal's planned objects read NULL. As `postgres::query_view_column`.
 const QUERY_REDACTIONS: &[(&str, &str)] = &[
     (
-        // History is stored masked (0.5.0 on); older rows are masked by the resource's marks,
-        // or, once it is gone, show nothing but `id`.
+        // History is stored masked (0.5.0 on): rows marked so when written are shown as
+        // stored. Older rows are masked by the resource's marks, or, once it is gone, show
+        // nothing but `id`.
         "resource_history",
         concat!(
             "UPDATE resource_history SET attributes_json = ",
@@ -1345,6 +1405,7 @@ const QUERY_REDACTIONS: &[(&str, &str)] = &[
                  CASE WHEN json_valid(attributes_json) THEN (SELECT json_group_array(key) \
                  FROM json_each(attributes_json) WHERE key <> 'id') END)"
             ),
+            " WHERE stored_masked IS NOT 1",
         ),
     ),
     (
@@ -1371,10 +1432,10 @@ fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 }
 
 /// Copy `table` of `src` into `dst`: the same columns (untyped, so every value keeps its
-/// type) and rows, in rowid order.
+/// type) and, with `rows`, its rows in rowid order.
 // shortcut: copies whole tables into memory per query; for very large states, copy only the
 // columns and rows a query needs.
-fn copy_table(src: &Connection, dst: &Connection, table: &str) -> rusqlite::Result<()> {
+fn copy_table(src: &Connection, dst: &Connection, table: &str, rows: bool) -> rusqlite::Result<()> {
     let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let mut select = src.prepare(&format!("SELECT * FROM main.{}", quote(table)))?;
     let columns: Vec<String> = select.column_names().iter().map(|c| quote(c)).collect();
@@ -1383,6 +1444,9 @@ fn copy_table(src: &Connection, dst: &Connection, table: &str) -> rusqlite::Resu
         quote(table),
         columns.join(", ")
     ))?;
+    if !rows {
+        return Ok(());
+    }
     let tx = dst.unchecked_transaction()?;
     {
         let placeholders = vec!["?"; columns.len()].join(", ");
@@ -1686,8 +1750,8 @@ fn insert_history(
     run_id: Option<&str>,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
         params![
             uuid::Uuid::new_v4().to_string(),
             workspace_id,
@@ -1731,7 +1795,8 @@ fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
 }
 
 const RUN_COLUMNS: &str = "id, workspace_id, started_at, completed_at, status, operation,
-    resources_planned, resources_succeeded, resources_failed, error_message, holder";
+    resources_planned, resources_succeeded, resources_failed, error_message, holder, agent_id,
+    error_code";
 
 fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
@@ -1746,6 +1811,8 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         resources_failed: row.get(8)?,
         error_message: row.get(9)?,
         holder: row.get(10)?,
+        agent_id: row.get(11)?,
+        error_code: row.get(12)?,
     })
 }
 

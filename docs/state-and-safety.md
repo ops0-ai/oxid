@@ -12,7 +12,7 @@ $ oxid apply -t aws_s3_bucket.logs      # agent B, same state, same time
 # both run: they lock different rows
 
 $ oxid apply                             # agent C, answered "yes" after A changed it
-Error: aws_instance.api changed in state after this plan was made (another run?). Plan again: run `oxid apply` (it plans anew), or `oxid plan -out` again for a saved plan.
+Error: aws_instance.api changed in state after this plan was made (another run?). Plan again: run `oxid apply`. Pull first if your checkout may be older than the change that made this plan stale: a plan made from it would revert that change.
 ```
 
 ### State as a database
@@ -43,3 +43,37 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
 - **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, `oxid show`, `state show` and logs (saved plan files hold it in plain text, as Terraform's do, and are written 0600), and an output that exposes one must say `sensitive = true`.
 - **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. Adding or removing `count` moves the resource instead of recreating it.
 - **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Integers up to 64 bits reach providers exactly.
+
+### The state schema
+
+What `oxid query` reads, table by table. `oxid query --schema` lists the tables and columns of your
+state (`-f json` for `{table: [column, ...]}`); a query naming a column or table that does not exist
+is answered with the real ones. On SQLite, `SELECT name FROM sqlite_master` lists the tables too.
+
+| Table | One row per | Columns worth knowing |
+|---|---|---|
+| `workspaces` | workspace | `name`; `serial` goes up with every state change; `lineage` |
+| `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below) |
+| `resource_history` | change to a resource | `address`, `action` (`create`, `update`, `delete`, `replace`, `move`, `import`), `attributes_json` after the change (stored masked), `captured_at`, `run_id`; `stored_masked` is 1 for rows recorded as masked when written (NULL: written by an earlier version, redacted when queried) |
+| `runs` | `apply`, `destroy`, `sync` or `import`, including refused applies | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message` |
+| `run_resources` | resource a run changed | `run_id`, `resource_address`, `action`, `status`, `error_message` |
+| `resource_locks` | lock held | `resource_address`, `locked_by`, `locked_at`, `expires_at` |
+| `pending_ops` | operation started but never saved (the crash journal) | `address`, `action`, `run_id`, `created_at` |
+| `resource_outputs` | output | `output_name`, `output_value` (sensitive ones read `(sensitive value)`), `sensitive` |
+
+**`resources.version`** is the row's version for optimistic concurrency, not a count of changes to
+the resource. A new row (a create, the new object of a replacement, a move) starts at the
+workspace's `serial + 1`, which goes up with every state change, and an in-place update adds 1, so
+it never repeats for an address: three resources created together read 1, 2 and 3, and a resource
+replaced twice can read 12.
+
+**`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died; `completed_at`
+stays empty, since when it stopped is unknown) or `refused` (an apply refused before it changed
+anything, with `error_code` `lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or
+`pending_operations`). Which agent changed what is one join:
+
+```sql
+SELECT h.captured_at, h.address, h.action, r.agent_id, r.status
+FROM resource_history h JOIN runs r ON r.id = h.run_id
+ORDER BY h.captured_at DESC;
+```

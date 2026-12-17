@@ -118,7 +118,7 @@ pub fn process_holder() -> &'static str {
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "unknown".into());
-        let agent = std::env::var("OXID_AGENT_ID")
+        let agent = agent_id()
             .map(|a| format!(" agent={a}"))
             .unwrap_or_default();
         let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
@@ -129,6 +129,18 @@ pub fn process_holder() -> &'static str {
             host_id()
         )
     })
+}
+
+/// The agent running this process, from `OXID_AGENT_ID` when it is set and not empty:
+/// recorded in `runs.agent_id` and in the lock holder.
+pub fn agent_id() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        std::env::var("OXID_AGENT_ID")
+            .ok()
+            .filter(|a| !a.is_empty())
+    })
+    .as_deref()
 }
 
 fn hostname() -> String {

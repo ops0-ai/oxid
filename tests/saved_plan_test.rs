@@ -117,11 +117,29 @@ fn saved_plans_apply_once_and_only_while_current(env: &[(&str, &str)]) {
         run(&["apply", "p2"]),
         "changed in state after this plan was made",
     );
-    // Applying the file again cannot help: the fix is a new plan.
+    // Applying the file again cannot help: the fix is a new plan, made the same way, from an
+    // up-to-date checkout.
     assert!(
-        stale.contains("oxid plan -out") && !stale.contains("Re-run apply"),
+        stale.contains("`oxid plan -out=p2`, then `oxid apply p2`")
+            && stale.contains("Pull first")
+            && !stale.contains("Re-run apply"),
         "{stale}"
     );
+    // Refused before the plan is shown.
+    assert!(!stale.contains("execution plan"), "{stale}");
+
+    // A targeted saved plan names its targets in the command to plan again.
+    std::fs::write(d.join("main.tf"), CONFIG.replace("\"one\"", "\"two\"")).unwrap();
+    ok(run(&["plan", "-target=null_resource.a", "-out=t1"]));
+    ok(run(&["plan", "-target=null_resource.a", "-out=t2"]));
+    ok(run(&["apply", "t1"]));
+    let stale = fails(run(&["apply", "t2"]), "changed in state");
+    assert!(
+        stale.contains("`oxid plan -target=null_resource.a -out=t2`, then `oxid apply t2`"),
+        "{stale}"
+    );
+    std::fs::write(d.join("main.tf"), CONFIG).unwrap();
+    ok(run(&["apply", "-auto-approve"]));
 
     // The configuration changed.
     ok(run(&["plan", "-out=p"]));

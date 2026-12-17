@@ -85,6 +85,15 @@ CREATE INDEX IF NOT EXISTS idx_pending_ops_address ON pending_ops(workspace_id, 
 ALTER TABLE runs ADD COLUMN holder TEXT;
 ";
 
+/// Migration 8 (both backends; PostgreSQL adds `IF NOT EXISTS`): the agent that ran each run,
+/// why a failed or refused run stopped, and which history rows were masked when written
+/// (all from 0.5.0 on; older rows have NULL).
+pub const V8_SQL: &str = "
+ALTER TABLE runs ADD COLUMN agent_id TEXT;
+ALTER TABLE runs ADD COLUMN error_code TEXT;
+ALTER TABLE resource_history ADD COLUMN stored_masked INTEGER
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -95,10 +104,11 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (5, &[V5_RUN_ACTION_WORDS]),
     (6, &[]), // sqlite_v6_marks
     (7, &[SQLITE_V7]),
+    (8, &[V8_SQL]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 7;
+pub const LATEST_VERSION: i64 = 8;
 
 /// Migration 6 (both backends, in code): marks `import tfstate`, `init` and `sync` saved as
 /// Terraform's cty paths become oxid's (see `models::stored_marks`), and the history of those

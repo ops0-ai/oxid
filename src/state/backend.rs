@@ -272,23 +272,38 @@ pub trait StateBackend: Send + Sync {
 
     // ─── Runs ───────────────────────────────────────────────────────────────
 
-    /// Start a new execution run, by `holder` (the process, as it holds locks).
+    /// Start a new execution run, by `holder` (the process, as it holds locks) and the agent
+    /// `agent_id` (see `lock::agent_id`).
     async fn start_run(
         &self,
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
         holder: &str,
+        agent_id: Option<&str>,
     ) -> Result<String>;
 
-    /// Complete an execution run.
+    /// Complete an execution run; `error_code` says why a failed run stopped.
     async fn complete_run(
         &self,
         run_id: &str,
         status: &str,
         resources_succeeded: i32,
         resources_failed: i32,
+        error_code: Option<&str>,
     ) -> Result<()>;
+
+    /// Record a run refused before it changed anything, already completed with status
+    /// `refused`, `error_code` and `message`. Returns its id.
+    async fn record_refused_run(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        holder: &str,
+        agent_id: Option<&str>,
+        error_code: &str,
+        message: &str,
+    ) -> Result<String>;
 
     /// Record per-resource results within a run, in one transaction, as upserts one after
     /// another would (a repeated address keeps its first action and start, and its last
@@ -296,15 +311,16 @@ pub trait StateBackend: Send + Sync {
     async fn record_resource_results(&self, run_id: &str, results: &[ResourceResult])
         -> Result<()>;
 
-    /// Get the latest run for a workspace.
+    /// Get the latest run for a workspace (refused runs are not runs here).
     async fn get_latest_run(&self, workspace_id: &str) -> Result<Option<RunRecord>>;
 
-    /// List recent runs for a workspace.
+    /// List recent runs for a workspace, newest first, without refused runs.
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>>;
 
     // ─── Resource History ────────────────────────────────────────────────────
 
-    /// Record a resource change snapshot.
+    /// Record a resource change snapshot. `attributes_json` must already be masked
+    /// (`engine::history_attributes`): `oxid query` shows the row as stored.
     async fn record_resource_history(
         &self,
         workspace_id: &str,
@@ -332,6 +348,9 @@ pub trait StateBackend: Send + Sync {
 
     /// `query_raw`, plus the column names in SELECT order (JSON objects sort their keys).
     async fn query_with_columns(&self, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)>;
+
+    /// The tables `oxid query` can read, sorted, each with its columns in table order.
+    async fn query_schema(&self) -> Result<Vec<(String, Vec<String>)>>;
 
     // ─── Import ─────────────────────────────────────────────────────────────
 

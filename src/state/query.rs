@@ -55,7 +55,10 @@ pub async fn execute_query(
         bail!("Only SELECT queries are allowed. Use oxid commands for mutations.");
     }
 
-    let (columns, rows) = backend.query_with_columns(sql).await?;
+    let (columns, rows) = match backend.query_with_columns(sql).await {
+        Ok(found) => found,
+        Err(e) => return Err(with_schema_hint(backend, sql, e).await),
+    };
 
     if rows.is_empty() {
         // JSON output stays JSON for scripts.
@@ -71,6 +74,90 @@ pub async fn execute_query(
         QueryFormat::Json => format_json(&columns, &rows),
         QueryFormat::Csv => format_csv(&columns, &rows),
     }
+}
+
+/// What the query named that does not exist: `Some(true)` a table, `Some(false)` a column.
+fn unknown_name(e: &anyhow::Error) -> Option<bool> {
+    for cause in e.chain() {
+        #[cfg(feature = "postgres")]
+        if let Some(code) = cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|e| e.code())
+        {
+            match code.as_ref() {
+                "42P01" => return Some(true),
+                "42703" => return Some(false),
+                _ => {}
+            }
+        }
+        let text = cause.to_string();
+        if text.starts_with("no such table") {
+            return Some(true);
+        }
+        if text.starts_with("no such column") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// `e`, for a table or column that does not exist, with what does: the columns of the tables
+/// the query names, else the tables.
+async fn with_schema_hint(
+    backend: &dyn StateBackend,
+    sql: &str,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let Some(table) = unknown_name(&e) else {
+        return e;
+    };
+    let Ok(schema) = backend.query_schema().await else {
+        return e;
+    };
+    let lower = sql.to_ascii_lowercase();
+    let named: Vec<String> = schema
+        .iter()
+        .filter(|(t, _)| !table && contains_word(&lower, t))
+        .map(|(t, columns)| format!("  {t}: {}", columns.join(", ")))
+        .collect();
+    let hint = match named.is_empty() {
+        true => format!(
+            "Tables: {} (columns: `oxid query --schema`)",
+            schema
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        false => format!("Columns:\n{}", named.join("\n")),
+    };
+    anyhow::anyhow!("{e:#}\n{hint}")
+}
+
+/// Whether `word` appears in `text` with no identifier character on either side.
+fn contains_word(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(word)
+        .any(|(i, _)| !text[..i].ends_with(ident) && !text[i + word.len()..].starts_with(ident))
+}
+
+/// `oxid query --schema`: each table `oxid query` can read with its columns, as text or JSON
+/// (`{table: [column, ...]}`).
+pub async fn format_schema(backend: &dyn StateBackend, json: bool) -> Result<String> {
+    let schema = backend.query_schema().await?;
+    if json {
+        let map: serde_json::Map<String, serde_json::Value> = schema
+            .into_iter()
+            .map(|(t, columns)| (t, serde_json::json!(columns)))
+            .collect();
+        return Ok(serde_json::to_string_pretty(&map)?);
+    }
+    Ok(schema
+        .iter()
+        .map(|(t, columns)| format!("{t}: {}", columns.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 fn format_table(columns: &[String], rows: &[serde_json::Value]) -> Result<String> {

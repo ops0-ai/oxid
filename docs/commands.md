@@ -131,6 +131,12 @@ Columns keep their `SELECT` order, and `WITH ... SELECT` works. Results are JSON
 unless it is an integer), binary columns (`bytea`, SQLite blobs) as lowercase hex, timestamps as
 text. A PostgreSQL column of a type oxid cannot show is an error; cast it (`col::text`).
 
+`oxid query --schema` lists the tables a query can read and their columns (`-f json` gives
+`{"runs": ["id", ...], ...}`). A query naming a column that does not exist is answered with the
+columns of the tables it names, and one naming a table that does not exist with the list of tables.
+On SQLite, `SELECT name FROM sqlite_master` lists every table. The meaning of each table and column,
+`resources.version` included, is in [the state schema](state-and-safety.md#the-state-schema).
+
 #### Smart Apply
 
 Every resource is refreshed and planned, but only resources whose plan has changes are sent
@@ -175,6 +181,7 @@ oxid state export [-out=FILE]          # write the state as a Terraform .tfstate
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import resource <address> <id>    # import one existing resource by its provider ID
 oxid query "SQL"                       # query state with SQL (--format table|json|csv; secrets redacted)
+oxid query --schema                    # the tables and columns a query can read
 oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
@@ -203,6 +210,16 @@ The global options `-c`, `-w`, `-p`/`-parallelism=N`, `-lock-timeout=<duration>`
 that long; default `0s`, fail at once) and `-input=false` (never prompt: `apply` and `destroy` then
 need `-auto-approve`) go before or after the subcommand.
 
+`oxid init` in a git repository that does not ignore the working directory (`.oxid/`) prints a
+one-line hint to add `.oxid/`, `tfplan` and `*.tfplan` to `.gitignore`: the state database and
+saved plans hold secrets. It does not write `.gitignore` itself.
+
+`-target` (`-t`) plans only the targeted resources and what they depend on, so several runs can each
+work on their own resources. It warns, in one line, that other changes may be pending. When the run
+updates or replaces a targeted resource that other resources read (`triggers = { a = x.id }`, not a
+plain `depends_on`), the warning lists those it leaves out: they keep values computed from the old
+object until they are planned too (add them with `-target`, or run `oxid plan`).
+
 ### Saved plans
 
 `oxid plan -out=tfplan` saves the plan; `oxid apply tfplan` applies exactly that plan, without
@@ -217,6 +234,14 @@ nothing, when anything it was made from has changed:
   (defaults, `*.tfvars`, `TF_VAR_*`, `-var`, `-var-file`);
 - `.terraform.lock.hcl` (provider versions and package hashes; `plan -out` needs one);
 - the selected workspace, or the oxid version.
+
+The refusal prints the command that makes the plan again, with the same `-target`s and file
+(`oxid plan -target=time_sleep.gateway -out=gateway.plan`, then `oxid apply gateway.plan`; for
+`oxid apply -auto-approve`, the same `apply` line). Pull first if your checkout may be older than
+the change that made the plan stale: a plan made from it would revert that change. `apply
+-auto-approve` and `apply <planfile>` show the plan only once the locks are taken and the plan is
+known to be current, so a refused apply prints only the refusal; `apply` with a prompt still shows
+the plan before asking, and locks only after `yes`.
 
 Values the plan left as `(known after apply)` are filled in by the provider at apply time, and each
 resource's apply-time plan must agree with the saved one, otherwise the run stops before that change.
@@ -244,8 +269,18 @@ select` wrote to `.oxid/.workspace`, then `default`.
 Runs lock the resources they change, held by `user@hostname pid=N host=<host id> id=<random>`
 (plus `agent=` with `OXID_AGENT_ID`) and renewed every 2.5 minutes. A lock whose holder is a dead
 process on the same host is released by the next command there, with a warning, and that run is
-marked `crashed`; locks held from other hosts expire 10 minutes after their last renewal.
-`oxid state unlock --run <id>` releases all of a run's locks.
+marked `crashed`, with `completed_at` left empty (when it stopped is unknown); locks held from
+other hosts expire 10 minutes after their last renewal. `oxid state unlock --run <id>` releases all
+of a run's locks. The read-only commands `state list`, `state show`, `query` and `history` change
+nothing, but report a run still marked `running` whose process on this host is gone, and the
+operations it journaled.
+
+`runs.agent_id` records `OXID_AGENT_ID` when it is set. An `apply` refused before it changes
+anything (a held lock, a busy database, a stale plan, a plan file made from something that
+changed, journaled operations at an address it creates) is recorded as a run with status
+`refused` and its `error_code` (`lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch`,
+`pending_operations`). Refused runs do not count as runs anywhere oxid asks whether a workspace has
+run (`init`'s import, the empty-workspace check, finding dead runs).
 
 Before a create or delete is sent to a provider, a `pending_ops` row records it; saving the result
 removes it in the same transaction. If oxid is killed in between, the next `plan`/`apply`/`destroy`
@@ -286,8 +321,11 @@ in state as `tainted`; the next plan replaces it.
 `oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) every
 top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
 when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, as does a sensitive output's
-`output_value`; `resources.private` and `pending_ops.planned_json` read NULL; a history row of a
-resource no longer in state shows only its `id`. Error messages (`runs.error_message`,
+`output_value`; `resources.private` and `pending_ops.planned_json` read NULL. History rows are
+masked when written and shown as stored (`stored_masked` = 1), so a replaced or deleted resource's
+non-secret attributes stay readable. Rows written by earlier versions (`stored_masked` NULL; before
+0.5.0 they were not masked) are masked by the resource's marks, or, once it is gone, show only
+their `id`. Error messages (`runs.error_message`,
 `run_resources.error_message`) are shown as stored: a provider error that quotes a value can
 show it. On SQLite
 the query runs on an in-memory copy of the tables it names, redacted, never on the state

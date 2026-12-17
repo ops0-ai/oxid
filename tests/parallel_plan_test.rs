@@ -146,7 +146,7 @@ async fn plan_is_identical_at_any_parallelism() {
         .await
         .unwrap();
     let apply_run = backend
-        .start_run(&ws_id, "apply", 20, "test")
+        .start_run(&ws_id, "apply", 20, "test", None)
         .await
         .unwrap();
     let applied = engine
@@ -176,7 +176,7 @@ async fn plan_is_identical_at_any_parallelism() {
     }
 
     let destroy_run = backend
-        .start_run(&ws_id, "destroy", 20, "test")
+        .start_run(&ws_id, "destroy", 20, "test", None)
         .await
         .unwrap();
     let destroyed = engine

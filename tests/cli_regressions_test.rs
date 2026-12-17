@@ -5961,3 +5961,153 @@ resource "null_resource" "n" {
         "{out}"
     );
 }
+
+/// A targeted plan that replaces a resource names the dependents it leaves out (they keep
+/// values from the old object); with none left out, the warning is one line.
+#[test]
+fn targeted_replace_lists_the_dependents_it_leaves_out() {
+    let dir = project(&format!(
+        r#"{NULL_ONLY}
+variable "v" {{
+  default = "one"
+}}
+resource "null_resource" "a" {{
+  triggers = {{ v = var.v }}
+}}
+resource "null_resource" "b" {{
+  triggers = {{ a = null_resource.a.id }}
+}}
+resource "null_resource" "c" {{
+  depends_on = [null_resource.a]
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let env = [("TF_VAR_v", "two")];
+    for args in [
+        &["plan", "-target=null_resource.a"][..],
+        &["apply", "-auto-approve", "-target=null_resource.a"],
+    ] {
+        let out = ok(oxid_env(dir.path(), args, &env));
+        assert!(
+            out.contains("leaves out resources that read") && out.contains("  - null_resource.b"),
+            "{out}"
+        );
+        // `c` only waits for `a` (depends_on): it reads nothing of it.
+        assert!(!out.contains("  - null_resource.c"), "{out}");
+    }
+    let out = ok(oxid_env(
+        dir.path(),
+        &["plan", "-target=null_resource.b"],
+        &env,
+    ));
+    assert!(
+        out.contains("Resource targeting is in effect: only the targeted"),
+        "{out}"
+    );
+    assert!(!out.contains("leaves out"), "{out}");
+}
+
+/// An apply refused by a held lock prints only the refusal (no plan), and is recorded as a
+/// `refused` run with its code and agent. Runs record `OXID_AGENT_ID` outside agent mode too.
+#[test]
+fn refused_apply_prints_no_plan_and_is_recorded() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    db.execute(
+        "INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, \
+         lock_id, operation, expires_at) SELECT 'null_resource.a', id, '2026-01-01T00:00:00Z', \
+         'them@elsewhere pid=1 host=other id=x agent=agent-a', 'l1', 'apply', \
+         '2999-01-01T00:00:00Z' FROM workspaces",
+        [],
+    )
+    .unwrap();
+    let agent = [("OXID_AGENT_ID", "agent-b")];
+    let o = oxid_env(dir.path(), &["apply", "-auto-approve"], &agent);
+    let out = text(&o);
+    assert!(!o.status.success() && out.contains("is locked by"), "{out}");
+    assert!(!out.contains("execution plan"), "{out}");
+    let runs = query(
+        dir.path(),
+        "SELECT status, error_code, agent_id, completed_at FROM runs",
+    );
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "refused");
+    assert_eq!(runs[0]["error_code"], "lock_held");
+    assert_eq!(runs[0]["agent_id"], "agent-b");
+
+    db.execute("DELETE FROM resource_locks", []).unwrap();
+    ok(oxid_env(dir.path(), &["apply", "-auto-approve"], &agent));
+    let runs = query(
+        dir.path(),
+        "SELECT agent_id, error_code FROM runs WHERE status = 'succeeded'",
+    );
+    assert_eq!(runs[0]["agent_id"], "agent-b");
+    assert!(runs[0]["error_code"].is_null());
+}
+
+/// `query --schema` lists the tables and columns; an unknown column names the real ones, and
+/// `sqlite_master` lists every table.
+#[test]
+fn query_schema_and_column_hints() {
+    let dir = project(NULL_ONLY);
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["query", "--schema"]));
+    assert!(out.contains("runs: id, workspace_id"), "{out}");
+    let o = oxid(dir.path(), &["query", "--schema", "-f", "json"]);
+    let schema: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(schema["resource_history"].as_array().unwrap().len() > 3);
+    let o = oxid(dir.path(), &["query", "SELECT agent FROM runs"]);
+    let out = text(&o);
+    assert!(!o.status.success() && out.contains("agent_id"), "{out}");
+    let tables = query(
+        dir.path(),
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    assert!(
+        tables.iter().any(|t| t["name"] == "pending_ops"),
+        "{tables:?}"
+    );
+}
+
+/// `validate` refuses what `plan` refuses: the built-in `terraform` provider.
+#[test]
+fn validate_refuses_terraform_data_as_plan_does() {
+    let dir = project("resource \"terraform_data\" \"x\" {\n  input = \"hi\"\n}\n");
+    let o = oxid(dir.path(), &["validate"]);
+    let out = text(&o);
+    assert!(
+        !o.status.success() && out.contains("terraform_data.x: the built-in `terraform` provider"),
+        "{out}"
+    );
+}
+
+/// In a git repository that does not ignore the working directory, `init` says to ignore it
+/// (it writes no .gitignore itself); once ignored, it says nothing.
+#[test]
+fn init_hints_at_gitignore_in_a_repository() {
+    let dir = project(NULL_ONLY);
+    let out = ok(oxid(dir.path(), &["init"]));
+    assert!(!out.contains(".gitignore"), "not a repository: {out}");
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status();
+    if !git.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no git");
+        return;
+    }
+    let out = ok(oxid(dir.path(), &["init"]));
+    assert!(
+        out.contains("add `.oxid/`, `tfplan` and `*.tfplan` to .gitignore"),
+        "{out}"
+    );
+    assert!(!dir.path().join(".gitignore").exists());
+    std::fs::write(dir.path().join(".gitignore"), ".oxid/\n").unwrap();
+    let out = ok(oxid(dir.path(), &["init"]));
+    assert!(!out.contains(".gitignore"), "{out}");
+}

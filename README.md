@@ -77,7 +77,8 @@ Oxid is built for runs nobody is watching. An agent can:
 - apply without a prompt: `oxid apply --auto-approve`
 - read machine output: `oxid plan --json`, `oxid output --json`, `oxid query --format json "SELECT ..."` (stdout holds only the JSON; progress goes to stderr)
 - branch on exit codes: `oxid plan --detailed-exitcode` and `oxid drift` exit 0 for no changes or drift, 1 for an error, 2 when there are changes or drift; a declined apply prompt exits 1
-- name itself in lock messages: set `OXID_AGENT_ID=<name>`, and a blocked run reports which agent holds the lock
+- name itself in lock messages and run history: set `OXID_AGENT_ID=<name>`, and a blocked run reports which agent holds the lock, while `runs.agent_id` records who ran what (refused applies included)
+- find its way around state: `oxid query --schema` lists the tables and columns
 - work alongside other agents on one state: runs lock only the resources they change, and an apply whose plan went stale is refused instead of overwriting newer work
 
 ## Documentation
