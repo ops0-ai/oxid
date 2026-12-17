@@ -4,6 +4,7 @@ set -euo pipefail
 REPO="ops0-ai/oxid"
 # INSTALL_DIR chooses where; otherwise /usr/local/bin when writable, else ~/.local/bin (no
 # sudo, so it works in sandboxes and agent shells).
+CHOSEN_DIR=${INSTALL_DIR:-}
 if [ -z "${INSTALL_DIR:-}" ]; then
   if [ -w /usr/local/bin ]; then
     INSTALL_DIR="/usr/local/bin"
@@ -87,14 +88,21 @@ tar xzf "${TMPDIR}/${ARTIFACT}.tar.gz" -C "$TMPDIR"
 chmod +x "${TMPDIR}/oxid"
 if [ -w "$INSTALL_DIR" ]; then
   mv "${TMPDIR}/oxid" "${INSTALL_DIR}/oxid"
-else
+elif [ -n "$CHOSEN_DIR" ]; then
   echo "Installing to ${INSTALL_DIR} (requires sudo)..."
   sudo mkdir -p "$INSTALL_DIR"
   sudo mv "${TMPDIR}/oxid" "${INSTALL_DIR}/oxid"
+else
+  echo "Error: cannot write ${INSTALL_DIR}; set INSTALL_DIR to a directory you can write" >&2
+  exit 1
 fi
 
 echo ""
 echo "oxid ${VERSION} installed to ${INSTALL_DIR}/oxid"
+FOUND=$(command -v oxid 2>/dev/null || true)
+if [ -n "$FOUND" ] && [ "$FOUND" != "${INSTALL_DIR}/oxid" ]; then
+  echo "Warning: 'oxid' on your PATH is ${FOUND}, not this one: remove it or put ${INSTALL_DIR} first in PATH" >&2
+fi
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) echo "Run 'oxid --version' to verify." ;;
   *) echo "${INSTALL_DIR} is not on your PATH: add it, e.g. export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;

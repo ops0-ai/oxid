@@ -6111,3 +6111,35 @@ fn init_hints_at_gitignore_in_a_repository() {
     let out = ok(oxid(dir.path(), &["init"]));
     assert!(!out.contains(".gitignore"), "{out}");
 }
+
+/// Refused runs are not runs where oxid asks whether a workspace has run: with one recorded,
+/// an empty workspace beside Terraform state is still refused by `plan`, and `init` still
+/// imports that state.
+#[test]
+fn refused_runs_leave_the_empty_state_checks_alone() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    db.execute(
+        "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation, \
+         resources_planned, error_code) SELECT 'r1', id, 't', 't', 'refused', 'apply', 0, \
+         'lock_held' FROM workspaces",
+        [],
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("terraform.tfstate"),
+        opentofu_state("registry.terraform.io"),
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["plan"]);
+    let out = text(&o);
+    assert!(
+        !o.status.success() && out.contains("has Terraform state"),
+        "{out}"
+    );
+    ok(oxid(dir.path(), &["init"]));
+    assert_eq!(state_addresses(dir.path()), ["null_resource.a"]);
+}

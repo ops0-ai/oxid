@@ -12,7 +12,7 @@ $ oxid apply -t aws_s3_bucket.logs      # agent B, same state, same time
 # both run: they lock different rows
 
 $ oxid apply                             # agent C, answered "yes" after A changed it
-Error: aws_instance.api changed in state after this plan was made (another run?). Plan again: run `oxid apply`. Pull first if your checkout may be older than the change that made this plan stale: a plan made from it would revert that change.
+Error: aws_instance.api changed in state after this plan was made (another run?). Plan again: run `oxid apply`, with the same -var, -var-file, -c and -w options as before. Pull first if your checkout may be older than the change that made this plan stale: a plan made from it would revert that change.
 ```
 
 ### State as a database

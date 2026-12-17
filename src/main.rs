@@ -964,13 +964,18 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
 /// In a git repository where the working directory is not ignored: a one-line hint, since
 /// the state database and saved plans hold secrets in plain text. Writes nothing.
 fn hint_gitignore(working_dir: &str) {
-    // 1: in a repository, not ignored (0: ignored; 128 or no git: nothing to say).
-    let not_ignored = std::process::Command::new("git")
-        .args(["check-ignore", "-q", "--", working_dir])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.code() == Some(1));
+    // Only inside a repository: elsewhere `git` may not be installed (on macOS its stub would
+    // offer to install it).
+    let in_repository =
+        std::env::current_dir().is_ok_and(|d| d.ancestors().any(|a| a.join(".git").exists()));
+    // 1: not ignored (0: ignored; 128 or no git: nothing to say).
+    let not_ignored = in_repository
+        && std::process::Command::new("git")
+            .args(["check-ignore", "-q", "--", working_dir])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(1));
     if not_ignored {
         let dir = working_dir.trim_start_matches("./");
         println!(
@@ -1204,8 +1209,9 @@ fn replan_advice(targets: &[String], plan_file: Option<&str>, auto_approve: bool
         ),
     };
     format!(
-        "Plan again: run {run}. Pull first if your checkout may be older than the change that \
-         made this plan stale: a plan made from it would revert that change."
+        "Plan again: run {run}, with the same -var, -var-file, -c and -w options as before. Pull \
+         first if your checkout may be older than the change that made this plan stale: a plan \
+         made from it would revert that change."
     )
 }
 
@@ -5452,19 +5458,24 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
     executor::eval::check_workspace_static(&workspace)?;
 
     // As plan refuses them, so a configuration that validates also plans.
+    // shortcut: mirrors the check in `ResourceEngine`'s provider setup; share it if it grows.
     let provider_map = executor::engine::build_provider_map(&workspace);
-    for r in workspace.resources.iter().chain(&workspace.data_sources) {
+    let all = (workspace.resources.iter().map(|r| ("", r)))
+        .chain(workspace.data_sources.iter().map(|r| ("data.", r)));
+    for (mode, r) in all {
         let local_name = dag::resource_graph::provider_local_name(r);
+        let aliased = r.provider_ref.as_deref().is_some_and(|p| p.contains('.'));
         let configured = workspace
             .providers
             .iter()
             .any(|p| p.name == local_name && p.alias.is_none());
-        if !configured
+        if !aliased
+            && !configured
             && dag::resource_graph::resolve_provider_source(r, &provider_map)
                 == "hashicorp/terraform"
         {
             bail!(
-                "{}.{}: the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet",
+                "{mode}{}.{}: the built-in `terraform` provider (terraform_data, terraform_remote_state) is not supported yet",
                 r.resource_type,
                 r.name
             );

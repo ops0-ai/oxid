@@ -237,7 +237,8 @@ nothing, when anything it was made from has changed:
 
 The refusal prints the command that makes the plan again, with the same `-target`s and file
 (`oxid plan -target=time_sleep.gateway -out=gateway.plan`, then `oxid apply gateway.plan`; for
-`oxid apply -auto-approve`, the same `apply` line). Pull first if your checkout may be older than
+`oxid apply -auto-approve`, the same `apply` line), to run with the same `-var`, `-var-file`, `-c`
+and `-w` options. Pull first if your checkout may be older than
 the change that made the plan stale: a plan made from it would revert that change. `apply
 -auto-approve` and `apply <planfile>` show the plan only once the locks are taken and the plan is
 known to be current, so a refused apply prints only the refusal; `apply` with a prompt still shows
@@ -325,7 +326,9 @@ when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, as does a s
 masked when written and shown as stored (`stored_masked` = 1), so a replaced or deleted resource's
 non-secret attributes stay readable. Rows written by earlier versions (`stored_masked` NULL; before
 0.5.0 they were not masked) are masked by the resource's marks, or, once it is gone, show only
-their `id`. Error messages (`runs.error_message`,
+their `id`. A row is masked with the marks the resource had when it was written: if an
+attribute becomes sensitive later, rows written before still show it, and rows imported from
+Terraform state carry only the marks that state recorded. Error messages (`runs.error_message`,
 `run_resources.error_message`) are shown as stored: a provider error that quotes a value can
 show it. On SQLite
 the query runs on an in-memory copy of the tables it names, redacted, never on the state
