@@ -928,6 +928,21 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
   `prior_state` is guessed from its JSON (a set reads as a tuple); `terraform_data`'s object values show as maps until T9 stores their types (wrapped
   dynamic values of an object type already show as objects). Not compared: `plan -destroy` (the
   session's hook refuses destroy commands).
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at 34e1dbd and of T7 after both
+  reviews, runs interleaved, destroy left out by the session's policy); seconds, N=1000 the
+  median of three, N=5000 once, main / T7:
+
+  | step | N=1000 | N=5000 |
+  | --- | --- | --- |
+  | init (providers cached) | 0.11 / 0.10 | 0.90 / 0.89 |
+  | first apply | 1.06 / 1.06 | 3.90 / 3.90 |
+  | no-op plan (refresh on) | 0.37 / 0.37 | 1.74 / 1.74 |
+  | no-op plan (refresh off) | 0.27 / 0.28 | 1.27 / 1.29 |
+
+  `oxid show --json` of a plan with 6,000 module instances (12,000 resources) takes 0.95 s in a
+  debug build. `tests/e2e/provider_matrix.sh` with the local cases (random, noblock, indexed,
+  null, time, tls, local, external, archive, shell): all pass, the destroy step skipped
+  (`E2E_SKIP_DESTROY`).
 - **Found, not changed** (pre-existing, outside T7's files or scope): changing `count` to
   `for_each` moves `x[0]` to `x["0"]` where OpenTofu deletes and creates (it implies moves only
   between no key and `[0]`); a `-0` variable shows as `-0`; an apply with no changes prints no
