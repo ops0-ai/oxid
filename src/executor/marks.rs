@@ -158,6 +158,116 @@ enum Const {
     Bool(bool),
 }
 
+// ─── Shadow comparison (design 0003, section 9, step 5) ─────────────────────
+
+/// Differences between a decision made from `Marks` and the same decision made from the marks
+/// values carry that are known and checked against OpenTofu 1.11.5: `(decision, fragment of
+/// the difference's line, evidence)`. Any other difference fails a debug build.
+const SHADOW_KNOWN: &[(&str, &str, &str)] = &[
+    (
+        "secrets",
+        "null_resource.fe[\"b\"]\tmarks: PLAIN\tvalues: ",
+        "Over-mark removed: `Marks` joins the instances of a `for_each` resource, so the plain \
+         `each.value` of one instance was a secret. OpenTofu marks per instance (`each.value` \
+         of `{a = var.secret, b = \"plain\"}`: `o = \"PLAIN\"` is shown by `tofu apply`).",
+    ),
+    (
+        "new_sensitive",
+        "\tmarks: triggers[\"n\"]\tvalues: ",
+        "`tonumber` of a marked unknown (`random_password.p.result` at plan) is unknown and \
+         unmarked in OpenTofu too (`MakeToFunc` allows marks and not unknowns, so go-cty's \
+         `Call` returns an unknown without the argument's marks): `tofu plan` of `output \"o\" \
+         { value = tonumber(sensitive(terraform_data.u.output)) }` is not refused. Apply \
+         saves the marks of the configuration it evaluates, known by then.",
+    ),
+    (
+        "config_marks",
+        "\tmarks: triggers[\"n\"]\tvalues: ",
+        "As the `new_sensitive` entry for `tonumber` of a marked unknown.",
+    ),
+    (
+        "new_sensitive",
+        "null_resource.w\tmarks: triggers[\"a\"]\tvalues: ",
+        "As the `new_sensitive` entry for `tonumber` of a marked unknown \
+         (`tonumber(null_resource.y.triggers.a)` with `y` planned).",
+    ),
+    (
+        "config_marks",
+        "null_resource.w\tmarks: triggers[\"a\"]\tvalues: ",
+        "As the `new_sensitive` entry for `tonumber` of a marked unknown.",
+    ),
+    (
+        "new_sensitive",
+        "\tmarks: triggers\tvalues: triggers, triggers[\"a\"]",
+        "Values save a mark `Marks` folded into a whole one: `sensitive([\"p\", var.pw])` (or \
+         a sensitive variable in a schema-sensitive map) is saved with its inner mark too, as \
+         OpenTofu saves `[[input], [input, 1]]` in `sensitive_attributes` (checked with `tofu \
+         apply` of `terraform_data`), so `nonsensitive` of it keeps the inner one.",
+    ),
+    (
+        "config_marks",
+        "\tmarks: triggers\tvalues: triggers, triggers[\"a\"]",
+        "As the `new_sensitive` entry for marks folded into a whole one.",
+    ),
+    (
+        "new_sensitive",
+        "\tmarks: input\tvalues: input, input[1]",
+        "As the `new_sensitive` entry for marks folded into a whole one.",
+    ),
+    (
+        "config_marks",
+        "\tmarks: input\tvalues: input, input[1]",
+        "As the `new_sensitive` entry for marks folded into a whole one.",
+    ),
+    (
+        "output",
+        "ForExpr { collection: FunctionCall { name: \"try\", args: [Literal(Map([(\"a\", \
+         Expr(Reference([\"var\", \"pw\"])))]))",
+        "Over-mark removed: `[for k, v in try({a = var.pw}, var.extra) : var.pw if k == \"z\"]` \
+         is an empty tuple, not sensitive (`tofu console`: `issensitive(...)` is false); \
+         `Marks` cannot fold the condition when the collection's keys are not shown.",
+    ),
+    (
+        "error",
+        "Reference([\"x_thing\", \"fe\", \"[*]\", \"id\"])\tmarks: false\tvalues: true",
+        "Values hide more: the splat reads the instances' objects, which hold a \
+         schema-sensitive attribute, so the \"Unsupported attribute\" error is hidden. Kept: \
+         an error text is hidden whenever a value it read holds a mark.",
+    ),
+];
+
+/// In debug builds, compares a decision made from `Marks` (`from_marks`) with the same decision
+/// made from values (`from_values`): a difference not in [`SHADOW_KNOWN`] panics, so it fails
+/// the test suite. `OXID_MARKS_SHADOW_LOG=<file>` appends every difference to the file instead
+/// (for listing them).
+pub fn shadow(decision: &str, subject: &str, from_marks: &str, from_values: &str) {
+    if !cfg!(debug_assertions) || from_marks == from_values {
+        return;
+    }
+    let line = format!(
+        "{decision}\t{subject}\tmarks: {from_marks}\tvalues: {from_values}",
+        subject = subject.replace(['\n', '\t'], " ")
+    );
+    if let Ok(file) = std::env::var("OXID_MARKS_SHADOW_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        return;
+    }
+    if SHADOW_KNOWN
+        .iter()
+        .any(|(d, s, _)| *d == decision && line.contains(s))
+    {
+        return;
+    }
+    panic!("marks shadow: a decision differs between Marks and values: {line}");
+}
+
 /// Prefixes a stored mark given with the schema marks (see `Marks::new`) for a value
 /// `ignore_changes` keeps from state: a mark of the value itself, not of the schema.
 pub const KEPT_MARK: &str = "\u{0}kept:";
@@ -262,6 +372,36 @@ impl<'a> Marks<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Step 5's shadow: whether `refuse_sensitive_for_each` refuses each resource's
+    /// `for_each`, compared with the value's own mark (`vars`' values, no resource states, as
+    /// the DAG builder evaluates it); a value that fails to evaluate is not compared.
+    pub fn shadow_for_each(&mut self, vars: &HashMap<String, crate::cty::Value>) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let ctx = super::eval::EvalContext::for_workspace(
+            self.workspace,
+            vars.clone(),
+            std::sync::Arc::default(),
+        );
+        for r in &self.workspace.resources {
+            let base = format!("{}.{}", r.resource_type, r.name);
+            let Some(e) = self.configs.get(&base).and_then(|c| c.for_each.as_ref()) else {
+                continue;
+            };
+            let from_marks = self.scoped(M::Clean, |s| s.mark(e)) == M::Whole;
+            if let Ok(v) = super::eval::eval(e, &ctx) {
+                let from_values = v.marks().contains(crate::cty::Marks::SENSITIVE);
+                shadow(
+                    "for_each",
+                    &base,
+                    &from_marks.to_string(),
+                    &from_values.to_string(),
+                );
+            }
+        }
     }
 
     /// Runs `f` outside any `for` and with `each.value` marked `each`.

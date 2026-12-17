@@ -2880,6 +2880,13 @@ async fn export_tfstate(
         let empty = dag::resource_graph::statically_empty(w, vars);
         executor::marks::Marks::new(w, schema_keys.clone(), vars, &empty)
     });
+    // Step 5's shadow: the marks configuration values carry.
+    let from_values = match (&config, cfg!(debug_assertions)) {
+        (Ok((w, vars)), true) => {
+            executor::engine::configured_marks_of(w, vars, &resources, &resource_schemas).ok()
+        }
+        _ => None,
+    };
     let mut paths = std::collections::HashMap::new();
     for r in &resources {
         let b = base(
@@ -2898,6 +2905,24 @@ async fn export_tfstate(
             continue; // the stored marks
         };
         let attributes = serde_json::from_str(&r.attributes_json).ok();
+        if let (Some(values), Some(marks)) = (&from_values, &configured) {
+            let shown = |m: &[String]| {
+                let set_safe = state::models::set_safe_marks(m, Some(schema), attributes.as_ref());
+                let mut v = executor::eval::typed_state(
+                    attributes.as_ref().unwrap_or(&serde_json::Value::Null),
+                    None,
+                    set_safe.iter().map(String::as_str),
+                )
+                .marked_paths()
+                .iter()
+                .filter_map(|(p, _)| p.to_mark_text())
+                .collect::<Vec<_>>();
+                v.sort();
+                v.join(", ")
+            };
+            let from_values = values.get(&r.address).cloned().unwrap_or_default();
+            executor::marks::shadow("export", &r.address, &shown(marks), &shown(&from_values));
+        }
         let written =
             executor::engine::export_marks(schema, &attributes, configured, &r.sensitive_attrs);
         let mut cty: Vec<serde_json::Value> = Vec::new();
@@ -5019,13 +5044,14 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
     // Resources in config (expanded for count/for_each)
     let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
     // Keys made from secrets are never shown.
-    executor::marks::Marks::new(
+    let mut marks = executor::marks::Marks::new(
         &workspace,
         Default::default(),
         &var_defaults,
         &dag::resource_graph::statically_empty(&workspace, &var_defaults),
-    )
-    .refuse_sensitive_for_each()?;
+    );
+    marks.shadow_for_each(&var_defaults);
+    marks.refuse_sensitive_for_each()?;
     let mut config_addresses: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in &workspace.resources {
         let base = format!("{}.{}", r.resource_type, r.name);

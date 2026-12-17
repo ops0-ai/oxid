@@ -179,7 +179,7 @@ impl EvalScope {
     /// apply: an object of the schema's type with every attribute unknown (as OpenTofu's
     /// planned data objects), marked as the schema marks every state; an unknown of dynamic
     /// type without a schema.
-    fn unplanned(&self, base: &str) -> Value {
+    pub fn unplanned(&self, base: &str) -> Value {
         let Some(StateType {
             ty: Type::Object(o),
             sensitive,
@@ -380,14 +380,7 @@ impl EvalContext {
             }
         }
         for entry in self.resource_states.iter() {
-            let whole = !entry.value().marks().is_empty();
-            match entry.value().unmarked() {
-                Value::Object(attrs) => attrs
-                    .iter()
-                    .filter(|(k, _)| *k != "id")
-                    .for_each(|(_, v)| marked_strings(v, whole, &mut out)),
-                v => marked_strings(v, whole, &mut out),
-            }
+            out.extend(marked_strings_of(entry.value()));
         }
         out
     }
@@ -410,6 +403,20 @@ impl EvalContext {
         }
         self
     }
+}
+
+/// The string leaves of the marked parts of a state, but its `id` (see `masked_strings`).
+pub fn marked_strings_of(state: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let whole = !state.marks().is_empty();
+    match state.unmarked() {
+        Value::Object(attrs) => attrs
+            .iter()
+            .filter(|(k, _)| *k != "id")
+            .for_each(|(_, v)| marked_strings(v, whole, &mut out)),
+        v => marked_strings(v, whole, &mut out),
+    }
+    out
 }
 
 /// The string leaves of the marked parts of `v` (`marked`: `v` is inside a marked part).
@@ -598,12 +605,43 @@ fn mask_text(text: &str, secrets: &[String]) -> Option<String> {
 pub(crate) const SENSITIVE_ERROR: &str =
     "evaluation failed on a (sensitive value): the error, which may quote it, is not shown";
 
-/// Evaluate an expression (errors not masked: see [`eval`]).
+thread_local! {
+    /// How many values holding a mark this thread's evaluation has read (see [`eval_expr`]).
+    static MARKED_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes that evaluation read `v` (see [`eval_expr`]).
+fn seen(v: &Value) {
+    if v.has_marks() {
+        MARKED_SEEN.with(|c| c.set(c.get() + 1));
+    }
+}
+
+/// Evaluate an expression (errors not masked: see [`eval`]). An error of an expression that
+/// read a value holding a mark (an operand, a collection or key, an argument, a reference's
+/// value or a step into it) shows [`SENSITIVE_ERROR`] instead of its text (design 0003, 5.4).
 fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
-    eval_node(expr, ctx).map_err(|e| {
-        if format!("{e:#}").contains(SENSITIVE_ERROR)
-            || !involves_sensitive(expr, ctx, &mut Vec::new())
-        {
+    let before = MARKED_SEEN.with(std::cell::Cell::get);
+    let r = eval_node(expr, ctx);
+    if let Ok(v) = &r {
+        seen(v);
+    }
+    r.map_err(|e| {
+        if format!("{e:#}").contains(SENSITIVE_ERROR) {
+            return e;
+        }
+        let from_values = MARKED_SEEN.with(std::cell::Cell::get) != before;
+        let from_marks = involves_sensitive(expr, ctx, &mut Vec::new());
+        if cfg!(debug_assertions) {
+            let subject: String = format!("{expr:?}").chars().take(300).collect();
+            super::marks::shadow(
+                "error",
+                &subject,
+                &from_marks.to_string(),
+                &from_values.to_string(),
+            );
+        }
+        if !from_marks {
             return e;
         }
         // Keep the type `try`/`can` look for.
@@ -1656,6 +1694,7 @@ fn eval_index(part: &str, ctx: &EvalContext) -> Result<Value> {
 fn traverse(value: Value, parts: &[String], ctx: &EvalContext) -> Result<Value> {
     let mut cur = value;
     for (i, part) in parts.iter().enumerate() {
+        seen(&cur);
         if part == "[*]" {
             let rest = &parts[i + 1..];
             return splat(cur, &|item| traverse(item, rest, ctx));

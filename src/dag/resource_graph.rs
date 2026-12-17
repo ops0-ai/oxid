@@ -113,8 +113,10 @@ fn build_dag(
     let empty = statically_empty(workspace, var_values);
     // Before expanding, so a key made from a secret shows nowhere (`graph`, `import`, ...).
     if !destroy {
-        crate::executor::marks::Marks::new(workspace, HashMap::new(), var_values, &empty)
-            .refuse_sensitive_for_each()?;
+        let mut marks =
+            crate::executor::marks::Marks::new(workspace, HashMap::new(), var_values, &empty);
+        marks.shadow_for_each(var_values);
+        marks.refuse_sensitive_for_each()?;
     }
     let eval_ctx = EvalContext::plan_only(var_values.clone()).with_scope(std::sync::Arc::new(
         EvalScope::from_workspace(workspace).with_empty(&empty),
