@@ -42,7 +42,7 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
   ```
 - **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, `oxid show`, `state show` and logs (saved plan files hold it in plain text, as Terraform's do, and are written 0600), and an output that exposes one must say `sensitive = true`.
 - **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. Adding or removing `count` moves the resource instead of recreating it.
-- **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Numbers reach providers with every digit of an integer, as OpenTofu sends them.
+- **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Integers past 64 bits reach providers exactly, as in OpenTofu.
 
 ### The state schema
 
