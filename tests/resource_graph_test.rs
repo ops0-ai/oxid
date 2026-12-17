@@ -313,3 +313,40 @@ fn for_each_try_is_judged_by_its_first_successful_argument() {
     // So does a conditional (`tofu console`: `list(string)`).
     assert!(build("true ? var.l : toset([])").is_err());
 }
+
+/// A sensitive `for_each` is refused from its value's own mark (design 0003, step 5): marks
+/// inside a map are allowed, a set holding a sensitive element is marked, and `nonsensitive`
+/// of a set made from a sensitive list is accepted (it was refused before step 5, as OpenTofu
+/// does not).
+#[test]
+fn test_sensitive_for_each_is_decided_from_the_value() {
+    let vars = "variable \"l\" {\n  default = [\"a\", \"b\"]\n  sensitive = true\n}\n";
+    let build = |for_each: &str| {
+        let src = format!("{vars}resource \"a_b\" \"r\" {{ for_each = {for_each} }}\n");
+        let ws = parse_hcl(&src, Path::new("test.tf")).unwrap();
+        let v = build_variable_defaults(&ws).unwrap();
+        let pm = build_provider_map(&ws);
+        (
+            build_resource_dag(&ws, &pm, &v).map(|(_, n)| n.len()),
+            build_destroy_dag(&ws, &pm, &v).map(|(_, n)| n.len()),
+        )
+    };
+    for refused in [
+        "toset(var.l)",
+        "sensitive({a = 1})",
+        "toset([\"x\", var.l[0]])",
+    ] {
+        let (plan, destroy) = build(refused);
+        let e = plan.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("Invalid for_each argument"),
+            "{refused}: {e:#}"
+        );
+        assert!(!format!("{e:#}").contains("\"a\""), "{refused}: {e:#}");
+        destroy.unwrap();
+    }
+    for taken in ["nonsensitive(toset(var.l))", "{k = var.l}"] {
+        let (plan, _) = build(taken);
+        plan.unwrap_or_else(|e| panic!("{taken}: {e:#}"));
+    }
+}

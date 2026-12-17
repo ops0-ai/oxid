@@ -161,6 +161,7 @@ variable "s" {
   default   = "secret"
   sensitive = true
 }
+resource "x_thing" "u" {}
 "#);
     let vars = build_variable_defaults(&w).unwrap();
     assert_eq!(vars["s"].marks(), Marks::SENSITIVE);
@@ -178,6 +179,26 @@ variable "s" {
     assert_eq!(ev("nonsensitive(var.s)").marks(), Marks::NONE);
     // A set takes its elements' marks.
     assert_eq!(ev("toset([var.s])").marks(), Marks::SENSITIVE);
+    // A `for` whose condition leaves every entry out holds nothing sensitive (`tofu console`:
+    // `issensitive(...)` is false), so an output of it is not refused; the static analysis
+    // before step 5 could not fold the condition over `try(...)` and refused it.
+    assert!(!ev(r#"[for k, v in try({a = var.s}, {}) : var.s if k == "z"]"#).has_marks());
+    // A conversion function of a marked unknown is unknown and unmarked, as in OpenTofu
+    // (`MakeToFunc` allows marks, not unknowns): apply marks it once known.
+    let u = "sensitive(x_thing.u.id)";
+    let v = eval_in(&ctx, &format!("tostring({u})")).unwrap();
+    assert!(!v.is_known() && !v.has_marks(), "{v:?}");
+    // Errors are hidden from the values they read (step 5): one reading a marked value, and
+    // one inside `sensitive(...)`, whose value was to be marked.
+    for src in [
+        r#"tonumber(var.s)"#,
+        r#"{a = 1}[upper(var.s)]"#,
+        r#"sensitive(tonumber("hunter2x"))"#,
+    ] {
+        let e = format!("{:#}", eval_in(&ctx, src).unwrap_err());
+        assert!(!e.contains("secret") && !e.contains("SECRET"), "{src}: {e}");
+        assert!(!e.contains("hunter2x"), "{src}: {e}");
+    }
 }
 
 #[test]

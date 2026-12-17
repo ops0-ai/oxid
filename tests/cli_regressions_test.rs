@@ -4661,10 +4661,14 @@ locals {
         write(&format!("output \"x\" {{ value = {form} }}\n"));
         let o = oxid(dir.path(), &["plan"]);
         let t = text(&o);
-        assert!(
-            !o.status.success() && t.contains("Output refers to sensitive values"),
-            "{form}:\n{t}"
-        );
+        // `local.t2` is `local.l1`, whose `foo` has no `t`: the value fails to evaluate (as in
+        // OpenTofu), with its text hidden, since marks are read from values (design 0003, step
+        // 5); before, the output was refused before it was evaluated.
+        let refused = match form {
+            "local.t2[*].foo.t" => "evaluation failed on a (sensitive value)",
+            _ => "Output refers to sensitive values",
+        };
+        assert!(!o.status.success() && t.contains(refused), "{form}:\n{t}");
         assert!(!t.contains(SECRET), "{form}: secret shown:\n{t}");
     }
     // Unmarked values are not refused, and evaluate as before.
@@ -4811,7 +4815,6 @@ resource "random_shuffle" "s" { input = ["a"] }
     };
     for form in [
         "[for k, v in merge({ a = var.pw }, var.extra) : var.pw if k == \"z\"]",
-        "[for k, v in try({ a = var.pw }, var.extra) : var.pw if k == \"z\"]",
         "[for k, v in (var.c ? { a = var.pw } : var.extra) : var.pw if k == \"z\"]",
         "[for i, v in (var.c ? [var.pw] : var.l) : var.pw if i == 2]",
         "{ for k, v in merge({ a = var.pw }, var.extra) : var.pw => v if k == \"z\" }",
@@ -4832,6 +4835,15 @@ resource "random_shuffle" "s" { input = ["a"] }
             "{form}:\n{t}"
         );
     }
+    // `try` picks `{ a = var.pw }`, which has no key "z": the value is an empty tuple, which
+    // OpenTofu does not mark (`issensitive(...)` is false in `tofu console`). Refused before
+    // step 5 of design 0003, which reads marks from values; the secret shows nowhere either way.
+    let (ok_, t) = plan_with(
+        dir.path(),
+        BASE,
+        "output \"x\" { value = [for k, v in try({ a = var.pw }, var.extra) : var.pw if k == \"z\"] }\n",
+    );
+    assert!(ok_ && t.contains("x = []"), "{t}");
     // A sensitive `for_each` key is refused before it becomes an address.
     let (ok_, t) = plan_with(
         dir.path(),
@@ -6156,4 +6168,155 @@ fn refused_runs_leave_the_empty_state_checks_alone() {
     );
     ok(oxid(dir.path(), &["init"]));
     assert_eq!(state_addresses(dir.path()), ["null_resource.a"]);
+}
+
+/// Marks of values `ignore_changes` keeps are each instance's own (design 0003, step 5): a mark
+/// stored for `a["s"]` does not mark `a["p"]`, and a `sensitive()` added to the configuration under
+/// `ignore_changes` marks nothing (OpenTofu keeps the prior value with its marks), so neither
+/// plans a marks-only update. Before, both did.
+#[test]
+fn ignore_changes_keeps_the_marks_of_each_instance() {
+    const BASE: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+variable "pw" {
+  sensitive = true
+  default   = "perInstanceSecret"
+}
+"#;
+    let each = "for_each = { s = var.pw, p = \"plain\" }";
+    let dir = project(&format!(
+        "{BASE}resource \"null_resource\" \"a\" {{\n  {each}\n  \
+         triggers = {{ v = each.value }}\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let (secret, plain) = (r#"null_resource.a["s"]"#, r#"null_resource.a["p"]"#);
+    assert_eq!(saved_marks(dir.path(), secret), [r#"triggers["v"]"#]);
+    assert!(saved_marks(dir.path(), plain).is_empty());
+    for v in ["\"changed\"", "sensitive(\"changed\")"] {
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!(
+                "{BASE}resource \"null_resource\" \"a\" {{\n  {each}\n  \
+                 triggers = {{ v = {v} }}\n  lifecycle {{ ignore_changes = [triggers] }}\n}}\n\
+                 output \"plain\" {{ value = null_resource.a[\"p\"].triggers.v }}\n"
+            ),
+        )
+        .unwrap();
+        let plan = ok(oxid(dir.path(), &["plan"]));
+        assert!(!plan.contains("update"), "{v}:\n{plan}");
+        assert!(!plan.contains("perInstanceSecret"), "{v}:\n{plan}");
+        // The plain instance's value is not sensitive: its output is not refused.
+        assert!(plan.contains("plain"), "{v}:\n{plan}");
+    }
+    assert_eq!(saved_marks(dir.path(), secret), [r#"triggers["v"]"#]);
+    assert!(saved_marks(dir.path(), plain).is_empty());
+}
+
+/// A conversion function of a marked value unknown at plan (`tostring(random_password.p.result)`)
+/// is unknown and unmarked at plan, as in OpenTofu; apply saves the marks of the values it
+/// applies and refuses the output then, so neither the row nor the output shows the secret.
+#[test]
+fn marks_lost_on_unknowns_at_plan_are_saved_at_apply() {
+    let config = |output: &str| {
+        format!(
+            r#"
+terraform {{
+  required_providers {{
+    null   = {{ source = "hashicorp/null", version = "3.2.4" }}
+    random = {{ source = "hashicorp/random", version = "3.7.2" }}
+  }}
+}}
+resource "random_password" "p" {{
+  length  = 20
+  special = false
+}}
+resource "null_resource" "a" {{ triggers = {{ n = tostring(random_password.p.result) }} }}
+{output}
+"#
+        )
+    };
+    let dir = project(&config(""));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        saved_marks(dir.path(), "null_resource.a"),
+        [r#"triggers["n"]"#]
+    );
+    let shown = ok(oxid(dir.path(), &["state", "show", "null_resource.a"]));
+    assert!(!shown.contains(&password), "{shown}");
+
+    // A new password: unknown at plan, so the output is not refused until apply.
+    let dir = project(&config(
+        "output \"o\" { value = tostring(random_password.p.result) }",
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["apply", "--auto-approve"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("Output refers to sensitive values"), "{t}");
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!t.contains(&password), "{t}");
+    let outputs = ok(oxid(dir.path(), &["output"]));
+    assert!(!outputs.contains(&password), "{outputs}");
+
+    // Likewise through a data source read at apply: its configuration's marks are known then.
+    let dir = project(&config(
+        "data \"null_data_source\" \"d\" { inputs = { v = tostring(random_password.p.result) } }\n\
+         output \"o\" { value = data.null_data_source.d.inputs.v }",
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["apply", "--auto-approve"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("Output refers to sensitive values"), "{t}");
+    let password = attributes(dir.path(), "random_password.p")["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!t.contains(&password), "{t}");
+}
+
+/// A provider's validation message quoting a configuration value derived from a secret
+/// (`upper(var.pw)`) is masked: the marked values of a configuration are run secrets before
+/// the provider sees it (design 0003, step 5). Before, only the planned states' were, so a
+/// message from validating or planning a new object showed it.
+#[test]
+fn provider_messages_mask_derived_secrets_of_the_configuration() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "2.5.3" }
+  }
+}
+variable "pw" {
+  sensitive = true
+  default   = "derivedsecretxyz"
+}
+resource "local_file" "f" {
+  content         = "x"
+  filename        = "${path.module}/f.txt"
+  file_permission = upper(var.pw)
+}
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["plan", "--log-file", "oxid.log"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(!t.contains("DERIVEDSECRETXYZ"), "{t}");
+    let log = std::fs::read_to_string(dir.path().join("oxid.log")).unwrap_or_default();
+    assert!(!log.contains("DERIVEDSECRETXYZ"), "{log}");
 }

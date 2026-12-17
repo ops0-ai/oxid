@@ -191,6 +191,6 @@ fn tfstate_sensitive_paths_become_marks() {
         assert_eq!(marks(v), ["a", "input", "tags"]);
     }
     // The mark of a key with `"]` in it finds its value.
-    let (top, steps) = oxid::executor::marks::path_steps("triggers[\"k\\\"]\"]");
+    let (top, steps) = oxid::cty::path::path_steps("triggers[\"k\\\"]\"]");
     assert_eq!((top, steps.unwrap()), ("triggers", vec![json!("k\"]")]));
 }

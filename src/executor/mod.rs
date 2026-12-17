@@ -4,7 +4,6 @@ mod funcspec;
 pub mod functions;
 pub mod journal;
 mod libyaml;
-pub mod marks;
 pub use crate::cty::number;
 pub mod objchange;
 pub mod output_parser;

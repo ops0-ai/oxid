@@ -16,7 +16,6 @@ use oxid::executor::engine::{build_variable_defaults, eval_expression, EvalConte
 use oxid::executor::eval::eval;
 use oxid::executor::eval::Unsupported;
 use oxid::executor::functions::{call, FnEnv, Phase};
-use oxid::executor::marks::Marks;
 use oxid::hcl::parser::parse_expression_str;
 use serde_json::{json, Value};
 
@@ -628,17 +627,35 @@ fn test_nonsensitive_keeps_configured_marks_under_a_schema_mark() {
          resource \"null_resource\" \"q\" {\n  triggers = { b = \"pub\" }\n}\n",
     )]);
     let vars = build_variable_defaults(&ws).unwrap();
-    let schema: HashMap<String, Vec<String>> = ["r", "q"]
-        .iter()
-        .map(|n| (format!("null_resource.{n}"), vec!["triggers".to_string()]))
-        .collect();
-    let mut marks = Marks::new(&ws, schema, &vars, &HashSet::new());
-    let mut paths = |src: &str| marks.expr_paths(&parse_expression_str(src).unwrap());
-    assert_eq!(paths("null_resource.r.triggers"), vec![String::new()]);
-    assert_eq!(
-        paths("nonsensitive(null_resource.r.triggers).a"),
-        vec![String::new()]
-    );
+    // `triggers` sensitive in the schema; `r`'s configuration marks `triggers["a"]` too, as its
+    // planned or stored state carries it.
+    let schema = json!({"block": {"attributes": [
+        {"name": "triggers", "type": ["map", "string"], "optional": true, "sensitive": true}
+    ]}});
+    let states = states::states([
+        (
+            "null_resource.r",
+            states::state(
+                &json!({"triggers": {"a": "secret1", "b": "pub"}}),
+                Some(&schema),
+                &[r#"triggers["a"]"#],
+            ),
+        ),
+        (
+            "null_resource.q",
+            states::state(&json!({"triggers": {"b": "pub"}}), Some(&schema), &[]),
+        ),
+    ]);
+    let ctx = EvalContext::for_workspace(&ws, vars, states);
+    let paths = |src: &str| -> Vec<String> {
+        let v = eval(&parse_expression_str(src).unwrap(), &ctx).unwrap();
+        v.marked_paths()
+            .iter()
+            .map(|(p, _)| p.to_string())
+            .collect()
+    };
+    assert!(paths("null_resource.r.triggers").contains(&String::new()));
+    assert_eq!(paths("nonsensitive(null_resource.r.triggers).a"), [""]);
     assert!(paths("nonsensitive(null_resource.r.triggers).b").is_empty());
     assert!(paths("nonsensitive(null_resource.q.triggers)").is_empty());
     // A sensitive variable marked twice: nonsensitive removes both.

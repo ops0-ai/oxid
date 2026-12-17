@@ -2340,7 +2340,12 @@ async fn store_outputs(
         }
     }
     for (address, state) in data_states {
-        resource_states.insert(address.clone(), types.state_value(address, state, &[]));
+        // With the marks the plan gave it (its configuration's too).
+        let change = plan.changes.iter().find(|c| &c.address == address);
+        let marks = change
+            .map(|c| c.new_sensitive.as_slice())
+            .unwrap_or_default();
+        resource_states.insert(address.clone(), types.state_value(address, state, marks));
     }
 
     let var_defaults = executor::engine::build_variable_defaults(workspace)?;
@@ -2349,13 +2354,49 @@ async fn store_outputs(
         &executor::engine::build_provider_map(workspace),
         &var_defaults,
     )?;
-    let eval_ctx =
-        executor::engine::EvalContext::with_states(var_defaults, Arc::clone(&resource_states))
-            .with_scope(Arc::new(
-                executor::engine::EvalScope::from_workspace(workspace)
-                    .with_graph(&graph)
-                    .with_secrets(executor::engine::row_secrets(&resources)),
-            ));
+    let scope = Arc::new(
+        executor::engine::EvalScope::from_workspace(workspace)
+            .with_graph(&graph)
+            .with_secrets(executor::engine::row_secrets(&resources)),
+    );
+    // A fresh context each time: a context keeps the values of the locals it evaluated.
+    let context = || {
+        executor::engine::EvalContext::with_states(
+            var_defaults.clone(),
+            Arc::clone(&resource_states),
+        )
+        .with_scope(Arc::clone(&scope))
+    };
+    // A data source read at apply has the marks of the configuration it was read with, which
+    // may be known only now (a function of a value unknown at plan): its configuration is
+    // evaluated again, as apply did. Until no marks are added (one reads another).
+    for _ in 0..data_states.len() {
+        let mut added = false;
+        for (address, state) in data_states {
+            let Some(config) = workspace
+                .data_sources
+                .iter()
+                .find(|d| format!("data.{}.{}", d.resource_type, d.name) == *address)
+            else {
+                continue;
+            };
+            let configured = executor::eval::attributes_to_value(&config.attributes, &context())
+                .with_context(|| format!("{address}: invalid configuration"))?;
+            let before = resource_states.get(address).map(|v| v.marked_paths());
+            let mut marks: Vec<String> = (configured.marked_paths().iter())
+                .filter_map(|(p, _)| p.to_mark_text())
+                .collect();
+            let change = plan.changes.iter().find(|c| &c.address == address);
+            marks.extend(change.into_iter().flat_map(|c| c.new_sensitive.clone()));
+            let value = types.state_value(address, state, &marks);
+            added |= before.as_ref() != Some(&value.marked_paths());
+            resource_states.insert(address.clone(), value);
+        }
+        if !added {
+            break;
+        }
+    }
+    let eval_ctx = context();
 
     // Outputs removed from the configuration are removed from state.
     let configured: Vec<String> = workspace.outputs.iter().map(|o| o.name.clone()).collect();
@@ -2382,7 +2423,12 @@ async fn store_outputs(
     for output in outputs {
         // Preconditions first, as in OpenTofu: they guard the value.
         executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
-        let value = executor::engine::eval_expression(&output.value, &eval_ctx)
+        let typed = executor::eval::eval(&output.value, &eval_ctx)
+            .with_context(|| format!("output \"{}\"", output.name))?;
+        // Again: a value unknown at plan (a data source read at apply, a function of an
+        // unknown) may carry its marks only now.
+        executor::engine::refuse_sensitive_output(output, &typed)?;
+        let value = executor::eval::to_json(&typed)
             .with_context(|| format!("output \"{}\"", output.name))?;
         if executor::unknown::contains_unknown(&value) {
             bail!(
@@ -2391,7 +2437,7 @@ async fn store_outputs(
             );
         }
         // As the plan decided: declared sensitive, or stored sensitive (it stays so, masked and
-        // encrypted). An undeclared reference to a secret was refused by the plan.
+        // encrypted). An undeclared reference to a secret was refused above.
         let planned = plan.outputs.iter().find(|p| p.name == output.name);
         let sensitive = output.sensitive || planned.is_some_and(|p| p.sensitive);
         if sensitive && !output.sensitive {
@@ -2843,12 +2889,11 @@ async fn export_tfstate(
     }
     let pm = provider_manager(&cli.working_dir).cache_only();
     let mut schemas = std::collections::HashMap::new();
-    // Resource schemas and their schema-sensitive attributes, by base address.
+    // Resource schemas, by base address.
     let mut resource_schemas = std::collections::HashMap::new();
-    let mut schema_keys: std::collections::HashMap<String, Vec<String>> = Default::default();
     for (b, instance, ty, data) in wanted {
         let source = provider::manager::split_instance(&instance).0.to_string();
-        if source.is_empty() || schema_keys.contains_key(&b) {
+        if source.is_empty() || resource_schemas.contains_key(&b) {
             continue; // no provider: refused by the export
         }
         if !schemas.contains_key(&source) {
@@ -2872,20 +2917,17 @@ async fn export_tfstate(
             false => s.resource(&ty),
         });
         if let Some(schema) = schema {
-            schema_keys.insert(b.clone(), executor::engine::schema_sensitive_keys(&schema));
             resource_schemas.insert(b, schema);
         }
     }
-    let mut from_config = config.as_ref().ok().map(|(w, vars)| {
-        let empty = dag::resource_graph::statically_empty(w, vars);
-        executor::marks::Marks::new(w, schema_keys.clone(), vars, &empty)
-    });
-    // Step 5's shadow: the marks configuration values carry.
-    let from_values = match (&config, cfg!(debug_assertions)) {
-        (Ok((w, vars)), true) => {
-            executor::engine::configured_marks_of(w, vars, &resources, &resource_schemas).ok()
-        }
-        _ => None,
+    // What each instance's configuration marks: its value's marks, evaluated as plan does. One
+    // that fails to evaluate refuses the export (its marks are not known).
+    let from_config = match &config {
+        Ok((w, vars)) => Some(
+            executor::engine::configured_marks_of(w, vars, &resources, &resource_schemas)
+                .context("cannot work out the marks the configuration gives; nothing written")?,
+        ),
+        Err(_) => None,
     };
     let mut paths = std::collections::HashMap::new();
     for r in &resources {
@@ -2895,34 +2937,13 @@ async fn export_tfstate(
             &r.resource_type,
             &r.resource_name,
         );
-        // A for_each key (`name["k"]`); a count index does not change the marks.
-        let key = r
-            .index_key
-            .as_deref()
-            .filter(|_| r.address.ends_with("\"]"));
-        let configured = from_config.as_mut().and_then(|m| m.config_of(&b, key));
+        let configured = from_config
+            .as_ref()
+            .and_then(|m| m.get(&r.address).cloned());
         let Some(schema) = resource_schemas.get(&b) else {
             continue; // the stored marks
         };
         let attributes = serde_json::from_str(&r.attributes_json).ok();
-        if let (Some(values), Some(marks)) = (&from_values, &configured) {
-            let shown = |m: &[String]| {
-                let set_safe = state::models::set_safe_marks(m, Some(schema), attributes.as_ref());
-                let mut v = executor::eval::typed_state(
-                    attributes.as_ref().unwrap_or(&serde_json::Value::Null),
-                    None,
-                    set_safe.iter().map(String::as_str),
-                )
-                .marked_paths()
-                .iter()
-                .filter_map(|(p, _)| p.to_mark_text())
-                .collect::<Vec<_>>();
-                v.sort();
-                v.join(", ")
-            };
-            let from_values = values.get(&r.address).cloned().unwrap_or_default();
-            executor::marks::shadow("export", &r.address, &shown(marks), &shown(&from_values));
-        }
         let written =
             executor::engine::export_marks(schema, &attributes, configured, &r.sensitive_attrs);
         let mut cty: Vec<serde_json::Value> = Vec::new();
@@ -5043,15 +5064,6 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
 
     // Resources in config (expanded for count/for_each)
     let var_defaults = executor::engine::build_variable_defaults(&workspace)?;
-    // Keys made from secrets are never shown.
-    let mut marks = executor::marks::Marks::new(
-        &workspace,
-        Default::default(),
-        &var_defaults,
-        &dag::resource_graph::statically_empty(&workspace, &var_defaults),
-    );
-    marks.shadow_for_each(&var_defaults);
-    marks.refuse_sensitive_for_each()?;
     let mut config_addresses: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in &workspace.resources {
         let base = format!("{}.{}", r.resource_type, r.name);
@@ -5081,7 +5093,10 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                 var_defaults.clone(),
                 Default::default(),
             );
-            let val = executor::engine::eval_expression(for_each_expr, &ctx)?;
+            let typed = executor::eval::eval(for_each_expr, &ctx)?;
+            // Keys made from secrets are never shown.
+            dag::resource_graph::refuse_sensitive_for_each(&base, &typed)?;
+            let val = executor::eval::to_json(&typed)?;
             match val {
                 serde_json::Value::Object(map) => {
                     for key in map.keys() {

@@ -1718,7 +1718,7 @@ fn null_dynamic_v5() -> super::tfplugin5::DynamicValue {
     dynamic_v5(vec![NIL])
 }
 
-/// A path as `attr["key"][0]["nested"]`, the form `executor::marks::path_steps` reads.
+/// A path as `attr["key"][0]["nested"]`, the form `cty::path::path_steps` reads.
 fn attribute_path_to_string_v5(path: &super::tfplugin5::AttributePath) -> String {
     path.steps
         .iter()
@@ -1778,7 +1778,7 @@ fn null_dynamic_v6() -> super::tfplugin6::DynamicValue {
     dynamic_v6(vec![NIL])
 }
 
-/// A path as `attr["key"][0]["nested"]`, the form `executor::marks::path_steps` reads.
+/// A path as `attr["key"][0]["nested"]`, the form `cty::path::path_steps` reads.
 fn attribute_path_to_string_v6(path: &super::tfplugin6::AttributePath) -> String {
     path.steps
         .iter()
@@ -1937,7 +1937,7 @@ mod tests {
         };
         let s = super::attribute_path_to_string_v5(&path);
         assert_eq!(s, r#"rule[0]["ports"]["a\"]b"]"#);
-        let (top, steps) = crate::executor::marks::path_steps(&s);
+        let (top, steps) = crate::cty::path::path_steps(&s);
         assert_eq!(top, "rule");
         assert_eq!(
             serde_json::Value::from(steps.unwrap()),

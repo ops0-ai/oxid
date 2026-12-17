@@ -111,13 +111,6 @@ fn build_dag(
     let mut base_to_indices: HashMap<String, Vec<NodeIndex>> = HashMap::new();
     // Splats over resources without instances are known (empty), as in OpenTofu.
     let empty = statically_empty(workspace, var_values);
-    // Before expanding, so a key made from a secret shows nowhere (`graph`, `import`, ...).
-    if !destroy {
-        let mut marks =
-            crate::executor::marks::Marks::new(workspace, HashMap::new(), var_values, &empty);
-        marks.shadow_for_each(var_values);
-        marks.refuse_sensitive_for_each()?;
-    }
     let eval_ctx = EvalContext::plan_only(var_values.clone()).with_scope(std::sync::Arc::new(
         EvalScope::from_workspace(workspace).with_empty(&empty),
     ));
@@ -148,7 +141,7 @@ fn build_dag(
                     .or_default()
                     .push(idx);
             }
-        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx)
+        } else if let Some(keys) = evaluate_for_each(resource, &eval_ctx, !destroy)
             .map_err(|e| mask_error(e, &eval_ctx.secrets()))?
         {
             for (key, value) in keys {
@@ -486,7 +479,7 @@ pub fn statically_empty(
                 _ if empty.contains(&base) => continue,
                 (Some(_), _) => matches!(evaluate_count(r, &ctx), Ok(Some(0))),
                 (_, Some(_)) => {
-                    evaluate_for_each(r, &ctx).is_ok_and(|k| k.is_some_and(|k| k.is_empty()))
+                    evaluate_for_each(r, &ctx, true).is_ok_and(|k| k.is_some_and(|k| k.is_empty()))
                 }
                 _ => false,
             };
@@ -554,17 +547,39 @@ fn insert_node(
     Ok(())
 }
 
+/// Fails with OpenTofu's "Invalid for_each argument" when the `for_each` value `v` of `addr` is
+/// itself sensitive (a set holding a sensitive element is: its elements' marks are the set's;
+/// marks inside a map stay on each value), so that a key made from a secret shows nowhere.
+pub fn refuse_sensitive_for_each(addr: &str, v: &Value) -> Result<()> {
+    if v.marks().contains(crate::cty::Marks::SENSITIVE) {
+        bail!(
+            "{addr}: Invalid for_each argument\n\n\
+             Sensitive values, or values derived from sensitive values, cannot be used as \
+             for_each arguments. If used, the sensitive value could be exposed as a resource \
+             instance key."
+        );
+    }
+    Ok(())
+}
+
 /// Evaluate the for_each expression and return its keys and `each.value`s, or None if not
 /// set: a map or object's elements by key, or a set of strings' elements, each its own value.
+/// `refuse_sensitive`: a sensitive value is refused (see [`refuse_sensitive_for_each`]); a
+/// destroy takes it.
 fn evaluate_for_each(
     resource: &ResourceConfig,
     ctx: &EvalContext,
+    refuse_sensitive: bool,
 ) -> Result<Option<Vec<(String, Value)>>> {
     let Some(ref for_each_expr) = resource.for_each else {
         return Ok(None);
     };
     let addr = format!("{}.{}", resource.resource_type, resource.name);
     let val = eval(for_each_expr, ctx).with_context(|| format!("{}: in `for_each`", addr))?;
+    // First: no other check shows the value, but an error must not be reported before it.
+    if refuse_sensitive {
+        refuse_sensitive_for_each(&addr, &val)?;
+    }
     // shortcut: known keys with unknown values are refused too, as before T5 (design 0003,
     // section 11) expands them.
     if !val.is_wholly_known() {
@@ -579,8 +594,7 @@ fn evaluate_for_each(
              unsuitable: {what}"
         )
     };
-    // A sensitive `for_each` is refused before (`Marks::refuse_sensitive_for_each`); marks
-    // inside stay on each value.
+    // A sensitive `for_each` is refused above; marks inside stay on each value.
     let (val, marks) = val.unmark();
     match val {
         Value::Map(_, m) | Value::Object(m) => Ok(Some(

@@ -193,7 +193,7 @@ fn print_resource_change(change: &PlannedChange) {
     }
     let change = &shown.clone();
     for part in change.sensitive_attrs.iter().filter(|k| k.contains('[')) {
-        use crate::executor::marks::{marked_value, mask_leaves};
+        use crate::cty::path::{marked_value, mask_leaves};
         let at = |s: Option<&serde_json::Value>| s.and_then(|s| marked_value(s, part).cloned());
         let changed = at(change.prior_state.as_ref()) != at(change.planned_state.as_ref());
         let marker = serde_json::Value::from(MASKED);
@@ -328,7 +328,7 @@ fn print_resource_change(change: &PlannedChange) {
                     && change
                         .requires_replace
                         .iter()
-                        .any(|k| crate::executor::marks::path_steps(k).0 == key.as_str())
+                        .any(|k| crate::cty::path::path_steps(k).0 == key.as_str())
                 {
                     display_val.push_str(" # forces replacement");
                 }
@@ -998,7 +998,7 @@ fn marked_sensitive_values(
     }
     let mut marks = build_sensitive_values(state);
     for k in &c.sensitive_attrs {
-        let (top, _) = crate::executor::marks::path_steps(k);
+        let (top, _) = crate::cty::path::path_steps(k);
         marks[top] = serde_json::json!(true);
     }
     marks
@@ -1125,7 +1125,7 @@ pub fn print_resource_detail(resource: &ResourceState) {
         {
             crate::cty::json::strip_wrappers(&mut attrs);
             let marker = serde_json::Value::from(MASKED);
-            crate::executor::marks::mask(&mut attrs, &resource.sensitive_attrs, &marker);
+            crate::cty::path::mask(&mut attrs, &resource.sensitive_attrs, &marker);
             if let Some(obj) = attrs.as_object() {
                 let sensitive: std::collections::HashSet<&str> = resource
                     .sensitive_attrs

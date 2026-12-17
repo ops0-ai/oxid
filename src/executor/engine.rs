@@ -90,8 +90,8 @@ pub struct PlannedChange {
     /// sensitive variable's value (a display safety net only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sensitive_attrs: Vec<String>,
-    /// The marks apply saves with the new state: schema-sensitive attributes and those whose
-    /// configuration references something sensitive (see `marks.rs`).
+    /// The marks apply saves with the new state: schema-sensitive attributes and the marked
+    /// paths of the planned value (its configuration's, and a kept value's stored ones).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_sensitive: Vec<String>,
     /// The top-level attributes the provider schema marks sensitive (a block or nested
@@ -303,18 +303,10 @@ impl ResourceEngine {
         );
         initialized?;
 
-        // Marks from references (see `marks.rs`): the same whether values are known or not.
-        // A sensitive `for_each` is refused before it is expanded, so its keys never show.
-        let (mut schema_keys, types) = self.schema_marks(workspace, &provider_map).await;
-        // `count = 0` and the like: no instances, so nothing to mark.
-        let empty = resource_graph::statically_empty(workspace, &var_defaults);
-        if !destroy {
-            let mut marks =
-                super::marks::Marks::new(workspace, schema_keys.clone(), &var_defaults, &empty);
-            marks.shadow_for_each(&var_defaults);
-            marks.refuse_sensitive_for_each()?;
-        }
-
+        // The schemas' types and sensitive attributes, which mark the states (design 0003).
+        let types = self.state_types_of(workspace, &provider_map).await;
+        // A sensitive `for_each` is refused (from its value) before it is expanded, so its
+        // keys never show.
         let (graph, node_map) = match destroy {
             true => resource_graph::build_destroy_dag(workspace, &provider_map, &var_defaults)?,
             false => resource_graph::build_resource_dag(workspace, &provider_map, &var_defaults)?,
@@ -371,12 +363,10 @@ impl ResourceEngine {
             };
             prior_states.insert(res.address.clone(), stored);
         }
-        kept_marks(&mut schema_keys, workspace, &prior_states);
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&prior_states))
-                .with_schema_marks(workspace, schema_keys.clone())
                 .with_types(types),
         );
         for (address, stored) in &prior_states {
@@ -473,7 +463,6 @@ impl ResourceEngine {
         let mut planned = std::mem::take(&mut *lock(&planner.changes));
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
-        let mut marks = super::marks::Marks::new(workspace, schema_keys, &var_defaults, &empty);
         let secrets = sensitive_values(workspace, &var_defaults);
         for idx in order {
             if let Some(change) = planned.remove(&idx) {
@@ -505,31 +494,12 @@ impl ResourceEngine {
                         Arc::clone(&planner.resource_states),
                     )
                     .with_scope(Arc::clone(&planner.scope));
-                    let refused = !out.sensitive && marks.expr(&out.value);
-                    if cfg!(debug_assertions) && !out.sensitive {
-                        if let Ok(v) = super::eval::eval(&out.value, &ctx) {
-                            super::marks::shadow(
-                                "output",
-                                &format!("{name}: {:?}", out.value),
-                                &refused.to_string(),
-                                &v.has_marks().to_string(),
-                            );
-                        }
-                    }
-                    if refused {
-                        anyhow::bail!(
-                            "output \"{name}\": Output refers to sensitive values\n\n\
-                             To reduce the risk of accidentally exporting sensitive data that \
-                             was intended to be only internal, Oxid requires that any root \
-                             module output containing sensitive data be explicitly marked as \
-                             sensitive, to confirm your intent.\n\n\
-                             If you do intend to export this data, annotate the output value \
-                             as sensitive by adding the following argument:\n    sensitive = true"
-                        );
-                    }
                     // Preconditions first, as in OpenTofu: they guard the value.
                     check_output_preconditions(out, &ctx, false)?;
-                    let v = eval_expression(&out.value, &ctx)
+                    let typed = super::eval::eval(&out.value, &ctx)
+                        .with_context(|| format!("in output \"{name}\""))?;
+                    refuse_sensitive_output(out, &typed)?;
+                    let v = super::eval::to_json(&typed)
                         .with_context(|| format!("in output \"{name}\""))?;
                     value = Some(v).filter(|v| !contains_unknown(v));
                 }
@@ -643,46 +613,28 @@ impl ResourceEngine {
                     .or(change.prior_state.as_ref());
                 crate::state::models::set_safe_marks(marks, schema, attributes)
             };
-            // From `plan_node`: the marks the planned value carries besides the schema's.
+            // From `plan_node`: the marks the planned value carries besides the schema's
+            // (its configuration's, and those of values `ignore_changes` keeps).
             let own = std::mem::take(&mut change.new_sensitive);
             change.new_sensitive = match instance {
-                Some((base, key)) => set_safe(&marks.of(base, key)),
+                Some(_) => set_safe(&[change.schema_sensitive.clone(), own.clone()].concat()),
                 None => Vec::new(),
             };
-            if cfg!(debug_assertions) {
-                let from_values = match instance {
-                    Some(_) => set_safe(&[change.schema_sensitive.clone(), own.clone()].concat()),
-                    None => Vec::new(),
-                };
-                let state = change.planned_state.as_ref();
-                let shown = |m: &[String]| shadow_marks(&planner.scope, &change.address, state, m);
-                super::marks::shadow(
-                    "new_sensitive",
-                    &change.address,
-                    &shown(&change.new_sensitive),
-                    &shown(&from_values),
-                );
-                if let Some((base, key)) = instance {
-                    let config = marks.config_of(base, key).unwrap_or_default();
-                    let bare = |m: &[String]| {
-                        shadow_marks(&EvalScope::default(), "x", state, &set_safe(m))
-                    };
-                    super::marks::shadow(
-                        "config_marks",
-                        &change.address,
-                        &bare(&config),
-                        &bare(&own),
-                    );
-                }
-            }
             // An unchanged resource whose marks differ from its stored ones is updated in
             // place to save them, as in OpenTofu. Schema marks are left out: apply always
             // saves them, and rows imported without them (or with a block's sensitive
             // attributes each by its path, as OpenTofu and `state export` write them) must not
             // plan updates.
             let parts = nested_parts.get(&change.address).map(|(_, p)| p);
+            // Compared as they mark the object: a mark written by an earlier version
+            // (`ingress["k"]` of a block now a list) and the whole attribute it stands for
+            // are the same.
+            let object = change
+                .planned_state
+                .as_ref()
+                .or(change.prior_state.as_ref());
             let extra = |marks: &[String]| -> std::collections::HashSet<String> {
-                marks
+                marked_parts(&planner.scope, &change.address, object, marks)
                     .iter()
                     .filter(|k| !change.schema_sensitive.contains(k))
                     .filter(|k| !parts.is_some_and(|p| p.contains(k)))
@@ -719,9 +671,7 @@ impl ResourceEngine {
             // A block the schema counts whole for a sensitive part shows with only its
             // sensitive parts masked, as in Terraform, plus what the configuration marks in it.
             if let Some((whole, paths)) = nested_parts.get(&change.address) {
-                let config = instance
-                    .and_then(|(base, key)| marks.config_of(base, key))
-                    .unwrap_or_default();
+                let config = instance.map(|_| own.clone()).unwrap_or_default();
                 // A removed resource has no configuration to tell what it marked inside the
                 // block (stored marks hold it whole): it stays masked whole.
                 if instance.is_some() {
@@ -874,13 +824,11 @@ impl ResourceEngine {
             .iter()
             .map(|r| Ok((r.address.clone(), StoredInstance::from_row(r)?)))
             .collect::<Result<_>>()?;
-        let (mut schema_keys, types) = self.schema_marks(workspace, &provider_map).await;
-        kept_marks(&mut schema_keys, workspace, &stored_states);
+        let types = self.state_types_of(workspace, &provider_map).await;
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(workspace, schema_keys)
                 .with_types(types),
         );
 
@@ -1204,7 +1152,11 @@ impl ResourceEngine {
                             }
                         }
 
-                        let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                        let configured = attributes_to_value(&config.attributes, &eval_ctx)
+                            .with_context(|| format!("{}: invalid configuration", address))?;
+                        // Its marked values mask provider text and log lines.
+                        super::eval::note_marked(&configured);
+                        let user_config = super::eval::to_json(&configured)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
 
@@ -1334,19 +1286,34 @@ impl ResourceEngine {
                             check_approved(address, approved, &action, planned.as_ref(), block)?;
                         }
 
-                        // `oxid state show` and later plans mask these.
+                        // A tainted object (a create that failed part way) is replaced.
+                        let replace = approved_replace
+                            || !plan_result.requires_replace.is_empty()
+                            || stored.is_some_and(|s| s.tainted);
+
+                        // `oxid state show` and later plans mask these: the schema's, the
+                        // plan's, and those of the values applied (known now: a function of
+                        // an unknown may have dropped a mark at plan, as in OpenTofu).
+                        let kept = stored.filter(|_| prior_state.is_some() && !replace);
+                        let ignore = &config.lifecycle.ignore_changes;
+                        let applied_marks: Vec<String> = configured
+                            .marked_paths()
+                            .iter()
+                            .filter_map(|(p, _)| p.to_mark_text())
+                            .collect();
                         let mut marks = schema
                             .as_deref()
                             .map(schema_sensitive_keys)
                             .unwrap_or_default();
                         marks.extend(plan_sensitive.get(address).into_iter().flatten().cloned());
-                        marks.sort();
-                        marks.dedup();
-
-                        // A tainted object (a create that failed part way) is replaced.
-                        let replace = approved_replace
-                            || !plan_result.requires_replace.is_empty()
-                            || stored.is_some_and(|s| s.tainted);
+                        marks.extend(own_marks(&applied_marks, kept, ignore));
+                        let marks = crate::state::models::set_safe_marks(
+                            &marks,
+                            schema.as_deref(),
+                            plan_result.planned_state.as_ref().or(prior_state.as_ref()),
+                        );
+                        // What dependents read: with the parts of a kept value (`kept_parts`).
+                        let read_marks = [marks.clone(), kept_parts(kept, ignore)].concat();
 
                         // If prior state exists and planned state matches it, no changes needed.
                         // Skip apply entirely and just populate the shared state map.
@@ -1387,7 +1354,7 @@ impl ResourceEngine {
                                         )
                                         .await?;
                                 }
-                                let typed = eval_ctx.scope.state_value(address, prior, &marks);
+                                let typed = eval_ctx.scope.state_value(address, prior, &read_marks);
                                 resource_states.insert(address.clone(), typed);
                                 return Ok(Some(prior.clone()));
                             }
@@ -1587,16 +1554,10 @@ impl ResourceEngine {
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
                             // Insert into shared resource states for dependent resources
-                            let typed = eval_ctx.scope.state_value(address, new_state, &marks);
+                            let typed = eval_ctx.scope.state_value(address, new_state, &read_marks);
                             resource_states.insert(address.clone(), typed.clone());
-                            // Its schema-sensitive values, new in this run, mask provider text.
-                            let base = address.split('[').next().unwrap_or_default();
-                            if let Some(keys) = eval_ctx.scope.schema_marks.get(base) {
-                                let mut secrets = Vec::new();
-                                masked_strings(keys, new_state, &mut secrets);
-                                super::eval::note_run_secrets(&secrets);
-                                shadow_secrets(address, &secrets, &typed);
-                            }
+                            // Its marked values mask provider text and log lines.
+                            super::eval::note_marked(&typed);
 
                             let resource_state = new_row(
                                 new_state,
@@ -1686,7 +1647,7 @@ impl ResourceEngine {
                         )
                         .with_scope(scope)
                         .with_index(index.as_ref());
-                        let marks = plan_sensitive.get(address).cloned().unwrap_or_default();
+                        let mut marks = plan_sensitive.get(address).cloned().unwrap_or_default();
                         if let Some(state) =
                             approved.get(address).and_then(|c| c.planned_state.clone())
                         {
@@ -1694,7 +1655,15 @@ impl ResourceEngine {
                             resource_states.insert(address.clone(), typed);
                             return Ok(Some(state));
                         }
-                        let user_config = attributes_to_json(&config.attributes, &eval_ctx)
+                        let configured = attributes_to_value(&config.attributes, &eval_ctx)
+                            .with_context(|| format!("{}: invalid configuration", address))?;
+                        super::eval::note_marked(&configured);
+                        // The configuration's marks, known now (see the resource's).
+                        marks.extend(
+                            (configured.marked_paths().iter())
+                                .filter_map(|(p, _)| p.to_mark_text()),
+                        );
+                        let user_config = super::eval::to_json(&configured)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
 
@@ -1864,12 +1833,11 @@ impl ResourceEngine {
             }
             stored_states.insert(res.address.clone(), stored);
         }
-        let (schema_keys, types) = self.schema_marks(workspace, &provider_map).await;
+        let types = self.state_types_of(workspace, &provider_map).await;
         let scope = Arc::new(
             EvalScope::from_workspace(workspace)
                 .with_graph(&graph)
                 .with_secrets(stored_secrets(&stored_states))
-                .with_schema_marks(workspace, schema_keys)
                 .with_types(types),
         );
         for (address, stored) in &stored_states {
@@ -2532,6 +2500,8 @@ impl NodePlanner {
                 // Build the proposed config as JSON; what it marks marks the planned state.
                 let configured = attributes_to_value(&config.attributes, &eval_ctx)
                     .with_context(|| format!("{}: invalid configuration", address))?;
+                // Its marked values mask provider text and log lines.
+                super::eval::note_marked(&configured);
                 let user_config = super::eval::to_json(&configured)
                     .with_context(|| format!("{}: invalid configuration", address))?;
                 let configured_marks: Vec<String> = configured
@@ -2729,13 +2699,7 @@ impl NodePlanner {
                         let typed = self.scope.state_value(address, planned, &marks);
                         resource_states.insert(address.clone(), typed.clone());
                         // Its marked values mask provider text and log lines.
-                        let base = address.split('[').next().unwrap_or_default();
-                        if let Some(keys) = eval_ctx.scope.schema_marks.get(base) {
-                            let mut secrets = Vec::new();
-                            masked_strings(keys, planned, &mut secrets);
-                            super::eval::note_run_secrets(&secrets);
-                            shadow_secrets(address, &secrets, &typed);
-                        }
+                        super::eval::note_marked(&typed);
                     }
                 }
 
@@ -2820,6 +2784,7 @@ impl NodePlanner {
                 let configured =
                     attributes_to_value(&config.attributes, &self.eval_ctx(index.as_ref()))
                         .with_context(|| format!("{}: invalid configuration", address))?;
+                super::eval::note_marked(&configured);
                 let user_config = super::eval::to_json(&configured)
                     .with_context(|| format!("{}: invalid configuration", address))?;
                 let configured_marks: Vec<String> = configured
@@ -2896,6 +2861,7 @@ impl NodePlanner {
                 let typed = self
                     .scope
                     .state_value(address, &data_state, &configured_marks);
+                super::eval::note_marked(&typed);
                 resource_states.insert(address.clone(), typed);
                 Ok(Some(read_change(
                     Some(data_state),
@@ -3322,7 +3288,7 @@ pub fn masked_strings(keys: &[String], state: &serde_json::Value, out: &mut Vec<
     let mut state = state.clone();
     crate::cty::json::strip_wrappers(&mut state);
     for k in keys.iter().filter(|k| *k != "id") {
-        if let Some(v) = super::marks::marked_value(&state, k) {
+        if let Some(v) = crate::cty::path::marked_value(&state, k) {
             strings(v, out);
         }
     }
@@ -3332,20 +3298,17 @@ impl ResourceEngine {
     /// The type and schema marks of every resource's and data source's states (see
     /// `EvalScope::types`), for evaluating outputs after an apply as plan evaluated them.
     pub async fn state_types(&self, workspace: &WorkspaceConfig) -> HashMap<String, StateType> {
-        self.schema_marks(workspace, &build_provider_map(workspace))
+        self.state_types_of(workspace, &build_provider_map(workspace))
             .await
-            .1
     }
 
-    /// Schema-sensitive attributes of each resource and data source, by base address (see
-    /// `EvalScope::schema_marks`), and the type and schema marks of their states (see
-    /// `EvalScope::types`).
-    async fn schema_marks(
+    /// The type and schema marks of every resource's and data source's states, by base
+    /// address (see `EvalScope::types`).
+    async fn state_types_of(
         &self,
         workspace: &WorkspaceConfig,
         provider_map: &HashMap<String, String>,
-    ) -> (HashMap<String, Vec<String>>, HashMap<String, StateType>) {
-        let mut out = HashMap::new();
+    ) -> HashMap<String, StateType> {
         let mut types = HashMap::new();
         let configs = workspace.resources.iter().map(|r| (r, false));
         for (r, data) in configs.chain(workspace.data_sources.iter().map(|d| (d, true))) {
@@ -3374,16 +3337,15 @@ impl ResourceEngine {
             // Without a type the states keep their JSON's, but the schema's marks still apply.
             if ty.is_ok() || !keys.is_empty() {
                 types.insert(
-                    base.clone(),
+                    base,
                     StateType {
                         ty: ty.unwrap_or(crate::cty::Type::Dynamic),
-                        sensitive: keys.clone(),
+                        sensitive: keys,
                     },
                 );
             }
-            out.insert(base, keys);
         }
-        (out, types)
+        types
     }
 }
 
@@ -3398,79 +3360,46 @@ pub fn row_secrets(rows: &[crate::state::models::ResourceState]) -> Vec<String> 
     out
 }
 
-/// Adds to `schema` (marks by base address) the stored marks under the attributes a resource's
-/// `ignore_changes` keeps from the prior value: that value keeps its marks, as in OpenTofu, so
-/// it stays masked, its dependents and outputs are marked, and no update is planned to drop
-/// them. Of every instance of the base (a mark of one marks the others: never fewer marks).
-fn kept_marks(
-    schema: &mut HashMap<String, Vec<String>>,
-    workspace: &WorkspaceConfig,
-    stored: &HashMap<String, StoredInstance>,
-) {
-    for r in workspace.resources.iter() {
-        let ignore = &r.lifecycle.ignore_changes;
-        if ignore.is_empty() {
-            continue;
-        }
-        let base = format!("{}.{}", r.resource_type, r.name);
-        let kept = stored
-            .iter()
-            .filter(|(address, _)| address.split('[').next() == Some(base.as_str()))
-            .flat_map(|(_, s)| s.sensitive_attrs.iter())
-            .filter(|m| {
-                let top = super::marks::path_steps(m).0;
-                ignore.iter().any(|i| i == "all" || i == top)
-            });
-        let marks = schema.entry(base.clone()).or_default();
-        for m in kept {
-            let m = format!("{}{m}", super::marks::KEPT_MARK);
-            if !marks.contains(&m) {
-                marks.push(m);
-            }
-        }
+/// Fails with OpenTofu's "Output refers to sensitive values" when `value`, the value of the
+/// root output `out` not declared `sensitive`, holds a mark anywhere.
+pub fn refuse_sensitive_output(
+    out: &crate::config::types::OutputConfig,
+    value: &Value,
+) -> Result<()> {
+    if out.sensitive || !value.has_marks() {
+        return Ok(());
     }
+    anyhow::bail!(
+        "output \"{}\": Output refers to sensitive values\n\n\
+         To reduce the risk of accidentally exporting sensitive data that was intended to be \
+         only internal, Oxid requires that any root module output containing sensitive data be \
+         explicitly marked as sensitive, to confirm your intent.\n\n\
+         If you do intend to export this data, annotate the output value as sensitive by \
+         adding the following argument:\n    sensitive = true",
+        out.name
+    )
 }
 
-/// Step 5's shadow: the secrets noted from the marks `Marks` gives an object (`secrets`)
-/// against the marked string leaves of its value.
-fn shadow_secrets(address: &str, secrets: &[String], typed: &Value) {
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    let mut from_marks = secrets.to_vec();
-    let mut from_values = super::eval::marked_strings_of(typed);
-    for v in [&mut from_marks, &mut from_values] {
-        v.sort();
-        v.dedup();
-    }
-    super::marks::shadow(
-        "secrets",
-        address,
-        &from_marks.join(", "),
-        &from_values.join(", "),
-    );
-}
-
-/// Step 5's shadow: the saved marks `marks` as they mark `state` (with the schema's), so that
-/// two lists marking the same parts compare equal.
-fn shadow_marks(
+/// The saved marks `marks` as they mark `state` (with its schema's), as saved marks: two
+/// lists that mark the same parts give the same paths. Without a state, `marks` sorted.
+fn marked_parts(
     scope: &EvalScope,
     address: &str,
     state: Option<&serde_json::Value>,
     marks: &[String],
-) -> String {
-    let Some(state) = state else {
-        let mut m = marks.to_vec();
-        m.sort();
-        m.dedup();
-        return m.join(", ");
-    };
-    let v = scope.state_value(address, state, marks);
-    let mut out: Vec<String> = (v.marked_paths().iter())
+) -> Vec<String> {
+    let mut out: Vec<String> = match state {
+        Some(state) => (scope
+            .state_value(address, state, marks)
+            .marked_paths()
+            .iter())
         .filter_map(|(p, _)| p.to_mark_text())
-        .collect();
+        .collect(),
+        None => marks.to_vec(),
+    };
     out.sort();
-    out.join(", ")
+    out.dedup();
+    out
 }
 
 /// The marks of a planned or applied object besides its schema's: those its configuration
@@ -3564,7 +3493,7 @@ pub fn history_masked(
         }
     }
     let mut shown = state.clone();
-    super::marks::mask(&mut shown, &keys, &serde_json::Value::from(SENSITIVE_VALUE));
+    crate::cty::path::mask(&mut shown, &keys, &serde_json::Value::from(SENSITIVE_VALUE));
     shown
 }
 
@@ -3627,7 +3556,7 @@ impl Secrets {
 }
 
 /// Whether `value` shows one of `secrets`. Only a display safety net (marks come from
-/// references, see `marks.rs`): a secret changed on the way (e.g. base64encode) is not found.
+/// values): a secret changed on the way (e.g. base64encode) is not found.
 pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
     match value {
         serde_json::Value::String(s) => {
@@ -5529,7 +5458,7 @@ pub fn replace_paths(
     requires_replace
         .iter()
         .filter(|path| {
-            let (top, steps) = super::marks::path_steps(path);
+            let (top, steps) = crate::cty::path::path_steps(path);
             let Some(mut steps) = steps else {
                 return true;
             };

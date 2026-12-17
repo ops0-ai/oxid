@@ -69,13 +69,6 @@ pub struct EvalScope {
     pub sensitive_vars: HashSet<String>,
     /// See [`EvalScope::with_secrets`].
     pub secrets: Vec<String>,
-    /// What the configuration marks sensitive, by the marks engine: `local.NAME`, resource and
-    /// data source base addresses with any marked attribute, and `each` / `count` when a
-    /// `for_each` / `count` value holds a mark. Errors from expressions reading them are hidden.
-    pub marked: HashSet<String>,
-    /// Marked attributes of resources and data sources, by base address (schema-sensitive ones
-    /// and those made from something sensitive, as `Marks::of` gives them).
-    pub schema_marks: HashMap<String, Vec<String>>,
     /// The type each resource's and data source's state has (its schema's implied type) and
     /// the saved marks its schema gives every state, by base address; see [`StateType`].
     pub types: HashMap<String, StateType>,
@@ -125,8 +118,6 @@ impl EvalScope {
                 .map(|v| v.name.clone())
                 .collect(),
             secrets: Vec::new(),
-            schema_marks: HashMap::new(),
-            marked: configured_marks(workspace, HashMap::new()).0,
             types: HashMap::new(),
         }
     }
@@ -136,20 +127,6 @@ impl EvalScope {
     pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
         note_run_secrets(&secrets);
         self.secrets = secrets;
-        self
-    }
-
-    /// See [`EvalScope::schema_marks`].
-    /// With the schema marks, what the configuration marks is worked out again: they spread to
-    /// the resources and locals made from them (`upper(random_password.p.result)`).
-    pub fn with_schema_marks(
-        mut self,
-        workspace: &WorkspaceConfig,
-        marks: HashMap<String, Vec<String>>,
-    ) -> Self {
-        let (marked, paths) = configured_marks(workspace, marks);
-        self.marked = marked;
-        self.schema_marks = paths;
         self
     }
 
@@ -405,6 +382,15 @@ impl EvalContext {
     }
 }
 
+/// Adds the marked string leaves of `v` (see [`marked_strings_of`]) to [`RUN_SECRETS`]: a
+/// configuration sent to a provider, or a state received from one, whose marked values (a
+/// derived secret such as `upper(var.pw)` included) provider text must not show.
+pub fn note_marked(v: &Value) {
+    if v.has_marks() {
+        note_run_secrets(&marked_strings_of(v));
+    }
+}
+
 /// The string leaves of the marked parts of a state, but its `id` (see `masked_strings`).
 pub fn marked_strings_of(state: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -432,47 +418,6 @@ fn marked_strings(v: &Value, marked: bool, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-/// See [`EvalScope::marked`], and the marked paths of each resource and data source (`schema`:
-/// their schema-sensitive attributes, which spread to what is made from them). Variable values
-/// do not change what is marked, but for `flatten`'s shape, where an unknown shape counts as
-/// marked.
-fn configured_marks(
-    workspace: &WorkspaceConfig,
-    schema: HashMap<String, Vec<String>>,
-) -> (HashSet<String>, HashMap<String, Vec<String>>) {
-    let vars = HashMap::new();
-    let mut marks = super::marks::Marks::new(workspace, schema, &vars, &HashSet::new());
-    let mut marked = HashSet::new();
-    let mut paths = HashMap::new();
-    for name in workspace.locals.keys() {
-        if marks.expr(&Expression::Reference(vec!["local".into(), name.clone()])) {
-            marked.insert(format!("local.{name}"));
-        }
-    }
-    let resources = workspace
-        .resources
-        .iter()
-        .map(|r| (format!("{}.{}", r.resource_type, r.name), r));
-    let data = workspace
-        .data_sources
-        .iter()
-        .map(|d| (format!("data.{}.{}", d.resource_type, d.name), d));
-    for (base, r) in resources.chain(data) {
-        let of = marks.of(&base, None);
-        if !of.is_empty() {
-            marked.insert(base.clone());
-        }
-        paths.insert(base, of);
-        if r.for_each.as_ref().is_some_and(|e| marks.expr(e)) {
-            marked.insert("each".into());
-        }
-        if r.count.as_ref().is_some_and(|e| marks.expr(e)) {
-            marked.insert("count".into());
-        }
-    }
-    (marked, paths)
 }
 
 /// Secret values known to this run (sensitive variables', stored sensitive attributes'), which
@@ -610,16 +555,29 @@ thread_local! {
     static MARKED_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Notes that evaluation read `v` (see [`eval_expr`]).
+/// Notes that evaluation read `v` (see [`eval_expr`]), when it holds a marked part an error
+/// could show: a marked null or unknown (a schema-sensitive attribute not set or not known
+/// yet) holds nothing to show.
 fn seen(v: &Value) {
-    if v.has_marks() {
+    fn shows(v: &Value) -> bool {
+        match v {
+            Value::Marked(inner, _) => {
+                !matches!(**inner, Value::Null(_) | Value::Unknown(..)) || shows(inner)
+            }
+            Value::List(_, items) | Value::Tuple(items) => items.iter().any(shows),
+            Value::Map(_, m) | Value::Object(m) => m.values().any(shows),
+            _ => false,
+        }
+    }
+    if shows(v) {
         MARKED_SEEN.with(|c| c.set(c.get() + 1));
     }
 }
 
 /// Evaluate an expression (errors not masked: see [`eval`]). An error of an expression that
 /// read a value holding a mark (an operand, a collection or key, an argument, a reference's
-/// value or a step into it) shows [`SENSITIVE_ERROR`] instead of its text (design 0003, 5.4).
+/// value or a step into it, anywhere below it) shows [`SENSITIVE_ERROR`] instead of its text
+/// (design 0003, 5.4).
 fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     let before = MARKED_SEEN.with(std::cell::Cell::get);
     let r = eval_node(expr, ctx);
@@ -630,18 +588,10 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
         if format!("{e:#}").contains(SENSITIVE_ERROR) {
             return e;
         }
-        let from_values = MARKED_SEEN.with(std::cell::Cell::get) != before;
-        let from_marks = involves_sensitive(expr, ctx, &mut Vec::new());
-        if cfg!(debug_assertions) {
-            let subject: String = format!("{expr:?}").chars().take(300).collect();
-            super::marks::shadow(
-                "error",
-                &subject,
-                &from_marks.to_string(),
-                &from_values.to_string(),
-            );
-        }
-        if !from_marks {
+        // A failing argument of `sensitive(...)` is hidden too: its value was to be marked.
+        let to_mark = matches!(expr, Expression::FunctionCall { name, .. }
+            if name.strip_prefix("core::").unwrap_or(name) == "sensitive");
+        if MARKED_SEEN.with(std::cell::Cell::get) == before && !to_mark {
             return e;
         }
         // Keep the type `try`/`can` look for.
@@ -653,81 +603,6 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
             anyhow!(SENSITIVE_ERROR)
         }
     })
-}
-
-/// Whether `expr` reads something sensitive: a `sensitive` variable, `sensitive(...)`, a
-/// local that does, a data source with sensitive attributes, or a resource attribute whose
-/// value holds a stored secret.
-fn involves_sensitive(expr: &Expression, ctx: &EvalContext, seen: &mut Vec<String>) -> bool {
-    let mut found = false;
-    expr.walk(&mut |e| {
-        if found {
-            return;
-        }
-        match e {
-            Expression::FunctionCall { name, .. } if name.ends_with("sensitive") => {
-                found |= name.strip_prefix("core::").unwrap_or(name) == "sensitive";
-            }
-            // Keys written as expressions are kept as templates (`{(f(var.s)) = 1}`).
-            Expression::Literal(v) => {
-                let mut keys = Vec::new();
-                crate::config::loader::template_keys(v, &mut keys);
-                for key in keys {
-                    if let Ok(k) = crate::hcl::parser::parse_template(&key) {
-                        found |= involves_sensitive(&k, ctx, seen);
-                    }
-                }
-            }
-            Expression::Reference(parts) => {
-                for index in crate::config::types::reference_indexes(parts) {
-                    if let Ok(i) = crate::hcl::parser::parse_expression_str(index) {
-                        found |= involves_sensitive(&i, ctx, seen);
-                    }
-                }
-                let name = parts.get(1).map(String::as_str).unwrap_or_default();
-                let marked = |base: String| ctx.scope.marked.contains(&base);
-                found |= match parts[0].as_str() {
-                    "var" => ctx.scope.sensitive_vars.contains(name),
-                    "each" | "count" => marked(parts[0].clone()),
-                    "local" if marked(format!("local.{name}")) => true,
-                    // Each local once (a cycle is reported elsewhere).
-                    "local" if seen.iter().any(|s| s == name) => false,
-                    "local" => {
-                        seen.push(name.to_string());
-                        ctx.scope
-                            .locals
-                            .get(name)
-                            .is_some_and(|l| involves_sensitive(l, ctx, seen))
-                    }
-                    "data" => parts.get(1..3).is_some_and(|p| {
-                        let base = format!("data.{}", p.join("."));
-                        ctx.scope
-                            .schema_marks
-                            .get(&base)
-                            .is_some_and(|m| !m.is_empty())
-                            || marked(base)
-                    }),
-                    head if marked(format!("{head}.{name}"))
-                        || ctx
-                            .scope
-                            .schema_marks
-                            .get(&format!("{head}.{name}"))
-                            .is_some_and(|m| !m.is_empty()) =>
-                    {
-                        true
-                    }
-                    _ if ctx.scope.secrets.is_empty() => false,
-                    _ => resolve_reference(parts, ctx).is_ok_and(|v| {
-                        let mut leaves = Vec::new();
-                        value_string_leaves(&v, &mut leaves);
-                        leaves.iter().any(|l| ctx.scope.secrets.contains(l))
-                    }),
-                };
-            }
-            _ => {}
-        }
-    });
-    found
 }
 
 fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Value> {

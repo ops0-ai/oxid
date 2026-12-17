@@ -670,7 +670,7 @@ pub fn mark_path(
     schema: Option<&serde_json::Value>,
     attributes: Option<&serde_json::Value>,
 ) -> serde_json::Value {
-    let (top, steps) = crate::executor::marks::path_steps(mark);
+    let (top, steps) = crate::cty::path::path_steps(mark);
     let mut path = vec![serde_json::json!({"type": "get_attr", "value": top})];
     let mut at = match schema.and_then(|s| s.get("block")) {
         Some(block) => path_step(SchemaAt::Block(block), &top.into(), None).map(|(_, at)| at),
@@ -713,7 +713,7 @@ pub fn set_safe_marks(
         let mut out: Vec<String> = marks
             .iter()
             .map(|m| {
-                let (top, steps) = crate::executor::marks::path_steps(m);
+                let (top, steps) = crate::cty::path::path_steps(m);
                 let mut mark = top.to_string();
                 for step in steps.into_iter().flatten() {
                     if !step.is_string() {
