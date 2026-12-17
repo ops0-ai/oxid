@@ -5600,7 +5600,12 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
         .collect();
 
     for resource in &workspace.resources {
-        for dep in &resource.depends_on {
+        // Data sources, instances and modules are checked when the graph is built.
+        let managed = resource
+            .depends_on
+            .iter()
+            .filter(|d| !d.starts_with("module.") && !d.starts_with("data.") && !d.contains('['));
+        for dep in managed {
             if !all_addresses.contains(dep) {
                 tracing::warn!(
                     resource = format!("{}.{}", resource.resource_type, resource.name),

@@ -519,16 +519,19 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   a pending module call, so the graph is incomplete: T6 must not plan, find orphans or resolve
   `-target` from a graph with pending expansions (rows under a pending call would look like
   orphans and be planned for deletion).
-- **Expansion order.** Everything is expanded once top-down; an expansion whose value is not
-  known is evaluated again with the instance keys of every resource and data source of its module
-  expanded so far, until nothing more expands (`EvalScope::instances`), so `for_each =
+- **Expansion order.** Everything is expanded once top-down. The instance keys of each
+  `count`/`for_each` object, once expanded, go into one map by absolute address that every scope
+  the builder makes reads (`EvalScope::expanded`, inherited by `EvalScope::instance`, so also
+  the child contexts a `module.c.o` reference evaluates in). An expansion whose value is not
+  known is then evaluated again, with fresh caches, until a pass expands nothing, so `for_each =
   null_resource.a`, `for_each = data.x.y` and `count = length(null_resource.a)` over a
   `count`/`for_each` object expand by its keys, as OpenTofu expands after it. Before T5 those
   were refused at the root (now in the CHANGELOG). Only then are the rest pending, failed, or
-  (with `State`) expanded from the rows; children created then are not evaluated again. Each pass
-  builds one scope per instance (a pass's expansions are seen by the next), so 3,000
-  expansions over one resource's keys build in one pass. What variables and outputs reach is
-  cached, and the cache is dropped once `settle` has added nodes.
+  (with `State`) expanded from the rows; children created then are not evaluated again. A pass
+  sees what it expanded itself, so a chain of 1,000 `for_each` resources and 3,000 expansions
+  over one resource's keys each build in one pass; `for_each = module.c.ids` over a child's
+  `for_each` resource expands as `tofu plan` does. What variables and outputs reach is cached;
+  the cache is dropped before each `State` expansion and once `settle` is done.
 - **Known keys, unknown values** (the release blocker of 4.2) expand for resources, data sources
   and module calls (`for_each_keys_known`: a known map or object, or a wholly known set).
   `each.value` is then unknown in the node's index, so `EvalContext::with_instance(config,
@@ -542,8 +545,10 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   `"\0module\0" name "\0" index "\0" output`, so an index holding dots stays whole); a
   child's `var.x` reaches what its call's argument reads in the caller for that instance's
   `count.index`/`each`; `module.c.o` and `module.c[k].o` what that output's value,
-  preconditions and `depends_on` reach in each selected instance; `module.c`, `module.c[*]` and
-  an index not known before planning every instance, and without an output every output.
+  preconditions and `depends_on` reach in each selected instance (`module.c[*].o` and an index
+  not known before planning: every instance); a reference without an output (`module.c`,
+  `length(module.c)`, `module.c[1]`) is OpenTofu's `module.c (close)`: every node and output
+  of every instance.
   Memoized per instance and variable or output. OpenTofu's graph has one node per configured
   object, so `module.c[count.index].o` waits there for `module.c (close)`, all of `c`; oxid
   links the one instance's output, as for resources: a deliberate, finer difference that
@@ -552,8 +557,9 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   `depends_on` explicit ones, nested calls included; every output of an instance waits for the
   same (an output node waits for `module.x (expand)` in OpenTofu), so what reads even a
   constant output waits for the call's `depends_on`. `depends_on = [module.x]` and
-  `[module.x[0]]` name every node and output under those instances (OpenTofu's `module.x
-  (close)`), `[module.x.o]` what that output reaches, as `tofu validate` accepts them. Data source references now keep their
+  `[module.x[0]]` both name every node and output under every instance (OpenTofu's `module.x
+  (close)`, which ignores the key), `[module.x.o]` what that output reaches, as `tofu graph`
+  shows them. Data source references now keep their
   index (`data.x.y[1]` links that instance). The `depends_on` of calls and child outputs is
   checked even where nothing reads it. Checked against `tofu graph -type=plan`
   (`tests/modules_graph_test.rs`, `EDGES`).
@@ -571,7 +577,10 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   starts it. A `configuration_aliases` entry needs a passed configuration or a non-empty block
   (an empty one stands only for a passed one). A block with only `version` is not counted as
   configured (OpenTofu counts it): oxid copies `required_providers` versions into blocks, so it
-  cannot tell. Refused with OpenTofu's summaries: a `configuration_aliases` entry
+  cannot tell. Sources compare with `registry.terraform.io` as the default host, oxid's
+  convention (`tfstate_provider`), where OpenTofu's is `registry.opentofu.org`: so errors name
+  that host, and `registry.opentofu.org/hashicorp/x` is not the same provider as `hashicorp/x`
+  (OpenTofu: the reverse). Refused with OpenTofu's summaries: a `configuration_aliases` entry
   neither configured nor passed, an alias a module uses but neither configures nor receives
   ("Provider configuration not present"), `count`/`for_each`/`depends_on` on a call whose subtree
   has a non-empty `provider` block, a type mismatch. `oxid validate` runs the same checks
@@ -588,7 +597,8 @@ As built in T5 (where the design was unclear or wrong against the code, the safe
   1.35 s / 1.31 s.
 - **Also changed** (found by review): `add_orphans` takes a row's base address from
   `Address::parse` (it gave `module.a` for `module.a[0].x.y[1]`), and `drift` expands a
-  `for_each` with known keys and unknown values by its keys. `with_instance` evaluates the
+  `for_each` with known keys and unknown values by its keys; `oxid validate` no longer warns
+  about `depends_on` entries naming modules, data sources or instances (the graph checks them). `with_instance` evaluates the
   whole `for_each` for each such instance (a `shortcut:`; k keys, k evaluations).
 - **Left for T6:** the plan's data-source loop over `pending` and apply from the plan's data
   values; `Expansion::State` for the commands of 4.3; per-node scopes (the builder's child

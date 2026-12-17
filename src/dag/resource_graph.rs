@@ -202,9 +202,11 @@ pub fn build_graph(
             states.insert(address.clone(), v.clone());
         }
     }
-    let ctx = EvalContext::with_states(var_values.clone(), Arc::new(states)).with_scope(Arc::new(
-        EvalScope::from_workspace(workspace).with_empty(&empty),
-    ));
+    let expanded: Arc<crate::executor::eval::Expanded> = Arc::default();
+    let mut root = EvalScope::from_workspace(workspace).with_empty(&empty);
+    root.expanded = Some(expanded.clone());
+    let ctx =
+        EvalContext::with_states(var_values.clone(), Arc::new(states)).with_scope(Arc::new(root));
     let mut b = Builder {
         graph: DiGraph::new(),
         node_map: HashMap::new(),
@@ -214,7 +216,7 @@ pub fn build_graph(
         waiting_at: HashSet::new(),
         provider_map,
         providers,
-        empty,
+        expanded,
         expansion,
         destroy,
         memo: RefCell::default(),
@@ -299,8 +301,9 @@ struct Builder<'w> {
     waiting_at: HashSet<String>,
     provider_map: &'w HashMap<String, String>,
     providers: ModuleProviders,
-    /// The root's `count` / `for_each` resources known to have no instances.
-    empty: HashSet<String>,
+    /// The instance keys of every `count` / `for_each` object expanded so far, which every
+    /// scope the builder makes reads (see `EvalScope::expanded`).
+    expanded: Arc<crate::executor::eval::Expanded>,
     expansion: Expansion<'w>,
     destroy: bool,
     /// What a module variable (`(inst, "var.x")`) or output (`(inst, "output.o")`) reaches.
@@ -391,6 +394,11 @@ impl<'w> Builder<'w> {
                 .resolve(&config_path(&module), r)
                 .with_context(|| base_address.clone())?,
         };
+        if r.count.is_some() || r.for_each.is_some() {
+            let json = keys.iter().flatten().map(index_json).collect();
+            let mut known = self.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            known.insert(base_address.clone(), (r.count.is_some(), json));
+        }
         for index in keys {
             let address = match &index {
                 Some(k) => format!("{base_address}{}", key_text(k)),
@@ -503,6 +511,8 @@ impl<'w> Builder<'w> {
         let mut pending = Vec::new();
         let mut next = 0;
         while next < self.waiting.len() {
+            // What variables and outputs reach changes as `State` adds nodes below.
+            self.memo.borrow_mut().clear();
             let (inst, address, error) = {
                 let w = &self.waiting[next];
                 (w.inst, w.address.clone(), w.error.clone())
@@ -594,15 +604,14 @@ impl<'w> Builder<'w> {
         loop {
             let mut progressed = false;
             let mut i = 0;
-            // One scope per instance and pass: what a pass expands is seen by the next.
-            let mut scopes = HashMap::new();
             while i < self.waiting.len() {
                 let (id, address) = (self.waiting[i].inst, self.waiting[i].address.clone());
                 let (count, for_each) = match self.waiting[i].what {
                     Expanding::Resource(r, _) => (r.count.as_ref(), r.for_each.as_ref()),
                     Expanding::Call(m) => (m.count.as_ref(), m.for_each.as_ref()),
                 };
-                let scope = self.known_scope(id, &mut scopes);
+                // Fresh caches: the values cached before were computed with fewer instances.
+                let scope = self.insts[id].ctx.scope.clone();
                 let ctx = self.insts[id].ctx.clone().with_scope(scope);
                 let Ok(keys) = instance_keys(&address, count, for_each, &ctx, !self.destroy)?
                 else {
@@ -625,45 +634,6 @@ impl<'w> Builder<'w> {
                 return Ok(());
             }
         }
-    }
-
-    /// The scope of the instance `id` knowing the instances of its `count` / `for_each`
-    /// resources and data sources expanded so far (see [`EvalScope::instances`]).
-    fn known_scope(&self, id: usize, cache: &mut HashMap<usize, Arc<EvalScope>>) -> Arc<EvalScope> {
-        if let Some(s) = cache.get(&id) {
-            return s.clone();
-        }
-        let inst = &self.insts[id];
-        let mut scope = match inst.parent {
-            None => EvalScope::from_workspace(inst.ws).with_empty(&self.empty),
-            Some((caller, _)) => EvalScope::instance(
-                inst.ctx.scope.config.clone(),
-                self.known_scope(caller, cache),
-                inst.key.clone(),
-            ),
-        };
-        let all = (inst.ws.resources.iter().map(|r| (r, false)))
-            .chain(inst.ws.data_sources.iter().map(|d| (d, true)));
-        for (r, is_data) in all.filter(|(r, _)| r.count.is_some() || r.for_each.is_some()) {
-            let rel = relative_base(r, is_data);
-            let abs = absolute(&scope.module, &rel).into_owned();
-            if self.waiting_at.contains(&abs) {
-                continue;
-            }
-            let mut keys: Vec<ResourceIndex> = (self.base_to_indices.get(&abs).into_iter())
-                .flatten()
-                .filter_map(|&i| self.graph[i].index().cloned())
-                .collect();
-            keys.sort_by(|a, b| match (a, b) {
-                (ResourceIndex::Count(x), ResourceIndex::Count(y)) => x.cmp(y),
-                (x, y) => index_json(x).to_string().cmp(&index_json(y).to_string()),
-            });
-            let keys = keys.iter().map(index_json).collect();
-            scope.instances.insert(rel, (r.count.is_some(), keys));
-        }
-        let scope = Arc::new(scope);
-        cache.insert(id, scope.clone());
-        scope
     }
 
     // ─── Edges ──────────────────────────────────────────────────────────────
@@ -822,6 +792,13 @@ impl<'w> Builder<'w> {
                 }
                 return;
             };
+            // Without an output (`module.c`, `length(module.c)`, `module.c[1]`): OpenTofu's
+            // `module.c (close)`, every node and output of every instance.
+            if output.is_empty() {
+                let ids: Vec<usize> = instances.iter().map(|(_, i)| *i).collect();
+                self.close(ids, found);
+                return;
+            }
             // `module.c[k].o` reads one instance when `k` is known before planning.
             let key = match index {
                 "" => None,
@@ -836,7 +813,7 @@ impl<'w> Builder<'w> {
                 if !selected {
                     continue;
                 }
-                self.outputs_reach(*cid, Some(output).filter(|o| !o.is_empty()), found);
+                self.outputs_reach(*cid, Some(output), found);
             }
             return;
         }
@@ -877,6 +854,15 @@ impl<'w> Builder<'w> {
                 f.nodes.extend(implicit);
                 f
             });
+        }
+    }
+
+    /// OpenTofu's module close node: every node and output under the instances `ids`.
+    fn close(&self, mut ids: Vec<usize>, found: &mut Found) {
+        while let Some(c) = ids.pop() {
+            found.nodes.extend_from_slice(&self.insts[c].nodes);
+            self.outputs_reach(c, None, found);
+            ids.extend(self.insts[c].calls.values().flatten().map(|(_, i)| *i));
         }
     }
 
@@ -948,22 +934,19 @@ impl<'w> Builder<'w> {
             }
             let mut found = Found::default();
             let instances = inst.calls.get(name).into_iter().flatten();
-            for (k, cid) in instances {
-                if key
-                    .as_ref()
-                    .is_some_and(|want| k.as_ref().map(index_json).as_ref() != Some(want))
-                {
-                    continue;
-                }
-                if output.is_none() {
-                    let mut stack = vec![*cid];
-                    while let Some(c) = stack.pop() {
-                        found.nodes.extend_from_slice(&self.insts[c].nodes);
-                        self.outputs_reach(c, None, &mut found);
-                        stack.extend(self.insts[c].calls.values().flatten().map(|(_, i)| *i));
+            match output {
+                // `module.x` and `module.x[k]`: `module.x (close)`, every instance, as
+                // OpenTofu reads a module instance in `depends_on`.
+                None => self.close(instances.map(|(_, i)| *i).collect(), &mut found),
+                Some(o) => {
+                    for (k, cid) in instances {
+                        let other = key
+                            .as_ref()
+                            .is_some_and(|want| k.as_ref().map(index_json).as_ref() != Some(want));
+                        if !other {
+                            self.outputs_reach(*cid, Some(o), &mut found);
+                        }
                     }
-                } else {
-                    self.outputs_reach(*cid, output, &mut found);
                 }
             }
             found.nodes.sort_unstable();

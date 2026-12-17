@@ -194,7 +194,14 @@ pub struct EvalScope {
     /// The type each resource's and data source's state has (its schema's implied type) and
     /// the saved marks its schema gives every state, by base address; see [`StateType`].
     pub types: HashMap<String, StateType>,
+    /// The graph builder's instance keys of the `count` / `for_each` resources and data
+    /// sources it has expanded, by absolute base address, shared by every module instance's
+    /// scope it makes (and the scopes made from them), as [`EvalScope::instances`] is not.
+    pub expanded: Option<Arc<Expanded>>,
 }
+
+/// See [`EvalScope::expanded`]: absolute base address to (is `count`, keys).
+pub type Expanded = std::sync::Mutex<HashMap<String, (bool, Vec<Json>)>>;
 
 /// What the provider schema says about every state of a resource or data source.
 #[derive(Debug, Clone)]
@@ -242,6 +249,7 @@ impl EvalScope {
             strict: true,
             root_dir: caller.root_dir.clone(),
             workspace_name: caller.workspace_name.clone(),
+            expanded: caller.expanded.clone(),
             caller: Some((caller, key)),
             ..Self::default()
         }
@@ -2203,7 +2211,16 @@ fn resolve_resource(
     let state_at = |address: &str| ctx.resource_states.get(address).map(|s| s.clone());
 
     // count / for_each resource with known expansion: exactly the configured instances
-    if let Some((is_count, keys)) = ctx.scope.instances.get(rel) {
+    let expanded = || {
+        let known = ctx.scope.expanded.as_ref()?;
+        let known = known.lock().unwrap_or_else(|p| p.into_inner());
+        known.get(base).cloned()
+    };
+    let instances = match ctx.scope.instances.get(rel) {
+        Some(i) => Some(std::borrow::Cow::Borrowed(i)),
+        None => expanded().map(std::borrow::Cow::Owned),
+    };
+    if let Some((is_count, keys)) = instances.as_deref() {
         let state_of = |key: &Json| -> Result<Value> {
             let addr = instance_address(base, key)?;
             Ok(state_at(&addr).unwrap_or_else(|| ctx.scope.unplanned(rel)))

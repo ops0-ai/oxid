@@ -475,10 +475,14 @@ fn test_edges_through_module_inputs_and_outputs() {
         ["module.e.null_resource.dep"]
     );
     assert_eq!(deps(&g, "output.p"), ["module.c[0].null_resource.dep"]);
-    // The whole module object reads every output.
+    // The whole module object is OpenTofu's `module.e (close)`: every node of the module.
     assert_eq!(
         deps(&g, "null_resource.whole"),
-        ["module.e.null_resource.a", "module.e.null_resource.dep"]
+        [
+            "module.e.null_resource.a",
+            "module.e.null_resource.b",
+            "module.e.null_resource.dep"
+        ]
     );
 }
 
@@ -955,5 +959,95 @@ output "name" { value = var.name }"#,
     assert_eq!(
         deps(&g, "null_resource.by_instance"),
         ["module.e[0].null_resource.in"]
+    );
+}
+
+/// Checked with `tofu plan`: a `for_each` over a module output built from a `for_each`
+/// resource of the child expands by its keys (4 to add), also into a counted call.
+#[test]
+fn test_for_each_over_a_module_output_of_instances_expands() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"module "c" { source = "./c" }
+resource "null_resource" "use" { for_each = module.c.ids }
+module "d" {
+  source = "./d"
+  count  = 1
+  things = { for k, v in module.c.ids : k => v }
+}"#,
+        ),
+        (
+            "c/main.tf",
+            r#"resource "null_resource" "r" { for_each = toset(["p", "q"]) }
+output "ids" { value = { for k, v in null_resource.r : k => v.id } }"#,
+        ),
+        (
+            "d/main.tf",
+            r#"variable "things" {}
+resource "null_resource" "r" { for_each = var.things }"#,
+        ),
+    ]);
+    for a in [
+        "null_resource.use[\"p\"]",
+        "null_resource.use[\"q\"]",
+        "module.d[0].null_resource.r[\"q\"]",
+    ] {
+        assert!(g.nodes.contains_key(a), "{a}: {:?}", addresses(&g));
+    }
+}
+
+/// Checked with `tofu graph -type=plan`: `length(module.c)` and `module.c[1]` wait for
+/// `module.c (close)`, and so does `depends_on = [module.c[0]]`: every instance's nodes,
+/// also one no output reads.
+#[test]
+fn test_whole_module_references_wait_for_every_node() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"module "c" {
+  source = "./c"
+  count  = 2
+}
+resource "null_resource" "x" { count = length(module.c) }
+resource "null_resource" "z" { triggers = { v = jsonencode(module.c[1]) } }
+resource "null_resource" "d" { depends_on = [module.c[0]] }"#,
+        ),
+        (
+            "c/main.tf",
+            r#"resource "null_resource" "in" {}
+resource "null_resource" "hidden" {}
+output "o" { value = null_resource.in.id }"#,
+        ),
+    ]);
+    let all = [
+        "module.c[0].null_resource.hidden",
+        "module.c[0].null_resource.in",
+        "module.c[1].null_resource.hidden",
+        "module.c[1].null_resource.in",
+    ];
+    for a in ["null_resource.x[1]", "null_resource.z", "null_resource.d"] {
+        assert_eq!(deps(&g, a), all, "{a}");
+    }
+}
+
+/// A chain of 1,000 `for_each` resources, each over the one before, expands in one pass.
+#[test]
+fn test_a_chain_of_expansions_builds_in_bounded_time() {
+    let mut src = String::from("resource \"null_resource\" \"r0\" { for_each = toset([\"a\"]) }\n");
+    for i in 1..1000 {
+        src.push_str(&format!(
+            "resource \"null_resource\" \"r{i}\" {{ for_each = null_resource.r{} }}\n",
+            i - 1
+        ));
+    }
+    let (_dir, ws) = tree(&[("main.tf", &src)]);
+    let started = Instant::now();
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(g.nodes.len(), 1000);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
     );
 }
