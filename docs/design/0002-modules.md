@@ -804,8 +804,19 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
   `ignore_changes` paths; postconditions failing at apply; `module_calls` and `provider_config`.
   Not compared (the session's hook refuses destroy commands): `tofu destroy` against `oxid
   destroy`; oxid's destroys run in the tests only.
-- **Bench** (`bench/run.sh`, oxid only, release builds of main at 64a7ba6 and of T6, destroy
-  left out by the session's policy): see the table below.
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at 64a7ba6 and of T6, runs
+  interleaved, destroy left out by the session's policy); seconds, N=1000 the median of three,
+  N=5000 once, main / T6:
+
+  | step | N=1000 | N=5000 |
+  | --- | --- | --- |
+  | init (providers cached) | 0.10 / 0.10 | 0.89 / 0.90 |
+  | first apply | 1.03 / 0.94 | 3.72 / 3.89 |
+  | no-op plan (refresh on) | 0.39 / 0.38 | 1.78 / 1.80 |
+  | no-op plan (refresh off) | 0.29 / 0.28 | 1.27 / 1.29 |
+
+  `tests/e2e/provider_matrix.sh` with the local cases (random, noblock, indexed, null, time,
+  tls, local, external, archive, shell): all pass, the destroy step skipped (`E2E_SKIP_DESTROY`).
 - **Left for T7:** the human plan of a module resource (`resource "module" "a.null_resource.x"`
   instead of `resource "null_resource" "x"`), OpenTofu's `(because module.b["k2"] is not in
   configuration)` and `will be replaced due to changes in replace_triggered_by` lines, a
