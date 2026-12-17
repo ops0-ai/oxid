@@ -413,8 +413,8 @@ go-cty's `Function.Call` does (v1.17.0, checked):
 1. Type check, per parameter in order: a marked argument is unmarked deeply for the check only;
    a null argument to a parameter without `AllowNull` is "argument must not be null"; an
    argument of dynamic type to a parameter without `AllowDynamicType` makes the return type
-   `Dynamic` and skips the remaining checks (the implementation still runs when that argument
-   is known, or its parameter allows unknowns); otherwise the argument must conform (hcl converts it to the
+   `Dynamic` and skips the remaining checks (as built in step 4: the implementation does not run, as
+   in go-cty); otherwise the argument must conform (hcl converts it to the
    parameter type first: "Invalid value for \"x\" parameter: ...").
 2. The return type is computed from the argument types.
 3. Per parameter: without `AllowMarked`, the argument is unmarked deeply and its marks kept for
@@ -615,8 +615,9 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   `FunctionCallExpr` and go-cty's `Function.Call` do: arity, conversion of each argument to its
   parameter's type, then 5.3's rules in go-cty's order (the null and dynamic-type checks stop
   at the first argument of dynamic type its parameter does not allow), the return type, and
-  the implementation. An error about one argument (go-cty's `ArgError`) names the parameter as
-  hclsyntax does (`Invalid value for "start_index" parameter: ...`). An error of a call whose
+  the implementation. Errors of the conversion, the null check and the rewritten collection
+  functions name the parameter as hclsyntax does (`Invalid value for "start_index" parameter:
+  ...`); the primitive functions' bodies keep their own texts. An error of a call whose
   arguments carry a mark anywhere is `SENSITIVE_ERROR`, as in step 3, also where the
   parameter allows marks.
 - The adapter is gone, and so is `eval.rs`'s `builtin`: every function is in `functions.rs` on
