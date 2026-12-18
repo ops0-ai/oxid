@@ -6780,3 +6780,30 @@ resource "null_resource" "y" {{ triggers = {{ x = null_resource.x.id, v = var.v 
     let t = text(&oxid_env(dir.path(), &["apply", "p"], &v("3")));
     assert!(t.contains("changed in state after this plan"), "{t}");
 }
+
+/// `oxid version -json` prints `tofu version -json`'s fields; the providers come from the lock
+/// file.
+#[test]
+fn version_json_lists_locked_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".terraform.lock.hcl"),
+        "provider \"registry.opentofu.org/hashicorp/null\" {\n  version = \"3.2.4\"\n  hashes = [\"h1:x\"]\n}\n",
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["version", "-json"]);
+    let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    ok(o);
+    assert_eq!(out["terraform_version"], env!("CARGO_PKG_VERSION"));
+    assert!(out["platform"].as_str().unwrap().contains('_'), "{out}");
+    assert_eq!(
+        out["provider_selections"],
+        serde_json::json!({"registry.opentofu.org/hashicorp/null": "3.2.4"})
+    );
+    let text = ok(oxid(dir.path(), &["version"]));
+    assert!(
+        text.starts_with(&format!("oxid v{}\non ", env!("CARGO_PKG_VERSION")))
+            && text.contains("+ provider registry.opentofu.org/hashicorp/null v3.2.4"),
+        "{text}"
+    );
+}

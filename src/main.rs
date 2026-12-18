@@ -253,6 +253,13 @@ enum Commands {
     /// Validate configuration without running anything
     Validate,
 
+    /// Show the oxid version, the platform and the provider versions in .terraform.lock.hcl
+    Version {
+        /// Print it as JSON, in the format of `tofu version -json`
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Assess blast radius of a resource change
     BlastRadius {
         /// Resource address (e.g. aws_vpc.main). Omit when using --plan.
@@ -589,6 +596,7 @@ async fn main() -> Result<()> {
             raw,
         } => cmd_output(&cli, name.as_deref(), json, raw).await,
         Commands::Validate => cmd_validate(&cli).await,
+        Commands::Version { json } => cmd_version(json),
         Commands::BlastRadius {
             ref resource,
             plan,
@@ -5026,6 +5034,37 @@ async fn cmd_blast_radius(
     }
     println!();
 
+    Ok(())
+}
+
+/// `oxid version [-json]`, as `tofu version`: the providers are those in the lock file.
+fn cmd_version(json: bool) -> Result<()> {
+    let lock = provider::lockfile::LockFile::load(Path::new(provider::lockfile::LOCK_FILE_NAME))?;
+    let (os, arch) = provider::registry::detect_platform();
+    let platform = format!("{os}_{arch}");
+    let version = env!("CARGO_PKG_VERSION");
+    if json {
+        // A struct keeps OpenTofu's field order.
+        #[derive(serde::Serialize)]
+        struct Version<'a> {
+            terraform_version: &'a str,
+            platform: &'a str,
+            provider_selections: std::collections::BTreeMap<&'a str, &'a str>,
+        }
+        let out = Version {
+            terraform_version: version,
+            platform: &platform,
+            provider_selections: (lock.providers.iter())
+                .map(|(address, p)| (address.as_str(), p.version.as_str()))
+                .collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    println!("oxid v{version}\non {platform}");
+    for (address, p) in &lock.providers {
+        println!("+ provider {address} v{}", p.version);
+    }
     Ok(())
 }
 
