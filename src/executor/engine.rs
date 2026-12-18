@@ -2171,10 +2171,11 @@ impl ResourceEngine {
                         .await
                         .with_context(|| format!("{address}: invalid configuration"))?;
 
-                        let state = pm
+                        let (state, read_marks) = pm
                             .read_data_source(provider_source, resource_type, &config_json)
                             .await
                             .with_context(|| format!("{}: reading data source failed", address))?;
+                        marks.extend(read_marks);
                         // Store data source state for dependent resources
                         let typed = eval_ctx.scope.state_value(address, &state, &marks);
                         super::eval::note_marked(&typed);
@@ -3176,8 +3177,8 @@ fn version_constraint(workspace: &WorkspaceConfig, source: &str) -> String {
     }
 }
 
-/// Refuses what the built-in `terraform` provider does not run (design 0002, 4.4): its
-/// `terraform_remote_state` data source, and any resource type but `terraform_data`.
+/// Refuses what the built-in `terraform` provider does not run (design 0002, 4.4): any type
+/// but the `terraform_data` resource and the `terraform_remote_state` data source.
 pub fn refuse_builtin_unsupported(workspace: &WorkspaceConfig) -> Result<()> {
     let provider_map = build_provider_map(workspace);
     let providers = resource_graph::ModuleProviders::new(workspace, &provider_map)?;
@@ -3197,11 +3198,7 @@ pub fn refuse_builtin_unsupported(workspace: &WorkspaceConfig) -> Result<()> {
                 p => format!("{p}."),
             };
             match (mode, r.resource_type.as_str()) {
-                ("", "terraform_data") => {}
-                ("data.", "terraform_remote_state") => anyhow::bail!(
-                    "{at}data.terraform_remote_state.{}: the built-in `terraform` provider's terraform_remote_state is not supported yet",
-                    r.name
-                ),
+                ("", "terraform_data") | ("data.", "terraform_remote_state") => {}
                 _ => anyhow::bail!(
                     "{at}{mode}{}.{}: The provider terraform.io/builtin/terraform does not support {} type \"{}\"",
                     r.resource_type,
@@ -4564,10 +4561,12 @@ impl NodePlanner {
                 .with_context(|| format!("{address}: invalid configuration"))?;
 
                 let read_start = std::time::Instant::now();
-                let data_state = pm
+                let (data_state, read_marks) = pm
                     .read_data_source(provider_source, resource_type, &config_json)
                     .await
                     .with_context(|| format!("{}: reading data source failed", address))?;
+                let mut configured_marks = configured_marks;
+                configured_marks.extend(read_marks);
                 let id_str = data_state
                     .get("id")
                     .and_then(|v| v.as_str())

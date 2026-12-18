@@ -1,0 +1,95 @@
+//! The built-in `terraform_remote_state` data source, read from local state files as OpenTofu
+//! 1.11.5 reads them (values compared with `tofu console` on the same files).
+
+use oxid::executor::builtin_provider::read;
+use serde_json::{json, Value};
+
+const STATE: &str = r#"{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"x","outputs":{
+"l":{"value":[1,"a"],"type":["tuple",["number","string"]]},
+"m":{"value":{"k":"v"},"type":["map","string"]},
+"s":{"value":"hello","type":"string"},
+"secret":{"value":"hunter2","type":"string","sensitive":true}},"resources":[]}"#;
+
+/// The `outputs` attribute as written for a dynamic attribute: `[type, value]`.
+fn outputs(state: &Value) -> (Value, Value) {
+    let typed = state["outputs"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    (typed[0].clone(), typed[1].clone())
+}
+
+#[tokio::test]
+async fn test_remote_state_reads_typed_outputs_over_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.tfstate");
+    std::fs::write(&path, STATE).unwrap();
+    let config = json!({
+        "backend": "local",
+        "config": {"path": path.to_str().unwrap()},
+        "defaults": {"s": "default", "extra": 1},
+    });
+    let (state, marks) = read("terraform_remote_state", &config).await.unwrap();
+    let (ty, value) = outputs(&state);
+    assert_eq!(
+        ty,
+        json!(["object", {
+            "extra": "number", "l": ["tuple", ["number", "string"]], "m": ["map", "string"],
+            "s": "string", "secret": "string"
+        }])
+    );
+    assert_eq!(
+        value,
+        json!({"extra": 1, "l": [1, "a"], "m": {"k": "v"}, "s": "hello", "secret": "hunter2"})
+    );
+    assert_eq!(state["backend"], "local");
+    // Sensitive outputs are marked (OpenTofu leaves them unmarked).
+    assert_eq!(marks, vec![r#"outputs["secret"]"#.to_string()]);
+}
+
+#[tokio::test]
+async fn test_remote_state_reads_the_workspace_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("states/w2");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("terraform.tfstate"),
+        r#"{"version":4,"outputs":{"s":{"value":"from-w2","type":"string"}},"resources":[]}"#,
+    )
+    .unwrap();
+    let config = json!({
+        "backend": "local",
+        "workspace": "w2",
+        "config": {"workspace_dir": dir.path().join("states").to_str().unwrap()},
+    });
+    let (state, marks) = read("terraform_remote_state", &config).await.unwrap();
+    assert_eq!(outputs(&state).1, json!({"s": "from-w2"}));
+    assert!(marks.is_empty());
+}
+
+#[tokio::test]
+async fn test_remote_state_refuses_missing_state_and_bad_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("none.tfstate");
+    let err = |config: Value| async move {
+        format!(
+            "{:#}",
+            read("terraform_remote_state", &config).await.unwrap_err()
+        )
+    };
+    let e = err(json!({"backend": "local", "config": {"path": missing.to_str().unwrap()}, "defaults": {"a": 1}})).await;
+    assert!(e.contains("Unable to find remote state: No stored state was found for the given workspace in the given backend."), "{e}");
+    let e = err(json!({"backend": "local", "config": {"pth": "x"}})).await;
+    assert!(e.contains("unsupported attribute \"pth\""), "{e}");
+    let e = err(json!({"backend": "local", "defaults": "x"})).await;
+    assert!(
+        e.contains("Defaults must be given in an object value."),
+        "{e}"
+    );
+    let e = err(json!({"backend": "gcs", "config": {"bucket": "b"}})).await;
+    assert!(e.contains("the gcs backend is not supported yet"), "{e}");
+    let e = err(json!({"backend": "s3", "config": {"bucket": "b"}})).await;
+    assert!(e.contains("\"key\" is required"), "{e}");
+}

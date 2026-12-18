@@ -593,17 +593,17 @@ impl ProviderManager {
         .await
     }
 
-    /// Read a data source.
+    /// Read a data source: its state, and the mark paths of the parts it reads as sensitive
+    /// (only the built-in `terraform_remote_state` gives any).
     pub async fn read_data_source(
         &self,
         source: &str,
         type_name: &str,
         config: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<(serde_json::Value, Vec<String>)> {
         let key = self.instance_key(source)?;
         if crate::executor::builtin_provider::is_builtin(&key) {
-            let _ = config;
-            anyhow::bail!("data source {type_name}: not supported by the built-in provider yet");
+            return crate::executor::builtin_provider::read(type_name, config).await;
         }
 
         let conns = self.connections.read().await;
@@ -611,7 +611,7 @@ impl ProviderManager {
             .get(&key)
             .context(format!("Provider {} not connected", key))?;
 
-        conn.read_data_source(type_name, config).await
+        Ok((conn.read_data_source(type_name, config).await?, Vec::new()))
     }
 
     /// Get the schema for a specific resource type.

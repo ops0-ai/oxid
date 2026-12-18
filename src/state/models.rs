@@ -641,6 +641,11 @@ fn path_step<'a>(
             Some((vec![index(step)], SchemaAt::Block(block)))
         }
         SchemaAt::Nested(..) => None,
+        // An object or map in a dynamic attribute (`terraform_remote_state`'s `outputs`): its
+        // keys are stable; a position may be a set's.
+        SchemaAt::Type(serde_json::Value::String(ty)) if ty == "dynamic" && step.is_string() => {
+            Some((vec![index(step)], at))
+        }
         SchemaAt::Type(ty) => {
             let (kind, inner) = (ty.get(0)?.as_str()?, ty.get(1)?);
             match kind {

@@ -6211,10 +6211,10 @@ fn query_schema_and_column_hints() {
     );
 }
 
-/// `validate` accepts `terraform_data` (the built-in provider runs it) and refuses what plan
-/// refuses: its `terraform_remote_state`.
+/// `validate` accepts `terraform_data` and `terraform_remote_state` (the built-in provider runs
+/// them) and refuses what plan refuses: other types of the built-in provider.
 #[test]
-fn validate_takes_terraform_data_and_refuses_remote_state() {
+fn validate_takes_terraform_data_and_remote_state() {
     let dir = project("resource \"terraform_data\" \"x\" {\n  input = \"hi\"\n}\n");
     ok(oxid(dir.path(), &["validate"]));
     std::fs::write(
@@ -6222,10 +6222,17 @@ fn validate_takes_terraform_data_and_refuses_remote_state() {
         "data \"terraform_remote_state\" \"r\" {\n  backend = \"local\"\n}\n",
     )
     .unwrap();
+    ok(oxid(dir.path(), &["validate"]));
+    std::fs::write(
+        dir.path().join("other.tf"),
+        "resource \"terraform_remote_state\" \"r\" {\n  backend = \"local\"\n}\n",
+    )
+    .unwrap();
     let o = oxid(dir.path(), &["validate"]);
     let out = text(&o);
     assert!(
-        !o.status.success() && out.contains("data.terraform_remote_state.r: the built-in"),
+        !o.status.success()
+            && out.contains("terraform.io/builtin/terraform does not support resource type \"terraform_remote_state\""),
         "{out}"
     );
 }
@@ -6806,4 +6813,52 @@ fn version_json_lists_locked_providers() {
             && text.contains("+ provider registry.opentofu.org/hashicorp/null v3.2.4"),
         "{text}"
     );
+}
+
+/// `data "terraform_remote_state"` reads another configuration's local state: its outputs
+/// with their types, `defaults` under them, in .tf.json too; a sensitive one stays sensitive.
+#[test]
+fn terraform_remote_state_reads_local_state_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("other.tfstate"),
+        r#"{"version":4,"serial":1,"lineage":"x","outputs":{
+"m":{"value":{"k":"v"},"type":["map","string"]},
+"secret":{"value":"hunter2","type":"string","sensitive":true}},"resources":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.tf.json"),
+        r#"{"data":{"terraform_remote_state":{"p":{"backend":"local",
+"config":{"path":"other.tfstate"},"defaults":{"d":"dflt"}}}},
+"output":{"k":{"value":"${data.terraform_remote_state.p.outputs.m[\"k\"]}"},
+"d":{"value":"${data.terraform_remote_state.p.outputs.d}"},
+"keys":{"value":"${keys(data.terraform_remote_state.p.outputs.m)}"},
+"s":{"value":"${data.terraform_remote_state.p.outputs.secret}","sensitive":true}}}"#,
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let applied = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(!applied.contains("hunter2"), "{applied}");
+    let o = oxid(dir.path(), &["output", "-json"]);
+    let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(out["k"]["value"], "v");
+    assert_eq!(out["d"]["value"], "dflt");
+    assert_eq!(out["keys"]["value"], serde_json::json!(["k"]));
+    assert_eq!(out["s"]["sensitive"], true);
+
+    // Without `sensitive = true` the secret is refused, as any sensitive value in an output.
+    std::fs::write(
+        dir.path().join("main.tf.json"),
+        r#"{"data":{"terraform_remote_state":{"p":{"backend":"local","config":{"path":"other.tfstate"}}}},
+"output":{"s":{"value":"${data.terraform_remote_state.p.outputs.secret}"}}}"#,
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["plan"]);
+    let t = text(&o);
+    assert!(
+        !o.status.success() && t.contains("Output refers to sensitive values"),
+        "{t}"
+    );
+    assert!(!t.contains("hunter2"), "{t}");
 }

@@ -1,10 +1,10 @@
 //! The built-in `terraform` provider, `terraform.io/builtin/terraform` (design 0002, 4.4): its
-//! `terraform_data` resource runs in process, as OpenTofu's (`internal/builtin/providers/tf`).
-//! `terraform_remote_state` stays refused.
+//! `terraform_data` resource and `terraform_remote_state` data source run in process, as
+//! OpenTofu's (`internal/builtin/providers/tf`).
 
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::provider::protocol::{ApplyResult, ImportedResource, PlanResult, ProviderSchema};
@@ -15,6 +15,7 @@ use super::unknown::{is_unknown, unknown as unknown_json};
 pub const SOURCE: &str = "terraform.io/builtin/terraform";
 
 const DATA: &str = "terraform_data";
+const REMOTE_STATE: &str = "terraform_remote_state";
 
 /// Whether the provider instance key `key` is the built-in provider's.
 pub fn is_builtin(key: &str) -> bool {
@@ -22,7 +23,9 @@ pub fn is_builtin(key: &str) -> bool {
 }
 
 /// Its schema: `terraform_data` with `id` (computed), `input` and `triggers_replace` (optional,
-/// any type) and `output` (computed, any type), version 0.
+/// any type) and `output` (computed, any type), version 0; `terraform_remote_state` with
+/// `backend` (required), `config`, `defaults` (optional, any type), `workspace` (optional) and
+/// `outputs` (computed, any type).
 pub fn schema() -> Arc<ProviderSchema> {
     static SCHEMA: OnceLock<Arc<ProviderSchema>> = OnceLock::new();
     SCHEMA
@@ -33,6 +36,7 @@ pub fn schema() -> Arc<ProviderSchema> {
                 r#type: format!("{ty:?}").into_bytes(),
                 optional,
                 computed,
+                required: !optional && !computed,
                 ..Default::default()
             };
             let block = schema::Block {
@@ -54,6 +58,23 @@ pub fn schema() -> Arc<ProviderSchema> {
                     Schema {
                         version: 0,
                         block: Some(block),
+                    },
+                )]
+                .into(),
+                data_source_schemas: [(
+                    REMOTE_STATE.to_string(),
+                    Schema {
+                        version: 0,
+                        block: Some(schema::Block {
+                            attributes: vec![
+                                attr("backend", "string", false, false),
+                                attr("config", "dynamic", true, false),
+                                attr("defaults", "dynamic", true, false),
+                                attr("outputs", "dynamic", false, true),
+                                attr("workspace", "string", true, false),
+                            ],
+                            ..Default::default()
+                        }),
                     },
                 )]
                 .into(),
@@ -220,4 +241,158 @@ pub fn move_state(
         "output": null,
         "triggers_replace": attr(Some(source_state), "triggers"),
     }))
+}
+
+// ─── terraform_remote_state ─────────────────────────────────────────────────
+
+/// ReadDataSource of `terraform_remote_state`, as OpenTofu's `dataSourceRemoteStateRead`: the
+/// root outputs of the state the `local` or `s3` backend `config` holds for `workspace`, over
+/// `defaults`, with their types. Also returns the mark paths of the sensitive outputs
+/// (`outputs["x"]`), which OpenTofu leaves unmarked.
+pub async fn read(type_name: &str, config: &Value) -> Result<(Value, Vec<String>)> {
+    if type_name != REMOTE_STATE {
+        bail!(
+            "the built-in provider terraform.io/builtin/terraform has no data source {type_name}"
+        );
+    }
+    use crate::cty::Value as Cty;
+    let backend = match attr(Some(config), "backend").as_str() {
+        Some("_local") => "local",
+        Some(b) => b,
+        None => bail!("backend: the argument is required"),
+    };
+    let workspace = attr(Some(config), "workspace")
+        .as_str()
+        .unwrap_or("default");
+    let settings = object_entries(attr(Some(config), "config")).map_err(|_| {
+        anyhow::anyhow!("Invalid backend configuration: The configuration must be an object value.")
+    })?;
+    let mut outputs = object_entries(attr(Some(config), "defaults")).map_err(|_| {
+        anyhow::anyhow!("Invalid default values: Defaults must be given in an object value.")
+    })?;
+    let state = fetch_state(backend, &settings, workspace).await?;
+    let Some(state) = state else {
+        bail!(
+            "Unable to find remote state: No stored state was found for the given workspace in the given backend."
+        );
+    };
+    crate::state::remote::check_importable_tfstate(&state)?;
+    let state: Value =
+        serde_json::from_str(&state).context("the remote state is not valid JSON")?;
+    let mut marks = Vec::new();
+    let stored = state.get("outputs").and_then(Value::as_object);
+    for (name, output) in stored.into_iter().flatten() {
+        let value = attr(Some(output), "value");
+        let ty = match output.get("type") {
+            Some(t) => crate::cty::Type::from_json(t),
+            None => crate::cty::json::implied_type(&value.to_string()),
+        }
+        .with_context(|| format!("output \"{name}\" of the remote state"))?;
+        let v = crate::cty::json::from_plain_json(value, &ty)
+            .with_context(|| format!("output \"{name}\" of the remote state"))?;
+        if output.get("sensitive").and_then(Value::as_bool) == Some(true) {
+            marks.push(format!("outputs[{}]", Value::from(name.as_str())));
+        }
+        outputs.insert(name.clone(), v);
+    }
+    let (outputs, _) =
+        crate::cty::json::to_oxid_json(&Cty::object(outputs), &crate::cty::Type::Dynamic)?;
+    let mut out = config.clone();
+    out["outputs"] = outputs;
+    Ok((out, marks))
+}
+
+/// The attributes of an object or map written in a dynamic position (null: none).
+fn object_entries(v: &Value) -> Result<std::collections::BTreeMap<String, crate::cty::Value>> {
+    use crate::cty::Value as Cty;
+    let Some(v) = typed(v) else {
+        bail!("not a value");
+    };
+    match v.unmark_deep().0 {
+        Cty::Null(_) => Ok(Default::default()),
+        Cty::Object(m) | Cty::Map(_, m) => Ok((*m).clone()),
+        _ => bail!("not an object"),
+    }
+}
+
+/// The state JSON the backend holds for `workspace` (`None`: none stored), as OpenTofu's
+/// `local` and `s3` backends name it.
+async fn fetch_state(
+    backend: &str,
+    settings: &std::collections::BTreeMap<String, crate::cty::Value>,
+    workspace: &str,
+) -> Result<Option<String>> {
+    let text = |name: &str| -> Result<Option<String>> {
+        match settings.get(name).map(|v| v.unmarked().clone()) {
+            None | Some(crate::cty::Value::Null(_)) => Ok(None),
+            Some(crate::cty::Value::String(s)) => Ok(Some(s.to_string())),
+            Some(_) => bail!(
+                "Invalid backend configuration: The given configuration is not valid for backend \"{backend}\": attribute \"{name}\": string required."
+            ),
+        }
+    };
+    let default = workspace == "default";
+    match backend {
+        "local" => {
+            if let Some(other) = settings
+                .keys()
+                .find(|k| !["path", "workspace_dir"].contains(&k.as_str()))
+            {
+                bail!(
+                    "Invalid backend configuration: The given configuration is not valid for backend \"local\": unsupported attribute \"{other}\"."
+                );
+            }
+            // Relative to the working directory, as OpenTofu's and `file()`'s.
+            let path = match default {
+                true => text("path")?.unwrap_or_else(|| "terraform.tfstate".into()),
+                false => format!(
+                    "{}/{workspace}/terraform.tfstate",
+                    text("workspace_dir")?.unwrap_or_else(|| "terraform.tfstate.d".into())
+                ),
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(s) => Ok(Some(s)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("error loading the remote state {path}")),
+            }
+        }
+        "s3" => {
+            let required = |name: &str| -> Result<String> {
+                text(name)?.with_context(|| {
+                    format!("Invalid backend configuration: backend \"s3\": \"{name}\" is required.")
+                })
+            };
+            let key = required("key")?;
+            let key = match default {
+                true => key,
+                false => format!(
+                    "{}/{workspace}/{key}",
+                    text("workspace_key_prefix")?.unwrap_or_else(|| "env:".into())
+                ),
+            };
+            // `endpoints = { s3 = ... }` (or the older `endpoint`).
+            let endpoint = match settings.get("endpoints").map(|v| v.get_attr("s3")) {
+                Some(Ok(v)) => match v.unmarked() {
+                    crate::cty::Value::String(s) => Some(s.to_string()),
+                    _ => None,
+                },
+                _ => text("endpoint")?,
+            };
+            // shortcut: other s3 settings (assume_role, use_path_style, ...) are not read; read
+            // them in `fetch_remote_state` when one is needed.
+            let backend = crate::config::types::BackendConfig::S3 {
+                bucket: required("bucket")?,
+                key,
+                region: text("region")?,
+                dynamodb_table: None,
+                role_arn: None,
+                endpoint,
+                profile: text("profile")?,
+            };
+            crate::state::remote::fetch_remote_state(&backend).await
+        }
+        other => bail!(
+            "terraform_remote_state: the {other} backend is not supported yet (oxid reads local and s3)"
+        ),
+    }
 }
