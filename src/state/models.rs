@@ -678,10 +678,10 @@ fn path_step<'a>(
 /// and blocks, number `index` into lists (a list block written once is element 0, as the
 /// stored `attributes` show), string `index` into maps. A step not understood ends the path
 /// there, so it covers what contains it (never fails open).
-pub fn mark_path(
+pub fn mark_path<'a>(
     mark: &str,
-    schema: Option<&serde_json::Value>,
-    attributes: Option<&serde_json::Value>,
+    schema: Option<&'a serde_json::Value>,
+    attributes: Option<&'a serde_json::Value>,
 ) -> serde_json::Value {
     let (top, steps) = crate::cty::path::path_steps(mark);
     let mut path = vec![serde_json::json!({"type": "get_attr", "value": top})];
@@ -692,6 +692,18 @@ pub fn mark_path(
     // The stored value the path points to so far.
     let mut value = attributes.and_then(|a| a.get(top));
     for step in steps.iter().flatten() {
+        // A dynamic attribute's value is stored with its type: follow that type, as OpenTofu
+        // writes the path (`get_attr` into an object, `index` into a map).
+        if let (Some(SchemaAt::Type(serde_json::Value::String(ty))), Some(typed)) =
+            (&at, value.and_then(|v| v.get(crate::cty::json::TYPED_KEY)))
+        {
+            if ty == "dynamic" {
+                if let (Some(t), Some(v)) = (typed.get(0), typed.get(1)) {
+                    at = Some(SchemaAt::Type(t));
+                    value = Some(v);
+                }
+            }
+        }
         let elements = value.and_then(|v| v.as_array()).map(Vec::len);
         let Some((steps, next)) = at.and_then(|at| path_step(at, step, elements)) else {
             break;
@@ -1131,6 +1143,27 @@ mod tests {
     /// Marks follow the schema to Terraform's cty paths: blocks and objects by attribute,
     /// list blocks by element (a block written once is element 0), maps by key; a set ends
     /// the path at the set.
+    #[test]
+    fn mark_paths_follow_the_type_of_a_dynamic_value() {
+        let schema = json!({"block": {"attributes": [{"name": "input", "type": "dynamic"}]}});
+        let typed = |ty: serde_json::Value, v: serde_json::Value| json!({"input": {crate::cty::json::TYPED_KEY: [ty, v]}});
+        let object = typed(json!(["object", {"p": "string"}]), json!({"p": "x"}));
+        assert_eq!(
+            mark_path(r#"input["p"]"#, Some(&schema), Some(&object)),
+            json!([attr("input"), attr("p")])
+        );
+        let map = typed(json!(["map", "string"]), json!({"p": "x"}));
+        assert_eq!(
+            mark_path(r#"input["p"]"#, Some(&schema), Some(&map)),
+            json!([attr("input"), index(json!("p"))])
+        );
+        let set = typed(json!(["set", "string"]), json!(["x"]));
+        assert_eq!(
+            mark_path("input[0]", Some(&schema), Some(&set)),
+            json!([attr("input")])
+        );
+    }
+
     #[test]
     fn mark_paths_follow_the_schema() {
         let schema = json!({"block": {

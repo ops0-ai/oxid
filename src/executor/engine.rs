@@ -3962,8 +3962,25 @@ fn forgotten_rows(
         let Some((_, rel)) = split_at_path(&st.path, &a) else {
             return false;
         };
-        let to = st.from.clone();
-        move_destination(&st.from, &to, &rel).is_some()
+        // Every instance, as OpenTofu's `TargetContains`: a step without a key matches any key
+        // (`from` names no instance keys).
+        let steps_match = |from: &crate::config::address::ModuleInstance| {
+            let m = rel.module_instance();
+            m.0.len() >= from.0.len()
+                && (from.0.iter().zip(&m.0))
+                    .all(|((f, fk), (n, k))| f == n && (fk.is_none() || fk == k))
+        };
+        match &st.from {
+            Endpoint::Resource(f) => {
+                rel.mode == crate::config::address::Mode::Managed
+                    && rel.type_ == f.type_
+                    && rel.name == f.name
+                    && (f.key.is_none() || rel.key == f.key)
+                    && rel.module_instance().0.len() == f.module_instance().0.len()
+                    && steps_match(&f.module_instance())
+            }
+            Endpoint::Module(f) => steps_match(f),
+        }
     };
     let mut out = HashMap::new();
     // Matched by a `removed` block with `destroy = true`: the latest intent, destroyed.

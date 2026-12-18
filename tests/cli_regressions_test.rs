@@ -7025,6 +7025,17 @@ fn lifecycle_destroy_must_be_a_literal_bool() {
         !o.status.success() && t.contains("lifecycle.destroy must be a literal true or false"),
         "{t}"
     );
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "data \"terraform_remote_state\" \"r\" {\n  backend = \"local\"\n  lifecycle { destroy = false }\n}\n",
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["validate"]);
+    let t = text(&o);
+    assert!(
+        !o.status.success() && t.contains("An argument named \"destroy\" is not expected here"),
+        "{t}"
+    );
 }
 
 /// `skip_destroy` goes out with `state export` and back in with `import tfstate`, as OpenTofu
@@ -7086,4 +7097,31 @@ fn lifecycle_destroy_false_is_saved_on_a_moved_instance() {
     std::fs::write(dir.path().join("main.tf"), "").unwrap();
     let t = ok(oxid(dir.path(), &["plan"]));
     assert!(t.contains("0 to destroy, 2 to forget."), "{t}");
+}
+
+/// A `removed` block naming a resource in a module matches it in every instance of the module
+/// (`module.m["x"]`), as OpenTofu's: `destroy = false` forgets them, and `destroy = true`
+/// overrides `lifecycle { destroy = false }` kept in state.
+#[test]
+fn removed_blocks_match_every_module_instance() {
+    let dir =
+        project("module \"m\" {\n  source   = \"./m\"\n  for_each = toset([\"x\", \"y\"])\n}\n");
+    std::fs::create_dir(dir.path().join("m")).unwrap();
+    let module = |body: &str| std::fs::write(dir.path().join("m/main.tf"), body).unwrap();
+    module(
+        "resource \"terraform_data\" \"q\" {}\nresource \"terraform_data\" \"k\" {\n  lifecycle { destroy = false }\n}\n",
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    module(
+        "removed {\n  from = terraform_data.q\n  lifecycle { destroy = false }\n}\n\
+         removed {\n  from = terraform_data.k\n  lifecycle { destroy = true }\n}\n",
+    );
+    let t = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        t.contains("# module.m[\"x\"].terraform_data.q will be removed from the state")
+            && t.contains("# module.m[\"y\"].terraform_data.k will be destroyed")
+            && t.contains("Plan: 0 to add, 0 to change, 2 to destroy, 2 to forget."),
+        "{t}"
+    );
 }

@@ -343,6 +343,16 @@ fn parse_resource_body(
                 "lifecycle" if seen_lifecycle => bail!("only one lifecycle block is allowed"),
                 "lifecycle" => {
                     seen_lifecycle = true;
+                    // `destroy` is a managed resource's only, as in OpenTofu.
+                    let destroy = inner_block
+                        .body()
+                        .attributes()
+                        .any(|a| a.key() == "destroy");
+                    if block.identifier() == "data" && destroy {
+                        bail!(
+                            "Unsupported argument: An argument named \"destroy\" is not expected here (in a data block's lifecycle)."
+                        );
+                    }
                     lifecycle = parse_lifecycle_block(inner_block)?
                 }
                 "provisioner" => bail!("provisioner blocks are not supported yet"),

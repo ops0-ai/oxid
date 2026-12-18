@@ -2779,11 +2779,14 @@ async fn cmd_destroy(
         }
     }
     if deletes == 0 {
-        // Nothing to approve, as in Terraform ("No changes"): the rows are only forgotten.
-        println!(
-            "\nNothing left to delete: {} resource(s) already deleted outside oxid will only be removed from state.",
-            gone.len()
-        );
+        // Nothing to delete: objects gone outside oxid need no approval, as in Terraform ("No
+        // changes"); forgotten ones do (below), as in OpenTofu 1.12.
+        if !gone.is_empty() {
+            println!(
+                "\nNothing left to delete: {} resource(s) already deleted outside oxid will only be removed from state.",
+                gone.len()
+            );
+        }
     } else {
         println!("\nDestruction Plan");
         println!("{}", "─".repeat(60));
@@ -2804,7 +2807,7 @@ async fn cmd_destroy(
         );
     }
 
-    if !auto_approve && deletes > 0 {
+    if !auto_approve && (deletes > 0 || !forgotten.is_empty()) {
         require_input(cli)?;
         println!(
             "\nDo you really want to destroy {}{}? Only '{}' will be accepted.",

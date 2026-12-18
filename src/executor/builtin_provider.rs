@@ -350,7 +350,7 @@ async fn fetch_state(
                     text("workspace_dir")?.unwrap_or_else(|| "terraform.tfstate.d".into())
                 ),
             };
-            match std::fs::read_to_string(&path) {
+            match tokio::fs::read_to_string(&path).await {
                 Ok(s) => Ok(Some(s)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e).with_context(|| format!("error loading the remote state {path}")),
