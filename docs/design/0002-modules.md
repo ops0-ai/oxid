@@ -1348,7 +1348,9 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
   the whole plan JSON, normalized for the deliberate differences below. Offline: fake AWS
   credentials with the `skip_*` settings, and the STS and SSM endpoints pointed at a local stub
   the script runs (`GetCallerIdentity`, `GetParameter`), so `aws_caller_identity`, iam-role,
-  s3-bucket and eks plan without LocalStack; Google with a fake `access_token`. Both tools read an
+  s3-bucket and eks plan without LocalStack; Google with a fake `access_token`. After init both tools
+  run with `HTTPS_PROXY` pointing at a closed local port (the stub excepted), so a request to
+  any other cloud API fails rather than leaves the machine. Both tools read an
   empty CLI configuration (never `~/.tofurc`); `TOFU_CLI_CONFIG` gives tofu's init another (a
   provider mirror, when the network is slow). eks, the known gap below, does not fail the run.
   CI runs the provider-free cases (`null-label`, `dir-template`) after the tests; the AWS and
@@ -1391,7 +1393,8 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
   - Plan JSON's `configuration`: single and group blocks are objects (`BlockShapes`, from the
     schemas planning loaded, by mode and type), `dynamic` blocks are left out, providers carry
     `version_constraint` (`json_version_constraint`, OpenTofu's `VersionConstraintsString`:
-    padded versions, `~> 6.2` kept to two parts, deduplicated, sorted), and a module variable's
+    padded versions, `~> 6.2` kept to two parts, deduplicated, sorted by version, prerelease
+    first, then by `versionSelectionsBoundaryPriority`; a provider block's legacy `version` too), and a module variable's
     `default` is converted to its type (an object with optional attributes gets them null).
 - **Write-only attributes** (T9's leftover). The schema's `write_only` is read (protocol 5 and
   6); oxid sends `ClientCapabilities { write_only_attributes_allowed: true }` on the RPCs
@@ -1403,7 +1406,8 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
   "Invalid provider response: Resource type ... returned an actual value for the write-only
   attribute ..." when one held a value (not for import, which OpenTofu does not check; at apply
   the error goes with the object, saved without the value). The plan's `user_config` (saved
-  plans, plan JSON's deferred reads) has them nulled too, so neither state, a plan, a saved plan
+  plans, plan JSON's deferred reads) has them nulled too (also in a list or set block written
+  once, which a configuration holds as a bare object), so neither state, a plan, a saved plan
   nor plan JSON's values hold them; plan JSON's `configuration` still writes a literal as
   `constant_value` and `variables` their values, as `tofu show -json` does. The plan shows
   `+ value_wo = (write-only attribute)` (`- ... -> null` in a delete, `~` in an update that
@@ -1427,13 +1431,13 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
     was) sensitive" form;
   - write-only attributes show only at the top level of an object (OpenTofu also inside nested
     blocks), and in an update with `~` whenever something else shows a change (OpenTofu counts
-    them as unchanged when only nested blocks change);
+    them as unchanged when only nested blocks change); one that alone forces a replacement
+    shows, as OpenTofu shows it;
   - a provider returning values for several write-only attributes gets one error, for the
     first; a path into a set names the element by its position (`[0]`), OpenTofu by its value;
   - plan JSON's `configuration` writes provider blocks' nested blocks as lists (no provider
     schema there), map blocks as lists (oxid refuses labelled nested blocks anyway), and takes a
-    resource type's block shapes from the first provider found for it (`google` and
-    `google-beta` share them);
+    resource type's block shapes by mode, provider and type;
   - `oxid validate` does not convert module arguments to the variables' types; `plan` does,
     with OpenTofu's message (a string given for google network's `routes[*].tags`, a
     `list(string)`, passes `oxid validate` and fails `tofu validate`);

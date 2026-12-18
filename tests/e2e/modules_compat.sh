@@ -151,7 +151,7 @@ same() {
 
 for c in $CASES; do
   src="$CASES_DIR/$c"; w="$ROOT/$c"
-  [ -d "$src" ] || { echo "no case $c" >&2; continue; }
+  [ -d "$src" ] || { echo "no case $c" >&2; echo "$c|exit: no such case|-|-|-" >> "$RESULTS"; continue; }
   mkdir -p "$w/tofu" "$w/oxid/.oxid"
   cp -R "$src/." "$w/tofu/"; cp -R "$src/." "$w/oxid/"
   ln -s "$CACHE" "$w/oxid/.oxid/providers"
@@ -164,6 +164,9 @@ for c in $CASES; do
   init=$(same "$w/tofu.modules.json" "$w/oxid.modules.json" "$w/modules.diff")
   [ "$t_init$o_init" = 00 ] || init="$init (exit tofu $t_init, oxid $o_init)"
 
+  # Past init nothing needs the network but the local stub: a proxy that is not there makes
+  # any other request fail, so none can reach a cloud API.
+  export HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost
   t_val=$(run "$w/tofu" "$w/tofu.validate.log" "$TOFU_BIN" validate -no-color)
   o_val=$(run "$w/oxid" "$w/oxid.validate.log" "$OXID_BIN" validate)
   if [ "$t_val" = 0 ] && [ "$o_val" = 0 ]; then val=match
@@ -175,13 +178,16 @@ for c in $CASES; do
   actions "$w/tofu.plan.log" > "$w/tofu.actions"; actions "$w/oxid.plan.log" > "$w/oxid.actions"
   if [ "$t_plan$o_plan" = 00 ]; then
     plan=$(same "$w/tofu.actions" "$w/oxid.actions" "$w/plan.diff")
-    (cd "$w/tofu" && "$TOFU_BIN" show -json p) > "$w/tofu.plan.json" 2>"$w/tofu.show.log"
-    (cd "$w/oxid" && "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2>"$w/oxid.show.log"
+    t_show=0; o_show=0
+    (cd "$w/tofu" && "$TOFU_BIN" show -json p) > "$w/tofu.plan.json" 2>"$w/tofu.show.log" || t_show=$?
+    (cd "$w/oxid" && "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2>"$w/oxid.show.log" || o_show=$?
     normalize "$w/tofu.plan.json" > "$w/tofu.norm.json"; normalize "$w/oxid.plan.json" > "$w/oxid.norm.json"
     json=$(same "$w/tofu.norm.json" "$w/oxid.norm.json" "$w/json.diff")
+    [ "$t_show$o_show" = 00 ] || json="exit tofu $t_show, oxid $o_show"
   else
     plan="exit tofu $t_plan, oxid $o_plan"; json=-
   fi
+  unset HTTPS_PROXY HTTP_PROXY NO_PROXY
   echo "$c|$init|$val|$plan|$json" >> "$RESULTS"
 done
 
@@ -192,5 +198,7 @@ echo "| --- | --- | --- | --- | --- |"
 while IFS='|' read -r c a b d e; do echo "| $c | $a | $b | $d | $e |"; done < "$RESULTS"
 echo
 echo "work dir (diffs and logs): $ROOT" >&2
-# eks is a known gap (design 0002, 4.9): oxid refuses its plan. Any other difference fails.
-! grep -v '^eks|' "$RESULTS" | grep -qE 'DIFF|exit ' 
+# eks is a known gap (design 0002, 4.9): oxid refuses its plan, so only its init and validate
+# count. Any other difference fails, and so does a run with no case.
+[ -s "$RESULTS" ] || exit 1
+! sed 's/^\(eks|[^|]*|[^|]*\)|.*/\1/' "$RESULTS" | grep -qE 'DIFF|exit ' 

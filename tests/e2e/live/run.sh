@@ -71,7 +71,11 @@ case $STEP in
     oxid init
     oxid plan
     # A failed apply may still have created objects: list them before stopping.
-    oxid apply -auto-approve || { inventory; echo "apply FAILED; clean up with: RUN_ID=$RUN_ID $0 $CLOUD down" >&2; exit 1; }
+    oxid apply -auto-approve || {
+      echo "apply FAILED; clean up with: RUN_ID=$RUN_ID $0 $CLOUD down" >&2
+      inventory || true
+      exit 1
+    }
     set +e; oxid plan -detailed-exitcode > "$WORK/replan.log" 2>&1; rc=$?; set -e
     inventory
     case $rc in

@@ -500,10 +500,18 @@ fn attribute_lines(
         }
         _ => None,
     };
+    // One that forces the replacement shows whatever else changes (OpenTofu makes it an update).
+    let forced = (change.write_only.iter()).filter(|k| write_only.is_none() && forces(k));
+    let forced: Vec<&String> = forced.collect();
     if let Some((sign, v)) = &write_only {
         for k in &change.write_only {
             lines.push((*sign, k, v.clone()));
         }
+    }
+    for k in &forced {
+        lines.push(('~', k, wo.to_string()));
+    }
+    if write_only.is_some() || !forced.is_empty() {
         lines.sort_by(|a, b| a.1.cmp(b.1));
     }
     // Padded to every non-null attribute's width, hidden ones too, as OpenTofu pads them.
@@ -513,6 +521,7 @@ fn attribute_lines(
         .chain(
             (write_only.iter()).flat_map(|_| change.write_only.iter().map(|k| k.chars().count())),
         )
+        .chain(forced.iter().map(|k| k.chars().count()))
         .max()
         .unwrap_or(0);
     let mut out: Vec<String> = lines
@@ -1653,6 +1662,15 @@ mod tests {
         );
         let same = change(ResourceAction::Update, state(1), state(1));
         assert!(!lines(&same).contains("write-only"), "{}", lines(&same));
+        // The only path forcing a replacement: shown, as OpenTofu makes it an update.
+        let mut forced = change(ResourceAction::Replace, state(1), state(1));
+        forced.requires_replace = vec!["value_wo".into()];
+        assert!(
+            lines(&forced)
+                .contains("~ value_wo         = (write-only attribute) # forces replacement"),
+            "{}",
+            lines(&forced)
+        );
         let delete = change(ResourceAction::Delete, state(1), None);
         assert!(
             lines(&delete).contains("      - value_wo         = (write-only attribute) -> null"),

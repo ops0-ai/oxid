@@ -68,8 +68,9 @@ impl ResourceAction {
 }
 
 /// A planned change for a single resource.
-/// The nested blocks of each resource type (data sources: `true`) a configuration uses.
-pub type BlockShapes = HashMap<(bool, String), BTreeMap<String, BlockShape>>;
+/// The nested blocks of each resource type a configuration uses, by mode (data sources:
+/// `true`), provider (its registry address, `registry.terraform.io/hashicorp/aws`) and type.
+pub type BlockShapes = HashMap<(bool, String, String), BTreeMap<String, BlockShape>>;
 
 /// A nested block type of a provider schema: its nesting (1 single, 2 list, 3 set, 4 map,
 /// 5 group) and its own nested blocks.
@@ -371,10 +372,6 @@ impl ResourceEngine {
             let all = (ws.resources.iter().map(|r| (false, r)))
                 .chain(ws.data_sources.iter().map(|r| (true, r)));
             for (data, r) in all {
-                let key = (data, r.resource_type.clone());
-                if out.contains_key(&key) {
-                    continue;
-                }
                 let source = match path.as_str() {
                     "" => resource_graph::resolve_provider_source(r, &provider_map),
                     p => match providers.resolve(p, r) {
@@ -382,6 +379,11 @@ impl ResourceEngine {
                         Err(_) => continue,
                     },
                 };
+                let fqn = provider_fqn(crate::provider::manager::split_instance(&source).0);
+                let key = (data, fqn, r.resource_type.clone());
+                if out.contains_key(&key) {
+                    continue;
+                }
                 let pm = &self.provider_manager;
                 let schema = match data {
                     true => pm.get_data_source_schema(&source, &r.resource_type).await,
@@ -3078,22 +3080,28 @@ fn provider_fqn(source: &str) -> String {
 /// (versions padded with zeros, `~> 6.0` kept to two parts, duplicates dropped, sorted by
 /// version). `None` without one.
 fn json_version_constraint(ws: &WorkspaceConfig, fqn: &str) -> Option<String> {
-    let mut parts: Vec<(Vec<u64>, String, String)> = Vec::new();
-    let reqs = ws
-        .terraform_settings
-        .iter()
-        .flat_map(|t| t.required_providers.values());
-    let written = reqs
+    // (version numbers, prerelease, operator rank, text): sorted as OpenTofu sorts them.
+    type Part = (Vec<u64>, (bool, String), usize, String);
+    let mut parts: Vec<Part> = Vec::new();
+    let required = (ws.terraform_settings.iter())
+        .flat_map(|t| t.required_providers.values())
         .filter(|r| provider_fqn(&r.source) == fqn)
         .filter_map(|r| r.version.clone());
-    for c in written.flat_map(|v| {
-        v.split(',')
-            .map(|c| c.trim().to_string())
-            .collect::<Vec<_>>()
-    }) {
-        let op_len = c
-            .find(|ch: char| ch.is_ascii_digit() || ch == 'v')
-            .unwrap_or(c.len());
+    // A provider block's legacy `version` counts too (`ProviderRequirementsShallow`).
+    let blocks = (ws.providers.iter())
+        .filter(|p| provider_fqn(&p.source) == fqn)
+        .filter_map(|p| p.version_constraint.clone());
+    let written: Vec<String> = required
+        .chain(blocks)
+        .flat_map(|v| {
+            v.split(',')
+                .map(|c| c.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    for c in written {
+        let op_len = (c.find(|ch: char| ch.is_ascii_digit() || ch == 'v')).unwrap_or(c.len());
         let (op, version) = (
             c[..op_len].trim(),
             c[op_len..].trim().trim_start_matches('v'),
@@ -3103,39 +3111,46 @@ fn json_version_constraint(ws: &WorkspaceConfig, fqn: &str) -> Option<String> {
             None => (version, ""),
         };
         let mut nums: Vec<u64> = core.split('.').map(|n| n.parse().unwrap_or(0)).collect();
-        let shown = match op {
-            "~>" if nums.len() <= 2 => 2,
-            _ => 3,
-        };
+        let minor_only = op == "~>" && nums.len() <= 2;
         nums.resize(3, 0);
+        let shown = if minor_only { 2 } else { 3 };
         let text = (nums[..shown].iter().map(u64::to_string))
             .collect::<Vec<_>>()
             .join(".");
+        // `versionSelectionsBoundaryPriority`: the patch-only and the minor-only `~>` differ.
+        let rank = match (op, minor_only) {
+            (">", _) => 0,
+            (">=", _) => 1,
+            ("" | "=", _) => 2,
+            ("~>", false) => 3,
+            ("~>", true) => 4,
+            ("<=", _) => 5,
+            ("<", _) => 6,
+            _ => 7,
+        };
         let op = match op {
             "" | "=" => String::new(),
             o => format!("{o} "),
         };
-        let part = (nums, op, format!("{text}{rest}"));
-        if !parts.contains(&part) {
+        // A prerelease comes before its release.
+        let pre = rest
+            .strip_prefix('-')
+            .unwrap_or("")
+            .split('+')
+            .next()
+            .unwrap_or("");
+        let part = (
+            nums,
+            (pre.is_empty(), pre.to_string()),
+            rank,
+            format!("{op}{text}{rest}"),
+        );
+        if !parts.iter().any(|p| p.3 == part.3) {
             parts.push(part);
         }
     }
-    // By version, then by OpenTofu's operator order (`versionSelectionsBoundaryPriority`).
-    let rank = |op: &str| {
-        ["> ", ">= ", "", "~> ", "<= ", "< ", "!= "]
-            .iter()
-            .position(|o| *o == op)
-            .unwrap_or(7)
-    };
-    parts.sort_by(|a, b| {
-        (a.0.cmp(&b.0))
-            .then(a.2.cmp(&b.2))
-            .then(rank(&a.1).cmp(&rank(&b.1)))
-    });
-    let out: Vec<String> = parts
-        .into_iter()
-        .map(|(_, op, v)| format!("{op}{v}"))
-        .collect();
+    parts.sort();
+    let out: Vec<String> = parts.into_iter().map(|p| p.3).collect();
     (!out.is_empty()).then(|| out.join(", "))
 }
 
@@ -4770,7 +4785,12 @@ fn module_configuration(
         (ws.resources.iter().map(|r| (r, false))).chain(ws.data_sources.iter().map(|d| (d, true)))
     {
         let mut expressions = serde_json::Map::new();
-        let shape = shapes.get(&(data, resource.resource_type.clone()));
+        let local = (resource.provider_ref.as_deref())
+            .unwrap_or_else(|| resource.resource_type.split('_').next().unwrap_or("aws"));
+        let local = local.split('.').next().unwrap_or(local);
+        let source = (local_sources.get(local).cloned())
+            .unwrap_or_else(|| resource_graph::default_source(local));
+        let shape = shapes.get(&(data, provider_fqn(&source), resource.resource_type.clone()));
         for (key, expr) in &resource.attributes {
             let e = argument_config_json(expr, key, &resource.block_paths, shape);
             if !e.is_null() {
@@ -8042,6 +8062,19 @@ mod tests {
         assert_eq!(
             super::json_version_constraint(&ws, "registry.terraform.io/hashicorp/aws").as_deref(),
             Some(">= 6.0.0, 6.0.0")
+        );
+        let ws = crate::hcl::parser::parse_hcl(
+            r#"terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 6.2, >= 6.2, ~> 6.2.0, 6.2.0-beta1" }
+  }
+}"#,
+            std::path::Path::new("main.tf"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::json_version_constraint(&ws, "registry.terraform.io/hashicorp/aws").as_deref(),
+            Some("6.2.0-beta1, >= 6.2.0, ~> 6.2.0, ~> 6.2")
         );
         assert_eq!(
             super::json_version_constraint(&ws, "registry.terraform.io/x/y"),

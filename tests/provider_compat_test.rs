@@ -902,4 +902,12 @@ fn write_only_attributes_are_nulled_at_any_depth() {
         })
     );
     assert!(take_write_only(&schema, &mut v).is_empty());
+
+    // A configuration holds a list block written once as a bare object.
+    let schema = json!({"block_types": [
+        {"type_name": "rule", "nesting": 2, "block": {"attributes": [wo]}},
+    ]});
+    let mut config = json!({"rule": {"secret": "s5"}});
+    assert_eq!(take_write_only(&schema, &mut config), [".rule[0].secret"]);
+    assert_eq!(config, json!({"rule": {"secret": null}}));
 }

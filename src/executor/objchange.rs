@@ -222,13 +222,15 @@ pub fn take_write_only(block: &Value, value: &mut Value) -> Vec<String> {
 
 fn take_write_only_at(block: &Value, value: &mut Value, path: &str, held: &mut Vec<String>) {
     let Value::Object(obj) = value else { return };
-    // Each element of a nested collection, with its path.
-    fn each<'a>(v: &'a mut Value, path: &str) -> Vec<(String, &'a mut Value)> {
+    // Each element of a nested collection of `nesting` (2 list, 3 set, 4 map), with its path.
+    // A list or set block written once is a bare object in a configuration: one element.
+    fn each<'a>(v: &'a mut Value, path: &str, nesting: i64) -> Vec<(String, &'a mut Value)> {
         let wrapped = crate::cty::json::is_wrapped(v);
         match v {
             Value::Array(items) => (items.iter_mut().enumerate())
                 .map(|(i, e)| (format!("{path}[{i}]"), e))
                 .collect(),
+            Value::Object(_) if nesting != 4 && !wrapped => vec![(format!("{path}[0]"), v)],
             Value::Object(items) if !wrapped => (items.iter_mut())
                 .map(|(k, e)| (format!("{path}[{}]", Value::from(k.as_str())), e))
                 .collect(),
@@ -248,8 +250,8 @@ fn take_write_only_at(block: &Value, value: &mut Value, path: &str, held: &mut V
             *v = Value::Null;
         } else if let Some(nested) = a.get("nested_type").filter(|n| !n.is_null()) {
             match nested.get("nesting").and_then(Value::as_i64) {
-                Some(2..=4) => {
-                    for (p, e) in each(v, &at) {
+                Some(n @ 2..=4) => {
+                    for (p, e) in each(v, &at, n) {
                         take_write_only_at(nested, e, &p, held);
                     }
                 }
@@ -265,8 +267,8 @@ fn take_write_only_at(block: &Value, value: &mut Value, path: &str, held: &mut V
         let Some(v) = obj.get_mut(name) else { continue };
         let at = format!("{path}.{name}");
         match bt.get("nesting").and_then(Value::as_i64) {
-            Some(2..=4) => {
-                for (p, e) in each(v, &at) {
+            Some(n @ 2..=4) => {
+                for (p, e) in each(v, &at, n) {
                     take_write_only_at(nested, e, &p, held);
                 }
             }
