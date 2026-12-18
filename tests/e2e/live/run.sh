@@ -61,7 +61,8 @@ case $STEP in
     echo "RUN_ID=$RUN_ID  work: $WORK"
     oxid init
     oxid plan
-    oxid apply -auto-approve
+    # A failed apply may still have created objects: list them before stopping.
+    oxid apply -auto-approve || { inventory; echo "apply FAILED; clean up with: RUN_ID=$RUN_ID $0 $CLOUD down" >&2; exit 1; }
     set +e; oxid plan -detailed-exitcode > "$WORK/replan.log" 2>&1; rc=$?; set -e
     inventory
     case $rc in
