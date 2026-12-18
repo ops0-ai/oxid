@@ -1452,6 +1452,25 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
     (`count = null_resource.a.triggers["v"] == null ? 1 : 0`). Planning such expansions after
     their resources is a graph change (T5's expansion waits only for data sources); eks is the
     design's stretch goal.
+- **Gates** (after both cold reviews): `cargo fmt`, `cargo clippy --all-targets --all-features
+  -D warnings`, `cargo test --all-features` with `OXID_TEST_PG_URL`: 751 passed, 0 failed, 26
+  ignored (one test failed once on a provider download reset by the network and passed when
+  run again). `modules_compat.sh` with the release build: every case matches but eks.
+  `tests/e2e/provider_matrix.sh` with the local cases (random, noblock, indexed, null, time,
+  tls, local, external, archive, shell) and `modules`: all pass, the destroy step skipped
+  (`E2E_SKIP_DESTROY`; the session's policy refuses destroy commands, so the
+  `e2e_08_modules_full_cycle` test, which destroys, was not run either; `e2e_08_modules_validate`
+  passes).
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at 7d633ae and of T10 after both
+  reviews, runs interleaved, destroy left out by the session's policy); seconds, N=1000 the
+  median of three, N=5000 once, main / T10:
+
+  | step | N=1000 | N=5000 |
+  | --- | --- | --- |
+  | init (providers cached) | 0.10 / 0.10 | 0.86 / 0.87 |
+  | first apply | 0.96 / 0.94 | 3.82 / 3.60 |
+  | no-op plan (refresh on) | 0.37 / 0.37 | 1.70 / 1.72 |
+  | no-op plan (refresh off) | 0.28 / 0.27 | 1.25 / 1.25 |
 - **Live checks** (`tests/e2e/live/`, run by hand): a VPC, security group, S3 bucket and IAM
   role from these modules on AWS eu-central-1 (availability zones from a data source), and a
   network with subnets and a firewall rule and a bucket on GCP, every name prefixed with a run
