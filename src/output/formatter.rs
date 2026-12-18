@@ -1198,7 +1198,6 @@ fn read_in_plan(c: &PlannedChange) -> bool {
 /// Print the plan as JSON, as `tofu show -json <plan>` writes it.
 pub fn print_plan_json(plan: &PlanSummary) {
     use serde_json::json;
-    let version = env!("CARGO_PKG_VERSION");
     // In OpenTofu's order of resource instances. Values keep oxid's type wrapper (dynamic
     // values) for their sensitive shapes; shown as Terraform shows them, without it (`plain`).
     let mut changes: Vec<PlannedChange> = plan.changes.clone();
@@ -1340,7 +1339,7 @@ pub fn print_plan_json(plan: &PlanSummary) {
 
     let mut json = json!({
         "format_version": "1.2",
-        "terraform_version": format!("oxid-{}", version),
+        "terraform_version": crate::config::loader::OPENTOFU_LANGUAGE_VERSION,
         "applyable": plan.has_changes()
             || plan.outputs.iter().any(|o| o.action != ResourceAction::NoOp),
         "complete": true,
@@ -1380,7 +1379,7 @@ pub fn print_plan_json(plan: &PlanSummary) {
     if !prior.is_empty() || !prior_outputs.is_empty() {
         json["prior_state"] = json!({
             "format_version": "1.0",
-            "terraform_version": format!("oxid-{}", version),
+            "terraform_version": crate::config::loader::OPENTOFU_LANGUAGE_VERSION,
             "values": { "root_module": module_tree(prior) },
         });
         if !prior_outputs.is_empty() {
