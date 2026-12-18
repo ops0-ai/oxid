@@ -357,6 +357,32 @@ async fn fetch_state(
             }
         }
         "s3" => {
+            // Settings that do not change which object is read or how; any other (credentials,
+            // `assume_role`, `use_path_style`, ...) is refused rather than ignored.
+            const READ: &[&str] = &[
+                "bucket",
+                "key",
+                "region",
+                "profile",
+                "endpoint",
+                "endpoints",
+                "workspace_key_prefix",
+                "encrypt",
+                "kms_key_id",
+                "acl",
+                "dynamodb_table",
+                "use_lockfile",
+                "max_retries",
+                "skip_region_validation",
+                "skip_credentials_validation",
+                "skip_metadata_api_check",
+                "skip_requesting_account_id",
+            ];
+            if let Some(other) = settings.keys().find(|k| !READ.contains(&k.as_str())) {
+                bail!(
+                    "terraform_remote_state: the s3 backend setting \"{other}\" is not supported yet"
+                );
+            }
             let required = |name: &str| -> Result<String> {
                 text(name)?.with_context(|| {
                     format!("Invalid backend configuration: backend \"s3\": \"{name}\" is required.")
@@ -378,8 +404,6 @@ async fn fetch_state(
                 },
                 _ => text("endpoint")?,
             };
-            // shortcut: other s3 settings (assume_role, use_path_style, ...) are not read; read
-            // them in `fetch_remote_state` when one is needed.
             let backend = crate::config::types::BackendConfig::S3 {
                 bucket: required("bucket")?,
                 key,

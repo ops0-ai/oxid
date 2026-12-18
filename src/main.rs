@@ -5053,7 +5053,9 @@ async fn cmd_blast_radius(
 
 /// `oxid version [-json]`, as `tofu version`: the providers are those in the lock file.
 fn cmd_version(json: bool) -> Result<()> {
-    let lock = provider::lockfile::LockFile::load(Path::new(provider::lockfile::LOCK_FILE_NAME))?;
+    // An unreadable lock file lists no providers, as in OpenTofu.
+    let lock = provider::lockfile::LockFile::load(Path::new(provider::lockfile::LOCK_FILE_NAME))
+        .unwrap_or_default();
     let (os, arch) = provider::registry::detect_platform();
     let platform = format!("{os}_{arch}");
     let version = env!("CARGO_PKG_VERSION");

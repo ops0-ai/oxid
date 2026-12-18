@@ -7059,3 +7059,31 @@ fn skip_destroy_round_trips_through_tfstate() {
         ]
     );
 }
+
+/// Adding `lifecycle { destroy = false }` together with a move (a `moved` block, or `count`
+/// added) saves the flag at the new address in the same apply.
+#[test]
+fn lifecycle_destroy_false_is_saved_on_a_moved_instance() {
+    let dir =
+        project("resource \"terraform_data\" \"a\" {}\nresource \"terraform_data\" \"c\" {}\n");
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "moved {\n  from = terraform_data.a\n  to   = terraform_data.b\n}\n\
+         resource \"terraform_data\" \"b\" {\n  lifecycle { destroy = false }\n}\n\
+         resource \"terraform_data\" \"c\" {\n  count = 1\n  lifecycle { destroy = false }\n}\n",
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(
+        skip_destroy(dir.path()),
+        [
+            ("terraform_data.b".to_string(), true),
+            ("terraform_data.c[0]".to_string(), true)
+        ]
+    );
+    std::fs::write(dir.path().join("main.tf"), "").unwrap();
+    let t = ok(oxid(dir.path(), &["plan"]));
+    assert!(t.contains("0 to destroy, 2 to forget."), "{t}");
+}

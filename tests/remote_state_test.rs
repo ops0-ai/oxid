@@ -92,4 +92,12 @@ async fn test_remote_state_refuses_missing_state_and_bad_config() {
     assert!(e.contains("the gcs backend is not supported yet"), "{e}");
     let e = err(json!({"backend": "s3", "config": {"bucket": "b"}})).await;
     assert!(e.contains("\"key\" is required"), "{e}");
+    let e = err(
+        json!({"backend": "s3", "config": {"bucket": "b", "key": "k", "use_path_style": true}}),
+    )
+    .await;
+    assert!(
+        e.contains("s3 backend setting \"use_path_style\" is not supported yet"),
+        "{e}"
+    );
 }

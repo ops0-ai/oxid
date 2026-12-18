@@ -1425,7 +1425,20 @@ impl ResourceEngine {
             let new_stored = StoredInstance::from_row(&new_row)?;
             stored_states.insert(row.address.clone(), new_stored);
         }
-        for (from, to, version) in moved {
+        for (from, to, mut version) in moved {
+            // A changed `lifecycle { destroy }` of a moved instance (unchanged otherwise, so
+            // `save_upgraded_states` would look for it at its old address).
+            let skip = plan.changes.iter().find(|c| c.address == to);
+            if let Some(skip) = skip.and_then(|c| c.save_skip_destroy) {
+                if let Some(mut row) = backend.get_resource(workspace_id, &to).await? {
+                    row.skip_destroy = skip;
+                    row.updated_at = chrono::Utc::now().to_rfc3339();
+                    version = backend
+                        .upsert_resource_checked(&row, Some(version))
+                        .await
+                        .with_context(|| format!("{to}: saving lifecycle.destroy failed"))?;
+                }
+            }
             // A state write like the move itself: fatal (nothing has been applied yet).
             if !plan
                 .changes
