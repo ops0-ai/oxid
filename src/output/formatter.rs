@@ -183,7 +183,7 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
 /// OpenTofu's order of resource instances (`AbsResourceInstance.Less`), in which it lists
 /// changes: shorter module paths first, then by module call and key, data sources before
 /// managed resources, then type, name and key (none, then numbers, then strings).
-fn tofu_order(address: &str) -> impl Ord {
+pub(crate) fn tofu_order(address: &str) -> impl Ord {
     use crate::config::address::{Address, Key, Mode};
     fn key(k: &Option<Key>) -> (u8, u64, String) {
         match k {

@@ -897,7 +897,7 @@ fn home() -> Option<PathBuf> {
 /// The CLI configuration file, then the configuration directory's `*.tfrc` and `*.tfrc.json`
 /// (`credentials.tfrc.json` among them), which OpenTofu skips when `TF_CLI_CONFIG_FILE` or
 /// `TERRAFORM_CONFIG` names the file.
-fn cli_config_files() -> Vec<PathBuf> {
+pub(crate) fn cli_config_files() -> Vec<PathBuf> {
     let env = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
@@ -949,7 +949,7 @@ fn credentials_in(file: &Path, host: &str) -> Option<String> {
             .find(|(h, _)| matches(h))
             .and_then(|(_, v)| v.get("token")?.as_str().map(str::to_string));
     }
-    let body: hcl::Body = hcl::from_str(&text).ok()?;
+    let body = parse_cli_config_hcl(&text).ok()?;
     body.blocks()
         .filter(|b| b.identifier() == "credentials" && b.labels().len() == 1)
         .find(|b| matches(b.labels()[0].as_str()))
@@ -962,6 +962,42 @@ fn credentials_in(file: &Path, host: &str) -> Option<String> {
                     _ => None,
                 })
         })
+}
+
+/// Prefix of the identifier [`parse_cli_config_hcl`] gives a quoted attribute name.
+pub(crate) const QUOTED_KEY_PREFIX: &str = "__oxid_quoted_";
+
+/// Parse a CLI configuration file in HCL syntax. It is HCL 1, which also allows a quoted
+/// attribute name (`"hashicorp/null" = "/path"` in `dev_overrides`): such a name at the start
+/// of a line is read as an identifier, [`QUOTED_KEY_PREFIX`] and the name's bytes in hex
+/// (see [`quoted_key`]).
+pub(crate) fn parse_cli_config_hcl(text: &str) -> Result<hcl::Body> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let quoted = trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once('"'))
+            .filter(|(name, after)| !name.contains('\\') && after.trim_start().starts_with('='));
+        match quoted {
+            Some((name, after)) => {
+                out.push_str(&line[..line.len() - trimmed.len()]);
+                out.push_str(QUOTED_KEY_PREFIX);
+                out.push_str(&hex::encode(name));
+                out.push_str(after);
+            }
+            None => out.push_str(line),
+        }
+    }
+    hcl::from_str(&out).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The attribute name `key` of a body [`parse_cli_config_hcl`] parsed, unquoted.
+pub(crate) fn quoted_key(key: &str) -> String {
+    key.strip_prefix(QUOTED_KEY_PREFIX)
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| key.to_string())
 }
 
 /// The `login` and `password` of `~/.netrc` (or `$NETRC`) for `host` (with its port, as

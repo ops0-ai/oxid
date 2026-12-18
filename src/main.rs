@@ -108,6 +108,11 @@ enum Commands {
         /// refs again (`-upgrade` also works)
         #[arg(long)]
         upgrade: bool,
+
+        /// Install providers only from this directory, never a registry (repeatable; the
+        /// unpacked or packed layout of a filesystem mirror), as OpenTofu's `-plugin-dir`
+        #[arg(long = "plugin-dir", value_name = "PATH")]
+        plugin_dir: Vec<std::path::PathBuf>,
     },
 
     /// Show execution plan (resource-level create/update/delete)
@@ -116,9 +121,13 @@ enum Commands {
         #[arg(short, long)]
         target: Vec<String>,
 
-        /// Output as JSON (machine-parseable)
-        #[arg(long)]
+        /// Print the plan as one JSON document (as `oxid show --json`)
+        #[arg(long, conflicts_with = "ui_json")]
         json: bool,
+
+        /// `-json`: stream OpenTofu's machine-readable UI, one JSON message per line
+        #[arg(long = "ui-json", hide = true)]
+        ui_json: bool,
 
         /// Refresh state from cloud providers before planning (default: true)
         #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
@@ -144,7 +153,7 @@ enum Commands {
         plan_file: String,
 
         /// Output as JSON (machine-parseable)
-        #[arg(long)]
+        #[arg(long, alias = "ui-json")]
         json: bool,
     },
 
@@ -160,6 +169,11 @@ enum Commands {
         /// Skip confirmation prompt
         #[arg(long)]
         auto_approve: bool,
+
+        /// Stream OpenTofu's machine-readable UI, one JSON message per line (`-json`; needs
+        /// `-auto-approve` or a plan file)
+        #[arg(long, alias = "ui-json")]
+        json: bool,
     },
 
     /// Destroy infrastructure in reverse dependency order
@@ -179,6 +193,11 @@ enum Commands {
         /// Succeed even when `lifecycle { destroy = false }` left objects in place (forgotten)
         #[arg(long)]
         suppress_forget_errors: bool,
+
+        /// Stream OpenTofu's machine-readable UI, one JSON message per line (`-json`; needs
+        /// `-auto-approve`)
+        #[arg(long, alias = "ui-json")]
+        json: bool,
     },
 
     /// Sync state from Terraform remote backend (S3) or local tfstate
@@ -246,7 +265,7 @@ enum Commands {
         name: Option<String>,
 
         /// Output as JSON (Terraform-compatible format)
-        #[arg(long)]
+        #[arg(long, alias = "ui-json")]
         json: bool,
 
         /// Print one string, number or bool output as is (no quotes), for scripts
@@ -260,7 +279,7 @@ enum Commands {
     /// Show the oxid version, the platform and the provider versions in .terraform.lock.hcl
     Version {
         /// Print it as JSON, in the format of `tofu version -json`
-        #[arg(long)]
+        #[arg(long, alias = "ui-json")]
         json: bool,
     },
 
@@ -292,7 +311,7 @@ enum Commands {
         limit: usize,
 
         /// Output as JSON
-        #[arg(long)]
+        #[arg(long, alias = "ui-json")]
         json: bool,
     },
 
@@ -466,6 +485,7 @@ async fn main() -> Result<()> {
         "lock-timeout",
         "out",
         "parallelism",
+        "plugin-dir",
         "raw",
         "refresh",
         "suppress-forget-errors",
@@ -482,6 +502,11 @@ async fn main() -> Result<()> {
             return a;
         }
         let s = a.to_string_lossy();
+        // Terraform's `-json` (the streaming UI on plan, apply and destroy) and oxid's `--json`
+        // (`plan --json`: the plan document) differ.
+        if s == "-json" {
+            return "--ui-json".into();
+        }
         let name = s.strip_prefix('-').filter(|r| !r.starts_with('-'));
         match name.and_then(|n| n.split('=').next()) {
             Some(n) if TF_STYLE_FLAGS.contains(&n) => format!("-{s}").into(),
@@ -550,11 +575,24 @@ async fn main() -> Result<()> {
     };
 
     executor::provider_functions::set_cache_dir(format!("{}/providers", cli.working_dir).into());
+    let streaming = matches!(
+        cli.command,
+        Commands::Plan { ui_json: true, .. }
+            | Commands::Apply { json: true, .. }
+            | Commands::Destroy { json: true, .. }
+    );
+    if streaming {
+        output::json_ui::start()?;
+    }
     let result = match cli.command {
-        Commands::Init { upgrade } => cmd_init(&cli, upgrade).await,
+        Commands::Init {
+            upgrade,
+            ref plugin_dir,
+        } => cmd_init(&cli, upgrade, plugin_dir).await,
         Commands::Plan {
             ref target,
             json,
+            ui_json: _,
             refresh,
             destroy,
             ref out_file,
@@ -575,12 +613,14 @@ async fn main() -> Result<()> {
             ref plan_file,
             ref target,
             auto_approve,
+            json: _,
         } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref()).await,
         Commands::Destroy {
             ref target,
             auto_approve,
             refresh,
             suppress_forget_errors,
+            json: _,
         } => cmd_destroy(&cli, target, auto_approve, refresh, suppress_forget_errors).await,
         Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
         Commands::State { ref command } => cmd_state(&cli, command).await,
@@ -617,6 +657,16 @@ async fn main() -> Result<()> {
         } => cmd_history(&cli, address, limit, json).await,
         Commands::Watch => cmd_watch().await,
     };
+    if let (Some(e), true) = (result.as_ref().err(), output::json_ui::enabled()) {
+        // Reported as a diagnostic message; failed resources were reported already.
+        output::json_ui::flush_warnings();
+        if e.downcast_ref::<output::json_ui::Reported>().is_none() {
+            output::json_ui::error(e);
+        }
+        if e.downcast_ref::<state::lock::Interrupted>().is_none() {
+            std::process::exit(1);
+        }
+    }
     if let Some(e) = result.as_ref().err() {
         if e.downcast_ref::<state::lock::Interrupted>().is_some() {
             provider::protocol::kill_live_providers();
@@ -874,9 +924,71 @@ fn provider_manager(working_dir: &str) -> ProviderManager {
     ProviderManager::new(cache_dir)
 }
 
+/// OpenTofu's warning that providers installed from local directories (`installed`, their
+/// sources) are locked for this platform only.
+fn warn_incomplete_lock(pm: &ProviderManager, installed: &[String]) -> Result<()> {
+    let lock = provider::lockfile::LockFile::load(Path::new(provider::lockfile::LOCK_FILE_NAME))?;
+    let mut incomplete = Vec::new();
+    for source in installed {
+        let address = pm.instance_key(source)?;
+        let only_local = (lock.providers.get(&address))
+            .is_some_and(|p| !p.hashes.iter().any(|h| h.starts_with("zh:")));
+        if only_local {
+            incomplete.push(
+                address
+                    .trim_start_matches("registry.terraform.io/")
+                    .to_string(),
+            );
+        }
+    }
+    if incomplete.is_empty() {
+        return Ok(());
+    }
+    incomplete.sort();
+    let platform = provider::install::current_platform();
+    eprintln!(
+        "\n{} Incomplete lock file information for providers\n\n\
+         Due to your customized provider installation methods, oxid was forced to calculate lock \
+         file checksums locally for the following providers:\n  - {}\n\n\
+         The current {} file only includes checksums for {platform}, so oxid running on another \
+         platform will fail to install these providers.\n\n\
+         To add checksums for another platform, run `tofu providers lock -platform=linux_amd64` \
+         or `terraform providers lock -platform=linux_amd64` (oxid reads the lock file they \
+         write).\n",
+        "Warning:".yellow().bold(),
+        incomplete.join("\n  - "),
+        provider::lockfile::LOCK_FILE_NAME,
+    );
+    Ok(())
+}
+
 // ─── Commands ────────────────────────────────────────────────────────────────
 
-async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
+/// OpenTofu's warning that `dev_overrides` are in effect (`init`: its variant for init).
+fn warn_dev_overrides(pm: &ProviderManager, init: bool) -> Result<()> {
+    let overrides = pm.dev_overrides()?;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let mut detail = String::from(
+        "The following provider development overrides are set in the CLI configuration:\n",
+    );
+    for (provider, dir) in &overrides {
+        detail.push_str(&format!(" - {provider} in {}\n", dir.display()));
+    }
+    detail.push_str(match init {
+        true => "\nSkip oxid init when using provider development overrides. It is not necessary and may error unexpectedly.",
+        false => "\nThe behavior may therefore not match any released version of the provider and applying changes may cause the state to become incompatible with published releases.",
+    });
+    let summary = "Provider development overrides are in effect";
+    match output::json_ui::enabled() {
+        true => output::json_ui::diagnostic("warning", summary, &detail, None),
+        false => eprintln!("\n{} {summary}\n\n{detail}\n", "Warning:".yellow().bold()),
+    }
+    Ok(())
+}
+
+async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) -> Result<()> {
     tracing::info!(event = "command.init", config = %cli.config, "Initializing project");
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
@@ -907,8 +1019,13 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
     if mode != loader::ConfigMode::Yaml || config_path.exists() {
         match loader::load_workspace(config_path) {
             Ok(workspace) => {
-                let pm = provider_manager(working_dir).with_upgrade(upgrade);
+                let pm = provider_manager(working_dir)
+                    .with_upgrade(upgrade)
+                    .with_plugin_dirs(plugin_dirs.to_vec());
+                warn_dev_overrides(&pm, true)?;
                 let (mut downloaded, mut cached) = (0, 0);
+                // Installed from a local directory: locked by this platform's hash only.
+                let mut local = Vec::new();
 
                 let providers_to_download = configured_providers(&workspace);
 
@@ -925,6 +1042,15 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
                 .await;
                 for (source, installed) in installs {
                     match installed {
+                        // A `dev_overrides` build: used as it is, never installed or locked.
+                        Ok(p) if p.h1.is_empty() => {
+                            println!(
+                                "  {} {} overridden by dev_overrides ({})",
+                                "-".dimmed(),
+                                source.bold(),
+                                p.binary.display()
+                            );
+                        }
                         Ok(p) if p.cached => {
                             println!(
                                 "  {} Using cached provider {} ({})",
@@ -941,6 +1067,9 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
                                 source.bold(),
                                 p.binary.display()
                             );
+                            if p.local {
+                                local.push(source.clone());
+                            }
                             downloaded += 1;
                         }
                         Err(e) => {
@@ -966,6 +1095,7 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
                         cached
                     );
                 }
+                warn_incomplete_lock(&pm, &local)?;
                 // A provider that failed verification must fail init, so CI notices.
                 if !failed.is_empty() {
                     bail!(
@@ -1215,6 +1345,10 @@ fn warn_targeting(
 /// The `-target` warning, listing `stale`: dependents left out (see [`warn_targeting`]). A
 /// destroy takes the targets' dependents too.
 fn print_targeting(stale: &[String], destroy: bool) {
+    output::json_ui::warn_later(
+        "Resource targeting is in effect",
+        "You are creating a plan with the -target option, which means that the result of this plan may not represent all of the changes requested by the current configuration.",
+    );
     let warning = "warning:".yellow().bold();
     if destroy {
         eprintln!(
@@ -1352,6 +1486,7 @@ async fn cmd_plan(
     // With --json, stdout carries only the JSON plan: progress goes to stderr.
     let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
     let pm = Arc::new(provider_manager(&cli.working_dir));
+    warn_dev_overrides(&pm, false)?;
     let engine =
         ResourceEngine::new(pm, cli.parallelism).mask_unchanged(json || out_file.is_some());
 
@@ -1396,6 +1531,8 @@ async fn cmd_plan(
     drop(progress_to_stderr);
     if json {
         output::formatter::print_plan_json(&plan);
+    } else if output::json_ui::enabled() {
+        output::json_ui::plan(&plan);
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
@@ -1403,6 +1540,7 @@ async fn cmd_plan(
         true if !targets.is_empty() => print_targeting(&[], true),
         _ => warn_targeting(&workspace, targets, &plan),
     }
+    output::json_ui::flush_warnings();
     Ok(plan.has_changes()
         || plan
             .outputs
@@ -1701,6 +1839,11 @@ async fn cmd_apply(
     }
     // A saved plan was approved when it was saved, as in Terraform.
     let auto_approve = auto_approve || plan_file.is_some();
+    if output::json_ui::enabled() && !auto_approve {
+        bail!(
+            "Plan file or auto-approve required\nThe JSON UI (-json) cannot ask for interactive approval. You can either apply a saved plan file, or enable the -auto-approve option."
+        );
+    }
     if !auto_approve {
         require_input(cli)?;
     }
@@ -1721,6 +1864,7 @@ async fn cmd_apply(
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
+    warn_dev_overrides(&pm, false)?;
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
 
     // Plan first, or the saved plan
@@ -1741,7 +1885,10 @@ async fn cmd_apply(
     // Shown before the prompt; applied without one, once the locks are taken and the plan is
     // known not to be stale, so a refused apply prints only the refusal.
     let show_plan = || {
-        output::formatter::print_resource_plan(&plan, &[]);
+        match output::json_ui::enabled() {
+            true => output::json_ui::plan(&plan),
+            false => output::formatter::print_resource_plan(&plan, &[]),
+        }
         warn_targeting(&workspace, &targets, &plan);
     };
     // Resource versions the plan is based on (read with the states it planned from);
@@ -1803,6 +1950,7 @@ async fn cmd_apply(
                 None,
                 types,
                 Some(&summary),
+                None,
             )
             .await?;
         }
@@ -1857,6 +2005,7 @@ async fn cmd_apply(
             show_plan();
         }
 
+        output::json_ui::set_applying(&plan);
         let run_id = backend
             .start_run(
                 &ws.id,
@@ -1960,6 +2109,7 @@ async fn cmd_apply(
                 Some(state::lock::process_holder()),
                 engine.state_types(&workspace).await,
                 Some(&summary),
+                Some(&summary),
             )
             .await?;
         } else {
@@ -1979,6 +2129,9 @@ async fn cmd_apply(
     engine.shutdown().await?;
 
     if summary.failed > 0 {
+        if output::json_ui::enabled() {
+            return Err(output::json_ui::Reported.into());
+        }
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
     }
     Ok(())
@@ -2431,15 +2584,21 @@ async fn store_outputs(
     types: std::collections::HashMap<String, executor::engine::StateType>,
     // The apply's summary, printed once every output evaluated, before they are shown
     summary: Option<&dyn std::fmt::Display>,
+    // Its counts for the JSON UI (`None`: nothing changed)
+    counts: Option<&executor::engine::ApplySummary>,
 ) -> Result<()> {
     /// Prints the apply's summary when dropped, unless taken first: an error storing outputs
     /// does not hide what was applied, an output that fails to evaluate does (as OpenTofu).
-    struct Summary<'a>(Option<&'a dyn std::fmt::Display>);
+    struct Summary<'a>(
+        Option<&'a dyn std::fmt::Display>,
+        Option<&'a executor::engine::ApplySummary>,
+    );
     impl Summary<'_> {
         fn print(&mut self) {
             if let Some(s) = self.0.take() {
                 println!();
                 println!("{s}");
+                output::json_ui::apply_summary(self.1);
             }
         }
     }
@@ -2448,7 +2607,7 @@ async fn store_outputs(
             self.print();
         }
     }
-    let mut summary = Summary(summary);
+    let mut summary = Summary(summary, counts);
     if executor::test_fault("pause-before-outputs", "run") {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
@@ -2558,6 +2717,8 @@ async fn store_outputs(
         .filter(|o| plan.outputs.iter().any(|p| p.name == o.name))
         .collect();
     if outputs.is_empty() {
+        summary.print();
+        output::json_ui::outputs(&[]);
         return Ok(());
     }
 
@@ -2565,6 +2726,7 @@ async fn store_outputs(
     // From here an error is an output's own: the summary is not printed.
     let pending = summary.0.take();
     let mut values = Vec::new();
+    let mut json_outputs = Vec::new();
     for output in outputs {
         // Preconditions first, as in OpenTofu: they guard the value.
         executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
@@ -2575,6 +2737,11 @@ async fn store_outputs(
         executor::engine::refuse_sensitive_output(output, &typed)?;
         let value = executor::eval::to_json(&typed)
             .with_context(|| format!("output \"{}\"", output.name))?;
+        if output::json_ui::enabled() {
+            let mut plain = value.clone();
+            crate::cty::json::strip_wrappers(&mut plain);
+            json_outputs.push((output.name.clone(), plain, typed.ty().to_json()));
+        }
         if executor::unknown::contains_unknown(&value) {
             bail!(
                 "output \"{}\" is still unknown after apply (it references something that was not created or read)",
@@ -2584,7 +2751,7 @@ async fn store_outputs(
         values.push((output, value));
     }
 
-    Summary(pending).print();
+    Summary(pending, counts).print();
     // By name, as OpenTofu lists them.
     values.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
     println!();
@@ -2622,6 +2789,22 @@ async fn store_outputs(
         {
             unstored.push(format!("output \"{}\": {e:#}", output.name));
         }
+    }
+    if output::json_ui::enabled() {
+        // Sensitive as the plan decided (see above).
+        let shown: Vec<(String, bool, serde_json::Value, serde_json::Value)> = json_outputs
+            .into_iter()
+            .map(|(name, value, ty)| {
+                let planned = plan.outputs.iter().find(|p| p.name == name);
+                let declared = workspace
+                    .outputs
+                    .iter()
+                    .any(|o| o.name == name && o.sensitive);
+                let sensitive = declared || planned.is_some_and(|p| p.sensitive);
+                (name, sensitive, ty, value)
+            })
+            .collect();
+        output::json_ui::outputs(&shown);
     }
     if !unstored.is_empty() {
         bail!("Failed to store outputs:\n  {}", unstored.join("\n  "));
@@ -2718,6 +2901,11 @@ async fn cmd_destroy(
         // Destroying a target destroys its dependents too: none is left out.
         print_targeting(&[], true);
     }
+    if output::json_ui::enabled() && !auto_approve {
+        bail!(
+            "Plan file or auto-approve required\nThe JSON UI (-json) cannot ask for interactive approval. You can either apply a saved plan file, or enable the -auto-approve option."
+        );
+    }
     if !auto_approve {
         require_input(cli)?;
     }
@@ -2755,6 +2943,7 @@ async fn cmd_destroy(
     // Refreshed first, as in Terraform: the preview and the deletes use the objects as they
     // are now. Read-only, so before the locks like apply's plan (versions re-checked below).
     let pm = Arc::new(provider_manager(&cli.working_dir));
+    warn_dev_overrides(&pm, false)?;
     let engine = ResourceEngine::new(pm, cli.parallelism);
     let refreshed = match refresh {
         true => Some(
@@ -2764,10 +2953,28 @@ async fn cmd_destroy(
         ),
         false => None,
     };
-    let planned_versions: std::collections::HashMap<String, i64> =
-        rows.into_iter().map(|r| (r.address, r.version)).collect();
     let is_gone =
         |a: &String| (refreshed.as_ref().and_then(|r| r.get(a))).is_some_and(|c| c.state.is_null());
+    if output::json_ui::enabled() {
+        let prior = |a: &String| match refreshed.as_ref().and_then(|r| r.get(a)) {
+            Some(r) => Some(r.state.clone()),
+            None => (rows.iter().find(|r| &r.address == a))
+                .and_then(|r| serde_json::from_str(&r.attributes_json).ok()),
+        };
+        let deletes: Vec<(String, Option<serde_json::Value>)> = (to_destroy.iter())
+            .filter(|a| !is_gone(a))
+            .map(|a| (a.clone(), prior(a)))
+            .collect();
+        let outputs: Vec<(String, bool)> = match targets.is_empty() {
+            true => (backend.list_outputs(&ws.id, Some("")).await?.into_iter())
+                .map(|o| (o.output_name, o.sensitive))
+                .collect(),
+            false => Vec::new(),
+        };
+        output::json_ui::destroy_plan(&deletes, &forgotten, &outputs);
+    }
+    let planned_versions: std::collections::HashMap<String, i64> =
+        rows.into_iter().map(|r| (r.address, r.version)).collect();
     let gone: Vec<&String> = to_destroy.iter().filter(|a| is_gone(a)).collect();
 
     let deletes = to_destroy.len() - gone.len();
@@ -2920,8 +3127,12 @@ async fn cmd_destroy(
     println!("{}", summary);
 
     if summary.failed > 0 {
+        if output::json_ui::enabled() {
+            return Err(output::json_ui::Reported.into());
+        }
         anyhow::bail!("Destroy failed: {} resource(s) failed", summary.failed);
     }
+    output::json_ui::apply_summary(Some(&summary));
     if summary.forgotten_by_lifecycle > 0 && !suppress_forget_errors {
         bail!(
             "Destroy was successful but left behind forgotten instances: As requested, oxid has \
@@ -5706,6 +5917,7 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
     println!("  {} Config format: {:?}", "→".blue(), mode);
 
     let workspace = loader::load_workspace(config_path)?;
+    warn_dev_overrides(&provider_manager(&cli.working_dir), false)?;
 
     // Providers, resources, data sources and module calls of the whole tree; the root's variables
     // and outputs.

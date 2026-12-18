@@ -142,6 +142,7 @@ impl DagWalker {
                 if heartbeat_done.load(Ordering::Relaxed) {
                     break;
                 }
+                crate::output::json_ui::apply_progress();
                 // Print elapsed for all currently running nodes
                 for entry in heartbeat_running.iter() {
                     let idx = *entry.key();
@@ -246,6 +247,10 @@ impl DagWalker {
                     if !is_output && node_info.is_some() {
                         match &result.status {
                             NodeStatus::Succeeded => {
+                                crate::output::json_ui::apply_done(
+                                    &result.address,
+                                    Ok(result.outputs.as_ref()),
+                                );
                                 let verb_past = node_info
                                     .as_ref()
                                     .map(|(_, info)| info.verb_past)
@@ -265,6 +270,7 @@ impl DagWalker {
                                 );
                             }
                             NodeStatus::Failed(err) => {
+                                crate::output::json_ui::apply_done(&result.address, Err(err));
                                 error!(
                                     event = "resource.apply.failed",
                                     address = %result.address,
@@ -434,6 +440,7 @@ fn spawn_node(
         };
 
         println!("{}: {}...", address, verb_progress.cyan());
+        crate::output::json_ui::apply_start(&address, is_data);
 
         running_info.insert(
             idx,

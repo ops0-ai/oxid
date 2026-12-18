@@ -23,6 +23,8 @@ pub struct VerifiedProvider {
     pub h1: String,
     /// Served from the cache rather than downloaded.
     pub cached: bool,
+    /// Installed from a local directory (a mirror, `-plugin-dir`), locked by its `h1:` hash only.
+    pub local: bool,
 }
 
 /// Manages a local cache of downloaded provider binaries.
@@ -204,6 +206,7 @@ impl ProviderCache {
             binary,
             h1,
             cached: true,
+            local: false,
         }))
     }
 

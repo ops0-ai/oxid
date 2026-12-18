@@ -1,0 +1,892 @@
+//! The machine-readable UI of `plan -json`, `apply -json` and `destroy -json`: OpenTofu's
+//! JSON UI (version 1.2), one JSON object per line on stdout. While it is on, everything
+//! else oxid prints to stdout is discarded; stderr is unchanged.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+use serde::Serialize;
+use serde_json::Value as Json;
+
+use crate::executor::engine::{ApplySummary, PlanSummary, PlannedChange, ResourceAction};
+
+/// The JSON UI version these messages follow (OpenTofu 1.11's).
+const UI_VERSION: &str = "1.2";
+
+struct Ui {
+    out: Mutex<std::fs::File>,
+    /// Per instance address: the action applying it, its prior object's id, and when its
+    /// current step started.
+    applying: Mutex<HashMap<String, Step>>,
+    /// The action and prior id each address of the plan being applied has.
+    planned: Mutex<HashMap<String, (&'static str, Option<ObjectId>)>>,
+    /// Drift found by the refresh, reported with the plan (address, action).
+    drift: Mutex<Vec<(String, &'static str)>>,
+    /// Warnings reported at the end of the operation, as OpenTofu reports its diagnostics.
+    warnings: Mutex<Vec<(String, String)>>,
+}
+
+/// An object's id attribute and value (`("id", "i-123")`).
+type ObjectId = (String, String);
+
+#[derive(Clone)]
+struct Step {
+    action: &'static str,
+    start: u64,
+}
+
+static UI: OnceLock<Ui> = OnceLock::new();
+
+/// Whether the JSON UI is on.
+pub fn enabled() -> bool {
+    UI.get().is_some()
+}
+
+/// Turn the JSON UI on: stdout carries its messages only, starting with the version message.
+pub fn start() -> Result<()> {
+    use std::os::fd::FromRawFd;
+    std::io::stdout().flush()?;
+    let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    // SAFETY: dup/dup2 on the process's own standard output; `saved` is a new descriptor
+    // owned by the File below.
+    let saved = unsafe { libc::dup(1) };
+    if saved < 0 || unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&devnull), 1) } < 0 {
+        bail!(
+            "cannot redirect stdout: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let out = unsafe { std::fs::File::from_raw_fd(saved) };
+    let ui = Ui {
+        out: Mutex::new(out),
+        applying: Default::default(),
+        planned: Default::default(),
+        drift: Default::default(),
+        warnings: Default::default(),
+    };
+    if UI.set(ui).is_err() {
+        bail!("the JSON UI is already on");
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    emit(
+        "info",
+        &format!("oxid {version}"),
+        "version",
+        &[("oxid", js(version)), ("ui", js(UI_VERSION))],
+    );
+    Ok(())
+}
+
+fn js<T: Serialize + ?Sized>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Write one message: `@level`, `@message`, `@module`, `@timestamp`, `type` and `fields` (each
+/// already JSON), keys sorted as OpenTofu's logger writes them.
+fn emit(level: &str, message: &str, kind: &str, fields: &[(&str, String)]) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let mut all: Vec<(&str, String)> = vec![
+        ("@level", js(level)),
+        ("@message", js(message)),
+        ("@module", js("oxid.ui")),
+        ("@timestamp", js(&timestamp())),
+        ("type", js(kind)),
+    ];
+    all.extend(fields.iter().cloned());
+    all.sort_by(|a, b| a.0.cmp(b.0));
+    let body: Vec<String> = all.iter().map(|(k, v)| format!("{}:{v}", js(k))).collect();
+    let mut out = lock(&ui.out);
+    let _ = writeln!(out, "{{{}}}", body.join(","));
+    let _ = out.flush();
+}
+
+/// Local time with microseconds and the UTC offset (`Z` at UTC), as OpenTofu writes it.
+fn timestamp() -> String {
+    let now = chrono::Local::now();
+    let t = now.format("%Y-%m-%dT%H:%M:%S%.6f").to_string();
+    match now.offset().local_minus_utc() {
+        0 => format!("{t}Z"),
+        _ => format!("{t}{}", now.format("%:z")),
+    }
+}
+
+// ─── Resource addresses ──────────────────────────────────────────────────────
+
+/// OpenTofu's `ResourceAddr` of an instance address.
+#[derive(Serialize)]
+struct ResourceAddr {
+    addr: String,
+    module: String,
+    resource: String,
+    implied_provider: String,
+    resource_type: String,
+    resource_name: String,
+    resource_key: Json,
+}
+
+fn resource_addr(address: &str) -> ResourceAddr {
+    use crate::config::address::{Address, Key};
+    match Address::parse(address) {
+        Ok(a) => {
+            let resource = match a.module.is_empty() {
+                true => address.to_string(),
+                false => address[a.module.len() + 1..].to_string(),
+            };
+            ResourceAddr {
+                addr: address.to_string(),
+                implied_provider: a.type_.split('_').next().unwrap_or_default().to_string(),
+                resource_key: match &a.key {
+                    Some(Key::Int(i)) => Json::from(*i),
+                    Some(Key::Str(s)) => Json::from(s.as_str()),
+                    None => Json::Null,
+                },
+                module: a.module,
+                resource,
+                resource_type: a.type_,
+                resource_name: a.name,
+            }
+        }
+        Err(_) => ResourceAddr {
+            addr: address.to_string(),
+            module: String::new(),
+            resource: address.to_string(),
+            implied_provider: String::new(),
+            resource_type: String::new(),
+            resource_name: String::new(),
+            resource_key: Json::Null,
+        },
+    }
+}
+
+/// OpenTofu's `ObjectValueID`: `id` if the object has a known string `id`, else `name` if it
+/// has no `id` at all. A sensitive value is never shown (`masked`: its marked paths).
+fn object_id(state: Option<&Json>, masked: &[String]) -> Option<(String, String)> {
+    let obj = state?.as_object()?;
+    let pick = |k: &str| -> Option<(String, String)> {
+        if masked.iter().any(|m| m == k) {
+            return None;
+        }
+        obj.get(k)?.as_str().map(|v| (k.to_string(), v.to_string()))
+    };
+    match obj.contains_key("id") {
+        true => pick("id"),
+        false => pick("name"),
+    }
+}
+
+/// OpenTofu's `ObjectValueIDOrName` (what `Destroying... [id=…]` shows).
+fn object_id_or_name(state: Option<&Json>, masked: &[String]) -> Option<(String, String)> {
+    object_id(state, masked).or_else(|| {
+        let obj = state?.as_object()?;
+        if obj.contains_key("name") || masked.iter().any(|m| m == "tags") {
+            return None;
+        }
+        let tags = obj.get("tags")?.as_object()?;
+        ["name", "Name"].into_iter().find_map(|k| {
+            tags.get(k)?
+                .as_str()
+                .map(|v| (format!("tags.{k}"), v.to_string()))
+        })
+    })
+}
+
+fn id_suffix(id: &Option<(String, String)>) -> String {
+    match id {
+        Some((k, v)) if !v.is_empty() => format!(" [{k}={v}]"),
+        _ => String::new(),
+    }
+}
+
+// ─── Plan ────────────────────────────────────────────────────────────────────
+
+/// The `change.action` of a planned change (OpenTofu's `ChangeAction`).
+fn change_action(c: &PlannedChange) -> &'static str {
+    match c.action {
+        ResourceAction::Create => "create",
+        ResourceAction::Update => "update",
+        ResourceAction::Delete => "delete",
+        ResourceAction::Replace => "replace",
+        ResourceAction::Read => "read",
+        ResourceAction::Forget => "remove",
+        ResourceAction::NoOp if c.moved_from.is_some() => "move",
+        ResourceAction::NoOp => "noop",
+    }
+}
+
+/// OpenTofu's `ChangeReason` for oxid's `action_reason` (plan JSON's).
+fn change_reason(why: Option<&str>) -> Option<&'static str> {
+    Some(match why? {
+        "replace_because_tainted" => "tainted",
+        "replace_by_request" => "requested",
+        "replace_by_triggers" => "replace_triggered_by",
+        "replace_because_cannot_update" => "cannot_update",
+        "delete_because_no_resource_config" => "delete_because_no_resource_config",
+        "delete_because_wrong_repetition" => "delete_because_wrong_repetition",
+        "delete_because_count_index" => "delete_because_count_index",
+        "delete_because_enabled_false" => "delete_because_enabled_false",
+        "delete_because_each_key" => "delete_because_each_key",
+        "delete_because_no_module" => "delete_because_no_module",
+        "delete_because_no_move_target" => "delete_because_no_move_target",
+        "read_because_config_unknown" => "read_because_config_unknown",
+        "read_because_dependency_pending" => "read_because_dependency_pending",
+        "read_because_check_nested" => "read_because_check_nested",
+        _ => "unknown",
+    })
+}
+
+#[derive(Serialize)]
+struct Change {
+    resource: ResourceAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_resource: Option<ResourceAddr>,
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Note drift the refresh found in `address` (`update`, or `delete`: gone), reported with the
+/// plan.
+pub fn record_drift(address: &str, action: &'static str) {
+    if let Some(ui) = UI.get() {
+        lock(&ui.drift).push((address.to_string(), action));
+    }
+}
+
+/// Note a warning, reported as a diagnostic when the operation ends ([`flush_warnings`]).
+pub fn warn_later(summary: &str, detail: &str) {
+    if let Some(ui) = UI.get() {
+        lock(&ui.warnings).push((summary.to_string(), detail.to_string()));
+    }
+}
+
+/// Report the warnings noted so far.
+pub fn flush_warnings() {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let warnings = std::mem::take(&mut *lock(&ui.warnings));
+    for (summary, detail) in warnings {
+        diagnostic("warning", &summary, &detail, None);
+    }
+}
+
+/// A diagnostic message (`severity`: `error` or `warning`).
+pub fn diagnostic(severity: &str, summary: &str, detail: &str, address: Option<&str>) {
+    #[derive(Serialize)]
+    struct Diagnostic<'a> {
+        severity: &'a str,
+        summary: &'a str,
+        detail: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        address: Option<&'a str>,
+    }
+    let (level, word) = match severity {
+        "warning" => ("warn", "Warning"),
+        _ => ("error", "Error"),
+    };
+    emit(
+        level,
+        &format!("{word}: {summary}"),
+        "diagnostic",
+        &[(
+            "diagnostic",
+            js(&Diagnostic {
+                severity,
+                summary,
+                detail,
+                address,
+            }),
+        )],
+    );
+}
+
+/// An error as a diagnostic (see [`split_error`]).
+pub fn error(e: &anyhow::Error) {
+    let (summary, detail) = split_error(&format!("{e:#}"));
+    diagnostic("error", &summary, &detail, None);
+}
+
+/// A diagnostic's summary and detail from an error's text: a provider's own diagnostic
+/// (`…Provider errors:\n<summary>: <detail>`) as the provider gave it, else the first line and
+/// the rest.
+fn split_error(text: &str) -> (String, String) {
+    if let Some((_, provider)) = text.split_once("Provider errors:\n") {
+        let (first, more) = provider.split_once('\n').unwrap_or((provider, ""));
+        let (summary, detail) = first.split_once(": ").unwrap_or((first, ""));
+        let detail = [detail, more.trim()]
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (summary.to_string(), detail);
+    }
+    match text.split_once('\n') {
+        Some((s, d)) => (s.to_string(), d.trim().to_string()),
+        None => (text.to_string(), String::new()),
+    }
+}
+
+/// What OpenTofu reports of a plan: drift, each planned change, the change summary and the
+/// root module's output changes.
+pub fn plan(plan: &PlanSummary) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let drift = std::mem::take(&mut *lock(&ui.drift));
+    for (address, action) in drift {
+        let change = Change {
+            resource: resource_addr(&address),
+            previous_resource: None,
+            action,
+            reason: None,
+        };
+        emit(
+            "info",
+            &format!("{address}: Drift detected ({action})"),
+            "resource_drift",
+            &[("change", js(&change))],
+        );
+    }
+    let mut changes: Vec<&PlannedChange> = plan.changes.iter().collect();
+    changes.sort_by_cached_key(|c| crate::output::formatter::tofu_order(&c.address));
+    for c in changes {
+        let action = change_action(c);
+        // Data sources read during the plan are not changes.
+        if action == "noop" || (c.action == ResourceAction::Read && c.planned_state.is_some()) {
+            continue;
+        }
+        let change = Change {
+            resource: resource_addr(&c.address),
+            previous_resource: c.moved_from.as_deref().map(resource_addr),
+            action,
+            reason: change_reason(c.action_reason.as_deref()),
+        };
+        emit(
+            "info",
+            &format!("{}: Plan to {action}", c.address),
+            "planned_change",
+            &[("change", js(&change))],
+        );
+    }
+    let forget_prior = plan.changes.iter().filter(|c| c.forget_prior).count();
+    change_summary(
+        "plan",
+        plan.creates + plan.replaces,
+        plan.updates,
+        plan.deletes + plan.replaces - forget_prior,
+        plan.forgets + forget_prior,
+    );
+    if !plan.outputs.is_empty() {
+        #[derive(Serialize)]
+        struct Output {
+            sensitive: bool,
+            action: &'static str,
+        }
+        let outputs: std::collections::BTreeMap<&str, Output> = (plan.outputs.iter())
+            .map(|o| {
+                let action = match o.action {
+                    ResourceAction::Create => "create",
+                    ResourceAction::Update => "update",
+                    ResourceAction::Delete => "delete",
+                    _ => "noop",
+                };
+                let output = Output {
+                    sensitive: o.sensitive,
+                    action,
+                };
+                (o.name.as_str(), output)
+            })
+            .collect();
+        emit(
+            "info",
+            &format!("Outputs: {}", outputs.len()),
+            "outputs",
+            &[("outputs", js(&outputs))],
+        );
+    }
+}
+
+/// What OpenTofu reports of a destroy plan: `deletes` (address, prior object) planned to be
+/// destroyed, `forgets` removed from state only, `outputs` (name, sensitive) removed. The
+/// deletes are what the walk then applies.
+pub fn destroy_plan(
+    deletes: &[(String, Option<Json>)],
+    forgets: &[String],
+    outputs: &[(String, bool)],
+) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let drift = std::mem::take(&mut *lock(&ui.drift));
+    for (address, action) in drift {
+        let change = Change {
+            resource: resource_addr(&address),
+            previous_resource: None,
+            action,
+            reason: None,
+        };
+        emit(
+            "info",
+            &format!("{address}: Drift detected ({action})"),
+            "resource_drift",
+            &[("change", js(&change))],
+        );
+    }
+    let mut all: Vec<(&str, &'static str)> = (deletes.iter().map(|(a, _)| (a.as_str(), "delete")))
+        .chain(forgets.iter().map(|a| (a.as_str(), "remove")))
+        .collect();
+    all.sort_by_cached_key(|(a, _)| crate::output::formatter::tofu_order(a));
+    for (address, action) in all {
+        let change = Change {
+            resource: resource_addr(address),
+            previous_resource: None,
+            action,
+            reason: None,
+        };
+        emit(
+            "info",
+            &format!("{address}: Plan to {action}"),
+            "planned_change",
+            &[("change", js(&change))],
+        );
+    }
+    change_summary("plan", 0, 0, deletes.len(), forgets.len());
+    if !outputs.is_empty() {
+        #[derive(Serialize)]
+        struct Output {
+            sensitive: bool,
+            action: &'static str,
+        }
+        let shown: std::collections::BTreeMap<&str, Output> = (outputs.iter())
+            .map(|(n, sensitive)| {
+                let o = Output {
+                    sensitive: *sensitive,
+                    action: "delete",
+                };
+                (n.as_str(), o)
+            })
+            .collect();
+        emit(
+            "info",
+            &format!("Outputs: {}", shown.len()),
+            "outputs",
+            &[("outputs", js(&shown))],
+        );
+    }
+    let mut planned = lock(&ui.planned);
+    for (address, prior) in deletes {
+        planned.insert(
+            address.clone(),
+            ("delete", object_id_or_name(prior.as_ref(), &[])),
+        );
+    }
+}
+
+fn change_summary(operation: &str, add: usize, change: usize, remove: usize, forget: usize) {
+    #[derive(Serialize)]
+    struct Changes<'a> {
+        add: usize,
+        change: usize,
+        import: usize,
+        remove: usize,
+        forget: usize,
+        operation: &'a str,
+    }
+    let forgotten = |future: bool| match (forget, future) {
+        (0, _) => ".".to_string(),
+        (n, true) => format!(", {n} to forget."),
+        (n, false) => format!(", {n} forgotten."),
+    };
+    let message = match operation {
+        "plan" => format!(
+            "Plan: {add} to add, {change} to change, {remove} to destroy{}",
+            forgotten(true)
+        ),
+        "destroy" => format!("Destroy complete! Resources: {remove} destroyed."),
+        _ => format!(
+            "Apply complete! Resources: {add} added, {change} changed, {remove} destroyed{}",
+            forgotten(false)
+        ),
+    };
+    let changes = Changes {
+        add,
+        change,
+        import: 0,
+        remove,
+        forget,
+        operation,
+    };
+    emit(
+        "info",
+        &message,
+        "change_summary",
+        &[("changes", js(&changes))],
+    );
+}
+
+/// The summary of an apply or destroy (`None`: nothing changed), after its warnings.
+pub fn apply_summary(summary: Option<&ApplySummary>) {
+    if !enabled() {
+        return;
+    }
+    flush_warnings();
+    match summary {
+        Some(s) => change_summary(
+            if s.is_destroy { "destroy" } else { "apply" },
+            s.added,
+            s.changed,
+            s.destroyed,
+            s.forgotten,
+        ),
+        None => change_summary("apply", 0, 0, 0, 0),
+    }
+}
+
+/// An error already reported as JSON messages (failed resources): the command fails with
+/// no further diagnostic.
+#[derive(Debug)]
+pub struct Reported;
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("errors were reported above")
+    }
+}
+
+impl std::error::Error for Reported {}
+
+/// The root module's outputs after an apply: (name, sensitive, cty type, value).
+pub fn outputs(values: &[(String, bool, Json, Json)]) {
+    #[derive(Serialize)]
+    struct Output<'a> {
+        sensitive: bool,
+        #[serde(rename = "type")]
+        ty: &'a Json,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<&'a Json>,
+    }
+    let outputs: std::collections::BTreeMap<&str, Output> = (values.iter())
+        .map(|(name, sensitive, ty, value)| {
+            let output = Output {
+                sensitive: *sensitive,
+                ty,
+                value: (!sensitive).then_some(value),
+            };
+            (name.as_str(), output)
+        })
+        .collect();
+    emit(
+        "info",
+        &format!("Outputs: {}", outputs.len()),
+        "outputs",
+        &[("outputs", js(&outputs))],
+    );
+}
+
+// ─── Hooks ───────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct Hook<'a> {
+    resource: ResourceAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_value: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_seconds: Option<u64>,
+}
+
+fn hook(
+    kind: &str,
+    message: String,
+    address: &str,
+    action: Option<&str>,
+    id: &Option<(String, String)>,
+    elapsed: Option<u64>,
+) {
+    let id = id.as_ref().filter(|(_, v)| !v.is_empty());
+    let h = Hook {
+        resource: resource_addr(address),
+        action,
+        id_key: id.map(|(k, _)| k.as_str()),
+        id_value: id.map(|(_, v)| v.as_str()),
+        elapsed_seconds: elapsed,
+    };
+    emit("info", &message, kind, &[("hook", js(&h))]);
+}
+
+/// `refresh_start` for a managed resource refreshed from `prior`.
+pub fn refresh_start(address: &str, prior: &Json) {
+    if enabled() {
+        let id = object_id(Some(prior), &[]);
+        let msg = format!("{address}: Refreshing state...{}", id_suffix(&id));
+        hook("refresh_start", msg, address, None, &id, None);
+    }
+}
+
+/// `refresh_complete`, with the refreshed object (`None`: gone).
+pub fn refresh_complete(address: &str, refreshed: Option<&Json>) {
+    if enabled() {
+        let id = object_id(refreshed, &[]);
+        let msg = format!("{address}: Refresh complete{}", id_suffix(&id));
+        hook("refresh_complete", msg, address, None, &id, None);
+    }
+}
+
+/// Seconds since the epoch, rounded as OpenTofu rounds hook times.
+fn now_rounded() -> u64 {
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (d.as_millis() as u64 + 500) / 1000
+}
+
+/// Go's `time.Duration` text of whole seconds (`0s`, `1m5s`, `1h0m0s`).
+fn go_duration(secs: u64) -> String {
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s}s"),
+        (h, m, s) => format!("{h}h{m}m{s}s"),
+    }
+}
+
+fn start_verb(action: &str) -> &'static str {
+    match action {
+        "create" => "Creating",
+        "update" => "Modifying",
+        "delete" => "Destroying",
+        "read" => "Refreshing",
+        "replace" => "Replacing",
+        "remove" => "Removing",
+        _ => "Applying",
+    }
+}
+
+fn noun(action: &str) -> &'static str {
+    match action {
+        "create" => "Creation",
+        "update" => "Modifications",
+        "delete" => "Destruction",
+        "read" => "Refresh",
+        "replace" => "Replacement",
+        "remove" => "Removal",
+        _ => "Apply",
+    }
+}
+
+/// The plan being applied: each change's apply action and its prior object's id.
+pub fn set_applying(plan: &PlanSummary) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let mut planned = lock(&ui.planned);
+    for c in &plan.changes {
+        let action = match &c.action {
+            ResourceAction::Delete => "delete",
+            ResourceAction::Create => "create",
+            ResourceAction::Update => "update",
+            // Read during the plan: not read again.
+            ResourceAction::Read if c.planned_state.is_some() => continue,
+            ResourceAction::Read => "read",
+            // As OpenTofu applies them: the old object destroyed first, unless it is created
+            // first (create_before_destroy) or forgotten.
+            ResourceAction::Replace if c.create_before_destroy || c.forget_prior => "create",
+            ResourceAction::Replace => "delete",
+            _ => continue,
+        };
+        let masked = &c.sensitive_attrs;
+        let id = object_id_or_name(c.prior_state.as_ref(), masked);
+        planned.insert(c.address.clone(), (action, id));
+    }
+}
+
+/// `apply_start` for the instance at `address` (a walk node; ` (deposed object)` is the old
+/// object of a create_before_destroy replacement). `data`: a data source read at apply.
+pub fn apply_start(address: &str, data: bool) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let (address, deposed) = match address.strip_suffix(" (deposed object)") {
+        Some(a) => (a, true),
+        None => (address, false),
+    };
+    let (action, id) = match lock(&ui.planned).get(address) {
+        // Not a planned change (a data source read during the plan): not reported again.
+        None => return,
+        _ if data => ("read", None),
+        Some((_, id)) if deposed => ("delete", id.clone()),
+        Some((action, id)) => (*action, id.clone()),
+    };
+    begin(
+        ui,
+        address,
+        action,
+        if action == "create" { None } else { id },
+    );
+}
+
+fn begin(ui: &Ui, address: &str, action: &'static str, id: Option<(String, String)>) {
+    let step = Step {
+        action,
+        start: now_rounded(),
+    };
+    lock(&ui.applying).insert(address.to_string(), step);
+    let msg = format!("{address}: {}...{}", start_verb(action), id_suffix(&id));
+    hook("apply_start", msg, address, Some(action), &id, None);
+}
+
+/// A data source read starts (during plan, or at apply).
+pub fn read_start(address: &str) {
+    if let Some(ui) = UI.get() {
+        begin(ui, address, "read", None);
+    }
+}
+
+/// The old object of a delete-then-create replacement is destroyed: its creation starts.
+pub fn replace_destroyed(address: &str) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    apply_done(address, Ok(None));
+    begin(ui, address, "create", None);
+}
+
+/// `apply_complete` (with the new object, `None` once destroyed) or `apply_errored`.
+pub fn apply_done(address: &str, result: Result<Option<&Json>, &str>) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let address = address.strip_suffix(" (deposed object)").unwrap_or(address);
+    let Some(step) = lock(&ui.applying).remove(address) else {
+        return;
+    };
+    let elapsed = now_rounded().saturating_sub(step.start);
+    let action = step.action;
+    match result {
+        Ok(state) => {
+            let id = match action {
+                "delete" => None,
+                _ => object_id(state, &[]),
+            };
+            let msg = format!(
+                "{address}: {} complete after {}{}",
+                noun(action),
+                go_duration(elapsed),
+                id_suffix(&id)
+            );
+            hook(
+                "apply_complete",
+                msg,
+                address,
+                Some(action),
+                &id,
+                Some(elapsed),
+            );
+        }
+        Err(e) => {
+            let msg = format!(
+                "{address}: {} errored after {}",
+                noun(action),
+                go_duration(elapsed)
+            );
+            hook(
+                "apply_errored",
+                msg,
+                address,
+                Some(action),
+                &None,
+                Some(elapsed),
+            );
+            // Empty: the error is reported where the command fails.
+            if !e.is_empty() {
+                let (summary, detail) = split_error(e);
+                diagnostic("error", &summary, &detail, Some(address));
+            }
+        }
+    }
+}
+
+/// `apply_progress` for every instance still being applied (every 10 seconds).
+pub fn apply_progress() {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let now = now_rounded();
+    let running: Vec<(String, Step)> = lock(&ui.applying)
+        .iter()
+        .map(|(a, s)| (a.clone(), s.clone()))
+        .collect();
+    for (address, step) in running {
+        let elapsed = now.saturating_sub(step.start);
+        if elapsed < 10 {
+            continue;
+        }
+        let msg = format!(
+            "{address}: Still {}... [{} elapsed]",
+            start_verb(step.action).to_lowercase(),
+            go_duration(elapsed)
+        );
+        hook(
+            "apply_progress",
+            msg,
+            &address,
+            Some(step.action),
+            &None,
+            Some(elapsed),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resource_addr_matches_opentofu() {
+        let a = resource_addr("module.m[\"k\"].data.aws_ami.x[2]");
+        assert_eq!(a.module, "module.m[\"k\"]");
+        assert_eq!(a.resource, "data.aws_ami.x[2]");
+        assert_eq!(a.implied_provider, "aws");
+        assert_eq!(a.resource_key, Json::from(2));
+        assert_eq!(
+            resource_addr("terraform_data.d").implied_provider,
+            "terraform"
+        );
+        assert_eq!(
+            resource_addr("null_resource.a[\"x\"]").resource_key,
+            Json::from("x")
+        );
+    }
+
+    #[test]
+    fn test_go_duration_and_ids() {
+        assert_eq!(go_duration(0), "0s");
+        assert_eq!(go_duration(65), "1m5s");
+        assert_eq!(go_duration(3600), "1h0m0s");
+        let state = serde_json::json!({"id": "i-1", "name": "n"});
+        assert_eq!(
+            object_id(Some(&state), &[]),
+            Some(("id".into(), "i-1".into()))
+        );
+        assert_eq!(
+            object_id(Some(&serde_json::json!({"id": null, "name": "n"})), &[]),
+            None
+        );
+        assert_eq!(
+            object_id(Some(&serde_json::json!({"name": "n"})), &[]),
+            Some(("name".into(), "n".into()))
+        );
+        assert_eq!(object_id(Some(&state), &["id".into()]), None);
+    }
+}

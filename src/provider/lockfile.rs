@@ -6,6 +6,10 @@ use anyhow::{bail, Context, Result};
 /// Terraform-compatible dependency lock file, read from and written to the working directory.
 pub const LOCK_FILE_NAME: &str = ".terraform.lock.hcl";
 
+/// Held for each read-modify-write of the lock file: providers install concurrently, and no
+/// entry may be lost. Never held across an `.await`.
+pub static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One `provider "<address>" { ... }` block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LockedProvider {

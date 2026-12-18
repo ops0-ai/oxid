@@ -102,6 +102,18 @@ struct GpgPublicKey {
     ascii_armor: String,
 }
 
+/// A registry answered that it does not know the provider (HTTP 404).
+#[derive(Debug)]
+pub struct ProviderNotKnown(String);
+
+impl std::fmt::Display for ProviderNotKnown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProviderNotKnown {}
+
 /// The OpenTofu/Terraform provider registry client.
 /// Discovers and downloads provider binaries from registry.opentofu.org
 /// or registry.terraform.io.
@@ -197,6 +209,19 @@ impl RegistryClient {
         Ok((namespace.to_string(), provider_type.to_string()))
     }
 
+    /// [`Self::list_versions`], but nothing for a provider the registry does not know (as
+    /// OpenTofu's MultiSource treats it when other sources have it).
+    pub async fn list_versions_if_known(
+        &self,
+        namespace: &str,
+        provider_type: &str,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        match self.list_versions(namespace, provider_type).await {
+            Err(e) if e.downcast_ref::<ProviderNotKnown>().is_some() => Ok(Vec::new()),
+            r => r,
+        }
+    }
+
     /// List available versions for a provider.
     pub async fn list_versions(
         &self,
@@ -218,10 +243,11 @@ impl RegistryClient {
         let status = response.status();
         if !status.is_success() {
             if status == reqwest::StatusCode::NOT_FOUND {
-                bail!(
+                return Err(ProviderNotKnown(format!(
                     "Provider '{}/{}' not found in registry. Did you mean a non-hashicorp provider?\n  - Check the source in required_providers (e.g. source = \"gavinbunney/kubectl\" or source = \"cloudflare/cloudflare\")\n  - Verify the namespace at https://registry.terraform.io",
                     namespace, provider_type
-                );
+                ))
+                .into());
             }
             bail!(
                 "Registry returned HTTP {} for provider '{}/{}'",
@@ -614,9 +640,7 @@ impl RegistryClient {
             .map(|hash| format!("zh:{}", hash));
 
         // Providers download concurrently: serialize the read-modify-write so no entry is lost.
-        // No `.await` happens while this is held.
-        static LOCK_FILE_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK_FILE_UPDATE
+        let _guard = super::lockfile::UPDATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut lock = LockFile::load(&self.lock_file)?;
@@ -632,6 +656,7 @@ impl RegistryClient {
             binary: binary_path,
             h1: own_hashes[1].clone(),
             cached: false,
+            local: false,
         })
     }
 

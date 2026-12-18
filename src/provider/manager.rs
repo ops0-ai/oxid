@@ -7,6 +7,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use super::cache::{ProviderCache, VerifiedProvider, OXID_FILE_PREFIX};
+use super::install::{Installation, Location, Method};
+use super::lockfile::provider_address;
 use super::protocol::{FunctionResult, FunctionSignature, ProviderConnection, ProviderSchema};
 use super::registry::RegistryClient;
 use super::ProtocolVersion;
@@ -79,6 +81,12 @@ pub struct ProviderManager {
     opentofu_locked: std::sync::OnceLock<std::collections::HashSet<String>>,
     /// Never contact a registry: only verified, locked packages already in the cache.
     cache_only: bool,
+    /// `oxid init -upgrade`.
+    upgrade: bool,
+    /// `oxid init -plugin-dir`: install from these directories only.
+    plugin_dirs: Vec<PathBuf>,
+    /// Where providers are installed from (CLI configuration), read once when first needed.
+    installation: std::sync::OnceLock<std::result::Result<Installation, String>>,
 }
 
 const OPENTOFU_REGISTRY: &str = "registry.opentofu.org";
@@ -95,6 +103,9 @@ impl ProviderManager {
             starts: Default::default(),
             opentofu_locked: Default::default(),
             cache_only: false,
+            upgrade: false,
+            plugin_dirs: Vec::new(),
+            installation: Default::default(),
         }
     }
 
@@ -110,6 +121,9 @@ impl ProviderManager {
             starts: Default::default(),
             opentofu_locked: Default::default(),
             cache_only: false,
+            upgrade: false,
+            plugin_dirs: Vec::new(),
+            installation: Default::default(),
         }
     }
 
@@ -122,9 +136,56 @@ impl ProviderManager {
 
     /// `oxid init -upgrade`: allow versions other than the locked ones.
     pub fn with_upgrade(mut self, upgrade: bool) -> Self {
+        self.upgrade = upgrade;
         self.cache = self.cache.with_upgrade(upgrade);
         self.registry = self.registry.with_upgrade(upgrade);
         self
+    }
+
+    /// `oxid init -plugin-dir`: install providers from these directories only (no registry).
+    pub fn with_plugin_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.plugin_dirs = dirs;
+        self
+    }
+
+    /// How providers are installed: `-plugin-dir`, else the CLI configuration.
+    pub fn installation(&self) -> Result<&Installation> {
+        self.installation
+            .get_or_init(|| Installation::load(&self.plugin_dirs).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// The CLI configuration's `dev_overrides`: (provider as OpenTofu shows it, directory).
+    pub fn dev_overrides(&self) -> Result<Vec<(String, PathBuf)>> {
+        let default_host = format!("{}/", self.registry.host());
+        self.installation()?
+            .dev_overrides
+            .iter()
+            .map(|(source, dir)| {
+                let key = self.instance_key(source).with_context(|| {
+                    format!(
+                        "The dev_overrides entry {source:?} is not a valid provider source string"
+                    )
+                })?;
+                let shown = key.strip_prefix(&default_host).unwrap_or(&key).to_string();
+                Ok((shown, dir.clone()))
+            })
+            .collect()
+    }
+
+    /// The `dev_overrides` directory of the provider `source`, if it has one.
+    pub fn dev_override(&self, source: &str) -> Result<Option<PathBuf>> {
+        let installation = self.installation()?;
+        if installation.dev_overrides.is_empty() {
+            return Ok(None);
+        }
+        let key = self.instance_key(split_instance(source).0)?;
+        Ok(installation
+            .dev_overrides
+            .iter()
+            .find(|(s, _)| self.instance_key(s).ok().as_deref() == Some(key.as_str()))
+            .map(|(_, dir)| dir.clone()))
     }
 
     /// Use a lock file other than `./.terraform.lock.hcl` for the default registry.
@@ -181,6 +242,10 @@ impl ProviderManager {
     /// Whether `.terraform.lock.hcl` records the provider of `instance` (installed and
     /// pinned by `oxid init`).
     pub fn is_locked(&self, instance: &str) -> Result<bool> {
+        // Used without installing or locking, as in OpenTofu.
+        if self.dev_override(instance)?.is_some() {
+            return Ok(true);
+        }
         let key = self.instance_key(split_instance(instance).0)?;
         self.cache.is_locked(&key)
     }
@@ -194,6 +259,18 @@ impl ProviderManager {
         let memo_key = format!("{}@{}", source, version_constraint);
         if let Some(v) = lock(&self.verified).get(&memo_key) {
             return Ok(v.clone());
+        }
+        if let Some(dir) = self.dev_override(source)? {
+            let (_, provider_type) = RegistryClient::parse_source(source)?;
+            let dev = VerifiedProvider {
+                binary: super::install::dev_override_binary(&dir, &provider_type)?,
+                // Never hashed, locked or schema-cached.
+                h1: String::new(),
+                cached: true,
+                local: true,
+            };
+            lock(&self.verified).insert(memo_key, dev.clone());
+            return Ok(dev);
         }
         let source = &*self.qualify(source);
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
@@ -251,7 +328,9 @@ impl ProviderManager {
                 .await
                 .context("provider cache lookup panicked")??;
                 anyhow::Ok(found.filter(|p| {
-                    !needs_pin || crate::provider::registry::verified_with_pinned_key(&p.binary)
+                    !needs_pin
+                        || crate::provider::registry::verified_with_pinned_key(&p.binary)
+                        || super::install::installed_locally(&p.binary)
                 }))
             }
         };
@@ -268,42 +347,150 @@ impl ProviderManager {
                 !self.cache_only,
                 "{key}: the locked version is not installed and verified in the provider cache (run `oxid init`)"
             );
-            // Resolve version from registry
+            let address = provider_address(registry.host(), &namespace, &provider_type);
+            let methods: Vec<&Method> = (self.installation()?.methods().iter())
+                .filter(|m| m.handles(&address))
+                .collect();
+            if let Some(kind) = methods.iter().find_map(|m| match m.location {
+                Location::Unsupported(kind) => Some(kind),
+                _ => None,
+            }) {
+                anyhow::bail!(
+                    "{address}: the CLI configuration installs it from a {kind}, which oxid does not support yet; use a filesystem_mirror (a directory `tofu providers mirror` or `terraform providers mirror` writes) or direct"
+                );
+            }
+            let direct = methods
+                .iter()
+                .any(|m| matches!(m.location, Location::Direct));
+            let mirrors: Vec<&super::install::Mirror> = (methods.iter())
+                .filter_map(|m| match &m.location {
+                    Location::Mirror(mirror) => Some(mirror),
+                    _ => None,
+                })
+                .collect();
             info!(
                 event = "provider.resolve",
                 provider = %key,
                 version_constraint = %version_constraint,
                 "Resolving provider version"
             );
-            let version = registry
-                .resolve_version(&namespace, &provider_type, version_constraint)
-                .await?;
+            let version = if mirrors.is_empty() && direct {
+                registry
+                    .resolve_version(&namespace, &provider_type, version_constraint)
+                    .await?
+            } else {
+                // Every version any source has, as OpenTofu's MultiSource.
+                let mut versions: Vec<String> = Vec::new();
+                for mirror in &mirrors {
+                    versions.extend(mirror.packages(&address)?.iter().map(|p| p.version.clone()));
+                }
+                if direct {
+                    versions.extend(
+                        registry
+                            .list_versions_if_known(&namespace, &provider_type)
+                            .await?
+                            .into_iter()
+                            .map(|(v, _)| v),
+                    );
+                }
+                if versions.is_empty() {
+                    let searched: Vec<String> = (methods.iter())
+                        .map(|m| match &m.location {
+                            Location::Mirror(mirror) => format!("  - {}", mirror.path.display()),
+                            _ => format!("  - {}", registry.host()),
+                        })
+                        .collect();
+                    anyhow::bail!(
+                        "provider {address} was not found in any of the search locations\n\n{}",
+                        searched.join("\n")
+                    );
+                }
+                versions.sort();
+                versions.dedup();
+                let locked = super::lockfile::LockFile::load(self.cache.lock_file())?
+                    .providers
+                    .get(&address)
+                    .map(|p| p.version.clone())
+                    .filter(|_| !self.upgrade);
+                crate::provider::registry::select_version(
+                    &versions,
+                    version_constraint,
+                    locked.as_deref(),
+                )
+                .with_context(|| format!("Provider {address}"))?
+            };
 
             if let Some(cached) = lookup(Some(version.clone())).await? {
                 debug!("Provider {}@{} found in cache", key, version);
                 cached
             } else {
-                info!(
-                    event = "provider.download",
-                    provider = %key,
-                    version = %version,
-                    "Downloading provider"
-                );
-                let download_info = registry
-                    .get_download_info(&namespace, &provider_type, &version)
-                    .await?;
+                // The first source with a package for this platform, in order.
+                let platform = super::install::current_platform();
+                let mut chosen = None;
+                for m in &methods {
+                    match &m.location {
+                        Location::Direct => {
+                            chosen = Some(None);
+                            break;
+                        }
+                        Location::Mirror(mirror) => {
+                            let found = (mirror.packages(&address)?.iter())
+                                .find(|p| p.version == version && p.platform == platform);
+                            if let Some(p) = found {
+                                chosen = Some(Some(p.clone()));
+                                break;
+                            }
+                        }
+                        Location::Unsupported(_) => {}
+                    }
+                }
                 let dest_dir = cache.version_dir(&namespace, &provider_type, &version);
-                let downloaded = registry
-                    .download_provider(&download_info, &dest_dir)
-                    .await?;
-                info!(
-                    event = "provider.download.complete",
-                    provider = %key,
-                    version = %version,
-                    path = %downloaded.binary.display(),
-                    "Provider downloaded"
-                );
-                downloaded
+                match chosen {
+                    None => anyhow::bail!(
+                        "provider {address} {version} is not available for {platform}"
+                    ),
+                    Some(Some(package)) => {
+                        info!(
+                            event = "provider.install.local",
+                            provider = %key,
+                            version = %version,
+                            "Installing provider from a local directory"
+                        );
+                        let (lock_file, upgrade) =
+                            (self.cache.lock_file().to_path_buf(), self.upgrade);
+                        let (address, v) = (address.clone(), version.clone());
+                        tokio::task::spawn_blocking(move || {
+                            super::install::install_package(
+                                &package, &address, &v, &dest_dir, &lock_file, upgrade,
+                            )
+                        })
+                        .await
+                        .context("provider install panicked")?
+                        .with_context(|| format!("Error while installing {key} v{}", version))?
+                    }
+                    Some(None) => {
+                        info!(
+                            event = "provider.download",
+                            provider = %key,
+                            version = %version,
+                            "Downloading provider"
+                        );
+                        let download_info = registry
+                            .get_download_info(&namespace, &provider_type, &version)
+                            .await?;
+                        let downloaded = registry
+                            .download_provider(&download_info, &dest_dir)
+                            .await?;
+                        info!(
+                            event = "provider.download.complete",
+                            provider = %key,
+                            version = %version,
+                            path = %downloaded.binary.display(),
+                            "Provider downloaded"
+                        );
+                        downloaded
+                    }
+                }
             }
         };
         lock(&self.verified).insert(memo_key, verified.clone());
@@ -831,6 +1018,10 @@ fn load_schema_cache(
     provider: &VerifiedProvider,
     protocol: ProtocolVersion,
 ) -> Option<ProviderSchema> {
+    // A `dev_overrides` build: not ours to write into, and it changes between runs.
+    if provider.h1.is_empty() {
+        return None;
+    }
     let header = schema_cache_header(provider, protocol);
     let path = schema_cache_path(&provider.binary, protocol)?;
     let bytes = std::fs::read(&path).ok()?;
@@ -856,6 +1047,9 @@ fn load_schema_cache(
 
 /// Best effort: a failed write only costs the next run a GetProviderSchema call.
 fn store_schema_cache(provider: &VerifiedProvider, schema: &ProviderSchema) {
+    if provider.h1.is_empty() {
+        return;
+    }
     let protocol = schema.protocol();
     let header = schema_cache_header(provider, protocol);
     let Some(path) = schema_cache_path(&provider.binary, protocol) else {

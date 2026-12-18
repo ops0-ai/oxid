@@ -733,6 +733,13 @@ impl ResourceEngine {
                 "Warning:".yellow().bold(),
                 row.address
             );
+            crate::output::json_ui::warn_later(
+                "Resource going to be removed from the state",
+                &format!(
+                    "After this plan gets applied, the resource {} will not be managed anymore by oxid.\n\nIn case you want to manage the resource again, you will have to import it.",
+                    row.address
+                ),
+            );
             changes.push(change);
         }
         for row in &orphans {
@@ -2004,6 +2011,7 @@ impl ResourceEngine {
                                         format!("{}: destroying old object failed", address)
                                     })?;
                                     info!(address = %address, "Old resource destroyed");
+                                    crate::output::json_ui::replace_destroyed(address);
                                     // The old object is gone: so is its row (checked).
                                     let write = match expected_version.take() {
                                         Some(v) => RowWrite::Delete(v),
@@ -2639,10 +2647,15 @@ impl ResourceEngine {
                             .map(|id| format!(" [id={}]", id))
                             .unwrap_or_default();
                         println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
+                        crate::output::json_ui::refresh_start(address, &padded);
                         let read = pm
                             .read_resource(&source, &row.resource_type, &padded, &stored.private)
                             .await
                             .with_context(|| format!("{}: refreshing state failed", address))?;
+                        crate::output::json_ui::refresh_complete(address, read.new_state.as_ref());
+                        if read.new_state.is_none() {
+                            crate::output::json_ui::record_drift(address, "delete");
+                        }
                         match read.new_state {
                             Some(current) => stored.state = current,
                             None => {
@@ -4393,10 +4406,19 @@ impl NodePlanner {
                             .map(|id| format!(" [id={}]", id))
                             .unwrap_or_default();
                         println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
+                        crate::output::json_ui::refresh_start(address, &padded);
                         let read = pm
                             .read_resource(provider_source, resource_type, &padded, &prior_private)
                             .await
                             .with_context(|| format!("{}: refreshing state failed", address))?;
+                        crate::output::json_ui::refresh_complete(address, read.new_state.as_ref());
+                        match &read.new_state {
+                            Some(r) if stored_current.as_ref() != Some(r) => {
+                                crate::output::json_ui::record_drift(address, "update")
+                            }
+                            None => crate::output::json_ui::record_drift(address, "delete"),
+                            _ => {}
+                        }
                         prior_private = read.private;
                         match read.new_state {
                             Some(refreshed) => {
@@ -4724,6 +4746,7 @@ impl NodePlanner {
                 }
 
                 println!("{}: {}", address, "Reading...".cyan());
+                crate::output::json_ui::read_start(address);
 
                 // The configuration decoded against the schema
                 let config_json = decode_for(
@@ -4738,10 +4761,21 @@ impl NodePlanner {
                 .with_context(|| format!("{address}: invalid configuration"))?;
 
                 let read_start = std::time::Instant::now();
-                let (data_state, read_marks) = pm
+                let read = pm
                     .read_data_source(provider_source, resource_type, &config_json)
                     .await
-                    .with_context(|| format!("{}: reading data source failed", address))?;
+                    .with_context(|| format!("{}: reading data source failed", address));
+                let (data_state, read_marks) = match read {
+                    Ok(r) => {
+                        crate::output::json_ui::apply_done(address, Ok(Some(&r.0)));
+                        r
+                    }
+                    Err(e) => {
+                        // The error itself fails the plan, reported once.
+                        crate::output::json_ui::apply_done(address, Err(""));
+                        return Err(e);
+                    }
+                };
                 let mut configured_marks = configured_marks;
                 configured_marks.extend(read_marks);
                 let id_str = data_state
