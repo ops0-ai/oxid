@@ -1305,6 +1305,20 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   (`nested_type`) are decoded from JSON, so `tolist`/`toset`/`tomap` there still read as
   tuples and objects (azapi has none). The wrapper shows in `state history --json` and
   `oxid query`, which show what is stored.
+- **Bench** (`bench/run.sh`, oxid only, release builds of main at e202b6e and of T9 after both
+  reviews, runs interleaved, destroy left out by the session's policy; the machine was loaded,
+  load average about 9); seconds, the median of three, main / T9:
+
+  | step | N=1000 | N=5000 |
+  | --- | --- | --- |
+  | init (providers cached) | 0.11 / 0.10 | 0.88 / 0.90 |
+  | first apply | 1.01 / 1.03 | 3.93 / 3.80 |
+  | no-op plan (refresh on) | 0.39 / 0.38 | 1.77 / 1.78 |
+  | no-op plan (refresh off) | 0.31 / 0.29 | 1.28 / 1.34 |
+
+  `tests/e2e/provider_matrix.sh` with the local cases (random, noblock, indexed, null, time,
+  tls, local, external, archive, shell): all pass, the destroy step skipped
+  (`E2E_SKIP_DESTROY`).
 - **Left for T10.** Write-only attributes (`write_only` in the schema, azapi's
   `sensitive_body`) are not recognized: oxid shows nothing where OpenTofu shows `(write-only
   attribute)`, and has not been checked to keep them out of plans and state.
