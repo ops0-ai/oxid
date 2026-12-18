@@ -27,6 +27,10 @@ struct Ui {
     drift: Mutex<Vec<(String, &'static str)>>,
     /// Warnings reported at the end of the operation, as OpenTofu reports its diagnostics.
     warnings: Mutex<Vec<(String, String)>>,
+    /// Errors of failed instances (address, error), reported with the warnings.
+    errors: Mutex<Vec<(String, String)>>,
+    /// Instances whose error was noted.
+    reported: Mutex<std::collections::HashSet<String>>,
 }
 
 /// An object's id attribute and value (`("id", "i-123")`).
@@ -36,6 +40,8 @@ type ObjectId = (String, String);
 struct Step {
     action: &'static str,
     start: u64,
+    /// Tells this step from a later one at the same address (a replacement's create).
+    seq: u64,
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
@@ -66,6 +72,8 @@ pub fn start() -> Result<()> {
         planned: Default::default(),
         drift: Default::default(),
         warnings: Default::default(),
+        errors: Default::default(),
+        reported: Default::default(),
     };
     if UI.set(ui).is_err() {
         bail!("the JSON UI is already on");
@@ -261,6 +269,26 @@ pub fn record_drift(address: &str, action: &'static str) {
     }
 }
 
+/// The drift noted so far, in OpenTofu's order of instances.
+fn drift(ui: &Ui) {
+    let mut drift = std::mem::take(&mut *lock(&ui.drift));
+    drift.sort_by_cached_key(|(a, _)| crate::output::formatter::tofu_order(a));
+    for (address, action) in drift {
+        let change = Change {
+            resource: resource_addr(&address),
+            previous_resource: None,
+            action,
+            reason: None,
+        };
+        emit(
+            "info",
+            &format!("{address}: Drift detected ({action})"),
+            "resource_drift",
+            &[("change", js(&change))],
+        );
+    }
+}
+
 /// Note a warning, reported as a diagnostic when the operation ends ([`flush_warnings`]).
 pub fn warn_later(summary: &str, detail: &str) {
     if let Some(ui) = UI.get() {
@@ -268,7 +296,7 @@ pub fn warn_later(summary: &str, detail: &str) {
     }
 }
 
-/// Report the warnings noted so far.
+/// Report the diagnostics noted so far: warnings, then errors of failed instances.
 pub fn flush_warnings() {
     let Some(ui) = UI.get() else {
         return;
@@ -276,6 +304,34 @@ pub fn flush_warnings() {
     let warnings = std::mem::take(&mut *lock(&ui.warnings));
     for (summary, detail) in warnings {
         diagnostic("warning", &summary, &detail, None);
+    }
+    let errors = std::mem::take(&mut *lock(&ui.errors));
+    for (address, error) in errors {
+        let (summary, detail) = split_error(&error);
+        diagnostic("error", &summary, &detail, Some(&address));
+    }
+}
+
+fn fail_later(address: &str, error: &str) {
+    if let Some(ui) = UI.get() {
+        let mut reported = lock(&ui.reported);
+        if reported.insert(address.to_string()) {
+            lock(&ui.errors).push((address.to_string(), error.to_string()));
+        }
+    }
+}
+
+/// Note each failed instance of an apply not reported yet (a failure found after its step
+/// ended, such as a replacement's old object left behind), for [`flush_warnings`].
+pub fn failures(results: &[crate::dag::walker::NodeResult]) {
+    for r in results {
+        if let crate::dag::walker::NodeStatus::Failed(e) = &r.status {
+            let address = r
+                .address
+                .strip_suffix(" (deposed object)")
+                .unwrap_or(&r.address);
+            fail_later(address, e);
+        }
     }
 }
 
@@ -341,21 +397,7 @@ pub fn plan(plan: &PlanSummary) {
     let Some(ui) = UI.get() else {
         return;
     };
-    let drift = std::mem::take(&mut *lock(&ui.drift));
-    for (address, action) in drift {
-        let change = Change {
-            resource: resource_addr(&address),
-            previous_resource: None,
-            action,
-            reason: None,
-        };
-        emit(
-            "info",
-            &format!("{address}: Drift detected ({action})"),
-            "resource_drift",
-            &[("change", js(&change))],
-        );
-    }
+    drift(ui);
     let mut changes: Vec<&PlannedChange> = plan.changes.iter().collect();
     changes.sort_by_cached_key(|c| crate::output::formatter::tofu_order(&c.address));
     for c in changes {
@@ -426,21 +468,7 @@ pub fn destroy_plan(
     let Some(ui) = UI.get() else {
         return;
     };
-    let drift = std::mem::take(&mut *lock(&ui.drift));
-    for (address, action) in drift {
-        let change = Change {
-            resource: resource_addr(&address),
-            previous_resource: None,
-            action,
-            reason: None,
-        };
-        emit(
-            "info",
-            &format!("{address}: Drift detected ({action})"),
-            "resource_drift",
-            &[("change", js(&change))],
-        );
-    }
+    drift(ui);
     let mut all: Vec<(&str, &'static str)> = (deletes.iter().map(|(a, _)| (a.as_str(), "delete")))
         .chain(forgets.iter().map(|a| (a.as_str(), "remove")))
         .collect();
@@ -531,6 +559,13 @@ fn change_summary(operation: &str, add: usize, change: usize, remove: usize, for
         "change_summary",
         &[("changes", js(&changes))],
     );
+}
+
+/// The summary of a destroy that had nothing to destroy.
+pub fn destroy_nothing() {
+    if enabled() {
+        change_summary("destroy", 0, 0, 0, 0);
+    }
 }
 
 /// The summary of an apply or destroy (`None`: nothing changed), after its warnings.
@@ -737,13 +772,52 @@ pub fn apply_start(address: &str, data: bool) {
 }
 
 fn begin(ui: &Ui, address: &str, action: &'static str, id: Option<(String, String)>) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let step = Step {
         action,
         start: now_rounded(),
+        seq,
     };
     lock(&ui.applying).insert(address.to_string(), step);
     let msg = format!("{address}: {}...{}", start_verb(action), id_suffix(&id));
     hook("apply_start", msg, address, Some(action), &id, None);
+    // `apply_progress` every 10 seconds while this step runs, as OpenTofu's per-resource timer.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let address = address.to_string();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let Some(ui) = UI.get() else {
+                    return;
+                };
+                let Some(step) = lock(&ui.applying).get(&address).cloned() else {
+                    return;
+                };
+                if step.seq != seq {
+                    return;
+                }
+                progress(&address, &step);
+            }
+        });
+    }
+}
+
+fn progress(address: &str, step: &Step) {
+    let elapsed = now_rounded().saturating_sub(step.start);
+    let msg = format!(
+        "{address}: Still {}... [{} elapsed]",
+        start_verb(step.action).to_lowercase(),
+        go_duration(elapsed)
+    );
+    hook(
+        "apply_progress",
+        msg,
+        address,
+        Some(step.action),
+        &None,
+        Some(elapsed),
+    );
 }
 
 /// A data source read starts (during plan, or at apply).
@@ -808,43 +882,12 @@ pub fn apply_done(address: &str, result: Result<Option<&Json>, &str>) {
                 &None,
                 Some(elapsed),
             );
-            // Empty: the error is reported where the command fails.
+            // Empty: the error is reported where the command fails. Reported with the other
+            // diagnostics when the operation ends, as OpenTofu does.
             if !e.is_empty() {
-                let (summary, detail) = split_error(e);
-                diagnostic("error", &summary, &detail, Some(address));
+                fail_later(address, e);
             }
         }
-    }
-}
-
-/// `apply_progress` for every instance still being applied (every 10 seconds).
-pub fn apply_progress() {
-    let Some(ui) = UI.get() else {
-        return;
-    };
-    let now = now_rounded();
-    let running: Vec<(String, Step)> = lock(&ui.applying)
-        .iter()
-        .map(|(a, s)| (a.clone(), s.clone()))
-        .collect();
-    for (address, step) in running {
-        let elapsed = now.saturating_sub(step.start);
-        if elapsed < 10 {
-            continue;
-        }
-        let msg = format!(
-            "{address}: Still {}... [{} elapsed]",
-            start_verb(step.action).to_lowercase(),
-            go_duration(elapsed)
-        );
-        hook(
-            "apply_progress",
-            msg,
-            &address,
-            Some(step.action),
-            &None,
-            Some(elapsed),
-        );
     }
 }
 

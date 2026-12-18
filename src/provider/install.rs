@@ -110,6 +110,14 @@ impl Method {
     }
 }
 
+/// A method that handles a provider, with what it has of it.
+pub enum Source {
+    Direct,
+    /// A mirror's path and its packages of the provider.
+    Local(PathBuf, Vec<Package>),
+    Unsupported(&'static str),
+}
+
 /// A local directory of provider packages, scanned once when first needed.
 #[derive(Debug)]
 pub struct Mirror {
@@ -175,68 +183,35 @@ pub struct Installation {
 impl Installation {
     /// From `-plugin-dir` (`plugin_dirs`, those directories only), else the CLI
     /// configuration. Its `dev_overrides` hold in both cases, as in OpenTofu.
-    pub fn load(plugin_dirs: &[PathBuf]) -> Result<Self> {
+    pub fn load(plugin_dirs: &[PathBuf]) -> (Self, Vec<String>) {
+        // As OpenTofu: a problem is reported and what could be read is used.
+        let mut problems = Vec::new();
         let mut blocks = Vec::new();
         for file in cli_config_files() {
             match std::fs::read_to_string(&file) {
-                Ok(text) => blocks
-                    .extend(parse_blocks(&file, &text).with_context(|| {
-                        format!("Invalid CLI configuration {}", file.display())
-                    })?),
+                Ok(text) => match parse_blocks(&file, &text) {
+                    Ok(b) => blocks.extend(b),
+                    Err(e) => problems.push(format!("Error parsing {}: {e:#}", file.display())),
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e).with_context(|| format!("Failed to read {}", file.display()))
-                }
+                Err(e) => problems.push(format!("Error reading {}: {e}", file.display())),
             }
         }
         if blocks.len() > 1 {
-            bail!("No more than one provider_installation block may be specified");
+            problems.push("No more than one provider_installation block may be specified".into());
         }
-        let block = blocks.pop();
         let mut out = Installation::default();
         let mut methods = Vec::new();
-        if let Some(block) = block {
-            for (kind, raw) in block {
-                let location = match kind.as_str() {
-                    "direct" => Location::Direct,
-                    "filesystem_mirror" => match raw.path {
-                        Some(p) if !p.is_empty() => Location::Mirror(Mirror::new(p.into())),
-                        _ => {
-                            bail!("Invalid filesystem_mirror block: \"path\" argument is required.")
-                        }
-                    },
-                    "network_mirror" => match raw.path {
-                        Some(u) if !u.is_empty() => Location::Unsupported("network_mirror"),
-                        _ => bail!("Invalid network_mirror block: \"url\" argument is required."),
-                    },
-                    "oci_mirror" => Location::Unsupported("oci_mirror"),
-                    "dev_overrides" => {
-                        if !methods.is_empty() {
-                            bail!("The dev_overrides block must appear before all other installation methods, because development overrides always have the highest priority.");
-                        }
-                        for (source, dir) in raw.overrides {
-                            out.dev_overrides.push((source, clean_path(&dir)));
-                        }
-                        continue;
-                    }
-                    other => bail!("Unknown provider installation method {other:?}."),
-                };
-                let patterns = |list: &[String], what: &str| {
-                    list.iter()
-                        .map(|p| Pattern::parse(p))
-                        .collect::<Result<Vec<_>>>()
-                        .with_context(|| {
-                            format!("CLI config specifies invalid provider {what} patterns")
-                        })
-                };
-                methods.push(Method {
-                    location,
-                    include: patterns(&raw.include, "inclusion")?,
-                    exclude: patterns(&raw.exclude, "exclusion")?,
-                });
+        let first = (!blocks.is_empty()).then(|| blocks.swap_remove(0));
+        out.implicit = first.is_none() && plugin_dirs.is_empty();
+        for (kind, raw) in first.into_iter().flatten() {
+            match method(&kind, raw, methods.is_empty(), &mut out.dev_overrides) {
+                Ok(Some(m)) => methods.push(m),
+                Ok(None) => {}
+                Err(e) => {
+                    problems.push(format!("Invalid provider_installation method block: {e:#}"))
+                }
             }
-        } else {
-            out.implicit = plugin_dirs.is_empty();
         }
         if !plugin_dirs.is_empty() {
             methods = plugin_dirs
@@ -251,7 +226,7 @@ impl Installation {
         if !out.implicit {
             let _ = out.methods.set(methods);
         }
-        Ok(out)
+        (out, problems)
     }
 
     /// The installation methods, in order. Implicitly (as OpenTofu without a
@@ -298,6 +273,49 @@ impl Installation {
             methods
         })
     }
+}
+
+/// One installation method block (`None`: `dev_overrides`, added to `overrides`; `first`: no
+/// method came before it).
+fn method(
+    kind: &str,
+    raw: RawMethod,
+    first: bool,
+    overrides: &mut Vec<(String, PathBuf)>,
+) -> Result<Option<Method>> {
+    let location = match kind {
+        "direct" => Location::Direct,
+        "filesystem_mirror" => match raw.path {
+            Some(p) if !p.is_empty() => Location::Mirror(Mirror::new(p.into())),
+            _ => bail!("Invalid filesystem_mirror block: \"path\" argument is required."),
+        },
+        "network_mirror" => match raw.path {
+            Some(u) if !u.is_empty() => Location::Unsupported("network_mirror"),
+            _ => bail!("Invalid network_mirror block: \"url\" argument is required."),
+        },
+        "oci_mirror" => Location::Unsupported("oci_mirror"),
+        "dev_overrides" => {
+            if !first {
+                bail!("The dev_overrides block must appear before all other installation methods, because development overrides always have the highest priority.");
+            }
+            for (source, dir) in raw.overrides {
+                overrides.push((source, clean_path(&dir)));
+            }
+            return Ok(None);
+        }
+        other => bail!("Unknown provider installation method {other:?}."),
+    };
+    let patterns = |list: &[String], what: &str| {
+        list.iter()
+            .map(|p| Pattern::parse(p))
+            .collect::<Result<Vec<_>>>()
+            .with_context(|| format!("CLI config specifies invalid provider {what} patterns"))
+    };
+    Ok(Some(Method {
+        location,
+        include: patterns(&raw.include, "inclusion")?,
+        exclude: patterns(&raw.exclude, "exclusion")?,
+    }))
 }
 
 /// OpenTofu's implicit plugin directories (`implicitProviderSource`): `terraform.d/plugins`

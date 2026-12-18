@@ -664,6 +664,7 @@ async fn main() -> Result<()> {
             output::json_ui::error(e);
         }
         if e.downcast_ref::<state::lock::Interrupted>().is_none() {
+            provider::protocol::kill_live_providers();
             std::process::exit(1);
         }
     }
@@ -2130,6 +2131,7 @@ async fn cmd_apply(
 
     if summary.failed > 0 {
         if output::json_ui::enabled() {
+            output::json_ui::failures(&summary.results);
             return Err(output::json_ui::Reported.into());
         }
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
@@ -2928,6 +2930,9 @@ async fn cmd_destroy(
     // from state.
     let forgotten = executor::engine::forgotten_addresses(&workspace, targets, &rows)?;
     if to_destroy.is_empty() && forgotten.is_empty() {
+        // As OpenTofu: an empty plan, and nothing destroyed.
+        output::json_ui::destroy_plan(&[], &[], &[]);
+        output::json_ui::destroy_nothing();
         if targets.is_empty() {
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
         } else {
@@ -3128,6 +3133,7 @@ async fn cmd_destroy(
 
     if summary.failed > 0 {
         if output::json_ui::enabled() {
+            output::json_ui::failures(&summary.results);
             return Err(output::json_ui::Reported.into());
         }
         anyhow::bail!("Destroy failed: {} resource(s) failed", summary.failed);

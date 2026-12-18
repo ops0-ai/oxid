@@ -424,6 +424,10 @@ fn test_cli_config_filesystem_mirror_and_dev_overrides() {
     .unwrap();
     let o = oxid(d, &["validate"], &env);
     assert!(
+        o.status.success(),
+        "a CLI configuration problem is reported, not fatal"
+    );
+    assert!(
         text(&o).contains("must appear before all other installation methods"),
         "{}",
         text(&o)

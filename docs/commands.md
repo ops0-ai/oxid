@@ -258,8 +258,10 @@ As in OpenTofu, `oxid init` installs providers from local directories as well as
   write: unpacked (`HOST/NAMESPACE/TYPE/VERSION/OS_ARCH/`) and packed
   (`HOST/NAMESPACE/TYPE/terraform-provider-TYPE_VERSION_OS_ARCH.zip`). `direct` is the provider's
   registry. `include` and `exclude` take `[HOST/]NAMESPACE/TYPE` patterns with `*`; without a
-  host they mean the default registry (registry.terraform.io, which is also where oxid looks up
-  `hashicorp/null`, or registry.opentofu.org for a project OpenTofu locked). As in OpenTofu the
+  host they match registry.terraform.io (where oxid looks up `hashicorp/null`) and
+  registry.opentofu.org (where it looks for a project OpenTofu locked). Mirror paths name the
+  provider's registry host: `tofu providers mirror` writes `registry.opentofu.org/...` for a
+  hostless source, so name that host in `required_providers` to use such a mirror. As in OpenTofu the
   newest version any matching method has is chosen (or the locked one), and installed from the
   first method, in order, that has it for this platform.
 - Without a `provider_installation` block, providers found in `terraform.d/plugins` (in the

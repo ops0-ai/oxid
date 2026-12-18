@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use super::cache::{ProviderCache, VerifiedProvider, OXID_FILE_PREFIX};
-use super::install::{Installation, Location, Method};
+use super::install::{Installation, Location, Source};
 use super::lockfile::provider_address;
 use super::protocol::{FunctionResult, FunctionSignature, ProviderConnection, ProviderSchema};
 use super::registry::RegistryClient;
@@ -86,7 +86,7 @@ pub struct ProviderManager {
     /// `oxid init -plugin-dir`: install from these directories only.
     plugin_dirs: Vec<PathBuf>,
     /// Where providers are installed from (CLI configuration), read once when first needed.
-    installation: std::sync::OnceLock<std::result::Result<Installation, String>>,
+    installation: std::sync::OnceLock<Arc<Installation>>,
 }
 
 const OPENTOFU_REGISTRY: &str = "registry.opentofu.org";
@@ -149,11 +149,19 @@ impl ProviderManager {
     }
 
     /// How providers are installed: `-plugin-dir`, else the CLI configuration.
-    pub fn installation(&self) -> Result<&Installation> {
-        self.installation
-            .get_or_init(|| Installation::load(&self.plugin_dirs).map_err(|e| format!("{e:#}")))
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))
+    /// Problems in the CLI configuration are reported, as OpenTofu reports them, and what could
+    /// be read is used.
+    pub fn installation(&self) -> Result<&Arc<Installation>> {
+        Ok(self.installation.get_or_init(|| {
+            let (installation, problems) = Installation::load(&self.plugin_dirs);
+            if !problems.is_empty() {
+                eprintln!(
+                    "There are some problems with the CLI configuration:\n\n{}\n\nAs a result of the above problems, oxid may not behave as intended.\n",
+                    problems.join("\n")
+                );
+            }
+            Arc::new(installation)
+        }))
     }
 
     /// The CLI configuration's `dev_overrides`: (provider as OpenTofu shows it, directory).
@@ -348,55 +356,70 @@ impl ProviderManager {
                 "{key}: the locked version is not installed and verified in the provider cache (run `oxid init`)"
             );
             let address = provider_address(registry.host(), &namespace, &provider_type);
-            let methods: Vec<&Method> = (self.installation()?.methods().iter())
-                .filter(|m| m.handles(&address))
-                .collect();
-            if let Some(kind) = methods.iter().find_map(|m| match m.location {
-                Location::Unsupported(kind) => Some(kind),
+            // Each method that handles it, with the packages a mirror has (scanning a
+            // directory: off the async workers).
+            let installation = Arc::clone(self.installation()?);
+            let of = address.clone();
+            let sources: Vec<Source> = tokio::task::spawn_blocking(move || {
+                (installation.methods().iter())
+                    .filter(|m| m.handles(&of))
+                    .map(|m| {
+                        Ok(match &m.location {
+                            Location::Direct => Source::Direct,
+                            Location::Mirror(mirror) => {
+                                Source::Local(mirror.path.clone(), mirror.packages(&of)?.to_vec())
+                            }
+                            Location::Unsupported(kind) => Source::Unsupported(kind),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .context("provider source lookup panicked")??;
+            if let Some(kind) = sources.iter().find_map(|s| match s {
+                Source::Unsupported(kind) => Some(*kind),
                 _ => None,
             }) {
                 anyhow::bail!(
-                    "{address}: the CLI configuration installs it from a {kind}, which oxid does not support yet; use a filesystem_mirror (a directory `tofu providers mirror` or `terraform providers mirror` writes) or direct"
+                    "{address}: the CLI configuration installs it from a {kind}, which oxid does not support yet; use a filesystem_mirror or direct"
                 );
             }
-            let direct = methods
-                .iter()
-                .any(|m| matches!(m.location, Location::Direct));
-            let mirrors: Vec<&super::install::Mirror> = (methods.iter())
-                .filter_map(|m| match &m.location {
-                    Location::Mirror(mirror) => Some(mirror),
-                    _ => None,
-                })
-                .collect();
+            let direct = sources.iter().any(|s| matches!(s, Source::Direct));
+            let local = sources.iter().any(|s| matches!(s, Source::Local(..)));
             info!(
                 event = "provider.resolve",
                 provider = %key,
                 version_constraint = %version_constraint,
                 "Resolving provider version"
             );
-            let version = if mirrors.is_empty() && direct {
+            // The registry's versions, when they had to be listed next to a mirror's.
+            let mut registry_versions: Option<Vec<String>> = None;
+            let version = if !local && direct {
                 registry
                     .resolve_version(&namespace, &provider_type, version_constraint)
                     .await?
             } else {
                 // Every version any source has, as OpenTofu's MultiSource.
                 let mut versions: Vec<String> = Vec::new();
-                for mirror in &mirrors {
-                    versions.extend(mirror.packages(&address)?.iter().map(|p| p.version.clone()));
+                for s in &sources {
+                    if let Source::Local(_, packages) = s {
+                        versions.extend(packages.iter().map(|p| p.version.clone()));
+                    }
                 }
                 if direct {
-                    versions.extend(
-                        registry
-                            .list_versions_if_known(&namespace, &provider_type)
-                            .await?
-                            .into_iter()
-                            .map(|(v, _)| v),
-                    );
+                    let listed: Vec<String> = registry
+                        .list_versions_if_known(&namespace, &provider_type)
+                        .await?
+                        .into_iter()
+                        .map(|(v, _)| v)
+                        .collect();
+                    versions.extend(listed.iter().cloned());
+                    registry_versions = Some(listed);
                 }
                 if versions.is_empty() {
-                    let searched: Vec<String> = (methods.iter())
-                        .map(|m| match &m.location {
-                            Location::Mirror(mirror) => format!("  - {}", mirror.path.display()),
+                    let searched: Vec<String> = (sources.iter())
+                        .map(|s| match s {
+                            Source::Local(path, _) => format!("  - {}", path.display()),
                             _ => format!("  - {}", registry.host()),
                         })
                         .collect();
@@ -427,21 +450,26 @@ impl ProviderManager {
                 // The first source with a package for this platform, in order.
                 let platform = super::install::current_platform();
                 let mut chosen = None;
-                for m in &methods {
-                    match &m.location {
-                        Location::Direct => {
+                for s in &sources {
+                    match s {
+                        // Not if the registry lacks this version (only a mirror has it).
+                        Source::Direct
+                            if registry_versions
+                                .as_ref()
+                                .is_none_or(|v| v.contains(&version)) =>
+                        {
                             chosen = Some(None);
                             break;
                         }
-                        Location::Mirror(mirror) => {
-                            let found = (mirror.packages(&address)?.iter())
+                        Source::Local(_, packages) => {
+                            let found = (packages.iter())
                                 .find(|p| p.version == version && p.platform == platform);
                             if let Some(p) = found {
                                 chosen = Some(Some(p.clone()));
                                 break;
                             }
                         }
-                        Location::Unsupported(_) => {}
+                        _ => {}
                     }
                 }
                 let dest_dir = cache.version_dir(&namespace, &provider_type, &version);

@@ -142,7 +142,6 @@ impl DagWalker {
                 if heartbeat_done.load(Ordering::Relaxed) {
                     break;
                 }
-                crate::output::json_ui::apply_progress();
                 // Print elapsed for all currently running nodes
                 for entry in heartbeat_running.iter() {
                     let idx = *entry.key();
