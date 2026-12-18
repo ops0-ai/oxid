@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased (0.7.0)
+## v0.7.0 (2026-12-18)
 
-Oxid 0.7.0 runs Terraform modules: registry modules such as terraform-aws-modules' vpc, s3-bucket, security-group and iam, and terraform-google-modules' network, plan unchanged, as `tofu plan` plans them. What's new:
+Oxid 0.7.0 runs Terraform modules: registry modules such as terraform-aws-modules' vpc, s3-bucket, security-group and iam, and terraform-google-modules' network, plan unchanged, as `tofu plan` plans them. Applied for real against AWS (vpc, security-group, s3-bucket, iam-role: 27 objects) and Google Cloud (network, cloud-storage), they plan no changes afterwards and destroy cleanly. What's new:
 
 - **Modules.** `module` blocks work as in OpenTofu 1.11.5: local paths, registry modules (registry.opentofu.org by default, or any registry host), `git::` and `https://` sources; `count`, `for_each`, `depends_on` and `providers` on calls; nested modules; provider configurations passed to and inherited by children. `oxid init` installs them into `.terraform/modules` (the same `modules.json` as `tofu init`) and pins each in `.oxid/modules.lock.json`; other commands never download, and refuse a module whose files changed since. Plans, plan JSON, state, `-target=module.x` and `oxid state` commands use module addresses (`module.vpc.aws_subnet.private[0]`).
 - **The language modules use.** `dynamic` blocks, template directives, argument expansion, `templatefile`, `count` and `for_each` on data sources (and sized by them), `moved` and `removed` blocks, preconditions and postconditions, `replace_triggered_by`, `ignore_changes` paths, `terraform_data`, and `timestamp()`, `uuid()` and `plantimestamp()`.
@@ -56,6 +56,7 @@ Not supported yet, and refused with an error naming them: `check`, `import` and 
 
 ### Fixed
 
+- **A child module variable `validation` that reads a value not known until apply** (security-group's `ingress_rules` over `module.vpc.vpc_cidr_block`) is skipped until the value is known, as OpenTofu skips it; apply refused it before creating anything.
 - **`dynamic` blocks that make no blocks for an attribute written as blocks leave it unset**, as in OpenTofu (terraform-aws-modules/vpc's `aws_default_route_table.route` and `aws_default_security_group.ingress`); oxid sent an empty list, which asks the provider to remove every route or rule.
 - **`depends_on = [var.x]` and `[local.y]`** wait for what the variable or local reads, as in OpenTofu (terraform-google-modules/network's `routes` module has `depends_on = [var.module_depends_on]`); they were refused as undeclared resources.
 
