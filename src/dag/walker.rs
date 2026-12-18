@@ -439,7 +439,6 @@ fn spawn_node(
         };
 
         println!("{}: {}...", address, verb_progress.cyan());
-        crate::output::json_ui::apply_start(&address, is_data);
 
         running_info.insert(
             idx,
@@ -451,8 +450,13 @@ fn spawn_node(
         );
     }
 
+    let reported = running_info.contains_key(&idx);
     tokio::spawn(async move {
         let _permit = semaphore.acquire().await.unwrap();
+        // Once it runs, as OpenTofu reports the start inside the node.
+        if reported && !crate::state::lock::stop_requested() {
+            crate::output::json_ui::apply_start(&address, is_data);
+        }
 
         // A panicking node fails like an error; otherwise its result never arrives and the
         // walk waits forever.

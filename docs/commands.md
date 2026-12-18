@@ -292,8 +292,8 @@ standard output, one object per line, with `@level`, `@message`, `@module`, `@ti
 (every 10 seconds), `apply_complete`, `apply_errored` and `diagnostic`, with the `change` and `hook`
 objects `tofu apply -json` writes. Nothing else is written to standard output; `apply -json` and
 `destroy -json` need `-auto-approve` (or a plan file), as in OpenTofu. Differences: the version
-message is `{"oxid": "<version>", "ui": "1.2"}` and `@module` is `oxid.ui`; an error is one
-diagnostic without a source range; objects that leave the configuration are not refreshed before
+message is `{"oxid": "<version>", "ui": "1.2"}` and `@module` is `oxid.ui`; an error is a
+diagnostic with oxid's wording and no source range; objects that leave the configuration are not refreshed before
 they are destroyed, so they have no refresh messages. `plan --json` (two dashes) is unchanged: one
 JSON document, as `oxid show --json` and `tofu show -json` write it.
 

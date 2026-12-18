@@ -29,6 +29,8 @@ struct Ui {
     warnings: Mutex<Vec<(String, String)>>,
     /// Errors of failed instances (address, error), reported with the warnings.
     errors: Mutex<Vec<(String, String)>>,
+    /// The sensitive paths of each planned new object.
+    masks: Mutex<HashMap<String, Vec<String>>>,
     /// Instances whose error was noted.
     reported: Mutex<std::collections::HashSet<String>>,
 }
@@ -73,6 +75,7 @@ pub fn start() -> Result<()> {
         drift: Default::default(),
         warnings: Default::default(),
         errors: Default::default(),
+        masks: Default::default(),
         reported: Default::default(),
     };
     if UI.set(ui).is_err() {
@@ -375,6 +378,15 @@ pub fn error(e: &anyhow::Error) {
 /// (`…Provider errors:\n<summary>: <detail>`) as the provider gave it, else the first line and
 /// the rest.
 fn split_error(text: &str) -> (String, String) {
+    // `<address>: Resource postcondition failed: <message>`: OpenTofu's summary and detail.
+    for kind in [
+        "Resource precondition failed",
+        "Resource postcondition failed",
+    ] {
+        if let Some((_, message)) = text.split_once(&format!(": {kind}: ")) {
+            return (kind.to_string(), message.trim().to_string());
+        }
+    }
     if let Some((_, provider)) = text.split_once("Provider errors:\n") {
         let (first, more) = provider.split_once('\n').unwrap_or((provider, ""));
         let (summary, detail) = first.split_once(": ").unwrap_or((first, ""));
@@ -393,7 +405,9 @@ fn split_error(text: &str) -> (String, String) {
 
 /// What OpenTofu reports of a plan: drift, each planned change, the change summary and the
 /// root module's output changes.
-pub fn plan(plan: &PlanSummary) {
+/// `saved`: a saved plan being applied, of which only the changes are reported, as OpenTofu
+/// reports it.
+pub fn plan(plan: &PlanSummary, saved: bool) {
     let Some(ui) = UI.get() else {
         return;
     };
@@ -418,6 +432,9 @@ pub fn plan(plan: &PlanSummary) {
             "planned_change",
             &[("change", js(&change))],
         );
+    }
+    if saved {
+        return;
     }
     let forget_prior = plan.changes.iter().filter(|c| c.forget_prior).count();
     change_summary(
@@ -662,18 +679,19 @@ fn hook(
 }
 
 /// `refresh_start` for a managed resource refreshed from `prior`.
-pub fn refresh_start(address: &str, prior: &Json) {
+/// `masked`: its sensitive paths (an id among them is not shown, as in OpenTofu).
+pub fn refresh_start(address: &str, prior: &Json, masked: &[String]) {
     if enabled() {
-        let id = object_id(Some(prior), &[]);
+        let id = object_id(Some(prior), masked);
         let msg = format!("{address}: Refreshing state...{}", id_suffix(&id));
         hook("refresh_start", msg, address, None, &id, None);
     }
 }
 
 /// `refresh_complete`, with the refreshed object (`None`: gone).
-pub fn refresh_complete(address: &str, refreshed: Option<&Json>) {
+pub fn refresh_complete(address: &str, refreshed: Option<&Json>, masked: &[String]) {
     if enabled() {
-        let id = object_id(refreshed, &[]);
+        let id = object_id(refreshed, masked);
         let msg = format!("{address}: Refresh complete{}", id_suffix(&id));
         hook("refresh_complete", msg, address, None, &id, None);
     }
@@ -743,6 +761,7 @@ pub fn set_applying(plan: &PlanSummary) {
         let masked = &c.sensitive_attrs;
         let id = object_id_or_name(c.prior_state.as_ref(), masked);
         planned.insert(c.address.clone(), (action, id));
+        lock(&ui.masks).insert(c.address.clone(), c.new_sensitive.clone());
     }
 }
 
@@ -849,9 +868,10 @@ pub fn apply_done(address: &str, result: Result<Option<&Json>, &str>) {
     let action = step.action;
     match result {
         Ok(state) => {
+            let masked = lock(&ui.masks).get(address).cloned().unwrap_or_default();
             let id = match action {
                 "delete" => None,
-                _ => object_id(state, &[]),
+                _ => object_id(state, &masked),
             };
             let msg = format!(
                 "{address}: {} complete after {}{}",

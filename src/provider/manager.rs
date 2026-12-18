@@ -385,7 +385,7 @@ impl ProviderManager {
                 );
             }
             let direct = sources.iter().any(|s| matches!(s, Source::Direct));
-            let local = sources.iter().any(|s| matches!(s, Source::Local(..)));
+            let local = (sources.iter()).any(|s| matches!(s, Source::Local(_, p) if !p.is_empty()));
             info!(
                 event = "provider.resolve",
                 provider = %key,

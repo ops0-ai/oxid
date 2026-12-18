@@ -433,3 +433,47 @@ fn test_cli_config_filesystem_mirror_and_dev_overrides() {
         text(&o)
     );
 }
+
+/// A saved plan applied with `-json` reports only its changes before applying them, as
+/// OpenTofu does.
+#[test]
+fn test_json_ui_saved_plan_reports_only_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("main.tf"), DATA).unwrap();
+    ok(oxid(d, &["init"], &[]));
+    ok(oxid(d, &["plan", "-out=tfplan"], &[]));
+    let o = oxid(d, &["apply", "-json", "tfplan"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    let msgs = messages(&o);
+    let kinds: Vec<&str> = msgs.iter().map(|m| m["type"].as_str().unwrap()).collect();
+    let before_apply = &kinds[..kinds.iter().position(|k| *k == "apply_start").unwrap()];
+    assert_eq!(
+        before_apply,
+        ["version", "planned_change", "planned_change"]
+    );
+    assert_eq!(texts(&msgs, "change_summary").len(), 1);
+}
+
+#[test]
+fn test_cli_config_problems_are_not_fatal_and_network_mirror_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("main.tf"), FAKE).unwrap();
+    let config = d.join("cli.tfrc");
+    std::fs::write(
+        &config,
+        "provider_installation {\n  dev_overrides {\n    \"a/b/c/d\" = \"/x\"\n  }\n  network_mirror {\n    url = \"https://mirror.example.com/\"\n  }\n}\n",
+    )
+    .unwrap();
+    let env = [("TF_CLI_CONFIG_FILE", config.to_str().unwrap())];
+    let out = ok(oxid(d, &["validate"], &env));
+    assert!(out.contains("not a valid provider source string"), "{out}");
+    let o = oxid(d, &["init"], &env);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("installs it from a network_mirror, which oxid does not support yet"),
+        "{}",
+        text(&o)
+    );
+}

@@ -1348,7 +1348,7 @@ fn warn_targeting(
 fn print_targeting(stale: &[String], destroy: bool) {
     output::json_ui::warn_later(
         "Resource targeting is in effect",
-        "You are creating a plan with the -target option, which means that the result of this plan may not represent all of the changes requested by the current configuration.",
+        "You are creating a plan with the -target option, which means that the result of this plan may not represent all of the changes requested by the current configuration.\n\nThe -target option is not for routine use, and is provided only for exceptional situations such as recovering from errors or mistakes, or when oxid specifically suggests to use it as part of an error message.",
     );
     let warning = "warning:".yellow().bold();
     if destroy {
@@ -1533,7 +1533,7 @@ async fn cmd_plan(
     if json {
         output::formatter::print_plan_json(&plan);
     } else if output::json_ui::enabled() {
-        output::json_ui::plan(&plan);
+        output::json_ui::plan(&plan, false);
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
@@ -1842,7 +1842,7 @@ async fn cmd_apply(
     let auto_approve = auto_approve || plan_file.is_some();
     if output::json_ui::enabled() && !auto_approve {
         bail!(
-            "Plan file or auto-approve required\nThe JSON UI (-json) cannot ask for interactive approval. You can either apply a saved plan file, or enable the -auto-approve option."
+            "Plan file or auto-approve required\noxid cannot ask for interactive approval when -json is set. You can either apply a saved plan file, or enable the -auto-approve option."
         );
     }
     if !auto_approve {
@@ -1887,7 +1887,7 @@ async fn cmd_apply(
     // known not to be stale, so a refused apply prints only the refusal.
     let show_plan = || {
         match output::json_ui::enabled() {
-            true => output::json_ui::plan(&plan),
+            true => output::json_ui::plan(&plan, plan_file.is_some()),
             false => output::formatter::print_resource_plan(&plan, &[]),
         }
         warn_targeting(&workspace, &targets, &plan);
@@ -2905,7 +2905,7 @@ async fn cmd_destroy(
     }
     if output::json_ui::enabled() && !auto_approve {
         bail!(
-            "Plan file or auto-approve required\nThe JSON UI (-json) cannot ask for interactive approval. You can either apply a saved plan file, or enable the -auto-approve option."
+            "Plan file or auto-approve required\noxid cannot ask for interactive approval when -json is set. You can either apply a saved plan file, or enable the -auto-approve option."
         );
     }
     if !auto_approve {

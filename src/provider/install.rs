@@ -298,8 +298,18 @@ fn method(
             if !first {
                 bail!("The dev_overrides block must appear before all other installation methods, because development overrides always have the highest priority.");
             }
+            let mut invalid = Vec::new();
             for (source, dir) in raw.overrides {
-                overrides.push((source, clean_path(&dir)));
+                match super::registry::RegistryClient::parse_source(&source) {
+                    Ok(_) => overrides.push((source, clean_path(&dir))),
+                    Err(_) => invalid.push(source),
+                }
+            }
+            if !invalid.is_empty() {
+                bail!(
+                    "Invalid provider installation dev overrides: {} not a valid provider source string",
+                    invalid.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ")
+                );
             }
             return Ok(None);
         }
@@ -794,10 +804,16 @@ pub fn install_package(
     };
     check(&LockFile::load(lock_file)?)?;
 
-    let binary_name = std::fs::read_dir(staging.path())?
+    // The first by name, as OpenTofu picks it.
+    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(staging.path())?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name())
-        .find(|n| n.to_string_lossy().starts_with("terraform-provider-"))
+        .filter(|n| n.to_string_lossy().starts_with("terraform-provider-"))
+        .collect();
+    names.sort();
+    let binary_name = names
+        .into_iter()
+        .next()
         .context("provider binary not found in the package")?;
     std::fs::write(
         staging.path().join(VERIFIED_MARKER),

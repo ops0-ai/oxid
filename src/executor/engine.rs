@@ -2647,14 +2647,23 @@ impl ResourceEngine {
                             .map(|id| format!(" [id={}]", id))
                             .unwrap_or_default();
                         println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
-                        crate::output::json_ui::refresh_start(address, &padded);
+                        let masked = stored.sensitive_attrs.clone();
+                        crate::output::json_ui::refresh_start(address, &padded, &masked);
                         let read = pm
                             .read_resource(&source, &row.resource_type, &padded, &stored.private)
                             .await
                             .with_context(|| format!("{}: refreshing state failed", address))?;
-                        crate::output::json_ui::refresh_complete(address, read.new_state.as_ref());
-                        if read.new_state.is_none() {
-                            crate::output::json_ui::record_drift(address, "delete");
+                        crate::output::json_ui::refresh_complete(
+                            address,
+                            read.new_state.as_ref(),
+                            &masked,
+                        );
+                        match &read.new_state {
+                            None => crate::output::json_ui::record_drift(address, "delete"),
+                            Some(r) if *r != stored.state => {
+                                crate::output::json_ui::record_drift(address, "update")
+                            }
+                            _ => {}
                         }
                         match read.new_state {
                             Some(current) => stored.state = current,
@@ -4406,12 +4415,19 @@ impl NodePlanner {
                             .map(|id| format!(" [id={}]", id))
                             .unwrap_or_default();
                         println!("{}: {}{}", address, "Refreshing state...".dimmed(), id);
-                        crate::output::json_ui::refresh_start(address, &padded);
+                        let masked = stored
+                            .map(|s| s.sensitive_attrs.clone())
+                            .unwrap_or_default();
+                        crate::output::json_ui::refresh_start(address, &padded, &masked);
                         let read = pm
                             .read_resource(provider_source, resource_type, &padded, &prior_private)
                             .await
                             .with_context(|| format!("{}: refreshing state failed", address))?;
-                        crate::output::json_ui::refresh_complete(address, read.new_state.as_ref());
+                        crate::output::json_ui::refresh_complete(
+                            address,
+                            read.new_state.as_ref(),
+                            &masked,
+                        );
                         match &read.new_state {
                             Some(r) if stored_current.as_ref() != Some(r) => {
                                 crate::output::json_ui::record_drift(address, "update")
@@ -4746,7 +4762,6 @@ impl NodePlanner {
                 }
 
                 println!("{}: {}", address, "Reading...".cyan());
-                crate::output::json_ui::read_start(address);
 
                 // The configuration decoded against the schema
                 let config_json = decode_for(
@@ -4761,6 +4776,8 @@ impl NodePlanner {
                 .with_context(|| format!("{address}: invalid configuration"))?;
 
                 let read_start = std::time::Instant::now();
+                // Once nothing but the read can fail, so every start has an end.
+                crate::output::json_ui::read_start(address);
                 let read = pm
                     .read_data_source(provider_source, resource_type, &config_json)
                     .await
