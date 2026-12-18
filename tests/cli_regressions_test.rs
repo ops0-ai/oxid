@@ -7211,8 +7211,8 @@ output "out" {
     ] {
         assert!(t.contains(line), "{line}:\n{t}");
     }
-    // The framework's own log of a function error is not shown.
-    assert!(!t.contains("Response contains function error"), "{t}");
+    // The provider's own log of the error `try` caught is not shown.
+    assert!(!t.contains("RFC3339"), "{t}");
 
     let t = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
     assert!(t.contains(r#"later      = "1970-01-01T00:43:00Z""#), "{t}");

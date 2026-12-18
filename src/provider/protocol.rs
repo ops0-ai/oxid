@@ -507,11 +507,10 @@ impl ProviderConnection {
                                 .as_ref()
                                 .and_then(|p| p.get("@level"))
                                 .and_then(|l| l.as_str());
-                            // The framework logs a function's error, which the call
-                            // reports (or `try` catches).
+                            // A function logs its error, which the call reports (or
+                            // `try` catches).
                             let function_error = parsed.as_ref().is_some_and(|p| {
-                                p.get("@message").and_then(|m| m.as_str())
-                                    == Some("Response contains function error")
+                                p.get("tf_rpc").and_then(|m| m.as_str()) == Some("CallFunction")
                             });
                             let is_important = if quiet || function_error {
                                 false

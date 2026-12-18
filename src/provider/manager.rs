@@ -71,6 +71,9 @@ pub struct ProviderManager {
     /// One install or verification at a time per provider directory; different providers
     /// proceed concurrently.
     installs: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// One start at a time per instance key: concurrent first calls of a provider's
+    /// functions start one process, not one each.
+    starts: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `namespace/type` of providers the lock file pins only under registry.opentofu.org,
     /// read once (see [`Self::qualify`]).
     opentofu_locked: std::sync::OnceLock<std::collections::HashSet<String>>,
@@ -89,6 +92,7 @@ impl ProviderManager {
             schemas: Default::default(),
             verified: Default::default(),
             installs: Default::default(),
+            starts: Default::default(),
             opentofu_locked: Default::default(),
             cache_only: false,
         }
@@ -103,6 +107,7 @@ impl ProviderManager {
             schemas: Default::default(),
             verified: Default::default(),
             installs: Default::default(),
+            starts: Default::default(),
             opentofu_locked: Default::default(),
             cache_only: false,
         }
@@ -333,6 +338,8 @@ impl ProviderManager {
         make_config: Option<impl FnOnce(&serde_json::Value) -> Result<serde_json::Value>>,
     ) -> Result<()> {
         let key = self.instance_key(instance)?;
+        let start = Arc::clone(lock(&self.starts).entry(key.clone()).or_default());
+        let _starting = start.lock().await;
         if self.connections.read().await.contains_key(&key) {
             return Ok(());
         }
