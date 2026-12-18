@@ -129,6 +129,11 @@ jobs:
         # release builds compile out.
         run: cargo test --all-features
 
+      - name: Compare modules with OpenTofu
+        # The provider-free cases of tests/e2e/modules_compat.sh (modules from the registries,
+        # no cloud); the AWS and Google cases download about 1.5 GB of providers and run by hand.
+        run: OXID_BIN=target/debug/oxid tests/e2e/modules_compat.sh null-label dir-template
+
   build:
     name: Build
     needs: [check, test]

@@ -921,6 +921,13 @@ impl<'w> Builder<'w> {
         // variable or local makes it.
         if let Some((kind @ ("var" | "local"), rest)) = dep.split_once('.') {
             let name = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+            if name.len() < rest.len() {
+                bail!(
+                    "{owner}: Invalid depends_on reference: References in depends_on must be \
+                     to a whole object (resource, etc), not to an attribute of an object \
+                     (`{dep}`)."
+                );
+            }
             let declared = match kind {
                 "var" => inst.ws.variables.iter().any(|v| v.name == name),
                 _ => inst.ws.locals.contains_key(name),

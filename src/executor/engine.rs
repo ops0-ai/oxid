@@ -3120,7 +3120,18 @@ fn json_version_constraint(ws: &WorkspaceConfig, fqn: &str) -> Option<String> {
             parts.push(part);
         }
     }
-    parts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    // By version, then by OpenTofu's operator order (`versionSelectionsBoundaryPriority`).
+    let rank = |op: &str| {
+        ["> ", ">= ", "", "~> ", "<= ", "< ", "!= "]
+            .iter()
+            .position(|o| *o == op)
+            .unwrap_or(7)
+    };
+    parts.sort_by(|a, b| {
+        (a.0.cmp(&b.0))
+            .then(a.2.cmp(&b.2))
+            .then(rank(&a.1).cmp(&rank(&b.1)))
+    });
     let out: Vec<String> = parts
         .into_iter()
         .map(|(_, op, v)| format!("{op}{v}"))
@@ -8018,6 +8029,19 @@ mod tests {
         assert_eq!(
             super::json_version_constraint(&ws, "registry.terraform.io/hashicorp/aws").as_deref(),
             Some(">= 6.0.0, ~> 6.2, 6.32.1")
+        );
+        let ws = crate::hcl::parser::parse_hcl(
+            r#"terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "6.0.0, >= 6.0" }
+  }
+}"#,
+            std::path::Path::new("main.tf"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::json_version_constraint(&ws, "registry.terraform.io/hashicorp/aws").as_deref(),
+            Some(">= 6.0.0, 6.0.0")
         );
         assert_eq!(
             super::json_version_constraint(&ws, "registry.terraform.io/x/y"),

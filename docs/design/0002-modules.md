@@ -916,8 +916,8 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
 - **Deliberate differences** (recorded in the CHANGELOG): oxid's name; `applyable` and `complete`
   kept; no `relevant_attributes`; no `depends_on` or `tainted` on `prior_state` objects (oxid
   keeps no dependencies in state); `schema_version` 0; without the provider schema in the plan,
-  nested blocks show as attributes (T10 shows them as blocks for creates, reads and deletes, 4.9) (a list of objects with quoted keys), hidden blocks count as
-  attributes, and `after_sensitive`/`sensitive_values` lack OpenTofu's `{}` for an unknown map
+  nested blocks show as attributes (a list of objects with quoted keys) and hidden blocks count
+  as attributes (since T10 only in updates and replacements, 4.9), and `after_sensitive`/`sensitive_values` lack OpenTofu's `{}` for an unknown map
   or object (whose type oxid's unknown does not carry); a mark inside a map or object marks the
   whole attribute there and in the human plan (more, never less; as before T7); a marks-only
   change shows the attribute without OpenTofu's warning comment; a child module's implied
@@ -1348,8 +1348,11 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
   the whole plan JSON, normalized for the deliberate differences below. Offline: fake AWS
   credentials with the `skip_*` settings, and the STS and SSM endpoints pointed at a local stub
   the script runs (`GetCallerIdentity`, `GetParameter`), so `aws_caller_identity`, iam-role,
-  s3-bucket and eks plan without LocalStack; Google with a fake `access_token`. `TOFU_CLI_CONFIG`
-  gives tofu a CLI configuration (a provider mirror, when the network is slow). All AWS cases
+  s3-bucket and eks plan without LocalStack; Google with a fake `access_token`. Both tools read an
+  empty CLI configuration (never `~/.tofurc`); `TOFU_CLI_CONFIG` gives tofu's init another (a
+  provider mirror, when the network is slow). eks, the known gap below, does not fail the run.
+  CI runs the provider-free cases (`null-label`, `dir-template`) after the tests; the AWS and
+  Google cases download about 1.5 GB of providers and run by hand. All AWS cases
   pin hashicorp/aws 6.75.0 (s3-bucket 5.18.0 needs `>= 6.44`, eks 21.30.2 `>= 6.59`); Google
   6.50.0 and google-beta 8.12.0. security-group 6.0.0 has a new interface (`ingress_rules` is a
   map of rule objects; `http-80` takes `ingress_cidr_ipv4`), so its case is written for it.
@@ -1376,12 +1379,14 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
     or rule where OpenTofu leaves them computed.
   - `depends_on = [var.x]` / `[local.y]` link what the value reads (`dep_nodes`), as
     OpenTofu's edge to the variable or local; it was refused as an undeclared resource `var.x`
-    (google network's `routes` and `firewall_rules` modules).
+    (google network's `routes` and `firewall_rules` modules). `var.x.y` is refused, as
+    OpenTofu refuses a reference to an attribute there.
   - The human plan shows the schema's nested blocks as blocks for creates, reads and deletes
     (`PlannedChange::blocks`, a `BlockShape` tree from the schema; `block_groups` in the
     formatter): attributes first, then blocks by name, a blank line before each group when the
     block shows attributes, `name "key" {` for map blocks, `name (known after apply)` for an
-    unknown one, empty strings left out inside, as `renderers/block.go` does. This lifts T7's
+    unknown one, `name {}` for one with nothing to show, empty strings left out inside, as
+    `renderers/block.go` does. This lifts T7's
     shortcut for those actions.
   - Plan JSON's `configuration`: single and group blocks are objects (`BlockShapes`, from the
     schemas planning loaded, by mode and type), `dynamic` blocks are left out, providers carry
@@ -1417,7 +1422,18 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
   - `schema_version` 0 and the empty `[]`/`{}` markers of `after_sensitive` and
     `sensitive_values` (4.5, unchanged);
   - an update or replacement still shows nested blocks as attributes (no schema-aware diff of
-    blocks yet);
+    blocks yet); a nested block marked sensitive as a whole shows as an attribute
+    `(sensitive value)` where OpenTofu prints its "At least one attribute in this block is (or
+    was) sensitive" form;
+  - write-only attributes show only at the top level of an object (OpenTofu also inside nested
+    blocks), and in an update with `~` whenever something else shows a change (OpenTofu counts
+    them as unchanged when only nested blocks change);
+  - a provider returning values for several write-only attributes gets one error, for the
+    first; a path into a set names the element by its position (`[0]`), OpenTofu by its value;
+  - plan JSON's `configuration` writes provider blocks' nested blocks as lists (no provider
+    schema there), map blocks as lists (oxid refuses labelled nested blocks anyway), and takes a
+    resource type's block shapes from the first provider found for it (`google` and
+    `google-beta` share them);
   - `oxid validate` does not convert module arguments to the variables' types; `plan` does,
     with OpenTofu's message (a string given for google network's `routes[*].tags`, a
     `list(string)`, passes `oxid validate` and fails `tofu validate`);

@@ -23,7 +23,7 @@ GCP_PROJECT=${GCP_PROJECT:-ops0-470113}
 case $CLOUD in aws|gcp) ;; *) echo "cloud must be aws or gcp" >&2; exit 2 ;; esac
 if [ -z "${RUN_ID:-}" ]; then
   [ "$STEP" = up ] || { echo "set RUN_ID to the run's id (printed by up)" >&2; exit 2; }
-  RUN_ID="oxid-live-$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)"
+  RUN_ID="oxid-live-$(openssl rand -hex 4)"
 fi
 [[ $RUN_ID =~ ^oxid-live-[a-z0-9]{6,12}$ ]] || { echo "bad RUN_ID: $RUN_ID" >&2; exit 2; }
 export TF_VAR_run_id=$RUN_ID TF_VAR_project=$GCP_PROJECT NO_COLOR=1
@@ -35,21 +35,30 @@ inventory() {
     json_extract(attributes_json, '$.arn') AS arn FROM resources ORDER BY address" \
     > "$WORK/inventory.json"
   echo "state: $(jq length "$WORK/inventory.json") objects in $WORK/inventory.json"
+  # Each listing must succeed: a sweep that could not look must not read as a clean one.
+  : > "$WORK/inventory-cloud.txt"
+  list() {
+    local out
+    out=$("$@") || { echo "cloud listing failed: $*" >&2; return 1; }
+    printf '%s\n' "$out" | tr '\t' '\n' | { grep . || true; } >> "$WORK/inventory-cloud.txt"
+  }
   case $CLOUD in
     aws)
-      aws resourcegroupstaggingapi get-resources --region eu-central-1 \
+      list aws resourcegroupstaggingapi get-resources --region eu-central-1 \
         --tag-filters "Key=oxid-run,Values=$RUN_ID" --query 'ResourceTagMappingList[].ResourceARN' \
-        --output text | tr '\t' '\n'
+        --output text
       # IAM is global and not in the tagging API's regional view.
-      aws iam list-roles --query "Roles[?starts_with(RoleName, '$RUN_ID')].Arn" --output text | tr '\t' '\n'
+      list aws iam list-roles --query "Roles[?starts_with(RoleName, '$RUN_ID')].Arn" --output text
       ;;
     gcp)
-      gcloud compute networks list --project "$GCP_PROJECT" --filter="name~^$RUN_ID" --format='value(selfLink)'
-      gcloud compute networks subnets list --project "$GCP_PROJECT" --filter="name~^$RUN_ID" --format='value(selfLink)'
-      gcloud compute firewall-rules list --project "$GCP_PROJECT" --filter="name~^$RUN_ID" --format='value(selfLink)'
-      gcloud storage buckets list --project "$GCP_PROJECT" --filter="name~^$RUN_ID" --format='value(name)'
+      for what in "compute networks" "compute networks subnets" "compute firewall-rules"; do
+        # shellcheck disable=SC2086 # the words of the gcloud command group
+        list gcloud $what list --project "$GCP_PROJECT" --filter="name~^$RUN_ID" --format='value(selfLink)'
+      done
+      list gcloud storage buckets list --project "$GCP_PROJECT" --filter="name~^$RUN_ID" --format='value(name)'
       ;;
-  esac | grep . > "$WORK/inventory-cloud.txt" || true
+  esac
+  sed -i.bak '/^None$/d' "$WORK/inventory-cloud.txt" && rm -f "$WORK/inventory-cloud.txt.bak"
   echo "cloud: $(wc -l < "$WORK/inventory-cloud.txt" | tr -d ' ') objects with $RUN_ID in $WORK/inventory-cloud.txt"
 }
 

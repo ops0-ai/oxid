@@ -379,9 +379,10 @@ fn print_resource_change(change: &PlannedChange) {
 /// The attribute lines of a change's block (each may span lines), as OpenTofu shows them:
 /// sorted by name, null ones left out; an update or a move shows what changes, its unchanged
 /// `id`, `name` and `tags`, and how many other attributes it hides.
-// shortcut: without the provider schema, nested blocks show as attributes holding a list of
-// objects, every object's keys are quoted as map keys, and hidden blocks count as
-// attributes; pass the schema with the change to show them as OpenTofu does.
+// shortcut: an update or replacement shows nested blocks as attributes holding a list of
+// objects (`change.blocks` shapes only creates, reads and deletes), every object's keys are
+// quoted as map keys, and hidden blocks count as attributes; diff the blocks with
+// `change.blocks` to show them as OpenTofu does.
 fn attribute_lines(
     change: &PlannedChange,
     objects: &std::collections::HashSet<String>,
@@ -581,8 +582,15 @@ fn block_groups<'a>(
                     continue;
                 }
                 let Some(body) = b.as_object() else { continue };
+                let inner = block_body(shape, body, sign, depth + 1);
+                // Nothing to show inside, not even an empty list of blocks: `name {}`.
+                let bare = (shape.blocks.keys()).all(|k| body.get(k).is_none_or(|v| v.is_null()));
+                if inner.is_empty() && bare {
+                    group.push(format!("{pad}{sign} {name}{key} {{}}"));
+                    continue;
+                }
                 group.push(format!("{pad}{sign} {name}{key} {{"));
-                group.extend(block_body(shape, body, sign, depth + 1));
+                group.extend(inner);
                 group.push(format!("{}}}", " ".repeat(4 * depth + 4)));
             }
         }
@@ -1665,7 +1673,7 @@ mod tests {
                     "expiration": [{"date": null, "days": 30, "expired_object_delete_marker": false}],
                     "filter": [{"prefix": "", "and": []}],
                 }],
-                "timeouts": null,
+                "timeouts": {"create": null, "delete": ""},
             })),
         );
         create.write_only = vec![];
@@ -1710,7 +1718,9 @@ mod tests {
 
           + filter {
             }
-        }"#
+        }
+
+      + timeouts {}"#
         );
     }
 

@@ -549,6 +549,11 @@ resource "null_resource" "b" { depends_on = [local.wait] }"#,
         r#"resource "null_resource" "r" { depends_on = [var.nope] }"#,
     )]);
     assert!(e.contains("depends_on refers to `var.nope`"), "{e}");
+    let e = err(&[(
+        "main.tf",
+        "variable \"v\" { default = {} }\nresource \"null_resource\" \"r\" { depends_on = [var.v.x] }",
+    )]);
+    assert!(e.contains("must be to a whole object"), "{e}");
 }
 
 #[test]
