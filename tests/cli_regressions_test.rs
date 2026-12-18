@@ -6800,8 +6800,19 @@ fn version_json_lists_locked_providers() {
     .unwrap();
     let o = oxid(dir.path(), &["version", "-json"]);
     let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    // tofu's fields in tofu's order, oxid's own version right after `terraform_version`.
+    let raw = String::from_utf8_lossy(&o.stdout).to_string();
+    let at = |k: &str| raw.find(&format!("\"{k}\"")).unwrap();
+    assert!(
+        at("terraform_version") < at("oxid_version")
+            && at("oxid_version") < at("platform")
+            && at("platform") < at("provider_selections"),
+        "{raw}"
+    );
     ok(o);
-    assert_eq!(out["terraform_version"], env!("CARGO_PKG_VERSION"));
+    // The OpenTofu language version oxid follows, for wrappers checking a minimum version.
+    assert_eq!(out["terraform_version"], "1.11.5");
+    assert_eq!(out["oxid_version"], env!("CARGO_PKG_VERSION"));
     assert!(out["platform"].as_str().unwrap().contains('_'), "{out}");
     assert_eq!(
         out["provider_selections"],
@@ -6809,8 +6820,10 @@ fn version_json_lists_locked_providers() {
     );
     let text = ok(oxid(dir.path(), &["version"]));
     assert!(
-        text.starts_with(&format!("oxid v{}\non ", env!("CARGO_PKG_VERSION")))
-            && text.contains("+ provider registry.opentofu.org/hashicorp/null v3.2.4"),
+        text.starts_with(&format!(
+            "oxid v{}\ncompatible with OpenTofu v1.11.5\non ",
+            env!("CARGO_PKG_VERSION")
+        )) && text.contains("+ provider registry.opentofu.org/hashicorp/null v3.2.4"),
         "{text}"
     );
 }

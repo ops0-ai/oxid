@@ -229,6 +229,19 @@ impl Installation {
         (out, problems)
     }
 
+    /// Whether a method installs from `dir` (a mirror naming it).
+    pub fn uses_dir(&self, dir: &Path) -> bool {
+        let Ok(dir) = std::fs::canonicalize(dir) else {
+            return false;
+        };
+        self.methods().iter().any(|m| match &m.location {
+            Location::Mirror(mirror) => {
+                std::fs::canonicalize(&mirror.path).ok() == Some(dir.clone())
+            }
+            _ => false,
+        })
+    }
+
     /// The installation methods, in order. Implicitly (as OpenTofu without a
     /// `provider_installation` block): each existing local plugin directory, then the
     /// registry for every provider none of them has.
@@ -328,8 +341,13 @@ fn method(
     }))
 }
 
-/// OpenTofu's implicit plugin directories (`implicitProviderSource`): `terraform.d/plugins`
-/// here, `plugins` in each CLI data directory (`~/.terraform.d`, `$XDG_DATA_HOME/opentofu`),
+/// The project's own plugin directory, which OpenTofu also searches implicitly. Deliberately
+/// not here: a cloned repository could ship an unsigned binary in it. It is used only when
+/// named (`-plugin-dir`, a `filesystem_mirror`).
+pub const PROJECT_PLUGIN_DIR: &str = "terraform.d/plugins";
+
+/// OpenTofu's implicit plugin directories (`implicitProviderSource`) but the project's own
+/// ([`PROJECT_PLUGIN_DIR`]): `plugins` in each CLI data directory (`~/.terraform.d`, `$XDG_DATA_HOME/opentofu`),
 /// and the platform's data directories for "Terraform" (XDG on Linux, Application Support on
 /// macOS).
 fn implicit_dirs() -> Vec<PathBuf> {
@@ -338,7 +356,7 @@ fn implicit_dirs() -> Vec<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    let mut dirs = vec![PathBuf::from("terraform.d/plugins")];
+    let mut dirs = Vec::new();
     let home = env("HOME");
     if let Some(h) = &home {
         dirs.push(h.join(".terraform.d").join("plugins"));
@@ -896,6 +914,11 @@ pub fn dev_override_binary(dir: &Path, provider_type: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_implicit_dirs_leave_out_the_project_directory() {
+        assert!(!implicit_dirs().contains(&PathBuf::from(PROJECT_PLUGIN_DIR)));
+    }
 
     #[test]
     fn test_pattern_matching_follows_opentofu() {

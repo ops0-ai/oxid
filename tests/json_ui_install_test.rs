@@ -477,3 +477,50 @@ fn test_cli_config_problems_are_not_fatal_and_network_mirror_is_refused() {
         text(&o)
     );
 }
+
+/// The project's own `terraform.d/plugins` is used only when named: a cloned repository
+/// could ship an unsigned provider there (OpenTofu searches it implicitly).
+#[test]
+fn test_project_plugin_dir_needs_opting_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("main.tf"), FAKE).unwrap();
+    let project = d.join("terraform.d/plugins");
+    mirror(&project);
+    // Not used (with a registry that is never asked for these, so no network).
+    let direct_only = d.join("direct.tfrc");
+    std::fs::write(
+        &direct_only,
+        "provider_installation {\n  direct {\n    exclude = [\"example.com/*/*\"]\n  }\n}\n",
+    )
+    .unwrap();
+    let o = oxid(
+        d,
+        &["init"],
+        &[("TF_CLI_CONFIG_FILE", direct_only.to_str().unwrap())],
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert_eq!(
+        out.matches("terraform.d/plugins is ignored").count(),
+        1,
+        "{out}"
+    );
+    assert!(out.contains("-plugin-dir=terraform.d/plugins"), "{out}");
+    assert!(!d.join(".oxid/providers/example.com").exists(), "{out}");
+    // Named: installed from it, with no warning.
+    let out = ok(oxid(d, &["init", "-plugin-dir=terraform.d/plugins"], &[]));
+    assert!(!out.contains("is ignored"), "{out}");
+    assert_eq!(lock(d).providers["example.com/acme/fake"].version, "1.0.0");
+    // Or named by a filesystem_mirror.
+    std::fs::remove_file(d.join(".terraform.lock.hcl")).unwrap();
+    let config = d.join("cli.tfrc");
+    std::fs::write(
+        &config,
+        "provider_installation {\n  filesystem_mirror {\n    path = \"terraform.d/plugins\"\n  }\n}\n",
+    )
+    .unwrap();
+    let env = [("TF_CLI_CONFIG_FILE", config.to_str().unwrap())];
+    let out = ok(oxid(d, &["init"], &env));
+    assert!(!out.contains("is ignored"), "{out}");
+}

@@ -1024,6 +1024,18 @@ async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) 
                     .with_upgrade(upgrade)
                     .with_plugin_dirs(plugin_dirs.to_vec());
                 warn_dev_overrides(&pm, true)?;
+                let project = Path::new(provider::install::PROJECT_PLUGIN_DIR);
+                if project.is_dir() && !pm.installation()?.uses_dir(project) {
+                    eprintln!(
+                        "{} {} is ignored: oxid does not install providers from the project's own \
+                         directory unless you name it, since a repository could ship an unsigned \
+                         provider there (OpenTofu searches it implicitly). To use it, run `oxid init \
+                         -plugin-dir={}` or name it in a provider_installation filesystem_mirror.",
+                        "Warning:".yellow().bold(),
+                        project.display(),
+                        project.display()
+                    );
+                }
                 let (mut downloaded, mut cached) = (0, 0);
                 // Installed from a local directory: locked by this platform's hash only.
                 let mut local = Vec::new();
@@ -5284,12 +5296,16 @@ fn cmd_version(json: bool) -> Result<()> {
         // A struct keeps OpenTofu's field order.
         #[derive(serde::Serialize)]
         struct Version<'a> {
+            /// The OpenTofu language version oxid follows: what wrappers checking a minimum
+            /// Terraform version compare.
             terraform_version: &'a str,
+            oxid_version: &'a str,
             platform: &'a str,
             provider_selections: std::collections::BTreeMap<&'a str, &'a str>,
         }
         let out = Version {
-            terraform_version: version,
+            terraform_version: config::loader::OPENTOFU_LANGUAGE_VERSION,
+            oxid_version: version,
             platform: &platform,
             provider_selections: (lock.providers.iter())
                 .map(|(address, p)| (address.as_str(), p.version.as_str()))
@@ -5298,7 +5314,10 @@ fn cmd_version(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
-    println!("oxid v{version}\non {platform}");
+    println!(
+        "oxid v{version}\ncompatible with OpenTofu v{}\non {platform}",
+        config::loader::OPENTOFU_LANGUAGE_VERSION
+    );
     for (address, p) in &lock.providers {
         println!("+ provider {address} v{}", p.version);
     }

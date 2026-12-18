@@ -200,7 +200,7 @@ oxid providers                         # required providers, source and locked v
 oxid workspace new|select|list|delete  # workspaces; the selected one applies to other commands
                                        # (`new` switches to it; `delete -force` if it has resources)
 oxid validate                          # validate configuration
-oxid version [-json]                   # oxid version, platform, locked providers (as tofu version -json)
+oxid version [-json]                   # oxid version, OpenTofu version it follows (-json: terraform_version), locked providers
 ```
 
 `oxid drift` reads every resource from its provider and reports each attribute that differs from
@@ -264,11 +264,14 @@ As in OpenTofu, `oxid init` installs providers from local directories as well as
   hostless source, so name that host in `required_providers` to use such a mirror. As in OpenTofu the
   newest version any matching method has is chosen (or the locked one), and installed from the
   first method, in order, that has it for this platform.
-- Without a `provider_installation` block, providers found in `terraform.d/plugins` (in the
-  current directory), `~/.terraform.d/plugins`, `$XDG_DATA_HOME/opentofu/plugins` and the
-  platform's data directories (`~/Library/Application Support/io.terraform/plugins` on macOS,
+- Without a `provider_installation` block, providers found in `~/.terraform.d/plugins`,
+  `$XDG_DATA_HOME/opentofu/plugins` and the platform's data directories
+  (`~/Library/Application Support/io.terraform/plugins` on macOS,
   `$XDG_DATA_HOME/terraform/plugins` and `$XDG_DATA_DIRS` on Linux) are installed from there,
-  and everything else from its registry.
+  and everything else from its registry. Unlike OpenTofu, the working directory's
+  `terraform.d/plugins` is used only when you name it (`oxid init
+  -plugin-dir=terraform.d/plugins`, or a `filesystem_mirror` path), since a cloned repository
+  could ship an unsigned provider there; `oxid init` warns when it exists and is ignored.
 
 A package from a local directory is checked against the lock file the way OpenTofu checks it:
 a zip against the locked `zh:` or `h1:` hashes of its version, an unpacked directory against the
