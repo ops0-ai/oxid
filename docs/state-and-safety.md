@@ -41,7 +41,7 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
   Error: null_resource.a: Unsupported argument: An argument named "trigers" is not expected here.
   ```
 - **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, `oxid show`, `state show` and logs (saved plan files hold it in plain text, as Terraform's do, and are written 0600), and an output that exposes one must say `sensitive = true`.
-- **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. Adding or removing `count` moves the resource instead of recreating it.
+- **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. A resource with `lifecycle { destroy = false }` (kept in state with each instance) is only forgotten, there and on destroy. Adding or removing `count` moves the resource instead of recreating it.
 - **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Integers past 64 bits reach providers exactly, as in OpenTofu.
 
 ### The state schema
@@ -53,7 +53,7 @@ is answered with the real ones. On SQLite, `SELECT name FROM sqlite_master` list
 | Table | One row per | Columns worth knowing |
 |---|---|---|
 | `workspaces` | workspace | `name`; `serial` goes up with every state change; `lineage` |
-| `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below) |
+| `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below); `skip_destroy` (`lifecycle { destroy = false }` when last applied) |
 | `resource_history` | change to a resource | `address`, `action` (`create`, `update`, `delete`, `replace`, `move`, `import`), `attributes_json` after the change (stored masked), `captured_at`, `run_id`; `stored_masked` is 1 for rows recorded as masked when written (NULL: written by an earlier version, redacted when queried) |
 | `runs` | `apply`, `destroy`, `sync` or `import`, including refused applies | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message` |
 | `run_resources` | resource a run changed | `run_id`, `resource_address`, `action`, `status`, `error_message` |

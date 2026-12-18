@@ -167,6 +167,7 @@ oxid apply                             # apply changes (exit 1 if you decline)
 oxid apply tfplan                      # apply exactly the saved plan, without a prompt
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
+oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
 oxid state list                        # list managed resources
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
@@ -195,6 +196,7 @@ oxid providers                         # required providers, source and locked v
 oxid workspace new|select|list|delete  # workspaces; the selected one applies to other commands
                                        # (`new` switches to it; `delete -force` if it has resources)
 oxid validate                          # validate configuration
+oxid version [-json]                   # oxid version, platform, locked providers (as tofu version -json)
 ```
 
 `oxid drift` reads every resource from its provider and reports each attribute that differs from

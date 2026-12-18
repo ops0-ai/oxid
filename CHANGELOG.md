@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (0.7.1)
+
+### Added
+
+- **`lifecycle { destroy = false }`** on a resource, as in OpenTofu 1.12, in `.tf` and `.tf.json`: when the instance would be destroyed it is forgotten instead (removed from state, left in place), with the `forget` action `removed` blocks use. That covers an instance gone from the configuration (its block deleted, a lower `count`, a smaller `for_each`), `oxid destroy`, and a replacement, which forgets the old object and creates the new one (`./+ forget and then create replacement`, JSON actions `["forget", "create"]`). The setting is kept per instance in state (`resources.skip_destroy`, and `skip_destroy` in `state export` and `import tfstate`), so an instance whose block is deleted is still forgotten; apply updates it when the configuration changes, and a `removed` block with `destroy = true` overrides it. `prevent_destroy` has no effect on such a resource. A destroy that forgets one exits 1 with OpenTofu's "Destroy was successful but left behind forgotten instances", unless `-suppress-forget-errors`. Only a literal `true` or `false` is accepted, as in OpenTofu. State schema migration 9 adds the column; an older oxid refuses the upgraded database.
+- **`data "terraform_remote_state"`** reads the root outputs of another state, as OpenTofu does: the `local` backend (`path` and `workspace_dir`, relative to the working directory) and `s3` (`bucket`, `key`, `region`, `profile`, `endpoints.s3` or `endpoint`, `workspace_key_prefix`; other s3 settings such as `assume_role` are not read yet), with `workspace`, and `defaults` for outputs the state lacks. `outputs` keeps each output's type (a `map(string)` stays a map). No stored state fails with OpenTofu's "Unable to find remote state". Other backends (`gcs`, `azurerm`, `remote`, ...) are refused, naming the backend. Deliberate difference: an output stored as sensitive is marked sensitive in `outputs`, so an output reading it needs `sensitive = true`; OpenTofu leaves it unmarked.
+- **`oxid version`**, and **`oxid version -json`** with the fields of `tofu version -json`: `terraform_version` (oxid's own version), `platform` and `provider_selections` from `.terraform.lock.hcl`. `oxid --version` is unchanged.
+
+### Fixed
+
+- **`oxid graph` wrote invalid DOT** for instances of a module called with `for_each` (`module.a["x"]`): quotes and backslashes in node names and labels are now escaped, in both graph types.
+
 ## v0.7.0 (2026-12-18)
 
 Oxid 0.7.0 runs Terraform modules: registry modules such as terraform-aws-modules' vpc, s3-bucket, security-group and iam, and terraform-google-modules' network, plan unchanged, as `tofu plan` plans them. Applied for real against AWS (vpc, security-group, s3-bucket, iam-role: 27 objects) and Google Cloud (network, cloud-storage), they plan no changes afterwards and destroy cleanly. What's new:
