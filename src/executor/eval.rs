@@ -2253,8 +2253,9 @@ fn module_input(decl: &VariableConfig, addr: &str, given: Option<Value>) -> Resu
 }
 
 /// A child module variable's `validation` rules, evaluated in its module (where `var.<name>`
-/// is the prepared value): a condition not known yet is checked at apply, where it must be
-/// known.
+/// is the prepared value): a condition not known yet is skipped, as OpenTofu's
+/// `evalVariableValidations` does, and checked by a later evaluation that knows it (apply
+/// expands the graph before upstream resources exist, so "unknown at apply" is not an error).
 fn check_validations(decl: &VariableConfig, addr: &str, ctx: &EvalContext) -> Result<()> {
     for rule in &decl.validation {
         check_static(&rule.error_message, ctx)
@@ -2262,9 +2263,6 @@ fn check_validations(decl: &VariableConfig, addr: &str, ctx: &EvalContext) -> Re
         let ok = eval_expr(&rule.condition, ctx)
             .with_context(|| format!("in a validation condition of {addr}"))?;
         if !ok.is_wholly_known() {
-            if ctx.at_apply() {
-                bail!("{addr}: the validation condition is still unknown at apply");
-            }
             continue;
         }
         if !condition_true(&ok).with_context(|| {

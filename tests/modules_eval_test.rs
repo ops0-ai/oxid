@@ -225,8 +225,8 @@ output "pw" {
     let e = err_of(ev(&c, "module.x.pw"));
     assert!(e.contains("sensitive value"), "{e}");
     assert!(!e.contains("bad pw ab"), "{e}");
-    // Unknown at plan (a resource not planned yet): skipped, the value unknown; at apply it must
-    // be known.
+    // Unknown (a resource not applied yet): skipped, the value unknown, at plan and at apply
+    // (apply expands the graph before upstream resources exist), as OpenTofu skips it.
     let (_d, ws) = tree(&[
         ("main.tf", &root("a_b.r.n", "\"long\"")),
         ("m/main.tf", child),
@@ -236,8 +236,8 @@ output "pw" {
     let v = ev(&plan, "module.x.num").unwrap();
     assert!(oxid::executor::unknown::is_unknown(&v), "{v}");
     let apply = ctx(&ws).with_fn_env(FnEnv::new(Phase::Apply, chrono::Utc::now()));
-    let e = err_of(ev(&apply, "module.x.num"));
-    assert!(e.contains("still unknown at apply"), "{e}");
+    let v = ev(&apply, "module.x.num").unwrap();
+    assert!(oxid::executor::unknown::is_unknown(&v), "{v}");
 }
 
 #[test]
