@@ -210,6 +210,79 @@ pub fn normalize_blocks(block: &Value, value: Value) -> Value {
     Value::Object(obj)
 }
 
+/// Nulls every write-only attribute (`write_only` in the schema) in `value`, an object of the
+/// schema `block`, also in nested blocks and nested attributes, and returns the paths (as
+/// OpenTofu writes them, `.a.b[0].c`) of those that held a value. A provider must return them
+/// null, and they are never stored (OpenTofu's `WriteOnlyPaths`).
+pub fn take_write_only(block: &Value, value: &mut Value) -> Vec<String> {
+    let mut held = Vec::new();
+    take_write_only_at(block, value, "", &mut held);
+    held
+}
+
+fn take_write_only_at(block: &Value, value: &mut Value, path: &str, held: &mut Vec<String>) {
+    let Value::Object(obj) = value else { return };
+    // Each element of a nested collection, with its path.
+    fn each<'a>(v: &'a mut Value, path: &str) -> Vec<(String, &'a mut Value)> {
+        let wrapped = crate::cty::json::is_wrapped(v);
+        match v {
+            Value::Array(items) => (items.iter_mut().enumerate())
+                .map(|(i, e)| (format!("{path}[{i}]"), e))
+                .collect(),
+            Value::Object(items) if !wrapped => (items.iter_mut())
+                .map(|(k, e)| (format!("{path}[{}]", Value::from(k.as_str())), e))
+                .collect(),
+            _ => vec![],
+        }
+    }
+    for a in list(block, "attributes") {
+        let Some(name) = a.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(v) = obj.get_mut(name) else { continue };
+        let at = format!("{path}.{name}");
+        if a.get("write_only").and_then(Value::as_bool) == Some(true) {
+            if !crate::cty::json::is_null_json(v) {
+                held.push(at);
+            }
+            *v = Value::Null;
+        } else if let Some(nested) = a.get("nested_type").filter(|n| !n.is_null()) {
+            match nested.get("nesting").and_then(Value::as_i64) {
+                Some(2..=4) => {
+                    for (p, e) in each(v, &at) {
+                        take_write_only_at(nested, e, &p, held);
+                    }
+                }
+                _ => take_write_only_at(nested, v, &at, held),
+            }
+        }
+    }
+    for bt in list(block, "block_types") {
+        let Some(name) = bt.get("type_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let nested = bt.get("block").unwrap_or(&Value::Null);
+        let Some(v) = obj.get_mut(name) else { continue };
+        let at = format!("{path}.{name}");
+        match bt.get("nesting").and_then(Value::as_i64) {
+            Some(2..=4) => {
+                for (p, e) in each(v, &at) {
+                    take_write_only_at(nested, e, &p, held);
+                }
+            }
+            _ => take_write_only_at(nested, v, &at, held),
+        }
+    }
+}
+
+/// The top-level write-only attributes of the schema `block`.
+pub fn write_only_names(block: &Value) -> Vec<String> {
+    (list(block, "attributes").iter())
+        .filter(|a| a.get("write_only").and_then(Value::as_bool) == Some(true))
+        .filter_map(|a| a.get("name").and_then(Value::as_str).map(String::from))
+        .collect()
+}
+
 fn list<'a>(block: &'a Value, key: &str) -> &'a [Value] {
     block
         .get(key)

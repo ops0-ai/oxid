@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use oxid::config::loader::load_tree;
+use oxid::config::loader::load_workspace;
 use oxid::config::types::WorkspaceConfig;
 use oxid::cty::Value;
 use oxid::dag::resource_graph::{build_graph, BuiltGraph, DagNode, Expansion};
@@ -25,7 +25,7 @@ fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceConfig) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, src).unwrap();
     }
-    let ws = load_tree(dir.path()).unwrap();
+    let ws = load_workspace(dir.path()).unwrap();
     (dir, ws)
 }
 
@@ -513,6 +513,44 @@ fn test_depends_on_a_module_and_on_a_module_call() {
     assert!(e.contains("depends_on refers to `module.nope`"), "{e}");
 }
 
+/// `depends_on = [var.x]` and `[local.y]` (terraform-google-modules' `routes` writes
+/// `depends_on = [var.module_depends_on]`): what the value reads, as OpenTofu's edge to the
+/// variable or local gives; an undeclared one is refused.
+#[test]
+fn test_depends_on_a_variable_or_local() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"resource "null_resource" "first" {}
+module "m" {
+  source = "./m"
+  after  = [null_resource.first.id]
+}"#,
+        ),
+        (
+            "m/main.tf",
+            r#"variable "after" { default = [] }
+resource "null_resource" "other" {}
+locals { wait = [null_resource.other.id] }
+resource "null_resource" "a" { depends_on = [var.after] }
+resource "null_resource" "b" { depends_on = [local.wait] }"#,
+        ),
+    ]);
+    assert_eq!(
+        deps(&g, "module.m.null_resource.a"),
+        ["null_resource.first"]
+    );
+    assert_eq!(
+        deps(&g, "module.m.null_resource.b"),
+        ["module.m.null_resource.other"]
+    );
+    let e = err(&[(
+        "main.tf",
+        r#"resource "null_resource" "r" { depends_on = [var.nope] }"#,
+    )]);
+    assert!(e.contains("depends_on refers to `var.nope`"), "{e}");
+}
+
 #[test]
 fn test_destroy_order_is_the_reverse_across_modules() {
     let (_dir, ws) = tree(EDGES);
@@ -805,7 +843,7 @@ output "ids" {{ value = module.sg.ids }}"#
     }
     std::fs::write(dir.path().join("main.tf"), root).unwrap();
     // `../../` of each pkg/modules/m{i} is the package root: the security group itself.
-    let ws = load_tree(dir.path()).unwrap();
+    let ws = load_workspace(dir.path()).unwrap();
     let started = Instant::now();
     let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
     let took = started.elapsed();
@@ -1071,7 +1109,7 @@ resource "null_resource" "attr" { count = length(module.child.attributes) }
 "#,
     );
     std::fs::write(dir.path().join("main.tf"), main).unwrap();
-    let ws = load_tree(dir.path()).unwrap();
+    let ws = load_workspace(dir.path()).unwrap();
     let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
     assert!(
         g.nodes.contains_key("null_resource.tag[\"Team\"]"),

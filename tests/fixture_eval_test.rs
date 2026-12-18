@@ -1,15 +1,16 @@
 //! Every bundled fixture must evaluate under the fail-closed evaluator
-//! (unknowns allowed, errors not), except the ones using unsupported features,
-//! which must fail with a clear message instead of evaluating to null.
+//! (unknowns allowed, errors not), except `tf-json/modules`, whose modules are absent, which
+//! must fail with a clear message instead of evaluating to null.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use oxid::config::loader::load_workspace;
-use oxid::dag::resource_graph::{build_resource_dag, DagNode};
+use oxid::dag::resource_graph::{build_graph, DagNode, Expansion};
 use oxid::executor::engine::{
-    attributes_to_json, build_variable_defaults, eval_expression, validate_locals, EvalContext,
+    attributes_to_json, build_provider_map, build_variable_defaults, eval_expression,
+    validate_locals, EvalContext,
 };
 
 #[test]
@@ -18,7 +19,8 @@ fn fixtures_evaluate_without_errors() {
     for root in ["tests/e2e", "tests/fixtures/tf-json"] {
         for entry in std::fs::read_dir(root).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            // `tests/e2e/live` holds only cloud configurations in subdirectories.
+            if path.is_dir() && oxid::config::loader::has_config(&path) {
                 dirs.push(path.to_string_lossy().to_string());
             }
         }
@@ -29,17 +31,34 @@ fn fixtures_evaluate_without_errors() {
         let result = (|| -> anyhow::Result<()> {
             let ws = load_workspace(Path::new(dir))?;
             let vars = build_variable_defaults(&ws)?;
-            let (graph, _) = build_resource_dag(&ws, &HashMap::new(), &vars)?;
+            let providers = build_provider_map(&ws);
+            let built = build_graph(
+                &ws,
+                &providers,
+                &vars,
+                Expansion::Data(&HashMap::new()),
+                false,
+            )?;
             let ctx = EvalContext::for_workspace(&ws, vars, Arc::default());
             validate_locals(&ctx)?;
-            for node in graph.node_weights() {
-                if let DagNode::Resource { config, index, .. }
-                | DagNode::DataSource { config, index, .. } = node
+            for node in built.graph.node_weights() {
+                if let DagNode::Resource {
+                    config,
+                    index,
+                    module,
+                    ..
+                }
+                | DagNode::DataSource {
+                    config,
+                    index,
+                    module,
+                    ..
+                } = node
                 {
-                    attributes_to_json(
-                        &config.attributes,
-                        &ctx.clone().with_index(index.as_ref()),
-                    )?;
+                    // In its module instance's scope.
+                    let scope = built.scopes[module].clone();
+                    let ctx = ctx.clone().with_scope(scope).with_index(index.as_ref());
+                    attributes_to_json(&config.attributes, &ctx)?;
                 }
             }
             for o in &ws.outputs {
@@ -48,7 +67,7 @@ fn fixtures_evaluate_without_errors() {
             Ok(())
         })();
         let expected_error = match dir.rsplit('/').next().unwrap() {
-            "modules" => Some("modules are not supported yet"),
+            "modules" => Some("no module directory"),
             _ => None,
         };
         match (result, expected_error) {

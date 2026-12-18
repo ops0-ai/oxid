@@ -604,10 +604,11 @@ fn test_json_only_directory_mode_detection() {
 }
 
 #[test]
-fn module_blocks_fail_at_load() {
+fn module_without_its_directory_fails_at_load() {
     let e = load_workspace(Path::new("tests/fixtures/tf-json/modules")).unwrap_err();
     assert!(
-        format!("{e:#}").contains("modules are not supported yet"),
+        format!("{e:#}")
+            .contains("module.app_config: source \"./modules/app\": no module directory"),
         "{e:#}"
     );
 }

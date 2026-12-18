@@ -231,6 +231,12 @@ fn test_decode_block_for_list_of_objects() {
         decode(json!([{"a": "x"}, {"b": "2"}]), ty.clone(), Some(&blocks)).unwrap(),
         json!([{"a": "x", "b": null}, {"a": null, "b": 2}])
     );
+    // `dynamic` blocks that made none: unset (null), as OpenTofu's blocktoattr leaves it,
+    // not an empty list (vpc's `aws_default_route_table.route`, where [] removes every route)
+    assert_eq!(
+        decode(json!([]), ty.clone(), Some(&blocks)).unwrap(),
+        json!(null)
+    );
     // An attribute the element type does not have
     assert_eq!(
         decode(json!({"c": 1}), ty.clone(), Some(&blocks)).unwrap_err(),

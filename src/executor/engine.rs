@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -68,6 +68,35 @@ impl ResourceAction {
 }
 
 /// A planned change for a single resource.
+/// The nested blocks of each resource type (data sources: `true`) a configuration uses.
+pub type BlockShapes = HashMap<(bool, String), BTreeMap<String, BlockShape>>;
+
+/// A nested block type of a provider schema: its nesting (1 single, 2 list, 3 set, 4 map,
+/// 5 group) and its own nested blocks.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BlockShape {
+    pub nesting: i64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, BlockShape>,
+}
+
+impl BlockShape {
+    /// The nested block types of the schema `block` (its `block_types`), recursively.
+    pub fn of(block: &serde_json::Value) -> BTreeMap<String, BlockShape> {
+        let types = block.get("block_types").and_then(|b| b.as_array());
+        (types.into_iter().flatten())
+            .filter_map(|bt| {
+                let name = bt.get("type_name")?.as_str()?.to_string();
+                let shape = BlockShape {
+                    nesting: bt.get("nesting").and_then(|n| n.as_i64()).unwrap_or(0),
+                    blocks: bt.get("block").map(BlockShape::of).unwrap_or_default(),
+                };
+                Some((name, shape))
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlannedChange {
     pub address: String,
@@ -103,6 +132,13 @@ pub struct PlannedChange {
     /// attribute with any sensitive part counts whole).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_sensitive: Vec<String>,
+    /// The nested blocks of the provider schema, by name, so a plan shows them as blocks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, BlockShape>,
+    /// The top-level write-only attributes of the provider schema, shown as
+    /// `(write-only attribute)`; their values are never in a plan or in state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_only: Vec<String>,
     /// Schema marks an unchanged stored row lacks (imported from state written without
     /// `sensitive_attributes`): apply saves them, as OpenTofu does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -320,6 +356,48 @@ impl ResourceEngine {
     /// Get a reference to the provider manager.
     pub fn provider_manager(&self) -> &ProviderManager {
         &self.provider_manager
+    }
+
+    /// The nested blocks of every resource and data source type the configuration declares
+    /// (with or without instances), from the schemas planning loaded; a type whose schema is
+    /// not loaded is left out (its blocks are written as lists).
+    async fn block_shapes(&self, workspace: &WorkspaceConfig) -> BlockShapes {
+        let provider_map = build_provider_map(workspace);
+        let Ok(providers) = resource_graph::ModuleProviders::new(workspace, &provider_map) else {
+            return BlockShapes::new();
+        };
+        let mut out = BlockShapes::new();
+        for (path, ws) in config_tree(workspace) {
+            let all = (ws.resources.iter().map(|r| (false, r)))
+                .chain(ws.data_sources.iter().map(|r| (true, r)));
+            for (data, r) in all {
+                let key = (data, r.resource_type.clone());
+                if out.contains_key(&key) {
+                    continue;
+                }
+                let source = match path.as_str() {
+                    "" => resource_graph::resolve_provider_source(r, &provider_map),
+                    p => match providers.resolve(p, r) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    },
+                };
+                let pm = &self.provider_manager;
+                let schema = match data {
+                    true => pm.get_data_source_schema(&source, &r.resource_type).await,
+                    false => pm.get_resource_schema(&source, &r.resource_type).await,
+                };
+                if let Some(block) = schema
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(|s| s.get("block"))
+                {
+                    out.insert(key, BlockShape::of(block));
+                }
+            }
+        }
+        out
     }
 
     /// Plan all resources in the workspace.
@@ -657,6 +735,15 @@ impl ResourceEngine {
                 .as_deref()
                 .map(schema_sensitive_keys)
                 .unwrap_or_default();
+            let block = schema.as_deref().and_then(|s| s.get("block"));
+            change.blocks = block.map(BlockShape::of).unwrap_or_default();
+            if let Some(block) = block.filter(|_| !is_data_address(&change.address)) {
+                change.write_only = super::objchange::write_only_names(block);
+                // A plan never holds the configuration's write-only values, as in OpenTofu.
+                if let Some(config) = change.user_config.as_mut() {
+                    super::objchange::take_write_only(block, config);
+                }
+            }
             if let Some(schema) = schema.as_deref() {
                 let states = [
                     &change.user_config,
@@ -853,7 +940,8 @@ impl ResourceEngine {
             variables.insert(var.name.clone(), serde_json::json!({"value": value}));
         }
 
-        let configuration = build_plan_configuration(workspace, &var_defaults);
+        let shapes = self.block_shapes(workspace).await;
+        let configuration = build_plan_configuration(workspace, &var_defaults, &shapes);
 
         info!(
             event = "plan.summary",
@@ -2985,6 +3073,61 @@ fn provider_fqn(source: &str) -> String {
     }
 }
 
+/// The `version_constraint` plan JSON gives the provider `fqn` in the module `ws`: its
+/// `required_providers` constraints there, as OpenTofu's `VersionConstraintsString` writes them
+/// (versions padded with zeros, `~> 6.0` kept to two parts, duplicates dropped, sorted by
+/// version). `None` without one.
+fn json_version_constraint(ws: &WorkspaceConfig, fqn: &str) -> Option<String> {
+    let mut parts: Vec<(Vec<u64>, String, String)> = Vec::new();
+    let reqs = ws
+        .terraform_settings
+        .iter()
+        .flat_map(|t| t.required_providers.values());
+    let written = reqs
+        .filter(|r| provider_fqn(&r.source) == fqn)
+        .filter_map(|r| r.version.clone());
+    for c in written.flat_map(|v| {
+        v.split(',')
+            .map(|c| c.trim().to_string())
+            .collect::<Vec<_>>()
+    }) {
+        let op_len = c
+            .find(|ch: char| ch.is_ascii_digit() || ch == 'v')
+            .unwrap_or(c.len());
+        let (op, version) = (
+            c[..op_len].trim(),
+            c[op_len..].trim().trim_start_matches('v'),
+        );
+        let (core, rest) = match version.find(['-', '+']) {
+            Some(i) => version.split_at(i),
+            None => (version, ""),
+        };
+        let mut nums: Vec<u64> = core.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+        let shown = match op {
+            "~>" if nums.len() <= 2 => 2,
+            _ => 3,
+        };
+        nums.resize(3, 0);
+        let text = (nums[..shown].iter().map(u64::to_string))
+            .collect::<Vec<_>>()
+            .join(".");
+        let op = match op {
+            "" | "=" => String::new(),
+            o => format!("{o} "),
+        };
+        let part = (nums, op, format!("{text}{rest}"));
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let out: Vec<String> = parts
+        .into_iter()
+        .map(|(_, op, v)| format!("{op}{v}"))
+        .collect();
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
 /// The version constraint of the provider `source` from every module's
 /// `required_providers` (joined, as each module's must hold), `>= 0.0.0` without one.
 fn version_constraint(workspace: &WorkspaceConfig, source: &str) -> String {
@@ -3460,6 +3603,8 @@ fn orphan_change(
         sensitive_attrs: Vec::new(),
         new_sensitive: Vec::new(),
         schema_sensitive: Vec::new(),
+        blocks: BTreeMap::new(),
+        write_only: Vec::new(),
         missing_marks: Vec::new(),
         resave_marks: Vec::new(),
         prior_version: Some(stored.version),
@@ -3615,7 +3760,8 @@ async fn refuse_imported_numeric_keys(
 
 /// Refuses deleting a root row that may be one an earlier oxid collapsed (design 0002, 7):
 /// imported (its first history entry is an import), of the type and name of a resource in a
-/// configured module, and not named by `-target`. `moved` and `removed` blocks have been
+/// configured module, unless a `-target` is exactly its address (`-target=x` selects `x[0]` too,
+/// which would delete such rows unseen). `moved` and `removed` blocks have been
 /// applied already, so a row they cover is not among `orphans`.
 async fn refuse_collapsed_rows(
     backend: &dyn StateBackend,
@@ -3634,7 +3780,7 @@ async fn refuse_collapsed_rows(
         if !in_modules.contains(&(row.resource_type.as_str(), row.resource_name.as_str())) {
             continue;
         }
-        if targets.iter().any(|t| target_selects(t, &row.address)) {
+        if targets.contains(&row.address) {
             continue;
         }
         let history = backend
@@ -3645,7 +3791,7 @@ async fn refuse_collapsed_rows(
             .min_by(|a, b| a.captured_at.cmp(&b.captured_at));
         if first.is_some_and(|h| h.action == "import") {
             anyhow::bail!(
-                "{a} was imported at a root address and has the type and name of a resource in a module this configuration calls: it may be a row an earlier oxid collapsed from a module (design 0002, section 7), so it is not deleted. Add a `moved` block to the module's address, remove it from state with `oxid state rm {a}`, or delete it on purpose with a targeted destroy (`-target={a}`).",
+                "{a} was imported at a root address and has the type and name of a resource in a module this configuration calls: it may be a row an earlier oxid collapsed from a module (design 0002, section 7), so it is not deleted. Add a `moved` block to the module's address, remove it from state with `oxid state rm '{a}'`, or delete it on purpose with a targeted destroy (`-target='{a}'`).",
                 a = row.address
             );
         }
@@ -4249,6 +4395,8 @@ impl NodePlanner {
                     // Its own marks, which `plan` completes with the schema's.
                     new_sensitive: own_marks,
                     schema_sensitive: Vec::new(),
+                    blocks: BTreeMap::new(),
+                    write_only: Vec::new(),
                     missing_marks: Vec::new(),
                     resave_marks: Vec::new(),
                     prior_version: stored.map(|s| s.version),
@@ -4283,6 +4431,8 @@ impl NodePlanner {
                     sensitive_attrs: Vec::new(),
                     new_sensitive: own_marks,
                     schema_sensitive: Vec::new(),
+                    blocks: BTreeMap::new(),
+                    write_only: Vec::new(),
                     missing_marks: Vec::new(),
                     resave_marks: Vec::new(),
                     prior_version: None,
@@ -4446,6 +4596,7 @@ pub fn build_provider_map(workspace: &WorkspaceConfig) -> HashMap<String, String
 fn build_plan_configuration(
     workspace: &WorkspaceConfig,
     var_defaults: &HashMap<String, Value>,
+    shapes: &BlockShapes,
 ) -> serde_json::Value {
     // --- Provider configs ---
     let mut provider_config = serde_json::Map::new();
@@ -4458,7 +4609,10 @@ fn build_plan_configuration(
         let blocks = provider.block_paths.clone().unwrap_or_default();
         let mut expressions = serde_json::Map::new();
         for (key, expr) in &provider.config {
-            expressions.insert(key.clone(), argument_config_json(expr, key, &blocks));
+            let e = argument_config_json(expr, key, &blocks, None);
+            if !e.is_null() {
+                expressions.insert(key.clone(), e);
+            }
         }
         let key = if let Some(ref alias) = provider.alias {
             format!("{}.{}", provider.name, alias)
@@ -4468,6 +4622,9 @@ fn build_plan_configuration(
         let mut entry = serde_json::json!({ "name": provider.name, "full_name": full_name });
         if let Some(ref alias) = provider.alias {
             entry["alias"] = serde_json::json!(alias);
+        }
+        if let Some(v) = json_version_constraint(workspace, &provider_fqn(&provider.source)) {
+            entry["version_constraint"] = serde_json::json!(v);
         }
         if !expressions.is_empty() {
             entry["expressions"] = serde_json::Value::Object(expressions);
@@ -4526,15 +4683,19 @@ fn build_plan_configuration(
     for source in required.chain(workspace.providers.iter().map(|p| p.source.clone())) {
         let fqn = provider_fqn(&source);
         let name = fqn.rsplit('/').next().unwrap_or(&fqn).to_string();
-        provider_config
-            .entry(name.clone())
-            .or_insert_with(|| serde_json::json!({ "name": name, "full_name": fqn }));
+        provider_config.entry(name.clone()).or_insert_with(|| {
+            let mut entry = serde_json::json!({ "name": name, "full_name": fqn });
+            if let Some(v) = json_version_constraint(workspace, &fqn) {
+                entry["version_constraint"] = serde_json::json!(v);
+            }
+            entry
+        });
         defaults.entry(fqn).or_insert(name);
     }
     for p in workspace.providers.iter().filter(|p| p.alias.is_none()) {
         defaults.insert(provider_fqn(&p.source), p.name.clone());
     }
-    let mut root = module_configuration(workspace, "", &defaults, &mut provider_config);
+    let mut root = module_configuration(workspace, "", &defaults, &mut provider_config, shapes);
     if !variables.is_empty() {
         root.insert("variables".into(), serde_json::Value::Object(variables));
     }
@@ -4555,6 +4716,7 @@ fn module_configuration(
     path: &str,
     inherited: &HashMap<String, String>,
     provider_config: &mut serde_json::Map<String, serde_json::Value>,
+    shapes: &BlockShapes,
 ) -> serde_json::Map<String, serde_json::Value> {
     let local_sources = build_provider_map(ws);
     let mut keys = inherited.clone();
@@ -4583,6 +4745,9 @@ fn module_configuration(
         if !path.is_empty() {
             entry["module_address"] = serde_json::json!(path);
         }
+        if let Some(v) = json_version_constraint(ws, &fqn) {
+            entry["version_constraint"] = serde_json::json!(v);
+        }
         provider_config.entry(key.clone()).or_insert(entry);
         if !local.contains('.') {
             keys.insert(fqn, key.clone());
@@ -4594,9 +4759,12 @@ fn module_configuration(
         (ws.resources.iter().map(|r| (r, false))).chain(ws.data_sources.iter().map(|d| (d, true)))
     {
         let mut expressions = serde_json::Map::new();
+        let shape = shapes.get(&(data, resource.resource_type.clone()));
         for (key, expr) in &resource.attributes {
-            let e = argument_config_json(expr, key, &resource.block_paths);
-            expressions.insert(key.clone(), e);
+            let e = argument_config_json(expr, key, &resource.block_paths, shape);
+            if !e.is_null() {
+                expressions.insert(key.clone(), e);
+            }
         }
         let mode = if data { "data" } else { "managed" };
         let prefix = if data { "data." } else { "" };
@@ -4671,16 +4839,26 @@ fn module_configuration(
                 "" => format!("module.{}", m.name),
                 p => format!("{p}.module.{}", m.name),
             };
-            let mut module = module_configuration(child, &child_path, &keys, provider_config);
+            let mut module =
+                module_configuration(child, &child_path, &keys, provider_config, shapes);
             let mut variables = serde_json::Map::new();
             for v in &child.variables {
                 let mut entry = serde_json::Map::new();
-                let default = v.default.as_ref().map(|d| {
-                    super::eval::eval_expression(d, &EvalContext::plan_only(HashMap::new()))
-                });
+                // Converted to its type (optional attributes null), as OpenTofu writes it.
+                let only = WorkspaceConfig {
+                    variables: vec![VariableConfig {
+                        validation: vec![],
+                        ..v.clone()
+                    }],
+                    ..Default::default()
+                };
+                let default = (v.default.as_ref())
+                    .and_then(|_| super::eval::build_variable_defaults(&only).ok())
+                    .and_then(|mut d| d.remove(&v.name))
+                    .and_then(|d| super::eval::to_json(&d).ok());
                 match default {
-                    Some(Ok(d)) => entry.insert("default".into(), d),
-                    _ => entry.insert("required".into(), serde_json::json!(true)),
+                    Some(d) => entry.insert("default".into(), d),
+                    None => entry.insert("required".into(), serde_json::json!(true)),
                 };
                 if let Some(t) = variable_type_json(v) {
                     entry.insert("type".into(), t);
@@ -4729,37 +4907,56 @@ fn set_expression(
 
 /// An argument of a resource or provider in plan JSON's `configuration`: a nested block (its
 /// dotted path in `blocks`) as the list of its bodies, each body's arguments by name; any
-/// other argument as [`expr_to_config_json`].
+/// other argument as [`expr_to_config_json`]. `dynamic` blocks are left out, as OpenTofu leaves
+/// them out: null when the block has only those.
 fn argument_config_json(
     expr: &crate::config::types::Expression,
     path: &str,
     blocks: &HashSet<String>,
+    shapes: Option<&BTreeMap<String, BlockShape>>,
 ) -> serde_json::Value {
+    let name = path.rsplit('.').next().unwrap_or(path);
+    let shape = shapes.and_then(|s| s.get(name));
     use crate::config::types::{Expression, Value};
     let as_expr = |v: &Value| match v {
         Value::Expr(e) => (**e).clone(),
         v => Expression::Literal(v.clone()),
     };
+    let dynamic =
+        |v: &Value| matches!(v, Value::Expr(e) if matches!(**e, Expression::DynamicBlocks { .. }));
     let bodies: Vec<&Value> = match expr {
         _ if !blocks.contains(path) => return expr_to_config_json(expr),
+        Expression::DynamicBlocks { .. } => return serde_json::Value::Null,
         Expression::Literal(v @ Value::Map(_)) => vec![v],
-        Expression::Literal(Value::List(items)) => items.iter().collect(),
+        Expression::Literal(Value::List(items)) => {
+            let statics: Vec<&Value> = items.iter().filter(|v| !dynamic(v)).collect();
+            if statics.is_empty() && !items.is_empty() {
+                return serde_json::Value::Null;
+            }
+            statics
+        }
         _ => vec![],
     };
+    let inner = shape.map(|s| &s.blocks);
     let bodies = bodies.into_iter().map(|b| match b {
         Value::Map(entries) => serde_json::Value::Object(
             entries
                 .iter()
-                .map(|(k, v)| {
+                .filter_map(|(k, v)| {
                     let at = format!("{path}.{k}");
-                    (k.clone(), argument_config_json(&as_expr(v), &at, blocks))
+                    let e = argument_config_json(&as_expr(v), &at, blocks, inner);
+                    (!e.is_null()).then(|| (k.clone(), e))
                 })
                 .collect(),
         ),
-        // `dynamic` blocks: their references.
         v => expr_to_config_json(&as_expr(v)),
     });
-    serde_json::Value::Array(bodies.collect())
+    let mut bodies: Vec<serde_json::Value> = bodies.collect();
+    // A single (or group) block is its body, as OpenTofu writes it with the schema.
+    match shape.map(|s| s.nesting) {
+        Some(1 | 5) if bodies.len() == 1 => bodies.remove(0),
+        _ => serde_json::Value::Array(bodies),
+    }
 }
 
 /// An expression as plan JSON's `configuration` writes it (OpenTofu's `marshalExpression`):
@@ -6217,6 +6414,10 @@ impl Decoder<'_> {
         let filled;
         let raw = match element {
             _ if !self.written_as_block(&path) => raw,
+            // Only `dynamic` blocks that made none: no blocks, so the attribute is unset (null),
+            // as OpenTofu's blocktoattr leaves it, not an empty list (`route = []` would ask the
+            // provider to remove every route).
+            Some(_) if raw.as_array().is_some_and(|a| a.is_empty()) => &serde_json::Value::Null,
             Some(o) => {
                 filled = self.blocks_as_elements(raw, o, &path)?;
                 &filled
@@ -7762,6 +7963,67 @@ pub fn determine_action(
 #[cfg(test)]
 mod tests {
     use super::marks_only_precise;
+
+    /// Plan JSON's `configuration` with the schema's blocks: a single block is its body, a
+    /// list block a list of bodies, `dynamic` blocks are left out, as `tofu show -json` writes
+    /// them (vpc's `timeouts`, iam's `dynamic "statement"`).
+    #[test]
+    fn configuration_blocks_follow_the_schema() {
+        use super::{argument_config_json, BlockShape};
+        use serde_json::json;
+        let ws = crate::hcl::parser::parse_hcl(
+            r#"resource "x_r" "a" {
+  timeouts { create = "5m" }
+  rule { id = "r" }
+  dynamic "statement" {
+    for_each = []
+    content { sid = "s" }
+  }
+}"#,
+            std::path::Path::new("main.tf"),
+        )
+        .unwrap();
+        let r = &ws.resources[0];
+        let shape = |nesting| BlockShape {
+            nesting,
+            blocks: Default::default(),
+        };
+        let shapes = std::collections::BTreeMap::from([
+            ("timeouts".to_string(), shape(1)),
+            ("rule".to_string(), shape(2)),
+            ("statement".to_string(), shape(2)),
+        ]);
+        let config =
+            |k: &str| argument_config_json(&r.attributes[k], k, &r.block_paths, Some(&shapes));
+        assert_eq!(
+            config("timeouts"),
+            json!({"create": {"constant_value": "5m"}})
+        );
+        assert_eq!(config("rule"), json!([{"id": {"constant_value": "r"}}]));
+        assert!(config("statement").is_null());
+    }
+
+    /// `version_constraint` as OpenTofu's `VersionConstraintsString` writes it.
+    #[test]
+    fn version_constraints_are_written_as_opentofu_writes_them() {
+        let ws = crate::hcl::parser::parse_hcl(
+            r#"terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "6.32.1, ~> 6.2, >= 6.0" }
+  }
+}"#,
+            std::path::Path::new("main.tf"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::json_version_constraint(&ws, "registry.terraform.io/hashicorp/aws").as_deref(),
+            Some(">= 6.0.0, ~> 6.2, 6.32.1")
+        );
+        assert_eq!(
+            super::json_version_constraint(&ws, "registry.terraform.io/x/y"),
+            None
+        );
+    }
 
     fn set(marks: &[&str]) -> std::collections::HashSet<String> {
         marks.iter().map(|m| m.to_string()).collect()

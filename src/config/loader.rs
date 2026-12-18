@@ -21,27 +21,12 @@ pub fn detect_mode(path: &Path) -> ConfigMode {
     }
 }
 
-/// Load configuration from a path, auto-detecting the format.
+/// Load configuration from a path, auto-detecting the format, with the modules it calls loaded
+/// into each `ModuleRef::child`, recursively.
 ///
 /// - If .tf files exist → HCL mode (parse .tf files into WorkspaceConfig)
 /// - Otherwise → YAML mode (parse .yaml/.yml into WorkspaceConfig)
-///
-/// Module calls are refused: nothing runs module contents yet. Debug builds skip that
-/// refusal with `OXID_TEST_FAULT=allow-modules:load`, for tests of the tracks building it.
 pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
-    load(path, !crate::executor::test_fault("allow-modules", "load"))
-}
-
-/// [`load_workspace`] without the refusal of module calls: the configuration with the
-/// modules it calls loaded into each `ModuleRef::child`, recursively.
-pub fn load_tree(path: &Path) -> Result<WorkspaceConfig> {
-    load(path, false)
-}
-
-/// How deep module calls may nest.
-const MAX_MODULE_DEPTH: usize = 64;
-
-fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
     let mut workspace = load_any(path)?;
     let dir = match path.is_file() {
         true => path.parent().unwrap_or(Path::new(".")),
@@ -52,13 +37,6 @@ fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
         false => dir.to_string_lossy().into_owned(),
     };
     if let Some(m) = workspace.modules.first() {
-        if refuse_modules {
-            anyhow::bail!(
-                "module \"{}\": modules are not supported yet ({} module block(s) in the configuration)",
-                m.name,
-                workspace.modules.len()
-            );
-        }
         if detect_mode(path) == ConfigMode::Yaml {
             anyhow::bail!(
                 "module \"{}\": modules in YAML configurations are not supported",
@@ -73,9 +51,12 @@ fn load(path: &Path, refuse_modules: bool) -> Result<WorkspaceConfig> {
     }
     refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
-    warn_provider_meta(&workspace, "");
+    warn_provider_meta(&workspace);
     Ok(workspace)
 }
+
+/// How deep module calls may nest.
+const MAX_MODULE_DEPTH: usize = 64;
 
 /// Load the child of every module call in `workspace` (the module at `dir` and
 /// `module_path`, in the remote package at `package_root` if any), recursively. `stack` holds
@@ -207,30 +188,40 @@ pub(crate) fn template_keys(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// `provider_meta` is accepted but its values are not sent to providers: say so, once per module.
-fn warn_provider_meta(workspace: &WorkspaceConfig, module_path: &str) {
-    if workspace
-        .terraform_settings
-        .as_ref()
-        .is_some_and(|t| t.provider_meta)
-    {
-        let at = match module_path {
-            "" => String::new(),
-            m => format!("{m}: "),
-        };
-        eprintln!(
-            "warning: {at}terraform.provider_meta is ignored: oxid does not send it to providers"
-        );
-    }
-    for m in &workspace.modules {
-        if let Some(child) = &m.child {
-            let addr = match module_path {
-                "" => format!("module.{}", m.name),
-                parent => format!("{parent}.module.{}", m.name),
-            };
-            warn_provider_meta(child, &addr);
+/// `provider_meta` is accepted but its values are not sent to providers: say so, once, naming
+/// the first module that has it (most registry modules for AWS and Google do).
+fn warn_provider_meta(workspace: &WorkspaceConfig) {
+    fn collect(ws: &WorkspaceConfig, path: &str, out: &mut Vec<String>) {
+        if ws
+            .terraform_settings
+            .as_ref()
+            .is_some_and(|t| t.provider_meta)
+        {
+            out.push(match path {
+                "" => "the root module".to_string(),
+                p => p.to_string(),
+            });
+        }
+        for m in &ws.modules {
+            if let Some(child) = &m.child {
+                let addr = match path {
+                    "" => format!("module.{}", m.name),
+                    parent => format!("{parent}.module.{}", m.name),
+                };
+                collect(child, &addr, out);
+            }
         }
     }
+    let mut with = Vec::new();
+    collect(workspace, "", &mut with);
+    let at = match with.as_slice() {
+        [] => return,
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} other module(s)", rest.len()),
+    };
+    eprintln!(
+        "warning: terraform.provider_meta (in {at}) is ignored: oxid does not send it to providers"
+    );
 }
 
 /// The OpenTofu release whose language and behaviour oxid follows.

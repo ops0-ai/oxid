@@ -13,6 +13,17 @@ complete infrastructure configuration in different formats.
 | `04-aws-hcl` | HCL only (.tf) | aws, random | 2 (AWS creds) |
 | `05-aws-tf-json` | JSON only (.tf.json) | aws, random | 2 (AWS creds) |
 | `06-aws-mixed` | HCL + JSON | aws, random | 2 (AWS creds) |
+| `07-apply-destroy` | HCL only (.tf) | random, null | 1 (no creds) |
+| `08-modules` | HCL, nested local modules | random, null, terraform_data | 1 (no creds) |
+
+Also here:
+
+- `provider_matrix.sh`: init, plan, apply, no-op plan and destroy for one small config per
+  provider (and `modules`, the `08-modules` fixture), then a table.
+- `modules_compat.sh`: real registry modules (`tests/fixtures/modules/compat/`), plan only and
+  offline, compared with OpenTofu: `modules.json`, `validate`, the human plan and the plan JSON.
+- `live/`: real registry modules applied to AWS and GCP by hand (creates resources; see its
+  README).
 
 ## Running Tests
 

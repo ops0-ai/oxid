@@ -699,7 +699,7 @@ impl ProviderConnection {
                         msgpack: config_msgpack,
                         json: vec![],
                     }),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v5()),
                 };
                 let response = tokio::time::timeout(timeout_dur, client.configure(request))
                     .await
@@ -715,7 +715,7 @@ impl ProviderConnection {
                         msgpack: config_msgpack,
                         json: vec![],
                     }),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v6()),
                 };
                 let response =
                     tokio::time::timeout(timeout_dur, client.configure_provider(request))
@@ -767,7 +767,7 @@ impl ProviderConnection {
                     config: Some(dynamic_v5(config)),
                     prior_private: prior_private.to_vec(),
                     provider_meta: Some(null_dynamic_v5()),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v5()),
                     prior_identity: None,
                 };
                 let response =
@@ -812,13 +812,14 @@ impl ProviderConnection {
                     }
                 }
                 check_diagnostics_v5(&inner.diagnostics)?;
-                let planned_state = self.normalize_state(
+                let (planned_state, write_only) = self.normalize_state(
                     type_name,
                     inner
                         .planned_state
                         .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "planned state"))
                         .transpose()?,
                 );
+                write_only?;
                 let requires_replace: Vec<String> = inner
                     .requires_replace
                     .iter()
@@ -839,7 +840,7 @@ impl ProviderConnection {
                     config: Some(dynamic_v6(config)),
                     prior_private: prior_private.to_vec(),
                     provider_meta: None,
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v6()),
                     prior_identity: None,
                 };
                 let response =
@@ -860,13 +861,14 @@ impl ProviderConnection {
                         })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
-                let planned_state = self.normalize_state(
+                let (planned_state, write_only) = self.normalize_state(
                     type_name,
                     inner
                         .planned_state
                         .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "planned state"))
                         .transpose()?,
                 );
+                write_only?;
                 let requires_replace: Vec<String> = inner
                     .requires_replace
                     .iter()
@@ -958,14 +960,14 @@ impl ProviderConnection {
                     .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "new state"))
                     .transpose();
                 let diagnostics = check_diagnostics_v5(&inner.diagnostics);
-                let new_state = match decoded {
+                let (new_state, write_only) = match decoded {
                     Ok(state) => self.normalize_state(type_name, state),
                     // The provider's own error first, if it reported one.
                     // Unknown what exists: no ApplyFailed (the journal row stays).
                     Err(e) => return Err(undecodable_state(diagnostics, e)),
                 };
                 apply_outcome(
-                    diagnostics,
+                    diagnostics.and(write_only),
                     null_state_fault(type_name, planned_state, new_state),
                     inner.private,
                 )
@@ -1006,14 +1008,14 @@ impl ProviderConnection {
                     .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "new state"))
                     .transpose();
                 let diagnostics = check_diagnostics_v6(&inner.diagnostics);
-                let new_state = match decoded {
+                let (new_state, write_only) = match decoded {
                     Ok(state) => self.normalize_state(type_name, state),
                     // The provider's own error first, if it reported one.
                     // Unknown what exists: no ApplyFailed (the journal row stays).
                     Err(e) => return Err(undecodable_state(diagnostics, e)),
                 };
                 apply_outcome(
-                    diagnostics,
+                    diagnostics.and(write_only),
                     null_state_fault(type_name, planned_state, new_state),
                     inner.private,
                 )
@@ -1040,7 +1042,7 @@ impl ProviderConnection {
                     current_state: Some(dynamic_v5(current)),
                     private: private.to_vec(),
                     provider_meta: Some(null_dynamic_v5()),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v5()),
                     current_identity: None,
                 };
                 let response = tokio::time::timeout(timeout_dur, client.read_resource(request))
@@ -1057,8 +1059,11 @@ impl ProviderConnection {
                     .new_state
                     .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "refreshed state"))
                     .transpose()?;
+                let (new_state, write_only) =
+                    self.normalize_state(type_name, new_state.filter(|v| !v.is_null()));
+                write_only?;
                 Ok(ReadResult {
-                    new_state: self.normalize_state(type_name, new_state.filter(|v| !v.is_null())),
+                    new_state,
                     private: inner.private,
                 })
             }
@@ -1069,7 +1074,7 @@ impl ProviderConnection {
                     current_state: Some(dynamic_v6(current)),
                     private: private.to_vec(),
                     provider_meta: Some(null_dynamic_v6()),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v6()),
                     current_identity: None,
                 };
                 let response = tokio::time::timeout(timeout_dur, client.read_resource(request))
@@ -1086,8 +1091,11 @@ impl ProviderConnection {
                     .new_state
                     .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "refreshed state"))
                     .transpose()?;
+                let (new_state, write_only) =
+                    self.normalize_state(type_name, new_state.filter(|v| !v.is_null()));
+                write_only?;
                 Ok(ReadResult {
-                    new_state: self.normalize_state(type_name, new_state.filter(|v| !v.is_null())),
+                    new_state,
                     private: inner.private,
                 })
             }
@@ -1164,9 +1172,9 @@ impl ProviderConnection {
         let upgraded = upgraded
             .filter(|v| !v.is_null())
             .with_context(|| format!("UpgradeResourceState returned no state for {}", type_name))?;
-        Ok(self
-            .normalize_state(type_name, Some(upgraded))
-            .unwrap_or_default())
+        let (upgraded, write_only) = self.normalize_state(type_name, Some(upgraded));
+        write_only?;
+        Ok(upgraded.unwrap_or_default())
     }
 
     /// Move a stored object of another resource type into `target_type` (MoveResourceState):
@@ -1254,11 +1262,9 @@ impl ProviderConnection {
         let state = state
             .filter(|v| !v.is_null())
             .with_context(|| format!("MoveResourceState returned no state for {target_type}"))?;
-        Ok((
-            self.normalize_state(target_type, Some(state))
-                .unwrap_or_default(),
-            private,
-        ))
+        let (state, write_only) = self.normalize_state(target_type, Some(state));
+        write_only?;
+        Ok((state.unwrap_or_default(), private))
     }
 
     /// Read a data source.
@@ -1276,7 +1282,7 @@ impl ProviderConnection {
                     type_name: type_name.to_string(),
                     config: Some(dynamic_v5(config)),
                     provider_meta: Some(null_dynamic_v5()),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v5()),
                 };
                 let response = client.read_data_source(request).await.map_err(|e| {
                     anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
@@ -1295,7 +1301,7 @@ impl ProviderConnection {
                     type_name: type_name.to_string(),
                     config: Some(dynamic_v6(config)),
                     provider_meta: None,
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v6()),
                 };
                 let response = client.read_data_source(request).await.map_err(|e| {
                     anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
@@ -1323,7 +1329,7 @@ impl ProviderConnection {
                 let request = super::tfplugin5::import_resource_state::Request {
                     type_name: type_name.to_string(),
                     id: id.to_string(),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v5()),
                     identity: None,
                 };
                 let response = client.import_resource_state(request).await.map_err(|e| {
@@ -1338,7 +1344,8 @@ impl ProviderConnection {
                         .state
                         .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "imported state"))
                         .transpose()?;
-                    let state = self.normalize_state(&imported.type_name, state);
+                    // Not checked, as in OpenTofu: the ReadResource that follows is.
+                    let (state, _) = self.normalize_state(&imported.type_name, state);
                     results.push(ImportedResource {
                         type_name: imported.type_name,
                         state: state.unwrap_or(serde_json::Value::Null),
@@ -1352,7 +1359,7 @@ impl ProviderConnection {
                 let request = super::tfplugin6::import_resource_state::Request {
                     type_name: type_name.to_string(),
                     id: id.to_string(),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v6()),
                     identity: None,
                 };
                 let response = client.import_resource_state(request).await.map_err(|e| {
@@ -1367,7 +1374,8 @@ impl ProviderConnection {
                         .state
                         .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "imported state"))
                         .transpose()?;
-                    let state = self.normalize_state(&imported.type_name, state);
+                    // Not checked, as in OpenTofu: the ReadResource that follows is.
+                    let (state, _) = self.normalize_state(&imported.type_name, state);
                     results.push(ImportedResource {
                         type_name: imported.type_name,
                         state: state.unwrap_or(serde_json::Value::Null),
@@ -1393,7 +1401,7 @@ impl ProviderConnection {
                 let request = super::tfplugin5::validate_resource_type_config::Request {
                     type_name: type_name.to_string(),
                     config: Some(dynamic_v5(config)),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v5()),
                 };
                 let response = client
                     .validate_resource_type_config(request)
@@ -1412,7 +1420,7 @@ impl ProviderConnection {
                 let request = super::tfplugin6::validate_resource_config::Request {
                     type_name: type_name.to_string(),
                     config: Some(dynamic_v6(config)),
-                    client_capabilities: None,
+                    client_capabilities: Some(capabilities_v6()),
                 };
                 let response = client
                     .validate_resource_config(request)
@@ -1467,16 +1475,32 @@ impl ProviderConnection {
 
     /// Normalize a managed resource object returned by the provider (null list/set/map
     /// blocks become empty), so stored, planned and refreshed states compare equal.
+    /// `state` with null collection blocks made empty and its write-only attributes null, so
+    /// they are never stored. A provider must return those null: one holding a value is
+    /// OpenTofu's "Invalid provider response", the second value.
     fn normalize_state(
         &self,
         type_name: &str,
         state: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
+    ) -> (Option<serde_json::Value>, Result<()>) {
+        use crate::executor::objchange::{normalize_blocks, take_write_only};
         let schema = self.get_resource_schema(type_name);
-        match (state, schema.as_ref().and_then(|s| s.get("block"))) {
-            (Some(v), Some(b)) => Some(crate::executor::objchange::normalize_blocks(b, v)),
-            (state, _) => state,
-        }
+        let Some(block) = schema.as_ref().and_then(|s| s.get("block")) else {
+            return (state, Ok(()));
+        };
+        let Some(mut v) = state.map(|v| normalize_blocks(block, v)) else {
+            return (None, Ok(()));
+        };
+        let held = take_write_only(block, &mut v);
+        let checked = match held.first() {
+            None => Ok(()),
+            Some(path) => Err(anyhow::anyhow!(
+                "Invalid provider response: Resource type \"{type_name}\" returned an actual \
+                 value for the write-only attribute \"{path}\" while it is meant to be nil. This \
+                 is an issue in the provider SDK."
+            )),
+        };
+        (Some(v), checked)
     }
 
     /// See [`ProviderSchema::resource_type`].
@@ -1824,6 +1848,14 @@ fn null_dynamic_v5() -> super::tfplugin5::DynamicValue {
     dynamic_v5(vec![NIL])
 }
 
+/// What oxid handles, as OpenTofu 1.11 announces it: write-only attributes (no deferrals).
+fn capabilities_v5() -> super::tfplugin5::ClientCapabilities {
+    super::tfplugin5::ClientCapabilities {
+        deferral_allowed: false,
+        write_only_attributes_allowed: true,
+    }
+}
+
 /// A path as `attr["key"][0]["nested"]`, the form `cty::path::path_steps` reads.
 fn attribute_path_to_string_v5(path: &super::tfplugin5::AttributePath) -> String {
     path.steps
@@ -1882,6 +1914,14 @@ fn dynamic_v6(msgpack: Vec<u8>) -> super::tfplugin6::DynamicValue {
 
 fn null_dynamic_v6() -> super::tfplugin6::DynamicValue {
     dynamic_v6(vec![NIL])
+}
+
+/// See [`capabilities_v5`].
+fn capabilities_v6() -> super::tfplugin6::ClientCapabilities {
+    super::tfplugin6::ClientCapabilities {
+        deferral_allowed: false,
+        write_only_attributes_allowed: true,
+    }
 }
 
 /// A path as `attr["key"][0]["nested"]`, the form `cty::path::path_steps` reads.
@@ -1957,6 +1997,7 @@ fn block_to_json_v5(block: &super::tfplugin5::schema::Block) -> serde_json::Valu
                 "optional": a.optional,
                 "computed": a.computed,
                 "sensitive": a.sensitive,
+                "write_only": a.write_only,
                 "description": a.description,
             })
         }).collect::<Vec<_>>(),
@@ -2004,6 +2045,7 @@ fn attribute_to_json_v6(a: &super::tfplugin6::schema::Attribute) -> serde_json::
         "optional": a.optional,
         "computed": a.computed,
         "sensitive": a.sensitive,
+        "write_only": a.write_only,
         "description": a.description,
     })
 }

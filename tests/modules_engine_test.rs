@@ -1,6 +1,6 @@
 //! The engine over a module tree (design 0002, track T6), through the CLI against the real
 //! hashicorp/null, random, time and local providers (downloaded on first use, so these tests need network
-//! access), with modules allowed by the debug switch `OXID_TEST_FAULT=allow-modules:load`.
+//! access).
 //!
 //! Expected addresses and plans were taken from `tofu apply` / `tofu plan` (OpenTofu 1.11.5)
 //! on the same configurations.
@@ -16,7 +16,6 @@ fn oxid(dir: &Path, args: &[&str]) -> Output {
         .args(["-c", ".", "-w", ".oxid"])
         .args(args)
         .env("NO_COLOR", "1")
-        .env("OXID_TEST_FAULT", "allow-modules:load")
         .env_remove("OXID_DATABASE_URL")
         .stdin(Stdio::null())
         .output()
@@ -840,10 +839,28 @@ fn test_unmarked_moves_warn_and_collapsed_rows_are_kept() {
         out.contains("null_resource.r was imported at a root address"),
         "{out}"
     );
-    assert!(out.contains("-target=null_resource.r"), "{out}");
+    assert!(out.contains("-target='null_resource.r'"), "{out}");
     // Named by -target: deleted on purpose.
     let out = ok(oxid(dir.path(), &["plan", "-target=null_resource.r"]));
     assert!(out.contains("# null_resource.r will be destroyed"), "{out}");
+
+    // An imported instance is kept by a target naming its whole resource; only its exact
+    // address deletes it.
+    let dir = project(&[
+        ("main.tf", "module \"s3\" {\n  source = \"./m\"\n}\n"),
+        ("m/main.tf", "resource \"null_resource\" \"r\" {}\n"),
+    ]);
+    let mut tfstate = tfstate;
+    tfstate["resources"][0]["instances"][0]["index_key"] = 0.into();
+    write(dir.path(), &[("old.tfstate", &tfstate.to_string())]);
+    ok(oxid(dir.path(), &["import", "tfstate", "old.tfstate"]));
+    let out = fails(oxid(dir.path(), &["plan", "-target=null_resource.r"]));
+    assert!(out.contains("-target='null_resource.r[0]'"), "{out}");
+    let out = ok(oxid(dir.path(), &["plan", "-target=null_resource.r[0]"]));
+    assert!(
+        out.contains("# null_resource.r[0] will be destroyed"),
+        "{out}"
+    );
 }
 
 // ─── Saved plans and plan JSON ──────────────────────────────────────────────

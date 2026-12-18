@@ -11,7 +11,9 @@ use oxid::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus, WalkMod
 use oxid::executor::engine::{
     build_full_resource_config, build_provider_map, decode_config, proposed_state,
 };
-use oxid::executor::objchange::{normalize_blocks, proposed_new};
+use oxid::executor::objchange::{
+    normalize_blocks, proposed_new, take_write_only, write_only_names,
+};
 use oxid::hcl::parser::parse_hcl;
 use oxid::provider::cache::ProviderCache;
 use oxid::provider::manager::ProviderManager;
@@ -852,4 +854,52 @@ fn hclog_level_reads_the_level_key() {
         hclog_level(r#"{"0":{"@level":"debug"},"@level":"error"}"#),
         None
     );
+}
+
+/// Write-only attributes (`write_only` in the schema) are nulled wherever the schema puts them,
+/// in nested blocks and nested attributes too, and the paths that held a value are named as
+/// OpenTofu names them in "Invalid provider response".
+#[test]
+fn write_only_attributes_are_nulled_at_any_depth() {
+    let wo = json!({"name": "secret", "type": "string", "optional": true, "write_only": true});
+    let schema = json!({
+        "attributes": [
+            wo,
+            {"name": "name", "type": "string", "optional": true},
+            {"name": "items", "nested_type": {"nesting": 2, "attributes": [wo]}},
+        ],
+        "block_types": [
+            {"type_name": "single", "nesting": 1, "block": {"attributes": [wo]}},
+            {"type_name": "map", "nesting": 4, "block": {"attributes": [wo]}},
+        ],
+    });
+    assert_eq!(write_only_names(&schema), ["secret"]);
+    let mut v = json!({
+        "secret": "s1",
+        "name": "n",
+        "items": [{"secret": null}, {"secret": "s2"}],
+        "single": {"secret": "s3"},
+        "map": {"k": {"secret": "s4"}},
+    });
+    let held = take_write_only(&schema, &mut v);
+    assert_eq!(
+        held,
+        [
+            ".secret",
+            ".items[1].secret",
+            ".single.secret",
+            ".map[\"k\"].secret"
+        ]
+    );
+    assert_eq!(
+        v,
+        json!({
+            "secret": null,
+            "name": "n",
+            "items": [{"secret": null}, {"secret": null}],
+            "single": {"secret": null},
+            "map": {"k": {"secret": null}},
+        })
+    );
+    assert!(take_write_only(&schema, &mut v).is_empty());
 }

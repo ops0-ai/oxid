@@ -6,8 +6,7 @@
 //! `replace_triggered_by` (also with a forced replacement), a move to an address not configured,
 //! attributes padded to hidden names, outputs removed and unknown, a data source read during
 //! apply and every reason OpenTofu gives for a delete. Runs the real hashicorp/null and local
-//! providers (downloaded on first use, so it needs network access) with modules allowed by
-//! `OXID_TEST_FAULT=allow-modules:load`.
+//! providers (downloaded on first use, so it needs network access).
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -20,7 +19,6 @@ fn oxid(dir: &Path, args: &[&str]) -> Output {
         .args(["-c", ".", "-w", ".oxid"])
         .args(args)
         .env("NO_COLOR", "1")
-        .env("OXID_TEST_FAULT", "allow-modules:load")
         .env_remove("OXID_DATABASE_URL")
         .stdin(Stdio::null())
         .output()

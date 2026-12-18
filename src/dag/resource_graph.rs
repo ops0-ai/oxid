@@ -916,6 +916,29 @@ impl<'w> Builder<'w> {
     /// call, whose every node it names.
     fn dep_nodes(&self, id: usize, owner: &str, dep: &str) -> Result<Vec<NodeIndex>> {
         let inst = &self.insts[id];
+        // `var.x` / `local.x` (as terraform-google-modules write `depends_on =
+        // [var.module_depends_on]`): what its value reads, as OpenTofu's graph edge to the
+        // variable or local makes it.
+        if let Some((kind @ ("var" | "local"), rest)) = dep.split_once('.') {
+            let name = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+            let declared = match kind {
+                "var" => inst.ws.variables.iter().any(|v| v.name == name),
+                _ => inst.ws.locals.contains_key(name),
+            };
+            if !owner.is_empty() && !declared {
+                bail!(
+                    "{owner}: depends_on refers to `{dep}`, which is not declared in the \
+                     configuration"
+                );
+            }
+            let mut found = Found::default();
+            for r in resolve_through_locals(vec![format!("{kind}.{name}")], &inst.ws.locals) {
+                self.reference(id, &r, None, false, &mut found);
+            }
+            found.nodes.sort_unstable();
+            found.nodes.dedup();
+            return Ok(found.nodes);
+        }
         if let Some(rest) = dep.strip_prefix("module.") {
             // `module.x`, `module.x[k]` (OpenTofu's module close node: every node and output
             // of the instances) or `module.x.o` / `module.x[k].o` (that output).

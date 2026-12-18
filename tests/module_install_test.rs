@@ -167,7 +167,7 @@ impl Project {
             .env("HOME", self.home.path())
             .env("GIT_CONFIG_GLOBAL", self.home.path().join(".gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("OXID_TEST_FAULT", "allow-local:modules,allow-modules:load")
+            .env("OXID_TEST_FAULT", "allow-local:modules")
             .env_remove("TF_CLI_CONFIG_FILE")
             .env_remove("NETRC")
             .env_remove("XDG_CONFIG_HOME");
@@ -1087,24 +1087,18 @@ fn test_modified_or_missing_install_refused_by_load() {
     not_installed(&p);
 }
 
-/// Without the test switch (release behaviour), module blocks are still refused at load after
-/// init installed them.
+/// A configuration with modules installs and then loads (`validate` reads the installed tree).
 #[test]
-fn test_init_installs_then_load_still_refuses_modules() {
+fn test_init_installs_then_validate_loads_modules() {
     let p = Project::new("module \"l\" {\n  source = \"./m\"\n}\n");
     p.write("m/main.tf", CHILD);
-    let out = p
-        .oxid(&["init"])
-        .env("OXID_TEST_FAULT", "allow-local:modules")
-        .output()
-        .unwrap();
-    let e = output_text(&out);
-    assert!(!out.status.success());
-    assert!(e.contains("modules are not supported yet"), "{e}");
+    p.init_ok(&[]);
     assert_eq!(
         p.read(".terraform/modules/modules.json"),
         r#"{"Modules":[{"Key":"","Source":"","Dir":"."},{"Key":"l","Source":"./m","Dir":"m"}]}"#
     );
+    let out = p.oxid(&["validate"]).output().unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
 }
 
 #[cfg(unix)]
@@ -1129,11 +1123,7 @@ fn test_public_registry_vpc_module() {
     let p = Project::new(
         "module \"vpc\" {\n  source  = \"terraform-aws-modules/vpc/aws\"\n  version = \"6.9.0\"\n}\n",
     );
-    let out = p
-        .oxid(&["init"])
-        .env("OXID_TEST_FAULT", "allow-modules:load")
-        .output()
-        .unwrap();
+    let out = p.oxid(&["init"]).output().unwrap();
     // Providers may not be downloadable here; the modules must be installed either way.
     let _ = output_text(&out);
     assert_eq!(

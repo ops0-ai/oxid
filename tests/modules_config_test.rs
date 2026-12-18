@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use oxid::config::loader::{load_tree, load_workspace};
+use oxid::config::loader::load_workspace;
 use oxid::config::module_source::resolve_source;
 use oxid::config::types::{
     Expression, MovedBlock, RemovedBlock, TemplatePart, Value, WorkspaceConfig,
@@ -158,7 +158,7 @@ fn test_module_call_refusals_are_named() {
             // Duplicates are found across files, when a directory is parsed.
             "Duplicate module call" => {
                 let dir = dir_with(&[("main.tf", src)]);
-                err_of(load_tree(dir.path()))
+                err_of(load_workspace(dir.path()))
             }
             _ => err_of(hcl(src)),
         };
@@ -223,7 +223,7 @@ fn test_resolve_source_local_paths() {
 #[test]
 fn test_nested_local_modules_load_into_a_tree() {
     let root = Path::new(FIXTURES).join("nested");
-    let ws = load_tree(&root).unwrap();
+    let ws = load_workspace(&root).unwrap();
     let a = &ws.modules[0];
     assert_eq!(a.dir, root.join("modules/a"));
     let child = a.child.as_deref().expect("module.a is loaded");
@@ -242,24 +242,15 @@ fn test_nested_local_modules_load_into_a_tree() {
     assert_eq!(default_of(child), Some(str_lit("a-default")));
 }
 
-// Release builds ignore the switch.
-#[cfg(debug_assertions)]
 #[test]
-fn test_load_workspace_refuses_modules_unless_test_switch() {
-    let root = Path::new(FIXTURES).join("nested");
-    let e = err_of(load_workspace(&root));
-    assert!(e.contains("modules are not supported yet"), "{e}");
-
-    // Debug builds only: the switch the later tracks' CLI tests run with.
-    std::env::set_var("OXID_TEST_FAULT", "allow-modules:load");
-    let ws = load_workspace(&root);
-    std::env::remove_var("OXID_TEST_FAULT");
-    assert!(ws.unwrap().modules[0].child.is_some());
+fn test_load_workspace_loads_modules() {
+    let ws = load_workspace(&Path::new(FIXTURES).join("nested")).unwrap();
+    assert!(ws.modules[0].child.is_some());
 }
 
 #[test]
 fn test_module_cycle_is_refused() {
-    let e = err_of(load_tree(&Path::new(FIXTURES).join("cycle")));
+    let e = err_of(load_workspace(&Path::new(FIXTURES).join("cycle")));
     assert!(e.contains("module.a.module.b.module.a"), "{e}");
     assert!(e.contains("module cycle"), "{e}");
 }
@@ -285,15 +276,15 @@ fn test_module_nesting_is_capped_at_64() {
             .collect();
         dir_with(&files)
     };
-    load_tree(chain(64).path()).unwrap();
-    let e = err_of(load_tree(chain(65).path()));
+    load_workspace(chain(64).path()).unwrap();
+    let e = err_of(load_workspace(chain(65).path()));
     assert!(e.contains("nest deeper than 64"), "{e}");
 }
 
 #[test]
 fn test_missing_or_remote_child_is_an_error_naming_the_call() {
     let dir = dir_with(&[("main.tf", "module \"gone\" {\n  source = \"./nope\"\n}\n")]);
-    let e = err_of(load_tree(dir.path()));
+    let e = err_of(load_workspace(dir.path()));
     assert!(
         e.contains("module.gone") && e.contains("no module directory"),
         "{e}"
@@ -306,7 +297,7 @@ fn test_missing_or_remote_child_is_an_error_naming_the_call() {
             "module \"vpc\" {\n  source = \"terraform-aws-modules/vpc/aws\"\n}\n",
         ),
     ]);
-    let e = err_of(load_tree(dir.path()));
+    let e = err_of(load_workspace(dir.path()));
     assert!(
         e.contains("module.a.module.vpc") && e.contains("not installed") && e.contains("oxid init"),
         "{e}"
@@ -318,7 +309,7 @@ fn test_missing_or_remote_child_is_an_error_naming_the_call() {
         ("a/main.tf", "resource \"null_resource\" \"x\" {}\n"),
         ("a/override.tf", "resource \"null_resource\" \"x\" {}\n"),
     ]);
-    let e = err_of(load_tree(dir.path()));
+    let e = err_of(load_workspace(dir.path()));
     assert!(
         e.contains("module.a") && e.contains("override files are not supported"),
         "{e}"
@@ -331,7 +322,7 @@ fn test_yaml_modules_stay_refused() {
         "oxid.yaml",
         "project:\n  name: p\n  version: \"1\"\n  modules:\n    vpc:\n      source: ./vpc\n",
     )]);
-    let e = err_of(load_tree(dir.path()));
+    let e = err_of(load_workspace(dir.path()));
     assert!(
         e.contains("modules in YAML configurations are not supported"),
         "{e}"
@@ -816,7 +807,7 @@ fn test_lifecycle_moved_and_removed_load() {
         ("a/main.tf", "module \"b\" {\n  source = \"./b\"\n}\n"),
         ("a/b/main.tf", "moved {\n  from = a_b.x\n  to = a_b.y\n}"),
     ]);
-    load_tree(dir.path()).unwrap();
+    load_workspace(dir.path()).unwrap();
 }
 
 /// T4 evaluates `dynamic` blocks, template directives and argument expansion, so they load
@@ -838,7 +829,7 @@ fn test_dynamic_directives_and_expansion_load() {
         ),
     ] {
         let dir = dir_with(&files);
-        load_tree(dir.path()).unwrap_or_else(|e| panic!("{files:?}: {e:#}"));
+        load_workspace(dir.path()).unwrap_or_else(|e| panic!("{files:?}: {e:#}"));
     }
 }
 
@@ -856,7 +847,7 @@ fn test_module_arguments_are_checked_at_load() {
             "variable \"a\" {}\nvariable \"nn\" {\n  nullable = false\n}\n",
         ),
     ]);
-    let e = err_of(load_tree(dir.path()));
+    let e = err_of(load_workspace(dir.path()));
     assert!(
         e.contains("module.x: Missing required argument: The argument \"nn\" is required, but no definition was found."),
         "{e}"
@@ -871,7 +862,7 @@ fn test_module_arguments_are_checked_at_load() {
             "variable \"a\" {}\nvariable \"b\" {\n  default = null\n}\n",
         ),
     ]);
-    let e = err_of(load_tree(dir.path()));
+    let e = err_of(load_workspace(dir.path()));
     assert!(
         e.contains(
             "module.x: Unsupported argument: An argument named \"zz\" is not expected here."

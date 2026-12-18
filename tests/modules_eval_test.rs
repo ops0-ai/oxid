@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use oxid::config::loader::load_tree;
+use oxid::config::loader::load_workspace;
 use oxid::config::types::WorkspaceConfig;
 use oxid::executor::engine::{build_variable_defaults, eval_expression, EvalContext};
 use oxid::executor::functions::{FnEnv, Phase};
@@ -45,7 +45,7 @@ fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, anyhow::Result<WorkspaceC
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, src).unwrap();
     }
-    let ws = load_tree(dir.path());
+    let ws = load_workspace(dir.path());
     (dir, ws)
 }
 
@@ -53,7 +53,7 @@ fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, anyhow::Result<WorkspaceC
 
 #[test]
 fn test_module_outputs_match_tofu_console() {
-    let ws = load_tree(Path::new(BASIC)).unwrap();
+    let ws = load_workspace(Path::new(BASIC)).unwrap();
     let c = ctx(&ws);
     let dir = format!("{BASIC}/modules/c");
     for (expr, want) in [
@@ -111,7 +111,7 @@ fn test_module_outputs_match_tofu_console() {
 
 #[test]
 fn test_undeclared_module_and_output_are_errors() {
-    let ws = load_tree(Path::new(BASIC)).unwrap();
+    let ws = load_workspace(Path::new(BASIC)).unwrap();
     let c = ctx(&ws);
     let e = err_of(ev(&c, "module.nope.x"));
     assert!(
@@ -382,7 +382,7 @@ fn test_error_message_references_are_checked() {
 
 #[test]
 fn test_fn_env_reaches_functions() {
-    let ws = load_tree(Path::new(BASIC)).unwrap();
+    let ws = load_workspace(Path::new(BASIC)).unwrap();
     let ts = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
@@ -728,7 +728,6 @@ fn oxid(dir: &Path, args: &[&str]) -> Output {
         .args(["-c", ".", "-w", ".oxid"])
         .args(args)
         .env("NO_COLOR", "1")
-        .env("OXID_TEST_FAULT", "allow-modules:load")
         .env_remove("OXID_DATABASE_URL")
         .stdin(Stdio::null())
         .output()
@@ -1065,7 +1064,7 @@ fn test_multiline_conditional_in_object_for_matches_tofu_console() {
 /// cloudposse/terraform-null-label 0.25.0, vendored unchanged; values are `tofu console`'s.
 #[test]
 fn test_cloudposse_label_matches_tofu_console() {
-    let ws = load_tree(Path::new("tests/fixtures/modules/eval/cloudposse-label")).unwrap();
+    let ws = load_workspace(Path::new("tests/fixtures/modules/eval/cloudposse-label")).unwrap();
     let c = ctx(&ws);
     let tags = |name: &str, attrs: &str| json!({"Attributes": attrs, "Name": name, "Namespace": "Eg", "Stage": "Prod", "Team": "core"});
     for (expr, want) in [

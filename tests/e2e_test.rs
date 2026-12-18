@@ -266,6 +266,67 @@ fn e2e_07_apply_destroy_full_cycle() {
         .stdout(predicate::str::contains("Destroy complete"));
 }
 
+// ── 08-modules ──────────────────────────────────────────────────────────────
+// Nested local modules (for_each calling count), applied, re-planned and destroyed. Run on a
+// copy: `oxid init` writes `.terraform/modules/modules.json` next to the configuration.
+
+/// A copy of the fixture `name` in a new temporary directory.
+fn fixture_copy(name: &str) -> TempDir {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            match e.file_type().unwrap().is_dir() {
+                true => copy(&e.path(), &to.join(e.file_name())),
+                false => drop(std::fs::copy(e.path(), to.join(e.file_name())).unwrap()),
+            }
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    copy(&fixture_dir(name), dir.path());
+    dir
+}
+
+#[test]
+#[ignore]
+fn e2e_08_modules_validate() {
+    let fixture = fixture_copy("08-modules");
+    let work = TempDir::new().unwrap();
+    oxid_cmd("validate", fixture.path(), work.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Configuration is valid"));
+}
+
+#[test]
+#[ignore]
+fn e2e_08_modules_full_cycle() {
+    let fixture = fixture_copy("08-modules");
+    let work = TempDir::new().unwrap();
+    let (f, w) = (fixture.path(), work.path());
+    oxid_cmd("init", f, w).assert().success();
+    oxid_cmd("plan", f, w).assert().success().stdout(
+        predicate::str::contains(r#"module.app["blue"].module.naming[1].random_pet.this"#)
+            .and(predicate::str::contains(
+                r#"module.app["green"].terraform_data.config"#,
+            ))
+            .and(predicate::str::contains("module.shared.random_pet.this"))
+            .and(predicate::str::contains("9 to add")),
+    );
+    oxid_cmd_with_args("apply", f, w, &["--auto-approve"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("9 added").and(predicate::str::contains("app_members")));
+    oxid_cmd("plan", f, w)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No changes"));
+    oxid_cmd_with_args("destroy", f, w, &["--auto-approve"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("9 destroyed"));
+}
+
 // ─── Tier 2: AWS fixtures (require OXID_E2E_AWS=1) ──────────────────────────
 
 // ── 04-aws-hcl ───────────────────────────────────────────────────────────────

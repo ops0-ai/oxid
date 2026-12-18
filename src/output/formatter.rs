@@ -1,7 +1,7 @@
 use crate::executor::unknown::{contains_unknown, is_unknown};
 use colored::Colorize;
 
-use crate::executor::engine::{PlanSummary, PlannedChange, ResourceAction};
+use crate::executor::engine::{BlockShape, PlanSummary, PlannedChange, ResourceAction};
 use crate::state::models::ResourceState;
 
 /// Stand for a masked part of a value being shown, unchanged or changed.
@@ -421,9 +421,22 @@ fn attribute_lines(
     // (sign, name, value) of each attribute shown.
     let mut lines: Vec<(char, &str, String)> = Vec::new();
     let mut hidden = 0;
+    // With the schema's nested blocks (`change.blocks`), a created, read or deleted object
+    // shows them as blocks after its attributes, as OpenTofu does; its attributes then leave
+    // out empty strings, as OpenTofu's renderer does (legacy SDK nulls).
+    let shaped = !change.blocks.is_empty()
+        && matches!(
+            change.action,
+            ResourceAction::Create | ResourceAction::Read | ResourceAction::Delete
+        );
+    let is_block = |k: &str| shaped && change.blocks.contains_key(k) && !masked(k);
+    // OpenTofu takes an empty string for null (the legacy SDK's unset strings), but in a
+    // forgotten object.
+    let blank = |v: &Json| v.is_null() || (v == "" && change.action != ResourceAction::Forget);
+    let shown_attr = |k: &str, v: &Json| !blank(v) && !is_block(k);
     match change.action {
         ResourceAction::Create | ResourceAction::Read => {
-            for (k, v) in after.iter().filter(|(_, v)| !v.is_null()) {
+            for (k, v) in after.iter().filter(|(k, v)| shown_attr(k, v)) {
                 let v = match masked(k) {
                     true => "(sensitive value)".to_string(),
                     false => render_as(v, '+', 1, maps(k)),
@@ -436,7 +449,7 @@ fn attribute_lines(
                 ResourceAction::Delete => ('-', " -> null"),
                 _ => (' ', ""),
             };
-            for (k, v) in prior.iter().filter(|(_, v)| !v.is_null()) {
+            for (k, v) in prior.iter().filter(|(k, v)| shown_attr(k, v)) {
                 let v = match masked(k) {
                     true => "(sensitive value)".to_string(),
                     false => render_as(v, sign, 1, maps(k)),
@@ -453,7 +466,7 @@ fn attribute_lines(
                     prior.get(k).unwrap_or(&null),
                     planned.get(k).unwrap_or(&null),
                 );
-                if old.is_null() && new.is_null() {
+                if blank(old) && blank(new) {
                     continue;
                 }
                 let (sign, v) = match (old == new, masked(k)) {
@@ -464,8 +477,8 @@ fn attribute_lines(
                     (true, true) => (' ', "(sensitive value)".to_string()),
                     (true, false) => (' ', render_as(new, ' ', 1, maps(k))),
                     (false, true) => ('~', "(sensitive value)".to_string()),
-                    _ if old.is_null() => ('+', render_as(new, '+', 1, maps(k))),
-                    _ if new.is_null() => {
+                    _ if blank(old) => ('+', render_as(new, '+', 1, maps(k))),
+                    _ if blank(new) => {
                         ('-', format!("{} -> null", render_as(old, '-', 1, maps(k))))
                     }
                     _ => ('~', diff_as(old, new, 1, maps(k))),
@@ -474,10 +487,31 @@ fn attribute_lines(
             }
         }
     }
+    // Write-only attributes (always null) show when the object changes, as OpenTofu shows them.
+    let wo = "(write-only attribute)";
+    let write_only = match change.action {
+        ResourceAction::Create => Some(('+', wo.to_string())),
+        ResourceAction::Delete => Some(('-', format!("{wo} -> null"))),
+        ResourceAction::Update | ResourceAction::Replace
+            if lines.iter().any(|(sign, _, _)| *sign != ' ') =>
+        {
+            Some(('~', wo.to_string()))
+        }
+        _ => None,
+    };
+    if let Some((sign, v)) = &write_only {
+        for k in &change.write_only {
+            lines.push((*sign, k, v.clone()));
+        }
+        lines.sort_by(|a, b| a.1.cmp(b.1));
+    }
     // Padded to every non-null attribute's width, hidden ones too, as OpenTofu pads them.
     let width = (prior.iter().chain(after.iter()))
-        .filter(|(_, v)| !v.is_null())
+        .filter(|(k, v)| !blank(v) && !is_block(k))
         .map(|(k, _)| k.chars().count())
+        .chain(
+            (write_only.iter()).flat_map(|_| change.write_only.iter().map(|k| k.chars().count())),
+        )
         .max()
         .unwrap_or(0);
     let mut out: Vec<String> = lines
@@ -497,6 +531,102 @@ fn attribute_lines(
         1 => out.push("        # (1 unchanged attribute hidden)".into()),
         n => out.push(format!("        # ({n} unchanged attributes hidden)")),
     }
+    if shaped {
+        let (sign, value) = match change.action {
+            ResourceAction::Delete => ('-', prior),
+            _ => ('+', after),
+        };
+        let blocks = change.blocks.iter().filter(|(k, _)| !masked(k));
+        block_groups(blocks, value, sign, 1, !out.is_empty(), &mut out);
+    }
+    out
+}
+
+/// The nested blocks `shapes` (name to its nesting and nested blocks) of the block `value`,
+/// at `depth` (1: a resource's), as OpenTofu shows a created (`+`) or deleted (`-`) one: by
+/// name, a blank line before each group when the block shows attributes, `name {` (a map
+/// block's `name "key" {`), its attributes padded, empty strings and nulls left out, its own
+/// blocks, `}`; a block not known yet `name (known after apply)`; none for an empty list or a
+/// null block.
+fn block_groups<'a>(
+    shapes: impl Iterator<Item = (&'a String, &'a BlockShape)>,
+    value: &serde_json::Map<String, serde_json::Value>,
+    sign: char,
+    depth: usize,
+    has_attributes: bool,
+    out: &mut Vec<String>,
+) {
+    use serde_json::Value as Json;
+    let pad = " ".repeat(4 * depth + 2);
+    for (name, shape) in shapes {
+        let Some(v) = value.get(name).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let mut group = Vec::new();
+        if is_unknown(v) {
+            group.push(format!("{pad}{sign} {name} (known after apply)"));
+        } else {
+            let items: Vec<(String, &Json)> = match (shape.nesting, v) {
+                (4, Json::Object(m)) => m
+                    .iter()
+                    .map(|(k, b)| (format!(" {}", quote(k)), b))
+                    .collect(),
+                (2 | 3, Json::Array(a)) => a.iter().map(|b| (String::new(), b)).collect(),
+                (_, b @ Json::Object(_)) => vec![(String::new(), b)],
+                _ => vec![],
+            };
+            for (key, b) in items {
+                if is_unknown(b) {
+                    group.push(format!("{pad}{sign} {name}{key} (known after apply)"));
+                    continue;
+                }
+                let Some(body) = b.as_object() else { continue };
+                group.push(format!("{pad}{sign} {name}{key} {{"));
+                group.extend(block_body(shape, body, sign, depth + 1));
+                group.push(format!("{}}}", " ".repeat(4 * depth + 4)));
+            }
+        }
+        if !group.is_empty() {
+            if has_attributes {
+                out.push(String::new());
+            }
+            out.extend(group);
+        }
+    }
+}
+
+/// The lines inside a block `body` of `shape` at `depth`: its attributes, then its blocks.
+fn block_body(
+    shape: &BlockShape,
+    body: &serde_json::Map<String, serde_json::Value>,
+    sign: char,
+    depth: usize,
+) -> Vec<String> {
+    let end = if sign == '-' { " -> null" } else { "" };
+    let attrs: Vec<(&String, &serde_json::Value)> = (body.iter())
+        .filter(|(k, v)| !shape.blocks.contains_key(*k) && !v.is_null() && *v != "")
+        .collect();
+    let width = attrs
+        .iter()
+        .map(|(k, _)| key(k).chars().count())
+        .max()
+        .unwrap_or(0);
+    let pad = " ".repeat(4 * depth + 2);
+    let mut out: Vec<String> = (attrs.iter())
+        .map(|(k, v)| {
+            let v = render_as(v, sign, depth, true);
+            format!("{pad}{sign} {:<width$} = {v}{end}", key(k))
+        })
+        .collect();
+    let has_attributes = !out.is_empty();
+    block_groups(
+        shape.blocks.iter(),
+        body,
+        sign,
+        depth,
+        has_attributes,
+        &mut out,
+    );
     out
 }
 
@@ -1462,6 +1592,125 @@ mod tests {
         assert!(
             shown.contains(r#"~ "key"    = (sensitive value)"#),
             "{shown}"
+        );
+    }
+
+    /// Write-only attributes show as OpenTofu 1.11.5 shows `aws_ssm_parameter.value_wo`:
+    /// `+ value_wo = (write-only attribute)` in a create, sorted and padded with the rest;
+    /// in an update only when something else changes.
+    #[test]
+    fn write_only_attributes_show_when_the_object_changes() {
+        colored::control::set_override(false);
+        let change = |action, prior, planned| PlannedChange {
+            address: "aws_ssm_parameter.p".into(),
+            action,
+            resource_type: "aws_ssm_parameter".into(),
+            provider_source: String::new(),
+            planned_state: planned,
+            prior_state: prior,
+            user_config: None,
+            requires_replace: vec![],
+            planned_private: vec![],
+            prior_private: vec![],
+            upgraded_schema_version: None,
+            index: None,
+            sensitive_attrs: vec![],
+            new_sensitive: vec![],
+            schema_sensitive: vec![],
+            blocks: Default::default(),
+            write_only: vec!["value_wo".into()],
+            missing_marks: vec![],
+            resave_marks: vec![],
+            prior_version: None,
+            prior_fingerprint: None,
+            moved_from: None,
+            moved_object: None,
+            create_before_destroy: false,
+            action_reason: None,
+        };
+        let state = |v: i64| {
+            Some(serde_json::json!({"name": "p", "value_wo": null, "value_wo_version": v}))
+        };
+        let lines = |c: &PlannedChange| attribute_lines(c, &Default::default()).join("\n");
+        let create = change(ResourceAction::Create, None, state(1));
+        assert_eq!(
+            lines(&create),
+            "      + name             = \"p\"\n      + value_wo         = (write-only attribute)\n      + value_wo_version = 1"
+        );
+        let update = change(ResourceAction::Update, state(1), state(2));
+        assert!(
+            lines(&update).contains("      ~ value_wo         = (write-only attribute)\n"),
+            "{}",
+            lines(&update)
+        );
+        let same = change(ResourceAction::Update, state(1), state(1));
+        assert!(!lines(&same).contains("write-only"), "{}", lines(&same));
+        let delete = change(ResourceAction::Delete, state(1), None);
+        assert!(
+            lines(&delete).contains("      - value_wo         = (write-only attribute) -> null"),
+            "{}",
+            lines(&delete)
+        );
+
+        // Nested blocks of the schema show as blocks, as `tofu plan` shows
+        // aws_s3_bucket_lifecycle_configuration and aws_iam_role (terraform-aws-modules).
+        let mut create = change(
+            ResourceAction::Create,
+            None,
+            Some(serde_json::json!({
+                "id": crate::executor::unknown::unknown(),
+                "inline_policy": crate::executor::unknown::unknown(),
+                "rule": [{
+                    "id": "expire", "prefix": "", "status": "Enabled", "transition": [],
+                    "expiration": [{"date": null, "days": 30, "expired_object_delete_marker": false}],
+                    "filter": [{"prefix": "", "and": []}],
+                }],
+                "timeouts": null,
+            })),
+        );
+        create.write_only = vec![];
+        let shape = |nesting, blocks: &[(&str, BlockShape)]| BlockShape {
+            nesting,
+            blocks: (blocks.iter())
+                .map(|(k, b)| (k.to_string(), b.clone()))
+                .collect(),
+        };
+        create.blocks = [
+            ("inline_policy", shape(3, &[])),
+            ("timeouts", shape(1, &[])),
+            (
+                "rule",
+                shape(
+                    2,
+                    &[
+                        ("expiration", shape(2, &[])),
+                        ("filter", shape(2, &[("and", shape(2, &[]))])),
+                        ("transition", shape(3, &[])),
+                    ],
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, b)| (k.to_string(), b))
+        .collect();
+        assert_eq!(
+            lines(&create),
+            r#"      + id = (known after apply)
+
+      + inline_policy (known after apply)
+
+      + rule {
+          + id     = "expire"
+          + status = "Enabled"
+
+          + expiration {
+              + days                         = 30
+              + expired_object_delete_marker = false
+            }
+
+          + filter {
+            }
+        }"#
         );
     }
 

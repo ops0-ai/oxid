@@ -93,22 +93,31 @@ resource "null_resource" "c" {{}}
 }
 
 #[test]
-fn module_blocks_are_refused() {
+fn module_blocks_run() {
     let dir = project(&format!(
         r#"{NULL_ONLY}
 module "vpc" {{ source = "./vpc" }}
 resource "null_resource" "a" {{}}
 "#
     ));
-    for args in [&["validate"][..], &["plan"], &["init"]] {
-        let o = oxid(dir.path(), args);
-        assert!(!o.status.success(), "{args:?} should fail:\n{}", text(&o));
-        assert!(
-            text(&o).contains("modules are not supported yet"),
-            "{args:?}: {}",
-            text(&o)
-        );
-    }
+    std::fs::create_dir(dir.path().join("vpc")).unwrap();
+    std::fs::write(
+        dir.path().join("vpc/main.tf"),
+        "resource \"null_resource\" \"b\" {}\n",
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["validate"]));
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        out.contains("# module.vpc.null_resource.b will be created"),
+        "{out}"
+    );
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["module.vpc.null_resource.b", "null_resource.a"]
+    );
 }
 
 #[test]

@@ -884,17 +884,7 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
 
     // Modules first: they add provider requirements (design 0002, 4.7).
     if loader::detect_mode(config_path) == loader::ConfigMode::Hcl {
-        if let Err(e) = config::module_install::install(config_path, upgrade).await {
-            // While configurations with modules are refused (until T10's switch is gone), that
-            // refusal comes first; the install error is still shown.
-            if !executor::test_fault("allow-modules", "load") {
-                if let Err(refused) = loader::load_workspace(config_path) {
-                    eprintln!("{} installing modules: {e:#}", "warning:".yellow());
-                    return Err(refused);
-                }
-            }
-            return Err(e);
-        }
+        config::module_install::install(config_path, upgrade).await?;
     }
 
     // Load config and download providers if config exists
@@ -939,7 +929,7 @@ async fn cmd_init(cli: &Cli, upgrade: bool) -> Result<()> {
                             downloaded += 1;
                         }
                         Err(e) => {
-                            println!("  {} {} — {}", "✗".red().bold(), source.bold(), e);
+                            println!("  {} {} — {:#}", "✗".red().bold(), source.bold(), e);
                             failed.push(source.clone());
                         }
                     }
@@ -5658,13 +5648,19 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
 
     let workspace = loader::load_workspace(config_path)?;
 
+    // Providers, resources, data sources and module calls of the whole tree; the root's variables
+    // and outputs.
+    let tree = executor::engine::config_tree(&workspace);
+    let total = |n: fn(&config::types::WorkspaceConfig) -> usize| -> usize {
+        tree.iter().map(|(_, ws)| n(ws)).sum()
+    };
     println!(
-        "  {} {} provider(s), {} resource(s), {} data source(s), {} module(s), {} variable(s), {} output(s)",
+        "  {} {} provider(s), {} resource(s), {} data source(s), {} module call(s), {} variable(s), {} output(s)",
         "→".blue(),
-        workspace.providers.len(),
-        workspace.resources.len(),
-        workspace.data_sources.len(),
-        workspace.modules.len(),
+        total(|ws| ws.providers.len()),
+        total(|ws| ws.resources.len()),
+        total(|ws| ws.data_sources.len()),
+        total(|ws| ws.modules.len()),
         workspace.variables.len(),
         workspace.outputs.len(),
     );
@@ -5696,11 +5692,14 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
         .collect();
 
     for resource in &workspace.resources {
-        // Data sources, instances and modules are checked when the graph is built.
-        let managed = resource
-            .depends_on
-            .iter()
-            .filter(|d| !d.starts_with("module.") && !d.starts_with("data.") && !d.contains('['));
+        // Data sources, instances, modules, variables and locals are checked when the graph is
+        // built.
+        let managed = resource.depends_on.iter().filter(|d| {
+            !["module.", "data.", "var.", "local."]
+                .iter()
+                .any(|p| d.starts_with(p))
+                && !d.contains('[')
+        });
         for dep in managed {
             if !all_addresses.contains(dep) {
                 tracing::warn!(

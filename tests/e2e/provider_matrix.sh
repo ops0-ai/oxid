@@ -3,8 +3,9 @@
 # for one minimal config per provider, then a PASS/FAIL table.
 #
 # Usage: tests/e2e/provider_matrix.sh [case...]
-#   default cases: random noblock indexed null time tls local external archive shell docker
-#                  aws localstack gcp
+#   default cases: random noblock indexed null time tls local external archive shell modules
+#                  docker aws localstack gcp
+#   (modules: tests/e2e/08-modules, nested local modules)
 # Env:
 #   OXID_BIN          oxid binary (default: <repo>/target/release/oxid)
 #   E2E_AWS=1         real AWS: free-tier aws_ssm_parameter in us-east-1
@@ -26,7 +27,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
 CACHE=${E2E_PROVIDER_CACHE:-$HOME/.cache/oxid-e2e/providers}
 GCP_PROJECT=${GCP_PROJECT:-ops0-470113}
-CASES=${*:-random noblock indexed null time tls local external archive shell docker aws localstack gcp}
+CASES=${*:-random noblock indexed null time tls local external archive shell modules docker aws localstack gcp}
 ROOT=$(mktemp -d -t oxid-matrix)
 RUN_ID=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)
 export NO_COLOR=1
@@ -401,6 +402,7 @@ run_case() {
   case $c in
     local|archive) "cfg_$c" "$dir" ;;
     localstack) cfg_localstack "$port" ;;
+    modules) cp -R "$REPO/tests/e2e/08-modules/modules" "$dir/"; cat "$REPO/tests/e2e/08-modules/main.tf" ;;
     *) "cfg_$c" ;;
   esac > "$dir/main.tf"
 

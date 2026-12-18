@@ -2942,6 +2942,8 @@ async fn upgraded_states_are_saved_only_when_safe() {
         sensitive_attrs: vec![],
         new_sensitive: vec![],
         schema_sensitive: vec![],
+        blocks: Default::default(),
+        write_only: vec![],
         missing_marks: vec![],
         resave_marks: vec![],
         prior_version: Some(1),
