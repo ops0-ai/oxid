@@ -19,6 +19,8 @@ REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 CLOUD=${1:?usage: run.sh <aws|gcp> <up|inventory|down>}
 STEP=${2:?usage: run.sh <aws|gcp> <up|inventory|down>}
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
+# Absolute: each step runs from its own work directory.
+OXID_BIN=$(cd "$(dirname "$OXID_BIN")" && pwd)/$(basename "$OXID_BIN")
 GCP_PROJECT=${GCP_PROJECT:-ops0-470113}
 case $CLOUD in aws|gcp) ;; *) echo "cloud must be aws or gcp" >&2; exit 2 ;; esac
 if [ -z "${RUN_ID:-}" ]; then

@@ -29,6 +29,8 @@ set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 CASES_DIR="$REPO/tests/fixtures/modules/compat"
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
+# Absolute: each step runs from its own work directory.
+OXID_BIN=$(cd "$(dirname "$OXID_BIN")" && pwd)/$(basename "$OXID_BIN")
 TOFU_BIN=${TOFU_BIN:-tofu}
 CACHE=${E2E_PROVIDER_CACHE:-$HOME/.cache/oxid-e2e/providers}
 export TF_PLUGIN_CACHE_DIR=${TOFU_PLUGIN_CACHE:-$HOME/.cache/oxid-e2e/tofu-plugins}
