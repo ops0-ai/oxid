@@ -1028,6 +1028,42 @@ fn count_to_for_each_replaces_unless_moved() {
     assert!(plan.contains("No changes"), "{plan}");
 }
 
+/// A row stored as `x[1]` whose first history entry is an import (oxid before 0.5 imported
+/// numeric `for_each` keys unquoted) is not deleted when `x["1"]` is configured: plan refuses,
+/// naming a moved block; a targeted plan may delete it on purpose.
+#[test]
+fn imported_numeric_keys_are_not_deleted_for_their_quoted_address() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ count = 2 }}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resource_history SET action = 'import' WHERE address = 'null_resource.x[1]'",
+        [],
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!("{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ for_each = toset([\"1\"]) }}\n"),
+    )
+    .unwrap();
+    let plan = oxid(dir.path(), &["plan"]);
+    let t = text(&plan);
+    assert!(!plan.status.success(), "{t}");
+    assert!(
+        t.contains("null_resource.x[1] was imported and null_resource.x[\"1\"] is configured"),
+        "{t}"
+    );
+    // Named by -target, it is deleted (the count row x[0] is not imported: no refusal).
+    let plan = ok(oxid(dir.path(), &["plan", "-target=null_resource.x[1]"]));
+    assert!(
+        plan.contains("# null_resource.x[1] will be destroyed"),
+        "{plan}"
+    );
+}
+
 /// A removed resource holding the id of one that is replaced is destroyed before that
 /// replacement (a subnet before its VPC is replaced), and the plan shows what is destroyed.
 #[test]

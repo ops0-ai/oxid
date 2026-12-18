@@ -5207,6 +5207,11 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
             match read {
                 Ok((stored_state, Some(cloud_state), marks)) => {
                     // Compare stored state vs cloud state — read-only, don't update DB
+                    // Dynamic values by their values (rows of earlier versions hold them
+                    // plain), as `state show` shows them.
+                    let (mut stored_state, mut cloud_state) = (stored_state, cloud_state);
+                    crate::cty::json::strip_wrappers(&mut stored_state);
+                    crate::cty::json::strip_wrappers(&mut cloud_state);
                     let mut changed_attrs = diff_attributes(&stored_state, &cloud_state);
                     // Sensitive values are shown masked, as in `state show`.
                     let marks = &marks;

@@ -83,10 +83,10 @@ fn typed(v: &Value) -> Option<crate::cty::Value> {
     crate::cty::json::from_oxid_json(v, &crate::cty::Type::Dynamic).ok()
 }
 
-/// Whether two dynamic values are equal, type included (cty's `Equals`): a value stored
-/// plain by an earlier version equals one with its type only if the types agree.
+/// Whether two dynamic values are equal, type included (cty's `RawEquals`); one stored plain
+/// by an earlier version (its type unknown) equals the same value with any type.
 fn same(a: &Value, b: &Value) -> bool {
-    a == b || matches!((typed(a), typed(b)), (Some(x), Some(y)) if x == y)
+    a == b || crate::cty::json::same_json(a, b)
 }
 
 /// An unknown of `input`'s type (`cty.UnknownVal(input.Type())`).

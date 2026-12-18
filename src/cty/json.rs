@@ -850,6 +850,28 @@ pub fn strip_wrappers(j: &mut Json) {
     }
 }
 
+/// Whether two values of oxid's JSON are the same, as cty's `RawEquals` without marks: a value
+/// written with its type (see [`TYPED_KEY`]) differs from one written with another type, and
+/// equals the same value written plain, as a row an earlier version saved holds it.
+pub fn same_json(a: &Json, b: &Json) -> bool {
+    match (wrapped_json(a), wrapped_json(b)) {
+        (Some((ta, va)), Some((tb, vb))) => ta == tb && same_json(va, vb),
+        (Some((_, va)), None) => same_json(va, b),
+        (None, Some((_, vb))) => same_json(a, vb),
+        (None, None) => match (a, b) {
+            (Json::Array(x), Json::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y))
+            }
+            (Json::Object(x), Json::Object(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+            }
+            _ => a == b,
+        },
+    }
+}
+
 /// Whether `j` is a value written with its type (see [`TYPED_KEY`]): a dynamic value, whose
 /// objects and maps OpenTofu shows as objects.
 pub fn is_wrapped(j: &Json) -> bool {

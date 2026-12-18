@@ -495,6 +495,7 @@ impl ResourceEngine {
             .partition(|r| forget.contains(&r.address));
         if !destroy {
             refuse_collapsed_rows(backend, workspace_id, workspace, &orphans, targets).await?;
+            refuse_imported_numeric_keys(backend, workspace_id, &graph, &orphans, targets).await?;
         }
         check_orphans_prevent_destroy(workspace, &orphans)?;
         let orphan_graph = orphan_graph(&orphans, &provider_map);
@@ -3569,6 +3570,49 @@ fn warn_possible_moves(changes: &[PlannedChange]) {
             );
         }
     }
+}
+
+/// Refuses deleting a row stored as `x[N]` when `x["N"]` is configured and the row was imported
+/// (its first history entry is an import), unless `-target` names it: oxid before 0.5 imported
+/// numeric `for_each` keys unquoted, so it may be that very object, which OpenTofu would not
+/// delete. A row oxid created with `count` is deleted, as OpenTofu deletes it.
+async fn refuse_imported_numeric_keys(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    graph: &resource_graph::ResourceGraph,
+    orphans: &[&crate::state::models::ResourceState],
+    targets: &[String],
+) -> Result<()> {
+    use crate::config::address::{Address, Key};
+    let configured: HashSet<&str> = graph.node_weights().map(|n| n.address()).collect();
+    for row in orphans {
+        let Ok(mut a) = Address::parse(&row.address) else {
+            continue;
+        };
+        let Some(Key::Int(n)) = a.key else {
+            continue;
+        };
+        a.key = Some(Key::Str(n.to_string()));
+        let keyed = a.to_string();
+        if !configured.contains(keyed.as_str())
+            || targets.iter().any(|t| target_selects(t, &row.address))
+        {
+            continue;
+        }
+        let history = backend
+            .get_resource_history(workspace_id, &row.address, usize::MAX >> 1)
+            .await?;
+        let first = history
+            .iter()
+            .min_by(|a, b| a.captured_at.cmp(&b.captured_at));
+        if first.is_some_and(|h| h.action == "import") {
+            anyhow::bail!(
+                "{old} was imported and {keyed} is configured: oxid before 0.5 imported numeric for_each keys unquoted, so it may be the same object, and it is not deleted. Add a moved block (from = {old}, to = {keyed}) or run `oxid state mv '{old}' '{keyed}'` to keep it, or delete it on purpose with a targeted apply (`-target={old}`).",
+                old = row.address
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Refuses deleting a root row that may be one an earlier oxid collapsed (design 0002, 7):
@@ -7003,6 +7047,19 @@ pub fn apply_ignore_changes(
     let mut out = serde_json::Value::Object(out);
     for path in ignore.iter().filter(|i| i.contains(['.', '['])) {
         let steps = ignore_path_steps(path);
+        // A path into a dynamic value (written with its type): replaced as a typed value, so
+        // the value's type follows the part it takes from the prior one.
+        if let Some(cfg) = out
+            .get_mut(&steps[0])
+            .filter(|v| crate::cty::json::is_wrapped(v))
+        {
+            if let Some(kept) =
+                (prior_obj.get(&steps[0])).and_then(|p| ignore_in_dynamic(cfg, p, &steps[1..]))
+            {
+                *cfg = kept;
+            }
+            continue;
+        }
         if let Some(p) = json_at(prior, &steps).cloned() {
             if let Some(slot) = json_at_mut(&mut out, &steps) {
                 *slot = p;
@@ -7010,6 +7067,85 @@ pub fn apply_ignore_changes(
         }
     }
     out
+}
+
+/// `config`, a dynamic value written with its type, with the part at `steps` taken from
+/// `prior`'s, written again with the type that gives; `None` when either lacks the part.
+fn ignore_in_dynamic(
+    config: &serde_json::Value,
+    prior: &serde_json::Value,
+    steps: &[String],
+) -> Option<serde_json::Value> {
+    use crate::cty::Type;
+    let read = |v| crate::cty::json::from_oxid_json(v, &Type::Dynamic).ok();
+    let (config, prior) = (read(config)?, read(prior)?);
+    let part = value_at(&prior, steps)?;
+    value_at(&config, steps)?;
+    let kept = replace_at(&config, steps, part)?;
+    Some(
+        crate::cty::json::to_oxid_json(&kept, &Type::Dynamic)
+            .ok()?
+            .0,
+    )
+}
+
+/// An index step (`[0]`, `["k"]`) as a number or key, or an attribute name.
+fn path_key(step: &str) -> Result<usize, String> {
+    match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(i) => i
+            .parse::<usize>()
+            .map_err(|_| serde_json::from_str::<String>(i).unwrap_or_default()),
+        None => Err(step.to_string()),
+    }
+}
+
+/// The part of `v` at `steps` (an object's attribute or a map's key, a list's or tuple's
+/// element).
+fn value_at(v: &Value, steps: &[String]) -> Option<Value> {
+    let Some((step, rest)) = steps.split_first() else {
+        return Some(v.clone());
+    };
+    let child = match (v.unmarked(), path_key(step)) {
+        (Value::Object(m) | Value::Map(_, m), Err(k)) => m.get(&k)?.clone(),
+        (Value::List(_, items) | Value::Tuple(items), Ok(i)) => items.get(i)?.clone(),
+        _ => return None,
+    };
+    value_at(&child, rest)
+}
+
+/// `v` with the part at `steps` replaced by `part`; a list or map whose elements no longer
+/// share a type becomes a tuple or object, as cty would unify them.
+fn replace_at(v: &Value, steps: &[String], part: Value) -> Option<Value> {
+    let Some((step, rest)) = steps.split_first() else {
+        return Some(part);
+    };
+    Some(match (v.unmarked(), path_key(step)) {
+        (Value::Object(m), Err(k)) => {
+            let mut m = (**m).clone();
+            let new = replace_at(m.get(&k)?, rest, part)?;
+            m.insert(k, new);
+            Value::object(m)
+        }
+        (Value::Map(e, m), Err(k)) => {
+            let mut m = (**m).clone();
+            let new = replace_at(m.get(&k)?, rest, part)?;
+            m.insert(k, new);
+            Value::map((*e).clone(), m.clone()).unwrap_or_else(|_| Value::object(m))
+        }
+        (Value::List(e, items), Ok(i)) => {
+            let mut items = items.to_vec();
+            let new = replace_at(items.get(i)?, rest, part)?;
+            items[i] = new;
+            Value::list((*e).clone(), items.clone()).unwrap_or_else(|_| Value::tuple(items))
+        }
+        (Value::Tuple(items), Ok(i)) => {
+            let mut items = items.to_vec();
+            let new = replace_at(items.get(i)?, rest, part)?;
+            items[i] = new;
+            Value::tuple(items)
+        }
+        _ => return None,
+    })
 }
 
 /// The configuration sent to the provider when the object exists: the parts
@@ -7054,12 +7190,6 @@ fn json_at_mut<'v>(
 ) -> Option<&'v mut serde_json::Value> {
     let mut at = v;
     for step in path {
-        // shortcut: the part replaced inside a dynamic value keeps the type the value was
-        // written with; a prior part of another type then fails to encode for the provider
-        // (an error, not a wrong value). Re-type the value if that is ever needed.
-        if crate::cty::json::is_wrapped(at) {
-            at = &mut at[crate::cty::json::TYPED_KEY][1];
-        }
         at = match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             Some(i) => match i.parse::<usize>() {
                 Ok(n) => at.get_mut(n)?,
@@ -7522,18 +7652,19 @@ pub fn replace_paths(
     if requires_replace.is_empty() {
         return Vec::new();
     }
-    // A dynamic value written with its type equals the same value a row from an earlier
-    // version holds plain.
-    let (prior, planned) = (&shown_values(prior), &shown_values(planned));
     fn at<'v>(
         v: &'v serde_json::Value,
         steps: &[serde_json::Value],
     ) -> Option<&'v serde_json::Value> {
-        steps.iter().try_fold(v, |v, s| match s {
-            // Anything inside an unknown is unknown.
-            _ if super::unknown::is_unknown(v) => Some(v),
-            serde_json::Value::String(k) => v.get(k.as_str()),
-            n => n.as_u64().and_then(|i| v.get(i as usize)),
+        steps.iter().try_fold(v, |v, s| {
+            // A dynamic value (written with its type) is looked into as its value.
+            let v = crate::cty::json::wrapped_json(v).map_or(v, |(_, inner)| inner);
+            match s {
+                // Anything inside an unknown is unknown.
+                _ if super::unknown::is_unknown(v) => Some(v),
+                serde_json::Value::String(k) => v.get(k.as_str()),
+                n => n.as_u64().and_then(|i| v.get(i as usize)),
+            }
         })
     }
     requires_replace
@@ -7548,9 +7679,12 @@ pub fn replace_paths(
                 // Inside a null block or a missing element on both sides; an unknown attribute
                 // name is kept, to be safe.
                 (None, None) => prior.get(top).is_none() && planned.get(top).is_none(),
+                // A value written with its type equals it written plain (an earlier
+                // version's row), not written with another type.
                 (old, new) => {
                     let new = new.unwrap_or(&serde_json::Value::Null);
-                    contains_unknown(new) || old.unwrap_or(&serde_json::Value::Null) != new
+                    let old = old.unwrap_or(&serde_json::Value::Null);
+                    contains_unknown(new) || !same_values(old, new)
                 }
             }
         })
@@ -7558,19 +7692,12 @@ pub fn replace_paths(
         .collect()
 }
 
-/// `state` with each dynamic value written with its type (see `cty::json::TYPED_KEY`) as its
-/// plain value.
-fn shown_values(state: &serde_json::Value) -> serde_json::Value {
-    let mut state = state.clone();
-    crate::cty::json::strip_wrappers(&mut state);
-    state
-}
-
 /// Whether two states hold the same values: a dynamic value written with its type is the same
 /// as that value written plain, as a row saved by an earlier version holds it, so such a row
 /// plans no change (with `-refresh=false`, where the prior state is the row as stored).
+/// Values written with different types differ (`tolist` to `toset`), as in OpenTofu.
 pub fn same_values(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    a == b || shown_values(a) == shown_values(b)
+    a == b || crate::cty::json::same_json(a, b)
 }
 
 /// Determine what action to take based on prior and planned state.

@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::cty::json::wrapped_json;
 pub use crate::cty::json::UNKNOWN_SENTINEL;
 
 /// A fresh unknown value.
@@ -32,6 +33,21 @@ pub fn contains_unknown(v: &Value) -> bool {
 /// `approved` matches anything, and so does a list or set holding one (a set's unknown
 /// elements can merge, changing its length).
 pub fn known_values_match(approved: &Value, now: &Value) -> bool {
+    // Dynamic values (written with their type) by their values; the types must agree where
+    // the approved one is wholly known (an unknown part may be of no type yet).
+    let (wa, wn) = (wrapped_json(approved), wrapped_json(now));
+    if wa.is_some() || wn.is_some() {
+        let (approved, now) = (
+            wa.as_ref().map_or(approved, |w| w.1),
+            wn.as_ref().map_or(now, |w| w.1),
+        );
+        if let (Some((ta, _)), Some((tn, _))) = (&wa, &wn) {
+            if !ta.has_dynamic() && ta != tn {
+                return false;
+            }
+        }
+        return known_values_match(approved, now);
+    }
     match (approved, now) {
         _ if is_unknown(approved) => true,
         (Value::Array(_), _) if contains_unknown(approved) => true,
@@ -182,6 +198,8 @@ pub fn unknown_paths(v: &Value) -> Vec<String> {
                     walk(item, format!("{}[{}]", path, i), out);
                 }
             }
+            // A dynamic value (written with its type) by its value's paths.
+            v if wrapped_json(v).is_some() => walk(wrapped_json(v).map_or(v, |w| w.1), path, out),
             Value::Object(map) => {
                 for (k, item) in map {
                     let p = if path.is_empty() {

@@ -1245,10 +1245,18 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   guessed again; now every value in a dynamic position whose type is not dynamic is written
   with its type (`{TYPED_KEY: [type, value]}`; still decided by the type, so a value is written
   alike known or not). Rows, plans and journals so keep the types; the plan display, plan JSON
-  and `state show` strip the wrapper; `same_values` takes a row an earlier version stored plain
-  as equal, so such rows plan no change. `json_at`/`json_at_mut` look through the wrapper, so
-  `replace_triggered_by` attributes and `ignore_changes` paths inside a dynamic value
-  (`body.properties`) work; a trigger compares with `same_values`.
+  and `state show` strip the wrapper (`drift` too, before comparing). Equality
+  (`cty::json::same_json`, behind `same_values`, `replace_paths`, `replace_triggered_by` and
+  `terraform_data`'s plan) is cty's `RawEquals`: values written with different types differ
+  (`tolist` to `toset` updates, or replaces through `triggers_replace`, as `tofu plan` shows),
+  and a value a row of an earlier version holds plain equals it with any type, so such rows
+  plan no change (rather than an update, or a replacement through `replace_triggered_by`).
+  The approved-plan check (`known_values_match`) compares inside dynamic values (with their
+  types where the approved one is wholly typed), and `unknown_paths` names their parts.
+  `replace_triggered_by` attributes look into dynamic values (`json_at`); an `ignore_changes`
+  path inside one (`body.properties.a`) replaces that part as a typed value and writes the
+  value again with the type that gives (`ignore_in_dynamic`), so a prior part with more or
+  fewer attributes, or a longer list, is kept as stored, as OpenTofu keeps it.
 - **`terraform_data`** follows `resource_data.go`: `output` of a new or replaced object is an
   unknown of `input`'s type (`input` itself when null), of an updated one an unknown of
   `input`'s type (also when null); `input` and `triggers_replace` compare with their types
@@ -1271,16 +1279,23 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   not tell from `count` indexes) is gone. As OpenTofu, `x[0]` is deleted
   (`# (because resource does not use count)`) and `x["0"]` created, byte for byte as `tofu plan`;
   a `moved` block keeps the object. Plan warns of the possible move (`warn_possible_moves` also
-  pairs `x[N]` with `x["N"]`), naming `oxid state mv`; the old rows take that path.
+  pairs `x[N]` with `x["N"]`), naming `oxid state mv`. A row `x[N]` whose first history entry
+  is an import, with `x["N"]` configured, is not deleted: plan refuses
+  (`refuse_imported_numeric_keys`, as `refuse_collapsed_rows` does), naming a `moved` block,
+  `state mv` and a targeted apply; such a row may be an old import of that very instance.
 - **Apply** prints `Apply complete! Resources: 0 added, 0 changed, 0 destroyed.` also when
   nothing changed, and lists outputs by name, as OpenTofu.
 - **Deliberate differences.** A mark inside a dynamic value marks the whole attribute (in the
   plan, plan JSON and export's `sensitive_attributes`; more, never less, as for maps since T7).
   Apply's `Outputs:` show values untyped (`[` where OpenTofu writes `tolist([`), and output
-  types are still not stored (`state export` warns; 0003 7.3). A type-only change of a
-  dynamic attribute named by `replace_triggered_by` does not trigger (`same_values`). Rows an
-  earlier version stored plain keep their guessed type until they change (`terraform_data`
-  is unreleased, so only providers' dynamic attributes have such rows).
+  types are still not stored (`state export` warns; 0003 7.3). Rows an earlier version stored
+  plain keep their guessed type until they change (`terraform_data` is unreleased, so only
+  providers' dynamic attributes have such rows), and compare equal to any type meanwhile.
+  Marks saved inside a dynamic value (`kept_parts`) do not resolve through the wrapper, so
+  they mark the whole attribute (more, never less). Dynamic attributes of nested attributes
+  (`nested_type`) are decoded from JSON, so `tolist`/`toset`/`tomap` there still read as
+  tuples and objects (azapi has none). The wrapper shows in `state history --json` and
+  `oxid query`, which show what is stored.
 - **Left for T10.** Write-only attributes (`write_only` in the schema, azapi's
   `sensitive_body`) are not recognized: oxid shows nothing where OpenTofu shows `(write-only
   attribute)`, and has not been checked to keep them out of plans and state.

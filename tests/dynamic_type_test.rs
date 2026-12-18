@@ -346,6 +346,84 @@ fn test_ignore_changes_paths_inside_dynamic_values() {
     assert_eq!(other, config);
 }
 
+/// The part an `ignore_changes` path keeps gives the dynamic value its type: more or fewer
+/// attributes, a longer list (the cold review's cases; OpenTofu keeps the prior part as is).
+#[test]
+fn test_ignore_changes_retypes_dynamic_values() {
+    use oxid::executor::engine::apply_ignore_changes;
+    let wrapped = |v: &Value| json::to_oxid_json(v, &Type::Dynamic).unwrap().0;
+    let read = |j: &serde_json::Value| json::from_oxid_json(j, &Type::Dynamic).unwrap();
+    let ignore = ["input.a".to_string()];
+    let with = |a: Value| obj(&[("a", a), ("b", s("d"))]);
+    let cases = [
+        (obj(&[("k", s("v"))]), obj(&[("k", s("v")), ("j", s("w"))])),
+        (obj(&[("k", s("v")), ("j", s("w"))]), obj(&[("k", s("v"))])),
+        (
+            list(Type::String, vec![s("a")]),
+            list(Type::String, vec![s("a"), s("b")]),
+        ),
+    ];
+    for (config_a, prior_a) in cases {
+        let config = serde_json::json!({"input": wrapped(&with(config_a))});
+        let prior = serde_json::json!({"input": wrapped(&with(prior_a.clone()))});
+        let kept = apply_ignore_changes(&config, &prior, &ignore);
+        assert_eq!(read(&kept["input"]), with(prior_a));
+    }
+    // A row an earlier version stored plain: its part, by its JSON's type.
+    let config = serde_json::json!({"input": wrapped(&with(s("new")))});
+    let prior = serde_json::json!({"input": {"a": "old", "b": "d"}});
+    let kept = apply_ignore_changes(&config, &prior, &ignore);
+    assert_eq!(read(&kept["input"]), with(s("old")));
+}
+
+/// Values written with their types compare with them (cty's `RawEquals`), one stored plain by
+/// an earlier version by its value; the approved-plan check looks into dynamic values.
+#[test]
+fn test_dynamic_values_compare_with_their_types() {
+    use oxid::executor::engine::same_values;
+    use oxid::executor::unknown::known_values_match;
+    let wrapped = |v: &Value| json::to_oxid_json(v, &Type::Dynamic).unwrap().0;
+    let l = wrapped(&list(Type::String, vec![s("a")]));
+    let st = wrapped(&Value::set(Type::String, vec![s("a")]).unwrap());
+    assert!(!same_values(&l, &st));
+    assert!(
+        same_values(&l, &serde_json::json!(["a"])),
+        "a row stored plain"
+    );
+    assert!(same_values(
+        &wrapped(&Value::null(Type::String)),
+        &serde_json::Value::Null
+    ));
+    // `terraform_data`: a row stored plain plans no change; a change of type replaces.
+    let row = serde_json::json!({"id": "i", "input": ["a"], "output": ["a"],
+        "triggers_replace": ["t"]});
+    let mut config = row.clone();
+    config["input"] = l.clone();
+    config["triggers_replace"] = wrapped(&list(Type::String, vec![s("t")]));
+    let p = builtin_provider::plan("terraform_data", Some(&row), Some(&config)).unwrap();
+    assert!(p.requires_replace.is_empty());
+    assert_eq!(p.planned_state.unwrap()["output"], row["output"]);
+    let mut stored = config.clone();
+    stored["output"] = l.clone();
+    let mut retyped = stored.clone();
+    retyped["triggers_replace"] = wrapped(&Value::set(Type::String, vec![s("t")]).unwrap());
+    let p = builtin_provider::plan("terraform_data", Some(&stored), Some(&retyped)).unwrap();
+    assert_eq!(p.requires_replace, ["triggers_replace"]);
+    let paths = oxid::executor::engine::replace_paths(
+        Some(&stored),
+        p.planned_state.as_ref(),
+        &p.requires_replace,
+    );
+    assert_eq!(paths, ["triggers_replace"]);
+    // Approved with an unknown part: the known parts must still match.
+    let approved = wrapped(&obj(&[("a", Value::unknown(Type::String)), ("b", s("x"))]));
+    let same = wrapped(&obj(&[("a", s("1")), ("b", s("x"))]));
+    let changed = wrapped(&obj(&[("a", s("1")), ("b", s("y"))]));
+    assert!(known_values_match(&approved, &same));
+    assert!(!known_values_match(&approved, &changed));
+    assert!(!known_values_match(&l, &st));
+}
+
 // ─── end to end, with OpenTofu ─────────────────────────────────────────────────
 
 fn text(o: &Output) -> String {
