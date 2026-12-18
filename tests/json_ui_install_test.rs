@@ -508,6 +508,32 @@ fn test_project_plugin_dir_needs_opting_in() {
     );
     assert!(out.contains("-plugin-dir=terraform.d/plugins"), "{out}");
     assert!(!d.join(".oxid/providers/example.com").exists(), "{out}");
+    // Without a provider_installation block: the user-level directory (HOME is the test
+    // directory) is searched, the project's is not.
+    let fake = d.join(format!(
+        ".terraform.d/plugins/example.com/acme/fake/2.0.0/{}",
+        platform()
+    ));
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("terraform-provider-fake_v2.0.0"), "#!/bin/sh\n").unwrap();
+    let only_fake = "terraform {\n  required_providers {\n    fake = { source = \"example.com/acme/fake\" }\n  }\n}\n";
+    std::fs::write(d.join("main.tf"), only_fake).unwrap();
+    let out = ok(oxid(d, &["init"], &[]));
+    assert_eq!(
+        out.matches("terraform.d/plugins is ignored").count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(
+        lock(d).providers["example.com/acme/fake"].version,
+        "2.0.0",
+        "{out}"
+    );
+    std::fs::remove_dir_all(d.join(".terraform.d")).unwrap();
+    std::fs::remove_dir_all(d.join(".oxid/providers")).unwrap();
+    std::fs::remove_file(d.join(".terraform.lock.hcl")).unwrap();
+    std::fs::write(d.join("main.tf"), FAKE).unwrap();
+
     // Named: installed from it, with no warning.
     let out = ok(oxid(d, &["init", "-plugin-dir=terraform.d/plugins"], &[]));
     assert!(!out.contains("is ignored"), "{out}");

@@ -229,17 +229,17 @@ impl Installation {
         (out, problems)
     }
 
-    /// Whether a method installs from `dir` (a mirror naming it).
+    /// Whether providers come from `dir`: a mirror or a `dev_overrides` entry naming it.
     pub fn uses_dir(&self, dir: &Path) -> bool {
         let Ok(dir) = std::fs::canonicalize(dir) else {
             return false;
         };
-        self.methods().iter().any(|m| match &m.location {
-            Location::Mirror(mirror) => {
-                std::fs::canonicalize(&mirror.path).ok() == Some(dir.clone())
-            }
-            _ => false,
-        })
+        let same = |p: &Path| std::fs::canonicalize(p).ok().as_deref() == Some(dir.as_path());
+        self.dev_overrides.iter().any(|(_, d)| same(d))
+            || self.methods().iter().any(|m| match &m.location {
+                Location::Mirror(mirror) => same(&mirror.path),
+                _ => false,
+            })
     }
 
     /// The installation methods, in order. Implicitly (as OpenTofu without a
