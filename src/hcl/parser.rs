@@ -521,6 +521,7 @@ fn parse_lifecycle_block(block: &hcl::Block) -> Result<LifecycleConfig> {
                         lc.create_before_destroy = literal_bool(&attr.expr, key)?
                     }
                     "prevent_destroy" => lc.prevent_destroy = literal_bool(&attr.expr, key)?,
+                    "destroy" => lc.skip_destroy = !literal_bool(&attr.expr, key)?,
                     "ignore_changes" => lc.ignore_changes = parse_ignore_changes(&attr.expr)?,
                     "replace_triggered_by" => {
                         lc.replace_triggered_by = parse_replace_triggered_by(&attr.expr)?

@@ -212,13 +212,18 @@ CREATE INDEX IF NOT EXISTS idx_pending_ops_address ON pending_ops(workspace_id, 
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS holder TEXT
 ";
 
-/// Migration 8 (see `migration::V8_SQL`); `postgres::v8_views` then adds the new columns to
+/// Migration 8 (see `migration::V8_SQL`); `postgres::refresh_views` then adds the new columns to
 /// the query views, if they exist.
 pub const PG_V8_SQL: &str = "
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS agent_id TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS error_code TEXT;
 ALTER TABLE resource_history ADD COLUMN IF NOT EXISTS stored_masked INTEGER
 ";
+
+/// Migration 9 (see `migration::V9_SQL`); `postgres::refresh_views` then adds the column to the
+/// query view, if it exists.
+pub const PG_V9_SQL: &str =
+    "ALTER TABLE resources ADD COLUMN IF NOT EXISTS skip_destroy BOOLEAN NOT NULL DEFAULT FALSE";
 
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
@@ -231,4 +236,5 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (6, &[]), // postgres::v6_marks
     (7, &[PG_V7_SQL]),
     (8, &[PG_V8_SQL]),
+    (9, &[PG_V9_SQL]),
 ];

@@ -169,6 +169,15 @@ pub struct PlannedChange {
     /// propagated from a dependent): shown as `+/-`, JSON actions `["create", "delete"]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub create_before_destroy: bool,
+    /// A replacement that forgets the old object instead of destroying it (`lifecycle { destroy
+    /// = false }`, OpenTofu 1.12's `ForgetThenCreate`): shown as `./+`, JSON actions
+    /// `["forget", "create"]`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forget_prior: bool,
+    /// The `lifecycle { destroy = false }` an unchanged stored row is saved with, when it differs
+    /// from the row's (as OpenTofu updates `skip_destroy` in state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_skip_destroy: Option<bool>,
     /// Why it is deleted, replaced or read during apply: OpenTofu's `action_reason` in plan
     /// JSON (`delete_because_no_module`, `replace_by_triggers`, ...), which the plan also
     /// shows under the change's header.
@@ -247,16 +256,18 @@ impl std::fmt::Display for PlanSummary {
         if !self.has_changes() {
             write!(f, "No changes.")
         } else {
-            // A replacement both adds and destroys, as Terraform counts it.
+            // A replacement both adds and destroys, as Terraform counts it; one that forgets
+            // the old object (`destroy = false`) adds and forgets, as OpenTofu 1.12.
+            let forget_prior = self.changes.iter().filter(|c| c.forget_prior).count();
             write!(
                 f,
                 "Plan: {} to add, {} to change, {} to destroy",
                 self.creates + self.replaces,
                 self.updates,
-                self.deletes + self.replaces
+                self.deletes + self.replaces - forget_prior
             )?;
             // As OpenTofu: only when there is something to forget.
-            match self.forgets {
+            match self.forgets + forget_prior {
                 0 => write!(f, "."),
                 n => write!(f, ", {n} to forget."),
             }
@@ -271,8 +282,12 @@ pub struct ApplySummary {
     pub added: usize,
     pub changed: usize,
     pub destroyed: usize,
-    /// Removed from state without being destroyed (`removed` blocks).
+    /// Removed from state without being destroyed (`removed` blocks, `lifecycle { destroy =
+    /// false }`).
     pub forgotten: usize,
+    /// Of `forgotten` by a destroy, those `lifecycle { destroy = false }` kept: OpenTofu 1.12
+    /// fails such a destroy (`-suppress-forget-errors` lets it pass).
+    pub forgotten_by_lifecycle: usize,
     pub failed: usize,
     pub skipped: usize,
     pub elapsed_secs: u64,
@@ -524,7 +539,7 @@ impl ResourceEngine {
         let to_destroy = match destroy {
             true => destroy_addresses_in(&graph, targets, &managed_addresses(&rows))
                 .into_iter()
-                .filter(|a| !forget.contains(a))
+                .filter(|a| !forget.contains_key(a))
                 .collect(),
             false => Vec::new(),
         };
@@ -570,9 +585,21 @@ impl ResourceEngine {
             .collect();
         check_destroy_prevent_destroy(&graph, &to_destroy_set)?;
         // In state but no longer configured: planned for deletion, by their stored provider.
-        let (forgets, orphans): (Vec<_>, Vec<_>) = orphan_rows(&graph, &rows, targets)
+        let (mut forgets, orphans): (Vec<_>, Vec<_>) = orphan_rows(&graph, &rows, targets)
             .into_iter()
-            .partition(|r| forget.contains(&r.address));
+            .partition(|r| forget.contains_key(&r.address));
+        // A destroy forgets the configured ones too (`lifecycle { destroy = false }`).
+        let forgotten_configured: HashSet<String> = match destroy {
+            true => destroy_addresses_in(&graph, targets, &in_state)
+                .into_iter()
+                .filter(|a| forget.contains_key(a) && forgets.iter().all(|r| &r.address != a))
+                .collect(),
+            false => HashSet::new(),
+        };
+        forgets.extend(
+            rows.iter()
+                .filter(|r| forgotten_configured.contains(&r.address)),
+        );
         if !destroy {
             refuse_collapsed_rows(backend, workspace_id, workspace, &orphans, targets).await?;
             refuse_imported_numeric_keys(backend, workspace_id, &graph, &orphans, targets).await?;
@@ -597,6 +624,7 @@ impl ResourceEngine {
             prior_states,
             refresh,
             destroy,
+            forgotten: forgotten_configured,
             targets: target_indices.clone(),
             data_deps: data_deps(&graph),
             nodes: node_map.clone(),
@@ -679,7 +707,10 @@ impl ResourceEngine {
             let stored = &planner.prior_states[&row.address];
             let mut change = orphan_change(row, stored, stored.state.clone());
             change.action = ResourceAction::Forget;
-            change.action_reason = reason(&row.address);
+            change.action_reason = match forget.get(&row.address) {
+                Some(Some(why)) => Some(why.to_string()),
+                _ => reason(&row.address),
+            };
             change.provider_source = stored_provider_instance(row, &provider_map);
             eprintln!(
                 "\n{} Resource going to be removed from the state: After this plan gets applied, the resource {} will not be managed anymore by oxid. In case you want to manage the resource again, you will have to import it.",
@@ -1121,6 +1152,7 @@ impl ResourceEngine {
                     .collect(),
                 refresh,
                 destroy: false,
+                forgotten: HashSet::new(),
                 targets: Some(wanted.clone()),
                 data_deps: data_deps(graph),
                 nodes: built.nodes.clone(),
@@ -1365,6 +1397,7 @@ impl ResourceEngine {
             new_row.private = object.private.clone();
             new_row.schema_version = object.schema_version;
             new_row.sensitive_attrs = row.sensitive_attrs.clone();
+            new_row.skip_destroy = row.skip_destroy;
             let change = |address, write| {
                 crate::state::models::BatchWrite::Change(crate::state::models::ChangeCommit {
                     workspace_id,
@@ -1820,7 +1853,9 @@ impl ResourceEngine {
                                 // locks every changed one; unchanged ones returned above).
                                 let row =
                                     backend.get_resource(&ws_id, address).await?.filter(|r| {
-                                        record_version.is_some() || r.sensitive_attrs != marks
+                                        record_version.is_some()
+                                            || r.sensitive_attrs != marks
+                                            || r.skip_destroy != lc.skip_destroy
                                     });
                                 if let Some(mut row) = row {
                                     if let Some(version) = record_version {
@@ -1829,6 +1864,7 @@ impl ResourceEngine {
                                         row.schema_version = Some(version);
                                     }
                                     row.sensitive_attrs = marks.clone();
+                                    row.skip_destroy = lc.skip_destroy;
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
                                     let saved = serde_json::from_str(&row.attributes_json)?;
                                     let attrs = history_attributes(&saved, &row.sensitive_attrs)?;
@@ -1865,6 +1901,7 @@ impl ResourceEngine {
                             row.private = private.to_vec();
                             row.schema_version = schema.as_deref().and_then(schema_version_of);
                             row.sensitive_attrs = marks.clone();
+                            row.skip_destroy = lc.skip_destroy;
                             row.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -1890,12 +1927,25 @@ impl ResourceEngine {
                                     &ResourceAction::Replace,
                                     &config.lifecycle,
                                 )?;
-                                // As planned: its old-object node destroys the old one.
-                                let cbd = approved
-                                    .map_or(config.lifecycle.create_before_destroy, |a| {
-                                        a.create_before_destroy
-                                    });
-                                if cbd {
+                                // As planned: `destroy = false` forgets the old object (OpenTofu
+                                // 1.12's ForgetThenCreate), else its old-object node destroys it.
+                                let forget = approved.map_or(lc.skip_destroy, |a| a.forget_prior);
+                                let cbd = !forget
+                                    && approved
+                                        .map_or(config.lifecycle.create_before_destroy, |a| {
+                                            a.create_before_destroy
+                                        });
+                                if forget {
+                                    info!(
+                                        address = %address,
+                                        "Resource requires replacement — forgetting old (lifecycle.destroy = false), creating new"
+                                    );
+                                    let write = match expected_version.take() {
+                                        Some(v) => RowWrite::Delete(v),
+                                        None => RowWrite::Keep,
+                                    };
+                                    writer.commit(address, write, "forget", None, None).await?;
+                                } else if cbd {
                                     info!(
                                         address = %address,
                                         replace_fields = ?plan_result.requires_replace,
@@ -2229,13 +2279,13 @@ impl ResourceEngine {
         // Count only changes that actually succeeded, by their planned action
         let (mut added, mut changed, mut destroyed) = (0, 0, 0);
         for r in results.iter().filter(|r| r.status == NodeStatus::Succeeded) {
-            match plan
-                .changes
-                .iter()
-                .find(|c| c.address == r.address)
-                .map(|c| &c.action)
-            {
+            let change = plan.changes.iter().find(|c| c.address == r.address);
+            match change.map(|c| &c.action) {
                 Some(ResourceAction::Create) => added += 1,
+                Some(ResourceAction::Replace) if change.is_some_and(|c| c.forget_prior) => {
+                    added += 1;
+                    forgotten += 1;
+                }
                 Some(ResourceAction::Replace) => {
                     added += 1;
                     destroyed += usize::from(!kept.contains(&r.address));
@@ -2270,6 +2320,7 @@ impl ResourceEngine {
             changed,
             destroyed,
             forgotten,
+            forgotten_by_lifecycle: 0,
             failed,
             skipped,
             elapsed_secs,
@@ -2348,8 +2399,11 @@ impl ResourceEngine {
         // `removed` blocks without `destroy = true`: only forgotten, as those gone outside oxid.
         let forget = forgotten_rows(workspace, &graph, &rows)?;
         let selected = destroy_addresses_in(&graph, targets, &managed_addresses(&rows));
-        let forgotten = selected.iter().filter(|a| forget.contains(*a)).count();
-        for a in selected.iter().filter(|a| forget.contains(*a)) {
+        let forgotten = selected.iter().filter(|a| forget.contains_key(*a)).count();
+        let forgotten_by_lifecycle = (selected.iter())
+            .filter(|a| forget.get(*a).is_some_and(Option::is_some))
+            .count();
+        for a in selected.iter().filter(|a| forget.contains_key(*a)) {
             if let Some(r) = rows.iter().find(|r| &r.address == a) {
                 let row = moves.get(a).unwrap_or(a).clone();
                 gone.entry(a.clone()).or_insert((row, r.version));
@@ -2471,6 +2525,7 @@ impl ResourceEngine {
             changed: 0,
             destroyed,
             forgotten,
+            forgotten_by_lifecycle,
             failed,
             skipped,
             elapsed_secs,
@@ -3635,6 +3690,8 @@ fn orphan_change(
         moved_from: None,
         moved_object: None,
         create_before_destroy: false,
+        forget_prior: false,
+        save_skip_destroy: None,
         action_reason: None,
     }
 }
@@ -3830,14 +3887,49 @@ struct RemoveStatement {
     destroy: Option<bool>,
 }
 
-/// The stored objects `removed` blocks forget (design 0002, 4.4): those a block without
-/// `destroy = true` matches, in every instance of its module. A `from` still configured is an
-/// error; one without a `lifecycle` block forgets, with OpenTofu's warning.
+/// OpenTofu's reasons for forgetting an object of a resource with `lifecycle { destroy = false }`
+/// in its configuration, or in state only (its configuration gone).
+const FORGOT_IN_CONFIG: &str = "forgot_because_lifecycle_destroy_in_config";
+const FORGOT_IN_STATE: &str = "forgot_because_lifecycle_destroy_in_state";
+
+/// The resources whose block says `destroy = false`, as `module.a.type.name` (no keys).
+fn configured_skip_destroy(workspace: &WorkspaceConfig) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (path, ws) in config_tree(workspace) {
+        for r in ws.resources.iter().filter(|r| r.lifecycle.skip_destroy) {
+            let base = format!("{}.{}", r.resource_type, r.name);
+            out.insert(match path.as_str() {
+                "" => base,
+                p => format!("{p}.{base}"),
+            });
+        }
+    }
+    out
+}
+
+/// `address` as [`configured_skip_destroy`] names its resource.
+fn config_resource_of(address: &str) -> Option<String> {
+    let a = crate::config::address::Address::parse(address).ok()?;
+    let base = format!("{}.{}", a.type_, a.name);
+    Some(
+        match super::eval::config_path(&a.module_instance()).as_str() {
+            "" => base,
+            p => format!("{p}.{base}"),
+        },
+    )
+}
+
+/// The stored objects forgotten when they would be destroyed (design 0002, 4.4), with
+/// OpenTofu's reason when it is `lifecycle { destroy = false }`: those a `removed` block without
+/// `destroy = true` matches, in every instance of its module, and those whose resource says
+/// `destroy = false` in the configuration or did when last applied (OpenTofu 1.12's
+/// `skip_destroy`), unless a `removed` block with `destroy = true` matches them. A `from` still
+/// configured is an error; one without a `lifecycle` block forgets, with OpenTofu's warning.
 fn forgotten_rows(
     workspace: &WorkspaceConfig,
     graph: &resource_graph::ResourceGraph,
     rows: &[crate::state::models::ResourceState],
-) -> Result<HashSet<String>> {
+) -> Result<HashMap<String, Option<&'static str>>> {
     use crate::config::address::Address;
     let mut statements = Vec::new();
     for (path, ws) in config_tree(workspace) {
@@ -3860,7 +3952,9 @@ fn forgotten_rows(
         let to = st.from.clone();
         move_destination(&st.from, &to, &rel).is_some()
     };
-    let mut out = HashSet::new();
+    let mut out = HashMap::new();
+    // Matched by a `removed` block with `destroy = true`: the latest intent, destroyed.
+    let mut destroyed = HashSet::new();
     for st in &statements {
         let declared = still_declared(workspace, &st.path, &st.from, &st.from);
         if declared || graph.node_weights().any(|n| matches(st, n.address())) {
@@ -3880,14 +3974,24 @@ fn forgotten_rows(
                 st.from_text
             );
         }
-        if st.destroy == Some(true) {
-            continue;
-        }
         for r in rows.iter().filter(|r| r.resource_mode != "data") {
             if matches(st, &r.address) {
-                out.insert(r.address.clone());
+                match st.destroy {
+                    Some(true) => destroyed.insert(r.address.as_str()),
+                    _ => out.insert(r.address.clone(), None).is_none(),
+                };
             }
         }
+    }
+    let skip = configured_skip_destroy(workspace);
+    for r in rows.iter().filter(|r| r.resource_mode != "data") {
+        let configured = config_resource_of(&r.address).is_some_and(|c| skip.contains(&c));
+        let why = match configured {
+            true => FORGOT_IN_CONFIG,
+            false if r.skip_destroy && !destroyed.contains(r.address.as_str()) => FORGOT_IN_STATE,
+            false => continue,
+        };
+        out.insert(r.address.clone(), Some(why));
     }
     Ok(out)
 }
@@ -4002,6 +4106,8 @@ struct NodePlanner {
     prior_states: HashMap<String, StoredInstance>,
     refresh: bool,
     destroy: bool,
+    /// What the destroy forgets instead (planned apart, as `Forget`).
+    forgotten: HashSet<String>,
     targets: Option<std::collections::HashSet<NodeIndex>>,
     /// What each data source depends on (explicitly or by reference).
     data_deps: HashMap<NodeIndex, Vec<NodeIndex>>,
@@ -4019,7 +4125,8 @@ impl NodePlanner {
             lock(&self.changes).insert(idx, change.clone());
             return Ok(None);
         }
-        let skip = self.targets.as_ref().is_some_and(|t| !t.contains(&idx));
+        let skip = self.targets.as_ref().is_some_and(|t| !t.contains(&idx))
+            || self.forgotten.contains(node.address());
         // Every node still plans after a failure (plan is read-only), so the error reported
         // first in dependency order does not depend on timing.
         if skip {
@@ -4355,6 +4462,8 @@ impl NodePlanner {
                         .with_context(|| format!("{}: invalid configuration", address))?;
                 }
                 check_prevent_destroy(address, &action, &config.lifecycle)?;
+                // `destroy = false`: the old object is forgotten, not destroyed (OpenTofu 1.12).
+                let forget_prior = action == ResourceAction::Replace && lc.skip_destroy;
 
                 // A replacement is a new object: plan it as a create so computed
                 // attributes (e.g. id) are unknown, not the old object's values.
@@ -4399,8 +4508,9 @@ impl NodePlanner {
                     }
                 }
 
-                let create_before_destroy =
-                    action == ResourceAction::Replace && config.lifecycle.create_before_destroy;
+                let create_before_destroy = action == ResourceAction::Replace
+                    && config.lifecycle.create_before_destroy
+                    && !forget_prior;
                 Ok(Some(PlannedChange {
                     address: address.clone(),
                     action,
@@ -4427,6 +4537,11 @@ impl NodePlanner {
                     moved_from: None,
                     moved_object: None,
                     create_before_destroy,
+                    forget_prior,
+                    // Saved by apply when unchanged (a change saves it with the new object).
+                    save_skip_destroy: stored
+                        .filter(|s| s.skip_destroy != lc.skip_destroy)
+                        .map(|_| lc.skip_destroy),
                     action_reason: action_reason.map(String::from),
                 }))
             }
@@ -4463,6 +4578,8 @@ impl NodePlanner {
                     moved_from: None,
                     moved_object: None,
                     create_before_destroy: false,
+                    forget_prior: false,
+                    save_skip_destroy: None,
                     action_reason: None,
                 };
 
@@ -7149,43 +7266,35 @@ pub fn managed_addresses(
         .collect()
 }
 
-/// The resource instances `destroy` removes, sorted: everything in state, or with `targets`
-/// the targeted instances plus everything that depends on them, transitively (Terraform's
-/// `destroy -target`). Only instances present in `in_state` are returned; those the
-/// configuration no longer declares are included (all of them, or the targeted ones).
+/// The resource instances `destroy` removes, sorted: everything in state (`rows`), or with
+/// `targets` the targeted instances plus everything that depends on them, transitively
+/// (Terraform's `destroy -target`). Those the configuration no longer declares are included
+/// (all of them, or the targeted ones); those it only forgets are not.
 pub fn destroy_addresses(
     workspace: &WorkspaceConfig,
     targets: &[String],
-    in_state: &std::collections::HashSet<String>,
+    rows: &[crate::state::models::ResourceState],
 ) -> Result<Vec<String>> {
-    let rows: Vec<crate::state::models::ResourceState> = in_state
-        .iter()
-        .map(|a| crate::state::models::ResourceState::new("", "", "", a))
-        .collect();
-    let graph = state_graph(workspace, &rows, true)?.graph;
-    let forget = forgotten_rows(workspace, &graph, &rows)?;
-    let mut out = destroy_addresses_in(&graph, targets, in_state);
-    out.retain(|a| !forget.contains(a));
+    let graph = state_graph(workspace, rows, true)?.graph;
+    let forget = forgotten_rows(workspace, &graph, rows)?;
+    let mut out = destroy_addresses_in(&graph, targets, &managed_addresses(rows));
+    out.retain(|a| !forget.contains_key(a));
     Ok(out)
 }
 
-/// The stored objects a destroy only forgets (`removed` blocks without `destroy = true`),
-/// among `in_state` (with `targets`, the targeted ones), sorted.
+/// The stored objects a destroy only forgets (`removed` blocks without `destroy = true`,
+/// `lifecycle { destroy = false }`) among `rows` (with `targets`, the targeted ones), sorted.
 pub fn forgotten_addresses(
     workspace: &WorkspaceConfig,
     targets: &[String],
-    in_state: &std::collections::HashSet<String>,
+    rows: &[crate::state::models::ResourceState],
 ) -> Result<Vec<String>> {
-    let rows: Vec<crate::state::models::ResourceState> = in_state
-        .iter()
-        .map(|a| crate::state::models::ResourceState::new("", "", "", a))
-        .collect();
-    let graph = state_graph(workspace, &rows, true)?.graph;
-    let forget = forgotten_rows(workspace, &graph, &rows)?;
-    let selected = destroy_addresses_in(&graph, targets, in_state);
+    let graph = state_graph(workspace, rows, true)?.graph;
+    let forget = forgotten_rows(workspace, &graph, rows)?;
+    let selected = destroy_addresses_in(&graph, targets, &managed_addresses(rows));
     let mut out: Vec<String> = selected
         .into_iter()
-        .filter(|a| forget.contains(a))
+        .filter(|a| forget.contains_key(a))
         .collect();
     out.sort();
     Ok(out)
@@ -7510,7 +7619,8 @@ pub fn check_prevent_destroy(
         ResourceAction::Replace => "replaced",
         _ => return Ok(()),
     };
-    if lifecycle.prevent_destroy {
+    // `destroy = false` forgets instead: `prevent_destroy` has no effect, as in OpenTofu.
+    if lifecycle.prevent_destroy && !lifecycle.skip_destroy {
         anyhow::bail!(
             "{address}: Instance cannot be destroyed: Resource {address} has \
              lifecycle.prevent_destroy set, but the plan calls for this resource to be {verb}. \
@@ -7655,9 +7765,10 @@ async fn destroy_instance(
 
 /// Save the prior states this plan upgraded to (or first recorded) the provider's current
 /// schema version, or refreshed to other values, for resources it leaves unchanged (apply
-/// writes the changed ones), so later runs need no upgrade and see no drift, and the schema
-/// marks they lack (`missing_marks`). Each write is checked against the row version the plan
-/// was made from (`planned_versions`); a resource written since is left as it is.
+/// writes the changed ones), so later runs need no upgrade and see no drift, the schema
+/// marks they lack (`missing_marks`) and a changed `lifecycle { destroy }`. Each write is
+/// checked against the row version the plan was made from (`planned_versions`); a resource
+/// written since is left as it is.
 pub async fn save_upgraded_states(
     backend: &dyn StateBackend,
     workspace_id: &str,
@@ -7675,7 +7786,11 @@ pub async fn save_upgraded_states(
         let Some(&expected) = planned_versions.get(&change.address) else {
             continue;
         };
-        if upgraded.is_none() && change.missing_marks.is_empty() && change.resave_marks.is_empty() {
+        if upgraded.is_none()
+            && change.missing_marks.is_empty()
+            && change.resave_marks.is_empty()
+            && change.save_skip_destroy.is_none()
+        {
             continue;
         }
         // Locked for the write, so a run that locks it next sees the new version and refuses
@@ -7737,6 +7852,9 @@ async fn save_unchanged_row(
     if !change.resave_marks.is_empty() {
         row.sensitive_attrs = change.resave_marks.clone();
     }
+    if let Some(skip) = change.save_skip_destroy {
+        row.skip_destroy = skip;
+    }
     row.sensitive_attrs
         .extend(change.missing_marks.iter().cloned());
     row.sensitive_attrs.sort();
@@ -7777,6 +7895,8 @@ pub struct StoredInstance {
     pub sensitive_attrs: Vec<String>,
     /// Saved from a create that failed part way: replaced by the next apply.
     pub tainted: bool,
+    /// `lifecycle { destroy = false }` when last applied.
+    pub skip_destroy: bool,
 }
 
 impl StoredInstance {
@@ -7797,6 +7917,7 @@ impl StoredInstance {
             fingerprint,
             sensitive_attrs: row.sensitive_attrs.clone(),
             tainted: row.status == crate::state::models::status::TAINTED,
+            skip_destroy: row.skip_destroy,
         })
     }
 }

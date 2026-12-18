@@ -94,6 +94,11 @@ ALTER TABLE runs ADD COLUMN error_code TEXT;
 ALTER TABLE resource_history ADD COLUMN stored_masked INTEGER
 ";
 
+/// Migration 9 (both backends; PostgreSQL adds `IF NOT EXISTS`): `lifecycle { destroy = false }`
+/// as last applied, kept per instance as OpenTofu keeps `skip_destroy` (0.7.1 on).
+pub const V9_SQL: &str =
+    "ALTER TABLE resources ADD COLUMN skip_destroy BOOLEAN NOT NULL DEFAULT FALSE";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -105,10 +110,11 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (6, &[]), // sqlite_v6_marks
     (7, &[SQLITE_V7]),
     (8, &[V8_SQL]),
+    (9, &[V9_SQL]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 8;
+pub const LATEST_VERSION: i64 = 9;
 
 /// Migration 6 (both backends, in code): marks `import tfstate`, `init` and `sync` saved as
 /// Terraform's cty paths become oxid's (see `models::stored_marks`), and the history of those

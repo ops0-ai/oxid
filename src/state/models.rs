@@ -30,6 +30,10 @@ pub struct ResourceState {
     /// passed back on every later RPC for it. Empty when the provider sent none.
     #[serde(default, skip_serializing)]
     pub private: Vec<u8>,
+    /// `lifecycle { destroy = false }` as last applied (OpenTofu's `skip_destroy`): the object
+    /// is forgotten, not destroyed, also once its configuration is gone.
+    #[serde(default)]
+    pub skip_destroy: bool,
 }
 
 impl ResourceState {
@@ -58,6 +62,7 @@ impl ResourceState {
             updated_at: chrono::Utc::now().to_rfc3339(),
             version: 0,
             private: vec![],
+            skip_destroy: false,
         }
     }
 }
@@ -519,6 +524,9 @@ pub(crate) struct TfInstance {
     /// Base64 provider private data, as Terraform writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private: Option<String>,
+    /// `lifecycle { destroy = false }` as last applied (OpenTofu 1.12).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_destroy: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -968,6 +976,7 @@ impl TfState {
                 },
                 private: (!r.private.is_empty())
                     .then(|| base64::engine::general_purpose::STANDARD.encode(&r.private)),
+                skip_destroy: r.skip_destroy,
             };
             let key = (
                 r.module_path.clone(),

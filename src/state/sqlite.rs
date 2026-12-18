@@ -195,7 +195,7 @@ impl StateBackend for SqliteBackend {
         let mut stmt = conn.prepare(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
              FROM resources WHERE workspace_id = ?1 AND address = ?2",
         )?;
         let result = stmt
@@ -213,8 +213,8 @@ impl StateBackend for SqliteBackend {
         tx.execute(
             "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                 resource_mode, provider_source, index_key, address, status,
-                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
+                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16, ?17)
              ON CONFLICT(workspace_id, address) DO UPDATE SET
                 status = excluded.status,
                 attributes_json = excluded.attributes_json,
@@ -222,7 +222,8 @@ impl StateBackend for SqliteBackend {
                 schema_version = excluded.schema_version,
                 updated_at = excluded.updated_at,
                 version = resources.version + 1,
-                private = excluded.private",
+                private = excluded.private,
+                skip_destroy = excluded.skip_destroy",
             params![
                 resource.id,
                 resource.workspace_id,
@@ -240,6 +241,7 @@ impl StateBackend for SqliteBackend {
                 resource.created_at,
                 resource.updated_at,
                 private_param(&resource.private),
+                resource.skip_destroy,
             ],
         )?;
         bump_serial(&tx, &resource.workspace_id)?;
@@ -270,7 +272,7 @@ impl StateBackend for SqliteBackend {
         let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
              FROM resources WHERE workspace_id = ?1",
         );
         let mut param_values: Vec<String> = vec![workspace_id.to_string()];
@@ -1145,8 +1147,8 @@ impl StateBackend for SqliteBackend {
                 .execute(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                     VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                     VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13, ?16)
                      ON CONFLICT(workspace_id, address) DO NOTHING",
                     params![
                         uuid::Uuid::new_v4().to_string(),
@@ -1164,6 +1166,7 @@ impl StateBackend for SqliteBackend {
                         instance.private_bytes(),
                         instance.row_status(),
                         r.module_path(),
+                        instance.skip_destroy,
                     ],
                 )
                 .with_context(|| format!("Failed to import {address}"))?;
@@ -1240,8 +1243,8 @@ impl StateBackend for SqliteBackend {
             tx.execute(
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                 VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?9, ?10, ?11, ?12, ?12, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?13, ?16)
                  ON CONFLICT(workspace_id, address) DO UPDATE SET
                     attributes_json = excluded.attributes_json,
                     sensitive_attrs = excluded.sensitive_attrs,
@@ -1249,6 +1252,7 @@ impl StateBackend for SqliteBackend {
                     status = excluded.status,
                     schema_version = excluded.schema_version,
                     private = excluded.private,
+                    skip_destroy = excluded.skip_destroy,
                     updated_at = excluded.updated_at,
                     version = resources.version + 1",
                 params![
@@ -1267,6 +1271,7 @@ impl StateBackend for SqliteBackend {
                     instance.private_bytes(),
                     instance.row_status(),
                     r.module_path(),
+                    instance.skip_destroy,
                 ],
             )
             .with_context(|| format!("Failed to sync {address}"))?;
@@ -1546,6 +1551,7 @@ fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
             .ok()
             .flatten()
             .unwrap_or_default(),
+        skip_destroy: row.get(17).unwrap_or_default(),
     }
 }
 
@@ -1584,8 +1590,8 @@ fn upsert_checked(
             .query_row(
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16, ?17)
                  ON CONFLICT(workspace_id, address) DO NOTHING
                  RETURNING version",
                 params![
@@ -1605,6 +1611,7 @@ fn upsert_checked(
                     r.created_at,
                     r.updated_at,
                     private_param(&r.private),
+                    r.skip_destroy,
                 ],
                 |row| row.get(0),
             )
@@ -1612,7 +1619,8 @@ fn upsert_checked(
         Some(v) => tx
             .query_row(
                 "UPDATE resources SET status = ?1, attributes_json = ?2, sensitive_attrs = ?3,
-                    schema_version = ?4, updated_at = ?5, version = version + 1, private = ?9
+                    schema_version = ?4, updated_at = ?5, version = version + 1, private = ?9,
+                    skip_destroy = ?10
                  WHERE workspace_id = ?6 AND address = ?7 AND version = ?8
                  RETURNING version",
                 params![
@@ -1625,6 +1633,7 @@ fn upsert_checked(
                     r.address,
                     v,
                     private_param(&r.private),
+                    r.skip_destroy,
                 ],
                 |row| row.get(0),
             )

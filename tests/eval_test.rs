@@ -358,7 +358,12 @@ resource "null_resource" "x" {
     let e = err_of(build_resource_dag(&ws, &pm, &vd));
     assert!(e.contains("Invalid for_each argument"), "{e}");
     oxid::dag::resource_graph::build_destroy_dag(&ws, &pm, &vd).unwrap();
-    let in_state = ["null_resource.x[\"a\"]".to_string()].into();
+    let in_state = [oxid::state::models::ResourceState::new(
+        "",
+        "null_resource",
+        "x",
+        "null_resource.x[\"a\"]",
+    )];
     assert_eq!(
         oxid::executor::engine::destroy_addresses(&ws, &[], &in_state).unwrap(),
         vec!["null_resource.x[\"a\"]".to_string()]

@@ -182,6 +182,9 @@ pub struct ResourceConfig {
 pub struct LifecycleConfig {
     pub create_before_destroy: bool,
     pub prevent_destroy: bool,
+    /// `destroy = false` (OpenTofu 1.12): the instance is forgotten, not destroyed, when it
+    /// leaves the configuration, is destroyed or is replaced.
+    pub skip_destroy: bool,
     /// `all`, or attribute paths as written (`tags`, `scaling_config[0].desired_size`, `a["k"]`).
     pub ignore_changes: Vec<String>,
     pub replace_triggered_by: Vec<Expression>,

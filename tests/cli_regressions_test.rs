@@ -6862,3 +6862,200 @@ fn terraform_remote_state_reads_local_state_outputs() {
     );
     assert!(!t.contains("hunter2"), "{t}");
 }
+
+/// `skip_destroy` of each stored instance, by address.
+fn skip_destroy(dir: &Path) -> Vec<(String, bool)> {
+    query(
+        dir,
+        "SELECT address, skip_destroy FROM resources ORDER BY address",
+    )
+    .iter()
+    .map(|r| {
+        let skip = &r["skip_destroy"];
+        (
+            r["address"].as_str().unwrap().to_string(),
+            skip == true || skip == 1,
+        )
+    })
+    .collect()
+}
+
+/// `lifecycle { destroy = false }` (OpenTofu 1.12), in .tf.json as the issue's CDK output
+/// writes it: a replacement forgets the old object (`./+`), a `count` shrink and a removed
+/// block forget instead of destroying (the last from the flag kept in state), and a destroy
+/// forgets it and fails unless `-suppress-forget-errors`; `prevent_destroy` has no effect.
+#[test]
+fn lifecycle_destroy_false_forgets_instead_of_destroying() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |json: &str| std::fs::write(dir.path().join("main.tf.json"), json).unwrap();
+    write(
+        r#"{"resource":{"terraform_data":{
+"a":{"input":"x","triggers_replace":"1","lifecycle":{"destroy":false,"prevent_destroy":true}},
+"n":{"count":2,"input":"${count.index}","lifecycle":{"destroy":false}},
+"p":{"input":"p"}}}}"#,
+    );
+    ok(oxid(dir.path(), &["validate"]));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let all = |skip| {
+        [
+            "terraform_data.a",
+            "terraform_data.n[0]",
+            "terraform_data.n[1]",
+        ]
+        .iter()
+        .map(|a| (a.to_string(), skip))
+        .chain([("terraform_data.p".to_string(), false)])
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(skip_destroy(dir.path()), all(true));
+    let first_id = query(
+        dir.path(),
+        "SELECT json_extract(attributes_json, '$.id') AS id FROM resources WHERE address = 'terraform_data.a'",
+    )[0]["id"]
+        .clone();
+
+    // Replaced: the old object is forgotten, a new one created.
+    write(
+        r#"{"resource":{"terraform_data":{
+"a":{"input":"x","triggers_replace":"2","lifecycle":{"destroy":false,"prevent_destroy":true}},
+"n":{"count":1,"input":"${count.index}","lifecycle":{"destroy":false}},
+"p":{"input":"p"}}}}"#,
+    );
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("./+ forget and then create replacement")
+            && plan.contains("# terraform_data.a must be replaced - older instance will not be destroyed (lifecycle.destroy = false)")
+            && plan.contains("# terraform_data.n[1] will be removed from the state but will not be destroyed")
+            && plan.contains("# (because lifecycle.destroy = false is set in the configuration)")
+            && plan.contains("Plan: 1 to add, 0 to change, 0 to destroy, 2 to forget."),
+        "{plan}"
+    );
+    let o = oxid(dir.path(), &["plan", "-out=p.bin"]);
+    ok(o);
+    let show = ok(oxid(dir.path(), &["show", "-json", "p.bin"]));
+    let json: serde_json::Value = serde_json::from_str(&show[show.find('{').unwrap()..]).unwrap();
+    let actions = |address: &str| {
+        let changes = json["resource_changes"].as_array().unwrap();
+        let c = changes.iter().find(|c| c["address"] == address).unwrap();
+        (c["change"]["actions"].clone(), c["action_reason"].clone())
+    };
+    assert_eq!(
+        actions("terraform_data.a").0,
+        serde_json::json!(["forget", "create"])
+    );
+    assert_eq!(
+        actions("terraform_data.n[1]"),
+        (
+            serde_json::json!(["forget"]),
+            serde_json::json!("forgot_because_lifecycle_destroy_in_config")
+        )
+    );
+    let applied = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        applied.contains("Resources: 1 added, 0 changed, 0 destroyed, 2 forgotten."),
+        "{applied}"
+    );
+    let history = query(
+        dir.path(),
+        "SELECT action FROM resource_history WHERE address = 'terraform_data.a' ORDER BY rowid",
+    );
+    let history: Vec<&str> = history
+        .iter()
+        .map(|h| h["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(history, ["create", "forget", "replace-create"]);
+    let id = query(
+        dir.path(),
+        "SELECT json_extract(attributes_json, '$.id') AS id FROM resources WHERE address = 'terraform_data.a'",
+    )[0]["id"]
+        .clone();
+    assert_ne!(id, first_id);
+
+    // Gone from the configuration: forgotten by the flag in state. `a` without the flag is
+    // saved so without a change, and destroyed later.
+    write(
+        r#"{"resource":{"terraform_data":{"a":{"input":"x","triggers_replace":"2"},"p":{"input":"p"}}}}"#,
+    );
+    let plan = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    assert!(
+        plan.contains("# (because lifecycle.destroy = false was configured before this resource was removed from the configuration)")
+            && plan.contains("0 destroyed, 1 forgotten."),
+        "{plan}"
+    );
+    assert_eq!(
+        skip_destroy(dir.path()),
+        [
+            ("terraform_data.a".to_string(), false),
+            ("terraform_data.p".to_string(), false)
+        ]
+    );
+
+    // A destroy forgets what says `destroy = false` and fails, as OpenTofu 1.12.
+    write(
+        r#"{"resource":{"terraform_data":{"a":{"input":"x","triggers_replace":"2","lifecycle":{"destroy":false}},"p":{"input":"p"}}}}"#,
+    );
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let o = oxid(dir.path(), &["destroy", "--auto-approve"]);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(
+        t.contains("Resources: 1 destroyed, 1 forgotten.")
+            && t.contains("Destroy was successful but left behind forgotten instances"),
+        "{t}"
+    );
+    assert!(state_addresses(dir.path()).is_empty());
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let t = ok(oxid(
+        dir.path(),
+        &["destroy", "--auto-approve", "-suppress-forget-errors"],
+    ));
+    assert!(t.contains("1 destroyed, 1 forgotten."), "{t}");
+}
+
+/// `lifecycle { destroy = ... }` takes only a literal boolean, as OpenTofu.
+#[test]
+fn lifecycle_destroy_must_be_a_literal_bool() {
+    let dir = project(
+        "variable \"d\" { default = false }\nresource \"terraform_data\" \"a\" {\n  lifecycle { destroy = var.d }\n}\n",
+    );
+    let o = oxid(dir.path(), &["validate"]);
+    let t = text(&o);
+    assert!(
+        !o.status.success() && t.contains("lifecycle.destroy must be a literal true or false"),
+        "{t}"
+    );
+}
+
+/// `skip_destroy` goes out with `state export` and back in with `import tfstate`, as OpenTofu
+/// 1.12 writes it.
+#[test]
+fn skip_destroy_round_trips_through_tfstate() {
+    let dir = project(
+        "resource \"terraform_data\" \"a\" {\n  lifecycle { destroy = false }\n}\nresource \"terraform_data\" \"b\" {}\n",
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    ok(oxid(dir.path(), &["state", "export", "-out=x.tfstate"]));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("x.tfstate")).unwrap()).unwrap();
+    let skip = |name: &str| {
+        let r = state["resources"].as_array().unwrap();
+        let r = r.iter().find(|r| r["name"] == name).unwrap();
+        r["instances"][0].get("skip_destroy").cloned()
+    };
+    assert_eq!(skip("a"), Some(serde_json::json!(true)));
+    assert_eq!(skip("b"), None);
+
+    let other = project("");
+    std::fs::copy(dir.path().join("x.tfstate"), other.path().join("x.tfstate")).unwrap();
+    ok(oxid(other.path(), &["init"]));
+    ok(oxid(other.path(), &["import", "tfstate", "x.tfstate"]));
+    assert_eq!(
+        skip_destroy(other.path()),
+        [
+            ("terraform_data.a".to_string(), true),
+            ("terraform_data.b".to_string(), false)
+        ]
+    );
+}

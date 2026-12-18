@@ -160,13 +160,13 @@ async fn query_view_select(
     ))
 }
 
-/// Migration 8, in code: the query views of `runs` and `resource_history`, if
-/// `setup-query-role` made them, get the new columns (and history's new redaction rule).
+/// Migrations 8 and 9, in code: the query views of `tables`, if `setup-query-role` made them,
+/// get the new columns (and history's new redaction rule).
 /// `CREATE OR REPLACE` keeps the query role's grants (DROP would remove them); columns are
 /// only appended, which it allows.
-async fn v8_views(tx: &mut sqlx::PgConnection, schema: &str) -> Result<()> {
+async fn refresh_views(tx: &mut sqlx::PgConnection, schema: &str, tables: &[&str]) -> Result<()> {
     let views = query_view_schema(schema)?;
-    for table in ["runs", "resource_history"] {
+    for &table in tables {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(format!("{views}.{table}"))
             .fetch_one(&mut *tx)
@@ -944,9 +944,14 @@ impl StateBackend for PostgresBackend {
                     .context("Postgres migration 6 failed")?;
             }
             if *version == 8 {
-                v8_views(&mut tx, &self.schema)
+                refresh_views(&mut tx, &self.schema, &["runs", "resource_history"])
                     .await
                     .context("Postgres migration 8 failed")?;
+            }
+            if *version == 9 {
+                refresh_views(&mut tx, &self.schema, &["resources"])
+                    .await
+                    .context("Postgres migration 9 failed")?;
             }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
                 .bind(version)
@@ -1018,7 +1023,7 @@ impl StateBackend for PostgresBackend {
         let row = sqlx::query(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
              FROM resources WHERE workspace_id = $1 AND address = $2",
         )
         .bind(workspace_id)
@@ -1039,8 +1044,8 @@ impl StateBackend for PostgresBackend {
             "WITH up AS (
                 INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17)
                 ON CONFLICT(workspace_id, address) DO UPDATE SET
                     status = EXCLUDED.status,
                     attributes_json = EXCLUDED.attributes_json,
@@ -1048,7 +1053,8 @@ impl StateBackend for PostgresBackend {
                     schema_version = EXCLUDED.schema_version,
                     updated_at = EXCLUDED.updated_at,
                     version = resources.version + 1,
-                    private = EXCLUDED.private
+                    private = EXCLUDED.private,
+                    skip_destroy = EXCLUDED.skip_destroy
                 RETURNING workspace_id)
              UPDATE workspaces SET serial = serial + 1 WHERE id IN (SELECT workspace_id FROM up)",
         )
@@ -1068,6 +1074,7 @@ impl StateBackend for PostgresBackend {
         .bind(created_at)
         .bind(updated_at)
         .bind(private_param(&resource.private))
+        .bind(resource.skip_destroy)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1094,7 +1101,7 @@ impl StateBackend for PostgresBackend {
         let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
              FROM resources WHERE workspace_id = $1",
         );
         let mut param_values: Vec<String> = vec![workspace_id.to_string()];
@@ -2083,8 +2090,8 @@ impl StateBackend for PostgresBackend {
             let rows = sqlx::query(
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13, $16)
                  ON CONFLICT(workspace_id, address) DO NOTHING",
             )
             .bind(uuid::Uuid::new_v4().to_string())
@@ -2102,6 +2109,7 @@ impl StateBackend for PostgresBackend {
             .bind(instance.private_bytes())
             .bind(instance.row_status())
             .bind(r.module_path())
+            .bind(instance.skip_destroy)
             .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to import {address}"))?
@@ -2183,8 +2191,8 @@ impl StateBackend for PostgresBackend {
             sqlx::query(
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13, $16)
                  ON CONFLICT(workspace_id, address) DO UPDATE SET
                     attributes_json = EXCLUDED.attributes_json,
                     sensitive_attrs = EXCLUDED.sensitive_attrs,
@@ -2192,6 +2200,7 @@ impl StateBackend for PostgresBackend {
                     status = EXCLUDED.status,
                     schema_version = EXCLUDED.schema_version,
                     private = EXCLUDED.private,
+                    skip_destroy = EXCLUDED.skip_destroy,
                     updated_at = EXCLUDED.updated_at,
                     version = resources.version + 1",
             )
@@ -2210,6 +2219,7 @@ impl StateBackend for PostgresBackend {
             .bind(instance.private_bytes())
             .bind(instance.row_status())
             .bind(r.module_path())
+            .bind(instance.skip_destroy)
             .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to sync {address}"))?;
@@ -2394,6 +2404,7 @@ fn resource_from_row(row: &sqlx::postgres::PgRow) -> ResourceState {
             .ok()
             .flatten()
             .unwrap_or_default(),
+        skip_destroy: row.try_get("skip_destroy").unwrap_or_default(),
     }
 }
 
@@ -2454,8 +2465,8 @@ async fn upsert_checked(
                 "WITH up AS (
                     INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17)
                     ON CONFLICT(workspace_id, address) DO NOTHING
                     RETURNING workspace_id, version),
                  s AS (UPDATE workspaces SET serial = serial + 1
@@ -2478,6 +2489,7 @@ async fn upsert_checked(
             .bind(parse_ts(&r.created_at))
             .bind(updated_at)
             .bind(private_param(&r.private))
+            .bind(r.skip_destroy)
             .fetch_optional(&mut *conn)
             .await?
         }
@@ -2485,7 +2497,8 @@ async fn upsert_checked(
             sqlx::query_scalar(
                 "WITH up AS (
                     UPDATE resources SET status = $1, attributes_json = $2, sensitive_attrs = $3,
-                        schema_version = $4, updated_at = $5, version = version + 1, private = $9
+                        schema_version = $4, updated_at = $5, version = version + 1, private = $9,
+                        skip_destroy = $10
                     WHERE workspace_id = $6 AND address = $7 AND version = $8
                     RETURNING workspace_id, version),
                  s AS (UPDATE workspaces SET serial = serial + 1
@@ -2501,6 +2514,7 @@ async fn upsert_checked(
             .bind(&r.address)
             .bind(v)
             .bind(private_param(&r.private))
+            .bind(r.skip_destroy)
             .fetch_optional(&mut *conn)
             .await?
         }

@@ -2087,13 +2087,22 @@ mod pg {
         let undo = format!(
             "ALTER TABLE {s}.runs DROP COLUMN agent_id CASCADE, DROP COLUMN error_code CASCADE; \
              ALTER TABLE {s}.resource_history DROP COLUMN stored_masked CASCADE; \
-             DELETE FROM {s}.schema_migrations WHERE version = 8",
+             ALTER TABLE {s}.resources DROP COLUMN skip_destroy CASCADE; \
+             DELETE FROM {s}.schema_migrations WHERE version >= 8",
             s = t.name
         );
         sqlx::raw_sql(&undo).execute(&raw).await.unwrap();
         b.setup_query_role(None).await.unwrap();
         assert!(b.query_raw("SELECT agent_id FROM runs").await.is_err());
+        assert!(b
+            .query_raw("SELECT skip_destroy FROM resources")
+            .await
+            .is_err());
         b.initialize().await.unwrap();
+        // Migration 9 adds `skip_destroy` to the resources view.
+        b.query_raw("SELECT skip_destroy FROM resources")
+            .await
+            .unwrap();
         let ws = b.get_workspace("default").await.unwrap();
         let ws = match ws {
             Some(w) => w.id,
@@ -2951,6 +2960,8 @@ async fn upgraded_states_are_saved_only_when_safe() {
         moved_from: None,
         moved_object: None,
         create_before_destroy: false,
+        forget_prior: false,
+        save_skip_destroy: None,
         action_reason: None,
     };
     let plan = PlanSummary {

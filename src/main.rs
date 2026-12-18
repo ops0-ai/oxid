@@ -175,6 +175,10 @@ enum Commands {
         /// Refresh what is destroyed from the providers first (default: true)
         #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
         refresh: bool,
+
+        /// Succeed even when `lifecycle { destroy = false }` left objects in place (forgotten)
+        #[arg(long)]
+        suppress_forget_errors: bool,
     },
 
     /// Sync state from Terraform remote backend (S3) or local tfstate
@@ -464,6 +468,7 @@ async fn main() -> Result<()> {
         "parallelism",
         "raw",
         "refresh",
+        "suppress-forget-errors",
         "target",
         "upgrade",
         "var",
@@ -574,7 +579,8 @@ async fn main() -> Result<()> {
             ref target,
             auto_approve,
             refresh,
-        } => cmd_destroy(&cli, target, auto_approve, refresh).await,
+            suppress_forget_errors,
+        } => cmd_destroy(&cli, target, auto_approve, refresh, suppress_forget_errors).await,
         Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
         Commands::State { ref command } => cmd_state(&cli, command).await,
         Commands::Import { ref command } => cmd_import(&cli, command).await,
@@ -2698,6 +2704,7 @@ async fn cmd_destroy(
     targets: &[String],
     auto_approve: bool,
     refresh: bool,
+    suppress_forget_errors: bool,
 ) -> Result<()> {
     tracing::info!(
         event = "command.destroy",
@@ -2727,10 +2734,10 @@ async fn cmd_destroy(
         .await?;
     // At the addresses plan gives them (`x` <-> `x[0]` when `count` was added or removed)
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
-    let in_state = executor::engine::managed_addresses(&rows);
-    let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &in_state)?;
-    // `removed` blocks without `destroy = true`: only removed from state.
-    let forgotten = executor::engine::forgotten_addresses(&workspace, targets, &in_state)?;
+    let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &rows)?;
+    // `removed` blocks without `destroy = true`, `lifecycle { destroy = false }`: only removed
+    // from state.
+    let forgotten = executor::engine::forgotten_addresses(&workspace, targets, &rows)?;
     if to_destroy.is_empty() && forgotten.is_empty() {
         if targets.is_empty() {
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
@@ -2764,7 +2771,9 @@ async fn cmd_destroy(
 
     let deletes = to_destroy.len() - gone.len();
     if !forgotten.is_empty() {
-        println!("\nRemoved from state but not destroyed (`removed` blocks):");
+        println!(
+            "\nRemoved from state but not destroyed (`removed` blocks, lifecycle.destroy = false):"
+        );
         for address in &forgotten {
             println!("    {}", address.dimmed());
         }
@@ -2835,11 +2844,7 @@ async fn cmd_destroy(
             .list_resources(&ws.id, &ResourceFilter::default())
             .await?;
         executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
-        let now = executor::engine::destroy_addresses(
-            &workspace,
-            targets,
-            &executor::engine::managed_addresses(&rows),
-        )?;
+        let now = executor::engine::destroy_addresses(&workspace, targets, &rows)?;
         let current: std::collections::HashMap<String, i64> =
             rows.into_iter().map(|r| (r.address, r.version)).collect();
         if now != to_destroy
@@ -2912,6 +2917,15 @@ async fn cmd_destroy(
 
     if summary.failed > 0 {
         anyhow::bail!("Destroy failed: {} resource(s) failed", summary.failed);
+    }
+    if summary.forgotten_by_lifecycle > 0 && !suppress_forget_errors {
+        bail!(
+            "Destroy was successful but left behind forgotten instances: As requested, oxid has \
+             not deleted some remote objects that are no longer managed by this configuration \
+             (lifecycle.destroy = false). Those objects continue to exist in their remote system \
+             and so may continue to incur charges.\nTo suppress this error for the future \
+             'destroy' runs, you can add the CLI flag \"-suppress-forget-errors\"."
+        );
     }
     Ok(())
 }

@@ -72,9 +72,11 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
             .iter()
             .any(|c| c.action == ResourceAction::Delete);
         let has_replaces = |cbd: bool| {
-            actionable
-                .iter()
-                .any(|c| c.action == ResourceAction::Replace && c.create_before_destroy == cbd)
+            actionable.iter().any(|c| {
+                c.action == ResourceAction::Replace
+                    && c.create_before_destroy == cbd
+                    && !c.forget_prior
+            })
         };
         let has_reads = actionable.iter().any(|c| c.action == ResourceAction::Read);
 
@@ -105,6 +107,13 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         }
         if has_reads {
             println!(" {} read (data resources)", "<=".cyan().bold());
+        }
+        // OpenTofu 1.12's ForgetThenCreate (`lifecycle { destroy = false }`).
+        if actionable.iter().any(|c| c.forget_prior) {
+            println!(
+                "{} forget and then create replacement",
+                "./+".magenta().bold()
+            );
         }
         if actionable
             .iter()
@@ -228,6 +237,15 @@ fn reason_line(change: &PlannedChange) -> Option<String> {
         "read_because_config_unknown" => {
             return Some("(config refers to values not yet known)".into())
         }
+        "forgot_because_lifecycle_destroy_in_config" => {
+            return Some("(because lifecycle.destroy = false is set in the configuration)".into())
+        }
+        "forgot_because_lifecycle_destroy_in_state" => {
+            return Some(
+                "(because lifecycle.destroy = false was configured before this resource was removed from the configuration)"
+                    .into(),
+            )
+        }
         "read_because_dependency_pending" => {
             return Some("(depends on a resource or a module with changes pending)".into())
         }
@@ -263,10 +281,18 @@ fn print_resource_change(change: &PlannedChange) {
             "will be removed from the state but will not be destroyed".into()
         }
     };
+    // As OpenTofu 1.12 shows a ForgetThenCreate.
+    let action_desc = match change.forget_prior {
+        true => format!(
+            "{action_desc} - older instance will not be destroyed (lifecycle.destroy = false)"
+        ),
+        false => action_desc,
+    };
     let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match change.action {
         ResourceAction::Create => ("+", |s: &str| s.green()),
         ResourceAction::Update => ("~", |s: &str| s.yellow()),
         ResourceAction::Delete => ("-", |s: &str| s.red()),
+        ResourceAction::Replace if change.forget_prior => ("./+", |s: &str| s.magenta()),
         ResourceAction::Replace if change.create_before_destroy => ("+/-", |s: &str| s.magenta()),
         ResourceAction::Replace => ("-/+", |s: &str| s.magenta()),
         ResourceAction::Read => ("<=", |s: &str| s.cyan()),
@@ -324,7 +350,11 @@ fn print_resource_change(change: &PlannedChange) {
             action_desc.dimmed()
         ),
     }
-    if let Some(why) = reason_line(change).filter(|_| change.action != ResourceAction::Forget) {
+    // A forget shows only `lifecycle { destroy = false }` as its reason, as OpenTofu 1.12.
+    let forgot = |r: &str| r.starts_with("forgot_because_");
+    let shown_reason = change.action != ResourceAction::Forget
+        || change.action_reason.as_deref().is_some_and(forgot);
+    if let Some(why) = reason_line(change).filter(|_| shown_reason) {
         println!("  {} {}", "#".dimmed(), why.dimmed());
     }
     if let Some(from) = change
@@ -1185,6 +1215,7 @@ pub fn print_plan_json(plan: &PlanSummary) {
         .map(|c| {
             let (module, mode, resource_type, name) = address_parts(&c.address);
             let actions = match c.action {
+                ResourceAction::Replace if c.forget_prior => vec!["forget", "create"],
                 ResourceAction::Replace if c.create_before_destroy => vec!["create", "delete"],
                 _ => action_to_tf_actions(&c.action),
             };
@@ -1643,6 +1674,8 @@ mod tests {
             moved_from: None,
             moved_object: None,
             create_before_destroy: false,
+            forget_prior: false,
+            save_skip_destroy: None,
             action_reason: None,
         };
         let state = |v: i64| {

@@ -68,6 +68,8 @@ pub struct UnsavedObject {
     /// Provider private data, base64.
     #[serde(default)]
     pub private: String,
+    #[serde(default)]
+    pub skip_destroy: bool,
     /// The row version the write was checked against (`None`: the address had no row).
     /// `oxid state recover` writes only over that version.
     #[serde(default)]
@@ -102,6 +104,7 @@ impl UnsavedObject {
                 o.sensitive_attrs = r.sensitive_attrs.clone();
                 o.schema_version = r.schema_version;
                 o.private = base64::engine::general_purpose::STANDARD.encode(&r.private);
+                o.skip_destroy = r.skip_destroy;
             }
             RowWrite::Delete(expected) => {
                 o.write = "delete".into();
@@ -135,6 +138,7 @@ impl UnsavedObject {
         r.sensitive_attrs = self.sensitive_attrs.clone();
         r.schema_version = self.schema_version;
         r.private = base64::engine::general_purpose::STANDARD.decode(&self.private)?;
+        r.skip_destroy = self.skip_destroy;
         Ok(Some(r))
     }
 }
