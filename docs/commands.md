@@ -159,12 +159,16 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 ```bash
 oxid init                              # install modules and providers, create state, import existing state
 oxid init -upgrade                     # allow module and provider versions other than the pinned ones
+oxid init -plugin-dir=PATH             # install providers only from this local directory (repeatable)
 oxid plan                              # preview changes
+oxid plan -json                        # stream OpenTofu's machine-readable UI (one JSON object per line)
+oxid plan --json                       # the plan as one JSON document (as oxid show --json)
 oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: changes
 oxid plan -out=tfplan                  # save the plan (holds secrets: the file is 0600)
 oxid show tfplan                       # show a saved plan (sensitive values masked)
 oxid apply                             # apply changes (exit 1 if you decline)
 oxid apply tfplan                      # apply exactly the saved plan, without a prompt
+oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy takes -json too)
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
@@ -226,6 +230,71 @@ registries read `TF_TOKEN_<host>` and the CLI configuration's `credentials` bloc
 Resources in modules have their module addresses everywhere (`module.vpc.aws_subnet.private[0]`):
 in plans, state, `-target=module.vpc` and `oxid state list --filter module=module.vpc`.
 
+### Installing providers from local directories
+
+As in OpenTofu, `oxid init` installs providers from local directories as well as registries:
+
+- `oxid init -plugin-dir=PATH` (repeatable) installs only from those directories, never a registry.
+- Otherwise the CLI configuration decides (`TF_CLI_CONFIG_FILE`, else `~/.tofurc`, `~/.terraformrc`
+  or `$XDG_CONFIG_HOME/opentofu/tofurc`, plus `*.tfrc` and `*.tfrc.json` in `~/.terraform.d`), with
+  a `provider_installation` block:
+
+  ```hcl
+  provider_installation {
+    dev_overrides {
+      "example.com/acme/thing" = "/home/me/go/bin"
+    }
+    filesystem_mirror {
+      path    = "/srv/terraform-providers"
+      include = ["example.com/*/*"]
+    }
+    direct {
+      exclude = ["example.com/*/*"]
+    }
+  }
+  ```
+
+  `filesystem_mirror` reads both layouts `tofu providers mirror` and `terraform providers mirror`
+  write: unpacked (`HOST/NAMESPACE/TYPE/VERSION/OS_ARCH/`) and packed
+  (`HOST/NAMESPACE/TYPE/terraform-provider-TYPE_VERSION_OS_ARCH.zip`). `direct` is the provider's
+  registry. `include` and `exclude` take `[HOST/]NAMESPACE/TYPE` patterns with `*`; without a
+  host they mean the default registry (registry.terraform.io, which is also where oxid looks up
+  `hashicorp/null`, or registry.opentofu.org for a project OpenTofu locked). As in OpenTofu the
+  newest version any matching method has is chosen (or the locked one), and installed from the
+  first method, in order, that has it for this platform.
+- Without a `provider_installation` block, providers found in `terraform.d/plugins` (in the
+  current directory), `~/.terraform.d/plugins`, `$XDG_DATA_HOME/opentofu/plugins` and the
+  platform's data directories (`~/Library/Application Support/io.terraform/plugins` on macOS,
+  `$XDG_DATA_HOME/terraform/plugins` and `$XDG_DATA_DIRS` on Linux) are installed from there,
+  and everything else from its registry.
+
+A package from a local directory is checked against the lock file the way OpenTofu checks it:
+a zip against the locked `zh:` or `h1:` hashes of its version, an unpacked directory against the
+locked `h1:` hashes (when there are any), and a new one is locked by its `h1:` hash alone (the
+`zh:` hashes of every platform come only from a registry, so init warns that the lock file
+covers only this platform). There is no signature to check: the directory is trusted as the
+place you chose, as OpenTofu trusts it. Registry downloads keep every check they had.
+
+`dev_overrides` makes oxid run the provider binary in that directory (`terraform-provider-TYPE`)
+without installing, version selection or lock file checks; `init`, `plan`, `apply`, `destroy`
+and `validate` print OpenTofu's "Provider development overrides are in effect" warning.
+`network_mirror` and `oci_mirror` are not supported yet: installing a provider they would serve
+fails, naming them. `plugin_cache_dir` is ignored: oxid keeps its own cache in `.oxid/providers`.
+
+### Machine-readable UI (`-json`)
+
+`plan -json`, `apply -json` and `destroy -json` write OpenTofu's JSON UI (version 1.2) to
+standard output, one object per line, with `@level`, `@message`, `@module`, `@timestamp` and
+`type`: `version`, `resource_drift`, `planned_change` (`remove` for a forget), `change_summary`
+(with `forget`), `outputs`, `refresh_start`/`refresh_complete`, `apply_start`, `apply_progress`
+(every 10 seconds), `apply_complete`, `apply_errored` and `diagnostic`, with the `change` and `hook`
+objects `tofu apply -json` writes. Nothing else is written to standard output; `apply -json` and
+`destroy -json` need `-auto-approve` (or a plan file), as in OpenTofu. Differences: the version
+message is `{"oxid": "<version>", "ui": "1.2"}` and `@module` is `oxid.ui`; an error is one
+diagnostic without a source range; objects that leave the configuration are not refreshed before
+they are destroyed, so they have no refresh messages. `plan --json` (two dashes) is unchanged: one
+JSON document, as `oxid show --json` and `tofu show -json` write it.
+
 `-target` (`-t`) plans only the targeted resources and what they depend on (a destroy: and what
 depends on them), so several runs can each
 work on their own resources. It warns, in one line, that other changes may be pending. When the run
@@ -237,7 +306,7 @@ object until they are planned too (add them with `-target`, or run `oxid plan`).
 
 `oxid plan -out=tfplan` saves the plan; `oxid apply tfplan` applies exactly that plan, without
 planning again or asking, as in Terraform. Review it first with `oxid show tfplan` (`-json` for
-machine output, which, like `plan -json`, holds sensitive values). Apply refuses the plan, changing
+machine output, which, like `plan --json`, holds sensitive values). Apply refuses the plan, changing
 nothing, when anything it was made from has changed:
 
 - a resource it changes, or one those changes read, has a newer row version in state (another run

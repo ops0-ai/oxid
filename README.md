@@ -71,6 +71,7 @@ For a team, point Oxid at PostgreSQL: `export OXID_DATABASE_URL=postgres://...` 
 export OXID_AGENT_ID=my-agent
 oxid plan --detailed-exitcode        # 0 no changes, 1 error, 2 changes
 oxid plan --json                     # Terraform's JSON plan format
+oxid apply -json -auto-approve       # streaming JSON lines, as tofu apply -json
 oxid apply --auto-approve -input=false -lock-timeout=5m
 oxid output --json
 oxid query --format json "SELECT address, resource_type FROM resources"
