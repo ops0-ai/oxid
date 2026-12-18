@@ -9,6 +9,7 @@ pub use crate::cty::number;
 pub mod objchange;
 pub mod output_parser;
 pub mod parallel;
+pub mod provider_functions;
 mod regexp_classes;
 pub mod retry;
 pub mod terraform;

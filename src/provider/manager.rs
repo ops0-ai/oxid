@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use super::cache::{ProviderCache, VerifiedProvider, OXID_FILE_PREFIX};
-use super::protocol::{ProviderConnection, ProviderSchema};
+use super::protocol::{FunctionResult, FunctionSignature, ProviderConnection, ProviderSchema};
 use super::registry::RegistryClient;
 use super::ProtocolVersion;
 
@@ -314,6 +314,24 @@ impl ProviderManager {
         version_constraint: &str,
         make_config: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value>,
     ) -> Result<()> {
+        self.start_instance(instance, version_constraint, Some(make_config))
+            .await
+    }
+
+    /// Start the provider instance `instance` and load its schema without configuring it, as
+    /// OpenTofu starts a provider used only for its functions. No-op if it is already running.
+    pub async fn start_unconfigured(&self, instance: &str, version_constraint: &str) -> Result<()> {
+        let none: Option<fn(&serde_json::Value) -> Result<serde_json::Value>> = None;
+        self.start_instance(instance, version_constraint, none)
+            .await
+    }
+
+    async fn start_instance(
+        &self,
+        instance: &str,
+        version_constraint: &str,
+        make_config: Option<impl FnOnce(&serde_json::Value) -> Result<serde_json::Value>>,
+    ) -> Result<()> {
         let key = self.instance_key(instance)?;
         if self.connections.read().await.contains_key(&key) {
             return Ok(());
@@ -329,11 +347,13 @@ impl ProviderManager {
             .await
             .with_context(|| format!("Failed to start provider {}", key))?;
         let schema = self.schema_for(&conn, &provider).await?;
-        let config = make_config(schema.summary())?;
+        let config = make_config.map(|f| f(schema.summary())).transpose()?;
         conn.set_schema(schema);
-        conn.configure("oxid", &config)
-            .await
-            .with_context(|| format!("Failed to configure provider {}", key))?;
+        if let Some(config) = config {
+            conn.configure("oxid", &config)
+                .await
+                .with_context(|| format!("Failed to configure provider {}", key))?;
+        }
         // A concurrent start of the same instance may have won; dropping ours kills it.
         self.connections.write().await.entry(key).or_insert(conn);
         Ok(())
@@ -723,6 +743,38 @@ impl ProviderManager {
             conn.stop().await?;
         }
         Ok(())
+    }
+
+    /// Whether the provider instance `instance` is running.
+    pub async fn is_running(&self, instance: &str) -> Result<bool> {
+        let key = self.instance_key(instance)?;
+        Ok(self.connections.read().await.contains_key(&key))
+    }
+
+    /// The signature of the function `name` of the running instance `instance` (see
+    /// [`ProviderConnection::function`]).
+    pub async fn function(&self, instance: &str, name: &str) -> Result<Option<FunctionSignature>> {
+        let key = self.instance_key(instance)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .with_context(|| format!("Provider {key} not connected"))?;
+        conn.function(name).await
+    }
+
+    /// Call the function `name` of the running instance `instance`.
+    pub async fn call_function(
+        &self,
+        instance: &str,
+        name: &str,
+        args: Vec<Vec<u8>>,
+    ) -> Result<FunctionResult> {
+        let key = self.instance_key(instance)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .with_context(|| format!("Provider {key} not connected"))?;
+        conn.call_function(name, args).await
     }
 
     /// List currently running providers.

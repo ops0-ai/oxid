@@ -4,7 +4,8 @@
 //! applies each parameter's `Allow*` flags (a null refused, a dynamic-typed argument making the
 //! result an unknown of dynamic type, an unknown argument making the result an unknown of the
 //! return type, marks removed deeply and put on the result), works out the return type, and
-//! calls the typed implementation in `functions.rs`.
+//! calls the typed implementation in `functions.rs`. Provider-defined functions go through
+//! the same wrapper ([`call_with`]), with the provider's signature.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -16,8 +17,8 @@ use crate::executor::eval::SENSITIVE_ERROR;
 use crate::executor::functions::{self, FnEnv};
 
 /// go-cty's `Parameter` flags: `AllowNull`, `AllowUnknown`, `AllowDynamicType`, `AllowMarked`.
-const N: u8 = 1;
-const U: u8 = 2;
+pub(crate) const N: u8 = 1;
+pub(crate) const U: u8 = 2;
 const D: u8 = 4;
 const M: u8 = 8;
 
@@ -152,27 +153,27 @@ const SPECS: &[(&str, &[ParamRow], Option<ParamRow>, &str)] = &[
 ];
 
 pub(crate) struct Param {
-    pub name: &'static str,
+    pub name: String,
     pub ty: Type,
-    flags: u8,
+    pub flags: u8,
 }
 
 impl Param {
-    fn allows(&self, flag: u8) -> bool {
+    pub(crate) fn allows(&self, flag: u8) -> bool {
         self.flags & flag != 0
     }
 }
 
 pub(crate) struct Spec {
-    params: Vec<Param>,
-    var: Option<Param>,
+    pub params: Vec<Param>,
+    pub var: Option<Param>,
     /// The return type the metadata gives (`dynamic` where it depends on the arguments).
     pub ret: Type,
 }
 
 impl Spec {
     /// The parameter argument `i` is for.
-    fn param(&self, i: usize) -> &Param {
+    pub(crate) fn param(&self, i: usize) -> &Param {
         self.params
             .get(i)
             .or(self.var.as_ref())
@@ -190,7 +191,7 @@ pub(crate) fn spec(name: &str) -> Option<&'static Spec> {
             .unwrap_or(Type::Dynamic)
     };
     let param = |(name, t, flags): &ParamRow| Param {
-        name,
+        name: name.to_string(),
         ty: ty(t),
         flags: *flags,
     };
@@ -221,6 +222,25 @@ pub(crate) fn call(name: &str, args: &[Value], env: &FnEnv) -> Result<Value> {
         ))
         .into());
     };
+    call_with(
+        name,
+        spec,
+        args,
+        |a| functions::return_type(name, a, &spec.ret),
+        |a, ret| functions::implementation(name, a, ret, env),
+    )
+}
+
+/// [`call`] for the function `name` of signature `spec`, whose return type for the
+/// arguments is `ret` and whose implementation is `imp` (called on converted, unmarked,
+/// known arguments with the return type).
+pub(crate) fn call_with(
+    name: &str,
+    spec: &Spec,
+    args: &[Value],
+    ret: impl FnOnce(&[Value]) -> Result<Type>,
+    imp: impl FnOnce(&[Value], &Type) -> Result<Value>,
+) -> Result<Value> {
     if let Some(missing) = spec.params.get(args.len()) {
         let qual = if spec.var.is_some() { " at least" } else { "" };
         bail!(
@@ -237,7 +257,7 @@ pub(crate) fn call(name: &str, args: &[Value], env: &FnEnv) -> Result<Value> {
         );
     }
     let marked = args.iter().any(Value::has_marks);
-    apply(name, spec, args, env).map_err(|e| match marked {
+    apply(spec, args, ret, imp).map_err(|e| match marked {
         false => e,
         true => match e.downcast_ref::<Unsupported>() {
             Some(_) => Unsupported(SENSITIVE_ERROR.into()).into(),
@@ -246,7 +266,12 @@ pub(crate) fn call(name: &str, args: &[Value], env: &FnEnv) -> Result<Value> {
     })
 }
 
-fn apply(name: &str, spec: &Spec, args: &[Value], env: &FnEnv) -> Result<Value> {
+fn apply(
+    spec: &Spec,
+    args: &[Value],
+    ret: impl FnOnce(&[Value]) -> Result<Type>,
+    imp: impl FnOnce(&[Value], &Type) -> Result<Value>,
+) -> Result<Value> {
     // hclsyntax: each argument converted to its parameter's type, marks kept where they are.
     let mut args = args
         .iter()
@@ -288,12 +313,12 @@ fn apply(name: &str, spec: &Spec, args: &[Value], env: &FnEnv) -> Result<Value> 
     }
     let ret = match dynamic {
         true => Type::Dynamic,
-        false => functions::return_type(name, &args, &spec.ret)?,
+        false => ret(&args)?,
     };
     if dynamic || unknown {
         return Ok(Value::unknown(ret).mark(marks));
     }
-    Ok(functions::implementation(name, &args, &ret, env)?.mark(marks))
+    Ok(imp(&args, &ret)?.mark(marks))
 }
 
 /// Whether `v`'s type is `Dynamic` (only a null or unknown can be), without computing the type.

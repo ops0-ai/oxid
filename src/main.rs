@@ -549,6 +549,7 @@ async fn main() -> Result<()> {
             .init();
     };
 
+    executor::provider_functions::set_cache_dir(format!("{}/providers", cli.working_dir).into());
     let result = match cli.command {
         Commands::Init { upgrade } => cmd_init(&cli, upgrade).await,
         Commands::Plan {

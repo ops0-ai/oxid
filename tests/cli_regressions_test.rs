@@ -7125,3 +7125,154 @@ fn removed_blocks_match_every_module_instance() {
         "{t}"
     );
 }
+
+// ─── Provider-defined functions ─────────────────────────────────────────────
+
+/// `provider::<name>::<function>` calls the provider (hashicorp/time, used only for its
+/// functions: installed and locked by init, started unconfigured) in locals, `for_each`,
+/// resource arguments, outputs and a module with its own local name, with OpenTofu's values
+/// and errors.
+#[test]
+fn test_provider_functions_evaluate_like_opentofu() {
+    let dir = project(
+        r#"
+terraform {
+  required_providers {
+    time = { source = "hashicorp/time", version = "0.13.1" }
+  }
+}
+locals {
+  parsed = provider::time::rfc3339_parse("2023-07-25T23:43:16Z")
+}
+resource "terraform_data" "x" {
+  for_each = toset([local.parsed.month_name, local.parsed.weekday_name])
+  input    = provider::time::duration_parse("${local.parsed.minute}m").seconds
+}
+module "m" {
+  source = "./m"
+}
+output "year" {
+  value = local.parsed.year
+}
+output "later" {
+  value = provider::time::unix_timestamp_parse(terraform_data.x["July"].output).rfc3339
+}
+output "alias_form" {
+  value = provider::time::other::rfc3339_parse("2024-01-01T00:00:00Z").year_day
+}
+output "caught" {
+  value = try(provider::time::rfc3339_parse("bad"), "fallback")
+}
+output "mod" {
+  value = module.m.out
+}
+"#,
+    );
+    let m = dir.path().join("m");
+    std::fs::create_dir(&m).unwrap();
+    std::fs::write(
+        m.join("main.tf"),
+        r#"
+terraform {
+  required_providers {
+    t = { source = "hashicorp/time" }
+  }
+}
+output "out" {
+  value = provider::t::duration_parse("1h").minutes
+}
+"#,
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let lock = std::fs::read_to_string(dir.path().join(".terraform.lock.hcl")).unwrap();
+    assert!(
+        lock.contains("registry.terraform.io/hashicorp/time"),
+        "{lock}"
+    );
+
+    let t = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        t.contains(r#"terraform_data.x["July"] will be created"#),
+        "{t}"
+    );
+    assert!(
+        t.contains(r#"terraform_data.x["Tuesday"] will be created"#),
+        "{t}"
+    );
+    assert!(t.contains("+ input  = 2580"), "{t}");
+    // An unknown argument: the function is not called, its result is unknown.
+    assert!(t.contains("+ later      = (known after apply)"), "{t}");
+    for line in [
+        "+ year       = 2023",
+        "+ alias_form = 1",
+        "+ caught     = \"fallback\"",
+        "+ mod        = 60",
+    ] {
+        assert!(t.contains(line), "{line}:\n{t}");
+    }
+    // The framework's own log of a function error is not shown.
+    assert!(!t.contains("Response contains function error"), "{t}");
+
+    let t = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert!(t.contains(r#"later      = "1970-01-01T00:43:00Z""#), "{t}");
+    let t = ok(oxid(dir.path(), &["plan"]));
+    assert!(t.contains("No changes."), "{t}");
+
+    let error = |expr: &str| {
+        std::fs::write(
+            dir.path().join("case.tf"),
+            format!("output \"case\" {{\n  value = {expr}\n}}\n"),
+        )
+        .unwrap();
+        let o = oxid(dir.path(), &["plan"]);
+        assert!(!o.status.success(), "{expr}: {}", text(&o));
+        text(&o)
+    };
+    for (expr, want) in [
+        (
+            r#"provider::time::rfc3339_parse("bad")"#,
+            r#"Invalid value for "timestamp" parameter: Error parsing RFC3339 timestamp: "bad" is not a valid RFC3339 timestamp."#,
+        ),
+        (
+            r#"provider::time::rfc3339_parse(null)"#,
+            r#"Invalid value for "timestamp" parameter: argument must not be null."#,
+        ),
+        (
+            r#"provider::time::unix_timestamp_parse("abc")"#,
+            r#"Invalid value for "unix_timestamp" parameter: a number is required."#,
+        ),
+        (
+            r#"provider::time::rfc3339_parse()"#,
+            r#"Not enough function arguments: function "provider::time::rfc3339_parse" expects 1 argument(s). Missing value for "timestamp"."#,
+        ),
+        (
+            r#"provider::time::nope(1)"#,
+            r#"Function not found in provider: Function "provider::time::nope" was not registered by provider"#,
+        ),
+    ] {
+        let t = error(expr);
+        assert!(t.contains(want), "{expr}:\n{t}");
+    }
+}
+
+/// A function's provider must be in the calling module's `required_providers` (OpenTofu's
+/// graph builder refuses it otherwise), which validate checks without starting providers.
+#[test]
+fn test_provider_function_needs_required_provider() {
+    for (expr, want) in [
+        (
+            "provider::nope::f()",
+            r#"Unknown function provider: Provider "nope" does not exist within the required_providers of this module"#,
+        ),
+        (
+            "provider::a::b::c::d()",
+            r#"invalid provider function "provider::a::b::c::d": expected provider::<name>::<function> or provider::<name>::<alias>::<function>"#,
+        ),
+    ] {
+        let dir = project(&format!("output \"o\" {{\n  value = {expr}\n}}\n"));
+        let o = oxid(dir.path(), &["validate"]);
+        let t = text(&o);
+        assert!(!o.status.success() && t.contains(want), "{expr}:\n{t}");
+    }
+}

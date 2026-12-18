@@ -103,7 +103,9 @@ Oxid reads `.tf`, `.tf.json`, `.tofu` and `.tofu.json` files, `.tfvars`, `-var`,
 
 Modules work as in OpenTofu: local paths, registry modules (registry.opentofu.org by default, or any registry host), `git::` and `https://` archives, with `count`, `for_each`, `depends_on`, `providers` and nested modules. `oxid init` installs them into `.terraform/modules` and pins each by hash. `dynamic` blocks, template directives, `moved` and `removed` blocks, preconditions and postconditions, `replace_triggered_by`, `lifecycle { destroy = false }`, `terraform_data` and `terraform_remote_state` (local and s3 backends) all run.
 
-Not supported yet, and Oxid stops with an error naming them: `check`, `import` and `ephemeral` blocks, provisioners, override files, provider-defined functions (`provider::`), modules in YAML configurations, module sources other than local, registry, git and https (`s3::`, `gcs::`, `hg::`), and variables in a module's `source` or `version`. Full list: [Language support](https://oxid.sh/docs/language-support). Run `oxid plan` on a configuration before relying on it.
+Provider-defined functions (`provider::<name>::<function>`, also with an alias) call the provider that `required_providers` names in the calling module, as OpenTofu does: `oxid init` installs and locks a provider used only for its functions.
+
+Not supported yet, and Oxid stops with an error naming them: `check`, `import` and `ephemeral` blocks, provisioners, override files, the built-in `terraform` provider's functions, modules in YAML configurations, module sources other than local, registry, git and https (`s3::`, `gcs::`, `hg::`), and variables in a module's `source` or `version`. Full list: [Language support](https://oxid.sh/docs/language-support). Run `oxid plan` on a configuration before relying on it.
 
 ## Install
 

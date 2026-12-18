@@ -3,7 +3,8 @@
 # for one minimal config per provider, then a PASS/FAIL table.
 #
 # Usage: tests/e2e/provider_matrix.sh [case...]
-#   default cases: random noblock indexed null time tls local external archive shell modules
+#   default cases: random noblock indexed null time functions tls local external archive shell
+#                  modules
 #                  docker aws localstack gcp
 #   (modules: tests/e2e/08-modules, nested local modules)
 # Env:
@@ -27,7 +28,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
 CACHE=${E2E_PROVIDER_CACHE:-$HOME/.cache/oxid-e2e/providers}
 GCP_PROJECT=${GCP_PROJECT:-ops0-470113}
-CASES=${*:-random noblock indexed null time tls local external archive shell modules docker aws localstack gcp}
+CASES=${*:-random noblock indexed null time functions tls local external archive shell modules docker aws localstack gcp}
 ROOT=$(mktemp -d -t oxid-matrix)
 RUN_ID=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)
 export NO_COLOR=1
@@ -117,6 +118,24 @@ terraform {
 }
 provider "time" {}
 resource "time_static" "t" {}
+EOF
+}
+
+# Provider-defined functions (providers used only for them) in for_each, arguments, outputs.
+cfg_functions() { cat <<'EOF'
+terraform {
+  required_providers {
+    time      = { source = "hashicorp/time", version = "0.13.1" }
+    cfncompat = { source = "cdktn-io/cfncompat", version = "0.4.0" }
+  }
+}
+resource "terraform_data" "d" {
+  for_each = toset(provider::cfncompat::split(",", "a,b"))
+  input    = provider::cfncompat::join("-", [each.key, provider::time::rfc3339_parse("2024-02-29T00:00:00Z").month_name])
+}
+output "joined" {
+  value = provider::cfncompat::join(",", [for d in terraform_data.d : d.output])
+}
 EOF
 }
 

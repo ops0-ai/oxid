@@ -362,6 +362,21 @@ impl ResourceEngine {
         }
     }
 
+    /// What the run's evaluations call `provider::…` functions with (see
+    /// [`super::provider_functions`]).
+    pub fn provider_functions(
+        &self,
+        workspace: &WorkspaceConfig,
+    ) -> Arc<super::provider_functions::ProviderFunctions> {
+        let host = Arc::new(super::provider_functions::ProviderFunctions::new(
+            Arc::clone(&self.provider_manager),
+            workspace,
+        ));
+        // Graphs built without the run's environment call functions with it too.
+        super::provider_functions::install(Arc::clone(&host));
+        host
+    }
+
     /// Whether plans work out the masked attributes of unchanged resources (default: yes).
     /// Turn off when only the changes are shown: masking is the costly part of a large plan.
     pub fn mask_unchanged(mut self, yes: bool) -> Self {
@@ -453,6 +468,7 @@ impl ResourceEngine {
             super::functions::FnEnv::new(super::functions::Phase::Plan, chrono::Utc::now());
         // The files functions read, for a saved plan to check at apply.
         env.reads = Some(Arc::default());
+        env.functions = Some(self.provider_functions(workspace));
         // Parsed once: the data sources read to expand and the prior states take them.
         let mut stored: HashMap<String, StoredInstance> = rows
             .iter()
@@ -1214,10 +1230,11 @@ impl ResourceEngine {
         let var_defaults = build_variable_defaults(workspace)?;
         let types = self.state_types_of(workspace, &provider_map).await;
         // `plantimestamp()` is the plan's.
-        let env = super::functions::FnEnv::new(
+        let mut env = super::functions::FnEnv::new(
             super::functions::Phase::Apply,
             plan.plan_timestamp.unwrap_or_else(chrono::Utc::now),
         );
+        env.functions = Some(self.provider_functions(workspace));
 
         let pm = Arc::clone(&self.provider_manager);
         let ws_id = workspace_id.to_string();
@@ -2396,7 +2413,9 @@ impl ResourceEngine {
             stored_states.insert(res.address.clone(), stored);
         }
         let types = self.state_types_of(workspace, &provider_map).await;
-        let env = super::functions::FnEnv::new(super::functions::Phase::Apply, chrono::Utc::now());
+        let mut env =
+            super::functions::FnEnv::new(super::functions::Phase::Apply, chrono::Utc::now());
+        env.functions = Some(self.provider_functions(workspace));
         let mut root = EvalScope::from_workspace(workspace)
             .with_graph(&graph)
             .with_secrets(stored_secrets(&stored_states))
@@ -2727,8 +2746,14 @@ impl ResourceEngine {
         refuse_builtin_unsupported(workspace)?;
         // Build variable defaults map for resolving var.xxx / local.xxx references
         let var_defaults = build_variable_defaults(workspace)?;
+        // A provider's configuration may call another's functions.
+        let env = super::functions::FnEnv {
+            functions: Some(self.provider_functions(workspace)),
+            ..Default::default()
+        };
         let ctx = EvalContext::plan_only(var_defaults)
-            .with_scope(Arc::new(EvalScope::from_workspace(workspace)));
+            .with_scope(Arc::new(EvalScope::from_workspace(workspace)))
+            .with_fn_env(env);
 
         // (instance source, version constraint, label for errors, user config, block paths)
         type Instance<'w> = (
@@ -3136,7 +3161,7 @@ fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Vec<No
 
 /// A provider source by registry address, as the graph builder writes a child's own
 /// configuration (`registry.terraform.io/hashicorp/aws`).
-fn provider_fqn(source: &str) -> String {
+pub(crate) fn provider_fqn(source: &str) -> String {
     let s = source.to_ascii_lowercase();
     match s.matches('/').count() {
         1 => format!("registry.terraform.io/{s}"),
@@ -3225,7 +3250,7 @@ fn json_version_constraint(ws: &WorkspaceConfig, fqn: &str) -> Option<String> {
 
 /// The version constraint of the provider `source` from every module's
 /// `required_providers` (joined, as each module's must hold), `>= 0.0.0` without one.
-fn version_constraint(workspace: &WorkspaceConfig, source: &str) -> String {
+pub(crate) fn version_constraint(workspace: &WorkspaceConfig, source: &str) -> String {
     let want = provider_fqn(source);
     let mut found: Vec<String> = Vec::new();
     for (_, ws) in config_tree(workspace) {

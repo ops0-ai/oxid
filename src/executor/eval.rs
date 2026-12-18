@@ -67,6 +67,8 @@ pub struct ConfigScope {
     pub outputs: HashMap<String, OutputConfig>,
     /// The module calls, by name.
     pub calls: BTreeMap<String, ModuleCall>,
+    /// `required_providers`: local name to source (`provider::<name>::<function>` names one).
+    pub required_providers: HashMap<String, String>,
 }
 
 /// A `module` block as its caller evaluates it.
@@ -137,6 +139,10 @@ impl ConfigScope {
                 .map(|o| (o.name.clone(), o.clone()))
                 .collect(),
             calls,
+            required_providers: (ws.terraform_settings.iter())
+                .flat_map(|tf| &tf.required_providers)
+                .map(|(name, req)| (name.clone(), req.source.clone()))
+                .collect(),
         }
     }
 }
@@ -2817,7 +2823,8 @@ fn call_function(
         _ => {
             let (expanded, args) = match (expand_last, args.split_last()) {
                 (true, Some((last, rest))) => {
-                    if !super::functions::is_function(name) {
+                    let provider = name.starts_with("provider::");
+                    if !provider && !super::functions::is_function(name) {
                         return Err(unsupported(format!(
                             "call to unknown function `{name}()` (not supported by oxid)"
                         )));
@@ -2835,7 +2842,10 @@ fn call_function(
                 .map(|a| eval_expr(a, ctx))
                 .collect::<Result<Vec<_>>>()?;
             values.extend(expanded);
-            super::funcspec::call(name, &values, &ctx.fn_env)
+            match name.starts_with("provider::") {
+                true => super::provider_functions::call(name, &values, ctx),
+                false => super::funcspec::call(name, &values, &ctx.fn_env),
+            }
         }
     }
 }
@@ -3225,7 +3235,10 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
             }
             Expression::FunctionCall { name, args, .. } => {
                 let name = name.strip_prefix("core::").unwrap_or(name);
-                if !is_builtin(name) && name != "try" && name != "can" {
+                if let Some(parsed) = super::provider_functions::parse_name(name) {
+                    // As OpenTofu's graph builder: the provider must be required here.
+                    super::provider_functions::source_of(parsed?.0, ctx)?;
+                } else if !is_builtin(name) && name != "try" && name != "can" {
                     // OpenTofu's try/can catch it: not an ordinary error.
                     return Err(unsupported(format!(
                         "call to unknown function `{name}()` (not supported by oxid)"

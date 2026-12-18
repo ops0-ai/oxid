@@ -246,6 +246,14 @@ impl ProviderSchema {
         })
     }
 
+    /// The signature of the function `name`, from the response's `functions`.
+    pub fn function(&self, name: &str) -> Result<Option<FunctionSignature>> {
+        match &self.raw {
+            RawSchema::V5(r) => r.functions.get(name).map(signature_v5).transpose(),
+            RawSchema::V6(r) => r.functions.get(name).map(signature_v6).transpose(),
+        }
+    }
+
     /// The type of a resource's objects: its block's implied type (OpenTofu's
     /// `Block.ImpliedType`), computed once per type.
     pub fn resource_type(&self, type_name: &str) -> Result<Type> {
@@ -499,7 +507,13 @@ impl ProviderConnection {
                                 .as_ref()
                                 .and_then(|p| p.get("@level"))
                                 .and_then(|l| l.as_str());
-                            let is_important = if quiet {
+                            // The framework logs a function's error, which the call
+                            // reports (or `try` catches).
+                            let function_error = parsed.as_ref().is_some_and(|p| {
+                                p.get("@message").and_then(|m| m.as_str())
+                                    == Some("Response contains function error")
+                            });
+                            let is_important = if quiet || function_error {
                                 false
                             } else if parsed.is_some() {
                                 matches!(level, Some("warn" | "error" | "fatal"))
@@ -1544,6 +1558,167 @@ impl ProviderConnection {
             .as_deref()
             .context("the provider schema is not loaded")
     }
+
+    /// The signature of the provider-defined function `name`: from GetProviderSchema's
+    /// `functions`, else from GetFunctions (a configured provider may define more), as
+    /// OpenTofu looks it up. A provider without GetFunctions has none beyond its schema's.
+    pub async fn function(&self, name: &str) -> Result<Option<FunctionSignature>> {
+        if let Some(sig) = self.schema()?.function(name)? {
+            return Ok(Some(sig));
+        }
+        let timeout_dur = std::time::Duration::from_secs(60);
+        let timed_out = || anyhow::anyhow!("GetFunctions RPC timed out after 60s");
+        let unimplemented = |s: &tonic::Status| s.code() == tonic::Code::Unimplemented;
+        match self.protocol_version {
+            ProtocolVersion::V5 => {
+                let mut client = self.v5_client.clone().context("No v5 client")?;
+                let request = super::tfplugin5::get_functions::Request {};
+                match tokio::time::timeout(timeout_dur, client.get_functions(request))
+                    .await
+                    .map_err(|_| timed_out())?
+                {
+                    Err(s) if unimplemented(&s) => Ok(None),
+                    r => {
+                        let inner = r.context("GetFunctions RPC failed")?.into_inner();
+                        check_diagnostics_v5(&inner.diagnostics)?;
+                        inner.functions.get(name).map(signature_v5).transpose()
+                    }
+                }
+            }
+            ProtocolVersion::V6 => {
+                let mut client = self.v6_client.clone().context("No v6 client")?;
+                let request = super::tfplugin6::get_functions::Request {};
+                match tokio::time::timeout(timeout_dur, client.get_functions(request))
+                    .await
+                    .map_err(|_| timed_out())?
+                {
+                    Err(s) if unimplemented(&s) => Ok(None),
+                    r => {
+                        let inner = r.context("GetFunctions RPC failed")?.into_inner();
+                        check_diagnostics_v6(&inner.diagnostics)?;
+                        inner.functions.get(name).map(signature_v6).transpose()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Call the provider-defined function `name` on `args` (each msgpack of its parameter's
+    /// type; a null as msgpack nil).
+    pub async fn call_function(&self, name: &str, args: Vec<Vec<u8>>) -> Result<FunctionResult> {
+        let timeout_dur = std::time::Duration::from_secs(60);
+        let timed_out = || anyhow::anyhow!("CallFunction RPC timed out after 60s");
+        let (result, error) = match self.protocol_version {
+            ProtocolVersion::V5 => {
+                let mut client = self.v5_client.clone().context("No v5 client")?;
+                let request = super::tfplugin5::call_function::Request {
+                    name: name.to_string(),
+                    arguments: args.into_iter().map(dynamic_v5).collect(),
+                };
+                let inner = tokio::time::timeout(timeout_dur, client.call_function(request))
+                    .await
+                    .map_err(|_| timed_out())?
+                    .context("CallFunction RPC failed")?
+                    .into_inner();
+                let result = inner.result.map(|dv| (dv.msgpack, dv.json));
+                (result, inner.error.map(|e| (e.text, e.function_argument)))
+            }
+            ProtocolVersion::V6 => {
+                let mut client = self.v6_client.clone().context("No v6 client")?;
+                let request = super::tfplugin6::call_function::Request {
+                    name: name.to_string(),
+                    arguments: args.into_iter().map(dynamic_v6).collect(),
+                };
+                let inner = tokio::time::timeout(timeout_dur, client.call_function(request))
+                    .await
+                    .map_err(|_| timed_out())?
+                    .context("CallFunction RPC failed")?
+                    .into_inner();
+                let result = inner.result.map(|dv| (dv.msgpack, dv.json));
+                (result, inner.error.map(|e| (e.text, e.function_argument)))
+            }
+        };
+        Ok(match error {
+            Some((text, argument)) => FunctionResult::Error { text, argument },
+            None => {
+                let (msgpack, json) = result.unwrap_or_default();
+                FunctionResult::Value { msgpack, json }
+            }
+        })
+    }
+}
+
+// ─── Provider-defined functions ──────────────────────────────────────────────
+
+/// A provider-defined function's signature (the protocol's `Function`).
+#[derive(Debug, Clone)]
+pub struct FunctionSignature {
+    pub params: Vec<FunctionParameter>,
+    pub variadic: Option<FunctionParameter>,
+    pub ret: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct FunctionParameter {
+    pub name: String,
+    pub ty: Type,
+    pub allow_null: bool,
+    pub allow_unknown: bool,
+}
+
+/// CallFunction's answer: the result (msgpack, or JSON; both empty for a null), or the
+/// provider's error and the index of the argument it is about.
+#[derive(Debug)]
+pub enum FunctionResult {
+    Value { msgpack: Vec<u8>, json: Vec<u8> },
+    Error { text: String, argument: Option<i64> },
+}
+
+/// A function type in the protocol (cty's JSON type form).
+fn function_type(t: &[u8]) -> Result<Type> {
+    std::str::from_utf8(t)
+        .map_err(anyhow::Error::from)
+        .and_then(crate::cty::json::type_from_text)
+}
+
+fn signature_v5(f: &super::tfplugin5::Function) -> Result<FunctionSignature> {
+    let param = |p: &super::tfplugin5::function::Parameter| {
+        Ok(FunctionParameter {
+            name: p.name.clone(),
+            ty: function_type(&p.r#type)?,
+            allow_null: p.allow_null_value,
+            allow_unknown: p.allow_unknown_values,
+        })
+    };
+    let ret = f
+        .r#return
+        .as_ref()
+        .context("the function has no return type")?;
+    Ok(FunctionSignature {
+        params: f.parameters.iter().map(param).collect::<Result<_>>()?,
+        variadic: f.variadic_parameter.as_ref().map(param).transpose()?,
+        ret: function_type(&ret.r#type)?,
+    })
+}
+
+fn signature_v6(f: &super::tfplugin6::Function) -> Result<FunctionSignature> {
+    let param = |p: &super::tfplugin6::function::Parameter| {
+        Ok(FunctionParameter {
+            name: p.name.clone(),
+            ty: function_type(&p.r#type)?,
+            allow_null: p.allow_null_value,
+            allow_unknown: p.allow_unknown_values,
+        })
+    };
+    let ret = f
+        .r#return
+        .as_ref()
+        .context("the function has no return type")?;
+    Ok(FunctionSignature {
+        params: f.parameters.iter().map(param).collect::<Result<_>>()?,
+        variadic: f.variadic_parameter.as_ref().map(param).transpose()?,
+        ret: function_type(&ret.r#type)?,
+    })
 }
 
 // ─── Result Types ────────────────────────────────────────────────────────────

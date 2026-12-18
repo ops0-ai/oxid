@@ -53,6 +53,8 @@ pub struct FnEnv {
     /// The files functions read (path as read, SHA-256 of the contents), when kept: a saved
     /// plan records those its plan read, and apply checks them before changing anything.
     pub reads: Option<std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>>,
+    /// What `provider::…` functions are called with; `None` where no provider runs.
+    pub functions: Option<std::sync::Arc<super::provider_functions::ProviderFunctions>>,
 }
 
 impl FnEnv {
@@ -61,6 +63,7 @@ impl FnEnv {
             plan_timestamp: Some(plan_timestamp),
             phase: Some(phase),
             reads: None,
+            functions: None,
         }
     }
 
