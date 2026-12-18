@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.7.1-rc.1 (2026-12-18, pre-release)
+## v0.7.1 (2026-12-18)
 
 ### Upgrading from 0.7.0
 
