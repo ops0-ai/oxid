@@ -41,9 +41,17 @@ fi
 
 ARTIFACT="oxid-${OS}${LIBC}-${ARCH}"
 
-# Get latest version
-echo "Fetching latest oxid release..."
-VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | cut -d'"' -f4)
+# OXID_VERSION picks a release (such as v0.7.1-rc.1); otherwise the latest stable one
+if [ -n "${OXID_VERSION:-}" ]; then
+  VERSION="v${OXID_VERSION#v}"
+  if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+    echo "Error: OXID_VERSION must look like v0.7.1 or v0.7.1-rc.1, got: ${OXID_VERSION}" >&2
+    exit 1
+  fi
+else
+  echo "Fetching latest oxid release..."
+  VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | cut -d'"' -f4)
+fi
 
 if [ -z "$VERSION" ]; then
   echo "Error: Could not determine latest version" >&2
