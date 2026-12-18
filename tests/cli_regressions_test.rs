@@ -7250,6 +7250,11 @@ output "out" {
             r#"provider::time::nope(1)"#,
             r#"Function not found in provider: Function "provider::time::nope" was not registered by provider"#,
         ),
+        // A configuration error, not the function's: `try` passes it on, as in OpenTofu.
+        (
+            r#"try(provider::time::nope(1), "caught")"#,
+            r#"Function not found in provider: Function "provider::time::nope" was not registered by provider"#,
+        ),
     ] {
         let t = error(expr);
         assert!(t.contains(want), "{expr}:\n{t}");

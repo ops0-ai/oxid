@@ -2746,9 +2746,14 @@ impl ResourceEngine {
         refuse_builtin_unsupported(workspace)?;
         // Build variable defaults map for resolving var.xxx / local.xxx references
         let var_defaults = build_variable_defaults(workspace)?;
-        // A provider's configuration may call another's functions.
+        // A provider's configuration may call another's functions. Not the fallback host:
+        // what it finds before the providers run is not what later evaluations should get.
+        let host = super::provider_functions::ProviderFunctions::new(
+            Arc::clone(&self.provider_manager),
+            workspace,
+        );
         let env = super::functions::FnEnv {
-            functions: Some(self.provider_functions(workspace)),
+            functions: Some(Arc::new(host)),
             ..Default::default()
         };
         let ctx = EvalContext::plan_only(var_defaults)

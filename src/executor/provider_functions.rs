@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
 
-use super::eval::EvalContext;
+use super::eval::{EvalContext, InvalidReference};
 use super::funcspec::{self, Param, Spec, N, U};
 use crate::config::types::WorkspaceConfig;
 use crate::cty::{Type, Unsupported, Value};
@@ -260,10 +260,11 @@ pub(crate) fn parse_name(name: &str) -> Option<Result<(&str, Option<&str>, &str)
     Some(match parts[..] {
         [local, function] => Ok((local, None, function)),
         [local, alias, function] => Ok((local, Some(alias), function)),
-        _ => Err(anyhow!(
+        _ => Err(InvalidReference(format!(
             "Unable to parse provider function: invalid provider function {name:?}: expected \
              provider::<name>::<function> or provider::<name>::<alias>::<function>"
-        )),
+        ))
+        .into()),
     })
 }
 
@@ -271,10 +272,11 @@ pub(crate) fn parse_name(name: &str) -> Option<Result<(&str, Option<&str>, &str)
 pub(crate) fn source_of<'a>(local: &str, ctx: &'a EvalContext) -> Result<&'a str> {
     match ctx.scope.config.required_providers.get(local) {
         Some(source) => Ok(source),
-        None => bail!(
+        None => Err(InvalidReference(format!(
             "Unknown function provider: Provider {local:?} does not exist within the \
              required_providers of this module"
-        ),
+        ))
+        .into()),
     }
 }
 
@@ -298,8 +300,14 @@ pub(crate) fn call(name: &str, args: &[Value], ctx: &EvalContext) -> Result<Valu
     };
     let host = &*host;
     let module = ctx.scope.config.path.as_str();
-    let Some(r) = host.resolve(module, local, alias, source, function)? else {
-        bail!("Function not found in provider: Function {name:?} was not registered by provider");
+    // Finding the function (and starting its provider) comes before evaluation in OpenTofu:
+    // its errors are the configuration's, which `try` and `can` do not catch.
+    let resolved = host.resolve(module, local, alias, source, function);
+    let Some(r) = resolved.map_err(|e| InvalidReference(format!("{e:#}")))? else {
+        return Err(InvalidReference(format!(
+            "Function not found in provider: Function {name:?} was not registered by provider"
+        ))
+        .into());
     };
     funcspec::call_with(
         name,
