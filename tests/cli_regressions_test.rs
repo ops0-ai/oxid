@@ -3342,6 +3342,50 @@ fn graph_labels_data_sources_once() {
     assert!(!dot.contains("data.data."), "{dot}");
 }
 
+/// `oxid graph` escapes the quotes in `for_each` instance keys, so Graphviz reads the output.
+#[test]
+fn graph_escapes_for_each_instance_keys() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nmodule \"a\" {{\n  source   = \"./m\"\n  for_each = toset([\"x\"])\n}}\n"
+    ));
+    std::fs::create_dir(dir.path().join("m")).unwrap();
+    std::fs::write(
+        dir.path().join("m/main.tf"),
+        "resource \"null_resource\" \"r\" {}\n",
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["graph"]);
+    let dot = String::from_utf8_lossy(&o.stdout).to_string();
+    ok(o);
+    assert!(
+        dot.contains(r#"label="module.a[\"x\"].null_resource.r\nnull_resource""#),
+        "{dot}"
+    );
+    // Graphviz, when installed, must parse it.
+    if let Ok(mut child) = Command::new("dot")
+        .arg("-Tsvg")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(dot.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "dot rejected the graph: {}\n{dot}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 // ─── v0.5.0 release fixes ──────────────────────────────────────────────────────
 
 /// `oxid` with `input` on stdin (for confirmation prompts).

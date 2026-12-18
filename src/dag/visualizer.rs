@@ -1,5 +1,7 @@
 use petgraph::graph::DiGraph;
 
+use super::resource_graph::dot_escape;
+
 /// Convert the module dependency graph to DOT format for visualization.
 pub fn to_dot(graph: &DiGraph<String, ()>) -> String {
     let mut lines = Vec::new();
@@ -8,15 +10,17 @@ pub fn to_dot(graph: &DiGraph<String, ()>) -> String {
     lines.push("    node [shape=box, style=filled, fillcolor=lightblue];".to_string());
 
     for idx in graph.node_indices() {
-        lines.push(format!(
-            "    \"{}\" [label=\"{}\"];",
-            graph[idx], graph[idx]
-        ));
+        let name = dot_escape(&graph[idx]);
+        lines.push(format!("    \"{name}\" [label=\"{name}\"];"));
     }
 
     for edge in graph.edge_indices() {
         let (from, to) = graph.edge_endpoints(edge).unwrap();
-        lines.push(format!("    \"{}\" -> \"{}\";", graph[from], graph[to]));
+        lines.push(format!(
+            "    \"{}\" -> \"{}\";",
+            dot_escape(&graph[from]),
+            dot_escape(&graph[to])
+        ));
     }
 
     lines.push("}".to_string());

@@ -2095,6 +2095,14 @@ pub fn reverse_topological_order(graph: &ResourceGraph) -> Result<Vec<NodeIndex>
     Ok(order)
 }
 
+/// Escape text for a double-quoted DOT string: instance keys like
+/// `module.a["x"]` carry quotes, and a backslash would start a DOT escape.
+pub fn dot_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 /// Generate DOT representation of the resource graph.
 pub fn to_dot(graph: &ResourceGraph) -> String {
     let mut dot = String::from("digraph resources {\n");
@@ -2108,13 +2116,19 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
                 address,
                 resource_type,
                 ..
-            } => (format!("{}\\n{}", address, resource_type), "#a8d8a8"),
+            } => (
+                format!("{}\\n{}", dot_escape(address), dot_escape(resource_type)),
+                "#a8d8a8",
+            ),
             DagNode::DataSource {
                 address,
                 resource_type,
                 ..
-            } => (format!("{}\\n{}", address, resource_type), "#a8c8d8"),
-            DagNode::Output { name, .. } => (format!("output.{}", name), "#d8d8a8"),
+            } => (
+                format!("{}\\n{}", dot_escape(address), dot_escape(resource_type)),
+                "#a8c8d8",
+            ),
+            DagNode::Output { name, .. } => (format!("output.{}", dot_escape(name)), "#d8d8a8"),
         };
         dot.push_str(&format!(
             "  n{} [label=\"{}\", fillcolor=\"{}\"];\n",
