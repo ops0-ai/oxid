@@ -424,6 +424,73 @@ fn test_dynamic_values_compare_with_their_types() {
     assert!(!known_values_match(&l, &st));
 }
 
+/// `ignore_changes` with a string index into a dynamic value, as OpenTofu 1.11.5's
+/// `processIgnoreChangesIndividual` (checked with `tofu plan`): the last step into an object
+/// ignores the whole object; a step in the middle into an object ignores nothing; into a map
+/// it names the element.
+#[test]
+fn test_ignore_changes_string_indexes_in_dynamic_values() {
+    use oxid::executor::engine::apply_ignore_changes;
+    let wrapped = |v: &Value| json::to_oxid_json(v, &Type::Dynamic).unwrap().0;
+    let read = |j: &serde_json::Value| json::from_oxid_json(j, &Type::Dynamic).unwrap();
+    let prior_v = obj(&[("a", s("1")), ("b", list(Type::String, vec![s("x")]))]);
+    let config_v = obj(&[
+        ("a", int(2)),
+        ("b", list(Type::String, vec![s("y"), s("z")])),
+        ("c", Value::Bool(true)),
+    ]);
+    let prior = serde_json::json!({"input": wrapped(&prior_v)});
+    let config = serde_json::json!({"input": wrapped(&config_v)});
+    let ignore = |p: &str| read(&apply_ignore_changes(&config, &prior, &[p.to_string()])["input"]);
+    assert_eq!(ignore(r#"input["a"]"#), prior_v, "tofu: No changes");
+    assert_eq!(ignore(r#"input["b"][0]"#), config_v, "tofu: b replaced");
+    let mut kept = config_v.clone();
+    if let Value::Object(m) = &mut kept {
+        let mut m2 = (**m).clone();
+        m2.insert("a".into(), s("1"));
+        kept = Value::object(m2);
+    }
+    assert_eq!(ignore("input.a"), kept);
+    // Into a map: the element.
+    let map = |v: &str| {
+        Value::map(
+            Type::String,
+            [("k".into(), s(v)), ("j".into(), s(v))].into(),
+        )
+        .unwrap()
+    };
+    let prior = serde_json::json!({"m": wrapped(&map("old"))});
+    let config = serde_json::json!({"m": wrapped(&map("new"))});
+    let kept = apply_ignore_changes(&config, &prior, &[r#"m["k"]"#.to_string()]);
+    let want = Value::map(
+        Type::String,
+        [("k".into(), s("old")), ("j".into(), s("new"))].into(),
+    )
+    .unwrap();
+    assert_eq!(read(&kept["m"]), want);
+}
+
+/// A typed null in a dynamic position is null to ProposedNew (cty's `IsNull`): an optional and
+/// computed attribute keeps its prior value.
+#[test]
+fn test_typed_null_dynamic_config_keeps_the_prior_value() {
+    let schema = serde_json::json!({"block": {"attributes": [
+        {"name": "body", "type": "dynamic", "optional": true, "computed": true}
+    ]}});
+    let null_typed = json::to_oxid_json(&Value::null(Type::object([].into())), &Type::Dynamic)
+        .unwrap()
+        .0;
+    assert!(json::wrapped_json(&null_typed).is_some());
+    let prior = serde_json::json!({"body": {"a": 1}});
+    for config in [
+        serde_json::json!({"body": null}),
+        serde_json::json!({ "body": null_typed }),
+    ] {
+        let proposed = oxid::executor::engine::proposed_state(Some(&schema), &prior, &config, &[]);
+        assert_eq!(proposed, prior, "{config}");
+    }
+}
+
 // ─── end to end, with OpenTofu ─────────────────────────────────────────────────
 
 fn text(o: &Output) -> String {
@@ -459,6 +526,30 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+/// A mark inside a dynamic value that `ignore_changes` keeps stays on its part: `nonsensitive`
+/// of the whole value still refuses the output, as `tofu apply` does ("Output refers to
+/// sensitive values"); the second cold review found it shown.
+#[test]
+fn test_marks_kept_by_ignore_changes_stay_inside_dynamic_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = r#"
+resource "terraform_data" "a" {
+  input = { a = sensitive("s3cr3t"), b = "p" }
+  lifecycle { ignore_changes = [input] }
+}
+"#;
+    std::fs::write(d.join("main.tf"), config).unwrap();
+    oxid(d, &["init"]);
+    oxid(d, &["apply", "--auto-approve"]);
+    let output = "output \"o\" { value = nonsensitive(terraform_data.a.input) }\n";
+    std::fs::write(d.join("main.tf"), format!("{config}{output}")).unwrap();
+    let o = run(d, &["apply", "--auto-approve"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(!t.contains("s3cr3t"), "{t}");
 }
 
 const TERRAFORM_DATA: &str = r#"

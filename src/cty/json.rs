@@ -872,6 +872,11 @@ pub fn same_json(a: &Json, b: &Json) -> bool {
     }
 }
 
+/// Whether `j` is null, also a typed null written with its type (cty's `IsNull`).
+pub fn is_null_json(j: &Json) -> bool {
+    j.is_null() || wrapped_json(j).is_some_and(|(_, v)| v.is_null())
+}
+
 /// Whether `j` is a value written with its type (see [`TYPED_KEY`]): a dynamic value, whose
 /// objects and maps OpenTofu shows as objects.
 pub fn is_wrapped(j: &Json) -> bool {

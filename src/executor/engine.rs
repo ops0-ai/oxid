@@ -3573,7 +3573,7 @@ fn warn_possible_moves(changes: &[PlannedChange]) {
 }
 
 /// Refuses deleting a row stored as `x[N]` when `x["N"]` is configured and the row was imported
-/// (its first history entry is an import), unless `-target` names it: oxid before 0.5 imported
+/// (its first history entry is an import), unless a `-target` is exactly its address: oxid before 0.5 imported
 /// numeric `for_each` keys unquoted, so it may be that very object, which OpenTofu would not
 /// delete. A row oxid created with `count` is deleted, as OpenTofu deletes it.
 async fn refuse_imported_numeric_keys(
@@ -3594,9 +3594,7 @@ async fn refuse_imported_numeric_keys(
         };
         a.key = Some(Key::Str(n.to_string()));
         let keyed = a.to_string();
-        if !configured.contains(keyed.as_str())
-            || targets.iter().any(|t| target_selects(t, &row.address))
-        {
+        if !configured.contains(keyed.as_str()) || targets.contains(&row.address) {
             continue;
         }
         let history = backend
@@ -3607,7 +3605,7 @@ async fn refuse_imported_numeric_keys(
             .min_by(|a, b| a.captured_at.cmp(&b.captured_at));
         if first.is_some_and(|h| h.action == "import") {
             anyhow::bail!(
-                "{old} was imported and {keyed} is configured: oxid before 0.5 imported numeric for_each keys unquoted, so it may be the same object, and it is not deleted. Add a moved block (from = {old}, to = {keyed}) or run `oxid state mv '{old}' '{keyed}'` to keep it, or delete it on purpose with a targeted apply (`-target={old}`).",
+                "{old} was imported and {keyed} is configured: oxid before 0.5 imported numeric for_each keys unquoted, so it may be the same object, and it is not deleted. Add a moved block (from = {old}, to = {keyed}) or run `oxid state mv '{old}' '{keyed}'` to keep it, or delete it on purpose with a targeted apply (`-target='{old}'`).",
                 old = row.address
             );
         }
@@ -3941,8 +3939,9 @@ impl NodePlanner {
                         ResourceAction::Create | ResourceAction::Update | ResourceAction::Replace
                     ),
                     false => {
+                        // Inside a dynamic value, with its type (cty's `Equals`).
                         let at = |v: &Option<serde_json::Value>| {
-                            v.as_ref().and_then(|v| json_at(v, path)).cloned()
+                            v.as_ref().and_then(|v| typed_part(v, path))
                         };
                         let after = at(&c.planned_state);
                         // A value stored plain by an earlier version equals it with its type.
@@ -5270,6 +5269,8 @@ pub fn kept_parts(marks: &[String], state: &serde_json::Value, ignore: &[String]
 
 /// Adds the saved-mark paths of every part inside `v` (at `path`).
 fn leaf_marks(v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    // A dynamic value (written with its type) by its value's parts.
+    let v = crate::cty::json::wrapped_json(v).map_or(v, |(_, inner)| inner);
     let mut each = |step: String, v: &serde_json::Value| {
         let p = format!("{path}[{step}]");
         leaf_marks(v, &p, out);
@@ -7047,16 +7048,14 @@ pub fn apply_ignore_changes(
     let mut out = serde_json::Value::Object(out);
     for path in ignore.iter().filter(|i| i.contains(['.', '['])) {
         let steps = ignore_path_steps(path);
-        // A path into a dynamic value (written with its type): replaced as a typed value, so
-        // the value's type follows the part it takes from the prior one.
-        if let Some(cfg) = out
-            .get_mut(&steps[0])
-            .filter(|v| crate::cty::json::is_wrapped(v))
-        {
-            if let Some(kept) =
-                (prior_obj.get(&steps[0])).and_then(|p| ignore_in_dynamic(cfg, p, &steps[1..]))
-            {
-                *cfg = kept;
+        // A path into a dynamic value (written with its type), at any depth: replaced as a
+        // typed value, so the value's type follows the part it takes from the prior one.
+        if let Some(d) = dynamic_prefix(&out, &steps) {
+            let part = json_at(prior, &steps[..d]).cloned();
+            if let (Some(slot), Some(p)) = (json_at_mut(&mut out, &steps[..d]), part) {
+                if let Some(kept) = ignore_in_dynamic(slot, &p, &steps[d..]) {
+                    *slot = kept;
+                }
             }
             continue;
         }
@@ -7069,8 +7068,33 @@ pub fn apply_ignore_changes(
     out
 }
 
+/// The length of the shortest prefix of `steps` at which `v` holds a dynamic value (written
+/// with its type).
+fn dynamic_prefix(v: &serde_json::Value, steps: &[String]) -> Option<usize> {
+    (1..=steps.len()).find(|&k| json_at(v, &steps[..k]).is_some_and(crate::cty::json::is_wrapped))
+}
+
+/// The part of `state` at `path`, a part inside a dynamic value written with its own type, so
+/// that comparing two of them compares types too (cty's `Equals`).
+fn typed_part(state: &serde_json::Value, path: &[String]) -> Option<serde_json::Value> {
+    use crate::cty::Type;
+    let Some(d) = dynamic_prefix(state, path) else {
+        return json_at(state, path).cloned();
+    };
+    let value = crate::cty::json::from_oxid_json(json_at(state, &path[..d])?, &Type::Dynamic);
+    let part = value_at(&value.ok()?, &path[d..])?;
+    Some(
+        crate::cty::json::to_oxid_json(&part, &Type::Dynamic)
+            .ok()?
+            .0,
+    )
+}
+
 /// `config`, a dynamic value written with its type, with the part at `steps` taken from
-/// `prior`'s, written again with the type that gives; `None` when either lacks the part.
+/// `prior`'s, written again with the type that gives; `None` when either lacks the part, or
+/// when OpenTofu's `processIgnoreChangesIndividual` ignores nothing: a string index
+/// (`["k"]`) into what is not a map ignores the whole value it indexes when it is the last
+/// step, and nothing when it is not.
 fn ignore_in_dynamic(
     config: &serde_json::Value,
     prior: &serde_json::Value,
@@ -7079,6 +7103,19 @@ fn ignore_in_dynamic(
     use crate::cty::Type;
     let read = |v| crate::cty::json::from_oxid_json(v, &Type::Dynamic).ok();
     let (config, prior) = (read(config)?, read(prior)?);
+    let mut steps = steps.to_vec();
+    for i in 0..steps.len() {
+        let parent = value_at(&config, &steps[..i])?;
+        if !steps[i].starts_with("[\"") || matches!(parent.ty(), Type::Map(_)) {
+            continue;
+        }
+        if i + 1 < steps.len() {
+            return None;
+        }
+        steps.truncate(i);
+        break;
+    }
+    let steps = &steps[..];
     let part = value_at(&prior, steps)?;
     value_at(&config, steps)?;
     let kept = replace_at(&config, steps, part)?;

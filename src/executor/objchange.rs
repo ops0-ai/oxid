@@ -8,6 +8,7 @@
 //! are handled like blocks of the same nesting: the attributes inside them get the same
 //! treatment, so computed values inside them are carried over too.
 
+use crate::cty::json::is_null_json;
 use serde_json::{Map, Value};
 
 /// `block` is a schema block as JSON (`{"attributes": [...], "block_types": [...]}`),
@@ -25,7 +26,7 @@ pub fn proposed_new(block: &Value, prior: &Value, config: &Value) -> Value {
         let computed = attr.get("computed").and_then(Value::as_bool) == Some(true);
         let c = cfg.get(name).unwrap_or(&Value::Null);
         let p = prior.get(name);
-        if computed && c.is_null() {
+        if computed && is_null_json(c) {
             // An optional nested attribute removed from config stays removed when the prior
             // holds configured values (Terraform's optionalValueNotComputable).
             let optional = attr.get("optional").and_then(Value::as_bool) == Some(true);
@@ -109,7 +110,7 @@ fn same_config(block: &Value, prior: &Value, config: &Value) -> bool {
         let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
         let computed = a.get("computed").and_then(Value::as_bool) == Some(true);
         let c = get(config, name);
-        (computed && c.is_null())
+        (computed && is_null_json(&c))
             || match nested_type(a) {
                 Some(nt) => same_nested(nesting(nt), nt, &get(prior, name), &c),
                 None => c == get(prior, name),
@@ -151,7 +152,9 @@ fn has_configured_value(mode: Option<i64>, nested: &Value, value: &Value) -> boo
             let v = obj.get(name).unwrap_or(&Value::Null);
             match nested_type(a) {
                 Some(nt) => has_configured_value(nesting(nt), nt, v),
-                None => a.get("computed").and_then(Value::as_bool) != Some(true) && !v.is_null(),
+                None => {
+                    a.get("computed").and_then(Value::as_bool) != Some(true) && !is_null_json(v)
+                }
             }
         })
     };

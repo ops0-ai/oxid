@@ -1253,10 +1253,18 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   plan no change (rather than an update, or a replacement through `replace_triggered_by`).
   The approved-plan check (`known_values_match`) compares inside dynamic values (with their
   types where the approved one is wholly typed), and `unknown_paths` names their parts.
-  `replace_triggered_by` attributes look into dynamic values (`json_at`); an `ignore_changes`
-  path inside one (`body.properties.a`) replaces that part as a typed value and writes the
-  value again with the type that gives (`ignore_in_dynamic`), so a prior part with more or
-  fewer attributes, or a longer list, is kept as stored, as OpenTofu keeps it.
+  `replace_triggered_by` attributes look into dynamic values and compare the part with its
+  type (`typed_part`); an `ignore_changes` path into one, at any depth (`body.properties.a`),
+  replaces that part as a typed value and writes the value again with the type that gives
+  (`ignore_in_dynamic`), so a prior part with more or fewer attributes, or a longer list, is
+  kept as stored, as OpenTofu keeps it. A string index follows OpenTofu's
+  `processIgnoreChangesIndividual` (checked with `tofu plan`): into a map it names the
+  element; as the last step into an object it ignores the whole object; in the middle into an
+  object it ignores nothing. A typed null in a dynamic position is null to ProposedNew
+  (`objchange`, `cty::json::is_null_json`), so an optional and computed attribute keeps its
+  prior value. The parts `ignore_changes` keeps (`kept_parts`/`leaf_marks`) are named inside
+  the value, so a mark inside it stays on its part: `nonsensitive` of the whole value is still
+  refused, as in OpenTofu.
 - **`terraform_data`** follows `resource_data.go`: `output` of a new or replaced object is an
   unknown of `input`'s type (`input` itself when null), of an updated one an unknown of
   `input`'s type (also when null); `input` and `triggers_replace` compare with their types
@@ -1282,7 +1290,8 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   pairs `x[N]` with `x["N"]`), naming `oxid state mv`. A row `x[N]` whose first history entry
   is an import, with `x["N"]` configured, is not deleted: plan refuses
   (`refuse_imported_numeric_keys`, as `refuse_collapsed_rows` does), naming a `moved` block,
-  `state mv` and a targeted apply; such a row may be an old import of that very instance.
+  `state mv` and a targeted apply (`-target` exactly the row's address); such a row may be an
+  old import of that very instance.
 - **Apply** prints `Apply complete! Resources: 0 added, 0 changed, 0 destroyed.` also when
   nothing changed, and lists outputs by name, as OpenTofu.
 - **Deliberate differences.** A mark inside a dynamic value marks the whole attribute (in the
@@ -1291,8 +1300,8 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   types are still not stored (`state export` warns; 0003 7.3). Rows an earlier version stored
   plain keep their guessed type until they change (`terraform_data` is unreleased, so only
   providers' dynamic attributes have such rows), and compare equal to any type meanwhile.
-  Marks saved inside a dynamic value (`kept_parts`) do not resolve through the wrapper, so
-  they mark the whole attribute (more, never less). Dynamic attributes of nested attributes
+  `drift` compares dynamic values by their values, so a type-only drift is not reported.
+  Dynamic attributes of nested attributes
   (`nested_type`) are decoded from JSON, so `tolist`/`toset`/`tomap` there still read as
   tuples and objects (azapi has none). The wrapper shows in `state history --json` and
   `oxid query`, which show what is stored.
