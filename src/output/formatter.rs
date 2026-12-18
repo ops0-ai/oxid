@@ -273,13 +273,17 @@ fn print_resource_change(change: &PlannedChange) {
         ResourceAction::Forget => (".", |s: &str| s.normal()),
         ResourceAction::NoOp => ("", |s: &str| s.normal()),
     };
-    // Attributes holding a dynamic value of an object type show as objects (unquoted keys).
-    let objects: std::collections::HashSet<String> = [&change.prior_state, &change.planned_state]
-        .into_iter()
-        .flatten()
+    // Attributes holding a dynamic value (written with its type) show their maps and objects
+    // as objects (unquoted keys), as OpenTofu shows a dynamic value.
+    let states = [
+        &change.prior_state,
+        &change.planned_state,
+        &change.user_config,
+    ];
+    let objects: std::collections::HashSet<String> = (states.into_iter().flatten())
         .filter_map(|s| s.as_object())
         .flat_map(|m| m.iter())
-        .filter(|(_, v)| crate::cty::json::is_wrapped_object(v))
+        .filter(|(_, v)| crate::cty::json::is_wrapped(v))
         .map(|(k, _)| k.clone())
         .collect();
     // Marked parts of an attribute show as "(sensitive value)", one that changes as another
@@ -953,7 +957,7 @@ fn resource_json(c: &PlannedChange, values: Option<&serde_json::Value>) -> serde
         entry["index"] = idx.clone();
     }
     // None known yet: no `values`, as OpenTofu writes it.
-    let values = values.map(omit_unknowns);
+    let values = values.map(|v| omit_unknowns(&plain(v)));
     if let Some(v) = values.filter(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
         entry["values"] = v;
     }
@@ -1018,14 +1022,9 @@ fn read_in_plan(c: &PlannedChange) -> bool {
 pub fn print_plan_json(plan: &PlanSummary) {
     use serde_json::json;
     let version = env!("CARGO_PKG_VERSION");
-    // Dynamic values as Terraform shows them, without oxid's type wrapper; in OpenTofu's
-    // order of resource instances.
+    // In OpenTofu's order of resource instances. Values keep oxid's type wrapper (dynamic
+    // values) for their sensitive shapes; shown as Terraform shows them, without it (`plain`).
     let mut changes: Vec<PlannedChange> = plan.changes.clone();
-    for c in &mut changes {
-        for state in [&mut c.prior_state, &mut c.planned_state, &mut c.user_config] {
-            state.iter_mut().for_each(crate::cty::json::strip_wrappers);
-        }
-    }
     changes.sort_by_cached_key(|c| tofu_order(&c.address));
     // A read during apply: what its configuration gives.
     let after = |c: &PlannedChange| match (&c.action, &c.planned_state) {
@@ -1042,7 +1041,8 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 ResourceAction::Replace if c.create_before_destroy => vec!["create", "delete"],
                 _ => action_to_tf_actions(&c.action),
             };
-            let after = after(c);
+            let typed_after = after(c);
+            let after = typed_after.as_ref().map(plain);
             let mut entry = json!({
                 "address": c.address,
                 "mode": mode,
@@ -1051,14 +1051,14 @@ pub fn print_plan_json(plan: &PlanSummary) {
                 "provider_name": normalize_provider_name(&c.provider_source),
                 "change": {
                     "actions": actions,
-                    "before": c.prior_state,
+                    "before": c.prior_state.as_ref().map(plain),
                     "after": after.as_ref().map(omit_unknowns),
                     "after_unknown": match after.as_ref().is_some_and(contains_unknown) {
                         true => build_after_unknown(after.as_ref()),
                         false => json!({}),
                     },
                     "before_sensitive": marked_sensitive_values(c.prior_state.as_ref(), c),
-                    "after_sensitive": marked_sensitive_values(after.as_ref(), c),
+                    "after_sensitive": marked_sensitive_values(typed_after.as_ref(), c),
                 }
             });
             if !module.is_empty() {
@@ -1236,13 +1236,65 @@ fn marked_sensitive_values(
     marks
 }
 
+/// oxid's JSON as Terraform shows it: dynamic values without their type wrapper.
+fn plain(v: &serde_json::Value) -> serde_json::Value {
+    let mut v = v.clone();
+    crate::cty::json::strip_wrappers(&mut v);
+    v
+}
+
+/// OpenTofu's `SensitiveAsBool` shape of `j`, a value of type `ty` (marks are set apart): an
+/// unknown list, set or tuple is `[]`, an unknown map or object `{}`, a null or a primitive
+/// false; the false parts of maps and objects are left out.
+fn typed_sensitive(ty: &crate::cty::Type, j: &serde_json::Value) -> serde_json::Value {
+    use crate::cty::Type;
+    use serde_json::Value as Json;
+    if let Some((t, v)) = crate::cty::json::wrapped_json(j) {
+        return typed_sensitive(&t, v);
+    }
+    let unknown = is_unknown(j);
+    let fields = |m: &serde_json::Map<String, Json>, t: &dyn Fn(&str) -> Type| {
+        let parts = m
+            .iter()
+            .map(|(k, x)| (k.clone(), typed_sensitive(&t(k), x)));
+        Json::Object(parts.filter(|(_, s)| *s != Json::Bool(false)).collect())
+    };
+    match (ty, j) {
+        (_, Json::Null) => Json::Bool(false),
+        (Type::List(_) | Type::Set(_) | Type::Tuple(_), _) if unknown => serde_json::json!([]),
+        (Type::Map(_) | Type::Object(_), _) if unknown => serde_json::json!({}),
+        (Type::List(e) | Type::Set(e), Json::Array(a)) => {
+            Json::Array(a.iter().map(|x| typed_sensitive(e, x)).collect())
+        }
+        (Type::Tuple(ts), Json::Array(a)) => Json::Array(
+            a.iter()
+                .zip(ts.iter())
+                .map(|(x, t)| typed_sensitive(t, x))
+                .collect(),
+        ),
+        (Type::Map(e), Json::Object(m)) => fields(m, &|_| (**e).clone()),
+        (Type::Object(o), Json::Object(m)) => {
+            fields(m, &|k| o.attrs.get(k).cloned().unwrap_or(Type::Dynamic))
+        }
+        _ => Json::Bool(false),
+    }
+}
+
 /// Build sensitive_values structure matching Terraform format.
-/// Objects get `{}` for each nested object, arrays get `[]` or `[false, ...]` etc.
+/// Objects get `{}` for each nested object, arrays get `[]` or `[false, ...]` etc.; a dynamic
+/// value (written with its type) by its type ([`typed_sensitive`]).
 fn build_sensitive_values(state: Option<&serde_json::Value>) -> serde_json::Value {
     match state {
         Some(serde_json::Value::Object(obj)) => {
             let mut result = serde_json::Map::new();
             for (key, value) in obj {
+                if crate::cty::json::is_wrapped(value) {
+                    let s = typed_sensitive(&crate::cty::Type::Dynamic, value);
+                    if s != serde_json::json!(false) {
+                        result.insert(key.clone(), s);
+                    }
+                    continue;
+                }
                 match value {
                     serde_json::Value::Object(_) => {
                         result.insert(key.clone(), build_sensitive_values(Some(value)));
@@ -1251,6 +1303,9 @@ fn build_sensitive_values(state: Option<&serde_json::Value>) -> serde_json::Valu
                         let inner: Vec<serde_json::Value> = arr
                             .iter()
                             .map(|v| match v {
+                                v if crate::cty::json::is_wrapped(v) => {
+                                    typed_sensitive(&crate::cty::Type::Dynamic, v)
+                                }
                                 serde_json::Value::Object(_) => build_sensitive_values(Some(v)),
                                 _ => serde_json::json!(false),
                             })

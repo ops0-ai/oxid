@@ -539,8 +539,8 @@ fn wrapped(t: &Tok) -> Option<(Type, &Tok)> {
     Some((Type::from_json(&to_serde(ty)).ok()?, v))
 }
 
-/// [`wrapped`] of JSON.
-fn wrapped_json(j: &Json) -> Option<(Type, &Json)> {
+/// [`wrapped`] of JSON: the type and the value of a value written with its type.
+pub fn wrapped_json(j: &Json) -> Option<(Type, &Json)> {
     let m = j.as_object().filter(|m| m.len() == 1)?;
     let [ty, v] = m.get(TYPED_KEY)?.as_array()?.as_slice() else {
         return None;
@@ -702,10 +702,10 @@ fn write_typed(v: &Value, ty: &Type, path: &mut Path, out: &mut String) -> Resul
 /// 7.2), with the paths of its marked parts: an unknown is [`UNKNOWN_SENTINEL`]; a number is a
 /// JSON number when `serde_json` writes the same value as cty's text, else a string of that
 /// text, which [`from_oxid_json`] reads back where `ty` has a number. A value in a `Dynamic`
-/// position of `ty` is plain JSON unless its type holds a list, set or map or it holds such a
-/// number, which are written with their type (`{TYPED_KEY: [type, value]}`, see
-/// [`TYPED_KEY`]) so they read back as they were (design 0003, 5.5). A known string equal to
-/// the sentinel is refused.
+/// position of `ty` is written with its type (`{TYPED_KEY: [type, value]}`, see [`TYPED_KEY`]),
+/// so it reads back as it was, unknown or null too (design 0002, 4.8); one whose type is
+/// dynamic (a null or unknown of no known type) is plain. A known string equal to the sentinel
+/// is refused.
 pub fn to_oxid_json(v: &Value, ty: &Type) -> Result<(Json, Vec<Path>)> {
     let paths = v.marked_paths().into_iter().map(|(p, _)| p).collect();
     let (v, _) = v.clone().unmark_deep();
@@ -770,48 +770,19 @@ fn oxid_json(v: &Value, ty: &Type) -> Result<Json> {
     })
 }
 
-/// A value in a `Dynamic` position (see [`to_oxid_json`]).
+/// A value in a `Dynamic` position (see [`to_oxid_json`]): with its type, unless that is
+/// dynamic (a null or unknown of no known type).
 fn dynamic_json(v: &Value) -> Result<Json> {
     let own = v.ty();
-    if own == Type::Dynamic {
-        return oxid_json_known_type(v, &own);
-    }
     let plain = oxid_json_known_type(v, &own)?;
     // By the type, so that a value is written alike whether or not it is known yet (an
-    // approved plan is compared with the plan at apply); a number JSON does not hold is
-    // the one case decided by the value.
-    if !has_collection(&own) && !has_string_number(&plain, &own) {
+    // approved plan is compared with the plan at apply).
+    if own == Type::Dynamic {
         return Ok(plain);
     }
     let mut m = serde_json::Map::new();
     m.insert(TYPED_KEY.into(), Json::Array(vec![own.to_json(), plain]));
     Ok(Json::Object(m))
-}
-
-/// Whether a list, set or map is anywhere in `ty`, which plain JSON reads back as a tuple or
-/// an object.
-fn has_collection(ty: &Type) -> bool {
-    match ty {
-        Type::List(_) | Type::Set(_) | Type::Map(_) => true,
-        Type::Object(o) => o.attrs.values().any(has_collection),
-        Type::Tuple(ts) => ts.iter().any(has_collection),
-        _ => false,
-    }
-}
-
-/// Whether `j`, written at type `ty`, holds a number as a string.
-fn has_string_number(j: &Json, ty: &Type) -> bool {
-    match (j, ty) {
-        (Json::String(s), Type::Number) => s != UNKNOWN_SENTINEL,
-        (Json::Array(a), Type::Tuple(ts)) => a
-            .iter()
-            .zip(ts.iter())
-            .any(|(x, t)| has_string_number(x, t)),
-        (Json::Object(m), Type::Object(o)) => m
-            .iter()
-            .any(|(k, x)| o.attrs.get(k).is_some_and(|t| has_string_number(x, t))),
-        _ => false,
-    }
 }
 
 /// [`oxid_json`] of `v` at its own type, whose only dynamic parts are nulls and unknowns.
@@ -879,14 +850,15 @@ pub fn strip_wrappers(j: &mut Json) {
     }
 }
 
-/// Whether `j` is a value written with its type (see [`TYPED_KEY`]) whose type is an object
-/// type: shown as an object, not as a map.
-pub fn is_wrapped_object(j: &Json) -> bool {
-    matches!(wrapped_json(j), Some((Type::Object(_), _)))
+/// Whether `j` is a value written with its type (see [`TYPED_KEY`]): a dynamic value, whose
+/// objects and maps OpenTofu shows as objects.
+pub fn is_wrapped(j: &Json) -> bool {
+    wrapped_json(j).is_some()
 }
 
 /// oxid's JSON as cty's (Terraform state's): each value written with its type (see
-/// [`TYPED_KEY`]) as `{"value": .., "type": ..}`. Other dynamic values stay plain JSON.
+/// [`TYPED_KEY`]) as `{"value": .., "type": ..}`. Dynamic values stored plain by earlier
+/// versions stay plain JSON (without a schema they cannot be found).
 pub fn wrappers_as_cty(j: &mut Json) {
     if let Some((ty, v)) = wrapped_json(j) {
         let mut m = serde_json::Map::new();

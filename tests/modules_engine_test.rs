@@ -1101,14 +1101,22 @@ fn test_builtin_terraform_data_plan_and_apply() {
     let t = "terraform_data";
     let new = json!({"id": null, "input": 1, "output": null, "triggers_replace": null});
     let planned = plan(t, None, Some(&new)).unwrap().planned_state.unwrap();
-    assert!(is_unknown(&planned["id"]) && is_unknown(&planned["output"]));
+    // `output` an unknown of `input`'s type (T9), written with it.
+    let unknown_number = oxid::cty::json::to_oxid_json(
+        &oxid::cty::Value::unknown(oxid::cty::Type::Number),
+        &oxid::cty::Type::Dynamic,
+    )
+    .unwrap()
+    .0;
+    assert!(is_unknown(&planned["id"]));
+    assert_eq!(planned["output"], unknown_number);
     let applied = apply(t, Some(&planned)).unwrap().new_state.unwrap();
     assert_eq!(applied["output"], json!(1));
     assert_eq!(applied["id"].as_str().unwrap().len(), 36);
     let input = json!({"id": applied["id"], "input": 2, "output": 1, "triggers_replace": null});
     let p = plan(t, Some(&applied), Some(&input)).unwrap();
     assert!(p.requires_replace.is_empty());
-    assert!(is_unknown(&p.planned_state.unwrap()["output"]));
+    assert_eq!(p.planned_state.unwrap()["output"], unknown_number);
     let triggers = json!({"id": applied["id"], "input": 1, "output": 1, "triggers_replace": [1]});
     let p = plan(t, Some(&applied), Some(&triggers)).unwrap();
     assert_eq!(p.requires_replace, ["triggers_replace"]);

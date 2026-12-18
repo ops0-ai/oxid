@@ -1787,6 +1787,8 @@ async fn cmd_apply(
                 .filter(|c| executor::engine::is_data_address(&c.address))
                 .filter_map(|c| Some((c.address.clone(), c.planned_state.clone()?)))
                 .collect();
+            // As OpenTofu, also when nothing changed.
+            let summary = "Apply complete! Resources: 0 added, 0 changed, 0 destroyed.";
             store_outputs(
                 &workspace,
                 &backend,
@@ -1795,7 +1797,7 @@ async fn cmd_apply(
                 &plan,
                 None,
                 types,
-                None,
+                Some(&summary),
             )
             .await?;
         }
@@ -2578,6 +2580,8 @@ async fn store_outputs(
     }
 
     Summary(pending).print();
+    // By name, as OpenTofu lists them.
+    values.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
     println!();
     println!("{}:", "Outputs".bold());
     println!();
@@ -2934,9 +2938,9 @@ async fn shown_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
     let instance = row_provider_instance(&r.provider_source);
     let source = provider::manager::split_instance(&instance).0.to_string();
     let pm = provider_manager(&cli.working_dir).cache_only();
-    let schemas = match !source.is_empty() && pm.is_locked(&source).unwrap_or(false) {
-        true => pm.load_schema(&source, ">= 0.0.0").await.ok(),
-        false => None,
+    let schemas = match source.is_empty() {
+        false => locked_schema(&pm, &source).await.ok(),
+        true => None,
     };
     let schema = schemas
         .as_ref()
@@ -2952,6 +2956,22 @@ async fn shown_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
     state::models::set_safe_marks(&marks, schema.as_deref(), attributes.as_ref())
 }
 
+/// The schema of provider `source` from the version oxid installed and locked (cache only:
+/// never a download that would change .terraform.lock.hcl, or a schema of another version);
+/// the built-in provider's own.
+async fn locked_schema(
+    pm: &provider::manager::ProviderManager,
+    source: &str,
+) -> Result<Arc<provider::protocol::ProviderSchema>> {
+    if executor::builtin_provider::is_builtin(source) {
+        return Ok(executor::builtin_provider::schema());
+    }
+    match pm.is_locked(source)? {
+        true => pm.load_schema(source, ">= 0.0.0").await,
+        false => Err(anyhow::anyhow!("not in .terraform.lock.hcl")),
+    }
+}
+
 /// The workspace's state as Terraform state JSON (`oxid state export`).
 async fn export_tfstate(
     cli: &Cli,
@@ -2960,7 +2980,7 @@ async fn export_tfstate(
 ) -> Result<Vec<u8>> {
     // Read under the workspace lock: no apply writes in between, so rows, outputs and serial
     // are one snapshot.
-    let (ws, resources, outputs) = with_workspace_lock(cli, backend, &ws.id, async {
+    let (ws, mut resources, outputs) = with_workspace_lock(cli, backend, &ws.id, async {
         let pending = backend
             .list_pending_ops(&ws.id, state::lock::process_holder())
             .await?;
@@ -3046,21 +3066,16 @@ async fn export_tfstate(
     }
     let pm = provider_manager(&cli.working_dir).cache_only();
     let mut schemas = std::collections::HashMap::new();
-    // Resource schemas, by base address.
+    // Resource schemas and their types, by base address.
     let mut resource_schemas = std::collections::HashMap::new();
+    let mut resource_types = std::collections::HashMap::new();
     for (b, instance, ty, data) in wanted {
         let source = provider::manager::split_instance(&instance).0.to_string();
         if source.is_empty() || resource_schemas.contains_key(&b) {
             continue; // no provider: refused by the export
         }
         if !schemas.contains_key(&source) {
-            // Only the locked versions oxid installed (cache only): never a download that
-            // would change .terraform.lock.hcl, or a schema of another version.
-            let loaded = match pm.is_locked(&source) {
-                Ok(true) => pm.load_schema(&source, ">= 0.0.0").await,
-                Ok(false) => Err(anyhow::anyhow!("not in .terraform.lock.hcl")),
-                Err(e) => Err(e),
-            };
+            let loaded = locked_schema(&pm, &source).await;
             if let Err(ref e) = loaded {
                 warn(format!(
                     "cannot load the schema of provider {source} ({e:#}); its resources keep \
@@ -3073,6 +3088,13 @@ async fn export_tfstate(
             true => s.data_source(&ty),
             false => s.resource(&ty),
         });
+        let ty = schemas[&source].as_ref().and_then(|s| match data {
+            true => s.data_source_type(&ty).ok(),
+            false => s.resource_type(&ty).ok(),
+        });
+        if let Some(ty) = ty {
+            resource_types.insert(b.clone(), ty);
+        }
         if let Some(schema) = schema {
             resource_schemas.insert(b, schema);
         }
@@ -3123,6 +3145,26 @@ async fn export_tfstate(
             .collect(),
         Err(_) => Default::default(),
     };
+    // Last (marks are worked out on oxid's JSON): dynamic values in cty's form (`{"value",
+    // "type"}`), as Terraform state holds them, also those earlier versions stored without
+    // their type (the JSON's type).
+    for r in &mut resources {
+        let b = base(
+            &r.module_path,
+            &r.resource_mode,
+            &r.resource_type,
+            &r.resource_name,
+        );
+        let Some(ty) = resource_types.get(&b).filter(|t| t.has_dynamic()) else {
+            continue;
+        };
+        let Ok(mut attributes) = serde_json::from_str(&r.attributes_json) else {
+            continue; // refused by the export
+        };
+        provider::protocol::dynamic_values_as_cty(&mut attributes, ty)
+            .with_context(|| format!("{}: writing its dynamic values", r.address))?;
+        r.attributes_json = attributes.to_string();
+    }
     let tfstate =
         state::models::TfState::export(&ws, &resources, &outputs, &paths, &sensitive_outputs)?;
     report_pending(cli, &[]); // errored-objects files: objects missing from this state

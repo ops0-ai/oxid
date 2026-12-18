@@ -208,7 +208,14 @@ fn dynamic_attributes_are_sent_in_cty_dynamic_form() {
         pair[0].as_slice(),
         Some(br#"["object",{"a":["tuple",["number","string"]]}]"#.as_slice())
     );
-    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), v);
+    // Read back with its type (design 0002, 4.8)
+    let back = decode_msgpack_json(&bytes, &ty).unwrap();
+    let (t, value) = oxid::cty::json::wrapped_json(&back["body"]).unwrap();
+    assert_eq!(
+        t.to_json(),
+        json!(["object", {"a": ["tuple", ["number", "string"]]}])
+    );
+    assert_eq!(value, &v["body"]);
     // A null stays a plain nil
     let null = encode_json_msgpack(&json!({"body": null}), &ty).unwrap();
     assert_eq!(
@@ -265,7 +272,11 @@ fn old_dynamic_rows_read_back_with_their_type() {
     let ty = object(&[("body", Type::Dynamic)]);
     let mut row = json!({"body": [b64, {"a": 1}]});
     current_stored_state(&mut row, &ty);
-    assert_eq!(row, json!({"body": {"a": 1}}));
+    const TYPED: &str = oxid::cty::json::TYPED_KEY;
+    assert_eq!(
+        row,
+        json!({"body": {TYPED: [["object", {"a": "number"}], {"a": 1}]}})
+    );
     let bytes = encode_json_msgpack(&row, &ty).unwrap();
     let raw = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
     let pair = raw.as_map().unwrap()[0].1.as_array().unwrap().clone();
@@ -281,9 +292,7 @@ fn old_dynamic_rows_read_back_with_their_type() {
         current_stored_state(&mut row, &ty);
         assert_eq!(row, before);
     }
-    // The value converts to the stored type, which oxid's JSON keeps beside it where the type
-    // holds a list, set or map.
-    const TYPED: &str = oxid::cty::json::TYPED_KEY;
+    // The value converts to the stored type, which oxid's JSON keeps beside it.
     let enc = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
     for (row, want) in [
         (
@@ -298,7 +307,10 @@ fn old_dynamic_rows_read_back_with_their_type() {
             json!([enc(r#"["map","number"]"#), {"k": "1"}]),
             json!({ TYPED: [["map", "number"], {"k": 1}] }),
         ),
-        (json!([enc(r#"["tuple",["string"]]"#), ["p"]]), json!(["p"])),
+        (
+            json!([enc(r#"["tuple",["string"]]"#), ["p"]]),
+            json!({ TYPED: [["tuple", ["string"]], ["p"]] }),
+        ),
         // Rows imported from Terraform state hold cty's {"value", "type"}
         (
             json!({"value": ["b", "a"], "type": ["set", "string"]}),
@@ -321,7 +333,10 @@ fn old_dynamic_rows_read_back_with_their_type() {
     // Configuration and plans are not read that way: a pair there is a list
     let config = json!({"body": [b64, {"a": 1}]});
     let bytes = encode_json_msgpack(&config, &ty).unwrap();
-    assert_eq!(decode_msgpack_json(&bytes, &ty).unwrap(), config);
+    let back = decode_msgpack_json(&bytes, &ty).unwrap();
+    let (t, value) = oxid::cty::json::wrapped_json(&back["body"]).unwrap();
+    assert!(matches!(t, Type::Tuple(_)), "{t:?}");
+    assert_eq!(value, &config["body"]);
 }
 
 #[test]

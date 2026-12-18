@@ -1,0 +1,500 @@
+//! Dynamically typed attributes (design 0002, 4.8): values at a `dynamic` schema position keep
+//! their type through the msgpack codec, oxid's JSON (plans, rows), configuration decoding,
+//! `terraform_data` and `state export`, as OpenTofu 1.11.5 keeps them.
+
+#[path = "common/tofu.rs"]
+mod tofu;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use oxid::cty::number::Number;
+use oxid::cty::{json, msgpack, Type, Value};
+use oxid::executor::builtin_provider;
+use oxid::executor::engine::ConfigSpec;
+use oxid::executor::unknown::UNKNOWN_SENTINEL;
+
+fn s(x: &str) -> Value {
+    Value::string(x)
+}
+
+fn int(i: i64) -> Value {
+    Value::Number(Number::int(i))
+}
+
+fn obj(attrs: &[(&str, Value)]) -> Value {
+    Value::object(
+        attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+fn list(elem: Type, items: Vec<Value>) -> Value {
+    Value::list(elem, items).unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Values in a dynamic position as go-cty v1.16.2 (OpenTofu 1.11.5's) writes them:
+/// `msgpack.Marshal(v, cty.DynamicPseudoType)` in hex, and `ctyjson.Marshal` (state's form)
+/// of the wholly known ones. Captured with a Go program against go-cty itself.
+fn go_cty_cases() -> Vec<(&'static str, Value, &'static str, &'static str)> {
+    let map = Value::map(Type::String, [("a".to_string(), s("1"))].into()).unwrap();
+    vec![
+        (
+            "string",
+            s("hello"),
+            "92c40822737472696e6722a568656c6c6f",
+            r#"{"value":"hello","type":"string"}"#,
+        ),
+        (
+            "number",
+            int(42),
+            "92c408226e756d626572222a",
+            r#"{"value":42,"type":"number"}"#,
+        ),
+        (
+            "bool",
+            Value::Bool(true),
+            "92c40622626f6f6c22c3",
+            r#"{"value":true,"type":"bool"}"#,
+        ),
+        (
+            "list",
+            list(Type::String, vec![s("a"), s("b")]),
+            "92c4115b226c697374222c22737472696e67225d92a161a162",
+            r#"{"value":["a","b"],"type":["list","string"]}"#,
+        ),
+        (
+            "set",
+            Value::set(Type::String, vec![s("a")]).unwrap(),
+            "92c4105b22736574222c22737472696e67225d91a161",
+            r#"{"value":["a"],"type":["set","string"]}"#,
+        ),
+        (
+            "map",
+            map,
+            "92c4105b226d6170222c22737472696e67225d81a161a131",
+            r#"{"value":{"a":"1"},"type":["map","string"]}"#,
+        ),
+        (
+            "tuple",
+            Value::tuple(vec![s("a"), int(1)]),
+            "92c41d5b227475706c65222c5b22737472696e67222c226e756d626572225d5d92a16101",
+            r#"{"value":["a",1],"type":["tuple",["string","number"]]}"#,
+        ),
+        (
+            "object",
+            obj(&[
+                ("a", s("x")),
+                ("l", list(Type::Bool, vec![Value::Bool(true)])),
+            ]),
+            "92c42d5b226f626a656374222c7b2261223a22737472696e67222c226c223a5b226c697374222c\
+             22626f6f6c225d7d5d82a161a178a16c91c3",
+            r#"{"value":{"a":"x","l":[true]},"type":["object",{"a":"string","l":["list","bool"]}]}"#,
+        ),
+        ("null_dynamic", Value::null(Type::Dynamic), "c0", "null"),
+        (
+            "null_string",
+            Value::null(Type::String),
+            "92c40822737472696e6722c0",
+            r#"{"value":null,"type":"string"}"#,
+        ),
+        (
+            "unknown_dynamic",
+            Value::unknown(Type::Dynamic),
+            "d40000",
+            "",
+        ),
+        (
+            "unknown_list",
+            Value::unknown(Type::list(Type::String)),
+            "92c4115b226c697374222c22737472696e67225dd40000",
+            "",
+        ),
+        (
+            "object_with_unknown",
+            obj(&[("a", Value::unknown(Type::String))]),
+            "92c4195b226f626a656374222c7b2261223a22737472696e67227d5d81a161d40000",
+            "",
+        ),
+    ]
+}
+
+/// The msgpack codec writes a dynamic value as `[type JSON, value]` byte for byte as go-cty,
+/// and reads it back with its type; cty's JSON writes `{"value", "type"}` as go-cty.
+#[test]
+fn test_dynamic_values_match_go_cty() {
+    for (name, v, mp, cty_json) in go_cty_cases() {
+        let bytes = msgpack::encode(&v, &Type::Dynamic).unwrap();
+        assert_eq!(hex(&bytes), mp, "{name}: msgpack");
+        let back = msgpack::decode(&bytes, &Type::Dynamic).unwrap();
+        assert_eq!(back, v, "{name}: decoded");
+        assert_eq!(back.ty(), v.ty(), "{name}: type");
+        if !cty_json.is_empty() {
+            let text = json::encode(&v, &Type::Dynamic).unwrap();
+            assert_eq!(text, cty_json, "{name}: cty JSON");
+            assert_eq!(json::decode(&text, &Type::Dynamic).unwrap(), v, "{name}");
+        }
+    }
+    // Inside an object type, as a provider schema implies it (azapi's `body`).
+    let ty = Type::object(
+        [
+            ("body".to_string(), Type::Dynamic),
+            ("name".to_string(), Type::String),
+        ]
+        .into(),
+    );
+    let inner = Value::map(Type::String, [("k".to_string(), s("v"))].into()).unwrap();
+    let v = obj(&[("body", obj(&[("p", inner)])), ("name", s("n"))]);
+    let bytes = msgpack::encode(&v, &ty).unwrap();
+    assert_eq!(
+        hex(&bytes),
+        "82a4626f647992c4215b226f626a656374222c7b2270223a5b226d6170222c22737472696e67225d7d5d81\
+         a17081a16ba176a46e616d65a16e"
+    );
+    assert_eq!(msgpack::decode(&bytes, &ty).unwrap(), v);
+}
+
+/// oxid's JSON keeps every dynamic value's type (unknowns and typed nulls too), so plans,
+/// journals and rows read it back as it was; a null or unknown of no type stays plain.
+#[test]
+fn test_oxid_json_keeps_dynamic_types() {
+    for (name, v, _, _) in go_cty_cases() {
+        let (j, _) = json::to_oxid_json(&v, &Type::Dynamic).unwrap();
+        assert_eq!(
+            json::wrapped_json(&j).is_some(),
+            v.ty() != Type::Dynamic,
+            "{name}: {j}"
+        );
+        let back = json::from_oxid_json(&j, &Type::Dynamic).unwrap();
+        assert_eq!(back, v, "{name}");
+        assert_eq!(back.ty(), v.ty(), "{name}: type");
+    }
+    // Written alike known or not (an approved plan is compared with apply's by its form).
+    let known = json::to_oxid_json(&obj(&[("a", s("x"))]), &Type::Dynamic)
+        .unwrap()
+        .0;
+    let unknown = json::to_oxid_json(&obj(&[("a", Value::unknown(Type::String))]), &Type::Dynamic)
+        .unwrap()
+        .0;
+    assert_eq!(known[json::TYPED_KEY][0], unknown[json::TYPED_KEY][0]);
+    // Shown as Terraform shows it, and exported in cty's form.
+    let mut shown = known.clone();
+    json::strip_wrappers(&mut shown);
+    assert_eq!(shown, serde_json::json!({"a": "x"}));
+}
+
+/// A schema with dynamic attributes at the top and in a nested block: decoding with the
+/// configuration's typed value keeps `tolist`/`toset`/`tomap` there, which the JSON alone does
+/// not hold, and the result goes to the provider with that type.
+#[test]
+fn test_configuration_keeps_dynamic_types() {
+    let schema = serde_json::json!({"block": {
+        "attributes": [
+            {"name": "body", "type": "dynamic", "optional": true},
+            {"name": "tags", "type": ["map", "string"], "optional": true}
+        ],
+        "block_types": [{"type_name": "rule", "nesting": 2, "block": {
+            "attributes": [{"name": "v", "type": "dynamic", "optional": true}]
+        }}]
+    }});
+    let spec = ConfigSpec::new(&schema).unwrap().unwrap();
+    let set = Value::set(Type::String, vec![s("a")]).unwrap();
+    let typed = obj(&[
+        ("body", obj(&[("l", list(Type::String, vec![s("x")]))])),
+        ("tags", obj(&[("k", s("v"))])),
+        ("rule", Value::tuple(vec![obj(&[("v", set.clone())])])),
+    ]);
+    let config = oxid::executor::eval::to_json(&typed).unwrap();
+    let blocks: HashSet<String> = ["rule".to_string()].into();
+    let decoded = spec.decode(&config, Some(&typed), Some(&blocks)).unwrap();
+    let body = json::from_oxid_json(&decoded["body"], &Type::Dynamic).unwrap();
+    assert_eq!(
+        body.ty(),
+        Type::object([("l".to_string(), Type::list(Type::String))].into())
+    );
+    let v = json::from_oxid_json(&decoded["rule"][0]["v"], &Type::Dynamic).unwrap();
+    assert_eq!(v, set);
+    // Not a dynamic attribute: converted to its type, plain.
+    assert_eq!(decoded["tags"], serde_json::json!({"k": "v"}));
+    // Without the typed value (JSON only) a list reads as a tuple, as before.
+    let untyped = spec.decode(&config, None, Some(&blocks)).unwrap();
+    let body = json::from_oxid_json(&untyped["body"], &Type::Dynamic).unwrap();
+    assert!(matches!(body.ty(), Type::Object(o) if matches!(o.attrs["l"], Type::Tuple(_))));
+
+    // Through the provider codec: msgpack `[type, value]` and back with the type.
+    let ty = Type::object(
+        [
+            ("body".to_string(), Type::Dynamic),
+            ("tags".to_string(), Type::map(Type::String)),
+            (
+                "rule".to_string(),
+                Type::list(Type::object([("v".to_string(), Type::Dynamic)].into())),
+            ),
+        ]
+        .into(),
+    );
+    let bytes = oxid::provider::protocol::encode_json_msgpack(&decoded, &ty).unwrap();
+    let back = oxid::provider::protocol::decode_msgpack_json(&bytes, &ty).unwrap();
+    assert_eq!(back, decoded);
+}
+
+/// `terraform_data` plans `output` as an unknown of `input`'s type (null for a null input),
+/// compares values with their types, and applies `output` as `input`.
+#[test]
+fn test_terraform_data_keeps_types() {
+    let wrapped = |v: &Value| json::to_oxid_json(v, &Type::Dynamic).unwrap().0;
+    let l = list(Type::String, vec![s("a")]);
+    let proposed = serde_json::json!({"id": null, "input": wrapped(&l), "output": null,
+        "triggers_replace": null});
+    let planned = builtin_provider::plan("terraform_data", None, Some(&proposed))
+        .unwrap()
+        .planned_state
+        .unwrap();
+    let output = json::from_oxid_json(&planned["output"], &Type::Dynamic).unwrap();
+    assert_eq!(output, Value::unknown(Type::list(Type::String)));
+    let applied = builtin_provider::apply("terraform_data", Some(&planned))
+        .unwrap()
+        .new_state
+        .unwrap();
+    assert_eq!(applied["output"], wrapped(&l));
+    assert_eq!(applied["id"].as_str().map(str::len), Some(36));
+
+    // No change for the same value and type; an update for another type of the same
+    // elements (cty's `RawEquals`), whose output is unknown of the new type.
+    let again = builtin_provider::plan("terraform_data", Some(&applied), Some(&applied))
+        .unwrap()
+        .planned_state
+        .unwrap();
+    assert_eq!(again, applied);
+    let as_set = Value::set(Type::String, vec![s("a")]).unwrap();
+    let mut changed = applied.clone();
+    changed["input"] = wrapped(&as_set);
+    let planned = builtin_provider::plan("terraform_data", Some(&applied), Some(&changed))
+        .unwrap()
+        .planned_state
+        .unwrap();
+    assert_eq!(
+        json::from_oxid_json(&planned["output"], &Type::Dynamic).unwrap(),
+        Value::unknown(Type::set(Type::String))
+    );
+    // A null input: a new object's output is that null; an update to null is unknown.
+    let mut null_input = proposed.clone();
+    null_input["input"] = serde_json::Value::Null;
+    let planned = builtin_provider::plan("terraform_data", None, Some(&null_input))
+        .unwrap()
+        .planned_state
+        .unwrap();
+    assert_eq!(planned["output"], serde_json::Value::Null);
+    let mut to_null = applied.clone();
+    to_null["input"] = serde_json::Value::Null;
+    let planned = builtin_provider::plan("terraform_data", Some(&applied), Some(&to_null))
+        .unwrap()
+        .planned_state
+        .unwrap();
+    assert_eq!(planned["output"], serde_json::json!(UNKNOWN_SENTINEL));
+}
+
+/// A stored state's dynamic values in cty's form for an export: with their type, or their
+/// JSON's type for a value an earlier version stored plain; nulls stay null.
+#[test]
+fn test_stored_dynamic_values_export_in_cty_form() {
+    let ty = Type::object(
+        [
+            ("id".to_string(), Type::String),
+            ("input".to_string(), Type::Dynamic),
+            ("output".to_string(), Type::Dynamic),
+            ("triggers_replace".to_string(), Type::Dynamic),
+        ]
+        .into(),
+    );
+    let l = json::to_oxid_json(&list(Type::String, vec![s("a")]), &Type::Dynamic)
+        .unwrap()
+        .0;
+    let mut state = serde_json::json!({"id": "x", "input": l, "output": {"a": 1},
+        "triggers_replace": null});
+    oxid::provider::protocol::dynamic_values_as_cty(&mut state, &ty).unwrap();
+    assert_eq!(
+        state,
+        serde_json::json!({
+            "id": "x",
+            "input": {"value": ["a"], "type": ["list", "string"]},
+            "output": {"value": {"a": 1}, "type": ["object", {"a": "number"}]},
+            "triggers_replace": null
+        })
+    );
+}
+
+/// An `ignore_changes` path inside a dynamic value (`body.properties.a`, as azapi users write
+/// it) keeps that part of the stored value, through the type it is written with.
+#[test]
+fn test_ignore_changes_paths_inside_dynamic_values() {
+    use oxid::executor::engine::apply_ignore_changes;
+    let wrapped = |v: &Value| json::to_oxid_json(v, &Type::Dynamic).unwrap().0;
+    let body = |a: &str| obj(&[("properties", obj(&[("a", s(a)), ("b", s("x"))]))]);
+    let config = serde_json::json!({"body": wrapped(&body("new"))});
+    let prior = serde_json::json!({"body": wrapped(&body("old"))});
+    let kept = apply_ignore_changes(&config, &prior, &["body.properties.a".to_string()]);
+    assert_eq!(kept, prior);
+    let other = apply_ignore_changes(&config, &prior, &["body.properties.c".to_string()]);
+    assert_eq!(other, config);
+}
+
+// ─── end to end, with OpenTofu ─────────────────────────────────────────────────
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// oxid's stdout and stderr; it must succeed.
+fn oxid(dir: &Path, args: &[&str]) -> String {
+    let o = run(dir, args);
+    let t = text(&o);
+    assert!(o.status.success(), "oxid {args:?} failed:\n{t}");
+    t
+}
+
+/// oxid's stdout alone (JSON); it must succeed.
+fn stdout(dir: &Path, args: &[&str]) -> String {
+    let o = run(dir, args);
+    assert!(o.status.success(), "oxid {args:?} failed:\n{}", text(&o));
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+const TERRAFORM_DATA: &str = r#"
+resource "terraform_data" "obj" {
+  input = { a = "x", b = 1, c = [1, 2], d = { k = "v" } }
+}
+resource "terraform_data" "lst" { input = tolist(["a", "b"]) }
+resource "terraform_data" "mp" { input = tomap({ a = "1" }) }
+resource "terraform_data" "st" { input = toset(["a"]) }
+resource "terraform_data" "str" { input = "hello" }
+resource "terraform_data" "nul" { input = null }
+resource "terraform_data" "trig" {
+  triggers_replace = { x = "y" }
+  input            = { n = 1, l = tolist([true]) }
+}
+output "o" { value = terraform_data.obj.output }
+"#;
+
+/// `terraform_data` as OpenTofu 1.11.5 runs it (`tofu plan`, `tofu show -json`, its state):
+/// the plan shows dynamic maps and objects as objects; plan JSON gives an unknown `output`
+/// its type's sensitive shape; state export writes `{"value", "type"}`; the state applied
+/// plans no changes with oxid and with `tofu plan`.
+#[test]
+fn test_terraform_data_matches_opentofu() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("main.tf"), TERRAFORM_DATA).unwrap();
+    oxid(d, &["init"]);
+    let plan = oxid(d, &["plan", "--out", "p"]);
+    // Captured from `tofu plan` of the same configuration.
+    for block in [
+        "      + input  = {\n          + a = \"1\"\n        }\n",
+        "      + input  = {\n          + a = \"x\"\n          + b = 1\n          + c = [\n              \
+         + 1,\n              + 2,\n            ]\n          + d = {\n              + k = \"v\"\n\
+         \x20           }\n        }\n",
+        "      + triggers_replace = {\n          + x = \"y\"\n        }\n",
+    ] {
+        assert!(plan.contains(block), "{block}\n{plan}");
+    }
+    let shown: serde_json::Value = {
+        let out = stdout(d, &["show", "--json", "p"]);
+        serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap()
+    };
+    let change = |name: &str| {
+        shown["resource_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()["change"]
+            .clone()
+    };
+    // `tofu show -json`: an unknown output of a list or set is `[]`, of a map or object
+    // `{}`, of a primitive left out.
+    assert_eq!(
+        change("lst")["after_sensitive"],
+        serde_json::json!({"input": [false, false], "output": []})
+    );
+    assert_eq!(
+        change("mp")["after_sensitive"],
+        serde_json::json!({"input": {}, "output": {}})
+    );
+    assert_eq!(
+        change("obj")["after_sensitive"],
+        serde_json::json!({"input": {"c": [false, false], "d": {}}, "output": {}})
+    );
+    assert_eq!(change("str")["after_sensitive"], serde_json::json!({}));
+    assert_eq!(change("nul")["after_sensitive"], serde_json::json!({}));
+    assert_eq!(
+        change("st")["after"]["input"],
+        serde_json::json!(["a"]),
+        "plain in plan JSON"
+    );
+
+    let apply = oxid(d, &["apply", "p"]);
+    assert!(apply.contains("7 added, 0 changed, 0 destroyed"), "{apply}");
+    assert!(oxid(d, &["plan"]).contains("No changes"));
+    let exported = stdout(d, &["state", "export"]);
+    let exported = &exported[exported.find('{').unwrap()..];
+    let state: serde_json::Value = serde_json::from_str(exported).unwrap();
+    let attrs = |name: &str| {
+        state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()["instances"][0]["attributes"]
+            .clone()
+    };
+    // As `tofu apply` writes them into terraform.tfstate.
+    assert_eq!(
+        attrs("st")["input"],
+        serde_json::json!({"value": ["a"], "type": ["set", "string"]})
+    );
+    assert_eq!(attrs("st")["output"], attrs("st")["input"]);
+    assert_eq!(
+        attrs("mp")["output"],
+        serde_json::json!({"value": {"a": "1"}, "type": ["map", "string"]})
+    );
+    assert_eq!(
+        attrs("str")["input"],
+        serde_json::json!({"value": "hello", "type": "string"})
+    );
+    assert_eq!(attrs("nul")["input"], serde_json::Value::Null);
+    assert_eq!(attrs("nul")["output"], serde_json::Value::Null);
+    assert_eq!(
+        attrs("trig")["triggers_replace"],
+        serde_json::json!({"value": {"x": "y"}, "type": ["object", {"x": "string"}]})
+    );
+
+    let files: [(&str, &[u8]); 1] = [("main.tf", TERRAFORM_DATA.as_bytes())];
+    let checked: Vec<String> = ["tofu", "terraform"]
+        .iter()
+        .filter_map(|tool| tofu::plans_no_changes(tool, d, &files, exported.as_bytes()))
+        .collect();
+    tofu::require_checked(&checked);
+}

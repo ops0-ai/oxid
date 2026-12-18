@@ -176,8 +176,22 @@ fn test_decode_scalar_for_list_is_an_error() {
 
 #[test]
 fn test_decode_dynamic_keeps_the_value() {
-    assert_eq!(ok(json!(42), json!("dynamic")), json!(42));
-    assert_eq!(ok(json!({"a": [1]}), json!("dynamic")), json!({"a": [1]}));
+    // Kept with its type (design 0002, 4.8), which plain JSON does not hold.
+    let typed = |v: Value| {
+        let (ty, v) = oxid::cty::json::wrapped_json(&v).expect("written with its type");
+        (ty.to_json(), v.clone())
+    };
+    assert_eq!(
+        typed(ok(json!(42), json!("dynamic"))),
+        (json!("number"), json!(42))
+    );
+    assert_eq!(
+        typed(ok(json!({"a": [1]}), json!("dynamic"))),
+        (
+            json!(["object", {"a": ["tuple", ["number"]]}]),
+            json!({"a": [1]})
+        )
+    );
 }
 
 // ─── Objects ─────────────────────────────────────────────────────────────────

@@ -31,7 +31,11 @@ fn platform() -> String {
 /// registry.opentofu.org), so neither downloads anything.
 fn plugin_dir(project: &Path, into: &Path) {
     let cached = project.join(".oxid/providers/registry.terraform.io/hashicorp");
-    for provider in std::fs::read_dir(cached).unwrap().flatten() {
+    // None installed: a configuration of built-in resources only.
+    let Ok(providers) = std::fs::read_dir(cached) else {
+        return;
+    };
+    for provider in providers.flatten() {
         for version in std::fs::read_dir(provider.path()).unwrap().flatten() {
             for file in std::fs::read_dir(version.path()).unwrap().flatten() {
                 let name = file.file_name().to_string_lossy().to_string();

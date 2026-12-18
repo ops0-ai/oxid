@@ -271,13 +271,22 @@ fn dynamic_values_keep_their_types_in_oxids_json() {
         let (j, _) = to_oxid_json(&obj(v.clone()), &ty).unwrap();
         assert_eq!(from_oxid_json(&j, &ty).unwrap(), obj(v.clone()), "{j}");
     }
-    // Values whose type holds no list, set or map stay plain; a typed null or unknown of one
-    // is written with its type too, so whether a value is known does not change its form.
+    // Every value is written with its type (design 0002, 4.8), a typed null or unknown too, so
+    // whether a value is known does not change its form; one of no type stays plain.
     let (j, _) = to_oxid_json(&obj(Value::tuple(vec![s("plain")])), &ty).unwrap();
-    assert_eq!(j, json!({"input": ["plain"]}));
+    assert_eq!(
+        j,
+        json!({"input": {oxid::cty::json::TYPED_KEY: [["tuple", ["string"]], ["plain"]]}})
+    );
+    let (j, _) = to_oxid_json(&obj(Value::unknown(Type::Dynamic)), &ty).unwrap();
+    assert_eq!(
+        j,
+        json!({"input": oxid::executor::unknown::UNKNOWN_SENTINEL})
+    );
     for v in [
         Value::null(Type::list(Type::String)),
         Value::unknown(Type::map(Type::String)),
+        Value::unknown(Type::String),
     ] {
         let (j, _) = to_oxid_json(&obj(v.clone()), &ty).unwrap();
         assert_eq!(from_oxid_json(&j, &ty).unwrap(), obj(v), "{j}");

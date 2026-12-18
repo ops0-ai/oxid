@@ -1214,6 +1214,77 @@ are dynamic (in azapi 2.x `body`, `output`, `sensitive_body` and
 `replace_triggers_external_values` are expected to be; `headers` is `map(string)`); if none are,
 T9 reduces to a regression test.
 
+As built in T9 (checked against `tofu plan`, `tofu show -json`, `tofu apply` and its
+terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
+
+- **azapi.** The schema of azure/azapi 2.8.0 (downloaded by `oxid init`, read with `tofu
+  providers schema -json`; no credentials, nothing created) has these dynamic attributes, all at
+  the top level of their block: `azapi_resource` and `azapi_data_plane_resource` `body`,
+  `output`, `replace_triggers_external_values`, `response_export_values` (and
+  `azapi_resource.sensitive_body`, which is write-only); `azapi_update_resource` `body`,
+  `output`, `response_export_values`, `sensitive_body`; `azapi_resource_action` (resource, data
+  source and ephemeral) `body`, `output`, `response_export_values`, `sensitive_output`,
+  `sensitive_response_export_values`; data `azapi_resource` and `azapi_resource_list` `output`,
+  `response_export_values`. There is no `headers`: `create_headers`, `read_headers`,
+  `update_headers` and `delete_headers` are `map(string)`. The provider configuration has none.
+  azapi plans offline with fake credentials and `schema_validation_enabled = false`: oxid's
+  plan of an `azapi_resource` with a `tolist` inside `body` matches `tofu plan` but for the known
+  differences (an empty `identity` block shown, `schema_version` 0, the registry host) and the
+  `sensitive_body = (write-only attribute)` line (below); plan JSON's output of `body` has
+  OpenTofu's type (`tags_list` a `list(string)`, a tuple before).
+- **The codec** already wrote cty's `[type JSON, value]` (design 0003, step 2);
+  `tests/dynamic_type_test.rs` checks it byte for byte against go-cty's `msgpack.Marshal`
+  (primitives, list, set, map, tuple, object, typed and untyped nulls and unknowns, a dynamic
+  attribute inside an object type) and `ctyjson.Marshal`'s `{"value", "type"}`.
+- **Types kept.** Two places lost them: (1) the configuration reached `decode_config` as JSON,
+  so `tolist`, `toset` and `tomap` became tuples and objects; `ConfigSpec::decode` now takes the
+  evaluated value too (`decode_for(.., (json, Some(&configured)), ..)`) and converts each
+  attribute from it (destroy, which sends a configuration with unknowns nulled, and provider
+  blocks keep the JSON path). (2) oxid's JSON wrote a dynamic value plain unless its type held
+  a list, set or map (0003, 5.5), so an unknown or null lost its type and plain JSON was
+  guessed again; now every value in a dynamic position whose type is not dynamic is written
+  with its type (`{TYPED_KEY: [type, value]}`; still decided by the type, so a value is written
+  alike known or not). Rows, plans and journals so keep the types; the plan display, plan JSON
+  and `state show` strip the wrapper; `same_values` takes a row an earlier version stored plain
+  as equal, so such rows plan no change. `json_at`/`json_at_mut` look through the wrapper, so
+  `replace_triggered_by` attributes and `ignore_changes` paths inside a dynamic value
+  (`body.properties`) work; a trigger compares with `same_values`.
+- **`terraform_data`** follows `resource_data.go`: `output` of a new or replaced object is an
+  unknown of `input`'s type (`input` itself when null), of an updated one an unknown of
+  `input`'s type (also when null); `input` and `triggers_replace` compare with their types
+  (`RawEquals`: `tolist(["a"])` to `toset(["a"])` updates).
+- **Display and plan JSON.** An attribute holding a dynamic value shows its maps and objects as
+  objects (unquoted keys), as OpenTofu shows dynamic values; `after_sensitive` and
+  `sensitive_values` of a dynamic value follow its type (`SensitiveAsBool`: an unknown list,
+  set or tuple `[]`, map or object `{}`). The configuration of
+  `tests/dynamic_type_test.rs` (objects, `tolist`, `toset`, `tomap`, a string, null,
+  `triggers_replace`) plans byte for byte as `tofu plan` from "will perform the following
+  actions" to the summary, and its plan JSON equals `tofu show -json`'s but for the known
+  deliberate differences (0002 4.5, T7).
+- **State export** writes every value at a dynamic position of the schema in cty's form, as
+  Terraform state holds it, also one an earlier version stored plain (with its JSON's type;
+  `protocol::dynamic_values_as_cty`, shared with `old_version_state_json`); the built-in
+  provider's schema is now found by `state export` and `state show` (it warned that it could
+  not load it). Exported, the fixture plans no changes with `tofu plan` and Terraform 1.5.7.
+- **`count` to `for_each`** (found in T7): the implied move of `x[N]` to `x["N"]` (added for
+  rows imported by oxid before 0.5, stored with unquoted numeric keys, which migration 4 could
+  not tell from `count` indexes) is gone. As OpenTofu, `x[0]` is deleted
+  (`# (because resource does not use count)`) and `x["0"]` created, byte for byte as `tofu plan`;
+  a `moved` block keeps the object. Plan warns of the possible move (`warn_possible_moves` also
+  pairs `x[N]` with `x["N"]`), naming `oxid state mv`; the old rows take that path.
+- **Apply** prints `Apply complete! Resources: 0 added, 0 changed, 0 destroyed.` also when
+  nothing changed, and lists outputs by name, as OpenTofu.
+- **Deliberate differences.** A mark inside a dynamic value marks the whole attribute (in the
+  plan, plan JSON and export's `sensitive_attributes`; more, never less, as for maps since T7).
+  Apply's `Outputs:` show values untyped (`[` where OpenTofu writes `tolist([`), and output
+  types are still not stored (`state export` warns; 0003 7.3). A type-only change of a
+  dynamic attribute named by `replace_triggered_by` does not trigger (`same_values`). Rows an
+  earlier version stored plain keep their guessed type until they change (`terraform_data`
+  is unreleased, so only providers' dynamic attributes have such rows).
+- **Left for T10.** Write-only attributes (`write_only` in the schema, azapi's
+  `sensitive_body`) are not recognized: oxid shows nothing where OpenTofu shows `(write-only
+  attribute)`, and has not been checked to keep them out of plans and state.
+
 ## 5. Scope decisions
 
 | Edge | Decision | Why |

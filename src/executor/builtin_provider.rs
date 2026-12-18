@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::provider::protocol::{ApplyResult, ImportedResource, PlanResult, ProviderSchema};
 
-use super::unknown::{is_unknown, unknown};
+use super::unknown::{is_unknown, unknown as unknown_json};
 
 /// The provider's address, as OpenTofu writes it in state and plans.
 pub const SOURCE: &str = "terraform.io/builtin/terraform";
@@ -78,9 +78,36 @@ fn attr<'v>(v: Option<&'v Value>, name: &str) -> &'v Value {
     v.and_then(|v| v.get(name)).unwrap_or(&Value::Null)
 }
 
+/// A dynamic attribute's value (oxid's JSON, written with its type) as a typed value.
+fn typed(v: &Value) -> Option<crate::cty::Value> {
+    crate::cty::json::from_oxid_json(v, &crate::cty::Type::Dynamic).ok()
+}
+
+/// Whether two dynamic values are equal, type included (cty's `Equals`): a value stored
+/// plain by an earlier version equals one with its type only if the types agree.
+fn same(a: &Value, b: &Value) -> bool {
+    a == b || matches!((typed(a), typed(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// An unknown of `input`'s type (`cty.UnknownVal(input.Type())`).
+fn unknown_of(input: &Value) -> Value {
+    let ty = typed(input).map_or(crate::cty::Type::Dynamic, |v| v.ty());
+    crate::cty::json::to_oxid_json(&crate::cty::Value::unknown(ty), &crate::cty::Type::Dynamic)
+        .map_or_else(|_| unknown_json(), |(j, _)| j)
+}
+
+/// `output` of a new object: `input` itself when null ("Output type must always match the
+/// input, even when it's null"), else [`unknown_of`] it.
+fn new_output(input: &Value) -> Value {
+    match input.is_null() || typed(input).is_some_and(|v| v.is_null()) {
+        true => input.clone(),
+        false => unknown_of(input),
+    }
+}
+
 /// PlanResourceChange, as `planDataStoreResourceChange`: a create makes `id` unknown and
-/// `output` unknown unless `input` is null; a change of `triggers_replace` replaces it (the
-/// same); a change of `input` only makes `output` unknown.
+/// `output` an unknown of `input`'s type unless `input` is null; a change of `triggers_replace`
+/// replaces it (the same); a change of `input` only makes `output` unknown.
 pub fn plan(
     type_name: &str,
     prior: Option<&Value>,
@@ -96,26 +123,24 @@ pub fn plan(
     };
     let mut planned = proposed.clone();
     let input = attr(Some(proposed), "input").clone();
-    let output_of_input = || match input.is_null() {
-        true => Value::Null,
-        false => unknown(),
-    };
     let mut requires_replace = vec![];
     match prior.filter(|p| !p.is_null()) {
         None => {
-            planned["id"] = unknown();
-            planned["output"] = output_of_input();
+            planned["id"] = unknown_json();
+            planned["output"] = new_output(&input);
         }
         Some(prior)
-            if attr(Some(prior), "triggers_replace")
-                != attr(Some(proposed), "triggers_replace") =>
+            if !same(
+                attr(Some(prior), "triggers_replace"),
+                attr(Some(proposed), "triggers_replace"),
+            ) =>
         {
             requires_replace.push("triggers_replace".to_string());
-            planned["id"] = unknown();
-            planned["output"] = output_of_input();
+            planned["id"] = unknown_json();
+            planned["output"] = new_output(&input);
         }
-        Some(prior) if attr(Some(prior), "input") != &input => {
-            planned["output"] = unknown();
+        Some(prior) if !same(attr(Some(prior), "input"), &input) => {
+            planned["output"] = unknown_of(&input);
         }
         Some(_) => {}
     }
@@ -137,7 +162,8 @@ pub fn apply(type_name: &str, planned: Option<&Value>) -> Result<ApplyResult> {
         });
     };
     let mut state = planned.clone();
-    if is_unknown(attr(Some(planned), "output")) {
+    // Planned as an unknown of `input`'s type, written with that type.
+    if typed(attr(Some(planned), "output")).is_some_and(|v| !v.is_known()) {
         state["output"] = attr(Some(planned), "input").clone();
     }
     if is_unknown(attr(Some(planned), "id")) {

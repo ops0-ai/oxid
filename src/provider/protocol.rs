@@ -1766,7 +1766,16 @@ pub fn current_stored_state(state: &mut serde_json::Value, ty: &Type) {
 /// its type). A dynamic attribute the old schema had elsewhere is not found.
 pub fn old_version_state_json(raw: &[u8], ty: &Type) -> Result<Vec<u8>> {
     let mut state: serde_json::Value = serde_json::from_slice(raw)?;
-    each_dynamic(&mut state, ty, &mut |v| {
+    dynamic_values_as_cty(&mut state, ty)?;
+    Ok(serde_json::to_vec(&state)?)
+}
+
+/// The values at the dynamic positions of `ty` in `state` (a stored state, oxid's JSON) in
+/// cty's JSON form, `{"value", "type"}`, as Terraform state holds them: one written with its
+/// type (or an old `[base64 type, value]` pair) with that type, one stored plain by an earlier
+/// version with its JSON's type. Nulls and values already in that form stay.
+pub fn dynamic_values_as_cty(state: &mut serde_json::Value, ty: &Type) -> Result<()> {
+    each_dynamic(state, ty, &mut |v| {
         if v.is_null() || cty_json_dynamic(v).is_some() {
             return Ok(());
         }
@@ -1784,8 +1793,7 @@ pub fn old_version_state_json(raw: &[u8], ty: &Type) -> Result<Vec<u8>> {
         }
         *v = serde_json::from_str(&cty)?;
         Ok(())
-    })?;
-    Ok(serde_json::to_vec(&state)?)
+    })
 }
 
 /// [`to_msgpack`], for tests of the codec.

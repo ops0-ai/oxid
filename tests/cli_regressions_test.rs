@@ -973,42 +973,57 @@ fn adding_or_removing_count_moves_the_instance() {
     }
 }
 
-/// A `for_each` instance stored with an unquoted numeric key (`x[1]`, as migration 4 leaves
-/// rows imported by earlier versions) moves to `x["1"]` instead of being replaced.
+/// Replacing `count` with `for_each` deletes `x[0]` and creates `x["0"]`, as OpenTofu 1.11.5
+/// plans it (it implies moves only between no key and `[0]`), with a warning naming the
+/// move; a `moved` block keeps the object. Rows imported by an oxid before 0.5 with numeric
+/// `for_each` keys (stored unquoted, `x[1]`) take the same path.
 #[test]
-fn numeric_for_each_keys_stored_unquoted_move() {
+fn count_to_for_each_replaces_unless_moved() {
     let dir = project(&format!(
         "{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ count = 2 }}\n"
     ));
     ok(oxid(dir.path(), &["init"]));
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
     let id = attributes(dir.path(), "null_resource.x[1]")["id"].clone();
-    std::fs::write(
-        dir.path().join("main.tf"),
-        format!("{NULL_ONLY}\nresource \"null_resource\" \"x\" {{ for_each = toset([\"1\", \"0\"]) }}\n"),
-    )
-    .unwrap();
+    let write = |extra: &str| {
+        let body = "resource \"null_resource\" \"x\" { for_each = toset([\"1\", \"0\"]) }";
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!("{NULL_ONLY}\n{body}\n{extra}"),
+        )
+        .unwrap()
+    };
+    write("");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    for line in [
+        "# null_resource.x[0] will be destroyed",
+        "# null_resource.x[1] will be destroyed",
+        "# null_resource.x[\"0\"] will be created",
+        "# null_resource.x[\"1\"] will be created",
+        "Plan: 2 to add, 0 to change, 2 to destroy.",
+        "possible move: null_resource.x[1] is destroyed and null_resource.x[\"1\"] created",
+    ] {
+        assert!(plan.contains(line), "{line}:\n{plan}");
+    }
+    assert!(!plan.contains("has moved to"), "{plan}");
+
+    write("moved {\n  from = null_resource.x[1]\n  to   = null_resource.x[\"1\"]\n}\n");
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(
         plan.contains("null_resource.x[1] has moved to null_resource.x[\"1\"]"),
         "{plan}"
     );
     assert!(
-        plan.contains("0 to add, 0 to change, 0 to destroy"),
+        plan.contains("1 to add, 0 to change, 1 to destroy"),
         "{plan}"
     );
     let apply = ok(oxid(dir.path(), &["apply", "--auto-approve"]));
-    assert!(apply.contains("0 added, 0 changed, 0 destroyed"), "{apply}");
+    assert!(apply.contains("1 added, 0 changed, 1 destroyed"), "{apply}");
     assert_eq!(
         state_addresses(dir.path()),
         ["null_resource.x[\"0\"]", "null_resource.x[\"1\"]"]
     );
     assert_eq!(attributes(dir.path(), "null_resource.x[\"1\"]")["id"], id);
-    let rows = query(
-        dir.path(),
-        "SELECT COUNT(*) AS n FROM resources WHERE address = 'null_resource.x[\"1\"]' AND index_key = '1'",
-    );
-    assert_eq!(rows[0]["n"], 1);
     let plan = ok(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("No changes"), "{plan}");
 }
@@ -6640,7 +6655,10 @@ resource "docker_network" "n" {{ name = "{name}" }}
     assert_eq!(o.status.code(), Some(2), "{drift}");
     let t = ok(applied);
     assert!(t.contains("No changes"), "{t}");
-    assert!(!t.contains("changed"), "{t}");
+    assert!(
+        t.contains("Resources: 0 added, 0 changed, 0 destroyed."),
+        "{t}"
+    );
     assert_eq!(scope, "local");
     assert_eq!(after.status.code(), Some(0), "{}", text(&after));
 }

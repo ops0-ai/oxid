@@ -1560,7 +1560,7 @@ impl ResourceEngine {
                             provider_source,
                             resource_type,
                             false,
-                            &user_config,
+                            (&user_config, Some(&configured)),
                             written_blocks(config),
                         )
                         .await
@@ -2074,7 +2074,7 @@ impl ResourceEngine {
                             provider_source,
                             resource_type,
                             true,
-                            &user_config,
+                            (&user_config, Some(&configured)),
                             written_blocks(config),
                         )
                         .await
@@ -2947,6 +2947,10 @@ fn bases_of(graph: &resource_graph::ResourceGraph) -> HashMap<String, Vec<String
 fn json_at<'v>(v: &'v serde_json::Value, path: &[String]) -> Option<&'v serde_json::Value> {
     let mut at = v;
     for step in path {
+        // A dynamic value (written with its type) is looked into as its value.
+        if let Some((_, inner)) = crate::cty::json::wrapped_json(at) {
+            at = inner;
+        }
         at = match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             Some(i) => match i.parse::<usize>() {
                 Ok(n) => at.get(n)?,
@@ -3531,10 +3535,18 @@ fn refuse_untargeted_moves(moves: &HashMap<String, String>, targets: &[String]) 
 }
 
 /// Warns when a delete and a create of the same resource type, name and key differ only in
-/// module path (design 0002, 4.4): likely a move written without a `moved` block.
+/// module path (design 0002, 4.4), or in the same module only by `count` index and the same
+/// `for_each` key (`x[0]` and `x["0"]`: `count` replaced by `for_each`, or a row imported by an
+/// oxid before 0.5, which stored numeric `for_each` keys unquoted): likely a move written
+/// without a `moved` block.
 fn warn_possible_moves(changes: &[PlannedChange]) {
-    use crate::config::address::Address;
-    let key = |a: &Address| (a.mode, a.type_.clone(), a.name.clone(), a.key.clone());
+    use crate::config::address::{Address, Key};
+    // A count index as the for_each key of the same digits.
+    let as_text = |k: &Option<Key>| match k {
+        Some(Key::Int(n)) => Some(Key::Str(n.to_string())),
+        k => k.clone(),
+    };
+    let key = |a: &Address| (a.mode, a.type_.clone(), a.name.clone(), as_text(&a.key));
     let mut creates: HashMap<_, Vec<Address>> = HashMap::new();
     for a in (changes.iter())
         .filter(|c| c.action == ResourceAction::Create)
@@ -3550,7 +3562,7 @@ fn warn_possible_moves(changes: &[PlannedChange]) {
             continue;
         };
         let same = creates.get(&key(&gone)).into_iter().flatten();
-        for new in same.filter(|n| n.module != gone.module) {
+        for new in same.filter(|n| n.module != gone.module || n.key != gone.key) {
             eprintln!(
                 "\n{} possible move: {gone} is destroyed and {new} created; add a moved block, or run `oxid state mv {gone} {new}`, to keep the object.",
                 "Warning:".yellow().bold()
@@ -3889,7 +3901,12 @@ impl NodePlanner {
                             v.as_ref().and_then(|v| json_at(v, path)).cloned()
                         };
                         let after = at(&c.planned_state);
-                        after.as_ref().is_some_and(contains_unknown) || at(&c.prior_state) != after
+                        // A value stored plain by an earlier version equals it with its type.
+                        let same = match (at(&c.prior_state), &after) {
+                            (Some(a), Some(b)) => same_values(&a, b),
+                            (a, b) => a.as_ref() == b.as_ref(),
+                        };
+                        after.as_ref().is_some_and(contains_unknown) || !same
                     }
                 };
                 if triggered {
@@ -3959,7 +3976,7 @@ impl NodePlanner {
                     provider_source,
                     resource_type,
                     false,
-                    &user_config,
+                    (&user_config, Some(&configured)),
                     written_blocks(config),
                 )
                 .await
@@ -4321,7 +4338,7 @@ impl NodePlanner {
                     provider_source,
                     resource_type,
                     true,
-                    &user_config,
+                    (&user_config, Some(&configured)),
                     written_blocks(config),
                 )
                 .await
@@ -5844,23 +5861,24 @@ pub fn decode_config(
     blocks: Option<&HashSet<String>>,
 ) -> Result<serde_json::Value> {
     match ConfigSpec::new(schema)? {
-        Some(spec) => spec.decode(config, blocks),
+        Some(spec) => spec.decode(config, None, blocks),
         None => Ok(config.clone()),
     }
 }
 
 /// [`decode_config`] with the resource's (`data`: data source's) spec the provider schema
-/// caches; the configuration unchanged without one, as without a schema.
+/// caches; the configuration unchanged without one, as without a schema. `typed` is the
+/// configuration's value `config` was written from, whose types dynamic attributes keep.
 async fn decode_for(
     pm: &ProviderManager,
     source: &str,
     type_name: &str,
     data: bool,
-    config: &serde_json::Value,
+    (config, typed): (&serde_json::Value, Option<&Value>),
     blocks: Option<&HashSet<String>>,
 ) -> Result<serde_json::Value> {
     match pm.config_spec(source, type_name, data).await? {
-        Some(spec) => spec.decode(config, blocks),
+        Some(spec) => spec.decode(config, typed, blocks),
         None => Ok(config.clone()),
     }
 }
@@ -5902,10 +5920,14 @@ impl ConfigSpec {
         }))
     }
 
-    /// The configuration decoded, as [`decode_config`].
+    /// The configuration decoded, as [`decode_config`]. `typed`, when given, is the value
+    /// `config` was written from (with [`super::eval::to_json`]): attributes are converted from
+    /// it, so a dynamic attribute keeps the configuration's type (`tolist`, `toset`, `tomap`),
+    /// which the JSON does not hold (design 0002, 4.8).
     pub fn decode(
         &self,
         config: &serde_json::Value,
+        typed: Option<&Value>,
         blocks: Option<&HashSet<String>>,
     ) -> Result<serde_json::Value> {
         let decoder = Decoder {
@@ -5913,7 +5935,7 @@ impl ConfigSpec {
             fixup: blocks.is_some() && !self.skip_fixup,
         };
         decoder
-            .block(config, &self.root, "")
+            .block(config, typed, &self.root, "")
             .map_err(|e| anyhow::anyhow!(super::eval::mask_run_secrets(&format!("{e:#}"))))
     }
 }
@@ -6003,6 +6025,7 @@ impl Decoder<'_> {
     fn block(
         &self,
         config: &serde_json::Value,
+        typed: Option<&Value>,
         spec: &BlockSpec,
         within: &str,
     ) -> Result<serde_json::Value> {
@@ -6010,8 +6033,17 @@ impl Decoder<'_> {
         let mut out = serde_json::Map::new();
         for a in &spec.attrs {
             let raw = config.get(&a.name).unwrap_or(&null);
+            let typed = typed_key(typed, &a.name);
             let fixup = self.fixup && !a.nested;
-            let value = self.attribute(raw, &a.ty, &a.implied, within, &a.name, fixup)?;
+            let value = self.attribute(
+                raw,
+                typed.as_ref(),
+                &a.ty,
+                &a.implied,
+                within,
+                &a.name,
+                fixup,
+            )?;
             out.insert(a.name.clone(), value);
         }
         let empty = serde_json::json!({});
@@ -6048,37 +6080,47 @@ impl Decoder<'_> {
                 }
             }
             let raw = given.filter(|v| !v.is_null());
-            let one = |v: &serde_json::Value| match v {
-                serde_json::Value::Object(_) => self.block(v, inner, &format!("{path}.")),
+            let typed = typed_key(typed, name);
+            let one = |v: &serde_json::Value, t: Option<Value>| match v {
+                serde_json::Value::Object(_) => {
+                    self.block(v, t.as_ref(), inner, &format!("{path}."))
+                }
                 // hcl's JSON syntax: a null in a list of bodies is a block with no content
                 serde_json::Value::Null if self.blocks.is_none() => {
-                    self.block(&empty, inner, &format!("{path}."))
+                    self.block(&empty, None, inner, &format!("{path}."))
                 }
                 v if super::unknown::is_unknown(v) => Ok(v.clone()),
                 _ => Err(not_a_block()),
             };
             // .tf.json may give blocks as a list of bodies: none, one, or (an error) more; a
             // null is no block (hcl's JSON `unpackBlock`)
-            let single = |v: &serde_json::Value| match v {
+            let single = |v: &serde_json::Value, t: Option<Value>| match v {
                 serde_json::Value::Null => Ok(None),
                 serde_json::Value::Array(vs) if vs.len() > 1 => anyhow::bail!(
                     "Duplicate {path} block: Only one block of type \"{name}\" is allowed."
                 ),
-                serde_json::Value::Array(vs) => vs.first().map(one).transpose(),
-                v => one(v).map(Some),
+                serde_json::Value::Array(vs) => vs
+                    .first()
+                    .map(|v| one(v, typed_index(t.as_ref(), 0)))
+                    .transpose(),
+                v => one(v, t).map(Some),
             };
             let value = match (*nesting, raw) {
                 (_, Some(v)) if super::unknown::is_unknown(v) => v.clone(),
-                (1 | 5, raw) => match raw.map(single).transpose()?.flatten() {
-                    Some(v) => v,
-                    None if *nesting == 1 => null.clone(),
-                    None => self.block(&empty, inner, &format!("{path}."))?,
-                },
-                (2 | 3, None) => serde_json::json!([]),
-                (2 | 3, Some(serde_json::Value::Array(vs))) => {
-                    serde_json::Value::Array(vs.iter().map(one).collect::<Result<_>>()?)
+                (1 | 5, raw) => {
+                    match raw.map(|v| single(v, typed.clone())).transpose()?.flatten() {
+                        Some(v) => v,
+                        None if *nesting == 1 => null.clone(),
+                        None => self.block(&empty, None, inner, &format!("{path}."))?,
+                    }
                 }
-                (2 | 3, Some(v)) => serde_json::Value::Array(vec![one(v)?]),
+                (2 | 3, None) => serde_json::json!([]),
+                (2 | 3, Some(serde_json::Value::Array(vs))) => serde_json::Value::Array(
+                    (vs.iter().enumerate())
+                        .map(|(i, v)| one(v, typed_index(typed.as_ref(), i)))
+                        .collect::<Result<_>>()?,
+                ),
+                (2 | 3, Some(v)) => serde_json::Value::Array(vec![one(v, typed.clone())?]),
                 (_, None) => empty.clone(),
                 // Native syntax: oxid's parser refuses labelled nested blocks, so a map block
                 // there has no label (hclsyntax's message)
@@ -6090,10 +6132,13 @@ impl Decoder<'_> {
                 }
                 (_, Some(serde_json::Value::Object(m))) => serde_json::Value::Object(
                     m.iter()
-                        .filter_map(|(k, v)| single(v).transpose().map(|v| Ok((k.clone(), v?))))
+                        .filter_map(|(k, v)| {
+                            let t = typed_key(typed.as_ref(), k);
+                            single(v, t).transpose().map(|v| Ok((k.clone(), v?)))
+                        })
                         .collect::<Result<_>>()?,
                 ),
-                (_, Some(v)) => one(v)?,
+                (_, Some(v)) => one(v, typed.clone())?,
             };
             out.insert(name.clone(), value);
         }
@@ -6101,11 +6146,14 @@ impl Decoder<'_> {
     }
 
     /// One attribute `name` in the block at `within`, as hcldec's `AttrSpec` decodes it: the
-    /// value converted to `ty`, written as JSON of its `implied` type. With `fixup`, blocks
-    /// written for a list or set of objects are its elements (blocktoattr).
+    /// value (`typed`, else read from `raw`) converted to `ty`, written as JSON of its `implied`
+    /// type. With `fixup`, blocks written for a list or set of objects are its elements
+    /// (blocktoattr).
+    #[allow(clippy::too_many_arguments)] // the attribute, its value both ways, and where it is
     fn attribute(
         &self,
         raw: &serde_json::Value,
+        typed: Option<&Value>,
         ty: &crate::cty::Type,
         implied: &crate::cty::Type,
         within: &str,
@@ -6134,7 +6182,10 @@ impl Decoder<'_> {
                  it a value."
             ),
         };
-        let value = crate::cty::json::from_plain_json(raw, &Type::Dynamic)?;
+        let value = match typed.filter(|_| !self.written_as_block(&path)) {
+            Some(v) => v.clone(),
+            None => crate::cty::json::from_plain_json(raw, &Type::Dynamic)?,
+        };
         let value = crate::cty::convert(&value, ty)
             .map_err(|e| anyhow::anyhow!("Inappropriate value for attribute \"{path}\": {e}."))?;
         Ok(crate::cty::json::to_oxid_json(&value, implied)?.0)
@@ -6167,7 +6218,10 @@ impl Decoder<'_> {
                 .iter()
                 .map(|(k, t)| {
                     let raw = m.get(k).unwrap_or(&null);
-                    Ok((k.clone(), self.attribute(raw, t, t, &within, k, fixup)?))
+                    Ok((
+                        k.clone(),
+                        self.attribute(raw, None, t, t, &within, k, fixup)?,
+                    ))
                 })
                 .collect::<Result<_>>()
                 .map(serde_json::Value::Object)
@@ -6179,6 +6233,22 @@ impl Decoder<'_> {
             v @ serde_json::Value::Object(_) => serde_json::Value::Array(vec![one(v)?]),
             v => v.clone(),
         })
+    }
+}
+
+/// The part of a typed configuration at an object's attribute or a map's key `k`.
+fn typed_key(v: Option<&Value>, k: &str) -> Option<Value> {
+    match v?.unmarked() {
+        Value::Object(m) | Value::Map(_, m) => m.get(k).cloned(),
+        _ => None,
+    }
+}
+
+/// The element `i` of a typed configuration's tuple or list.
+fn typed_index(v: Option<&Value>, i: usize) -> Option<Value> {
+    match v?.unmarked() {
+        Value::Tuple(items) | Value::List(_, items) => items.get(i).cloned(),
+        _ => None,
     }
 }
 
@@ -6421,7 +6491,7 @@ fn destroy_executor(
                 provider_source,
                 resource_type,
                 false,
-                &user_config,
+                (&user_config, None),
                 written_blocks(config),
             )
             .await
@@ -6523,9 +6593,10 @@ fn stored_provider_instance(
 
 /// Terraform's implied moves (1.1+): an instance stored as `x[0]` of a resource now declared
 /// without `count`/`for_each` is `x`, and one stored as `x` of a resource now using `count`
-/// is `x[0]`, when nothing is stored at the new address. Also `x[1]` -> `x["1"]` for a
-/// numeric `for_each` key (rows imported by earlier versions). Moves `rows` to their new addresses
-/// (in memory) and returns the moves, new address -> stored address.
+/// is `x[0]`, when nothing is stored at the new address. Nothing else: `x[0]` is not `x["0"]`
+/// (OpenTofu deletes one and creates the other; [`warn_possible_moves`] names the move).
+/// Moves `rows` to their new addresses (in memory) and returns the moves, new address ->
+/// stored address.
 fn implied_moves(
     graph: &resource_graph::ResourceGraph,
     rows: &mut [crate::state::models::ResourceState],
@@ -6550,13 +6621,6 @@ fn implied_moves(
         let (from, key) = match index {
             None => (format!("{base_address}[0]"), None),
             Some(ResourceIndex::Count(0)) => (base_address.clone(), Some("0".to_string())),
-            // Migration 4 cannot tell `for_each` key "1" from count index 1, so imported rows
-            // may still be stored as `x[1]`.
-            Some(ResourceIndex::ForEach(k, _))
-                if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                (format!("{base_address}[{k}]"), Some(k.clone()))
-            }
             _ => continue,
         };
         if at.contains_key(address) {
@@ -6990,6 +7054,12 @@ fn json_at_mut<'v>(
 ) -> Option<&'v mut serde_json::Value> {
     let mut at = v;
     for step in path {
+        // shortcut: the part replaced inside a dynamic value keeps the type the value was
+        // written with; a prior part of another type then fails to encode for the provider
+        // (an error, not a wrong value). Re-type the value if that is ever needed.
+        if crate::cty::json::is_wrapped(at) {
+            at = &mut at[crate::cty::json::TYPED_KEY][1];
+        }
         at = match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             Some(i) => match i.parse::<usize>() {
                 Ok(n) => at.get_mut(n)?,

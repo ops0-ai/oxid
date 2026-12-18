@@ -1202,7 +1202,11 @@ fn test_oxid_json_boundary() {
     let (j, marks) = json::to_oxid_json(&v, &ty).unwrap();
     assert_eq!(j["n"], serde_json::Value::String(text(&third)));
     assert_eq!(j["id"], UNKNOWN_SENTINEL);
-    assert_eq!(j["d"], serde_json::json!({"x": 1}));
+    // A dynamic value is written with its type (design 0002, 4.8).
+    assert_eq!(
+        j["d"],
+        serde_json::json!({json::TYPED_KEY: [["object", {"x": "number"}], {"x": 1}]})
+    );
     assert_eq!(marks, vec![Path(vec![Step::Attr("id".into())])]);
     let back = json::from_oxid_json(&j, &ty).unwrap();
     assert_eq!(
