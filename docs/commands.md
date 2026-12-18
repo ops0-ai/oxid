@@ -157,8 +157,8 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 ### All Commands
 
 ```bash
-oxid init                              # download providers, create state, import existing state
-oxid init -upgrade                     # allow provider versions other than the locked ones
+oxid init                              # install modules and providers, create state, import existing state
+oxid init -upgrade                     # allow module and provider versions other than the pinned ones
 oxid plan                              # preview changes
 oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: changes
 oxid plan -out=tfplan                  # save the plan (holds secrets: the file is 0600)
@@ -213,6 +213,16 @@ need `-auto-approve`) go before or after the subcommand.
 `oxid init` in a git repository that does not ignore the working directory (`.oxid/`) prints a
 one-line hint to add `.oxid/`, `tfplan` and `*.tfplan` to `.gitignore`: the state database and
 saved plans hold secrets. It does not write `.gitignore` itself.
+
+`oxid init` installs the modules a configuration calls (local paths, registry modules, `git::`
+and `https://` sources, recursively) into `.terraform/modules`, with the same
+`.terraform/modules/modules.json` as `tofu init`, and pins each remote one in
+`.oxid/modules.lock.json` by its version, commit or archive hash and a hash of its files. Other
+commands never download: a module not installed, or whose files changed since, is refused with
+`run oxid init`. `oxid init -upgrade` picks new registry versions and git commits. Private
+registries read `TF_TOKEN_<host>` and the CLI configuration's `credentials` blocks.
+Resources in modules have their module addresses everywhere (`module.vpc.aws_subnet.private[0]`):
+in plans, state, `-target=module.vpc` and `oxid state list --filter module=module.vpc`.
 
 `-target` (`-t`) plans only the targeted resources and what they depend on (a destroy: and what
 depends on them), so several runs can each

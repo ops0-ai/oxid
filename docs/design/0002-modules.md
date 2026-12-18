@@ -916,7 +916,7 @@ As built in T7 (checked against `tofu plan`, `tofu show -json` and `tofu console
 - **Deliberate differences** (recorded in the CHANGELOG): oxid's name; `applyable` and `complete`
   kept; no `relevant_attributes`; no `depends_on` or `tainted` on `prior_state` objects (oxid
   keeps no dependencies in state); `schema_version` 0; without the provider schema in the plan,
-  nested blocks show as attributes (a list of objects with quoted keys), hidden blocks count as
+  nested blocks show as attributes (T10 shows them as blocks for creates, reads and deletes, 4.9) (a list of objects with quoted keys), hidden blocks count as
   attributes, and `after_sensitive`/`sensitive_values` lack OpenTofu's `{}` for an unknown map
   or object (whose type oxid's unknown does not carry); a mark inside a map or object marks the
   whole attribute there and in the human plan (more, never less; as before T7); a marks-only
@@ -1321,7 +1321,123 @@ terraform.tfstate of OpenTofu 1.11.5, and go-cty v1.16.2 itself):
   (`E2E_SKIP_DESTROY`).
 - **Left for T10.** Write-only attributes (`write_only` in the schema, azapi's
   `sensitive_body`) are not recognized: oxid shows nothing where OpenTofu shows `(write-only
-  attribute)`, and has not been checked to keep them out of plans and state.
+  attribute)`, and has not been checked to keep them out of plans and state. (Done in T10, 4.9.)
+
+### 4.9 Integration (T10)
+
+As built in T10 (checked against `tofu init`, `tofu validate`, `tofu plan` and `tofu show -json`
+of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
+
+- **Modules run.** `load_workspace` loads the tree (`load_tree` is gone: one loader); only YAML
+  configurations with modules stay refused. The `OXID_TEST_FAULT=allow-modules:load` switch is
+  deleted and every test that set it runs without it; `cmd_init` no longer falls back to the
+  refusal after installing. `oxid validate` counts providers, resources, data sources and module
+  calls over the whole tree. The `provider_meta` warning is printed once per run, naming the
+  first module that has one and how many others do (most AWS and Google registry modules have
+  one; it was one line per module). `oxid init` prints why a provider could not be installed
+  (the error's whole chain, as `no available releases match the given constraints`).
+- **`tests/e2e/08-modules`**: a `for_each` call whose module calls another with `count`, a
+  direct call of the inner module, `terraform_data`, outputs read through both levels. Run by
+  `tests/e2e_test.rs` (on a copy: `init` writes `.terraform/modules/modules.json` beside the
+  configuration), by `fixture_eval_test` (it loads every `tests/e2e/*`) and by
+  `provider_matrix.sh` as the `modules` case.
+- **`tests/e2e/modules_compat.sh`** (section 10) runs the cases in
+  `tests/fixtures/modules/compat/` in two copies, tofu's and oxid's, and compares
+  `modules.json` (Key, Source, Version, Dir), whether `validate` succeeds, the human plan from
+  "will perform the following actions" to the end of "Changes to Outputs" (ids written `ID`) and
+  the whole plan JSON, normalized for the deliberate differences below. Offline: fake AWS
+  credentials with the `skip_*` settings, and the STS and SSM endpoints pointed at a local stub
+  the script runs (`GetCallerIdentity`, `GetParameter`), so `aws_caller_identity`, iam-role,
+  s3-bucket and eks plan without LocalStack; Google with a fake `access_token`. `TOFU_CLI_CONFIG`
+  gives tofu a CLI configuration (a provider mirror, when the network is slow). All AWS cases
+  pin hashicorp/aws 6.75.0 (s3-bucket 5.18.0 needs `>= 6.44`, eks 21.30.2 `>= 6.59`); Google
+  6.50.0 and google-beta 8.12.0. security-group 6.0.0 has a new interface (`ingress_rules` is a
+  map of rule objects; `http-80` takes `ingress_cidr_ipv4`), so its case is written for it.
+
+  | Case (version) | init (`modules.json`) | validate | plan | plan JSON |
+  | --- | --- | --- | --- | --- |
+  | hashicorp/dir/template 1.0.2 | match | match | match | match |
+  | cloudposse/label/null 0.25.0 (two calls, `context` chained) | match | match | match | match |
+  | terraform-aws-modules/vpc 6.9.0 (public, private, database subnets, one NAT gateway) | match | match | match | match |
+  | security-group 6.0.0, root and `//modules/http-80` | match | match | match | match |
+  | iam 6.12.0 `//modules/iam-user` | match | match | match | match |
+  | iam 6.12.0 `//modules/iam-role` (instance profile, policies) | match | match | match | match |
+  | s3-bucket 5.18.0 (versioning, SSE, lifecycle, TLS and transport policies) | match | match | match | match |
+  | terraform-google-modules/network 18.4.0 (subnets, secondary ranges, route, firewall) | match | match | match | match |
+  | eks 21.30.2 (one managed node group) | match | match | oxid refuses (below) | — |
+
+  Azure (avm-res-network-virtualnetwork) was not compared: it needs real Azure or azapi
+  offline settings, which T9 checked for azapi alone.
+- **Fixed on the way** (each a difference the comparison showed):
+  - `dynamic` blocks that make no blocks for an attribute written as blocks (blocktoattr)
+    leave it null, as OpenTofu's `fixupBlocksExpr` does; oxid sent `[]` (vpc's
+    `aws_default_route_table.route`, `aws_default_security_group.ingress`/`egress`,
+    `aws_nat_gateway.availability_zone_address`), which asks the provider to remove every route
+    or rule where OpenTofu leaves them computed.
+  - `depends_on = [var.x]` / `[local.y]` link what the value reads (`dep_nodes`), as
+    OpenTofu's edge to the variable or local; it was refused as an undeclared resource `var.x`
+    (google network's `routes` and `firewall_rules` modules).
+  - The human plan shows the schema's nested blocks as blocks for creates, reads and deletes
+    (`PlannedChange::blocks`, a `BlockShape` tree from the schema; `block_groups` in the
+    formatter): attributes first, then blocks by name, a blank line before each group when the
+    block shows attributes, `name "key" {` for map blocks, `name (known after apply)` for an
+    unknown one, empty strings left out inside, as `renderers/block.go` does. This lifts T7's
+    shortcut for those actions.
+  - Plan JSON's `configuration`: single and group blocks are objects (`BlockShapes`, from the
+    schemas planning loaded, by mode and type), `dynamic` blocks are left out, providers carry
+    `version_constraint` (`json_version_constraint`, OpenTofu's `VersionConstraintsString`:
+    padded versions, `~> 6.2` kept to two parts, deduplicated, sorted), and a module variable's
+    `default` is converted to its type (an object with optional attributes gets them null).
+- **Write-only attributes** (T9's leftover). The schema's `write_only` is read (protocol 5 and
+  6); oxid sends `ClientCapabilities { write_only_attributes_allowed: true }` on the RPCs
+  OpenTofu sends it on (Configure, ValidateResourceConfig, PlanResourceChange, ReadResource,
+  ImportResourceState, ReadDataSource), so framework providers accept a configured value.
+  `normalize_state` (every managed object a provider returns: plan, apply, read, upgrade, move,
+  import) nulls the write-only paths (`objchange::take_write_only`, OpenTofu's `WriteOnlyPaths`:
+  nested blocks and nested attributes too) and, as `validation.WriteOnlyAttributes`, fails with
+  "Invalid provider response: Resource type ... returned an actual value for the write-only
+  attribute ..." when one held a value (not for import, which OpenTofu does not check; at apply
+  the error goes with the object, saved without the value). The plan's `user_config` (saved
+  plans, plan JSON's deferred reads) has them nulled too, so neither state, a plan, a saved plan
+  nor plan JSON's values hold them; plan JSON's `configuration` still writes a literal as
+  `constant_value` and `variables` their values, as `tofu show -json` does. The plan shows
+  `+ value_wo = (write-only attribute)` (`- ... -> null` in a delete, `~` in an update that
+  changes something), as OpenTofu does. Checked with hashicorp/aws 6.32.1's
+  `aws_ssm_parameter.value_wo` (offline plan): the human plan matches `tofu plan` byte for byte
+  but for oxid's name, and plan JSON's `after.value_wo` is null with `after_sensitive.value_wo`
+  true, as OpenTofu's.
+- **`refuse_collapsed_rows`** skips a row only when a `-target` is exactly its address, as
+  T9's `refuse_imported_numeric_keys` does: `-target=x` selected `x[0]` and deleted such a row
+  unseen.
+- **Deliberate differences** (and gaps), beyond those of 4.5 and 4.8:
+  - plan JSON has no `checks` (the results of variable validations and conditions); the
+    conditions are still evaluated and fail the plan as in OpenTofu;
+  - `child_modules` are ordered by address; OpenTofu lists them in the order its walk planned
+    them, which varies with the graph;
+  - `schema_version` 0 and the empty `[]`/`{}` markers of `after_sensitive` and
+    `sensitive_values` (4.5, unchanged);
+  - an update or replacement still shows nested blocks as attributes (no schema-aware diff of
+    blocks yet);
+  - `oxid validate` does not convert module arguments to the variables' types; `plan` does,
+    with OpenTofu's message (a string given for google network's `routes[*].tags`, a
+    `list(string)`, passes `oxid validate` and fails `tofu validate`);
+  - a missing local module directory is "`module.x: source "./m": no module directory at m`",
+    where OpenTofu says the module is not installed;
+  - **eks 21.30.2 does not plan**: its node group sizes `data.aws_eks_cluster_versions` with
+    `count = var.create && var.kubernetes_version == null ? 1 : 0`, where `kubernetes_version`
+    is `time_sleep.this[0].triggers["kubernetes_version"]`: a managed resource's attribute that
+    its configuration makes known at plan. oxid expands `count` before managed resources are
+    planned, so it refuses (`count depends on values that are not known until apply`);
+    OpenTofu expands after `time_sleep` is planned. The same holds at the root
+    (`count = null_resource.a.triggers["v"] == null ? 1 : 0`). Planning such expansions after
+    their resources is a graph change (T5's expansion waits only for data sources); eks is the
+    design's stretch goal.
+- **Live checks** (`tests/e2e/live/`, run by hand): a VPC, security group, S3 bucket and IAM
+  role from these modules on AWS eu-central-1 (availability zones from a data source), and a
+  network with subnets and a firewall rule and a bucket on GCP, every name prefixed with a run
+  id and every AWS resource tagged with it; `run.sh <aws|gcp> up` applies, plans again
+  expecting no changes and writes an inventory of the state and of what the cloud holds with
+  the run id; `down` destroys and checks nothing is left. Not run in T10.
 
 ## 5. Scope decisions
 
