@@ -34,16 +34,18 @@ again. This change lets them wait for managed resources too.
   fails with its error, as today. Nothing waits after the loop, so T6's invariant holds: no
   graph with waiting expansions is planned, searched for orphans or targeted.
 - **Reuse.** The changes planned to expand are reused by the plan's walk (`pre_read`), so a
-  resource is refreshed and planned once (one `Refreshing state...`, one set of JSON UI events).
+  resource is refreshed and planned once (one `Refreshing state...`, one set of JSON UI events;
+  see Moves for the exception).
   A reused managed change is dropped from the plan when `-target` does not select it, like any
   other node outside the targets (a read data source stays, as in T6).
 - **Moves.** Each round plans from prior objects moved as far as that round's graph shows
-  (`explicit_moves`, quiet, and `implied_moves` on a copy of the rows; a move to another type
-  leaves the object without a prior there). Plan then moves the rows from the whole graph; a
-  resource whose prior object differs from the one it was planned from (or that moved across
-  types) is planned again, with everything that depends on it; the plan's expansion values
-  take that plan, and the graph built from them must hold the same instances, or plan fails
-  (move it first with `oxid state mv`).
+  (`explicit_moves` in its quiet mode, which prints no warning and leaves out a move to another
+  type whose destination is not expanded yet, then `implied_moves`, on a copy of the rows; an
+  object moved to another type is planned from the moved row, as plan does). Plan then moves
+  the rows from the whole graph; a resource whose prior object differs from the one it was
+  planned from is planned again (and refreshed again), with everything that depends on it; the
+  plan's expansion values take that plan, and the graph built from them must hold the same
+  instances with the same `each.value`, or plan fails (move it first with `oxid state mv`).
 - **Rounds.** A resource or data source that reads an expansion still waiting (its instances
   are not known yet: `BuiltGraph::blocked`), and everything depending on it, is not planned in
   that round; a resource waited for gives values only when all its instances are planned. So
@@ -96,6 +98,11 @@ differ only in the two data sources read at apply (`module.eks.data.tls_certific
   `version`) and are absent from `after_unknown`;
 - a set inside a configured nested block (`statement.actions`) keeps the configuration's
   order; OpenTofu sorts it (the value is converted to the schema's type first).
+
+Known limit: with `-target`, the resources an expansion reads are refreshed and planned
+before the graph is complete even when no target reaches that expansion (OpenTofu refreshes
+only what the targets need), so an error there fails the targeted plan; as for data sources
+in T6, a graph with waiting expansions is never targeted.
 
 ## Out of scope
 

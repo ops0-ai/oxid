@@ -4,7 +4,7 @@
 
 ### Added
 
-- **`count` and `for_each` over a managed resource's planned value**, as in OpenTofu: an expansion that reads a resource's attribute waits for that resource to be planned and expands from the planned value when it is known (`count = tonumber(time_sleep.s.triggers["n"])`, `for_each = terraform_data.d.input`, on resources, data sources and module calls, chains of them too). terraform-aws-modules/eks 21.30.2 now plans (its node groups size `data.aws_eks_cluster_versions` from `time_sleep.this[0].triggers`); compared offline with `tofu plan`, it differs only in how two data sources read at apply are shown (see Known limits). A value still unknown at plan is refused as before. The resource is planned and refreshed once; a saved plan records the values it expanded from, so `apply` expands the same instances, also when `-target` left the resource out. `oxid destroy`, `graph`, `drift` and the other commands that plan nothing expand such a `count`/`for_each` from the instances in state, as they do for data sources.
+- **`count` and `for_each` over a managed resource's planned value**, as in OpenTofu: an expansion that reads a resource's attribute waits for that resource to be planned and expands from the planned value when it is known (`count = tonumber(time_sleep.s.triggers["n"])`, `for_each = terraform_data.d.input`, on resources, data sources and module calls, chains of them too). terraform-aws-modules/eks 21.30.2 now plans (its node groups size `data.aws_eks_cluster_versions` from `time_sleep.this[0].triggers`); compared offline with `tofu plan`, it differs only in how two data sources read at apply are shown (see Known limits). A value still unknown at plan is refused as before. The resource is planned and refreshed once (twice when a `moved` block changes the object it was first planned from); a saved plan records the values it expanded from, so `apply` expands the same instances, also when `-target` left the resource out. `oxid destroy`, `graph`, `drift` and the other commands that plan nothing expand such a `count`/`for_each` from the instances in state, as they do for data sources.
 
 ### Changed
 
@@ -17,6 +17,7 @@
 
 ### Known limits
 
+- With `-target`, a resource that a `count` or `for_each` reads is refreshed and planned even when no target reaches that expansion (OpenTofu refreshes only what the targets need), so an error there fails the targeted plan.
 - A data source read at apply shows every attribute it is not given as `(known after apply)`, where OpenTofu leaves optional attributes that are not computed out (null), and a set inside its configured nested blocks keeps the configuration's order, where OpenTofu sorts it (eks: `tls_certificate.this`, kms's `aws_iam_policy_document.this`).
 
 ## v0.7.1 (2026-12-18)

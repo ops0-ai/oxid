@@ -7,7 +7,7 @@ use dashmap::DashMap;
 use petgraph::graph::NodeIndex;
 use tracing::{debug, info};
 
-use crate::config::types::{VariableConfig, WorkspaceConfig};
+use crate::config::types::{ResourceIndex, VariableConfig, WorkspaceConfig};
 use crate::dag::resource_graph::{self, DagNode};
 use crate::dag::walker::{DagWalker, NodeExecutor, NodeResult, NodeStatus};
 use crate::provider::manager::ProviderManager;
@@ -562,9 +562,7 @@ impl ResourceEngine {
         let mut again = HashSet::new();
         for (address, c) in &pre_read {
             let from = moves.get(address);
-            if c.action != ResourceAction::Read
-                && (from != moved_from.get(address) || moved_objects.contains_key(address))
-            {
+            if c.action != ResourceAction::Read && from != moved_from.get(address) {
                 if let Some(&i) = node_map.get(address) {
                     collect_reachable(&graph, i, petgraph::Direction::Outgoing, &mut again);
                 }
@@ -1077,9 +1075,19 @@ impl ResourceEngine {
                 &summary,
                 &root_scope(),
             )?;
-            if again.nodes.len() != node_map.len()
-                || again.nodes.keys().any(|a| !node_map.contains_key(a))
-            {
+            // The same instances, with the same `each.value` (a key compares by key only).
+            let same = |a: &String, &j: &NodeIndex| {
+                node_map
+                    .get(a)
+                    .is_some_and(|&i| match (graph[i].index(), again.graph[j].index()) {
+                        (
+                            Some(ResourceIndex::ForEach(_, v)),
+                            Some(ResourceIndex::ForEach(_, w)),
+                        ) => v == w,
+                        (x, y) => x == y,
+                    })
+            };
+            if again.nodes.len() != node_map.len() || again.nodes.iter().any(|(a, j)| !same(a, j)) {
                 let mut moved: Vec<&String> = replanned.keys().collect();
                 moved.sort();
                 anyhow::bail!(
@@ -1250,8 +1258,7 @@ impl ResourceEngine {
             // (plan moves them again from the whole graph and plans again what differs).
             let mut moved_rows = rows.to_vec();
             let pm = &self.provider_manager;
-            // An object moved to another type is planned again by plan (it is in its moved
-            // objects), so here it has none.
+            // An object moved to another type is planned from the moved row, as plan does.
             let (mut moves, other_type) =
                 (explicit_moves(pm, workspace, graph, &built.nodes, &mut moved_rows, true))
                     .await
@@ -1273,10 +1280,13 @@ impl ResourceEngine {
                 resource_states: Arc::clone(states),
                 pre_read: read.clone(),
                 prior_states: (moved_rows.iter())
-                    .filter(|r| !other_type.contains_key(&r.address))
                     .filter_map(|r| {
                         let at = moves.get(&r.address).unwrap_or(&r.address);
-                        Some((r.address.clone(), stored.get(at)?.clone()))
+                        let prior = match other_type.contains_key(&r.address) {
+                            true => StoredInstance::from_row(r).ok()?,
+                            false => stored.get(at)?.clone(),
+                        };
+                        Some((r.address.clone(), prior))
                     })
                     .collect(),
                 refresh,
@@ -3744,6 +3754,8 @@ async fn explicit_moves(
     graph: &resource_graph::ResourceGraph,
     nodes: &HashMap<String, NodeIndex>,
     rows: &mut [crate::state::models::ResourceState],
+    // A round before plan's (design 0005): no warnings, and a move to another type whose
+    // destination is not expanded yet is left out instead of refused.
     quiet: bool,
 ) -> Result<(HashMap<String, String>, HashMap<String, MovedObject>)> {
     use crate::config::address::Address;
@@ -3806,6 +3818,13 @@ async fn explicit_moves(
                     provider_source, ..
                 }) = nodes.get(&to).map(|&n| &graph[n])
                 else {
+                    // A round before every expansion is known (design 0005) leaves it for plan.
+                    if quiet {
+                        if original != row.address {
+                            moves.insert(row.address.clone(), original);
+                        }
+                        continue;
+                    }
                     anyhow::bail!(
                         "{to}: moving {} to another resource type needs {to} in the configuration",
                         row.address

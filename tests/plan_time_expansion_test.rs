@@ -354,6 +354,57 @@ resource "terraform_data" "e" {
     no_changes(dir.path());
 }
 
+/// Moves to another type into what a `count` reads, and one into an instance of a `count`
+/// still waiting next to a rename (`tofu plan`: the three moves, `c[0]` and `p[1]` created).
+#[test]
+fn test_expansion_over_resources_moved_across_types() {
+    let dir = project(&[(
+        "main.tf",
+        "resource \"null_resource\" \"x\" {}\nresource \"null_resource\" \"n\" {}\n\
+         resource \"terraform_data\" \"old\" {}\n",
+    )]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        r#"
+moved {
+  from = null_resource.x
+  to   = terraform_data.x
+}
+resource "terraform_data" "x" {}
+resource "terraform_data" "c" {
+  count = length(terraform_data.x.id) > 0 ? 1 : 0
+}
+moved {
+  from = terraform_data.old
+  to   = terraform_data.s
+}
+moved {
+  from = null_resource.n
+  to   = terraform_data.p[0]
+}
+resource "terraform_data" "s" {}
+resource "terraform_data" "p" {
+  count = length(terraform_data.s.id) > 0 ? 2 : 0
+}
+"#,
+    )
+    .unwrap();
+    let out = ok(oxid(dir.path(), &["plan", "-out=p"]));
+    assert_eq!(
+        planned(&out),
+        [
+            "null_resource.n has moved to terraform_data.p[0]",
+            "null_resource.x has moved to terraform_data.x",
+            "terraform_data.c[0] will be created",
+            "terraform_data.old has moved to terraform_data.s",
+            "terraform_data.p[1] will be created",
+        ]
+    );
+    ok(oxid(dir.path(), &["apply", "p"]));
+    no_changes(dir.path());
+}
+
 /// A planned value not known until apply is still refused, with OpenTofu's summary.
 #[test]
 fn test_unknown_planned_values_are_refused() {
