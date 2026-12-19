@@ -225,6 +225,32 @@ ALTER TABLE resource_history ADD COLUMN IF NOT EXISTS stored_masked INTEGER
 pub const PG_V9_SQL: &str =
     "ALTER TABLE resources ADD COLUMN IF NOT EXISTS skip_destroy BOOLEAN NOT NULL DEFAULT FALSE";
 
+/// Migration 10 (see `migration::SQLITE_V10`); `postgres::refresh_views` then adds the columns to
+/// the query view, if it exists. `db_user` gets its default after it is added, so rows already
+/// there stay NULL instead of naming whoever ran the migration; new rows get the login that
+/// wrote them (`session_user`: unlike `current_user`, no `SET ROLE` changes it).
+pub const PG_V10_SQL: &str = "
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS invocation_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_kind TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS actor TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS actor_source TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS os_user TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS hostname TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS agent TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS agent_session TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS ci_system TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS ci_run_url TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS vcs_commit TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS reason TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS plan_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS trace_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS oxid_version TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS db_user TEXT;
+ALTER TABLE runs ALTER COLUMN db_user SET DEFAULT session_user;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS provenance_json JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS cloud_identities JSONB
+";
+
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
 pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -237,4 +263,5 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (7, &[PG_V7_SQL]),
     (8, &[PG_V8_SQL]),
     (9, &[PG_V9_SQL]),
+    (10, &[PG_V10_SQL]),
 ];

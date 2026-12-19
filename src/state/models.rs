@@ -354,6 +354,10 @@ pub mod action {
     pub const IMPORT: &str = "import";
 }
 
+/// The operation of a `plan -out` run (`record_plan_run`): recorded already completed, and not
+/// a run anywhere oxid asks whether a workspace has run.
+pub const PLAN_OPERATION: &str = "plan";
+
 pub mod run_status {
     pub const RUNNING: &str = "running";
     pub const SUCCEEDED: &str = "succeeded";

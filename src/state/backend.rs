@@ -303,8 +303,9 @@ pub trait StateBackend: Send + Sync {
         message: &str,
     ) -> Result<String>;
 
-    /// Record a `plan -out` run, already completed (`succeeded`), so no `running` row is left.
-    /// Returns its id.
+    /// Record a `plan -out` run (operation `plan`), already completed (`succeeded`), so no
+    /// `running` row is left. Best effort: on SQLite it never waits on a busy database (the
+    /// caller bounds it on PostgreSQL). Returns its id.
     async fn record_plan_run(
         &self,
         workspace_id: &str,
@@ -318,10 +319,10 @@ pub trait StateBackend: Send + Sync {
     async fn record_resource_results(&self, run_id: &str, results: &[ResourceResult])
         -> Result<()>;
 
-    /// Get the latest run for a workspace (refused runs are not runs here).
+    /// Get the latest run for a workspace (refused and plan runs are not runs here).
     async fn get_latest_run(&self, workspace_id: &str) -> Result<Option<RunRecord>>;
 
-    /// List recent runs for a workspace, newest first, without refused runs.
+    /// List recent runs for a workspace, newest first, without refused and plan runs.
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>>;
 
     // ─── Resource History ────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ use oxid::state::models::{ResourceState, RunProvenance, WORKSPACE_LOCK_ADDRESS};
 use oxid::state::query::{execute_query, QueryFormat};
 use oxid::state::schema;
 use oxid::state::sqlite::SqliteBackend;
+use serde_json::json;
 use tempfile::TempDir;
 
 /// A run's provenance with only `holder` and `agent_id`, as runs were recorded before 0.9.
@@ -1041,9 +1042,9 @@ async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(rows[1]["status"], "succeeded");
 }
 
-/// Runs record their agent and error code. Refused runs are recorded already completed and
-/// are not runs where oxid asks whether a workspace has run: a crashed run behind 60 refusals
-/// is still among the last 50 runs (so it is still reaped).
+/// Runs record their agent and error code. Refused and plan runs are recorded already completed
+/// and are not runs where oxid asks whether a workspace has run: a crashed run behind 60
+/// refusals and 60 plans is still among the last 50 runs (so it is still reaped).
 async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     assert!(b.get_latest_run(&ws).await.unwrap().is_none());
@@ -1061,6 +1062,9 @@ async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
         )
         .await
         .unwrap();
+        b.record_plan_run(&ws, &prov("me", Some("agent-b")), 1)
+            .await
+            .unwrap();
     }
     let runs = b.list_runs(&ws, 50).await.unwrap();
     assert_eq!(runs.len(), 1, "{runs:?}");
@@ -1092,6 +1096,180 @@ async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
     assert!(!refused[0]["completed_at"].is_null());
 }
 
+/// The provenance columns of migration 10, in table order.
+const PROVENANCE_COLUMNS: [&str; 18] = [
+    "invocation_id",
+    "initiator_kind",
+    "actor",
+    "actor_source",
+    "os_user",
+    "hostname",
+    "agent",
+    "agent_session",
+    "ci_system",
+    "ci_run_url",
+    "vcs_commit",
+    "reason",
+    "plan_sha256",
+    "trace_id",
+    "oxid_version",
+    "db_user",
+    "provenance_json",
+    "cloud_identities",
+];
+
+/// A provenance with every field set, its strings holding every character class the sanitizer
+/// lets through (printable ASCII, quotes, backslashes, SQL and LIKE metacharacters, multibyte
+/// and 4-byte UTF-8), and its JSON built from strings that held `\u0000` before sanitizing.
+fn full_prov(holder: &str) -> RunProvenance {
+    let ascii: String = (0x20u8..0x7f).map(char::from).collect();
+    let text = |name: &str| Some(format!("{name} {ascii} é ü 日本 🦀 ' \" \\ %_ ;--"));
+    RunProvenance {
+        holder: holder.into(),
+        agent_id: Some("agent-x".into()),
+        invocation_id: Some("0123456789abcdef0123456789abcdef".into()),
+        initiator_kind: Some("ci".into()),
+        actor: text("actor"),
+        actor_source: Some("env:GITHUB_TRIGGERING_ACTOR".into()),
+        os_user: text("os_user"),
+        hostname: text("hostname"),
+        agent: Some("claude-code_2-1-296_agent".into()),
+        agent_session: text("session"),
+        ci_system: Some("github_actions".into()),
+        ci_run_url: Some("https://github.com/o/r/actions/runs/100/attempts/1".into()),
+        vcs_commit: Some("abc123def".into()),
+        reason: text("reason"),
+        plan_sha256: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        ),
+        trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+        oxid_version: Some("0.9.0-rc.1".into()),
+        details: Some(json!({
+            "v": 1,
+            "sources": {"actor": "env:OXID_ACTOR", "reason": "flag:--reason"},
+            "uid": 501, "tty": false, "sudo_user": null,
+            // "a\u0000b" sanitized, and the six characters of the escape as text.
+            "run_context": {"a": "ab", "escape": "\\u0000", "k": text("ctx")},
+            "ci": {"pr": "7", "run_id": "100"},
+            "rejected": ["reason"],
+        })),
+        cloud_identities: Some(json!([{
+            "provider": "registry.terraform.io/hashicorp/aws", "config": "aws.west",
+            "region": "us-west-2", "account": "123456789012", "principal": null,
+            "sources": {"region": "config", "account": "derived"},
+        }])),
+    }
+}
+
+/// Every provenance column of run `id`, read back through `oxid query`.
+async fn provenance_row(b: &dyn StateBackend, id: &str) -> serde_json::Value {
+    let sql = format!(
+        "SELECT status, operation, started_at, completed_at, resources_planned, error_code, error_message, \
+         holder, agent_id, {} FROM runs WHERE id = '{id}'",
+        PROVENANCE_COLUMNS.join(", ")
+    );
+    let mut rows = b.query_raw(&sql).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows.pop().unwrap()
+}
+
+/// `start_run`, `record_refused_run` and `record_plan_run` write every provenance column
+/// (`db_user`, set by the server, is `session_user` on PostgreSQL and NULL on SQLite).
+/// Completing a run and releasing its holder change none of them. A plan run is recorded
+/// already completed, and, like a refused run, is not a run where oxid asks whether a
+/// workspace has run.
+async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Option<&str>) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let p = full_prov("prov-holder");
+    let check = |row: &serde_json::Value| {
+        let field = |c: &str| row[c].as_str().map(String::from);
+        assert_eq!(field("holder").as_deref(), Some("prov-holder"));
+        assert_eq!(field("agent_id"), p.agent_id);
+        assert_eq!(field("invocation_id"), p.invocation_id);
+        assert_eq!(field("initiator_kind"), p.initiator_kind);
+        assert_eq!(field("actor"), p.actor);
+        assert_eq!(field("actor_source"), p.actor_source);
+        assert_eq!(field("os_user"), p.os_user);
+        assert_eq!(field("hostname"), p.hostname);
+        assert_eq!(field("agent"), p.agent);
+        assert_eq!(field("agent_session"), p.agent_session);
+        assert_eq!(field("ci_system"), p.ci_system);
+        assert_eq!(field("ci_run_url"), p.ci_run_url);
+        assert_eq!(field("vcs_commit"), p.vcs_commit);
+        assert_eq!(field("reason"), p.reason);
+        assert_eq!(field("plan_sha256"), p.plan_sha256);
+        assert_eq!(field("trace_id"), p.trace_id);
+        assert_eq!(field("oxid_version"), p.oxid_version);
+        assert_eq!(field("db_user").as_deref(), db_user, "{row}");
+        assert_eq!(Some(&row["provenance_json"]), p.details.as_ref());
+        assert_eq!(Some(&row["cloud_identities"]), p.cloud_identities.as_ref());
+    };
+
+    let plan = b.record_plan_run(&ws, &p, 3).await.unwrap();
+    assert!(b.list_runs(&ws, 1).await.unwrap().is_empty());
+    assert!(b.get_latest_run(&ws).await.unwrap().is_none());
+    let row = provenance_row(b, &plan).await;
+    check(&row);
+    assert_eq!(
+        (&row["status"], &row["operation"], &row["resources_planned"]),
+        (&json!("succeeded"), &json!("plan"), &json!(3))
+    );
+    assert!(!row["completed_at"].is_null());
+    assert_eq!(row["completed_at"], row["started_at"]);
+    assert!(row["error_code"].is_null() && row["error_message"].is_null());
+
+    let refused = b
+        .record_refused_run(&ws, "state rm", &p, "lock_held", "held")
+        .await
+        .unwrap();
+    let row = provenance_row(b, &refused).await;
+    check(&row);
+    assert_eq!(
+        (&row["status"], &row["error_code"], &row["error_message"]),
+        (&json!("refused"), &json!("lock_held"), &json!("held"))
+    );
+    assert!(!row["completed_at"].is_null());
+    assert_eq!(row["completed_at"], row["started_at"]);
+
+    let run = b.start_run(&ws, "apply", 2, &p).await.unwrap();
+    let row = provenance_row(b, &run).await;
+    check(&row);
+    assert_eq!(
+        (&row["status"], &row["resources_planned"]),
+        (&json!("running"), &json!(2))
+    );
+    assert!(row["completed_at"].is_null() && row["error_code"].is_null());
+    assert_eq!(b.get_latest_run(&ws).await.unwrap().unwrap().id, run);
+    // No UPDATE touches the provenance columns.
+    b.release_holder(&ws, "prov-holder").await.unwrap();
+    assert_eq!(provenance_row(b, &run).await["status"], "crashed");
+    b.complete_run(&run, "failed", 1, 1, Some("apply_failed"))
+        .await
+        .unwrap();
+    let after = provenance_row(b, &run).await;
+    check(&after);
+    assert_eq!(after["status"], "failed");
+    let runs = b.list_runs(&ws, 50).await.unwrap();
+    assert_eq!(
+        runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [run.as_str()]
+    );
+
+    // A run recorded with only `holder` (as every run before 0.9) reads NULL in the rest.
+    let bare = b
+        .start_run(&ws, "apply", 0, &prov("bare", None))
+        .await
+        .unwrap();
+    let row = provenance_row(b, &bare).await;
+    for c in PROVENANCE_COLUMNS {
+        let expected = match (c, db_user) {
+            ("db_user", Some(u)) => json!(u),
+            _ => serde_json::Value::Null,
+        };
+        assert_eq!(row[c], expected, "{c}: {row}");
+    }
+}
+
 /// `query_schema` lists every table `oxid query` can read with its columns, and a query naming
 /// a column or table that does not exist is told the real ones.
 async fn check_query_schema(b: &dyn StateBackend) {
@@ -1117,7 +1295,7 @@ async fn check_query_schema(b: &dyn StateBackend) {
     assert!(columns("resource_history")
         .iter()
         .any(|c| c == "stored_masked"));
-    let e = execute_query(b, "SELECT id, agent FROM runs", QueryFormat::Json)
+    let e = execute_query(b, "SELECT id, agent_name FROM runs", QueryFormat::Json)
         .await
         .unwrap_err();
     let text = format!("{e:#}");
@@ -1142,6 +1320,39 @@ async fn check_query_schema(b: &dyn StateBackend) {
 #[tokio::test]
 async fn sqlite_agent_and_refused_runs() {
     check_agent_and_refused_runs(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_run_provenance() {
+    check_run_provenance(&sqlite().await, "ws", None).await;
+}
+
+/// A plan run is best effort: on a database another process is writing, it fails at once
+/// instead of waiting, and later writes wait as before.
+#[tokio::test]
+async fn sqlite_plan_run_never_waits() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    let ws = b.create_workspace("ws").await.unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    b.record_plan_run(&ws, &prov("me", None), 1)
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Released within the restored busy timeout: the next write waits for it and succeeds.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    b.start_run(&ws, "apply", 1, &prov("me", None))
+        .await
+        .unwrap();
+    release.join().unwrap();
+    b.record_plan_run(&ws, &prov("me", None), 1).await.unwrap();
 }
 
 /// The schema, and `sqlite_master` lists every table, also those the query does not name.
@@ -1754,6 +1965,171 @@ async fn sqlite_v6_rewrites_imported_marks() {
     assert_eq!(r.unwrap().sensitive_attrs, s(&["result"]));
 }
 
+/// Every row of every table (but `schema_migrations`), reading only `columns` of each where
+/// given (the columns it had before a migration).
+fn sqlite_rows(
+    conn: &rusqlite::Connection,
+    columns: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<(String, Vec<rusqlite::types::Value>)> {
+    let mut out = vec![];
+    for (table, cols) in columns {
+        let sql = format!("SELECT {} FROM {table} ORDER BY rowid", cols.join(", "));
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                (0..cols.len())
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        for row in rows {
+            out.push((table.clone(), row.unwrap()));
+        }
+    }
+    out
+}
+
+fn sqlite_columns(conn: &rusqlite::Connection) -> std::collections::BTreeMap<String, Vec<String>> {
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|t| {
+            let cols = conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{t}')"))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            (t, cols)
+        })
+        .collect()
+}
+
+/// Migration 10 upgrades a database written by 0.7/0.8 (schema 9) in place: no existing value
+/// changes, old runs read NULL in the new columns, a second initialize is a no-op, and new runs
+/// fill them.
+#[tokio::test]
+async fn sqlite_upgrades_v9_to_v10() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    )
+    .unwrap();
+    let v9 = &oxid::state::migration::SQLITE_MIGRATIONS[..9];
+    assert_eq!(v9.last().unwrap().0, 9);
+    for (version, stmts) in v9 {
+        for sql in *stmts {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 'now')",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
+             VALUES ('w1', 'default', 't', 't', 'l', 5);
+         INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+             attributes_json, created_at, updated_at, version, skip_destroy)
+         VALUES ('r1', 'w1', 'aws_vpc', 'main', 'aws_vpc.main', 'created', '{\"id\":\"vpc-1\"}', 't', 't', 3, 1);
+         INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
+             resources_planned, resources_succeeded, resources_failed, holder, agent_id, error_code)
+         VALUES ('run1', 'w1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00',
+             'succeeded', 'apply', 1, 1, 0, 'alice@h pid=1 host=h id=x', 'agent-a', NULL),
+                ('run2', 'w1', '2026-01-02T00:00:00+00:00', '2026-01-02T00:00:00+00:00',
+             'refused', 'apply', 0, 0, 0, 'bob@h pid=2 host=h id=y', NULL, 'lock_held');
+         INSERT INTO resource_history (id, workspace_id, address, action, attributes_json,
+             run_id, captured_at, stored_masked)
+         VALUES ('h1', 'w1', 'aws_vpc.main', 'create', '{\"id\":\"vpc-1\"}', 'run1', 't', 1);
+         INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value,
+             sensitive)
+         VALUES ('o1', 'w1', '', 'vpc', '\"vpc-1\"', 0);
+         INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id,
+             operation)
+         VALUES ('aws_vpc.main', 'w1', 't', 'alice@h pid=1 host=h id=x', 'l1', 'apply');",
+    )
+    .unwrap();
+    let before_columns = sqlite_columns(&conn);
+    let before = sqlite_rows(&conn, &before_columns);
+    assert_eq!(before.len(), 7, "{before:?}");
+
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    b.initialize().await.unwrap(); // idempotent
+    assert_eq!(sqlite_rows(&conn, &before_columns), before, "data changed");
+    let mut after_columns = sqlite_columns(&conn);
+    let runs = after_columns.remove("runs").unwrap();
+    let old_runs = before_columns["runs"].clone();
+    assert_eq!(
+        runs[..old_runs.len()],
+        old_runs[..],
+        "columns only appended"
+    );
+    assert_eq!(runs[old_runs.len()..], PROVENANCE_COLUMNS);
+    let mut before_rest = before_columns.clone();
+    before_rest.remove("runs");
+    assert_eq!(after_columns, before_rest, "only runs gains columns");
+
+    let rows = b
+        .query_raw(&format!(
+            "SELECT {} FROM runs ORDER BY id",
+            PROVENANCE_COLUMNS.join(", ")
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        for c in PROVENANCE_COLUMNS {
+            assert!(row[c].is_null(), "{c}: {row}");
+        }
+    }
+    let v: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(v, 10);
+    assert_eq!(oxid::state::migration::LATEST_VERSION, 10);
+    // The old runs are still runs (and the refused one is still not).
+    let listed = b.list_runs("w1", 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent_id.as_deref(), Some("agent-a"));
+    let id = b
+        .start_run("w1", "apply", 1, &full_prov("me"))
+        .await
+        .unwrap();
+    assert_eq!(
+        provenance_row(&b, &id).await["actor_source"],
+        "env:GITHUB_TRIGGERING_ACTOR"
+    );
+    // A binary that knows only 10 refuses 11.
+    let e = oxid::state::migration::ensure_not_newer(11).unwrap_err();
+    assert!(
+        matches!(
+            state_err(&e),
+            StateError::SchemaTooNew {
+                found: 11,
+                supported: 10
+            }
+        ),
+        "{e:#}"
+    );
+    oxid::state::migration::ensure_not_newer(10).unwrap();
+}
+
 #[tokio::test]
 async fn sqlite_refuses_newer_schema() {
     let dir = TempDir::new().unwrap();
@@ -2100,6 +2476,218 @@ mod pg {
     async fn pg_agent_and_refused_runs() {
         let t = pg_or_skip!();
         check_agent_and_refused_runs(&t.query_backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    async fn session_user(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar("SELECT session_user::text")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Provenance through the query views; `db_user` is the login that wrote the row.
+    #[tokio::test]
+    async fn pg_run_provenance() {
+        let t = pg_or_skip!();
+        let user = session_user(&t.raw().await).await;
+        let b = t.query_backend().await;
+        check_run_provenance(&b, "ws", Some(&user)).await;
+
+        // A NUL the sanitizer missed does not fail the run: PostgreSQL TEXT and JSONB reject it,
+        // so it is dropped.
+        let ws = b.create_workspace("nul").await.unwrap();
+        let p = RunProvenance {
+            holder: "h".into(),
+            reason: Some("a\0b".into()),
+            details: Some(json!({"k\0": "a\0b", "l": ["c\0"]})),
+            cloud_identities: Some(json!([{"region": "\0eu"}])),
+            ..Default::default()
+        };
+        let id = b.start_run(&ws, "apply", 0, &p).await.unwrap();
+        let row = provenance_row(&b, &id).await;
+        assert_eq!(row["reason"], "ab");
+        assert_eq!(row["provenance_json"], json!({"k": "ab", "l": ["c"]}));
+        assert_eq!(row["cloud_identities"], json!([{"region": "eu"}]));
+
+        // `db_user` is the login, not a role it switched to.
+        let role = format!("oxid_t_role_{}", uuid::Uuid::new_v4().simple());
+        let raw = t.raw().await;
+        let grants = format!(
+            "CREATE ROLE {role} NOLOGIN; GRANT {role} TO CURRENT_USER; \
+             GRANT USAGE ON SCHEMA {s} TO {role}; GRANT INSERT ON {s}.runs TO {role}",
+            s = t.name
+        );
+        sqlx::raw_sql(&grants).execute(&raw).await.unwrap();
+        t.roles.lock().unwrap().push(role.clone());
+        let mut tx = raw.begin().await.unwrap();
+        sqlx::raw_sql(&format!(
+            "SET LOCAL ROLE {role}; INSERT INTO runs (id, workspace_id, started_at, status, \
+             operation) VALUES ('as-role', '{ws}', now(), 'succeeded', 'apply')"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(provenance_row(&b, "as-role").await["db_user"], user);
+        assert_ne!(user, role);
+        t.drop().await;
+    }
+
+    /// Every row of every oxid table (but `schema_migrations`) as JSON, sorted per table.
+    async fn pg_rows(pool: &sqlx::PgPool, schema: &str) -> Vec<(String, serde_json::Value)> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.tables
+             WHERE table_schema = $1 AND table_type = 'BASE TABLE'
+               AND table_name <> 'schema_migrations' ORDER BY 1",
+        )
+        .bind(schema)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let mut out = vec![];
+        for table in tables {
+            let sql =
+                format!("SELECT to_jsonb(r) FROM {schema}.{table} r ORDER BY to_jsonb(r)::text");
+            let rows: Vec<serde_json::Value> =
+                sqlx::query_scalar(&sql).fetch_all(pool).await.unwrap();
+            out.extend(rows.into_iter().map(|r| (table.clone(), r)));
+        }
+        out
+    }
+
+    /// Migration 10 upgrades a schema written by 0.7/0.8 (schema 9) in place: no existing value
+    /// changes, old runs read NULL in the new columns (`db_user` too, not the migrating login),
+    /// query views made by `setup-query-role` before the upgrade gain the columns and keep the
+    /// role's grants, a second initialize is a no-op, and new runs get `db_user`.
+    #[tokio::test]
+    async fn pg_upgrades_v9_to_v10() {
+        let t = pg_or_skip!();
+        drop(PostgresBackend::connect(&t.url, &t.name).await.unwrap());
+        let pool = t.raw().await;
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // One transaction, as the runner's (migration 4's temporary table drops on commit).
+        let mut tx = pool.begin().await.unwrap();
+        let v9 = &postgres_schema::PG_MIGRATIONS[..9];
+        assert_eq!(v9.last().unwrap().0, 9);
+        for (version, stmts) in v9 {
+            for sql in *stmts {
+                for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    sqlx::query(stmt).execute(&mut *tx).await.unwrap();
+                }
+            }
+            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, now())")
+                .bind(version)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
+                 VALUES ('w1', 'default', now(), now(), 'l', 5);
+             INSERT INTO resources (id, workspace_id, resource_type, resource_name, address, status,
+                 attributes_json, created_at, updated_at, version, skip_destroy)
+             VALUES ('r1', 'w1', 'aws_vpc', 'main', 'aws_vpc.main', 'created', '{\"id\":\"vpc-1\"}',
+                 now(), now(), 3, true);
+             INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
+                 resources_planned, resources_succeeded, resources_failed, holder, agent_id, error_code)
+             VALUES ('run1', 'w1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', 'succeeded',
+                 'apply', 1, 1, 0, 'alice@h pid=1 host=h id=x', 'agent-a', NULL),
+                    ('run2', 'w1', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 'refused',
+                 'apply', 0, 0, 0, 'bob@h pid=2 host=h id=y', NULL, 'lock_held');
+             INSERT INTO resource_history (id, workspace_id, address, action, attributes_json,
+                 run_id, captured_at, stored_masked)
+             VALUES ('h1', 'w1', 'aws_vpc.main', 'create', '{\"id\":\"vpc-1\"}', 'run1', now(), 1);
+             INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value,
+                 sensitive)
+             VALUES ('o1', 'w1', '', 'vpc', '\"vpc-1\"', false);
+             INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by,
+                 lock_id, operation)
+             VALUES ('aws_vpc.main', 'w1', now(), 'alice@h pid=1 host=h id=x', 'l1', 'apply')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        // The query role and its views, made at schema 9.
+        let role = format!("oxid_qr_{}", uuid::Uuid::new_v4().simple());
+        let b = PostgresBackend::connect(&t.url, &t.name)
+            .await
+            .unwrap()
+            .with_query_role(&role)
+            .unwrap();
+        b.setup_query_role(None).await.unwrap();
+        t.roles.lock().unwrap().push(role);
+        assert!(b.query_raw("SELECT invocation_id FROM runs").await.is_err());
+        let before = pg_rows(&pool, &t.name).await;
+        assert_eq!(before.len(), 7, "{before:?}");
+
+        b.initialize().await.unwrap();
+        b.initialize().await.unwrap(); // idempotent
+        t.backend().await; // and from a second connection
+        let mut after = pg_rows(&pool, &t.name).await;
+        for (table, row) in &mut after {
+            if table == "runs" {
+                let row = row.as_object_mut().unwrap();
+                for c in PROVENANCE_COLUMNS {
+                    assert!(row.remove(c).unwrap().is_null(), "{c}");
+                }
+            }
+        }
+        assert_eq!(after, before, "data changed");
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT column_name::text, data_type::text FROM information_schema.columns
+             WHERE table_schema = $1 AND table_name = 'runs' ORDER BY ordinal_position",
+        )
+        .bind(&t.name)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let new = &columns[columns.len() - PROVENANCE_COLUMNS.len()..];
+        let names: Vec<&str> = new.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, PROVENANCE_COLUMNS, "columns only appended");
+        for (name, ty) in new {
+            let json = name == "provenance_json" || name == "cloud_identities";
+            assert_eq!(ty, if json { "jsonb" } else { "text" }, "{name}");
+        }
+        let v: i64 = sqlx::query_scalar("SELECT MAX(version)::int8 FROM schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(v, 10);
+
+        // Through the views made before the upgrade: old rows NULL, a new run's `db_user` is
+        // the login that wrote it.
+        let rows = b
+            .query_raw(&format!(
+                "SELECT id, {} FROM runs ORDER BY id",
+                PROVENANCE_COLUMNS.join(", ")
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            for c in PROVENANCE_COLUMNS {
+                assert!(row[c].is_null(), "{c}: {row}");
+            }
+        }
+        let listed = b.list_runs("w1", 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent_id.as_deref(), Some("agent-a"));
+        let id = b
+            .start_run("w1", "apply", 1, &prov("me", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            provenance_row(&b, &id).await["db_user"],
+            session_user(&pool).await
+        );
+        pool.close().await;
         t.drop().await;
     }
 

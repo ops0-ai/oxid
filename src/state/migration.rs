@@ -99,6 +99,30 @@ ALTER TABLE resource_history ADD COLUMN stored_masked INTEGER
 pub const V9_SQL: &str =
     "ALTER TABLE resources ADD COLUMN skip_destroy BOOLEAN NOT NULL DEFAULT FALSE";
 
+/// SQLite migration 10: who or what started each run and the identities it used (design 0006,
+/// 3.1; 0.9.0 on). Every column is nullable: older rows read NULL. `provenance_json` and
+/// `cloud_identities` hold JSON text; `db_user` stays NULL on SQLite.
+const SQLITE_V10: &str = "
+ALTER TABLE runs ADD COLUMN invocation_id TEXT;
+ALTER TABLE runs ADD COLUMN initiator_kind TEXT;
+ALTER TABLE runs ADD COLUMN actor TEXT;
+ALTER TABLE runs ADD COLUMN actor_source TEXT;
+ALTER TABLE runs ADD COLUMN os_user TEXT;
+ALTER TABLE runs ADD COLUMN hostname TEXT;
+ALTER TABLE runs ADD COLUMN agent TEXT;
+ALTER TABLE runs ADD COLUMN agent_session TEXT;
+ALTER TABLE runs ADD COLUMN ci_system TEXT;
+ALTER TABLE runs ADD COLUMN ci_run_url TEXT;
+ALTER TABLE runs ADD COLUMN vcs_commit TEXT;
+ALTER TABLE runs ADD COLUMN reason TEXT;
+ALTER TABLE runs ADD COLUMN plan_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN trace_id TEXT;
+ALTER TABLE runs ADD COLUMN oxid_version TEXT;
+ALTER TABLE runs ADD COLUMN db_user TEXT;
+ALTER TABLE runs ADD COLUMN provenance_json TEXT;
+ALTER TABLE runs ADD COLUMN cloud_identities TEXT
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -111,10 +135,11 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (7, &[SQLITE_V7]),
     (8, &[V8_SQL]),
     (9, &[V9_SQL]),
+    (10, &[SQLITE_V10]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 9;
+pub const LATEST_VERSION: i64 = 10;
 
 /// Migration 6 (both backends, in code): marks `import tfstate`, `init` and `sync` saved as
 /// Terraform's cty paths become oxid's (see `models::stored_marks`), and the history of those

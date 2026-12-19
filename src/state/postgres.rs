@@ -160,7 +160,7 @@ async fn query_view_select(
     ))
 }
 
-/// Migrations 8 and 9, in code: the query views of `tables`, if `setup-query-role` made them,
+/// Migrations 8, 9 and 10, in code: the query views of `tables`, if `setup-query-role` made them,
 /// get the new columns (and history's new redaction rule).
 /// `CREATE OR REPLACE` keeps the query role's grants (DROP would remove them); columns are
 /// only appended, which it allows.
@@ -574,6 +574,66 @@ impl PostgresBackend {
         Utc::now()
     }
 
+    /// The one INSERT of a run row, and the only write of its provenance columns (design 0006,
+    /// 3.2). A run that is not `running` is recorded already completed; `refusal` is its error
+    /// code and message. `db_user` is left to its column default (`session_user`).
+    /// PostgreSQL rejects NUL in TEXT and JSONB, so NULs in the provenance columns are dropped
+    /// here too (the sanitizer should have removed them already); `holder` is stored as given,
+    /// as before, because locks are matched by it.
+    async fn insert_run(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        status: &str,
+        resources_planned: i32,
+        refusal: Option<(&str, &str)>,
+        p: &RunProvenance,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Self::now_dt();
+        let text = |v: Option<&String>| v.map(|s| s.replace('\0', ""));
+        sqlx::query(
+            "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
+                resources_planned, error_code, error_message, holder, agent_id,
+                invocation_id, initiator_kind, actor, actor_source, os_user, hostname, agent,
+                agent_session, ci_system, ci_run_url, vcs_commit, reason, plan_sha256, trace_id,
+                oxid_version, provenance_json, cloud_identities)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
+        )
+        .bind(&id)
+        .bind(workspace_id)
+        .bind(now)
+        .bind((status != run_status::RUNNING).then_some(now))
+        .bind(status)
+        .bind(operation)
+        .bind(resources_planned)
+        .bind(refusal.map(|r| r.0))
+        .bind(refusal.map(|r| r.1))
+        .bind(p.holder.as_str())
+        .bind(text(p.agent_id.as_ref()))
+        .bind(text(p.invocation_id.as_ref()))
+        .bind(text(p.initiator_kind.as_ref()))
+        .bind(text(p.actor.as_ref()))
+        .bind(text(p.actor_source.as_ref()))
+        .bind(text(p.os_user.as_ref()))
+        .bind(text(p.hostname.as_ref()))
+        .bind(text(p.agent.as_ref()))
+        .bind(text(p.agent_session.as_ref()))
+        .bind(text(p.ci_system.as_ref()))
+        .bind(text(p.ci_run_url.as_ref()))
+        .bind(text(p.vcs_commit.as_ref()))
+        .bind(text(p.reason.as_ref()))
+        .bind(text(p.plan_sha256.as_ref()))
+        .bind(text(p.trace_id.as_ref()))
+        .bind(text(p.oxid_version.as_ref()))
+        .bind(p.details.as_ref().map(provenance_json))
+        .bind(p.cloud_identities.as_ref().map(provenance_json))
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
     /// All-or-nothing lock acquisition. A per-workspace advisory transaction lock
     /// serializes acquirers, so the check-then-insert below cannot race (the
     /// primary key on (address, workspace) is a second line of defense).
@@ -867,6 +927,22 @@ fn journal_json(s: &str) -> serde_json::Value {
     v
 }
 
+/// A run's provenance JSON for JSONB, which rejects NUL in keys and strings: NULs are dropped,
+/// so a value the sanitizer missed cannot make the run's INSERT, and its command, fail.
+fn provenance_json(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Value::String(s.replace('\0', "")),
+        Value::Array(items) => Value::Array(items.iter().map(provenance_json).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, v)| (k.replace('\0', ""), provenance_json(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Read a JSONB column as a String (for model compatibility).
 fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -> String {
     row.try_get::<serde_json::Value, _>(col)
@@ -952,6 +1028,11 @@ impl StateBackend for PostgresBackend {
                 refresh_views(&mut tx, &self.schema, &["resources"])
                     .await
                     .context("Postgres migration 9 failed")?;
+            }
+            if *version == 10 {
+                refresh_views(&mut tx, &self.schema, &["runs"])
+                    .await
+                    .context("Postgres migration 10 failed")?;
             }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
                 .bind(version)
@@ -1649,22 +1730,15 @@ impl StateBackend for PostgresBackend {
         resources_planned: i32,
         provenance: &RunProvenance,
     ) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now_dt();
-        sqlx::query(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder, agent_id)
-             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7)",
+        self.insert_run(
+            workspace_id,
+            operation,
+            run_status::RUNNING,
+            resources_planned,
+            None,
+            provenance,
         )
-        .bind(&id)
-        .bind(workspace_id)
-        .bind(now)
-        .bind(operation)
-        .bind(resources_planned)
-        .bind(provenance.holder.as_str())
-        .bind(provenance.agent_id.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
+        .await
     }
 
     async fn complete_run(
@@ -1700,33 +1774,32 @@ impl StateBackend for PostgresBackend {
         error_code: &str,
         message: &str,
     ) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
-                resources_planned, error_message, holder, agent_id, error_code)
-             VALUES ($1, $2, $3, $3, $4, $5, 0, $6, $7, $8, $9)",
+        self.insert_run(
+            workspace_id,
+            operation,
+            run_status::REFUSED,
+            0,
+            Some((error_code, message)),
+            provenance,
         )
-        .bind(&id)
-        .bind(workspace_id)
-        .bind(Self::now_dt())
-        .bind(run_status::REFUSED)
-        .bind(operation)
-        .bind(message)
-        .bind(provenance.holder.as_str())
-        .bind(provenance.agent_id.as_deref())
-        .bind(error_code)
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
+        .await
     }
 
     async fn record_plan_run(
         &self,
-        _workspace_id: &str,
-        _provenance: &RunProvenance,
-        _resources_planned: i32,
+        workspace_id: &str,
+        provenance: &RunProvenance,
+        resources_planned: i32,
     ) -> Result<String> {
-        anyhow::bail!("not yet")
+        self.insert_run(
+            workspace_id,
+            PLAN_OPERATION,
+            run_status::SUCCEEDED,
+            resources_planned,
+            None,
+            provenance,
+        )
+        .await
     }
 
     async fn record_resource_results(
@@ -1796,10 +1869,12 @@ impl StateBackend for PostgresBackend {
             "SELECT id, workspace_id, started_at, completed_at, status, operation,
                     resources_planned, resources_succeeded, resources_failed, error_message, holder,
                     agent_id, error_code
-             FROM runs WHERE workspace_id = $1 AND status <> $2 ORDER BY started_at DESC LIMIT 1",
+             FROM runs WHERE workspace_id = $1 AND status <> $2 AND operation <> $3
+             ORDER BY started_at DESC LIMIT 1",
         )
         .bind(workspace_id)
         .bind(run_status::REFUSED)
+        .bind(PLAN_OPERATION)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1811,11 +1886,13 @@ impl StateBackend for PostgresBackend {
             "SELECT id, workspace_id, started_at, completed_at, status, operation,
                     resources_planned, resources_succeeded, resources_failed, error_message, holder,
                     agent_id, error_code
-             FROM runs WHERE workspace_id = $1 AND status <> $3 ORDER BY started_at DESC LIMIT $2",
+             FROM runs WHERE workspace_id = $1 AND status <> $3 AND operation <> $4
+             ORDER BY started_at DESC LIMIT $2",
         )
         .bind(workspace_id)
         .bind(limit as i64)
         .bind(run_status::REFUSED)
+        .bind(PLAN_OPERATION)
         .fetch_all(&self.pool)
         .await?;
 

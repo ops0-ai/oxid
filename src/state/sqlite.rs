@@ -879,23 +879,16 @@ impl StateBackend for SqliteBackend {
         resources_planned: i32,
         provenance: &RunProvenance,
     ) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder, agent_id)
-             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7)",
-            params![
-                id,
-                workspace_id,
-                now,
-                operation,
-                resources_planned,
-                provenance.holder,
-                provenance.agent_id
-            ],
-        )?;
-        Ok(id)
+        Ok(insert_run(
+            &conn,
+            workspace_id,
+            operation,
+            run_status::RUNNING,
+            resources_planned,
+            None,
+            provenance,
+        )?)
     }
 
     async fn complete_run(
@@ -925,45 +918,50 @@ impl StateBackend for SqliteBackend {
         error_code: &str,
         message: &str,
     ) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now();
         let conn = self.conn.lock().unwrap();
         // Refused because the database stayed busy: one attempt, no waiting for it again.
         let busy = error_code == "state_busy";
         if busy {
             conn.busy_timeout(std::time::Duration::ZERO)?;
         }
-        let inserted = conn.execute(
-            "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
-                resources_planned, error_message, holder, agent_id, error_code)
-             VALUES (?1, ?2, ?3, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                workspace_id,
-                now,
-                run_status::REFUSED,
-                operation,
-                message,
-                provenance.holder,
-                provenance.agent_id,
-                error_code
-            ],
+        let inserted = insert_run(
+            &conn,
+            workspace_id,
+            operation,
+            run_status::REFUSED,
+            0,
+            Some((error_code, message)),
+            provenance,
         );
         if busy {
             // rusqlite's default.
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
         }
-        inserted?;
-        Ok(id)
+        Ok(inserted?)
     }
 
     async fn record_plan_run(
         &self,
-        _workspace_id: &str,
-        _provenance: &RunProvenance,
-        _resources_planned: i32,
+        workspace_id: &str,
+        provenance: &RunProvenance,
+        resources_planned: i32,
     ) -> Result<String> {
-        anyhow::bail!("not yet")
+        let conn = self.conn.lock().unwrap();
+        // Best effort (the plan file does not need the row): one attempt, never waiting on a
+        // busy database.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        let inserted = insert_run(
+            &conn,
+            workspace_id,
+            PLAN_OPERATION,
+            run_status::SUCCEEDED,
+            resources_planned,
+            None,
+            provenance,
+        );
+        // rusqlite's default.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(inserted?)
     }
 
     async fn record_resource_results(
@@ -1005,12 +1003,18 @@ impl StateBackend for SqliteBackend {
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE workspace_id = ?1 AND status <> ?3
+            "SELECT {RUN_COLUMNS} FROM runs
+             WHERE workspace_id = ?1 AND status <> ?3 AND operation <> ?4
              ORDER BY started_at DESC LIMIT ?2"
         ))?;
         let rows = stmt
             .query_map(
-                params![workspace_id, limit as i64, run_status::REFUSED],
+                params![
+                    workspace_id,
+                    limit as i64,
+                    run_status::REFUSED,
+                    PLAN_OPERATION
+                ],
                 run_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1826,6 +1830,63 @@ fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
         planned_json: r.get(5)?,
         created_at: r.get(6)?,
     })
+}
+
+/// The one INSERT of a run row, and the only write of its provenance columns (design 0006,
+/// 3.2). A run that is not `running` is recorded already completed; `refusal` is its error code
+/// and message. The JSON columns hold compact JSON text; `db_user` stays NULL.
+fn insert_run(
+    conn: &Connection,
+    workspace_id: &str,
+    operation: &str,
+    status: &str,
+    resources_planned: i32,
+    refusal: Option<(&str, &str)>,
+    p: &RunProvenance,
+) -> rusqlite::Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = SqliteBackend::now();
+    let json = |v: &Option<serde_json::Value>| v.as_ref().map(|v| v.to_string());
+    conn.execute(
+        "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
+            resources_planned, error_code, error_message, holder, agent_id,
+            invocation_id, initiator_kind, actor, actor_source, os_user, hostname, agent,
+            agent_session, ci_system, ci_run_url, vcs_commit, reason, plan_sha256, trace_id,
+            oxid_version, provenance_json, cloud_identities)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+        params![
+            id,
+            workspace_id,
+            now,
+            (status != run_status::RUNNING).then_some(&now),
+            status,
+            operation,
+            resources_planned,
+            refusal.map(|r| r.0),
+            refusal.map(|r| r.1),
+            p.holder,
+            p.agent_id,
+            p.invocation_id,
+            p.initiator_kind,
+            p.actor,
+            p.actor_source,
+            p.os_user,
+            p.hostname,
+            p.agent,
+            p.agent_session,
+            p.ci_system,
+            p.ci_run_url,
+            p.vcs_commit,
+            p.reason,
+            p.plan_sha256,
+            p.trace_id,
+            p.oxid_version,
+            json(&p.details),
+            json(&p.cloud_identities),
+        ],
+    )?;
+    Ok(id)
 }
 
 const RUN_COLUMNS: &str = "id, workspace_id, started_at, completed_at, status, operation,
