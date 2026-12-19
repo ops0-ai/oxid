@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (0.7.2)
+
+### Fixed
+
+- **A registry module's exact `version` installed a moving major tag.** When a registry lists a floating tag such as cloudposse's `2` beside `2.0.0`, `version = "2.0.0"` (or any constraint matching both) installed `2`, the latest 2.x code; it now installs `2.0.0`, as OpenTofu does. A module an earlier oxid installed this way stays pinned to the tag: run `oxid init -upgrade` to replace it.
+- **`oxid init` no longer hangs on a stalled download.** Provider and module downloads fail after 30 s without a connection or 60 s without data, naming the URL; there is still no limit on a download's total time for providers.
+
 ## v0.7.1 (2026-12-18)
 
 ### Upgrading from 0.7.0

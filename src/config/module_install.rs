@@ -21,7 +21,9 @@ use crate::config::module_source::{
     allow_local_fetch, parse_source, redact, resolve_source, valid_ref, Archive, GitSource,
     HttpSource, ModuleSource, RegistrySource,
 };
-use crate::provider::registry::{select_version, sha256_hex, tree_h1};
+use crate::provider::registry::{
+    select_version, sha256_hex, tree_h1, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT,
+};
 
 /// Where packages are installed, relative to the working directory (as Terraform's data
 /// directory, beside `.terraform.lock.hcl`).
@@ -437,7 +439,8 @@ impl Installer {
                     a.follow()
                 }
             }))
-            .connect_timeout(Duration::from_secs(30))
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .read_timeout(HTTP_READ_TIMEOUT)
             .timeout(HTTP_TIMEOUT)
             .build()
             .context("creating the HTTP client")?;
@@ -816,7 +819,11 @@ impl Installer {
             _ => req,
         };
         // Without the URL: it may hold a pre-signed query.
-        let resp = req.send().await.map_err(|e| e.without_url())?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("requesting {}", redact(url.as_str())))?;
         let status = resp.status();
         if !status.is_success() {
             bail!("{} answered HTTP {status}", redact(url.as_str()));
@@ -848,8 +855,14 @@ async fn read_capped(mut resp: reqwest::Response, cap: u64) -> Result<Vec<u8>> {
     if resp.content_length().is_some_and(|l| l > cap) {
         bail!("the response is larger than {} MiB", cap >> 20);
     }
+    let url = redact(resp.url().as_str());
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("reading {url}"))?
+    {
         if buf.len() as u64 + chunk.len() as u64 > cap {
             bail!("the response is larger than {} MiB", cap >> 20);
         }

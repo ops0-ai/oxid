@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
@@ -114,6 +115,11 @@ impl std::fmt::Display for ProviderNotKnown {
 
 impl std::error::Error for ProviderNotKnown {}
 
+/// Registry and download requests fail when a connection takes this long to open...
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// ...or when a response goes this long without a byte (a stalled download).
+pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The OpenTofu/Terraform provider registry client.
 /// Discovers and downloads provider binaries from registry.opentofu.org
 /// or registry.terraform.io.
@@ -138,7 +144,12 @@ impl RegistryClient {
 
     pub fn with_base_url(base_url: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            // No total timeout: providers run to hundreds of MB on slow links.
+            http: reqwest::Client::builder()
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .read_timeout(HTTP_READ_TIMEOUT)
+                .build()
+                .expect("an HTTP client with timeouts only builds"),
             base_url: base_url.trim_end_matches('/').to_string(),
             lock_file: PathBuf::from(LOCK_FILE_NAME),
             upgrade: false,
@@ -238,7 +249,7 @@ impl RegistryClient {
             .get(&url)
             .send()
             .await
-            .context("Failed to query provider registry")?;
+            .with_context(|| format!("Failed to query provider registry at {url}"))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -260,7 +271,7 @@ impl RegistryClient {
         let resp: VersionsResponse = response
             .json()
             .await
-            .context("Failed to parse registry response")?;
+            .with_context(|| format!("Failed to read the registry response from {url}"))?;
 
         // Versions become cache directory names: drop anything that could escape the cache dir.
         Ok(resp
@@ -396,15 +407,18 @@ pub fn select_version(
             constraint
         );
     }
+    // Among equal versions the longest spelling wins: a registry that lists a moving major tag
+    // `2` beside `2.0.0` must give `2.0.0`, as OpenTofu (which downloads the padded version).
+    let newest = matching.into_iter().max_by(|a, b| {
+        compare_versions(a, b).then_with(|| a.split('.').count().cmp(&b.split('.').count()))
+    });
     if let Some(exact) = exact_version(constraint) {
-        return match matching.first() {
+        return match newest {
             Some(v) => Ok(v.to_string()),
             None => bail!("Version {} not found", exact),
         };
     }
-    matching
-        .into_iter()
-        .max_by(|a, b| compare_versions(a, b))
+    newest
         .map(String::from)
         .ok_or_else(|| anyhow::anyhow!("No version matches constraint '{}'", constraint))
 }
@@ -429,7 +443,7 @@ impl RegistryClient {
             .get(&url)
             .send()
             .await
-            .context("Failed to query download URL")?;
+            .with_context(|| format!("Failed to query download URL at {url}"))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -455,7 +469,7 @@ impl RegistryClient {
         let resp: DownloadResponse = response
             .json()
             .await
-            .context("Failed to parse download response")?;
+            .with_context(|| format!("Failed to read the download response from {url}"))?;
 
         Ok(ProviderSource {
             namespace: namespace.to_string(),

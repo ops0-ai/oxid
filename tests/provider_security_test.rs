@@ -400,6 +400,35 @@ fn locked_version_wins_when_it_satisfies_constraint() {
 }
 
 #[test]
+fn full_version_beats_an_equal_floating_tag() {
+    // Registries list moving major tags (`2` follows the latest 2.x) beside the releases, in
+    // either order: `2` equals 2.0.0 by value, but the release is the one to install.
+    for versions in [
+        ["2", "2.0.0", "2.1.0", "1", "1.0.0", "1.3.0"],
+        ["1.3.0", "1.0.0", "1", "2.1.0", "2.0.0", "2"],
+    ] {
+        let versions: Vec<String> = versions.map(String::from).to_vec();
+        for (constraint, want) in [
+            ("2.0.0", "2.0.0"),
+            ("= 2.0.0", "2.0.0"),
+            ("2", "2.0.0"),
+            ("2.0", "2.0.0"),
+            ("1.0.0", "1.0.0"),
+            ("< 2.1", "2.0.0"),
+            (">= 1.0, < 1.1", "1.0.0"),
+            ("~> 1.0", "1.3.0"),
+            (">= 0", "2.1.0"),
+        ] {
+            assert_eq!(
+                select_version(&versions, constraint, None).unwrap(),
+                want,
+                "{constraint} in {versions:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pre_releases_are_selected_only_when_pinned() {
     let versions: Vec<String> = ["4.0.0-beta1", "3.7.0", "3.8.0-rc.1", "3.6.0+build.5"]
         .map(String::from)
