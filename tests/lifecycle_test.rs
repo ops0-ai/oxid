@@ -392,6 +392,43 @@ resource "null_resource" "n" { triggers = { p = var.p } }
     ));
 }
 
+/// When the dependent's destroy fails, nothing it depends on is replaced, and the run records
+/// the failure.
+#[test]
+fn a_failed_dependent_destroy_stops_the_replacement() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+resource "random_id" "p" {{
+  byte_length = 4
+  keepers     = {{ k = var.k }}
+}}
+resource "null_resource" "n" {{
+  triggers = {{ p = random_id.p.id }}
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[
+            ("TF_VAR_k", "two"),
+            ("OXID_TEST_FAULT", "apply-diagnostic:null_resource"),
+        ],
+    ));
+    assert!(change_history(dir.path()).is_empty(), "{out}");
+    let failed = query(
+        dir.path(),
+        "SELECT resource_address, error_message FROM run_resources WHERE status = 'failed'",
+    );
+    assert_eq!(failed.len(), 1, "{failed:?}\n{out}");
+    assert_eq!(failed[0]["resource_address"], "null_resource.n (destroy)");
+    let error = failed[0]["error_message"].as_str().unwrap();
+    assert!(error.contains("injected apply error"), "{error}");
+    assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
+}
+
 /// P0-8: when a dependent fails, the old object it may still use is kept (in history as
 /// `deposed`, journaled as a pending replace-destroy), not destroyed under it.
 #[test]

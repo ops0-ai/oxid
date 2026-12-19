@@ -1728,12 +1728,13 @@ impl ResourceEngine {
         );
         let deposed_list = Arc::clone(&deposed_objects);
         let deposed_of = Arc::clone(&deposed_nodes);
+        let first_of = Arc::clone(&first_nodes);
         // Create the node executor closure
         let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
             if deposed_of.contains_key(&idx) {
                 return deposed_executor(idx, node);
             }
-            if first_nodes.contains_key(&idx) {
+            if first_of.contains_key(&idx) {
                 return first_executor(idx, node);
             }
             if orphan_set.contains(node.address()) {
@@ -2473,7 +2474,13 @@ impl ResourceEngine {
 
         // Count only changes that actually succeeded, by their planned action
         let (mut added, mut changed, mut destroyed) = (0, 0, 0);
+        // Replacements whose old objects `add_destroy_first` nodes destroy: counted there.
+        let split: HashSet<&String> = first_nodes.values().collect();
         for r in results.iter().filter(|r| r.status == NodeStatus::Succeeded) {
+            if first_nodes.contains_key(&r.node_index) {
+                destroyed += 1;
+                continue;
+            }
             let change = plan.changes.iter().find(|c| c.address == r.address);
             match change.map(|c| &c.action) {
                 Some(ResourceAction::Create) => added += 1,
@@ -2483,7 +2490,8 @@ impl ResourceEngine {
                 }
                 Some(ResourceAction::Replace) => {
                     added += 1;
-                    destroyed += usize::from(!kept.contains(&r.address));
+                    destroyed +=
+                        usize::from(!kept.contains(&r.address) && !split.contains(&r.address));
                 }
                 Some(ResourceAction::Update) => changed += 1,
                 Some(ResourceAction::Delete) => destroyed += 1,
@@ -2505,7 +2513,12 @@ impl ResourceEngine {
             .changes
             .iter()
             .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
-            .map(|c| (c.address.as_str(), c.action.word()));
+            .map(|c| (c.address.as_str(), c.action.word()))
+            // Their failures are recorded too (the replacement is only skipped then).
+            .chain(
+                (first_nodes.keys())
+                    .map(|&dx| (graph[dx].address(), ResourceAction::Replace.word())),
+            );
         record_run_resources(&*backend, run_id, &results, actions.collect()).await;
 
         let failure = run_writer.take_failure();
@@ -3164,7 +3177,7 @@ fn add_deposed(
         let Some(&x) = node_map.get(&c.address) else {
             continue;
         };
-        // Before any old-object node has edges, so these are configured nodes only.
+        // Old-object nodes have no edges yet, and `add_destroy_first` nodes are not in `changed`.
         let mut below = HashSet::new();
         collect_reachable(graph, x, petgraph::Direction::Outgoing, &mut below);
         let dependents: Vec<NodeIndex> = below
@@ -3305,6 +3318,9 @@ fn add_destroy_first(
                 graph.add_edge(*dx, *da, Implicit);
             }
         }
+    }
+    // Once every node above has its edges, so a path checked here is complete.
+    for (&x, (dx, _)) in &first {
         // An orphan that holds its id goes before it (see `add_orphans`): so before its destroy.
         let before: Vec<NodeIndex> = (graph.neighbors_directed(x, petgraph::Direction::Incoming))
             .filter(|&o| orphans.contains(graph[o].address()))
@@ -3350,11 +3366,13 @@ fn destroy_first_executor(
             else {
                 return Ok(None);
             };
-            let (Some(c), Some(row)) = (approved.get(&address), stored.get(&address)) else {
-                return Ok(None);
+            // `add_destroy_first` made the node for an approved replacement of a stored object.
+            let c = approved.get(&address);
+            let (Some(c), Some(row)) = (c, stored.get(&address)) else {
+                anyhow::bail!("internal error: {address}: no object to destroy first");
             };
             let Some(prior) = c.prior_state.as_ref() else {
-                return Ok(None);
+                anyhow::bail!("internal error: {address}: no prior object to destroy first");
             };
             check_prevent_destroy(&address, &ResourceAction::Replace, &config.lifecycle)?;
             // No configuration, as OpenTofu destroys.

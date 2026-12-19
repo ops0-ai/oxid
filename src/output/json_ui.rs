@@ -771,8 +771,8 @@ fn old_object(address: &str) -> (&str, bool) {
     }
 }
 
-/// `apply_start` for the instance at `address` (a walk node; ` (deposed object)` is the old
-/// object of a create_before_destroy replacement). `data`: a data source read at apply.
+/// `apply_start` for the instance at `address` (a walk node; see [`old_object`] for the
+/// nodes that destroy a replacement's old object). `data`: a data source read at apply.
 pub fn apply_start(address: &str, data: bool) {
     let Some(ui) = UI.get() else {
         return;
