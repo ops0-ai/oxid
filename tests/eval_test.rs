@@ -708,7 +708,7 @@ resource "a_b" "x" { count = c_d.y.n }"#,
     .unwrap();
     let vars = build_variable_defaults(&ws).unwrap();
     let e = err_of(build_resource_dag(&ws, &HashMap::new(), &vars).map(|_| ()));
-    assert!(e.contains("not known until apply"), "{}", e);
+    assert!(e.contains("Invalid count argument"), "{}", e);
 }
 
 // ─── Unknown sentinel ──────────────────────────────────────────────────────

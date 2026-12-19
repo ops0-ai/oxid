@@ -280,14 +280,15 @@ output "in" { value = var.in }
 }
 
 /// Rows under a module call whose `for_each` cannot be expanded (it waits for a data source
-/// that reads a managed resource, which oxid reads only at apply) are never planned for
-/// deletion: the plan fails with the expansion's error and state is untouched.
+/// read only at apply, as it reads a managed resource being replaced) are never planned for
+/// deletion: the plan fails with the expansion's error and state is untouched. With no change
+/// pending, the data source is read at plan and the call expands (design 0005), as in OpenTofu.
 #[test]
 fn test_unexpanded_module_rows_are_not_orphans() {
-    let main = |for_each: &str| {
+    let main = |for_each: &str, src: &str| {
         format!(
             r#"
-resource "null_resource" "src" {{}}
+resource "null_resource" "src" {{ {src} }}
 data "null_data_source" "d" {{
   inputs = {{ a = "x", id = null_resource.src.id }}
 }}
@@ -299,19 +300,18 @@ module "m" {{
         )
     };
     let dir = project(&[
-        ("main.tf", &main("{ a = 1 }")),
+        ("main.tf", &main("{ a = 1 }", "")),
         ("mod/main.tf", "resource \"null_resource\" \"r\" {}\n"),
     ]);
     ok(oxid(dir.path(), &["apply", "-auto-approve"]));
     let before = addresses(dir.path());
     assert!(before.contains(&"module.m[\"a\"].null_resource.r".to_string()));
-    write(
-        dir.path(),
-        &[(
-            "main.tf",
-            &main("{ for k, v in data.null_data_source.d.outputs : k => v if k == \"a\" }"),
-        )],
-    );
+    let for_each = "{ for k, v in data.null_data_source.d.outputs : k => v if k == \"a\" }";
+    write(dir.path(), &[("main.tf", &main(for_each, ""))]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(out.contains("No changes."), "{out}");
+    let replaced = r#"triggers = { v = "2" }"#;
+    write(dir.path(), &[("main.tf", &main(for_each, replaced))]);
     for args in [&["plan"][..], &["apply", "-auto-approve"]] {
         let out = fails(oxid(dir.path(), args));
         assert!(

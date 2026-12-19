@@ -165,14 +165,30 @@ resource "null_resource" "r" { triggers = { v = var.v } }"#,
         "through the argument and the call's for_each"
     );
     assert!(g.nodes.contains_key("null_resource.fe[\"a\"]"));
-    // A set's elements are its keys: unknown ones are refused.
-    let e = err(&[(
+    // A set's elements are its keys: unknown ones are refused once `random_pet.p` is planned
+    // (design 0005).
+    let (_dir, ws) = tree(&[(
         "main.tf",
         r#"resource "random_pet" "p" {}
 resource "null_resource" "s" { for_each = toset([random_pet.p.id]) }"#,
     )]);
+    let planned = HashMap::from([(
+        "random_pet.p".to_string(),
+        Value::object(
+            [("id".to_string(), Value::unknown(oxid::cty::Type::String))]
+                .into_iter()
+                .collect(),
+        ),
+    )]);
+    let e = match build(&ws, Expansion::Data(&planned)) {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => format!("{e:#}"),
+    };
     assert!(
-        e.contains("`for_each` depends on values that are not known until apply"),
+        e.contains(
+            "null_resource.s: Invalid for_each argument: the \"for_each\" set includes values \
+             derived from resource attributes that cannot be determined until apply"
+        ),
         "{e}"
     );
 }
@@ -259,10 +275,7 @@ data "null_data_source" "each" {
     let e = oxid::dag::resource_graph::build_resource_dag(&ws, &build_provider_map(&ws), &vars)
         .map(|_| ())
         .unwrap_err();
-    assert!(
-        format!("{e:#}").contains("`count` depends on values that are not known until apply"),
-        "{e:#}"
-    );
+    assert!(format!("{e:#}").contains("Invalid count argument"), "{e:#}");
 
     // Read: they expand.
     let outputs = Value::object(
@@ -304,32 +317,83 @@ data "null_data_source" "each" {
     );
 }
 
+/// Design 0005: an expansion that reads a managed resource waits for its planned value, as
+/// `tofu plan` expands it; one still unknown then is refused with OpenTofu's message.
 #[test]
-fn test_an_expansion_waiting_for_a_managed_resource_fails() {
-    let e = err(&[(
-        "main.tf",
-        r#"resource "random_pet" "p" {}
-resource "null_resource" "r" { count = length(random_pet.p.id) }"#,
-    )]);
-    assert!(
-        e.contains("null_resource.r: `count` depends on values that are not known until apply"),
-        "{e}"
-    );
-    let e = err(&[
+fn test_an_expansion_waits_for_a_managed_resource_planned_value() {
+    let files = [
         (
             "main.tf",
             r#"resource "random_pet" "p" {}
+resource "null_resource" "r" { count = length(random_pet.p.keepers) }
 module "m" {
   source = "./m"
-  count  = length(random_pet.p.id)
+  count  = length(random_pet.p.keepers)
 }"#,
         ),
         ("m/main.tf", ""),
-    ]);
+    ];
+    let (_dir, ws) = tree(&files);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    let mut waiting: Vec<(&str, Vec<String>)> = (g.pending.iter())
+        .map(|p| (p.address.as_str(), p.waits_for.clone()))
+        .collect();
+    waiting.sort();
+    assert_eq!(
+        waiting,
+        [
+            ("module.m", vec!["random_pet.p".to_string()]),
+            ("null_resource.r", vec!["random_pet.p".to_string()]),
+        ]
+    );
+    // Planned with known keepers: both expand.
+    let keepers = Value::object(
+        [("a", "1"), ("b", "2")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::string(v)))
+            .collect(),
+    );
+    let planned = HashMap::from([(
+        "random_pet.p".to_string(),
+        Value::object([("keepers".to_string(), keepers)].into_iter().collect()),
+    )]);
+    let g = build(&ws, Expansion::Data(&planned)).unwrap();
+    assert!(g.pending.is_empty());
+    for a in ["null_resource.r[1]", "module.m[1]"] {
+        assert!(
+            g.scopes.contains_key(a) || g.nodes.contains_key(a),
+            "{a}: {:?}",
+            addresses(&g)
+        );
+    }
+    // Planned unknown: refused.
+    let unknown = HashMap::from([(
+        "random_pet.p".to_string(),
+        Value::object(
+            [(
+                "keepers".to_string(),
+                Value::unknown(oxid::cty::Type::Dynamic),
+            )]
+            .into_iter()
+            .collect(),
+        ),
+    )]);
+    let e = match build(&ws, Expansion::Data(&unknown)) {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => format!("{e:#}"),
+    };
     assert!(
-        e.contains("module.m: Invalid count or for_each argument"),
+        e.contains(
+            "null_resource.r: Invalid count argument: the \"count\" value depends on resource \
+             attributes that cannot be determined until apply"
+        ) || e.contains("module.m: Invalid count or for_each argument"),
         "{e}"
     );
+    // From state: the instances stored.
+    let rows = ["null_resource.r[0]".to_string()];
+    let g = build(&ws, Expansion::State(&rows)).unwrap();
+    assert!(g.nodes.contains_key("null_resource.r[0]"));
+    assert!(!g.nodes.contains_key("null_resource.r[1]"));
 }
 
 #[test]
@@ -948,7 +1012,7 @@ resource "null_resource" "c" { count = length(data.null_data_source.d) }"#,
     )]);
     let e = format!("{:#}", build(&ws, Expansion::Data(&one)).err().unwrap());
     assert!(
-        e.contains("data.null_data_source.d: data source values were given"),
+        e.contains("data.null_data_source.d: values were given"),
         "{e}"
     );
     let both: HashMap<String, Value> = ["a", "b"]

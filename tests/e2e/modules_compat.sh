@@ -200,7 +200,9 @@ echo "| --- | --- | --- | --- | --- |"
 while IFS='|' read -r c a b d e; do echo "| $c | $a | $b | $d | $e |"; done < "$RESULTS"
 echo
 echo "work dir (diffs and logs): $ROOT" >&2
-# eks is a known gap (design 0002, 4.9): oxid refuses its plan, so only its init and validate
-# count. Any other difference fails, and so does a run with no case.
+# eks's plan differs only in how two data sources read at apply are shown, a known gap
+# (design 0005, "Comparison"): its plan and plan JSON may differ, but it must plan. Any other
+# difference fails, and so does a run with no case.
 [ -s "$RESULTS" ] || exit 1
-! sed 's/^\(eks|[^|]*|[^|]*\)|.*/\1/' "$RESULTS" | grep -qE 'DIFF|exit ' 
+! sed -E 's/^(eks\|[^|]*\|[^|]*)\|(DIFF [^|]*|match)\|(DIFF [^|]*|match)$/\1|known|known/' "$RESULTS" |
+  grep -qE 'DIFF|exit ' 
