@@ -6268,7 +6268,7 @@ fn query_schema_and_column_hints() {
     let o = oxid(dir.path(), &["query", "--schema", "-f", "json"]);
     let schema: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(schema["resource_history"].as_array().unwrap().len() > 3);
-    let o = oxid(dir.path(), &["query", "SELECT agent FROM runs"]);
+    let o = oxid(dir.path(), &["query", "SELECT agent_name FROM runs"]);
     let out = text(&o);
     assert!(!o.status.success() && out.contains("agent_id"), "{out}");
     let tables = query(
