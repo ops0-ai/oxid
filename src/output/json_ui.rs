@@ -329,11 +329,7 @@ fn fail_later(address: &str, error: &str) {
 pub fn failures(results: &[crate::dag::walker::NodeResult]) {
     for r in results {
         if let crate::dag::walker::NodeStatus::Failed(e) = &r.status {
-            let address = r
-                .address
-                .strip_suffix(" (deposed object)")
-                .unwrap_or(&r.address);
-            fail_later(address, e);
+            fail_later(old_object(&r.address).0, e);
         }
     }
 }
@@ -765,16 +761,23 @@ pub fn set_applying(plan: &PlanSummary) {
     }
 }
 
+/// The instance a walk node acts on, and whether the node destroys a replacement's old object
+/// (` (deposed object)`: a create_before_destroy's; ` (destroy)`: a delete-then-create's,
+/// destroyed by a node of its own).
+fn old_object(address: &str) -> (&str, bool) {
+    match (address.strip_suffix(" (deposed object)")).or(address.strip_suffix(" (destroy)")) {
+        Some(a) => (a, true),
+        None => (address, false),
+    }
+}
+
 /// `apply_start` for the instance at `address` (a walk node; ` (deposed object)` is the old
 /// object of a create_before_destroy replacement). `data`: a data source read at apply.
 pub fn apply_start(address: &str, data: bool) {
     let Some(ui) = UI.get() else {
         return;
     };
-    let (address, deposed) = match address.strip_suffix(" (deposed object)") {
-        Some(a) => (a, true),
-        None => (address, false),
-    };
+    let (address, deposed) = old_object(address);
     let (action, id) = match lock(&ui.planned).get(address) {
         // Not a planned change (a data source read during the plan): not reported again.
         None => return,
@@ -860,7 +863,13 @@ pub fn apply_done(address: &str, result: Result<Option<&Json>, &str>) {
     let Some(ui) = UI.get() else {
         return;
     };
-    let address = address.strip_suffix(" (deposed object)").unwrap_or(address);
+    // A delete-then-create's old object destroyed by its own node: the replacement creates.
+    if address.ends_with(" (destroy)") && result.is_ok() {
+        if let Some(p) = lock(&ui.planned).get_mut(old_object(address).0) {
+            p.0 = "create";
+        }
+    }
+    let address = old_object(address).0;
     let Some(step) = lock(&ui.applying).remove(address) else {
         return;
     };

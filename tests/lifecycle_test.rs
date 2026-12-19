@@ -85,6 +85,36 @@ fn replace_history(dir: &Path) -> Vec<String> {
     .collect()
 }
 
+/// The changes saved to history after the first apply (which only creates), in order.
+fn change_history(dir: &Path) -> Vec<String> {
+    query(
+        dir,
+        "SELECT address, action FROM resource_history \
+         WHERE action IN ('replace-create', 'replace-destroy', 'update', 'delete') ORDER BY rowid",
+    )
+    .iter()
+    .map(|r| {
+        format!(
+            "{} {}",
+            r["action"].as_str().unwrap(),
+            r["address"].as_str().unwrap()
+        )
+    })
+    .collect()
+}
+
+/// `earlier` was saved before `later` in `history`.
+#[track_caller]
+fn before(history: &[String], earlier: &str, later: &str) {
+    let at = |h: &str| {
+        (history.iter().position(|x| x == h)).unwrap_or_else(|| panic!("no {h}: {history:?}"))
+    };
+    assert!(
+        at(earlier) < at(later),
+        "{earlier} after {later}: {history:?}"
+    );
+}
+
 const PROVIDERS: &str = r#"
 terraform {
   required_providers {
@@ -129,11 +159,12 @@ resource "time_sleep" "slow" {{
         .iter()
         .filter(|h| !h.contains("time_sleep"))
         .collect();
+    // As `tofu apply`: the dependent's old object goes before the new `a` is created.
     assert_eq!(
         ours,
         [
-            "replace-create random_id.a",
             "replace-destroy null_resource.user",
+            "replace-create random_id.a",
             "replace-create null_resource.user",
             "replace-destroy random_id.a",
         ],
@@ -180,9 +211,10 @@ resource "time_sleep" "e" {{
     ));
     assert_eq!(
         replace_history(dir.path()),
+        // As `tofu apply`: `e`'s old object goes before the new `x` is created.
         [
-            "replace-create random_id.x",
             "replace-destroy time_sleep.e",
+            "replace-create random_id.x",
             "replace-create time_sleep.e",
             "replace-destroy random_id.x",
         ],
@@ -226,6 +258,140 @@ resource "random_id" "user" {{
     );
 }
 
+/// As OpenTofu orders a delete-then-create replacement: what depends on it and is destroyed
+/// too (replaced, or removed from the configuration) goes first, so `n` is destroyed before
+/// `p` and created after it; a dependent destroyed goes before an in-place update of what it
+/// depends on as well. Order checked with `tofu apply -json` on the same configuration.
+#[test]
+fn dependents_are_destroyed_before_what_they_depend_on() {
+    let dir = project(&format!(
+        r#"{PROVIDERS}
+variable "keep" {{ default = true }}
+resource "random_id" "p" {{
+  byte_length = 4
+  keepers     = {{ k = var.k }}
+}}
+resource "null_resource" "n" {{
+  triggers = {{ p = random_id.p.id }}
+}}
+resource "null_resource" "c" {{
+  triggers = {{ n = null_resource.n.id }}
+}}
+# Updated in place after p is replaced.
+resource "terraform_data" "u" {{
+  input = random_id.p.id
+}}
+# Removed from the configuration.
+resource "null_resource" "gone" {{
+  count    = var.keep ? 1 : 0
+  triggers = {{ p = random_id.p.id }}
+}}
+# Updated in place, with a dependent replaced and one removed.
+resource "terraform_data" "t" {{
+  input = var.k
+}}
+resource "null_resource" "b" {{
+  triggers = {{ t = terraform_data.t.id, k = var.k }}
+}}
+resource "null_resource" "gone_t" {{
+  count    = var.keep ? 1 : 0
+  triggers = {{ t = terraform_data.t.id }}
+}}
+module "a" {{
+  source = "./a"
+  k      = var.k
+}}
+module "b" {{
+  source = "./b"
+  p      = module.a.id
+}}
+"#
+    ));
+    let module = |name: &str, src: &str| {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join(name).join("main.tf"), src).unwrap();
+    };
+    module(
+        "a",
+        r#"variable "k" {}
+resource "random_id" "p" {
+  byte_length = 4
+  keepers     = { k = var.k }
+}
+output "id" { value = random_id.p.id }
+"#,
+    );
+    module(
+        "b",
+        r#"variable "p" {}
+resource "null_resource" "n" { triggers = { p = var.p } }
+"#,
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let out = ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("TF_VAR_k", "two"), ("TF_VAR_keep", "false")],
+    ));
+    let h = change_history(dir.path());
+    let chain = [
+        "replace-destroy null_resource.c",
+        "replace-destroy null_resource.n",
+        "replace-destroy random_id.p",
+        "replace-create random_id.p",
+        "replace-create null_resource.n",
+        "replace-create null_resource.c",
+    ];
+    for pair in chain.windows(2) {
+        before(&h, pair[0], pair[1]);
+    }
+    before(
+        &h,
+        "delete null_resource.gone[0]",
+        "replace-destroy random_id.p",
+    );
+    before(&h, "replace-create random_id.p", "update terraform_data.u");
+    before(
+        &h,
+        "replace-destroy null_resource.b",
+        "update terraform_data.t",
+    );
+    before(
+        &h,
+        "update terraform_data.t",
+        "replace-create null_resource.b",
+    );
+    before(
+        &h,
+        "delete null_resource.gone_t[0]",
+        "update terraform_data.t",
+    );
+    let modules = [
+        "replace-destroy module.b.null_resource.n",
+        "replace-destroy module.a.random_id.p",
+        "replace-create module.a.random_id.p",
+        "replace-create module.b.null_resource.n",
+    ];
+    for pair in modules.windows(2) {
+        before(&h, pair[0], pair[1]);
+    }
+    assert!(
+        out.contains("null_resource.n (destroy): Destroying..."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Resources: 6 added, 2 changed, 8 destroyed."),
+        "{out}"
+    );
+    assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
+    ok(oxid_env(
+        dir.path(),
+        &["plan", "--detailed-exitcode"],
+        &[("TF_VAR_k", "two"), ("TF_VAR_keep", "false")],
+    ));
+}
+
 /// P0-8: when a dependent fails, the old object it may still use is kept (in history as
 /// `deposed`, journaled as a pending replace-destroy), not destroyed under it.
 #[test]
@@ -237,7 +403,10 @@ resource "random_id" "a" {{
   keepers     = {{ k = var.k }}
   lifecycle {{ create_before_destroy = true }}
 }}
+# Created by the second apply, after the new `a` (a replaced dependent would fail destroying
+# its old object first, before `a` is replaced).
 resource "null_resource" "user" {{
+  count    = var.k == "two" ? 1 : 0
   triggers = {{ a = random_id.a.id }}
 }}
 "#
