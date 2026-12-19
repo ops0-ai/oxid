@@ -102,6 +102,8 @@ fn usage_errors_exit_1_and_unknown_flags_are_refused() {
     let version = stdout(&ok(oxid(d, &["version"])));
     assert_eq!(stdout(&ok(oxid(d, &["-version"]))), version);
     assert_eq!(stdout(&ok(oxid(d, &["--version"]))), version);
+    let chdir_version = stdout(&ok(oxid(dir.path(), &["-chdir=sub", "-version"])));
+    assert_eq!(chdir_version, version);
     let o = oxid(dir.path(), &["-chdir=nope", "plan"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("Error handling -chdir option"));
@@ -145,14 +147,20 @@ fn tofu_flags_are_accepted() {
                 "-concise",
                 "-no-color",
                 "-input=false",
-                "-detailed-exitcode",
+                "-detailed-exitcode=true",
+                "-destroy=false",
             ],
         );
         assert_eq!(o.status.code(), Some(2), "{refresh}: {}", text(&o));
     }
     ok(oxid(
         d,
-        &["-chdir=sub", "apply", "-auto-approve", "-refresh=false"],
+        &[
+            "-chdir=sub",
+            "apply",
+            "-auto-approve=true",
+            "-refresh=false",
+        ],
     ));
     // As `tofu state list`: one address per line, nothing else on stdout.
     let o = ok(oxid(d, &["-chdir=sub", "state", "list"]));
@@ -276,7 +284,7 @@ fn backend_config_with_a_backend_block_is_refused_before_the_import() {
     let o = oxid(d, &["init", "-backend-config=path=other.tfstate"]);
     assert!(!o.status.success());
     assert!(
-        text(&o).contains("tofu state pull > t.tfstate"),
+        text(&o).contains("tofu state pull > env.tfstate"),
         "{}",
         text(&o)
     );

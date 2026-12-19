@@ -224,9 +224,10 @@ OpenTofu's CI flags are accepted: `-no-color`, `-refresh`/`-refresh=false` (plan
 takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`,
 `-get=…` and `-backend=…` with no effect, and `-backend-config=…` with a notice that it is ignored:
 oxid keeps state in `.oxid/oxid.db` (`-w`), or in PostgreSQL with `OXID_DATABASE_URL`. It is refused
-when `init` would first import a configured backend's state, which oxid reads from the backend block
-alone: import that state with `oxid import tfstate` instead (from `tofu state pull`). Short flags
-stand alone (`-p 5`, not `-p5`).
+when the configuration has a backend block, which oxid reads alone (environments selected by
+`-backend-config` would share or import the wrong state): import each environment's state into
+its own workspace with `oxid import tfstate` instead (from `tofu state pull`). On/off flags take
+`=true`/`=false` too (`-destroy=false`). Short flags stand alone (`-p 5`, not `-p5`).
 
 `TF_CLI_ARGS` and `TF_CLI_ARGS_<command>` (`TF_CLI_ARGS_plan`, `TF_CLI_ARGS_state_list`) add
 shell-quoted arguments right after the command name, before those on the command line (a flag

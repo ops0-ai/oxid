@@ -651,22 +651,36 @@ fn with_env_args(
 async fn main() -> Result<()> {
     quiet_broken_stdout();
 
-    // As OpenTofu, a flag given again (`TF_CLI_ARGS` and the command line) takes the last value.
-    fn override_self(c: clap::Command) -> clap::Command {
+    // As OpenTofu: a flag given again (`TF_CLI_ARGS` and the command line) takes the last
+    // value, and a boolean flag also takes `=true` or `=false` (`-destroy=${DESTROY}`).
+    fn tofu_flags(c: clap::Command) -> clap::Command {
         let subs: Vec<String> = c.get_subcommands().map(|s| s.get_name().into()).collect();
-        (subs.iter()).fold(c.args_override_self(true), |c, s| {
-            c.mut_subcommand(s, override_self)
-        })
+        let c = c
+            .args_override_self(true)
+            .mut_args(|a| match a.get_action() {
+                clap::ArgAction::SetTrue if a.get_long().is_some() => a
+                    .action(clap::ArgAction::Set)
+                    .value_parser(clap::value_parser!(bool))
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("true")
+                    .default_value("false")
+                    .hide_default_value(true)
+                    .hide_possible_values(true)
+                    .value_name("BOOL"),
+                _ => a,
+            });
+        (subs.iter()).fold(c, |c, s| c.mut_subcommand(s, tofu_flags))
     }
-    let mut command = override_self(<Cli as clap::CommandFactory>::command());
+    let mut command = tofu_flags(<Cli as clap::CommandFactory>::command());
     command.build();
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    // As `tofu -version`: the `version` command.
-    if args
-        .get(1)
-        .is_some_and(|a| a == "-version" || a == "--version")
-    {
-        args[1] = "version".into();
+    // As `tofu -version`: the `version` command, among the global flags before any command.
+    let flags = (args.iter().skip(1))
+        .take_while(|a| a.to_string_lossy().starts_with('-'))
+        .count();
+    if let Some(v) = (args[1..=flags].iter_mut()).find(|a| *a == "-version" || *a == "--version") {
+        *v = "version".into();
     }
     let args = with_env_args(&command, args)
         .and_then(|args| tf_style_args(&command, args))
@@ -770,17 +784,7 @@ async fn main() -> Result<()> {
             ref plugin_dir,
             ref backend_config,
             ..
-        } => {
-            if !backend_config.is_empty() {
-                eprintln!(
-                    "  {} -backend-config is ignored: oxid keeps state in {}/oxid.db (-w), or in \
-                     PostgreSQL with OXID_DATABASE_URL",
-                    "→".blue(),
-                    cli.working_dir
-                );
-            }
-            cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await
-        }
+        } => cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await,
         Commands::Plan {
             ref target,
             json,
@@ -1202,7 +1206,6 @@ async fn cmd_init(
     tracing::info!(event = "command.init", config = %cli.config, "Initializing project");
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
-
     // Create working directory structure
     private_fs::create_dir(Path::new(working_dir))?;
     private_fs::create_dir(&Path::new(working_dir).join("providers"))?;
@@ -1237,6 +1240,29 @@ async fn cmd_init(
             backend.create_workspace(&name).await?;
             eprintln!("  {} Created workspace \"{name}\" ({var})", "→".blue());
         }
+    }
+
+    if backend_config_given {
+        // oxid reads a backend block alone: with -backend-config (one block, a key per
+        // environment) it would import, or share, the wrong environment's state.
+        if configured_backend(config_path).ok().flatten().is_some() {
+            bail!(
+                "-backend-config cannot be used with a backend block: oxid reads the block \
+                 alone, so it would read another environment's state, or none. Import each \
+                 environment's state into its own oxid workspace instead (this run created the \
+                 state database): `tofu state pull > env.tfstate`, `oxid workspace new <env>` \
+                 (not for default), then `TF_WORKSPACE=<env> oxid import tfstate env.tfstate`; \
+                 afterwards run `oxid init` without -backend-config."
+            );
+        }
+        let state = match std::env::var("OXID_DATABASE_URL") {
+            Ok(_) => "PostgreSQL (OXID_DATABASE_URL)".to_string(),
+            Err(_) => format!("{working_dir}/oxid.db"),
+        };
+        eprintln!(
+            "  {} -backend-config is ignored: oxid keeps state in {state}",
+            "→".blue()
+        );
     }
 
     // Modules first: they add provider requirements (design 0002, 4.7).
@@ -1367,14 +1393,6 @@ async fn cmd_init(
         // Importing nothing from state that exists would plan every resource as new: any
         // failure to read it fails init.
         let backend_config = configured_backend(config_path)?;
-        if backend_config.is_some() && backend_config_given {
-            bail!(
-                "-backend-config cannot be used for the first import of a backend's state: oxid \
-                 reads the backend block alone, so it would read another location (or none). \
-                 Import the state instead: `tofu state pull > t.tfstate`, then `oxid import \
-                 tfstate t.tfstate`; later `oxid init` runs ignore -backend-config."
-            );
-        }
         if let Some((source, state_json)) =
             existing_tfstate(config_path, backend_config.as_ref()).await?
         {
@@ -2083,6 +2101,10 @@ fn saved_plan_for(
             .collect();
         if differ.is_empty() {
             return Err(stale("the configuration"));
+        }
+        if saved.variables.is_empty() && !now.is_empty() {
+            // Saved by a build that did not record them.
+            return Err(stale("the configuration or a variable value"));
         }
         let made_with = match saved.var_options.is_empty() {
             true => "no -var or -var-file options".to_string(),
