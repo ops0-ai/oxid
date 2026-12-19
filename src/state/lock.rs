@@ -143,7 +143,7 @@ pub fn agent_id() -> Option<&'static str> {
     .as_deref()
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     #[cfg(unix)]
     {
         let mut buf = [0u8; 256];

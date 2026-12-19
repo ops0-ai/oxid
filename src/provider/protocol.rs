@@ -462,6 +462,13 @@ impl ProviderConnection {
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        // The user-agent tag that joins cloud audit logs to this run, and no collector
+        // headers (design 0006, 5.3 and 5.4).
+        let (set, remove) = crate::provenance::child_env(|k| std::env::var(k).ok());
+        for name in remove {
+            cmd.env_remove(name);
+        }
+        cmd.envs(set);
         // Its own process group, for the watchdog to kill (with anything it started).
         #[cfg(unix)]
         cmd.process_group(0);

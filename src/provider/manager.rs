@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, Instrument};
 
 use super::cache::{ProviderCache, VerifiedProvider, OXID_FILE_PREFIX};
 use super::install::{Installation, Location, Source};
@@ -44,6 +44,12 @@ pub fn split_instance(instance: &str) -> (&str, Option<&str>) {
         ),
         None => (instance, None),
     }
+}
+
+/// The provider source of an instance key: a child module's own instance keeps its alias
+/// inside the brackets (`module.a.provider["host/ns/aws.west"]`).
+pub fn instance_provider_source(key: &str) -> &str {
+    split_instance(split_instance(key).0).0
 }
 
 /// Where `.provider["` starts in a child module's own configuration (`module.a.provider["…"]`).
@@ -572,7 +578,17 @@ impl ProviderManager {
         let config = make_config.map(|f| f(schema.summary())).transpose()?;
         conn.set_schema(schema);
         if let Some(config) = config {
+            let source = instance_provider_source(&key);
+            crate::provenance::record_cloud(&key, source, &config);
+            let clean = |s: &str| crate::provenance::sanitize(s, 256).unwrap_or_default();
+            let span = tracing::info_span!(
+                target: "run_span",
+                "Configure provider",
+                oxid.provider.source = %clean(source),
+                oxid.provider_config.address = %clean(&key),
+            );
             conn.configure("oxid", &config)
+                .instrument(span)
                 .await
                 .with_context(|| format!("Failed to configure provider {}", key))?;
         }
