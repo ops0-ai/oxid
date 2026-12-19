@@ -130,6 +130,9 @@ pub struct BuiltGraph {
     /// expanded below a pending module call, so the graph is incomplete: read the data
     /// sources and build again, and never plan from it (its rows would look like orphans).
     pub pending: Vec<PendingExpansion>,
+    /// The resources and data sources that read an expansion still pending: what they read
+    /// has no instances yet, so they cannot be planned before it expands (design 0005).
+    pub blocked: HashSet<NodeIndex>,
     /// The scope of each module instance expanded, by its address (`""` for the root). An
     /// instance's `each.value` is as known when the graph was built.
     pub scopes: HashMap<String, Arc<EvalScope>>,
@@ -239,6 +242,7 @@ pub fn build_graph_in(
         insts: Vec::new(),
         waiting: Vec::new(),
         waiting_at: HashSet::new(),
+        blocked: HashSet::new(),
         provider_map,
         providers,
         expanded,
@@ -268,6 +272,7 @@ pub fn build_graph_in(
         graph: b.graph,
         nodes: b.node_map,
         pending,
+        blocked: b.blocked,
         scopes,
     })
 }
@@ -324,6 +329,8 @@ struct Builder<'w> {
     waiting: Vec<Waiting<'w>>,
     /// The addresses of `waiting`'s and settled pending expansions.
     waiting_at: HashSet<String>,
+    /// See [`BuiltGraph::blocked`].
+    blocked: HashSet<NodeIndex>,
     provider_map: &'w HashMap<String, String>,
     providers: ModuleProviders,
     /// The instance keys of every `count` / `for_each` object expanded so far, which every
@@ -736,6 +743,9 @@ impl<'w> Builder<'w> {
                         let own = reference.split('[').next() == Some(rel.as_str());
                         let exact = !self.destroy && !own;
                         self.reference(id, reference, at.as_ref(), exact, &mut found);
+                    }
+                    if !found.pending.is_empty() {
+                        self.blocked.insert(to);
                     }
                     for from in found.nodes {
                         if from != to {
@@ -1187,17 +1197,24 @@ fn instance_keys(
 /// OpenTofu's refusal of a resource's `count` or `for_each` (`kind`) whose value `val` is not
 /// known at plan.
 fn unknown_expansion(addr: &str, kind: &str, val: &Value) -> String {
-    let what = match (kind, val.unmarked()) {
-        ("for_each", Value::Set(..)) => "set includes values derived from",
-        _ => "value depends on",
-    };
-    let then = match kind {
-        "count" => "predict how many instances will be created",
-        _ => "determine the full set of keys that will identify the instances of this resource",
+    let (what, then) = match (kind, val.unmarked()) {
+        ("count", _) => (
+            "value depends on",
+            "so oxid cannot predict how many instances will be created",
+        ),
+        (_, Value::Set(..)) => (
+            "set includes values derived from",
+            "and so oxid cannot determine the full set of keys that will identify the instances \
+             of this resource",
+        ),
+        _ => (
+            "value includes keys or set values from",
+            "and so oxid cannot determine what will identify the instances of this resource",
+        ),
     };
     format!(
         "{addr}: Invalid {kind} argument: the \"{kind}\" {what} resource attributes that cannot \
-         be determined until apply, so oxid cannot {then}"
+         be determined until apply, {then}"
     )
 }
 

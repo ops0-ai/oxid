@@ -36,11 +36,19 @@ again. This change lets them wait for managed resources too.
 - **Reuse.** The changes planned to expand are reused by the plan's walk (`pre_read`), so a
   resource is refreshed and planned once (one `Refreshing state...`, one set of JSON UI events).
   A reused managed change is dropped from the plan when `-target` does not select it, like any
-  other node outside the targets (a read data source stays, as in T6). A resource that is a
-  `moved` block's destination was planned from the row at its own address (moves need the
-  whole graph), so it is planned again from the moved object; the plan's expansion values take
-  that plan, and the graph built from them must hold the same instances, or plan fails (move
-  it first with `oxid state mv`). Its first plan had no prior object, so it is refreshed once.
+  other node outside the targets (a read data source stays, as in T6).
+- **Moves.** Each round plans from prior objects moved as far as that round's graph shows
+  (`explicit_moves`, quiet, and `implied_moves` on a copy of the rows; a move to another type
+  leaves the object without a prior there). Plan then moves the rows from the whole graph; a
+  resource whose prior object differs from the one it was planned from (or that moved across
+  types) is planned again, with everything that depends on it; the plan's expansion values
+  take that plan, and the graph built from them must hold the same instances, or plan fails
+  (move it first with `oxid state mv`).
+- **Rounds.** A resource or data source that reads an expansion still waiting (its instances
+  are not known yet: `BuiltGraph::blocked`), and everything depending on it, is not planned in
+  that round; a resource waited for gives values only when all its instances are planned. So
+  `a { input = length(terraform_data.p) }` over a `p` whose `count` waits is planned once `p`
+  has expanded, not as empty.
 - **Apply and saved plans.** `PlanSummary::expansion_values` holds the planned changes of the
   managed resources the expansions read. `plan_graph` builds from them and from the data the
   plan read, so apply, `store_outputs` and the `-target` warning expand the instances the plan
@@ -48,11 +56,12 @@ again. This change lets them wait for managed resources too.
   still refuses a graph that expands other instances. A saved plan from 0.7.1 has no such field
   and, binding the oxid version, is refused anyway.
 - **Errors.** A resource's `count` or `for_each` whose value is still unknown is refused with
-  OpenTofu's summary and first sentence (`null_resource.c: Invalid count argument: the "count"
-  value depends on resource attributes that cannot be determined until apply, so oxid cannot
-  predict how many instances will be created`; for a `for_each` set, "set includes values
-  derived from"); module calls keep "Invalid count or for_each argument". OpenTofu's partial
-  plan ("planned the following actions, but then encountered a problem") is not shown.
+  OpenTofu's summary and first sentence, as `tofu plan` words them for a `count`, a `for_each`
+  set and any other `for_each` (`null_resource.c: Invalid count argument: the "count" value
+  depends on resource attributes that cannot be determined until apply, so oxid cannot predict
+  how many instances will be created`); module calls keep "Invalid count or for_each
+  argument". OpenTofu's partial plan ("planned the following actions, but then encountered a
+  problem") is not shown.
 
 As built, found by the eks comparison:
 
@@ -78,7 +87,8 @@ values are refused where OpenTofu refuses them.
 
 `tests/e2e/modules_compat.sh eks` (offline stubs): init, validate match; plan and plan JSON
 differ only in the two data sources read at apply (`module.eks.data.tls_certificate.this[0]`,
-`module.eks.module.kms.data.aws_iam_policy_document.this[0]`), a gap older than this change:
+`module.eks.module.kms.data.aws_iam_policy_document.this[0]`), a gap older than this change
+(`modules_compat.sh` lets eks's plan and plan JSON differ, but it must plan):
 
 - oxid shows every attribute not configured as `(known after apply)`; OpenTofu's
   `PlannedDataResourceObject` leaves optional attributes that are not computed null, so they

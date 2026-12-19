@@ -114,7 +114,7 @@ case $STEP in
     oxid destroy -auto-approve
     inventory
     if [ "$CLOUD" = aws ]; then
-      left=$(while read -r arn; do gone "$arn" || echo "$arn"; done < "$WORK/inventory-cloud.txt")
+      left=$(while read -r arn; do gone "$arn" < /dev/null || echo "$arn"; done < "$WORK/inventory-cloud.txt")
       printf '%s' "${left:+$left$'\n'}" > "$WORK/inventory-cloud.txt"
       echo "cloud, each object asked for directly: $(grep -c . "$WORK/inventory-cloud.txt") left"
     fi

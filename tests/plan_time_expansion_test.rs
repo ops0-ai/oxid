@@ -276,6 +276,84 @@ resource "null_resource" "r" { triggers = { v = var.v } }
     no_changes(dir.path());
 }
 
+/// What reads an expansion still waiting is planned once it has expanded, not as empty: `a`
+/// reads `p`, whose `count` waits for `q` (`tofu plan`: `a.input = 3`, 8 to add).
+#[test]
+fn test_what_reads_a_waiting_expansion_is_planned_after_it() {
+    let dir = project(&[(
+        "main.tf",
+        r#"
+resource "terraform_data" "q" {
+  input = 3
+}
+resource "terraform_data" "p" {
+  count = terraform_data.q.input
+}
+resource "terraform_data" "a" {
+  input = length(terraform_data.p)
+}
+resource "terraform_data" "c" {
+  count = terraform_data.a.input
+}
+"#,
+    )]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(out.contains("Plan: 8 to add"), "{out}");
+    assert!(out.contains("terraform_data.c[2] will be created"), "{out}");
+}
+
+/// A resource read to expand that a `moved` block renames is planned from the moved object,
+/// and so is what reads it (`tofu plan`: the move, `b.input.o = 2`, `c[0..1]`, `e[0..1]`).
+#[test]
+fn test_expansion_over_a_moved_resource() {
+    let dir = project(&[(
+        "main.tf",
+        "resource \"terraform_data\" \"old\" {\n  input = 2\n}\n",
+    )]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        r#"
+resource "terraform_data" "new" {
+  input = 2
+}
+moved {
+  from = terraform_data.old
+  to   = terraform_data.new
+}
+resource "terraform_data" "b" {
+  input = { n = 2, o = terraform_data.new.output }
+}
+resource "terraform_data" "c" {
+  count = terraform_data.b.input.n
+}
+resource "terraform_data" "d" {
+  input = terraform_data.new.output
+}
+resource "terraform_data" "e" {
+  count = terraform_data.d.input
+}
+"#,
+    )
+    .unwrap();
+    let out = ok(oxid(dir.path(), &["plan", "-out=p"]));
+    assert_eq!(
+        planned(&out),
+        [
+            "terraform_data.b will be created",
+            "terraform_data.c[0] will be created",
+            "terraform_data.c[1] will be created",
+            "terraform_data.d will be created",
+            "terraform_data.e[0] will be created",
+            "terraform_data.e[1] will be created",
+            "terraform_data.old has moved to terraform_data.new",
+        ]
+    );
+    assert!(out.contains("+ o = 2"), "{out}");
+    ok(oxid(dir.path(), &["apply", "p"]));
+    no_changes(dir.path());
+}
+
 /// A planned value not known until apply is still refused, with OpenTofu's summary.
 #[test]
 fn test_unknown_planned_values_are_refused() {
