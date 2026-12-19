@@ -276,6 +276,29 @@ resource "null_resource" "r" { triggers = { v = var.v } }
     no_changes(dir.path());
 }
 
+/// A data source over `for_each` elements holding an unknown value is read at plan when it
+/// reads only their known parts, as `tofu plan` reads it.
+#[test]
+fn test_data_source_reading_known_parts_of_an_element_is_read_at_plan() {
+    let dir = project(&[(
+        "main.tf",
+        r#"
+resource "null_resource" "a" {}
+locals { m = { x = { name = "known", other = null_resource.a.id } } }
+data "null_data_source" "d" {
+  for_each = local.m
+  inputs   = { k = each.value.name }
+}
+"#,
+    )]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        out.contains("data.null_data_source.d[\"x\"]: Read complete"),
+        "{out}"
+    );
+    assert_eq!(planned(&out), ["null_resource.a will be created"], "{out}");
+}
+
 /// What reads an expansion still waiting is planned once it has expanded, not as empty: `a`
 /// reads `p`, whose `count` waits for `q` (`tofu plan`: `a.input = 3`, 8 to add).
 #[test]

@@ -1677,6 +1677,7 @@ impl ResourceEngine {
             &stored_states,
             &changed_addresses,
         );
+        let first_nodes = Arc::new(add_destroy_first(&mut graph, &node_map, plan, &orphan_set)?);
         let stored_states = Arc::new(stored_states);
         let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
         let orphan_executor = destroy_executor(
@@ -1699,7 +1700,23 @@ impl ResourceEngine {
             let delete = ResourceAction::Delete.to_string();
             shown.insert(graph[dx].address().to_string(), delete);
         }
+        for (&dx, address) in first_nodes.iter() {
+            shown.insert(graph[dx].address().to_string(), "-".to_string());
+            // Its replacement only creates.
+            shown.insert(address.clone(), "+".to_string());
+        }
         let changed_for_walker = Arc::new(shown);
+        // Replacements whose old objects their `add_destroy_first` nodes destroy: they run only
+        // once that succeeded (a failed or stopped destroy skips them).
+        let destroyed_first: Arc<HashSet<String>> =
+            Arc::new(first_nodes.values().cloned().collect());
+        let first_executor = destroy_first_executor(
+            Arc::clone(&pm),
+            writer.clone(),
+            Arc::clone(&first_nodes),
+            Arc::clone(&approved),
+            Arc::clone(&stored_states),
+        );
         // Registered by each replacement for its old-object node.
         let deposed_objects: Arc<std::sync::Mutex<HashMap<String, Deposed>>> = Arc::default();
         let destroyed_old: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
@@ -1712,15 +1729,20 @@ impl ResourceEngine {
         );
         let deposed_list = Arc::clone(&deposed_objects);
         let deposed_of = Arc::clone(&deposed_nodes);
+        let first_of = Arc::clone(&first_nodes);
         // Create the node executor closure
         let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
             if deposed_of.contains_key(&idx) {
                 return deposed_executor(idx, node);
             }
+            if first_of.contains_key(&idx) {
+                return first_executor(idx, node);
+            }
             if orphan_set.contains(node.address()) {
                 return orphan_executor(idx, node);
             }
             let deposed = Arc::clone(&deposed_list);
+            let destroyed_first = Arc::clone(&destroyed_first);
             let pm = Arc::clone(&pm);
             let ws_id = ws_id.clone();
             let backend = Arc::clone(&backend_clone);
@@ -2123,6 +2145,9 @@ impl ResourceEngine {
                                         "Resource requires replacement — creating new, then destroying old"
                                     );
                                     destroy_after = Some(prior.clone());
+                                } else if destroyed_first.contains(address) {
+                                    // Destroyed by its own node (`add_destroy_first`), row too.
+                                    expected_version = None;
                                 } else {
                                     info!(
                                         address = %address,
@@ -2450,7 +2475,13 @@ impl ResourceEngine {
 
         // Count only changes that actually succeeded, by their planned action
         let (mut added, mut changed, mut destroyed) = (0, 0, 0);
+        // Replacements whose old objects `add_destroy_first` nodes destroy: counted there.
+        let split: HashSet<&String> = first_nodes.values().collect();
         for r in results.iter().filter(|r| r.status == NodeStatus::Succeeded) {
+            if first_nodes.contains_key(&r.node_index) {
+                destroyed += 1;
+                continue;
+            }
             let change = plan.changes.iter().find(|c| c.address == r.address);
             match change.map(|c| &c.action) {
                 Some(ResourceAction::Create) => added += 1,
@@ -2460,7 +2491,8 @@ impl ResourceEngine {
                 }
                 Some(ResourceAction::Replace) => {
                     added += 1;
-                    destroyed += usize::from(!kept.contains(&r.address));
+                    destroyed +=
+                        usize::from(!kept.contains(&r.address) && !split.contains(&r.address));
                 }
                 Some(ResourceAction::Update) => changed += 1,
                 Some(ResourceAction::Delete) => destroyed += 1,
@@ -2483,7 +2515,22 @@ impl ResourceEngine {
             .iter()
             .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
             .map(|c| (c.address.as_str(), c.action.word()));
-        record_run_resources(&*backend, run_id, &results, actions.collect()).await;
+        // A replacement skipped because its own destroy failed (`add_destroy_first`) is
+        // recorded with that failure.
+        let destroy_failed: HashMap<&str, &NodeStatus> = (results.iter())
+            .filter(|r| matches!(r.status, NodeStatus::Failed(_)))
+            .filter_map(|r| Some((first_nodes.get(&r.node_index)?.as_str(), &r.status)))
+            .collect();
+        let recorded: Vec<NodeResult> = (results.iter())
+            .map(|r| NodeResult {
+                node_index: r.node_index,
+                address: r.address.clone(),
+                status: (destroy_failed.get(r.address.as_str()))
+                    .map_or_else(|| r.status.clone(), |&s| s.clone()),
+                outputs: None,
+            })
+            .collect();
+        record_run_resources(&*backend, run_id, &recorded, actions.collect()).await;
 
         let failure = run_writer.take_failure();
         Ok(ApplySummary {
@@ -3141,7 +3188,8 @@ fn add_deposed(
         let Some(&x) = node_map.get(&c.address) else {
             continue;
         };
-        // Before any old-object node has edges, so these are configured nodes only.
+        // Old-object nodes have no edges yet; `add_destroy_first` nodes reached through an orphan
+        // are not in `changed` (what they lead to may be; a cycle is refused below).
         let mut below = HashSet::new();
         collect_reachable(graph, x, petgraph::Direction::Outgoing, &mut below);
         let dependents: Vec<NodeIndex> = below
@@ -3207,6 +3255,159 @@ fn deposed_executor(
             info!(address = %address, "Old resource destroyed");
             writer
                 .commit(&address, RowWrite::Keep, "replace-destroy", None, None)
+                .await?;
+            Ok(None)
+        })
+    })
+}
+
+/// How progress lines name the destroy of a delete-then-create replacement split off by
+/// [`add_destroy_first`] (OpenTofu's graph name for it).
+fn destroy_first_label(address: &str) -> String {
+    format!("{address} (destroy)")
+}
+
+/// As OpenTofu orders destroys: the old object of a delete-then-create replacement that
+/// depends, directly or not, on other changed resources is destroyed by a node of its own,
+/// before those are created, updated or replaced (and before their own such destroys), and
+/// after the orphans that hold its id; the replacement then only creates. `random_pet.p`
+/// replaced with `null_resource.n` using it: `n` destroyed, `p` destroyed, `p` created, `n`
+/// created. Call after [`add_orphans`] (`orphans`: their addresses). Returns the new nodes,
+/// with the address each one destroys.
+fn add_destroy_first(
+    graph: &mut resource_graph::ResourceGraph,
+    node_map: &HashMap<String, NodeIndex>,
+    plan: &PlanSummary,
+    orphans: &HashSet<String>,
+) -> Result<HashMap<NodeIndex, String>> {
+    use crate::dag::resource_graph::DependencyEdge::Implicit;
+    let changed: HashSet<&str> = (plan.changes.iter())
+        .filter(|c| {
+            matches!(
+                c.action,
+                ResourceAction::Create | ResourceAction::Update | ResourceAction::Replace
+            )
+        })
+        .map(|c| c.address.as_str())
+        .collect();
+    let mut first = HashMap::new();
+    for c in &plan.changes {
+        let dbc = c.action == ResourceAction::Replace && !c.create_before_destroy;
+        if !dbc || c.forget_prior || c.prior_state.is_none() {
+            continue;
+        }
+        let Some(&x) = node_map.get(&c.address) else {
+            continue;
+        };
+        // What it depends on through the configuration (not through orphans' inferred edges).
+        let (mut above, mut stack) = (HashSet::new(), vec![x]);
+        while let Some(n) = stack.pop() {
+            for m in graph.neighbors_directed(n, petgraph::Direction::Incoming) {
+                if !orphans.contains(graph[m].address()) && above.insert(m) {
+                    stack.push(m);
+                }
+            }
+        }
+        let above: Vec<NodeIndex> = (above.into_iter())
+            .filter(|&a| {
+                matches!(graph[a], DagNode::Resource { .. }) && changed.contains(graph[a].address())
+            })
+            .collect();
+        if above.is_empty() {
+            continue;
+        }
+        let mut node = graph[x].clone();
+        if let DagNode::Resource { address, .. } = &mut node {
+            *address = destroy_first_label(address);
+        }
+        first.insert(x, (graph.add_node(node), above));
+    }
+    for (&x, (dx, above)) in &first {
+        graph.add_edge(*dx, x, Implicit);
+        for a in above {
+            graph.add_edge(*dx, *a, Implicit);
+            if let Some((da, _)) = first.get(a) {
+                graph.add_edge(*dx, *da, Implicit);
+            }
+        }
+    }
+    // Once every node above has its edges, so a path checked here is complete.
+    for (&x, (dx, _)) in &first {
+        // An orphan that holds its id goes before it (see `add_orphans`): so before its destroy.
+        let before: Vec<NodeIndex> = (graph.neighbors_directed(x, petgraph::Direction::Incoming))
+            .filter(|&o| orphans.contains(graph[o].address()))
+            .collect();
+        for o in before {
+            if !petgraph::algo::has_path_connecting(&*graph, *dx, o, None) {
+                graph.add_edge(o, *dx, Implicit);
+            }
+        }
+    }
+    anyhow::ensure!(
+        !petgraph::algo::is_cyclic_directed(&*graph),
+        "internal error: ordering the destroys of replacements made a cycle"
+    );
+    Ok(first
+        .into_iter()
+        .map(|(x, (dx, _))| (dx, graph[x].address().to_string()))
+        .collect())
+}
+
+/// Executor for the nodes of [`add_destroy_first`] (`of`: the addresses they destroy):
+/// destroys the approved change's prior object and removes its row; its replacement then
+/// only creates.
+fn destroy_first_executor(
+    pm: Arc<ProviderManager>,
+    writer: StateWriter,
+    of: Arc<HashMap<NodeIndex, String>>,
+    approved: Arc<HashMap<String, PlannedChange>>,
+    stored: Arc<HashMap<String, StoredInstance>>,
+) -> NodeExecutor {
+    Box::new(move |idx, node| {
+        let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
+        let (approved, stored) = (Arc::clone(&approved), Arc::clone(&stored));
+        Box::pin(async move {
+            let DagNode::Resource {
+                resource_type,
+                provider_source,
+                config,
+                ..
+            } = node
+            else {
+                return Ok(None);
+            };
+            // `add_destroy_first` made the node for an approved replacement of a stored object.
+            let c = approved.get(&address);
+            let (Some(c), Some(row)) = (c, stored.get(&address)) else {
+                anyhow::bail!("internal error: {address}: no object to destroy first");
+            };
+            let Some(prior) = c.prior_state.as_ref() else {
+                anyhow::bail!("internal error: {address}: no prior object to destroy first");
+            };
+            check_prevent_destroy(&address, &ResourceAction::Replace, &config.lifecycle)?;
+            // No configuration, as OpenTofu destroys.
+            destroy_instance(
+                &pm,
+                &writer,
+                &address,
+                "delete",
+                &provider_source,
+                &resource_type,
+                prior,
+                &c.prior_private,
+                &serde_json::Value::Null,
+            )
+            .await
+            .with_context(|| format!("{address}: destroying old object failed"))?;
+            info!(address = %address, "Old resource destroyed");
+            writer
+                .commit(
+                    &address,
+                    RowWrite::Delete(row.version),
+                    "replace-destroy",
+                    None,
+                    None,
+                )
                 .await?;
             Ok(None)
         })
@@ -7468,8 +7669,8 @@ fn orphan_graph(
 /// and their stored provider. State keeps no dependencies, so their order is inferred from
 /// the `id`s their stored attributes hold (`stored`: the configured resources' states):
 /// - before another orphan whose id it holds (a subnet before its VPC);
-/// - before the replacement or deletion of a configured resource whose id it holds
-///   (`changed` action `-/+` or `-`): a removed subnet goes before its VPC is replaced;
+/// - before the update, replacement or deletion of a configured resource whose id it holds
+///   (`changed` action `~`, `-/+` or `-`): a removed subnet goes before its VPC is replaced;
 /// - after a changed configured resource that holds its id (it may use it until updated),
 ///   unless that would make a cycle.
 fn add_orphans(
@@ -7554,7 +7755,7 @@ fn add_orphans(
         };
         let (id, held) = (id_of(&s.state), held_by(&s.state));
         for (o, o_id, o_held) in &nodes {
-            if matches!(action.as_str(), "-/+" | "-")
+            if matches!(action.as_str(), "-/+" | "-" | "~")
                 && id.as_ref().is_some_and(|id| o_held.contains(id))
             {
                 graph.add_edge(*o, c, Implicit);

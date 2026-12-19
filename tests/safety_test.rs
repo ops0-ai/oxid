@@ -927,5 +927,12 @@ resource "null_resource" "r" {{
         out.contains("time_sleep.d (read by null_resource.r) is being changed by another run"),
         "{out}"
     );
-    assert!(!out.contains("null_resource.r: Creating"), "{out}");
+    // `r`'s old object went first (it depends on `wait`, replaced); its new one was not made.
+    let created = query(
+        dir.path(),
+        "SELECT action FROM resource_history WHERE address = 'null_resource.r' \
+         AND action = 'replace-create'",
+    );
+    assert!(created.is_empty(), "{created:?}\n{out}");
+    assert!(!out.contains("null_resource.r: Creation complete"), "{out}");
 }
