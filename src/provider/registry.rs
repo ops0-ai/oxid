@@ -117,8 +117,8 @@ impl std::error::Error for ProviderNotKnown {}
 
 /// Registry and download requests fail when a connection takes this long to open...
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// ...or when its response headers, or then the next chunk of its body, take this long (a
-/// stalled download). Not a total timeout: providers run to hundreds of MB on slow links.
+/// ...or when its response headers (counted from the request's start, redirects included),
+/// or then the next chunk of its body, take this long (a stalled download). Not a total timeout: providers run to hundreds of MB on slow links.
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The OpenTofu/Terraform provider registry client.
@@ -249,6 +249,7 @@ impl RegistryClient {
             .get(&url)
             .send()
             .await
+            .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to query provider registry at {url}"))?;
 
         let status = response.status();
@@ -443,6 +444,7 @@ impl RegistryClient {
             .get(&url)
             .send()
             .await
+            .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to query download URL at {url}"))?;
 
         let status = response.status();
@@ -493,18 +495,21 @@ impl RegistryClient {
     }
 
     async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
+        // Without the query: a mirror's download URL may be pre-signed.
+        let shown = crate::state::error::redact_url(url);
         let resp = self
             .http
             .get(url)
             .send()
             .await
-            .with_context(|| format!("Failed to download {} from {}", what, url))?
-            .error_for_status()
-            .with_context(|| format!("Failed to download {} from {}", what, url))?;
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("Failed to download {what} from {shown}"))?;
         Ok(resp
             .bytes()
             .await
-            .with_context(|| format!("Failed to read {} from {}", what, url))?
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("Failed to read {what} from {shown}"))?
             .to_vec())
     }
 

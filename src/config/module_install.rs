@@ -1188,6 +1188,9 @@ async fn git(dir: &Path, args: &[&str], allow_file: bool) -> Result<String> {
         "filter.lfs.smudge=",
         "filter.lfs.required=false",
         "advice.detachedHead=false",
+        // A stalled https transfer (under 1 byte/s for 60 s) fails, as the HTTP client's.
+        "http.lowSpeedLimit=1",
+        "http.lowSpeedTime=60",
     ] {
         cmd.arg("-c").arg(c);
     }
