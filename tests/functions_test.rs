@@ -282,6 +282,21 @@ fn env(phase: Phase) -> FnEnv {
     )
 }
 
+/// `log` is Go's `math.Log`, whose last bit differs between OpenTofu's arm64 build (`tofu
+/// console` on darwin/arm64) and its amd64 one (Go's amd64 `math.Log`, run under Rosetta);
+/// oxid matches the OpenTofu built for its own CPU. The corpus holds cases both agree on.
+#[test]
+fn test_log_matches_opentofu_built_for_the_same_cpu() {
+    let ctx = EvalContext::plan_only(HashMap::new());
+    let eval = |src: &str| eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap();
+    let want = match cfg!(target_arch = "aarch64") {
+        true => ["7.459431618637297", "10.573647187493322"],
+        false => ["7.459431618637298", "10.573647187493323"],
+    };
+    assert_eq!(eval("tostring(log(176, 2))"), json!(want[0]));
+    assert_eq!(eval("tostring(log(1524, 2))"), json!(want[1]));
+}
+
 #[test]
 fn test_numbers_keep_their_precision_through_functions() {
     // `pow` gives a 53-bit number; a function passing it on keeps those bits, so arithmetic on

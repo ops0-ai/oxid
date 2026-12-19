@@ -3487,7 +3487,7 @@ fn move_destination(
 }
 
 /// Whether the configuration still declares what `from` (of a statement declared in the
-/// module path `path`) names, whatever its instances: a resource endpoint without a key, a
+/// module path `path`) names, whatever its instances: a resource (both ends without a key), a
 /// module call (both ends without a key), or the instance without a key of a call without
 /// `count` or `for_each`. Instance endpoints are checked against the graph's instances.
 fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: &Endpoint) -> bool {
@@ -3506,11 +3506,17 @@ fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: 
         Some(ws)
     };
     match from {
-        Endpoint::Resource(f) if f.key.is_none() => at(&f.module_instance().0).is_some_and(|ws| {
-            ws.resources
-                .iter()
-                .any(|r| r.resource_type == f.type_ && r.name == f.name)
-        }),
+        // With a keyed `to` (`x` to `x[0]`) both ends are instances (addrs.UnifyMoveEndpoints):
+        // the instance without a key, which only the graph can show still exists.
+        Endpoint::Resource(f)
+            if f.key.is_none() && matches!(to, Endpoint::Resource(t) if t.key.is_none()) =>
+        {
+            at(&f.module_instance().0).is_some_and(|ws| {
+                ws.resources
+                    .iter()
+                    .any(|r| r.resource_type == f.type_ && r.name == f.name)
+            })
+        }
         Endpoint::Module(f) => {
             let Some(((name, key), caller)) = f.0.split_last() else {
                 return false;

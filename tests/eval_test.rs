@@ -213,6 +213,43 @@ fn list_functions_and_big_integers_match_opentofu() {
     }
 }
 
+/// hclsyntax evaluates every item of an object constructor in order and keeps the last value
+/// of a repeated key, however it is spelled (terraform-aws-modules/alb,
+/// terraform-google-modules/network); hcl-edit refuses a repeat. Values from `tofu plan`.
+#[test]
+fn repeated_object_keys_keep_the_last_value() {
+    let ws = load(
+        r#"locals { k = "x" }
+resource "a_b" "x" {
+  a = { x = 1, x = 2 }
+  b = { x = 1, "x" = 2, x = 3, "x" = 4 }
+  c = { (local.k) = 1, (local.k) = 2, x = 5 }
+  d = { "${local.k}" = 1, "${local.k}" = 2, x : 9 }
+  e = { (local.k == "x" ? "p" : "q") = 1, (local.k == "x" ? "p" : "q") = 2 }
+  f = {
+    x = 1
+    y = { z = 1, z = 2 }
+    x = local.k == "x" ? "eq" : "ne"
+  }
+  g = "${jsonencode({ a = 1, a = 2 })}"
+  h = [for i in [1, 2] : { n = i, n = i * 10 }]
+}"#,
+    )
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    assert_eq!(v["a"], json!({"x": 2}));
+    assert_eq!(v["b"], json!({"x": 4}));
+    assert_eq!(v["c"], json!({"x": 5}));
+    assert_eq!(v["d"], json!({"x": 9}));
+    assert_eq!(v["e"], json!({"p": 2}));
+    assert_eq!(v["f"], json!({"x": "eq", "y": {"z": 2}}));
+    assert_eq!(v["g"], json!(r#"{"a":2}"#));
+    assert_eq!(v["h"], json!([{"n": 10}, {"n": 20}]));
+    // The value a repeat replaces is still evaluated, and its error reported, as in OpenTofu.
+    let ws = load(r#"resource "a_b" "x" { a = { x = file("nope.txt"), x = 2 } }"#).unwrap();
+    assert!(err_of(eval_attrs(&ws, &[])).contains("no file exists at nope.txt"));
+}
+
 /// Exact as in OpenTofu 1.11.5: negation, numeric strings in comparisons and `%d`, and `1e23`
 /// keeps its digits, as does a whole result past u64 (`18446744073709551615 + 1`).
 #[test]

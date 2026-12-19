@@ -58,9 +58,12 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     actionable.sort_by_cached_key(|c| tofu_order(&c.address));
 
     if !actionable.is_empty() {
-        // Legend
-        println!("Oxid used the selected providers to generate the following execution plan.");
-        println!("Resource actions are indicated with the following symbols:");
+        // Legend, which OpenTofu leaves out when every change only moves
+        let legend = actionable.iter().any(|c| c.action != ResourceAction::NoOp);
+        if legend {
+            println!("Oxid used the selected providers to generate the following execution plan.");
+            println!("Resource actions are indicated with the following symbols:");
+        }
 
         let has_creates = actionable
             .iter()
@@ -122,7 +125,9 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
             println!("  . forget");
         }
 
-        println!();
+        if legend {
+            println!();
+        }
         println!("Oxid will perform the following actions:");
         println!();
 

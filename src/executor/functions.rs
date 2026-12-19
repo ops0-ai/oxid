@@ -2821,19 +2821,8 @@ pub(crate) fn implementation(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -
             Value::Number(n).mark(marks)
         }
         "ceil" | "floor" => Value::Number(num(&a[0])?.round_whole(name == "ceil")),
-        "log" => {
-            let (x, b) = (float(&a[0])?, float(&a[1])?);
-            // Go's math.Log is a polynomial whose rounding (and fused multiply-adds) oxid does
-            // not reproduce: only log(1, b) = 0 and log(b, b) = 1 are certain.
-            // log(1, b) for b < 1 is 0 / negative, a negative zero.
-            if b > 0.0 && b != 1.0 && b.is_finite() && ((x == 1.0 && b > 1.0) || x == b) {
-                float_value(f64::from(u8::from(x == b)))?
-            } else {
-                return Err(unsupported(format!(
-                    "log({x}, {b}): oxid does not reproduce Go's math.Log"
-                )));
-            }
-        }
+        // go-cty: math.Log(num) / math.Log(base), with no rounding of its own.
+        "log" => float_value(go_log(float(&a[0])?) / go_log(float(&a[1])?))?,
         "pow" => float_value(go_pow(float(&a[0])?, float(&a[1])?)?)?,
         "signum" => vint(whole(&a[0])?.signum()),
         "parseint" => {
@@ -4463,6 +4452,60 @@ fn float_value(f: f64) -> Result<Value> {
     Number::float(f)
         .map(Value::Number)
         .ok_or_else(|| anyhow!("panic in function implementation: Float.SetFloat64(NaN)"))
+}
+
+/// Go's `math.Log`, bit for bit with the OpenTofu built for the same CPU. On arm64 Go runs
+/// the FreeBSD algorithm in `log.go` with the multiply-adds its compiler fuses (read from the
+/// compiled code); on amd64 it runs `log_amd64.s`, unfused and without normalizing a
+/// subnormal. The two differ in the last bit for about 1 input in 1000 (`log(176, 2)`).
+/// Other CPUs take the amd64 path.
+fn go_log(x: f64) -> f64 {
+    // Go's constants, by the bits its decimals round to (given in its comments).
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    const L1: f64 = f64::from_bits(0x3fe5_5555_5555_5593);
+    const L2: f64 = f64::from_bits(0x3fd9_9999_9997_fa04);
+    const L3: f64 = f64::from_bits(0x3fd2_4924_9422_9359);
+    const L4: f64 = f64::from_bits(0x3fcc_71c5_1d8e_78af);
+    const L5: f64 = f64::from_bits(0x3fc7_4664_96cb_03de);
+    const L6: f64 = f64::from_bits(0x3fc3_9a09_d078_c69f);
+    const L7: f64 = f64::from_bits(0x3fc2_f112_df3e_5244);
+    const FUSED: bool = cfg!(target_arch = "aarch64");
+    if x.is_nan() || x == f64::INFINITY {
+        return x;
+    }
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    // Frexp: x = f1 * 2^ki, f1 in [1/2, 1); arm64's normalizes a subnormal first.
+    let (x, e) = match FUSED && !x.is_normal() {
+        true => (x * (1u64 << 52) as f64, -52),
+        false => (x, 0),
+    };
+    let bits = x.to_bits();
+    let mut f1 = f64::from_bits((bits & ((1 << 52) - 1)) | (0x3fe << 52));
+    let mut ki = ((bits >> 52) & 0x7ff) as i32 - 0x3fe + e;
+    if f1 < std::f64::consts::SQRT_2 / 2.0 {
+        f1 *= 2.0;
+        ki -= 1;
+    }
+    let f = f1 - 1.0;
+    let k = f64::from(ki);
+    // a + x*y, fused where Go's arm64 build fuses it.
+    let ma = |x: f64, y: f64, a: f64| if FUSED { x.mul_add(y, a) } else { x * y + a };
+    let s = f / (2.0 + f);
+    let s2 = s * s;
+    let s4 = s2 * s2;
+    let p1 = ma(s4, ma(s4, ma(s4, L7, L5), L3), L1);
+    let p2 = ma(s4, ma(s4, L6, L4), L2);
+    let r = ma(s2, p1, s4 * p2);
+    let hf = 0.5 * f;
+    let inner = ma(s, ma(hf, f, r), k * LN2_LO);
+    let y = ma(hf, f, -inner);
+    ma(k, LN2_HI, -(y - f))
 }
 
 /// Go's `math.Pow` for whole powers (repeated squaring of the mantissa, as Go does it) and

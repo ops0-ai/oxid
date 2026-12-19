@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (0.7.2)
+
+### Fixed
+
+- **A repeated key in an object constructor** (`{ a = 1, a = 2 }`) keeps the last value, as in OpenTofu, instead of failing to parse with "expected unique object key; found redefined object key" (terraform-aws-modules/alb, terraform-google-modules/network). Every item is still evaluated in order, so an error in a replaced value is reported, as OpenTofu reports it.
+- **`concat` of a list and an empty `list(dynamic)`** (`concat(distinct([{ k = "n" }]), distinct([]))`, the terraform-google-modules IAM helper) gives the list's elements, as in OpenTofu, instead of "a list of dynamic cannot hold a object". A list, set or map built with a dynamic element type now takes it from its elements, as go-cty's `ListVal` does.
+- **`log(x, base)`** is computed for any arguments (it was refused unless the result was 0 or 1), as Go's `math.Log(x) / math.Log(base)`, bit for bit with the OpenTofu built for the same CPU: Go's arm64 and amd64 `math.Log` differ in the last bit for about 1 input in 1000 (`log(176, 2)`), and oxid follows the one for the CPU it runs on. Checked against Go on both over 2.4 million inputs, and against `tofu console`.
+- **`moved { from = x  to = x[0] }` when `count` is added** to an existing resource (Azure verified modules) moves the instance without a key, as in OpenTofu, instead of failing with "Moved object still exists": with a keyed `to` both ends are instances, and the instance without a key is no longer declared. With `count = 0` the moved object is destroyed. A plan whose changes are only moves no longer prints the symbols legend, as OpenTofu's does not.
+
 ## v0.7.1 (2026-12-18)
 
 ### Upgrading from 0.7.0
