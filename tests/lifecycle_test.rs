@@ -423,7 +423,7 @@ resource "null_resource" "n" {{
         "SELECT resource_address, error_message FROM run_resources WHERE status = 'failed'",
     );
     assert_eq!(failed.len(), 1, "{failed:?}\n{out}");
-    assert_eq!(failed[0]["resource_address"], "null_resource.n (destroy)");
+    assert_eq!(failed[0]["resource_address"], "null_resource.n");
     let error = failed[0]["error_message"].as_str().unwrap();
     assert!(error.contains("injected apply error"), "{error}");
     assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());

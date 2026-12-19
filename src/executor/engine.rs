@@ -1706,15 +1706,16 @@ impl ResourceEngine {
             shown.insert(address.clone(), "+".to_string());
         }
         let changed_for_walker = Arc::new(shown);
-        // Addresses whose old objects their `add_destroy_first` nodes destroyed.
-        let destroyed_first: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
+        // Replacements whose old objects their `add_destroy_first` nodes destroy: they run only
+        // once that succeeded (a failed or stopped destroy skips them).
+        let destroyed_first: Arc<HashSet<String>> =
+            Arc::new(first_nodes.values().cloned().collect());
         let first_executor = destroy_first_executor(
             Arc::clone(&pm),
             writer.clone(),
             Arc::clone(&first_nodes),
             Arc::clone(&approved),
             Arc::clone(&stored_states),
-            Arc::clone(&destroyed_first),
         );
         // Registered by each replacement for its old-object node.
         let deposed_objects: Arc<std::sync::Mutex<HashMap<String, Deposed>>> = Arc::default();
@@ -2144,7 +2145,7 @@ impl ResourceEngine {
                                         "Resource requires replacement — creating new, then destroying old"
                                     );
                                     destroy_after = Some(prior.clone());
-                                } else if lock(&destroyed_first).contains(address) {
+                                } else if destroyed_first.contains(address) {
                                     // Destroyed by its own node (`add_destroy_first`), row too.
                                     expected_version = None;
                                 } else {
@@ -2513,13 +2514,23 @@ impl ResourceEngine {
             .changes
             .iter()
             .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read))
-            .map(|c| (c.address.as_str(), c.action.word()))
-            // Their failures are recorded too (the replacement is only skipped then).
-            .chain(
-                (first_nodes.keys())
-                    .map(|&dx| (graph[dx].address(), ResourceAction::Replace.word())),
-            );
-        record_run_resources(&*backend, run_id, &results, actions.collect()).await;
+            .map(|c| (c.address.as_str(), c.action.word()));
+        // A replacement skipped because its own destroy failed (`add_destroy_first`) is
+        // recorded with that failure.
+        let destroy_failed: HashMap<&str, &NodeStatus> = (results.iter())
+            .filter(|r| matches!(r.status, NodeStatus::Failed(_)))
+            .filter_map(|r| Some((first_nodes.get(&r.node_index)?.as_str(), &r.status)))
+            .collect();
+        let recorded: Vec<NodeResult> = (results.iter())
+            .map(|r| NodeResult {
+                node_index: r.node_index,
+                address: r.address.clone(),
+                status: (destroy_failed.get(r.address.as_str()))
+                    .map_or_else(|| r.status.clone(), |&s| s.clone()),
+                outputs: None,
+            })
+            .collect();
+        record_run_resources(&*backend, run_id, &recorded, actions.collect()).await;
 
         let failure = run_writer.take_failure();
         Ok(ApplySummary {
@@ -3177,7 +3188,8 @@ fn add_deposed(
         let Some(&x) = node_map.get(&c.address) else {
             continue;
         };
-        // Old-object nodes have no edges yet, and `add_destroy_first` nodes are not in `changed`.
+        // Old-object nodes have no edges yet; `add_destroy_first` nodes reached through an orphan
+        // are not in `changed` (what they lead to may be; a cycle is refused below).
         let mut below = HashSet::new();
         collect_reachable(graph, x, petgraph::Direction::Outgoing, &mut below);
         let dependents: Vec<NodeIndex> = below
@@ -3342,20 +3354,18 @@ fn add_destroy_first(
 }
 
 /// Executor for the nodes of [`add_destroy_first`] (`of`: the addresses they destroy):
-/// destroys the approved change's prior object and removes its row, noting the address in
-/// `destroyed` so its replacement only creates.
+/// destroys the approved change's prior object and removes its row; its replacement then
+/// only creates.
 fn destroy_first_executor(
     pm: Arc<ProviderManager>,
     writer: StateWriter,
     of: Arc<HashMap<NodeIndex, String>>,
     approved: Arc<HashMap<String, PlannedChange>>,
     stored: Arc<HashMap<String, StoredInstance>>,
-    destroyed: Arc<std::sync::Mutex<HashSet<String>>>,
 ) -> NodeExecutor {
     Box::new(move |idx, node| {
         let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
         let (approved, stored) = (Arc::clone(&approved), Arc::clone(&stored));
-        let destroyed = Arc::clone(&destroyed);
         Box::pin(async move {
             let DagNode::Resource {
                 resource_type,
@@ -3389,7 +3399,6 @@ fn destroy_first_executor(
             )
             .await
             .with_context(|| format!("{address}: destroying old object failed"))?;
-            lock(&destroyed).insert(address.clone());
             info!(address = %address, "Old resource destroyed");
             writer
                 .commit(
