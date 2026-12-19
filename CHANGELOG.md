@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased (0.7.2)
+
+### Added
+
+- **`count` and `for_each` over a managed resource's planned value**, as in OpenTofu: an expansion that reads a resource's attribute waits for that resource to be planned and expands from the planned value when it is known (`count = tonumber(time_sleep.s.triggers["n"])`, `for_each = terraform_data.d.input`, on resources, data sources and module calls, chains of them too). terraform-aws-modules/eks 21.30.2 now plans (its node groups size `data.aws_eks_cluster_versions` from `time_sleep.this[0].triggers`); compared offline with `tofu plan`, it differs only in how two data sources read at apply are shown (see Known differences). A value still unknown at plan is refused as before. The resource is planned and refreshed once; a saved plan records the values it expanded from, so `apply` expands the same instances, also when `-target` left the resource out. `oxid destroy`, `graph`, `drift` and the other commands that plan nothing expand such a `count`/`for_each` from the instances in state, as they do for data sources.
+
+### Changed
+
+- **The refusal of a resource's `count` or `for_each` not known at plan** now uses OpenTofu's wording: `null_resource.c: Invalid count argument: the "count" value depends on resource attributes that cannot be determined until apply, so oxid cannot predict how many instances will be created` (and `Invalid for_each argument`, with "set includes values derived from" for a set). It was `` `count` depends on values that are not known until apply``.
+
+### Fixed
+
+- **A data source whose arguments are known was read at apply whenever anything it reached had a change pending**, through variables, locals or module outputs too. It is now read at plan unless one of its `depends_on` (or its module call's) or a managed resource its own arguments name has a change pending, as OpenTofu decides it (eks's node group AMI parameter, whose name reaches a new `time_sleep` through a module variable, is read at plan, so `release_version` is known in the plan).
+- **`tests/e2e/live/run.sh aws down` reported deleted objects as left over**: the AWS tagging API lists objects for minutes after they are deleted. Each object it lists is now checked directly (`describe-vpcs`, `describe-subnets`, `describe-security-groups`, `describe-security-group-rules`, `describe-route-tables`, `describe-internet-gateways`, `describe-network-acls`, `head-bucket`, `get-role`) and counted only if it still exists; an object of another kind, or one the check cannot answer for, still counts.
+
+### Known limits
+
+- A data source read at apply shows every attribute it is not given as `(known after apply)`, where OpenTofu leaves optional attributes that are not computed out (null), and a set inside its configured nested blocks keeps the configuration's order, where OpenTofu sorts it (eks: `tls_certificate.this`, kms's `aws_iam_policy_document.this`).
+
 ## v0.7.1 (2026-12-18)
 
 ### Upgrading from 0.7.0
