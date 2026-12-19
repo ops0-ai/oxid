@@ -386,8 +386,12 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum StateCommands {
-    /// List all resources in state
+    /// List the resource addresses in state, one per line
     List {
+        /// Only these addresses, and what is inside them (`module.a`, `aws_instance.web` and
+        /// its instances), as `tofu state list ADDRESS...`
+        addresses: Vec<String>,
+
         /// Filter by resource type (`aws_vpc` or `type=aws_vpc`), `status=` or `module=`;
         /// comma-separated filters must all match
         #[arg(long)]
@@ -656,7 +660,15 @@ async fn main() -> Result<()> {
     }
     let mut command = override_self(<Cli as clap::CommandFactory>::command());
     command.build();
-    let args = with_env_args(&command, std::env::args_os().collect())
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // As `tofu -version`: the `version` command.
+    if args
+        .get(1)
+        .is_some_and(|a| a == "-version" || a == "--version")
+    {
+        args[1] = "version".into();
+    }
+    let args = with_env_args(&command, args)
         .and_then(|args| tf_style_args(&command, args))
         .unwrap_or_else(|e| {
             eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
@@ -723,6 +735,7 @@ async fn main() -> Result<()> {
 
         let console_layer = tracing_subscriber::fmt::layer()
             .with_target(false)
+            .with_ansi(!cli.no_color)
             .with_writer(std::io::stderr);
 
         let file_filter = EnvFilter::new("info");
@@ -736,6 +749,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(console_filter)
             .with_target(false)
+            .with_ansi(!cli.no_color)
             .with_writer(std::io::stderr)
             .init();
     };
@@ -765,7 +779,7 @@ async fn main() -> Result<()> {
                     cli.working_dir
                 );
             }
-            cmd_init(&cli, upgrade, plugin_dir).await
+            cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await
         }
         Commands::Plan {
             ref target,
@@ -1179,7 +1193,12 @@ fn warn_dev_overrides(pm: &ProviderManager, init: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) -> Result<()> {
+async fn cmd_init(
+    cli: &Cli,
+    upgrade: bool,
+    plugin_dirs: &[std::path::PathBuf],
+    backend_config_given: bool,
+) -> Result<()> {
     tracing::info!(event = "command.init", config = %cli.config, "Initializing project");
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
@@ -1202,6 +1221,19 @@ async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) 
     // As `tofu init`: a workspace TF_WORKSPACE (or OXID_WORKSPACE) names is created.
     if let Some((var, name)) = workspace_override()? {
         if backend.get_workspace(&name).await?.is_none() {
+            // Only `default` imports Terraform state: a new workspace that has some would plan
+            // creating what exists.
+            let tf_state = configured_backend(config_path).ok().flatten().is_some()
+                || config_path.join("terraform.tfstate.d").join(&name).exists();
+            if tf_state {
+                bail!(
+                    "The workspace \"{name}\" set by {var} does not exist in oxid, and oxid does \
+                     not import Terraform state into a workspace other than default. If it has \
+                     Terraform state, run `{var}={name} oxid workspace new {name}`, then import \
+                     it: `tofu state pull > {name}.tfstate` and `{var}={name} oxid import \
+                     tfstate {name}.tfstate`. If it has none, `oxid workspace new {name}` alone."
+                );
+            }
             backend.create_workspace(&name).await?;
             eprintln!("  {} Created workspace \"{name}\" ({var})", "→".blue());
         }
@@ -1335,6 +1367,14 @@ async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) 
         // Importing nothing from state that exists would plan every resource as new: any
         // failure to read it fails init.
         let backend_config = configured_backend(config_path)?;
+        if backend_config.is_some() && backend_config_given {
+            bail!(
+                "-backend-config cannot be used for the first import of a backend's state: oxid \
+                 reads the backend block alone, so it would read another location (or none). \
+                 Import the state instead: `tofu state pull > t.tfstate`, then `oxid import \
+                 tfstate t.tfstate`; later `oxid init` runs ignore -backend-config."
+            );
+        }
         if let Some((source, state_json)) =
             existing_tfstate(config_path, backend_config.as_ref()).await?
         {
@@ -3711,7 +3751,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     let ws = selected_workspace(cli, &*backend).await?;
 
     match command {
-        StateCommands::List { filter } => {
+        StateCommands::List { addresses, filter } => {
             let resource_filter = if let Some(f) = filter {
                 // "aws_vpc" (a type), or "type=aws_vpc,status=created"
                 let mut rf = ResourceFilter::default();
@@ -3735,8 +3775,14 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             let resources = backend.list_resources(&ws.id, &resource_filter).await?;
             report_crashes(cli, &*backend, &ws.id).await?;
             // One address per line, as `tofu state list`.
+            let within = |a: &str, prefix: &str| {
+                a.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+            };
             for r in &resources {
-                println!("{}", r.address);
+                if addresses.is_empty() || addresses.iter().any(|p| within(&r.address, p)) {
+                    println!("{}", r.address);
+                }
             }
         }
 
@@ -6262,7 +6308,8 @@ fn cmd_validate(cli: &Cli, json: bool) -> Result<()> {
                 ))
             })
             .collect(),
-        Err(e) => vec![error(output::json_ui::split_error(&format!("{e:#}")))],
+        // The cause as the summary, with where it was found (the contexts) in the detail.
+        Err(e) => vec![error((e.root_cause().to_string(), format!("{e:#}")))],
     };
     let valid = diagnostics.is_empty();
     let doc = Validated {

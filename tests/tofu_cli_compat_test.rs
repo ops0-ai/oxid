@@ -98,6 +98,10 @@ fn usage_errors_exit_1_and_unknown_flags_are_refused() {
         let o = ok(oxid(d, args));
         assert!(text(&o).contains("oxid"), "{args:?}");
     }
+    // As tofu: all three print the same.
+    let version = stdout(&ok(oxid(d, &["version"])));
+    assert_eq!(stdout(&ok(oxid(d, &["-version"]))), version);
+    assert_eq!(stdout(&ok(oxid(d, &["--version"]))), version);
     let o = oxid(dir.path(), &["-chdir=nope", "plan"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("Error handling -chdir option"));
@@ -153,6 +157,10 @@ fn tofu_flags_are_accepted() {
     // As `tofu state list`: one address per line, nothing else on stdout.
     let o = ok(oxid(d, &["-chdir=sub", "state", "list"]));
     assert_eq!(stdout(&o), "terraform_data.a\n");
+    let list = |a: &str| stdout(&ok(oxid(d, &["-chdir=sub", "state", "list", a])));
+    assert_eq!(list("terraform_data.a"), "terraform_data.a\n");
+    assert_eq!(list("terraform_data.b"), "");
+    assert_eq!(list("module.a"), "");
     // `state pull`: the Terraform state file on stdout.
     let o = ok(oxid(d, &["-chdir=sub", "state", "pull"]));
     let state: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
@@ -248,6 +256,30 @@ fn workspace_show_select_or_create_and_tf_workspace() {
         "ci\n"
     );
     ok(oxid_env(d, &["plan"], &env));
+
+    // Not when the workspace has Terraform state oxid would not import (planning to create
+    // what exists).
+    std::fs::create_dir_all(d.join("terraform.tfstate.d/staging")).unwrap();
+    let o = oxid_env(d, &["init"], &[("TF_WORKSPACE", "staging")]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("oxid import tfstate"), "{}", text(&o));
+}
+
+/// `-backend-config` is ignored with a notice, but refused for the first import from a backend
+/// block, whose state oxid would read without those settings.
+#[test]
+fn backend_config_with_a_backend_block_is_refused_before_the_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = format!("terraform {{\n  backend \"local\" {{}}\n}}\n{CONFIG}");
+    std::fs::write(d.join("main.tf"), config).unwrap();
+    let o = oxid(d, &["init", "-backend-config=path=other.tfstate"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("tofu state pull > t.tfstate"),
+        "{}",
+        text(&o)
+    );
 }
 
 /// A whole destroy leaves no root outputs in state, as OpenTofu.

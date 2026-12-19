@@ -173,7 +173,7 @@ oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy t
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
-oxid state list                        # managed resource addresses, one per line (as tofu)
+oxid state list [ADDRESS...]           # managed resource addresses, one per line (as tofu)
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
 oxid state rm <address>                # forget a resource (or every one in a module instance, in one transaction) without destroying it
@@ -223,7 +223,10 @@ OpenTofu's CI flags are accepted: `-no-color`, `-refresh`/`-refresh=false` (plan
 `-input=false`; `-lock=false`, `-compact-warnings` and `-concise` have no effect (oxid always
 takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`,
 `-get=…` and `-backend=…` with no effect, and `-backend-config=…` with a notice that it is ignored:
-oxid keeps state in `.oxid/oxid.db` (`-w`), or in PostgreSQL with `OXID_DATABASE_URL`.
+oxid keeps state in `.oxid/oxid.db` (`-w`), or in PostgreSQL with `OXID_DATABASE_URL`. It is refused
+when `init` would first import a configured backend's state, which oxid reads from the backend block
+alone: import that state with `oxid import tfstate` instead (from `tofu state pull`). Short flags
+stand alone (`-p 5`, not `-p5`).
 
 `TF_CLI_ARGS` and `TF_CLI_ARGS_<command>` (`TF_CLI_ARGS_plan`, `TF_CLI_ARGS_state_list`) add
 shell-quoted arguments right after the command name, before those on the command line (a flag
@@ -369,8 +372,9 @@ writes it owner-only (0600 on Unix); treat it, and any CI artifact holding it, a
 The workspace a command uses is, in order: `OXID_WORKSPACE`, `TF_WORKSPACE` (both for one process,
 checked like `workspace select`, which refuses while either is set), the one `oxid workspace
 select` wrote to `.oxid/.workspace`, then `default`. As `tofu init`, `oxid init` creates the
-workspace `TF_WORKSPACE` (or `OXID_WORKSPACE`) names when it does not exist; other commands refuse a
-missing one. `oxid workspace show` prints the workspace in use.
+workspace `TF_WORKSPACE` (or `OXID_WORKSPACE`) names when it does not exist (unless the configuration
+has a backend or `terraform.tfstate.d/<name>`: oxid imports Terraform state only into `default`, so
+create it with `workspace new` and `import tfstate` its state); other commands refuse a missing one. `oxid workspace show` prints the workspace in use.
 
 #### Locks and crashes
 
