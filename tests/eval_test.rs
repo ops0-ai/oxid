@@ -233,6 +233,7 @@ resource "a_b" "x" {
   }
   g = "${jsonencode({ a = 1, a = 2 })}"
   h = [for i in [1, 2] : { n = i, n = i * 10 }]
+  i = { a = 1, a /* c=d */ = 2, (local.k) = 1, (local.k) /* c */ = 3, "x" /* q:r */ : 4 }
 }"#,
     )
     .unwrap();
@@ -245,6 +246,7 @@ resource "a_b" "x" {
     assert_eq!(v["f"], json!({"x": "eq", "y": {"z": 2}}));
     assert_eq!(v["g"], json!(r#"{"a":2}"#));
     assert_eq!(v["h"], json!([{"n": 10}, {"n": 20}]));
+    assert_eq!(v["i"], json!({"a": 2, "x": 4}));
     // The value a repeat replaces is still evaluated, and its error reported, as in OpenTofu.
     let ws = load(r#"resource "a_b" "x" { a = { x = file("nope.txt"), x = 2 } }"#).unwrap();
     assert!(err_of(eval_attrs(&ws, &[])).contains("no file exists at nope.txt"));

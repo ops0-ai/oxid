@@ -4458,7 +4458,8 @@ fn float_value(f: f64) -> Result<Value> {
 /// the FreeBSD algorithm in `log.go` with the multiply-adds its compiler fuses (read from the
 /// compiled code); on amd64 it runs `log_amd64.s`, unfused and without normalizing a
 /// subnormal. The two differ in the last bit for about 1 input in 1000 (`log(176, 2)`).
-/// Other CPUs take the amd64 path.
+/// shortcut: other CPUs take the amd64 path, though Go fuses on ppc64le, riscv64 and loong64
+/// and has its own assembly on s390x; follow them if oxid ships for those CPUs.
 fn go_log(x: f64) -> f64 {
     // Go's constants, by the bits its decimals round to (given in its comments).
     const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
@@ -4510,7 +4511,7 @@ fn go_log(x: f64) -> f64 {
 
 /// Go's `math.Pow` for whole powers (repeated squaring of the mantissa, as Go does it) and
 /// powers of ±1/2 (square roots, correctly rounded in both); other powers go through Go's
-/// `Exp` and `Log`, which oxid does not reproduce.
+/// `Exp(yf * Log(x))`, and oxid does not reproduce Go's `Exp`.
 fn go_pow(x: f64, y: f64) -> Result<f64> {
     let refuse = || {
         unsupported(format!(

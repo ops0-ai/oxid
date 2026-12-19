@@ -56,11 +56,12 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         .filter(|c| !(c.action == ResourceAction::Read && c.planned_state.is_some()))
         .collect();
     actionable.sort_by_cached_key(|c| tofu_order(&c.address));
+    // Whether a change does more than move (OpenTofu's `counts`): without one, there is no
+    // legend, and output changes are said to be all the plan applies.
+    let acts = actionable.iter().any(|c| c.action != ResourceAction::NoOp);
 
     if !actionable.is_empty() {
-        // Legend, which OpenTofu leaves out when every change only moves
-        let legend = actionable.iter().any(|c| c.action != ResourceAction::NoOp);
-        if legend {
+        if acts {
             println!("Oxid used the selected providers to generate the following execution plan.");
             println!("Resource actions are indicated with the following symbols:");
         }
@@ -125,7 +126,7 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
             println!("  . forget");
         }
 
-        if legend {
+        if acts {
             println!();
         }
         println!("Oxid will perform the following actions:");
@@ -175,7 +176,7 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
             println!("{}", color_fn(&line));
         }
         println!();
-        if !plan.has_changes() {
+        if !acts {
             println!(
                 "You can apply this plan to save these new output values to the Oxid state, \
                  without changing any real infrastructure."
