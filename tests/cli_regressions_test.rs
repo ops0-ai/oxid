@@ -3205,7 +3205,7 @@ fn opentofu_state(host: &str) -> String {
 
 /// `oxid init` on a project OpenTofu applied keeps using registry.opentofu.org for hostless
 /// sources, so the lock file gains no registry.terraform.io entry OpenTofu has no package for;
-/// imported rows show their provider's type.
+/// imported rows keep their provider.
 #[test]
 fn init_keeps_opentofu_lock_file_usable_and_shows_imported_providers() {
     let dir = project(&format!(
@@ -3230,11 +3230,15 @@ fn init_keeps_opentofu_lock_file_usable_and_shows_imported_providers() {
         ok(oxid(dir.path(), &["init"]));
         ok(oxid(dir.path(), &["import", "tfstate", "t.tfstate"]));
         let list = ok(oxid(dir.path(), &["state", "list"]));
-        let row = list
-            .lines()
-            .find(|l| l.contains("null_resource.a"))
-            .unwrap();
-        assert!(row.trim_end().ends_with(" null"), "{host}: {list}");
+        assert!(
+            list.lines().any(|l| l == "null_resource.a"),
+            "{host}: {list}"
+        );
+        let show = ok(oxid(dir.path(), &["state", "show", "null_resource.a"]));
+        assert!(
+            show.contains(&format!("{host}/hashicorp/null")),
+            "{host}: {show}"
+        );
     }
 }
 

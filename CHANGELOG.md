@@ -2,9 +2,26 @@
 
 ## Unreleased (0.7.2)
 
+### Upgrading from 0.7.1
+
+- **Usage errors exit with status 1**, as in OpenTofu, not 2 (which means "changes" under `-detailed-exitcode`).
+- **Unknown one-dash flags are refused** (`flag provided but not defined: -foo`) instead of being read as short flags: `plan -chdir=x` used to set the configuration directory to `hdir=x`. Short flags must now stand alone, with their value as the next word: `-p5`, `-n5`, `-fjson`, `-Tmodule` and clusters such as `-vp 3` are refused the same way; write `-p 5`, `-v -p 3`.
+- **`oxid state list` prints one address per line**, as `tofu state list`; the table is gone (`oxid state show` and `oxid query` have the details). Addresses given after it (`oxid state list module.a`) keep only those and what is inside them.
+- `-refresh`, `-input`, `-lock` and `workspace select -or-create` take their value only as `-flag=value` (`-refresh false` no longer works; `-refresh` alone is `true`), as in OpenTofu.
+- **`TF_CLI_ARGS`, `TF_CLI_ARGS_<command>` and `TF_INPUT` now apply to oxid** (they were ignored): a runner setting a tofu flag oxid does not have (`TF_CLI_ARGS_init=-lockfile=readonly`) now fails with `flag provided but not defined`, and `TF_INPUT=0` makes `apply` and `destroy` without `-auto-approve` fail instead of prompting.
+
 ### Added
 
 - **`count` and `for_each` over a managed resource's planned value**, as in OpenTofu: an expansion that reads a resource's attribute waits for that resource to be planned and expands from the planned value when it is known (`count = tonumber(time_sleep.s.triggers["n"])`, `for_each = terraform_data.d.input`, on resources, data sources and module calls, chains of them too). terraform-aws-modules/eks 21.30.2 now plans (its node groups size `data.aws_eks_cluster_versions` from `time_sleep.this[0].triggers`); compared offline with `tofu plan`, it differs only in how two data sources read at apply are shown (see Known limits). A value still unknown at plan is refused as before. The resource is planned and refreshed once (twice when a `moved` block changes the object it was first planned from); a saved plan records the values it expanded from, so `apply` expands the same instances, also when `-target` left the resource out. `oxid destroy`, `graph`, `drift` and the other commands that plan nothing expand such a `count`/`for_each` from the instances in state, as they do for data sources.
+- Global `-chdir=DIR` before the command, as in OpenTofu.
+- Accepted for OpenTofu CI scripts: `-no-color` (all commands), `-refresh`/`-refresh=…` on `apply` too, `-lock=…`, `-compact-warnings` and `-concise` (no effect). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`, `-get=…` and `-backend=…` (no effect) and `-backend-config=…` (ignored, with a notice saying where oxid keeps state; refused when the configuration has a backend block, which oxid would read without those settings, so environments could share or import the wrong state: import each environment's state into its own workspace with `oxid import tfstate`).
+- `TF_CLI_ARGS`, `TF_CLI_ARGS_<command>` and `TF_INPUT`, handled as OpenTofu handles them; a flag given twice takes the last value, and every on/off flag also takes `=true`/`=false` (`-destroy=false`, `-auto-approve=true`).
+- `-version` and `--version` print what `oxid version` prints.
+- `oxid workspace show`, `oxid workspace select -or-create NAME`, and `oxid init` creates the workspace `TF_WORKSPACE` names when missing, as `tofu init` does (refused when the configuration has a backend or `terraform.tfstate.d/<name>`: oxid imports Terraform state only into `default`).
+- `oxid import ADDRESS ID`, as `tofu import` (same as `oxid import resource`).
+- `oxid state pull`: the state as a Terraform state file on stdout (as `state export`).
+- `oxid validate -json`, in the format of `tofu validate -json`.
+- A saved plan applied without the variable values it was made with (a separate CI job) is refused naming the variables that differ and the `-var` (names only) and `-var-file` options of the plan.
 
 ### Changed
 
@@ -16,6 +33,7 @@
 - **`oxid init` no longer hangs on a stalled provider download** (module downloads stalled for up to 10 minutes). Provider and module HTTP requests fail, naming the URL (without its query), after 30 s without a connection, 60 s without a response, or 60 s without data mid-download, and a module's git clone over https fails after 60 s below 1 byte/s; a provider download still has no limit on its total time.
 - **A data source whose arguments are known was read at apply whenever anything it reached had a change pending**, through variables, locals or module outputs too. It is now read at plan unless one of its `depends_on` (or its module call's) or a managed resource its own arguments name has a change pending, as OpenTofu decides it (eks's node group AMI parameter, whose name reaches a new `time_sleep` through a module variable, is read at plan, so `release_version` is known in the plan).
 - **`tests/e2e/live/run.sh aws down` reported deleted objects as left over**: the AWS tagging API lists objects for minutes after they are deleted. Each object it lists is now checked directly (`describe-vpcs`, `describe-subnets`, `describe-security-groups`, `describe-security-group-rules`, `describe-route-tables`, `describe-internet-gateways`, `describe-network-acls`, `head-bucket`, `get-role`) and counted only if it still exists; an object of another kind, or one the check cannot answer for, still counts.
+- A whole `oxid destroy` removes the root outputs from state, as OpenTofu does.
 
 ### Known limits
 

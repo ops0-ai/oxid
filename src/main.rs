@@ -78,9 +78,31 @@ struct Cli {
     #[arg(long, global = true, default_value = "0s", value_parser = parse_lock_timeout)]
     lock_timeout: std::time::Duration,
 
-    /// `--input=false`: never ask anything; apply and destroy then need `--auto-approve`
-    #[arg(long, global = true, default_value = "true", action = clap::ArgAction::Set)]
+    /// `-input=false`: never ask anything; apply and destroy then need `-auto-approve`
+    /// (`TF_INPUT=false` or `0` too)
+    #[arg(long, global = true, value_name = "BOOL", default_value = "true", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     input: bool,
+
+    /// Switch to this directory before anything else (before the command, as OpenTofu's
+    /// `-chdir`)
+    #[arg(long, value_name = "DIR")]
+    chdir: Option<std::path::PathBuf>,
+
+    /// Print no colors (`NO_COLOR=1` too)
+    #[arg(long, global = true)]
+    no_color: bool,
+
+    /// Accepted for compatibility, no effect: oxid always takes its per-resource locks
+    #[arg(long, global = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    lock: Option<bool>,
+
+    /// Accepted for compatibility, no effect
+    #[arg(long, global = true)]
+    compact_warnings: bool,
+
+    /// Accepted for compatibility, no effect
+    #[arg(long, global = true)]
+    concise: bool,
 
     /// Plan or apply an empty workspace even though the configuration has Terraform state
     /// (a backend or a state file) that was never imported
@@ -113,6 +135,31 @@ enum Commands {
         /// unpacked or packed layout of a filesystem mirror), as OpenTofu's `-plugin-dir`
         #[arg(long = "plugin-dir", value_name = "PATH")]
         plugin_dir: Vec<std::path::PathBuf>,
+
+        /// Ignored, with a notice: oxid keeps state in its own database (`-w`, or
+        /// `OXID_DATABASE_URL`), not in a Terraform backend
+        #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
+        backend_config: Vec<String>,
+
+        /// Accepted for compatibility, no effect (oxid has no backend to set up)
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+        backend: Option<bool>,
+
+        /// Accepted for compatibility, no effect (modules are always installed)
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+        get: Option<bool>,
+
+        /// Accepted for compatibility, no effect
+        #[arg(long)]
+        reconfigure: bool,
+
+        /// Accepted for compatibility, no effect
+        #[arg(long)]
+        migrate_state: bool,
+
+        /// Accepted for compatibility, no effect
+        #[arg(long)]
+        force_copy: bool,
     },
 
     /// Show execution plan (resource-level create/update/delete)
@@ -130,7 +177,7 @@ enum Commands {
         ui_json: bool,
 
         /// Refresh state from cloud providers before planning (default: true)
-        #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
+        #[arg(long, value_name = "BOOL", default_value = "true", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         refresh: bool,
 
         /// Generate a destroy plan (mark all resources for deletion)
@@ -174,6 +221,11 @@ enum Commands {
         /// `-auto-approve` or a plan file)
         #[arg(long, alias = "ui-json")]
         json: bool,
+
+        /// Refresh state from cloud providers before planning (default: true; a plan file is
+        /// applied as saved)
+        #[arg(long, value_name = "BOOL", default_value = "true", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+        refresh: bool,
     },
 
     /// Destroy infrastructure in reverse dependency order
@@ -187,7 +239,7 @@ enum Commands {
         auto_approve: bool,
 
         /// Refresh what is destroyed from the providers first (default: true)
-        #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
+        #[arg(long, value_name = "BOOL", default_value = "true", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         refresh: bool,
 
         /// Succeed even when `lifecycle { destroy = false }` left objects in place (forgotten)
@@ -213,10 +265,18 @@ enum Commands {
         command: StateCommands,
     },
 
-    /// Import existing infrastructure
+    /// Import existing infrastructure: `oxid import ADDRESS ID` (as OpenTofu), or a subcommand
+    #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
     Import {
         #[command(subcommand)]
-        command: ImportCommands,
+        command: Option<ImportCommands>,
+
+        /// Resource address (e.g. aws_instance.web), as `oxid import resource`
+        #[arg(requires = "id")]
+        address: Option<String>,
+
+        /// Provider resource ID
+        id: Option<String>,
     },
 
     /// Run a SQL query against the state database
@@ -274,7 +334,11 @@ enum Commands {
     },
 
     /// Validate configuration without running anything
-    Validate,
+    Validate {
+        /// Print the result as JSON, in the format of `tofu validate -json`
+        #[arg(long, alias = "ui-json")]
+        json: bool,
+    },
 
     /// Show the oxid version, the platform and the provider versions in .terraform.lock.hcl
     Version {
@@ -322,8 +386,12 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum StateCommands {
-    /// List all resources in state
+    /// List the resource addresses in state, one per line
     List {
+        /// Only these addresses, and what is inside them (`module.a`, `aws_instance.web` and
+        /// its instances), as `tofu state list ADDRESS...`
+        addresses: Vec<String>,
+
         /// Filter by resource type (`aws_vpc` or `type=aws_vpc`), `status=` or `module=`;
         /// comma-separated filters must all match
         #[arg(long)]
@@ -370,7 +438,8 @@ enum StateCommands {
 
     /// Write the workspace's state as a Terraform state file (format version 4), to stdout or
     /// `-out FILE` (owner-only, 0600), for Terraform or OpenTofu to take over. It holds
-    /// sensitive values in plain text, as Terraform state does
+    /// sensitive values in plain text, as Terraform state does (`state pull`: to stdout)
+    #[command(visible_alias = "pull")]
     Export {
         /// Write it to this file instead of stdout
         #[arg(long = "out")]
@@ -427,7 +496,13 @@ enum WorkspaceCommands {
     Select {
         /// Workspace name
         name: String,
+
+        /// Create the workspace if it does not exist
+        #[arg(long, value_name = "BOOL", default_value = "false", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+        or_create: bool,
     },
+    /// Print the name of the selected workspace
+    Show,
     /// Delete a workspace
     Delete {
         /// Workspace name
@@ -469,53 +544,170 @@ fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, Strin
     state::lock::parse_duration(s).map_err(|e| e.to_string())
 }
 
+/// Exit status 2 means "changes present" under `-detailed-exitcode`: usage errors exit 1, as
+/// in OpenTofu (help and version still exit 0).
+fn usage_error(e: clap::Error) -> ! {
+    if !e.use_stderr() {
+        e.exit()
+    }
+    let _ = e.print();
+    std::process::exit(1)
+}
+
+/// Terraform spells long flags with one dash (`-refresh=false`); clap wants two, and would read
+/// `-target=x` as `-t` with the value `arget=x`. A one-dash word naming any long flag of the
+/// CLI gets a second dash; any other one-dash word longer than one letter (`-chdir=x` after
+/// the command, `-foo`) is refused rather than read as short flags. Arguments after `--` are
+/// left as they are.
+fn tf_style_args(
+    command: &clap::Command,
+    args: Vec<std::ffi::OsString>,
+) -> std::result::Result<Vec<std::ffi::OsString>, String> {
+    fn long_names(c: &clap::Command, out: &mut std::collections::HashSet<String>) {
+        for a in c.get_arguments() {
+            out.extend(a.get_long().map(str::to_string));
+            out.extend(
+                a.get_all_aliases()
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_string),
+            );
+        }
+        for sub in c.get_subcommands() {
+            long_names(sub, out);
+        }
+    }
+    let mut known = std::collections::HashSet::new();
+    long_names(command, &mut known);
+    let mut after_dashes = false;
+    args.into_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            after_dashes |= a == "--";
+            let s = a.to_string_lossy();
+            let Some(name) = s.strip_prefix('-').filter(|r| !r.starts_with('-')) else {
+                return Ok(a);
+            };
+            let name = name.split('=').next().unwrap_or_default();
+            match () {
+                _ if i == 0 || after_dashes || name.chars().count() <= 1 => Ok(a),
+                // Terraform's `-json` (the streaming UI on plan, apply and destroy) and oxid's
+                // `--json` (`plan --json`: the plan document) differ.
+                _ if s == "-json" => Ok("--ui-json".into()),
+                _ if known.contains(name) => Ok(format!("-{s}").into()),
+                _ => Err(format!("flag provided but not defined: -{name}")),
+            }
+        })
+        .collect()
+}
+
+/// OpenTofu's `TF_CLI_ARGS` and `TF_CLI_ARGS_<command>` (`TF_CLI_ARGS_state_list`): shell
+/// words inserted right after the command's name, those of the command's own variable first,
+/// before the arguments given on the command line.
+fn with_env_args(
+    command: &clap::Command,
+    mut args: Vec<std::ffi::OsString>,
+) -> std::result::Result<Vec<std::ffi::OsString>, String> {
+    // The command: the first argument naming one, past the global options and their values.
+    let takes_value = |word: &str| {
+        command.get_arguments().any(|a| {
+            let named = match word.strip_prefix("--").or_else(|| word.strip_prefix('-')) {
+                Some(n) if n.chars().count() == 1 => a.get_short() == n.chars().next(),
+                Some(n) => a.get_long() == Some(n),
+                None => false,
+            };
+            named && a.get_action().takes_values() && !a.is_require_equals_set()
+        })
+    };
+    let mut i = 1;
+    let (mut at, sub) = loop {
+        let Some(word) = args.get(i).map(|a| a.to_string_lossy().into_owned()) else {
+            return Ok(args);
+        };
+        if let Some(sub) = command.find_subcommand(&word) {
+            break (i, sub);
+        }
+        i += if takes_value(&word) { 2 } else { 1 };
+    };
+    let mut name = args[at].to_string_lossy().replace('-', "_");
+    if let Some(nested) = args.get(at + 1).map(|a| a.to_string_lossy().into_owned()) {
+        if sub.find_subcommand(&nested).is_some() {
+            name = format!("{name}_{}", nested.replace('-', "_"));
+            at += 1;
+        }
+    }
+    for var in ["TF_CLI_ARGS".to_string(), format!("TF_CLI_ARGS_{name}")] {
+        let Ok(value) = std::env::var(&var) else {
+            continue;
+        };
+        let words =
+            shlex::split(&value).ok_or_else(|| format!("{var} is not valid shell words"))?;
+        args.splice(at + 1..at + 1, words.into_iter().map(Into::into));
+    }
+    Ok(args)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     quiet_broken_stdout();
 
-    // Terraform spells long flags with one dash (`-refresh=false`); clap wants two, and would
-    // read `-target=x` as `-t` with the value `arget=x`.
-    const TF_STYLE_FLAGS: &[&str] = &[
-        "auto-approve",
-        "destroy",
-        "detailed-exitcode",
-        "force",
-        "input",
-        "json",
-        "lock-timeout",
-        "out",
-        "parallelism",
-        "plugin-dir",
-        "raw",
-        "refresh",
-        "suppress-forget-errors",
-        "target",
-        "upgrade",
-        "var",
-        "var-file",
-    ];
-    // Arguments after `--` are values, left as they are.
-    let mut after_dashes = false;
-    let args = std::env::args_os().map(|a| {
-        after_dashes |= a == "--";
-        if after_dashes {
-            return a;
+    // As OpenTofu: a flag given again (`TF_CLI_ARGS` and the command line) takes the last
+    // value, and a boolean flag also takes `=true` or `=false` (`-destroy=${DESTROY}`).
+    fn tofu_flags(c: clap::Command) -> clap::Command {
+        let subs: Vec<String> = c.get_subcommands().map(|s| s.get_name().into()).collect();
+        let c = c
+            .args_override_self(true)
+            .mut_args(|a| match a.get_action() {
+                clap::ArgAction::SetTrue if a.get_long().is_some() => a
+                    .action(clap::ArgAction::Set)
+                    .value_parser(clap::value_parser!(bool))
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("true")
+                    .default_value("false")
+                    .hide_default_value(true)
+                    .hide_possible_values(true)
+                    .value_name("BOOL"),
+                _ => a,
+            });
+        (subs.iter()).fold(c, |c, s| c.mut_subcommand(s, tofu_flags))
+    }
+    let mut command = tofu_flags(<Cli as clap::CommandFactory>::command());
+    command.build();
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // As `tofu -version`: the `version` command, among the global flags before any command.
+    let flags = (args.iter().skip(1))
+        .take_while(|a| a.to_string_lossy().starts_with('-'))
+        .count();
+    if let Some(v) = (args[1..=flags].iter_mut()).find(|a| *a == "-version" || *a == "--version") {
+        *v = "version".into();
+    }
+    let args = with_env_args(&command, args)
+        .and_then(|args| tf_style_args(&command, args))
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
+            std::process::exit(1)
+        });
+    let matches = command
+        .try_get_matches_from(args)
+        .unwrap_or_else(|e| usage_error(e));
+    let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        .unwrap_or_else(|e| usage_error(e));
+    if let Some(dir) = &cli.chdir {
+        if let Err(e) = std::env::set_current_dir(dir) {
+            eprintln!("Error handling -chdir option: chdir {}: {e}", dir.display());
+            std::process::exit(1);
         }
-        let s = a.to_string_lossy();
-        // Terraform's `-json` (the streaming UI on plan, apply and destroy) and oxid's `--json`
-        // (`plan --json`: the plan document) differ.
-        if s == "-json" {
-            return "--ui-json".into();
-        }
-        let name = s.strip_prefix('-').filter(|r| !r.starts_with('-'));
-        match name.and_then(|n| n.split('=').next()) {
-            Some(n) if TF_STYLE_FLAGS.contains(&n) => format!("-{s}").into(),
-            _ => a,
-        }
-    });
-    let matches = <Cli as clap::CommandFactory>::command().get_matches_from(args);
-    let cli =
-        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    }
+    if cli.no_color {
+        colored::control::set_override(false);
+    }
+    // As OpenTofu: TF_INPUT set to false (Go's ParseBool spellings) turns input off, never on.
+    if std::env::var("TF_INPUT")
+        .is_ok_and(|v| matches!(v.as_str(), "0" | "f" | "F" | "false" | "FALSE" | "False"))
+    {
+        cli.input = false;
+    }
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
     config::module_install::set_working_dir(&cli.working_dir);
 
@@ -557,6 +749,7 @@ async fn main() -> Result<()> {
 
         let console_layer = tracing_subscriber::fmt::layer()
             .with_target(false)
+            .with_ansi(!cli.no_color)
             .with_writer(std::io::stderr);
 
         let file_filter = EnvFilter::new("info");
@@ -570,6 +763,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(console_filter)
             .with_target(false)
+            .with_ansi(!cli.no_color)
             .with_writer(std::io::stderr)
             .init();
     };
@@ -588,7 +782,9 @@ async fn main() -> Result<()> {
         Commands::Init {
             upgrade,
             ref plugin_dir,
-        } => cmd_init(&cli, upgrade, plugin_dir).await,
+            ref backend_config,
+            ..
+        } => cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await,
         Commands::Plan {
             ref target,
             json,
@@ -614,7 +810,8 @@ async fn main() -> Result<()> {
             ref target,
             auto_approve,
             json: _,
-        } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref()).await,
+            refresh,
+        } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref(), refresh).await,
         Commands::Destroy {
             ref target,
             auto_approve,
@@ -624,7 +821,18 @@ async fn main() -> Result<()> {
         } => cmd_destroy(&cli, target, auto_approve, refresh, suppress_forget_errors).await,
         Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
         Commands::State { ref command } => cmd_state(&cli, command).await,
-        Commands::Import { ref command } => cmd_import(&cli, command).await,
+        Commands::Import {
+            ref command,
+            ref address,
+            ref id,
+        } => match (command, address, id) {
+            (Some(command), _, _) => cmd_import(&cli, command).await,
+            (None, Some(address), Some(id)) => {
+                let (address, id) = (address.clone(), id.clone());
+                cmd_import(&cli, &ImportCommands::Resource { address, id }).await
+            }
+            _ => unreachable!("clap requires a subcommand or ADDRESS and ID"),
+        },
         Commands::Query {
             ref sql,
             ref format,
@@ -642,7 +850,7 @@ async fn main() -> Result<()> {
             json,
             raw,
         } => cmd_output(&cli, name.as_deref(), json, raw).await,
-        Commands::Validate => cmd_validate(&cli).await,
+        Commands::Validate { json } => cmd_validate(&cli, json),
         Commands::Version { json } => cmd_version(json),
         Commands::BlastRadius {
             ref resource,
@@ -809,7 +1017,7 @@ async fn selected_workspace(
         None if name == DEFAULT_WORKSPACE => bail!("No default workspace. Run 'oxid init' first."),
         None => match workspace_override()? {
             Some((var, _)) => bail!(
-                "The workspace '{name}' set by {var} does not exist. Unset or change {var}, or run `{var}={name} oxid workspace new {name}`."
+                "The workspace '{name}' set by {var} does not exist. Unset or change {var}, or run `{var}={name} oxid init` to create it."
             ),
             None => bail!(
                 "The selected workspace '{name}' does not exist. Run `oxid workspace select default` or `oxid workspace new {name}`."
@@ -989,11 +1197,15 @@ fn warn_dev_overrides(pm: &ProviderManager, init: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) -> Result<()> {
+async fn cmd_init(
+    cli: &Cli,
+    upgrade: bool,
+    plugin_dirs: &[std::path::PathBuf],
+    backend_config_given: bool,
+) -> Result<()> {
     tracing::info!(event = "command.init", config = %cli.config, "Initializing project");
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
-
     // Create working directory structure
     private_fs::create_dir(Path::new(working_dir))?;
     private_fs::create_dir(&Path::new(working_dir).join("providers"))?;
@@ -1008,6 +1220,49 @@ async fn cmd_init(cli: &Cli, upgrade: bool, plugin_dirs: &[std::path::PathBuf]) 
         None => {
             backend.create_workspace(DEFAULT_WORKSPACE).await?;
         }
+    }
+    // As `tofu init`: a workspace TF_WORKSPACE (or OXID_WORKSPACE) names is created.
+    if let Some((var, name)) = workspace_override()? {
+        if backend.get_workspace(&name).await?.is_none() {
+            // Only `default` imports Terraform state: a new workspace that has some would plan
+            // creating what exists.
+            let tf_state = configured_backend(config_path).ok().flatten().is_some()
+                || config_path.join("terraform.tfstate.d").join(&name).exists();
+            if tf_state {
+                bail!(
+                    "The workspace \"{name}\" set by {var} does not exist in oxid, and oxid does \
+                     not import Terraform state into a workspace other than default. If it has \
+                     Terraform state, run `{var}={name} oxid workspace new {name}`, then import \
+                     it: `tofu state pull > {name}.tfstate` and `{var}={name} oxid import \
+                     tfstate {name}.tfstate`. If it has none, `oxid workspace new {name}` alone."
+                );
+            }
+            backend.create_workspace(&name).await?;
+            eprintln!("  {} Created workspace \"{name}\" ({var})", "→".blue());
+        }
+    }
+
+    if backend_config_given {
+        // oxid reads a backend block alone: with -backend-config (one block, a key per
+        // environment) it would import, or share, the wrong environment's state.
+        if configured_backend(config_path).ok().flatten().is_some() {
+            bail!(
+                "-backend-config cannot be used with a backend block: oxid reads the block \
+                 alone, so it would read another environment's state, or none. Import each \
+                 environment's state into its own oxid workspace instead (this run created the \
+                 state database): `tofu state pull > env.tfstate`, `oxid workspace new <env>` \
+                 (not for default), then `TF_WORKSPACE=<env> oxid import tfstate env.tfstate`; \
+                 afterwards run `oxid init` without -backend-config."
+            );
+        }
+        let state = match std::env::var("OXID_DATABASE_URL") {
+            Ok(_) => "PostgreSQL (OXID_DATABASE_URL)".to_string(),
+            Err(_) => format!("{working_dir}/oxid.db"),
+        };
+        eprintln!(
+            "  {} -backend-config is ignored: oxid keeps state in {state}",
+            "→".blue()
+        );
     }
 
     // Modules first: they add provider requirements (design 0002, 4.7).
@@ -1523,6 +1778,8 @@ async fn cmd_plan(
             lock_sha256,
             destroy,
             targets: targets.to_vec(),
+            variables: variable_digests(&workspace)?,
+            var_options: var_options(),
             plan: &plan,
         };
         let body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
@@ -1616,6 +1873,12 @@ struct SavedPlan<P> {
     /// The `-target`s it was made with, to name the command that makes it again.
     #[serde(default)]
     targets: Vec<String>,
+    /// [`variable_digests`] at plan time, and the `-var`/`-var-file` options (no values): an
+    /// apply without the same values is told which.
+    #[serde(default)]
+    variables: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    var_options: Vec<String>,
     plan: P,
 }
 
@@ -1684,16 +1947,46 @@ fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Resul
         h.update((data.len() as u64).to_le_bytes());
         h.update(&data);
     }
-    // Each value in cty's JSON with its type, so a value of another type changes the digest.
-    let vars = executor::engine::build_variable_defaults(workspace)?
+    h.update(serde_json::to_vec(&variable_values(workspace)?)?);
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Each root variable's value in cty's JSON with its type, so a value of another type differs.
+fn variable_values(
+    workspace: &config::types::WorkspaceConfig,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    executor::engine::build_variable_defaults(workspace)?
         .into_iter()
         .map(|(k, v)| {
             let json = crate::cty::json::encode(&v.unmark_deep().0, &crate::cty::Type::Dynamic)?;
             Ok((k, json))
         })
-        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    h.update(serde_json::to_vec(&vars)?);
-    Ok(hex::encode(h.finalize()))
+        .collect()
+}
+
+/// SHA-256 of each root variable's value: a saved plan names the variables whose values differ
+/// at apply without holding the values.
+fn variable_digests(
+    workspace: &config::types::WorkspaceConfig,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(variable_values(workspace)?
+        .into_iter()
+        .map(|(k, json)| (k, sha256_hex(json.as_bytes())))
+        .collect())
+}
+
+/// The `-var` (name only) and `-var-file` options of this command, as words to show.
+fn var_options() -> Vec<String> {
+    crate::hcl::cli_vars()
+        .iter()
+        .map(|v| match v {
+            crate::hcl::CliVar::Var(s) => {
+                let name = s.split_once('=').map_or(s.as_str(), |(n, _)| n);
+                format!("-var {}", shell_word(&format!("{name}=…")))
+            }
+            crate::hcl::CliVar::File(f) => shell_word(&format!("-var-file={}", f.display())),
+        })
+        .collect()
 }
 
 /// The configuration digest and the lock file digest a saved plan is bound to.
@@ -1776,6 +2069,7 @@ fn saved_plan_for(
     // `digests` of the configuration loaded for this apply
     (config_sha256, lock_sha256): (String, Option<String>),
     ws: &state::models::Workspace,
+    workspace: &config::types::WorkspaceConfig,
 ) -> Result<(executor::engine::PlanSummary, Vec<String>)> {
     let saved = read_plan_file(path)?;
     let stale = |what: &str| {
@@ -1798,7 +2092,35 @@ fn saved_plan_for(
         bail!("{path} is a destroy plan: applying saved destroy plans is not supported yet. Run `oxid destroy`.");
     }
     if saved.config_sha256 != config_sha256 {
-        return Err(stale("the configuration or a variable value"));
+        let now = variable_digests(workspace)?;
+        let differ: Vec<&str> = (saved.variables.keys().chain(now.keys()))
+            .filter(|k| saved.variables.get(*k) != now.get(*k))
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if differ.is_empty() {
+            return Err(stale("the configuration"));
+        }
+        if saved.variables.is_empty() && !now.is_empty() {
+            // Saved by a build that did not record them.
+            return Err(stale("the configuration or a variable value"));
+        }
+        let made_with = match saved.var_options.is_empty() {
+            true => "no -var or -var-file options".to_string(),
+            false => saved.var_options.join(" "),
+        };
+        return Err(state::error::Refused::error(
+            "saved_plan_mismatch",
+            format!(
+                "Saved plan is stale: variable(s) {} have other values than when {path} was made. \
+                 The plan was made with {made_with}: apply it with the same -var and -var-file \
+                 options, and the same TF_VAR_* environment variables and .tfvars files. If the \
+                 configuration changed instead: {}",
+                differ.join(", "),
+                replan_advice(&saved.targets, Some(path), true)
+            ),
+        ));
     }
     if saved.lock_sha256 != lock_sha256 {
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
@@ -1838,6 +2160,7 @@ async fn cmd_apply(
     targets: &[String],
     auto_approve: bool,
     plan_file: Option<&str>,
+    refresh: bool,
 ) -> Result<()> {
     tracing::info!(
         event = "command.apply",
@@ -1882,13 +2205,13 @@ async fn cmd_apply(
 
     // Plan first, or the saved plan
     let (plan, targets) = match (plan_file, here) {
-        (Some(path), Some(here)) => match saved_plan_for(path, here, &ws) {
+        (Some(path), Some(here)) => match saved_plan_for(path, here, &ws, &workspace) {
             Ok(saved) => saved,
             Err(e) => return Err(record_refusal(&*backend, &ws.id, e).await),
         },
         _ => (
             engine
-                .plan(&workspace, &*backend, &ws.id, true, targets, false)
+                .plan(&workspace, &*backend, &ws.id, refresh, targets, false)
                 .await?,
             targets.to_vec(),
         ),
@@ -2946,6 +3269,8 @@ async fn cmd_destroy(
         output::json_ui::destroy_plan(&[], &[], &[]);
         output::json_ui::destroy_nothing();
         if targets.is_empty() {
+            let clear = backend.clear_outputs(&ws.id, "");
+            with_workspace_lock(cli, &*backend, &ws.id, clear).await?;
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
         } else {
             println!(
@@ -3127,6 +3452,10 @@ async fn cmd_destroy(
                 (status == "failed").then_some("apply_failed"),
             )
             .await?;
+        // As OpenTofu, a whole destroy leaves no root outputs in state.
+        if targets.is_empty() && status == "succeeded" {
+            backend.clear_outputs(&ws.id, "").await?;
+        }
         anyhow::Ok(summary)
     })
     .await;
@@ -3444,7 +3773,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     let ws = selected_workspace(cli, &*backend).await?;
 
     match command {
-        StateCommands::List { filter } => {
+        StateCommands::List { addresses, filter } => {
             let resource_filter = if let Some(f) = filter {
                 // "aws_vpc" (a type), or "type=aws_vpc,status=created"
                 let mut rf = ResourceFilter::default();
@@ -3467,7 +3796,16 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
 
             let resources = backend.list_resources(&ws.id, &resource_filter).await?;
             report_crashes(cli, &*backend, &ws.id).await?;
-            output::formatter::print_resource_list(&resources);
+            // One address per line, as `tofu state list`.
+            let within = |a: &str, prefix: &str| {
+                a.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+            };
+            for r in &resources {
+                if addresses.is_empty() || addresses.iter().any(|p| within(&r.address, p)) {
+                    println!("{}", r.address);
+                }
+            }
         }
 
         StateCommands::Show { address } => {
@@ -4201,6 +4539,10 @@ async fn cmd_query_schema(cli: &Cli, format: &str) -> Result<()> {
 }
 
 async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
+    if let WorkspaceCommands::Show = command {
+        println!("{}", selected_workspace_name(cli)?);
+        return Ok(());
+    }
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -4252,7 +4594,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             ));
         }
 
-        WorkspaceCommands::Select { name } => {
+        WorkspaceCommands::Select { name, or_create } => {
             check_workspace_name(name)?;
             if let Some((var, _)) = workspace_override()? {
                 bail!(
@@ -4261,15 +4603,23 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                      and then run this command again."
                 );
             }
-            backend
-                .get_workspace(name)
-                .await?
-                .context(format!("Workspace '{}' not found.", name))?;
+            let created = match backend.get_workspace(name).await? {
+                Some(_) => false,
+                None if *or_create => {
+                    backend.create_workspace(name).await?;
+                    true
+                }
+                None => bail!("Workspace '{name}' not found."),
+            };
             // Write selected workspace to a file
             let ws_file = format!("{}/.workspace", cli.working_dir);
             std::fs::write(&ws_file, name)?;
-            output::formatter::print_success(&format!("Switched to workspace '{}'.", name));
+            output::formatter::print_success(&match created {
+                true => format!("Created and switched to workspace \"{name}\"!"),
+                false => format!("Switched to workspace '{name}'."),
+            });
         }
+        WorkspaceCommands::Show => unreachable!("handled above"),
 
         WorkspaceCommands::Delete { name, force } => {
             if name == DEFAULT_WORKSPACE {
@@ -5935,11 +6285,78 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
     Ok(())
 }
 
-async fn cmd_validate(cli: &Cli) -> Result<()> {
+/// `validate`; with `json`, the result in the format of `tofu validate -json` (exit status 1
+/// when invalid).
+fn cmd_validate(cli: &Cli, json: bool) -> Result<()> {
+    if !json {
+        let errors = validate_config(cli, false)?;
+        if !errors.is_empty() {
+            dag::validation::print_validation_errors(&errors);
+            bail!("Validation failed.");
+        }
+        output::formatter::print_success("Configuration is valid.");
+        return Ok(());
+    }
+    // Structs: OpenTofu's key order.
+    #[derive(serde::Serialize)]
+    struct Diagnostic {
+        severity: &'static str,
+        summary: String,
+        detail: String,
+    }
+    #[derive(serde::Serialize)]
+    struct Validated {
+        format_version: &'static str,
+        valid: bool,
+        error_count: usize,
+        warning_count: usize,
+        diagnostics: Vec<Diagnostic>,
+    }
+    let error = |(summary, detail)| Diagnostic {
+        severity: "error",
+        summary,
+        detail,
+    };
+    let diagnostics: Vec<Diagnostic> = match validate_config(cli, true) {
+        Ok(errors) => (errors.iter())
+            .map(|e| {
+                error((
+                    "Missing resource instance key".to_string(),
+                    format!(
+                        "Because {} has \"count\" or \"for_each\" set, its attributes must be \
+                         accessed on specific instances (in {}).",
+                        e.ref_address, e.source
+                    ),
+                ))
+            })
+            .collect(),
+        // The cause as the summary, with where it was found (the contexts) in the detail.
+        Err(e) => vec![error((e.root_cause().to_string(), format!("{e:#}")))],
+    };
+    let valid = diagnostics.is_empty();
+    let doc = Validated {
+        format_version: "1.0",
+        valid,
+        error_count: diagnostics.len(),
+        warning_count: 0,
+        diagnostics,
+    };
+    println!("{}", serde_json::to_string_pretty(&doc)?);
+    if !valid {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// The checks of `validate`: the count/for_each reference errors found, or the first other
+/// error. `quiet`: no progress lines on stdout.
+fn validate_config(cli: &Cli, quiet: bool) -> Result<Vec<dag::validation::ValidationError>> {
     let config_path = Path::new(&cli.config);
     let mode = loader::detect_mode(config_path);
 
-    println!("  {} Config format: {:?}", "→".blue(), mode);
+    if !quiet {
+        println!("  {} Config format: {:?}", "→".blue(), mode);
+    }
 
     let workspace = loader::load_workspace(config_path)?;
     warn_dev_overrides(&provider_manager(&cli.working_dir), false)?;
@@ -5950,16 +6367,18 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
     let total = |n: fn(&config::types::WorkspaceConfig) -> usize| -> usize {
         tree.iter().map(|(_, ws)| n(ws)).sum()
     };
-    println!(
-        "  {} {} provider(s), {} resource(s), {} data source(s), {} module call(s), {} variable(s), {} output(s)",
-        "→".blue(),
-        total(|ws| ws.providers.len()),
-        total(|ws| ws.resources.len()),
-        total(|ws| ws.data_sources.len()),
-        total(|ws| ws.modules.len()),
-        workspace.variables.len(),
-        workspace.outputs.len(),
-    );
+    if !quiet {
+        println!(
+            "  {} {} provider(s), {} resource(s), {} data source(s), {} module call(s), {} variable(s), {} output(s)",
+            "→".blue(),
+            total(|ws| ws.providers.len()),
+            total(|ws| ws.resources.len()),
+            total(|ws| ws.data_sources.len()),
+            total(|ws| ws.modules.len()),
+            workspace.variables.len(),
+            workspace.outputs.len(),
+        );
+    }
 
     executor::eval::check_workspace_static(&workspace)?;
 
@@ -6008,12 +6427,5 @@ async fn cmd_validate(cli: &Cli) -> Result<()> {
     }
 
     // Validate count/for_each references
-    let validation_errors = dag::validation::validate_count_references(&workspace);
-    if !validation_errors.is_empty() {
-        dag::validation::print_validation_errors(&validation_errors);
-        bail!("Validation failed.");
-    }
-
-    output::formatter::print_success("Configuration is valid.");
-    Ok(())
+    Ok(dag::validation::validate_count_references(&workspace))
 }
