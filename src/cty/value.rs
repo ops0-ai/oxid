@@ -65,16 +65,24 @@ fn nfc(s: &str) -> String {
     }
 }
 
-/// Every element of type `elem`, or a null or unknown of dynamic type, as cty's `ListVal`
-/// allows.
+/// The element type: `elem`, or when that is dynamic, the first element's type that is not
+/// (cty's `ListVal`, `SetVal` and `MapVal` take it from the elements, so `concat` of a list
+/// and an empty `list(dynamic)` holds the list's objects). Every element must be of that type,
+/// or a null or unknown of dynamic type, as cty's `ListVal` allows.
 fn check_elements<'a>(
     kind: &str,
-    elem: &Type,
-    items: impl Iterator<Item = &'a Value>,
-) -> Result<()> {
+    elem: Type,
+    items: impl Iterator<Item = &'a Value> + Clone,
+) -> Result<Type> {
+    let elem = match elem {
+        Type::Dynamic => (items.clone().map(Value::ty))
+            .find(|t| *t != Type::Dynamic)
+            .unwrap_or(Type::Dynamic),
+        elem => elem,
+    };
     for v in items {
         let ty = v.ty();
-        if ty != *elem && ty != Type::Dynamic {
+        if ty != elem && ty != Type::Dynamic {
             bail!(
                 "a {kind} of {} cannot hold a {}",
                 elem.friendly_name(),
@@ -82,7 +90,7 @@ fn check_elements<'a>(
             );
         }
     }
-    Ok(())
+    Ok(elem)
 }
 
 /// `v` as an element of type `elem`: a null or unknown of dynamic type takes the element type,
@@ -113,7 +121,7 @@ impl Value {
     /// A list (cty's `ListVal`): every element of type `elem`. Element marks stay on the
     /// elements.
     pub fn list(elem: Type, items: Vec<Value>) -> Result<Value> {
-        check_elements("list", &elem, items.iter())?;
+        let elem = check_elements("list", elem, items.iter())?;
         let items = items.into_iter().map(|v| as_element(v, &elem));
         Ok(Value::List(elem.clone(), items.collect()))
     }
@@ -121,7 +129,7 @@ impl Value {
     /// A set (cty's `SetVal`): duplicates dropped, in cty's order, and the elements' marks moved
     /// to the set.
     pub fn set(elem: Type, items: Vec<Value>) -> Result<Value> {
-        check_elements("set", &elem, items.iter())?;
+        let elem = check_elements("set", elem, items.iter())?;
         let mut marks = Marks::NONE;
         let items = items
             .into_iter()
@@ -136,7 +144,7 @@ impl Value {
 
     /// A map (cty's `MapVal`): every element of type `elem`, keys in normal form C.
     pub fn map(elem: Type, items: BTreeMap<String, Value>) -> Result<Value> {
-        check_elements("map", &elem, items.values())?;
+        let elem = check_elements("map", elem, items.values())?;
         let items = items
             .into_iter()
             .map(|(k, v)| (k, as_element(v, &elem)))

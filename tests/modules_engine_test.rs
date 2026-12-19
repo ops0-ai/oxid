@@ -655,6 +655,62 @@ fn test_moved_conflicts_match_tofu() {
     );
 }
 
+/// `moved { from = x  to = x[0] }` when `count` is added (Azure verified modules): with a keyed
+/// `to` both ends are instances, so `from` is the instance without a key, which no longer
+/// exists. As in `tofu plan`: with `count = 0` the moved object is destroyed, with `count = 1`
+/// it only moves (and a move-only plan has no symbols legend); without `count` the instance
+/// is still declared.
+#[test]
+fn test_moved_into_an_instance_of_the_same_resource() {
+    let dir = project(&[("main.tf", "resource \"terraform_data\" \"x\" {}\n")]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let moved = "moved {\n  from = terraform_data.x\n  to   = terraform_data.x[0]\n}\n";
+    let with_count =
+        |n: u8| format!("resource \"terraform_data\" \"x\" {{\n  count = {n}\n}}\n{moved}");
+    write(dir.path(), &[("main.tf", &with_count(0))]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    for line in [
+        "# terraform_data.x[0] will be destroyed\n  # (because index [0] is out of range for count)\n  # (moved from terraform_data.x)",
+        "Plan: 0 to add, 0 to change, 1 to destroy.",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    let output = "output \"o\" { value = \"v\" }\n";
+    write(
+        dir.path(),
+        &[("main.tf", &format!("{}{output}", with_count(1)))],
+    );
+    let out = ok(oxid(dir.path(), &["plan"]));
+    for line in [
+        "# terraform_data.x has moved to terraform_data.x[0]",
+        "Plan: 0 to add, 0 to change, 0 to destroy.",
+        "You can apply this plan to save these new output values",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    assert!(!out.contains("Resource actions are indicated"), "{out}");
+    assert!(!out.contains("\n\n\nOxid will perform"), "{out}");
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert_eq!(addresses(dir.path()), ["terraform_data.x[0]"]);
+    no_changes(dir.path());
+    write(
+        dir.path(),
+        &[(
+            "main.tf",
+            &format!("resource \"terraform_data\" \"x\" {{}}\n{moved}"),
+        )],
+    );
+    let out = fails(oxid(dir.path(), &["plan"]));
+    assert!(
+        out.contains(
+            "Moved object still exists: This statement declares a move from terraform_data.x, \
+             but that resource instance is still declared. Change your configuration so that \
+             this instance will be declared as terraform_data.x[0] instead."
+        ),
+        "{out}"
+    );
+}
+
 /// A move to another resource type goes through the destination provider's
 /// MoveResourceState: the built-in provider takes hashicorp/null's `null_resource` into
 /// `terraform_data` (its `triggers` becoming `triggers_replace`, as OpenTofu 1.11.5 stores

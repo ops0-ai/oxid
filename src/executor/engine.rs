@@ -3643,7 +3643,7 @@ fn move_destination(
 }
 
 /// Whether the configuration still declares what `from` (of a statement declared in the
-/// module path `path`) names, whatever its instances: a resource endpoint without a key, a
+/// module path `path`) names, whatever its instances: a resource (both ends without a key), a
 /// module call (both ends without a key), or the instance without a key of a call without
 /// `count` or `for_each`. Instance endpoints are checked against the graph's instances.
 fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: &Endpoint) -> bool {
@@ -3662,11 +3662,17 @@ fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: 
         Some(ws)
     };
     match from {
-        Endpoint::Resource(f) if f.key.is_none() => at(&f.module_instance().0).is_some_and(|ws| {
-            ws.resources
-                .iter()
-                .any(|r| r.resource_type == f.type_ && r.name == f.name)
-        }),
+        // With a keyed `to` (`x` to `x[0]`) both ends are instances (addrs.UnifyMoveEndpoints):
+        // the instance without a key, which only the graph can show still exists.
+        Endpoint::Resource(f)
+            if f.key.is_none() && matches!(to, Endpoint::Resource(t) if t.key.is_none()) =>
+        {
+            at(&f.module_instance().0).is_some_and(|ws| {
+                ws.resources
+                    .iter()
+                    .any(|r| r.resource_type == f.type_ && r.name == f.name)
+            })
+        }
         Endpoint::Module(f) => {
             let Some(((name, key), caller)) = f.0.split_last() else {
                 return false;
@@ -3681,6 +3687,28 @@ fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: 
         }
         Endpoint::Resource(_) => false,
     }
+}
+
+/// OpenTofu's "Moved object still exists", naming what `from` is: an instance when either end
+/// has a key (addrs.UnifyMoveEndpoints), else the whole resource or module call.
+fn still_exists(st: &MoveStatement) -> anyhow::Error {
+    let keyed =
+        |m: &crate::config::address::ModuleInstance| m.0.last().is_some_and(|s| s.1.is_some());
+    let (noun, short) = match (&st.from, &st.to) {
+        (Endpoint::Resource(f), Endpoint::Resource(t)) if f.key.is_some() || t.key.is_some() => {
+            ("resource instance", "instance")
+        }
+        (Endpoint::Module(f), Endpoint::Module(t)) if keyed(f) || keyed(t) => {
+            ("module instance", "instance")
+        }
+        (Endpoint::Module(_), _) => ("module call", "call"),
+        (Endpoint::Resource(_), _) => ("resource", "resource"),
+    };
+    anyhow::anyhow!(
+        "Moved object still exists: This statement declares a move from {}, but that {noun} is still declared. Change your configuration so that this {short} will be declared as {} instead.",
+        st.from_text,
+        st.to_text
+    )
 }
 
 /// Every `moved` block of the tree, checked as OpenTofu checks them: both ends of one kind,
@@ -3769,11 +3797,7 @@ async fn explicit_moves(
     // graph has).
     for st in &statements {
         if still_declared(workspace, &st.path, &st.from, &st.to) {
-            anyhow::bail!(
-                "Moved object still exists: This statement declares a move from {}, but that resource is still declared. Change your configuration so that this resource will be declared as {} instead.",
-                st.from_text,
-                st.to_text
-            );
+            return Err(still_exists(st));
         }
         for n in graph.node_weights() {
             let Ok(a) = Address::parse(n.address()) else {
@@ -3783,11 +3807,7 @@ async fn explicit_moves(
                 continue;
             };
             if move_destination(&st.from, &st.to, &rel).is_some() {
-                anyhow::bail!(
-                    "Moved object still exists: This statement declares a move from {}, but that resource is still declared. Change your configuration so that this resource will be declared as {} instead.",
-                    st.from_text,
-                    st.to_text
-                );
+                return Err(still_exists(st));
             }
         }
     }

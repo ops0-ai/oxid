@@ -148,6 +148,21 @@ fn test_module_call_refusals_are_named() {
 }"#,
             "`providers` must be an object",
         ),
+        // As `tofu init`, however the repeat is spelled.
+        (
+            r#"module "m" {
+  source    = "./m"
+  providers = { aws = aws.a, aws = aws.b }
+}"#,
+            "Duplicate provider address: A provider configuration was already passed to aws.",
+        ),
+        (
+            r#"module "m" {
+  source    = "./m"
+  providers = { aws.x = aws.a, aws.x = aws.b }
+}"#,
+            "already passed to aws.x.",
+        ),
         (
             "module \"m\" { source = \"./a\" }\nmodule \"m\" { source = \"./b\" }",
             "Duplicate module call",

@@ -15,10 +15,8 @@ pub fn parse_hcl(content: &str, file_path: &Path) -> Result<WorkspaceConfig> {
 /// Parse HCL source into a body, with the 1-based line of each top-level structure.
 pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Vec<usize>)> {
     use hcl::edit::Span;
-    let body: hcl::edit::structure::Body = content
-        .parse()
-        .map_err(anyhow::Error::from)
-        .and_then(|b| exact_literals(b, |v, b| v.visit_body(b)))
+    let (body, content) = parse_repeated_keys::<hcl::edit::structure::Body>(content)
+        .and_then(|(b, c)| Ok((exact_literals(b, |v, b| v.visit_body(b))?, c)))
         .with_context(|| format!("Failed to parse HCL in: {}", file_path.display()))?;
     let lines = body
         .iter()
@@ -838,10 +836,23 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
                         for (k, v) in obj {
                             let k = match k {
                                 hcl::expr::ObjectKey::Identifier(id) => id.to_string(),
-                                hcl::expr::ObjectKey::Expression(e) => expr_to_string(e),
+                                // A repeated key arrives respelled (`parse_repeated_keys`).
+                                hcl::expr::ObjectKey::Expression(e) => {
+                                    let mut e = e;
+                                    while let hcl::Expression::Parenthesis(inner) = e {
+                                        e = inner.as_ref();
+                                    }
+                                    expr_to_string(e)
+                                }
                                 _ => bail!("module \"{name}\": unsupported `providers` key"),
                             };
-                            providers.insert(k, expr_to_string(v));
+                            if providers.insert(k.clone(), expr_to_string(v)).is_some() {
+                                bail!(
+                                    "module \"{name}\": Duplicate provider address: A provider \
+                                     configuration was already passed to {k}. Each child \
+                                     provider configuration can be assigned only once."
+                                );
+                            }
                         }
                     }
                     // Reserved, as blocks; tf.json gives blocks as attributes.
@@ -1021,10 +1032,8 @@ enum Quoted {
 }
 
 fn parse_template_in(raw: &str, quoted: Quoted) -> Result<Expression> {
-    let template: hcl::Template = raw
-        .parse()
-        .map_err(anyhow::Error::from)
-        .and_then(|t| exact_literals(t, |v, t| v.visit_template(t)))
+    let template: hcl::Template = parse_repeated_keys(raw)
+        .and_then(|(t, _)| exact_literals(t, |v, t| v.visit_template(t)))
         .map(hcl::edit::template::Template::into)
         .with_context(|| format!("invalid template string \"{}\"", raw))?;
     let parts = template_parts(&template, false, false, quoted, 0)?;
@@ -1275,8 +1284,70 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
 
 /// Parse HCL source into a body (`hcl::from_str`, with [`exact_literals`]).
 pub(crate) fn parse_body(content: &str) -> Result<hcl::Body> {
-    let body: hcl::edit::structure::Body = content.parse()?;
+    let (body, _) = parse_repeated_keys::<hcl::edit::structure::Body>(content)?;
     Ok(exact_literals(body, |v, b| v.visit_body(b))?.into())
+}
+
+/// Parses `src` (and returns the text parsed) where an object constructor repeats a key
+/// (`{ a = 1, a = 2 }`): hcl-edit refuses that, while hclsyntax evaluates every item in order
+/// and keeps the last value. Each repeat is respelled as the same key in a form hcl-edit has
+/// not seen in that object (`a` as `"a"`, any other key in parentheses), so both items stay.
+/// shortcut: a later syntax error in the same text quotes the respelled line (lines are
+/// unchanged, columns may shift); map positions back if that ever confuses anyone.
+fn parse_repeated_keys<T>(src: &str) -> Result<(T, String)>
+where
+    T: std::str::FromStr<Err = hcl::edit::parser::Error>,
+{
+    let mut src = src.to_string();
+    loop {
+        let e = match src.parse::<T>() {
+            Ok(t) => return Ok((t, src)),
+            Err(e) => e,
+        };
+        let at = e.location().offset();
+        let respelled = (e.message().contains("redefined object key"))
+            .then(|| respell_key(&src[at..]))
+            .flatten();
+        let Some((len, key)) = respelled else {
+            return Err(e.into());
+        };
+        src.replace_range(at..at + len, &key);
+    }
+}
+
+/// The object key at the start of `rest` (the shortest text before a lone `=` or `:` that is
+/// a key, with any comments after it) and its respelling: an identifier quoted, anything else
+/// parenthesized.
+fn respell_key(rest: &str) -> Option<(usize, String)> {
+    use hcl::edit::expr::{Expression, ObjectKey};
+    let b = rest.as_bytes();
+    (0..b.len())
+        .filter(|&i| match b[i] {
+            // Not `::` (a provider function's namespace).
+            b':' => b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':'),
+            b'=' => {
+                !matches!(b.get(i + 1), Some(b'=' | b'>'))
+                    && !matches!(
+                        i.checked_sub(1).map(|j| b[j]),
+                        Some(b'=' | b'!' | b'<' | b'>')
+                    )
+            }
+            _ => false,
+        })
+        .find_map(|i| {
+            let key = &rest[..i];
+            let Expression::Object(o) =
+                hcl::edit::parser::parse_expr(&format!("{{{key}=0}}")).ok()?
+            else {
+                return None;
+            };
+            let respelled = match o.iter().next()?.0 {
+                ObjectKey::Ident(id) => format!("\"{}\"{}", id.as_str(), &key[id.as_str().len()..]),
+                // A line comment's newline stays inside the parentheses.
+                ObjectKey::Expression(_) => format!("({key})"),
+            };
+            Some((i, respelled))
+        })
 }
 
 /// Refuses a whole number literal an f64 does not hold exactly. hcl-edit reads one past `u64`
