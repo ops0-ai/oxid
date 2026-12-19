@@ -1369,7 +1369,7 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
   | iam 6.12.0 `//modules/iam-role` (instance profile, policies) | match | match | match | match |
   | s3-bucket 5.18.0 (versioning, SSE, lifecycle, TLS and transport policies) | match | match | match | match |
   | terraform-google-modules/network 18.4.0 (subnets, secondary ranges, route, firewall) | match | match | match | match |
-  | eks 21.30.2 (one managed node group) | match | match | oxid refuses (below) | — |
+  | eks 21.30.2 (one managed node group) | match | match | oxid refuses (below; plans in 0.7.2) | — |
 
   Azure (avm-res-network-virtualnetwork) was not compared: it needs real Azure or azapi
   offline settings, which T9 checked for azapi alone.
@@ -1451,7 +1451,9 @@ of OpenTofu 1.11.5 on the configurations below; nothing was applied to a cloud):
     OpenTofu expands after `time_sleep` is planned. The same holds at the root
     (`count = null_resource.a.triggers["v"] == null ? 1 : 0`). Planning such expansions after
     their resources is a graph change (T5's expansion waits only for data sources); eks is the
-    design's stretch goal.
+    design's stretch goal. **0.7.2** plans it (design 0005): expansions wait for the planned
+    values of managed resources too; eks's plan then differs from OpenTofu's only in how two
+    data sources read at apply are shown (0005, "Comparison").
 - **Gates** (after both cold reviews): `cargo fmt`, `cargo clippy --all-targets --all-features
   -D warnings`, `cargo test --all-features` with `OXID_TEST_PG_URL`: 751 passed, 0 failed, 26
   ignored (one test failed once on a provider download reset by the network and passed when

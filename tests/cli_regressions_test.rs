@@ -2598,6 +2598,72 @@ data "local_file" "e" {{
     );
 }
 
+/// A pending change defers a data source's read only through `depends_on` and the managed
+/// resources its own arguments name, as OpenTofu's `forcePlanReadData` decides it: one that
+/// reaches the resource through a local or a module variable is read at plan (checked with
+/// `tofu plan`: `direct` deferred, the others read).
+#[test]
+fn data_sources_reaching_pending_changes_through_locals_are_read_during_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("m")).unwrap();
+    std::fs::write(dir.path().join("x.txt"), "hi").unwrap();
+    std::fs::write(
+        dir.path().join("m/main.tf"),
+        r#"variable "v" {}
+data "local_file" "via_var" {
+  filename = "${path.root}/${var.v}.txt"
+}
+resource "terraform_data" "own" {
+  input = var.v
+}
+data "local_file" "direct" {
+  filename = "${path.root}/${terraform_data.own.input}.txt"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            r#"{NULL_RANDOM_LOCAL}
+resource "terraform_data" "t" {{
+  input = "x"
+}}
+locals {{
+  v = terraform_data.t.input
+}}
+data "local_file" "via_local" {{
+  filename = "${{path.module}}/${{local.v}}.txt"
+}}
+data "local_file" "direct" {{
+  filename = "${{path.module}}/${{terraform_data.t.input}}.txt"
+}}
+module "m" {{
+  source = "./m"
+  v      = terraform_data.t.input
+}}
+"#
+        ),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(
+        plan.contains("data.local_file.via_local: Read complete"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("module.m.data.local_file.via_var: Read complete"),
+        "{plan}"
+    );
+    for direct in ["data.local_file.direct", "module.m.data.local_file.direct"] {
+        assert!(
+            plan.contains(&format!("{direct} will be read during apply")),
+            "{plan}"
+        );
+    }
+}
+
 /// A targeted apply skips outputs that depend on something untargeted, as the plan does
 /// and as OpenTofu does, instead of failing on them.
 #[test]

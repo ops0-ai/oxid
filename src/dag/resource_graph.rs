@@ -92,26 +92,29 @@ pub enum DependencyEdge {
 /// A resource-level dependency graph.
 pub type ResourceGraph = DiGraph<DagNode, DependencyEdge>;
 
-/// What a `count` or `for_each` that waits for data sources expands to (design 0002, 4.3).
+/// What a `count` or `for_each` that waits for data sources or managed resources expands to
+/// (design 0002, 4.3; design 0005).
 #[derive(Debug, Clone, Copy)]
 pub enum Expansion<'a> {
-    /// Plan and apply: the data source values known so far, by instance address (typed and
-    /// marked, as `resource_states` holds them; every instance of a data source or none). An
-    /// expansion that reads a data source not among them is returned in
-    /// [`BuiltGraph::pending`].
+    /// Plan and apply: the data source values read and managed resource values planned so
+    /// far, by instance address (typed and marked, as `resource_states` holds them; every
+    /// instance of a resource or none). An expansion that reads a resource not among them is
+    /// returned in [`BuiltGraph::pending`].
     Data(&'a HashMap<String, Value>),
     /// Every other caller: such an expansion takes the instances the stored rows (their
     /// addresses) hold under its address.
     State(&'a [String]),
 }
 
-/// A `count` or `for_each` not known yet because it reads data sources not read yet.
+/// A `count` or `for_each` not known yet because it reads data sources not read yet or
+/// managed resources not planned yet.
 #[derive(Debug, Clone)]
 pub struct PendingExpansion {
     /// The resource, data source or module call: `data.x.y`, `module.a[0].aws_x.y`,
     /// `module.a[0].module.b`.
     pub address: String,
-    /// What it waits for: the data source instances it reads (`data.x.y[0]`), and the
+    /// What it waits for: the data source and managed resource instances it reads
+    /// (`data.x.y[0]`, `time_sleep.s`), and the
     /// addresses of expansions it reads that are pending too.
     pub waits_for: Vec<String>,
     /// The error to report when it is still unknown once they are read.
@@ -123,7 +126,7 @@ pub struct BuiltGraph {
     pub graph: ResourceGraph,
     /// Node by address.
     pub nodes: HashMap<String, NodeIndex>,
-    /// Expansions still waiting for data sources (only with [`Expansion::Data`]). Nothing is
+    /// Expansions still waiting for resources (only with [`Expansion::Data`]). Nothing is
     /// expanded below a pending module call, so the graph is incomplete: read the data
     /// sources and build again, and never plan from it (its rows would look like orphans).
     pub pending: Vec<PendingExpansion>,
@@ -525,7 +528,7 @@ impl<'w> Builder<'w> {
         });
     }
 
-    /// Settle the expansions not known: one that reads no data source not read yet fails;
+    /// Settle the expansions not known: one that reads no resource without a value yet fails;
     /// with [`Expansion::State`] the others expand to the instances state holds; with
     /// [`Expansion::Data`] they are returned.
     fn settle(&mut self) -> Result<Vec<PendingExpansion>> {
@@ -548,7 +551,12 @@ impl<'w> Builder<'w> {
             let mut waits_for: Vec<String> = found
                 .nodes
                 .iter()
-                .filter(|&&i| matches!(self.graph[i], DagNode::DataSource { .. }))
+                .filter(|&&i| {
+                    matches!(
+                        self.graph[i],
+                        DagNode::Resource { .. } | DagNode::DataSource { .. }
+                    )
+                })
                 .map(|&i| self.graph[i].address().to_string())
                 .filter(|a| match self.expansion {
                     Expansion::Data(known) => !known.contains_key(a),
@@ -588,8 +596,8 @@ impl<'w> Builder<'w> {
         Ok(pending)
     }
 
-    /// With [`Expansion::Data`], the values of a `count` / `for_each` data source must be
-    /// those of every instance it expanded to, or none: a whole data source is read from the
+    /// With [`Expansion::Data`], the values of a `count` / `for_each` resource or data source
+    /// must be those of every instance it expanded to, or none: a whole one is read from the
     /// instances the values hold, so a partial or stale set would expand what reads it to the
     /// wrong instances (and plan the others' deletion).
     fn check_data_values(&self) -> Result<()> {
@@ -611,7 +619,7 @@ impl<'w> Builder<'w> {
                 .collect();
             if addresses != expanded {
                 bail!(
-                    "{base}: data source values were given for some of its instances only, or \
+                    "{base}: values were given for some of its instances only, or \
                      for instances it does not have; give every instance's value or none"
                 );
             }
@@ -1151,9 +1159,7 @@ fn instance_keys(
             .map_err(masked)?;
         let (val, _) = val.unmark_deep();
         if !val.is_wholly_known() {
-            return Ok(Err(format!(
-                "{addr}: `count` depends on values that are not known until apply"
-            )));
+            return Ok(Err(unknown_expansion(addr, "count", &val)));
         }
         let n = count_value(addr, &val)?;
         return Ok(Ok((0..n).map(|i| Some(ResourceIndex::Count(i))).collect()));
@@ -1167,9 +1173,7 @@ fn instance_keys(
             refuse_sensitive_for_each(addr, &val)?;
         }
         if !for_each_keys_known(&val) {
-            return Ok(Err(format!(
-                "{addr}: `for_each` depends on values that are not known until apply"
-            )));
+            return Ok(Err(unknown_expansion(addr, "for_each", &val)));
         }
         let keys = for_each_value(addr, val)?;
         return Ok(Ok(keys
@@ -1178,6 +1182,23 @@ fn instance_keys(
             .collect()));
     }
     Ok(Ok(vec![None]))
+}
+
+/// OpenTofu's refusal of a resource's `count` or `for_each` (`kind`) whose value `val` is not
+/// known at plan.
+fn unknown_expansion(addr: &str, kind: &str, val: &Value) -> String {
+    let what = match (kind, val.unmarked()) {
+        ("for_each", Value::Set(..)) => "set includes values derived from",
+        _ => "value depends on",
+    };
+    let then = match kind {
+        "count" => "predict how many instances will be created",
+        _ => "determine the full set of keys that will identify the instances of this resource",
+    };
+    format!(
+        "{addr}: Invalid {kind} argument: the \"{kind}\" {what} resource attributes that cannot \
+         be determined until apply, so oxid cannot {then}"
+    )
 }
 
 /// Whether the keys of a `for_each` value are known: a map or object is (its values need not
@@ -1456,10 +1477,7 @@ pub fn evaluate_for_each(
         refuse_sensitive_for_each(&addr, &val)?;
     }
     if !for_each_keys_known(&val) {
-        bail!(
-            "{}: `for_each` depends on values that are not known until apply",
-            addr
-        );
+        bail!("{}", unknown_expansion(&addr, "for_each", &val));
     }
     for_each_value(&addr, val).map(Some)
 }
@@ -1529,6 +1547,30 @@ fn resolve_through_locals(refs: Vec<String>, locals: &HashMap<String, Expression
         }
     }
     out
+}
+
+/// The managed resources (`type.name`, relative to its module) the configuration of `r` names
+/// itself, not through variables, locals or module outputs (OpenTofu's `dataDependsOn`: a
+/// pending change to one of them makes a data source read at apply).
+pub fn direct_managed_references(r: &ResourceConfig) -> HashSet<String> {
+    let lc = &r.lifecycle;
+    let conditions = (lc.preconditions.iter().chain(&lc.postconditions))
+        .flat_map(|c| [&c.condition, &c.error_message]);
+    let mut refs = extract_references_from_attributes(&r.attributes);
+    for expr in (r.count.iter().chain(&r.for_each)).chain(conditions) {
+        refs.extend(extract_references_from_expression(expr));
+    }
+    refs.into_iter()
+        .filter(|r| {
+            !["var.", "local.", "data.", MODULE_REF]
+                .iter()
+                .any(|p| r.starts_with(p))
+        })
+        .map(|r| match r.split_once('[') {
+            Some((base, _)) => base.to_string(),
+            None => r,
+        })
+        .collect()
 }
 
 /// Extract resource references from a map of attributes.

@@ -234,6 +234,10 @@ pub struct PlanSummary {
     /// SHA-256: apply refuses the plan if one changed since.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub files_read: std::collections::BTreeMap<String, String>,
+    /// The planned changes of the managed resources a `count` / `for_each` was expanded from
+    /// (design 0005): apply expands from them, also when `-target` left them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expansion_values: Vec<PlannedChange>,
 }
 
 impl PlanSummary {
@@ -485,7 +489,7 @@ impl ResourceEngine {
         let resource_states = Arc::new(DashMap::new());
         // A sensitive `for_each` is refused (from its value) before it is expanded, so its
         // keys never show.
-        let (built, pre_read) = self
+        let (built, mut pre_read, mut expansion_values) = self
             .expanded_graph(
                 workspace,
                 &provider_map,
@@ -546,6 +550,17 @@ impl ResourceEngine {
         }
         if !destroy && !targets.is_empty() {
             refuse_untargeted_moves(&moves, targets)?;
+        }
+        // A resource planned to expand from the row at its own address is planned again
+        // from the row a move brings it (design 0005); checked against the first plan below.
+        let mut replanned = HashMap::new();
+        for to in moves.keys() {
+            if pre_read
+                .get(to)
+                .is_some_and(|c| c.action != ResourceAction::Read)
+            {
+                replanned.extend(pre_read.remove_entry(to));
+            }
         }
         // A destroy plan refreshes what destroy removes, as destroy does: objects gone outside
         // oxid drop out, the rest are planned from their current state.
@@ -654,7 +669,18 @@ impl ResourceEngine {
         // targets (the walk did not visit it): apply expands the graph from it.
         for (address, change) in &planner.pre_read {
             if let Some(&idx) = node_map.get(address) {
-                planned.entry(idx).or_insert_with(|| change.clone());
+                if change.action == ResourceAction::Read {
+                    planned.entry(idx).or_insert_with(|| change.clone());
+                }
+            }
+        }
+        // Apply expands from what is planned for a resource planned again (checked below).
+        for c in expansion_values.iter_mut() {
+            if let Some(now) = (replanned.get(&c.address))
+                .and(node_map.get(&c.address))
+                .and_then(|i| planned.get(i))
+            {
+                *c = now.clone();
             }
         }
         let mut changes = Vec::new();
@@ -1010,7 +1036,7 @@ impl ResourceEngine {
             "Plan complete"
         );
 
-        Ok(PlanSummary {
+        let summary = PlanSummary {
             changes,
             outputs,
             creates,
@@ -1028,7 +1054,36 @@ impl ResourceEngine {
                 .as_ref()
                 .map(|r| lock(r).clone())
                 .unwrap_or_default(),
-        })
+            expansion_values,
+        };
+        // A resource planned again from the row a move brought it must expand as before,
+        // or apply (which expands from that plan) would not expand what this plan holds.
+        if !replanned.is_empty() {
+            let again = plan_graph(
+                workspace,
+                &provider_map,
+                &var_defaults,
+                &summary,
+                &root_scope(),
+            )?;
+            if again.nodes.len() != node_map.len()
+                || again.nodes.keys().any(|a| !node_map.contains_key(a))
+            {
+                let mut moved: Vec<&String> = replanned.keys().collect();
+                moved.sort();
+                anyhow::bail!(
+                    "a `count` or `for_each` expands otherwise once {} is planned from the \
+                     object a `moved` block brings it; move it first (`oxid state mv`), then \
+                     plan again",
+                    moved
+                        .iter()
+                        .map(|a| a.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        Ok(summary)
     }
 
     /// Plan the nodes of `graph` through the DAG walker (`parallelism` at a time; under
@@ -1087,13 +1142,14 @@ impl ResourceEngine {
         Ok(order)
     }
 
-    /// The graph of `workspace` to plan (design 0002, 4.3). For a destroy, a `count` or
-    /// `for_each` waiting for data sources takes the instances the stored `rows` hold.
-    /// Otherwise the data sources such expansions wait for are read first (with what they
-    /// read, which must be data sources too) and the graph is built again, until none waits;
-    /// one still waiting fails with its error. Never a graph with expansions waiting: its
-    /// rows below a call not expanded would look like orphans. Returns the graph and the
-    /// reads as planned changes (their values are in `states`).
+    /// The graph of `workspace` to plan (design 0002, 4.3; design 0005). For a destroy, a
+    /// `count` or `for_each` waiting for resources takes the instances the stored `rows` hold.
+    /// Otherwise the data sources and managed resources such expansions wait for are read and
+    /// planned first (with what they read) and the graph is built again from their values,
+    /// until none waits; one still waiting fails with its error. Never a graph with
+    /// expansions waiting: its rows below a call not expanded would look like orphans.
+    /// Returns the graph, every read and plan made as planned changes (their values are in
+    /// `states`), and the managed resources' changes the expansions read.
     #[allow(clippy::too_many_arguments)]
     async fn expanded_graph(
         &self,
@@ -1106,7 +1162,11 @@ impl ResourceEngine {
         root_scope: &dyn Fn() -> EvalScope,
         refresh: bool,
         destroy: bool,
-    ) -> Result<(resource_graph::BuiltGraph, HashMap<String, PlannedChange>)> {
+    ) -> Result<(
+        resource_graph::BuiltGraph,
+        HashMap<String, PlannedChange>,
+        Vec<PlannedChange>,
+    )> {
         use resource_graph::Expansion;
         if destroy {
             let addresses: Vec<String> = rows.iter().map(|r| r.address.clone()).collect();
@@ -1117,10 +1177,11 @@ impl ResourceEngine {
                 Expansion::State(&addresses),
                 true,
             )?;
-            return Ok((built, HashMap::new()));
+            return Ok((built, HashMap::new(), Vec::new()));
         }
         let mut values: HashMap<String, Value> = HashMap::new();
         let mut read: HashMap<String, PlannedChange> = HashMap::new();
+        let mut used = Vec::new();
         let env = root_scope().fn_env;
         loop {
             let built = resource_graph::build_graph_in(
@@ -1132,11 +1193,11 @@ impl ResourceEngine {
                 env.clone(),
             )?;
             let Some(first) = built.pending.first() else {
-                return Ok((built, read));
+                return Ok((built, read, used));
             };
             let error = first.error.clone();
             let graph = &built.graph;
-            // Every instance of each data source waited for, and what it reads.
+            // Every instance of each resource waited for, and what it reads.
             let waited: HashSet<&str> = (built.pending.iter())
                 .flat_map(|p| &p.waits_for)
                 .filter_map(|a| built.nodes.get(a))
@@ -1144,20 +1205,13 @@ impl ResourceEngine {
                 .collect();
             let mut wanted = HashSet::new();
             for i in graph.node_indices() {
-                if matches!(graph[i], DagNode::DataSource { .. })
+                if !matches!(graph[i], DagNode::Output { .. })
                     && waited.contains(graph[i].base_address())
                 {
                     collect_reachable(graph, i, petgraph::Direction::Incoming, &mut wanted);
                 }
             }
-            // Only data sources: one reading a managed resource would be read at apply
-            // (OpenTofu reads it at plan when that resource has no change pending; oxid
-            // does not), so the expansion stays unknown.
-            if wanted.is_empty()
-                || wanted
-                    .iter()
-                    .any(|&i| !matches!(graph[i], DagNode::DataSource { .. }))
-            {
+            if wanted.is_empty() {
                 anyhow::bail!("{error}");
             }
             let planner = Arc::new(NodePlanner {
@@ -1170,7 +1224,6 @@ impl ResourceEngine {
                 resource_states: Arc::clone(states),
                 pre_read: read.clone(),
                 prior_states: (rows.iter())
-                    .filter(|r| r.resource_mode == "data")
                     .filter_map(|r| Some((r.address.clone(), stored.get(&r.address)?.clone())))
                     .collect(),
                 refresh,
@@ -1185,18 +1238,30 @@ impl ResourceEngine {
             });
             self.walk_planner(graph, &planner).await?;
             let mut progressed = false;
-            for (_, c) in std::mem::take(&mut *lock(&planner.changes)) {
-                if c.planned_state.is_none() || read.contains_key(&c.address) {
+            for (idx, c) in std::mem::take(&mut *lock(&planner.changes)) {
+                if c.planned_state.is_none() {
                     continue;
                 }
-                if let Some(v) = states.get(&c.address) {
+                let Some(v) = states.get(&c.address) else {
+                    continue;
+                };
+                // A managed resource's planned value goes in only once an expansion reads
+                // it: the graph takes a resource's values whole, and one only read on the
+                // way may be planned in part (an instance named by its key).
+                let data = matches!(graph[idx], DagNode::DataSource { .. });
+                if (data || waited.contains(graph[idx].base_address()))
+                    && !values.contains_key(&c.address)
+                {
                     values.insert(c.address.clone(), v.clone());
-                    read.insert(c.address.clone(), c);
+                    if !data {
+                        used.push(c.clone());
+                    }
                     progressed = true;
                 }
+                read.entry(c.address.clone()).or_insert(c);
             }
-            // Every instance of a data source or none (one read only at apply): the graph
-            // takes a data source's values whole.
+            // Every instance of a resource or none (a data source read only at apply): the
+            // graph takes a resource's values whole.
             let complete = wanted
                 .iter()
                 .filter(|&&i| waited.contains(graph[i].base_address()))
@@ -3174,14 +3239,36 @@ fn json_at<'v>(v: &'v serde_json::Value, path: &[String]) -> Option<&'v serde_js
     Some(at)
 }
 
-/// What each data source of `graph` depends on (explicitly or by reference).
+/// What each data source of `graph` depends on in a way that makes a pending change defer its
+/// read to apply, as OpenTofu's `forcePlanReadData` decides it: `depends_on` (its own and its
+/// module calls'), the managed resources its configuration names itself (not those it reaches
+/// through variables, locals or module outputs), and data sources.
 fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Vec<NodeIndex>> {
+    use petgraph::visit::EdgeRef;
     graph
         .node_indices()
-        .filter(|&i| matches!(graph[i], DagNode::DataSource { .. }))
-        .map(|i| {
-            let deps = graph.neighbors_directed(i, petgraph::Direction::Incoming);
-            (i, deps.collect())
+        .filter_map(|i| {
+            let DagNode::DataSource { config, module, .. } = &graph[i] else {
+                return None;
+            };
+            let named: HashSet<String> = resource_graph::direct_managed_references(config)
+                .into_iter()
+                .map(|r| match module.as_str() {
+                    "" => r,
+                    m => format!("{m}.{r}"),
+                })
+                .collect();
+            let deps = graph
+                .edges_directed(i, petgraph::Direction::Incoming)
+                .filter(|e| match &graph[e.source()] {
+                    DagNode::Resource { base_address, .. } => {
+                        matches!(e.weight(), resource_graph::DependencyEdge::Explicit)
+                            || named.contains(base_address)
+                    }
+                    _ => true,
+                })
+                .map(|e| e.source());
+            Some((i, deps.collect()))
         })
         .collect()
 }
@@ -4181,8 +4268,8 @@ struct NodePlanner {
     scopes: Arc<NodeScopes>,
     /// Prior states, then planned states as nodes finish (read by dependents).
     resource_states: Arc<DashMap<String, Value>>,
-    /// Data sources read already to expand a `count` / `for_each` (their values are in
-    /// `resource_states`): planned as read then.
+    /// Data sources read and managed resources planned already to expand a `count` /
+    /// `for_each` (their values are in `resource_states`): planned as then.
     pre_read: HashMap<String, PlannedChange>,
     /// Stored states, as loaded at the start of the plan.
     prior_states: HashMap<String, StoredInstance>,
@@ -4203,12 +4290,15 @@ struct NodePlanner {
 
 impl NodePlanner {
     async fn run(&self, idx: NodeIndex, node: DagNode) -> Result<Option<serde_json::Value>> {
-        if let Some(change) = self.pre_read.get(node.address()) {
-            lock(&self.changes).insert(idx, change.clone());
-            return Ok(None);
-        }
         let skip = self.targets.as_ref().is_some_and(|t| !t.contains(&idx))
             || self.forgotten.contains(node.address());
+        if let Some(change) = self.pre_read.get(node.address()) {
+            // A managed resource planned to expand is left out like any node not targeted.
+            if !skip || change.action == ResourceAction::Read {
+                lock(&self.changes).insert(idx, change.clone());
+            }
+            return Ok(None);
+        }
         // Every node still plans after a failure (plan is read-only), so the error reported
         // first in dependency order does not depend on timing.
         if skip {
@@ -7202,9 +7292,10 @@ fn refuse_other_instances(
     Ok(())
 }
 
-/// The graph `plan` was made from (design 0002, 4.3): a `count` or `for_each` that waited for
-/// data sources expands from the values the plan read, so apply expands the instances plan
-/// expanded. `scope` types the values.
+/// The graph `plan` was made from (design 0002, 4.3; design 0005): a `count` or `for_each`
+/// that waited for resources expands from the data the plan read and the managed resources'
+/// values it expanded from, so apply expands the instances plan expanded. `scope` types the
+/// values.
 pub fn plan_graph(
     workspace: &WorkspaceConfig,
     provider_map: &HashMap<String, String>,
@@ -7220,6 +7311,7 @@ pub fn plan_graph(
         .collect();
     let values: HashMap<String, Value> = (plan.changes.iter().filter(read))
         .filter(|c| !unread.contains(super::eval::type_key(&c.address).as_ref()))
+        .chain(&plan.expansion_values)
         .filter_map(|c| {
             let state = c.planned_state.as_ref()?;
             let marks = &c.new_sensitive;

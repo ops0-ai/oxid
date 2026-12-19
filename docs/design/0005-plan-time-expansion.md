@@ -27,42 +27,76 @@ again. This change lets them wait for managed resources too.
 - **Plan** (`expanded_graph`, `src/executor/engine.rs`). While expansions wait, plan what they
   wait for, data sources and managed resources, with everything those read, through the same
   planner as before (now with every stored row's prior state), and build again with their
-  planned values. Only the instances of the resources the expansions read go into the values;
-  an instance planned with no value (a data source read at apply) leaves the expansion unknown,
-  and an expansion still not known fails with its error, as today. Nothing waits after the
-  loop, so T6's invariant holds: no graph with waiting expansions is planned, searched for
-  orphans or targeted.
+  planned values. Only the instances of the resources the expansions read go into the values
+  (a resource only read on the way may be planned in part); an instance planned with no value
+  (a data source read at apply) leaves the expansion unknown, and an expansion still not known
+  fails with its error, as today. Nothing waits after the loop, so T6's invariant holds: no
+  graph with waiting expansions is planned, searched for orphans or targeted.
 - **Reuse.** The changes planned to expand are reused by the plan's walk (`pre_read`), so a
   resource is refreshed and planned once (one `Refreshing state...`, one set of JSON UI events).
   A reused managed change is dropped from the plan when `-target` does not select it, like any
-  other node outside the targets (a read data source stays, as in T6). A resource whose prior
-  state a `moved` block changes (its address is a move's destination: the expansion planned it
-  from the row at its own address) is planned again; if its planned value then differs from the
-  one the expansion used, plan fails rather than expand from a value it does not apply.
+  other node outside the targets (a read data source stays, as in T6). A resource that is a
+  `moved` block's destination was planned from the row at its own address (moves need the
+  whole graph), so it is planned again from the moved object; the plan's expansion values take
+  that plan, and the graph built from them must hold the same instances, or plan fails (move
+  it first with `oxid state mv`). Its first plan had no prior object, so it is refreshed once.
 - **Apply and saved plans.** `PlanSummary::expansion_values` holds the planned changes of the
-  managed resources the expansions read (address, planned state, sensitive paths). `plan_graph`
-  builds from them and from the data the plan read, so apply, `store_outputs` and the `-target`
-  warning expand the instances the plan expanded, also when `-target` left those resources out
-  of the plan. `refuse_other_instances` still refuses a graph that expands other instances. A
-  saved plan from 0.7.1 has no such field and, binding the oxid version, is refused anyway.
-- **Errors.** Unchanged texts: an expansion whose planned value is unknown is refused with the
-  existing messages (OpenTofu's "Invalid count or for_each argument" for module calls).
+  managed resources the expansions read. `plan_graph` builds from them and from the data the
+  plan read, so apply, `store_outputs` and the `-target` warning expand the instances the plan
+  expanded, also when `-target` left those resources out of the plan. `refuse_other_instances`
+  still refuses a graph that expands other instances. A saved plan from 0.7.1 has no such field
+  and, binding the oxid version, is refused anyway.
+- **Errors.** A resource's `count` or `for_each` whose value is still unknown is refused with
+  OpenTofu's summary and first sentence (`null_resource.c: Invalid count argument: the "count"
+  value depends on resource attributes that cannot be determined until apply, so oxid cannot
+  predict how many instances will be created`; for a `for_each` set, "set includes values
+  derived from"); module calls keep "Invalid count or for_each argument". OpenTofu's partial
+  plan ("planned the following actions, but then encountered a problem") is not shown.
+
+As built, found by the eks comparison:
+
+- **Data sources read at plan.** eks's node group reads `data.aws_ssm_parameter.ami`, whose
+  name reaches `time_sleep.this` (a pending create) through a module variable and locals; oxid
+  read it at apply, OpenTofu at plan. A pending change now defers a read only through what
+  OpenTofu's `forcePlanReadData` checks: `depends_on` (the data source's own and its module
+  calls': explicit edges) and the managed resources the data source's own arguments, `count`,
+  `for_each` and conditions name (`resource_graph::direct_managed_references`), not those
+  reached through variables, locals or module outputs (`data_deps`). Checked with `tofu plan`
+  on a root configuration (a local, a module variable and a direct reference).
+
+## Comparison with OpenTofu 1.11.5
+
+Root configurations with hashicorp/null, time, random and `terraform_data`: `count` over
+`time_sleep.triggers` (plan, apply, re-plan with no changes, a trigger change through a saved
+plan, a `moved` block renaming the resource read, `plan -destroy`), `for_each` over
+`terraform_data.input`, a module call's `count` over `random_pet.keepers`, a data source's
+`count` (the eks shape), a chain of two expansions, `-target` plans selecting and leaving out
+the resource read (saved and applied), the data-source reading rule above. Human plans and plan
+JSON match `tofu plan` and `tofu show -json` (normalized as `modules_compat.sh` does); unknown
+values are refused where OpenTofu refuses them.
+
+`tests/e2e/modules_compat.sh eks` (offline stubs): init, validate match; plan and plan JSON
+differ only in the two data sources read at apply (`module.eks.data.tls_certificate.this[0]`,
+`module.eks.module.kms.data.aws_iam_policy_document.this[0]`), a gap older than this change:
+
+- oxid shows every attribute not configured as `(known after apply)`; OpenTofu's
+  `PlannedDataResourceObject` leaves optional attributes that are not computed null, so they
+  are not shown (`content`, `verify_chain`; `override_json`, `policy_id`, `source_json`,
+  `version`) and are absent from `after_unknown`;
+- a set inside a configured nested block (`statement.actions`) keeps the configuration's
+  order; OpenTofu sorts it (the value is converted to the schema's type first).
 
 ## Out of scope
 
-OpenTofu's partial plan ("planned the following actions, but then encountered a problem"):
-oxid fails the plan with the error only. Reading a data source at plan when it depends on a
-managed resource with no pending change (4.3) is unchanged.
+Those two deferred-read differences (they need the schema's `computed` flags and the
+configuration decoded against the schema in the deferred path), OpenTofu's partial plan.
 
 ## Tests
 
-`tests/modules_engine_test.rs`-style tests with null/time/random/terraform_data: a root `count`
-over `time_sleep.triggers` (plan, apply, re-plan with no changes, a trigger change), a
-`for_each` over `terraform_data.input`, a module call's `count`, a data source's `count` (the
-eks shape), a chain of two such expansions, an unknown value refused, a saved plan applied, a
-targeted plan whose target does not select the upstream resource, destroy from state.
-Compared with `tofu plan` (OpenTofu 1.11.5) on the same configurations, and the eks case of
-`tests/e2e/modules_compat.sh`.
+`tests/plan_time_expansion_test.rs` (the root configurations above, through the CLI),
+`tests/modules_graph_test.rs` (`pending` waits for a managed resource, expands from a known
+planned value, refuses an unknown one, expands from state), `tests/cli_regressions_test.rs`
+(`data_sources_reaching_pending_changes_through_locals_are_read_during_plan`).
 
 ## Gates
 

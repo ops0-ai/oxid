@@ -2978,6 +2978,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         plan_timestamp: None,
         targeted: false,
         files_read: Default::default(),
+        expansion_values: Vec::new(),
     };
     let planned: std::collections::HashMap<String, i64> = [("t.a", 1), ("t.b", 1), ("t.c", 1)]
         .map(|(a, v)| (a.to_string(), v))
