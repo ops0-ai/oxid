@@ -483,9 +483,11 @@ fn addresses(rows: &[ResourceState]) -> Vec<&str> {
 
 /// The addresses `oxid state list` prints.
 fn listed(out: &str) -> Vec<String> {
-    let first = |l: &str| l.split_whitespace().next().unwrap_or_default().to_string();
-    let rows = out.lines().filter(|l| l.starts_with("  ")).map(first);
-    rows.filter(|a| a.contains('.')).collect()
+    // One address per line (stdout); oxid's notes (stderr) are indented.
+    let rows = out
+        .lines()
+        .filter(|l| !l.starts_with(' ') && l.contains('.'));
+    rows.map(str::to_string).collect()
 }
 
 /// A project directory with no configuration where `oxid init` imported `module_state()` from

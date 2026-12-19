@@ -376,6 +376,11 @@ pub fn set_cli_vars(vars: Vec<CliVar>) {
     let _ = CLI_VARS.set(vars);
 }
 
+/// The `-var` and `-var-file` options set by [`set_cli_vars`], in command-line order.
+pub fn cli_vars() -> &'static [CliVar] {
+    CLI_VARS.get().map_or(&[], Vec::as_slice)
+}
+
 /// A raw string from the command line or environment: a string, unless the variable has a
 /// collection, structural or `any` type, when it is parsed as an HCL expression, as in Terraform.
 fn raw_value(

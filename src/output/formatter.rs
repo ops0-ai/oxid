@@ -1498,58 +1498,6 @@ fn build_sensitive_values(state: Option<&serde_json::Value>) -> serde_json::Valu
     }
 }
 
-/// Print a list of resources from state.
-pub fn print_resource_list(resources: &[ResourceState]) {
-    if resources.is_empty() {
-        println!("{}", "No resources in state.".dimmed());
-        return;
-    }
-
-    println!();
-    println!("{}", "Resources".bold().cyan());
-    println!("{}", "─".repeat(80));
-    println!(
-        "  {:<35} {:<20} {:<12} {}",
-        "ADDRESS".bold(),
-        "TYPE".bold(),
-        "STATUS".bold(),
-        "PROVIDER".bold()
-    );
-    println!("{}", "─".repeat(80));
-
-    for resource in resources {
-        let status_colored = match resource.status.as_str() {
-            "created" => resource.status.green().to_string(),
-            "failed" => resource.status.red().to_string(),
-            "tainted" => resource.status.yellow().to_string(),
-            "deleted" => resource.status.dimmed().to_string(),
-            "planned" => resource.status.blue().to_string(),
-            _ => resource.status.clone(),
-        };
-
-        let provider = crate::state::models::provider_instance(&resource.provider_source);
-        // A child module's own configuration (`module.a.provider["…/aws"]`) too.
-        let (source, alias) = crate::provider::manager::split_instance(&provider);
-        let name = source.split('/').next_back().unwrap_or(source);
-        let provider_short = match alias {
-            Some(a) => format!("{name}.{a}"),
-            None => name.to_string(),
-        };
-
-        println!(
-            "  {:<35} {:<20} {:<12} {}",
-            resource.address,
-            resource.resource_type,
-            status_colored,
-            provider_short.dimmed()
-        );
-    }
-
-    println!();
-    println!("  {} resource(s) total.", resources.len());
-    println!();
-}
-
 /// Print detailed resource state.
 pub fn print_resource_detail(resource: &ResourceState) {
     println!();

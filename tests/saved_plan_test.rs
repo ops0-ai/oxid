@@ -156,7 +156,20 @@ fn saved_plans_apply_once_and_only_while_current(env: &[(&str, &str)]) {
         &["plan", "-out=p"],
         &[env, &[("TF_VAR_v", "two")]].concat(),
     ));
-    fails(run(&["apply", "p"]), "or a variable value");
+    fails(run(&["apply", "p"]), "variable(s) v have other values");
+    // Made with -var and -var-file in another job: the refusal names the options (no values).
+    std::fs::write(d.join("v.tfvars"), "v = \"three\"\n").unwrap();
+    ok(run(&[
+        "plan",
+        "-var",
+        "v=secret",
+        "-var-file=v.tfvars",
+        "-out=p",
+    ]));
+    let t = fails(run(&["apply", "p"]), "variable(s) v have other values");
+    assert!(t.contains("made with -var 'v=…' -var-file=v.tfvars"), "{t}");
+    assert!(!t.contains("secret") && !t.contains("three"), "{t}");
+    std::fs::remove_file(d.join("v.tfvars")).unwrap();
 
     // The lock file changed.
     ok(run(&["plan", "-out=p"]));
