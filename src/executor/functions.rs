@@ -121,10 +121,16 @@ fn big_whole(v: &Value, what: &str) -> Result<i128> {
 /// A number as gocty converts it to a Go `float64`: the nearest one.
 fn float(v: &Value) -> Result<f64> {
     let n = num(v)?;
-    match n.as_f64() {
-        Some(f) => Ok(f),
-        None => Ok(n.text().parse::<f64>()?),
+    let f = match n.as_f64() {
+        Some(f) => f,
+        None => n.text().parse::<f64>()?,
+    };
+    // gocty refuses a finite number past f64's range (one too small becomes 0).
+    if f.is_infinite() && !n.is_infinite() {
+        let max = format!("{:.6}", f64::MAX);
+        bail!("value must be between -{max} and {max} inclusive.");
     }
+    Ok(f)
 }
 
 /// An error about one argument (go-cty's `ArgError`), as hclsyntax prints it: named by its

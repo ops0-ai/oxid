@@ -675,11 +675,16 @@ fn test_moved_into_an_instance_of_the_same_resource() {
     ] {
         assert!(out.contains(line), "{line}: {out}");
     }
-    write(dir.path(), &[("main.tf", &with_count(1))]);
+    let output = "output \"o\" { value = \"v\" }\n";
+    write(
+        dir.path(),
+        &[("main.tf", &format!("{}{output}", with_count(1)))],
+    );
     let out = ok(oxid(dir.path(), &["plan"]));
     for line in [
         "# terraform_data.x has moved to terraform_data.x[0]",
         "Plan: 0 to add, 0 to change, 0 to destroy.",
+        "You can apply this plan to save these new output values",
     ] {
         assert!(out.contains(line), "{line}: {out}");
     }
@@ -696,7 +701,14 @@ fn test_moved_into_an_instance_of_the_same_resource() {
         )],
     );
     let out = fails(oxid(dir.path(), &["plan"]));
-    assert!(out.contains("Moved object still exists"), "{out}");
+    assert!(
+        out.contains(
+            "Moved object still exists: This statement declares a move from terraform_data.x, \
+             but that resource instance is still declared. Change your configuration so that \
+             this instance will be declared as terraform_data.x[0] instead."
+        ),
+        "{out}"
+    );
 }
 
 /// A move to another resource type goes through the destination provider's
