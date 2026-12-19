@@ -1219,7 +1219,9 @@ What the pins rest on (crates.io, checked 2026-12-19):
   - the exact `TracerProviderBuilder` and `SdkLoggerProvider` method names.
 
 C reports `cargo tree -d` before and after. The only new duplicate majors allowed are prost and
-prost-derive 0.14.
+prost-derive 0.14, and (decided 2026-12-19 when Track C found it) rand, rand_chacha and rand_core
+0.9 with getrandom 0.3 and its small target deps: opentelemetry_sdk's `trace` feature requires
+`rand ^0.9` in every release from 0.31 to 0.33.1, so no version avoids them.
 
 Work:
 

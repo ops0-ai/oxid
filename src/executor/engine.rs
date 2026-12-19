@@ -444,6 +444,16 @@ impl ResourceEngine {
     /// Nodes are planned through the DAG walker (`parallelism` at a time); a node starts once
     /// its dependencies' planned states are in the shared map. Changes are returned in
     /// topological order whatever the parallelism, and any node failure fails the plan.
+    #[tracing::instrument(
+        name = "Plan phase",
+        target = "run_span",
+        level = "info",
+        skip_all,
+        fields(
+            oxid.plan.mode = if destroy { "destroy" } else { "normal" },
+            oxid.plan.refresh = refresh,
+        )
+    )]
     pub async fn plan(
         &self,
         workspace: &WorkspaceConfig,
@@ -1342,6 +1352,13 @@ impl ResourceEngine {
     }
 
     /// Apply all planned changes using the event-driven DAG walker.
+    #[tracing::instrument(
+        name = "Apply phase",
+        target = "run_span",
+        level = "info",
+        skip_all,
+        fields(oxid.apply.mode = "apply")
+    )]
     pub async fn apply(
         &self,
         workspace: &WorkspaceConfig,
@@ -2553,6 +2570,13 @@ impl ResourceEngine {
     /// targets and their dependents (see [`destroy_addresses`]). Instances in state that the
     /// configuration no longer declares are destroyed first. With `refreshed`, each is deleted
     /// from its refreshed object, and those gone outside oxid are only removed from state.
+    #[tracing::instrument(
+        name = "Apply phase",
+        target = "run_span",
+        level = "info",
+        skip_all,
+        fields(oxid.apply.mode = "destroy")
+    )]
     pub async fn destroy(
         &self,
         workspace: &WorkspaceConfig,

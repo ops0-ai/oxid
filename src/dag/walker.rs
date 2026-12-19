@@ -8,7 +8,7 @@ use colored::Colorize;
 use dashmap::DashMap;
 use petgraph::graph::NodeIndex;
 use tokio::sync::{mpsc, Semaphore};
-use tracing::{debug, error};
+use tracing::{debug, error, Instrument};
 
 use super::resource_graph::{DagNode, ResourceGraph};
 
@@ -451,7 +451,10 @@ fn spawn_node(
     }
 
     let reported = running_info.contains_key(&idx);
-    tokio::spawn(async move {
+    // Made here: `tokio::spawn` drops the span context. Its time includes the permit wait.
+    let span = node_span(mode, is_output, &address, changed_addresses);
+    let task_span = span.clone();
+    let task = async move {
         let _permit = semaphore.acquire().await.unwrap();
         // Once it runs, as OpenTofu reports the start inside the node.
         if reported && !crate::state::lock::stop_requested() {
@@ -492,8 +495,65 @@ fn spawn_node(
             },
         };
 
+        let status = match node_result.status {
+            NodeStatus::Succeeded => "succeeded",
+            NodeStatus::Failed(_) => "failed",
+            _ => "skipped",
+        };
+        task_span.record("oxid.status", status);
+        if status == "failed" {
+            // The code only: error text never leaves the process (design 0006, 6.7).
+            task_span.record("otel.status_code", "ERROR");
+        }
+        drop(task_span);
+        node_result
+    };
+    tokio::spawn(async move {
+        // The span closes before the walker hears of the node: once the walk returns, no node
+        // span holds its phase or the root open.
+        let node_result = task.instrument(span).await;
         let _ = tx.send(WalkerMessage::NodeCompleted(node_result)).await;
     });
+}
+
+/// The node's span (design 0006, 7.2): resource and data source instances only.
+fn node_span(
+    mode: WalkMode,
+    is_output: bool,
+    address: &str,
+    changed_addresses: &Option<Arc<HashMap<String, String>>>,
+) -> tracing::Span {
+    if is_output {
+        return tracing::Span::none();
+    }
+    if mode == WalkMode::Plan {
+        return tracing::info_span!(
+            target: "run_span",
+            "Plan resource instance changes",
+            oxid.resource_instance.address = address,
+            oxid.status = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+    }
+    let action = changed_addresses
+        .as_ref()
+        .and_then(|m| m.get(address))
+        .and_then(|symbol| match symbol.as_str() {
+            "+" => Some("create"),
+            "~" => Some("update"),
+            "-" => Some("delete"),
+            "-/+" => Some("replace"),
+            "<=" => Some("read"),
+            _ => None,
+        });
+    tracing::info_span!(
+        target: "run_span",
+        "Apply resource instance changes",
+        oxid.resource_instance.address = address,
+        oxid.action = action,
+        oxid.status = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    )
 }
 
 /// Format seconds into a human-readable duration string.

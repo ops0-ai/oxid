@@ -40,6 +40,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 tracing-appender = "0.2"
 
+# OpenTelemetry traces and logs over OTLP http/protobuf (design 0006, section 7). Exact pins,
+# no default features: no internal logs, no reqwest 0.13 or tonic (the HTTP client is ours).
+opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace", "logs"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "logs"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "trace", "logs"] }
+opentelemetry-http = { version = "=0.33.1", default-features = false }
+tracing-opentelemetry = { version = "=0.34.0", default-features = false }
+opentelemetry-appender-tracing = { version = "=0.33.1", default-features = false }
+
 # Error handling
 anyhow = "1"
 thiserror = "1"
@@ -68,7 +77,8 @@ sha2 = "0.10"
 hex = "0.4"
 glob = "0.3"
 shlex = "2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `blocking`: the OTLP export client (src/telemetry.rs), so OpenTelemetry needs no second reqwest
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 rmpv = "1"
 futures = "0.3"
 flate2 = "1"
@@ -122,4 +132,7 @@ tokio-test = "0.4"
 assert_cmd = "2"
 predicates = "3"
 rand = "0.8"
+# Decoding what the test collector receives (tests/telemetry_test.rs); prost 0.14 is otlp's own
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
+prost014 = { package = "prost", version = "=0.14.6" }
 

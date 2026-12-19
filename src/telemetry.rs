@@ -1,9 +1,17 @@
 //! Logging and OpenTelemetry setup, and the process exit that flushes them (design 0006,
 //! section 7).
 //!
-//! Interface stubs: logging is today's; spans, audit events and export are no-ops.
+//! Spans use the target `run_span` and audit events `run_audit`. Only those two targets are
+//! exported, and they reach `--log-file` but never the console.
 
-use tracing_subscriber::EnvFilter;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use colored::Colorize;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 use crate::private_fs;
 use crate::state::models::RunProvenance;
@@ -17,21 +25,25 @@ pub struct Options {
     pub otel: bool,
 }
 
+type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
+
 /// Install the tracing subscriber. Exits 1 if `--log-file` cannot be opened.
-// `cli`: the block below moved verbatim from main.rs.
 pub fn init(cli: &Options) {
+    // Each layer filters for itself: the spans and audit events stay off the console.
     let console_filter = if cli.verbose {
-        EnvFilter::new("debug")
+        EnvFilter::new("debug,run_span=off,run_audit=off")
     } else {
-        EnvFilter::new("warn")
+        EnvFilter::new("warn,run_span=off,run_audit=off")
     };
 
-    if let Some(ref log_path) = cli.log_file {
-        // Dual-layer: human console + structured JSON file
-        use tracing_subscriber::layer::SubscriberExt;
-        use tracing_subscriber::util::SubscriberInitExt;
-        use tracing_subscriber::Layer;
+    let console_layer = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_ansi(!cli.no_color)
+        .with_writer(std::io::stderr);
 
+    let mut file = None;
+    if let Some(ref log_path) = cli.log_file {
+        // Structured JSON file next to the human console
         let log_dir = std::path::Path::new(log_path)
             .parent()
             .unwrap_or(std::path::Path::new("."));
@@ -56,26 +68,45 @@ pub fn init(cli: &Options) {
             .with_line_number(false)
             .with_writer(file_appender);
 
-        let console_layer = tracing_subscriber::fmt::layer()
-            .with_target(false)
-            .with_ansi(!cli.no_color)
-            .with_writer(std::io::stderr);
-
         let file_filter = EnvFilter::new("info");
 
-        tracing_subscriber::registry()
-            .with(console_layer.with_filter(console_filter))
-            .with(file_layer.with_filter(file_filter))
-            .init();
-    } else {
-        // Console only
-        tracing_subscriber::fmt()
-            .with_env_filter(console_filter)
-            .with_target(false)
-            .with_ansi(!cli.no_color)
-            .with_writer(std::io::stderr)
-            .init();
-    };
+        file = Some((file_layer, file_filter));
+    }
+
+    let mut otel_layers = Vec::new();
+    if cli.otel {
+        // The SDK panics if it cannot start its export thread: run without export then.
+        match std::panic::catch_unwind(otel::layers) {
+            Ok(built) => otel_layers = built,
+            Err(_) => otel::warn_once("OpenTelemetry export is off: it could not be started"),
+        }
+    }
+
+    let exporting = !otel_layers.is_empty();
+    let mut layers = vec![local(console_layer, console_filter, exporting)];
+    if let Some((file_layer, file_filter)) = file {
+        layers.push(local(file_layer, file_filter, exporting));
+    }
+    layers.extend(otel_layers);
+    tracing_subscriber::registry().with(layers).init();
+}
+
+/// A console or `--log-file` layer. While exporting, events from the exporter's own threads
+/// (its HTTP client's debug lines) stay out of it.
+fn local<L>(layer: L, filter: EnvFilter, exporting: bool) -> BoxedLayer
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
+    use tracing_subscriber::filter::{filter_fn, FilterExt};
+    if !exporting {
+        return layer.with_filter(filter).boxed();
+    }
+    let outside_exporter = filter_fn(|_| {
+        std::thread::current().name().is_none_or(|name| {
+            !name.starts_with("OpenTelemetry.") && name != "reqwest-internal-sync-runtime"
+        })
+    });
+    layer.with_filter(filter.and(outside_exporter)).boxed()
 }
 
 /// Flush telemetry, then exit with `code`. Every process exit goes through here.
@@ -85,30 +116,494 @@ pub fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// Flush and stop the exporters.
-pub fn shutdown() {}
+/// Flush and stop the exporters, in at most [`otel::FLUSH_CAP`] in all, and print the first
+/// export failure. Runs once; later calls do nothing.
+pub fn shutdown() {
+    otel::shutdown();
+}
 
 /// The root span (`oxid`) of the command `command`.
-pub fn root_span(_provenance: &RunProvenance, _command: &str) -> tracing::Span {
-    tracing::Span::none()
+pub fn root_span(provenance: &RunProvenance, command: &str) -> tracing::Span {
+    let p = provenance;
+    let span = tracing::info_span!(
+        target: "run_span",
+        "oxid",
+        oxid.command = command,
+        oxid.invocation_id = p.invocation_id.as_deref(),
+        oxid.run.id = tracing::field::Empty,
+        oxid.initiator.kind = p.initiator_kind.as_deref(),
+        oxid.actor = p.actor.as_deref(),
+        oxid.actor.source = p.actor_source.as_deref(),
+        oxid.agent = p.agent.as_deref(),
+        oxid.agent.session = p.agent_session.as_deref(),
+        oxid.ci.system = p.ci_system.as_deref(),
+        oxid.ci.run_url = p.ci_run_url.as_deref(),
+        oxid.vcs.commit = p.vcs_commit.as_deref(),
+        oxid.reason = p.reason.as_deref(),
+        oxid.plan.sha256 = p.plan_sha256.as_deref(),
+    );
+    otel::adopt_root(&span);
+    span
 }
 
 /// The root span's trace id, when tracing is on.
 pub fn trace_id() -> Option<String> {
-    None
+    otel::TRACE_ID.get().cloned()
 }
 
 /// The `run.started` audit event, after a run row is written.
-pub fn audit_run_started(_provenance: &RunProvenance, _run_id: &str, _operation: &str) {}
+pub fn audit_run_started(provenance: &RunProvenance, run_id: &str, operation: &str) {
+    let p = provenance;
+    // Named: the default name holds the source path, which the log bridge exports.
+    tracing::info!(
+        name: "run.started",
+        target: "run_audit",
+        event = "run.started",
+        run_id,
+        operation,
+        oxid.invocation_id = p.invocation_id.as_deref(),
+        oxid.initiator.kind = p.initiator_kind.as_deref(),
+        oxid.actor = p.actor.as_deref(),
+        oxid.actor.source = p.actor_source.as_deref(),
+        oxid.agent = p.agent.as_deref(),
+        oxid.agent.session = p.agent_session.as_deref(),
+        oxid.ci.system = p.ci_system.as_deref(),
+        oxid.ci.run_url = p.ci_run_url.as_deref(),
+        oxid.vcs.commit = p.vcs_commit.as_deref(),
+        oxid.reason = p.reason.as_deref(),
+        oxid.plan.sha256 = p.plan_sha256.as_deref(),
+    );
+}
 
 /// The `run.completed` audit event, when a run is completed (`started`: when it began).
 pub fn audit_run_completed(
-    _run_id: &str,
-    _operation: &str,
-    _status: &str,
-    _error_code: Option<&str>,
-    _resources_succeeded: i32,
-    _resources_failed: i32,
-    _started: std::time::Instant,
+    run_id: &str,
+    operation: &str,
+    status: &str,
+    error_code: Option<&str>,
+    resources_succeeded: i32,
+    resources_failed: i32,
+    started: Instant,
 ) {
+    tracing::info!(
+        name: "run.completed",
+        target: "run_audit",
+        event = "run.completed",
+        run_id,
+        operation,
+        status,
+        error_code,
+        resources_succeeded,
+        resources_failed,
+        duration_ms = started.elapsed().as_millis() as u64,
+    );
+}
+
+/// One `warning:` line on stderr. Never through `tracing`: it may not be installed yet.
+fn warn(message: &str) {
+    eprintln!("{} {message}", "warning:".yellow().bold());
+}
+
+// ─── OpenTelemetry export ────────────────────────────────────────────────────
+
+mod otel {
+    use super::*;
+
+    use opentelemetry::propagation::TextMapPropagator;
+    use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
+    use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
+    use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::logs::SdkLoggerProvider;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::filter::Targets;
+
+    /// All of the flush on exit, whatever the collector does.
+    pub(super) const FLUSH_CAP: Duration = Duration::from_secs(2);
+    const DEFAULT_TIMEOUT_MS: u64 = 3000;
+    const MAX_TIMEOUT_MS: u64 = 10000;
+
+    pub(super) static TRACE_ID: OnceLock<String> = OnceLock::new();
+
+    /// The providers, kept for the life of the process: dropping the last one would run a
+    /// second shutdown with no time cap.
+    struct Exporters {
+        traces: Option<(SdkTracerProvider, String)>,
+        logs: Option<(SdkLoggerProvider, String)>,
+    }
+    static EXPORTERS: OnceLock<Exporters> = OnceLock::new();
+
+    /// The first export failure: `<endpoint> (<kind>)`, never an error text.
+    static FAILURE: OnceLock<String> = OnceLock::new();
+
+    /// The one OpenTelemetry warning line a process prints (section 6.11): the first
+    /// configuration problem, or else the first export failure.
+    pub(super) fn warn_once(message: &str) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::SeqCst) {
+            warn(message);
+        }
+    }
+
+    fn env(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+
+    /// The trace and log layers the environment asks for (section 7.1).
+    pub(super) fn layers() -> Vec<BoxedLayer> {
+        let mut layers = Vec::new();
+        if env("OTEL_SDK_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            return layers;
+        }
+        let traces = env("OTEL_TRACES_EXPORTER").as_deref() == Some("otlp");
+        let logs = env("OTEL_LOGS_EXPORTER").as_deref() == Some("otlp");
+        if !traces && !logs {
+            return layers;
+        }
+
+        let timeout = Duration::from_millis(
+            env("OTEL_EXPORTER_OTLP_TIMEOUT")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .min(MAX_TIMEOUT_MS),
+        );
+        let ca = match env("OTEL_EXPORTER_OTLP_CERTIFICATE") {
+            None => None,
+            // `from_pem` would accept anything and fail only at the first export.
+            Some(path) => match std::fs::read(path)
+                .ok()
+                .and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok())
+                .filter(|certs| !certs.is_empty())
+            {
+                Some(certs) => Some(certs),
+                None => {
+                    warn_once("OpenTelemetry export is off: OTEL_EXPORTER_OTLP_CERTIFICATE is not a readable PEM certificate");
+                    return layers;
+                }
+            },
+        };
+        let resource = resource();
+        let mut exporters = Exporters {
+            traces: None,
+            logs: None,
+        };
+
+        if let Some((endpoint, client)) = traces
+            .then(|| signal("TRACES", "traces", timeout, &ca))
+            .flatten()
+        {
+            let built = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_http_client(client)
+                .with_endpoint(endpoint.as_str())
+                .with_protocol(Protocol::HttpBinary)
+                .with_timeout(timeout)
+                .with_retry_policy(opentelemetry_otlp::RetryPolicy::disabled())
+                .build();
+            match built {
+                Ok(exporter) => {
+                    let provider = SdkTracerProvider::builder()
+                        .with_batch_exporter(exporter)
+                        .with_resource(resource.clone())
+                        .build();
+                    // Only the span's own fields: no code location, thread or timing attributes.
+                    let layer = tracing_opentelemetry::layer()
+                        .with_tracer(provider.tracer("oxid"))
+                        .with_location(false)
+                        .with_threads(false)
+                        .with_target(false)
+                        .with_level(false)
+                        .with_tracked_inactivity(false)
+                        .with_filter(Targets::new().with_target("run_span", tracing::Level::INFO));
+                    layers.push(layer.boxed());
+                    exporters.traces = Some((provider, origin(&endpoint)));
+                }
+                Err(_) => warn_once(
+                    "OpenTelemetry export is off: the OTLP exporter could not be configured",
+                ),
+            }
+        }
+
+        if let Some((endpoint, client)) =
+            logs.then(|| signal("LOGS", "logs", timeout, &ca)).flatten()
+        {
+            let built = opentelemetry_otlp::LogExporter::builder()
+                .with_http()
+                .with_http_client(client)
+                .with_endpoint(endpoint.as_str())
+                .with_protocol(Protocol::HttpBinary)
+                .with_timeout(timeout)
+                .with_retry_policy(opentelemetry_otlp::RetryPolicy::disabled())
+                .build();
+            match built {
+                Ok(exporter) => {
+                    let provider = SdkLoggerProvider::builder()
+                        .with_batch_exporter(exporter)
+                        .with_resource(resource)
+                        .build();
+                    let layer =
+                        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
+                            &provider,
+                        )
+                        .with_filter(Targets::new().with_target("run_audit", tracing::Level::INFO));
+                    layers.push(layer.boxed());
+                    exporters.logs = Some((provider, origin(&endpoint)));
+                }
+                Err(_) => warn_once(
+                    "OpenTelemetry export is off: the OTLP exporter could not be configured",
+                ),
+            }
+        }
+
+        let _ = EXPORTERS.set(exporters);
+        layers
+    }
+
+    /// One signal's endpoint and client, or `None` with one warning when it cannot be exported.
+    /// `name` is `TRACES` or `LOGS`, as in the variable names; `path` the default URL path.
+    fn signal(
+        name: &str,
+        path: &str,
+        timeout: Duration,
+        ca: &Option<Vec<reqwest::Certificate>>,
+    ) -> Option<(reqwest::Url, Client)> {
+        let protocol = env(&format!("OTEL_EXPORTER_OTLP_{name}_PROTOCOL"))
+            .or_else(|| env("OTEL_EXPORTER_OTLP_PROTOCOL"));
+        if protocol.is_some_and(|p| p != "http/protobuf") {
+            warn_once("OpenTelemetry export is off: oxid supports only the http/protobuf protocol");
+            return None;
+        }
+        let endpoint = match env(&format!("OTEL_EXPORTER_OTLP_{name}_ENDPOINT")) {
+            Some(url) => url,
+            None => format!(
+                "{}/v1/{path}",
+                env("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .as_deref()
+                    .unwrap_or("http://localhost:4318")
+                    .trim_end_matches('/')
+            ),
+        };
+        let endpoint = match reqwest::Url::parse(&endpoint) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") && url.host().is_some() => url,
+            _ => {
+                warn_once(
+                    "OpenTelemetry export is off: the OTLP endpoint is not an http or https URL",
+                );
+                return None;
+            }
+        };
+        // Section 6.9: no credentials in cleartext beyond this machine.
+        // Read as the exporter reads them: a per-signal variable, even empty, wins.
+        let credentials = std::env::var(format!("OTEL_EXPORTER_OTLP_{name}_HEADERS"))
+            .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_HEADERS"))
+            .is_ok_and(|headers| !headers.trim().is_empty())
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some();
+        let loopback = endpoint.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || (host.trim_matches(['[', ']']).parse::<std::net::IpAddr>())
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if endpoint.scheme() == "http" && !loopback && credentials {
+            warn_once(&format!(
+                "OpenTelemetry export is off: credentials would be sent over plain http to {}",
+                origin(&endpoint)
+            ));
+            return None;
+        }
+        let client = Client {
+            loopback,
+            timeout,
+            ca: ca.clone(),
+            origin: origin(&endpoint),
+            inner: OnceLock::new(),
+        };
+        Some((endpoint, client))
+    }
+
+    /// `scheme://host:port`, what warnings name: no path, query or userinfo.
+    fn origin(url: &reqwest::Url) -> String {
+        format!(
+            "{}://{}:{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port_or_known_default().unwrap_or_default()
+        )
+    }
+
+    /// `service.name` is `OTEL_SERVICE_NAME` (or the resource attributes' one), else `oxid`.
+    fn resource() -> opentelemetry_sdk::Resource {
+        let detected = opentelemetry_sdk::Resource::builder().build();
+        let named = detected
+            .get(&opentelemetry::Key::from_static_str("service.name"))
+            .is_some_and(|name| !name.as_str().starts_with("unknown_service"));
+        let builder = opentelemetry_sdk::Resource::builder().with_attribute(
+            opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+        );
+        match named {
+            true => builder.build(),
+            false => builder.with_service_name("oxid").build(),
+        }
+    }
+
+    /// Parent the root span from `TRACEPARENT`/`TRACESTATE` and keep its trace id. Before
+    /// anything enters the span: a started span can no longer take a parent.
+    pub(super) fn adopt_root(span: &tracing::Span) {
+        if !EXPORTERS.get().is_some_and(|e| e.traces.is_some()) {
+            return;
+        }
+        let carrier: std::collections::HashMap<String, String> =
+            [("TRACEPARENT", "traceparent"), ("TRACESTATE", "tracestate")]
+                .into_iter()
+                .filter_map(|(var, key)| env(var).map(|v| (key.to_string(), v)))
+                .collect();
+        let parent =
+            opentelemetry_sdk::propagation::TraceContextPropagator::new().extract(&carrier);
+        // An invalid TRACEPARENT gives an empty context, and so a new root.
+        let _ = span.set_parent(parent);
+        let context = span.context();
+        let span_context = context.span().span_context().clone();
+        if span_context.is_valid() {
+            let _ = TRACE_ID.set(span_context.trace_id().to_string());
+        }
+    }
+
+    pub(super) fn shutdown() {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let Some(exporters) = EXPORTERS.get() else {
+            return;
+        };
+        if DONE.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Each provider shuts down on its own thread, in parallel, so neither uses up the
+        // other's time and a hung export thread cannot hold the process.
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let mut origins: Vec<&'static str> = Vec::new();
+        let mut unfinished: Vec<usize> = Vec::new();
+        let mut flush =
+            |origin: &'static str, shutdown: Box<dyn FnOnce() -> OTelSdkResult + Send>| {
+                let (tx, i) = (tx.clone(), origins.len());
+                origins.push(origin);
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    // Its own cap can run out just before ours (the SDK wraps that timeout).
+                    // An export that failed outright was recorded by the client before this
+                    // returns, and the first failure is the one kept.
+                    if shutdown().is_err() {
+                        failed(origin, "timeout");
+                    }
+                    let _ = tx.send(i);
+                });
+                if spawned.is_ok() {
+                    unfinished.push(i);
+                }
+            };
+        if let Some((provider, origin)) = &exporters.traces {
+            let provider = provider.clone();
+            flush(
+                origin,
+                Box::new(move || provider.shutdown_with_timeout(FLUSH_CAP)),
+            );
+        }
+        if let Some((provider, origin)) = &exporters.logs {
+            let provider = provider.clone();
+            flush(
+                origin,
+                Box::new(move || provider.shutdown_with_timeout(FLUSH_CAP)),
+            );
+        }
+        drop(tx);
+        let deadline = Instant::now() + FLUSH_CAP;
+        while !unfinished.is_empty() {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(i) => unfinished.retain(|&u| u != i),
+                Err(_) => break,
+            }
+        }
+        if let Some(&i) = unfinished.first() {
+            failed(origins[i], "timeout");
+        }
+        if let Some(failure) = FAILURE.get() {
+            warn_once(&format!(
+                "OpenTelemetry export to {failure} failed; some telemetry from this run was not sent"
+            ));
+        }
+    }
+
+    fn failed(origin: &str, kind: &str) {
+        let _ = FAILURE.set(format!("{origin} ({kind})"));
+    }
+
+    /// The OTLP client: our reqwest 0.12, blocking, on the SDK's export threads (never a tokio
+    /// thread). One attempt, no redirects, the response body never read.
+    #[derive(Debug)]
+    struct Client {
+        /// No proxy then: `HTTP_PROXY` would carry the headers off this machine.
+        loopback: bool,
+        timeout: Duration,
+        ca: Option<Vec<reqwest::Certificate>>,
+        origin: String,
+        /// Built on the first export, on the export thread: a blocking client must not be
+        /// made inside a tokio runtime.
+        inner: OnceLock<Option<reqwest::blocking::Client>>,
+    }
+
+    impl Client {
+        fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, String> {
+            let client = self
+                .inner
+                .get_or_init(|| {
+                    let mut builder = reqwest::blocking::Client::builder()
+                        .timeout(self.timeout)
+                        .connect_timeout(self.timeout)
+                        .redirect(reqwest::redirect::Policy::none());
+                    if self.loopback {
+                        builder = builder.no_proxy();
+                    }
+                    for ca in self.ca.iter().flatten() {
+                        builder = builder.add_root_certificate(ca.clone());
+                    }
+                    builder.build().ok()
+                })
+                .as_ref()
+                .ok_or("client")?;
+            let (parts, body) = request.into_parts();
+            let response = client
+                .request(parts.method, parts.uri.to_string())
+                .headers(parts.headers)
+                .body(body)
+                .send()
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_connect() {
+                        "connect"
+                    } else {
+                        "invalid response"
+                    }
+                })?;
+            let status = response.status();
+            // Dropped unread: closes the connection, whatever the collector sends.
+            drop(response);
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            Response::builder()
+                .status(status)
+                .body(Bytes::new())
+                .map_err(|_| "response".to_string())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for Client {
+        async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+            self.send(request).map_err(|kind| {
+                failed(&self.origin, &kind);
+                HttpError::from(kind)
+            })
+        }
+    }
 }
