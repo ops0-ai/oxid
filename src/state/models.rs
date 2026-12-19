@@ -290,6 +290,49 @@ pub struct RunRecord {
     pub error_code: Option<String>,
 }
 
+/// Who or what started a run, written with its row by the INSERT only (design 0006, 3.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunProvenance {
+    /// As `lock::process_holder`.
+    pub holder: String,
+    /// As `lock::agent_id` (`OXID_AGENT_ID`).
+    pub agent_id: Option<String>,
+    pub invocation_id: Option<String>,
+    /// `human`, `agent`, `ci` or `unknown`.
+    pub initiator_kind: Option<String>,
+    pub actor: Option<String>,
+    pub actor_source: Option<String>,
+    pub os_user: Option<String>,
+    pub hostname: Option<String>,
+    pub agent: Option<String>,
+    pub agent_session: Option<String>,
+    pub ci_system: Option<String>,
+    pub ci_run_url: Option<String>,
+    pub vcs_commit: Option<String>,
+    pub reason: Option<String>,
+    pub plan_sha256: Option<String>,
+    pub trace_id: Option<String>,
+    pub oxid_version: Option<String>,
+    /// Stored as `provenance_json`.
+    pub details: Option<serde_json::Value>,
+    pub cloud_identities: Option<serde_json::Value>,
+}
+
+/// Who made a saved plan, as embedded in the plan file (design 0006, 3.5).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanMaker {
+    pub invocation_id: Option<String>,
+    pub initiator_kind: Option<String>,
+    pub actor: Option<String>,
+    pub actor_source: Option<String>,
+    pub agent: Option<String>,
+    pub ci_system: Option<String>,
+    pub ci_run_url: Option<String>,
+    pub vcs_commit: Option<String>,
+    pub reason: Option<String>,
+    pub trace_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceResult {
     pub address: String,

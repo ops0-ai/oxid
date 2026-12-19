@@ -7,11 +7,20 @@ mod common;
 
 use oxid::state::backend::StateBackend;
 use oxid::state::error::{redact_url, StateError};
-use oxid::state::models::{ResourceState, WORKSPACE_LOCK_ADDRESS};
+use oxid::state::models::{ResourceState, RunProvenance, WORKSPACE_LOCK_ADDRESS};
 use oxid::state::query::{execute_query, QueryFormat};
 use oxid::state::schema;
 use oxid::state::sqlite::SqliteBackend;
 use tempfile::TempDir;
+
+/// A run's provenance with only `holder` and `agent_id`, as runs were recorded before 0.9.
+fn prov(holder: &str, agent_id: Option<&str>) -> RunProvenance {
+    RunProvenance {
+        holder: holder.into(),
+        agent_id: agent_id.map(String::from),
+        ..Default::default()
+    }
+}
 
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
@@ -672,9 +681,18 @@ async fn check_locked_by_others(b: &dyn StateBackend, ws_name: &str) {
     b.acquire_locks(&other, &s(&["f"]), "them", 300)
         .await
         .unwrap();
-    let alive = b.start_run(&ws, "apply", 1, "them", None).await.unwrap();
-    let dead = b.start_run(&ws, "apply", 1, "gone", None).await.unwrap();
-    let mine = b.start_run(&ws, "apply", 1, "me", None).await.unwrap();
+    let alive = b
+        .start_run(&ws, "apply", 1, &prov("them", None))
+        .await
+        .unwrap();
+    let dead = b
+        .start_run(&ws, "apply", 1, &prov("gone", None))
+        .await
+        .unwrap();
+    let mine = b
+        .start_run(&ws, "apply", 1, &prov("me", None))
+        .await
+        .unwrap();
     let rows = [
         (&ws, "e", Some(&alive)),
         (&ws, "e", Some(&alive)),
@@ -845,8 +863,14 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert!(pending_addresses(b, &ws).await.is_empty());
 
     // A dead holder: its locks go and its running runs become crashed; others stay.
-    let run = b.start_run(&ws, "apply", 1, "dead", None).await.unwrap();
-    let other = b.start_run(&ws, "apply", 1, "alive", None).await.unwrap();
+    let run = b
+        .start_run(&ws, "apply", 1, &prov("dead", None))
+        .await
+        .unwrap();
+    let other = b
+        .start_run(&ws, "apply", 1, &prov("alive", None))
+        .await
+        .unwrap();
     b.acquire_locks(&ws, &s(&["x", "y"]), "dead", 60)
         .await
         .unwrap();
@@ -974,7 +998,10 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
 async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     use oxid::state::models::ResourceResult;
     let ws = b.create_workspace(ws_name).await.unwrap();
-    let run = b.start_run(&ws, "apply", 2, "me", None).await.unwrap();
+    let run = b
+        .start_run(&ws, "apply", 2, &prov("me", None))
+        .await
+        .unwrap();
     let result = |address: &str, status: &str, error: Option<&str>| ResourceResult {
         address: address.into(),
         action: "create".into(),
@@ -1021,20 +1048,29 @@ async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     assert!(b.get_latest_run(&ws).await.unwrap().is_none());
     let crashed = b
-        .start_run(&ws, "apply", 1, "gone", Some("agent-a"))
+        .start_run(&ws, "apply", 1, &prov("gone", Some("agent-a")))
         .await
         .unwrap();
     for _ in 0..60 {
-        b.record_refused_run(&ws, "apply", "me", Some("agent-b"), "lock_held", "held")
-            .await
-            .unwrap();
+        b.record_refused_run(
+            &ws,
+            "apply",
+            &prov("me", Some("agent-b")),
+            "lock_held",
+            "held",
+        )
+        .await
+        .unwrap();
     }
     let runs = b.list_runs(&ws, 50).await.unwrap();
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].id, crashed);
     assert_eq!(runs[0].agent_id.as_deref(), Some("agent-a"));
     assert_eq!(b.get_latest_run(&ws).await.unwrap().unwrap().id, crashed);
-    let done = b.start_run(&ws, "apply", 1, "me", None).await.unwrap();
+    let done = b
+        .start_run(&ws, "apply", 1, &prov("me", None))
+        .await
+        .unwrap();
     b.complete_run(&done, "failed", 0, 1, Some("apply_failed"))
         .await
         .unwrap();
@@ -2108,7 +2144,7 @@ mod pg {
             Some(w) => w.id,
             None => b.create_workspace("default").await.unwrap(),
         };
-        b.start_run(&ws, "apply", 0, "me", Some("agent-a"))
+        b.start_run(&ws, "apply", 0, &prov("me", Some("agent-a")))
             .await
             .unwrap();
         let rows = b.query_raw("SELECT agent_id FROM runs").await.unwrap();

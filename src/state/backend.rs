@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use super::models::{
     BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, OutputValue, PendingOp,
-    ResourceFilter, ResourceHistory, ResourceResult, ResourceState, RunRecord, SyncResult,
-    Workspace,
+    ResourceFilter, ResourceHistory, ResourceResult, ResourceState, RunProvenance, RunRecord,
+    SyncResult, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -272,15 +272,14 @@ pub trait StateBackend: Send + Sync {
 
     // ─── Runs ───────────────────────────────────────────────────────────────
 
-    /// Start a new execution run, by `holder` (the process, as it holds locks) and the agent
-    /// `agent_id` (see `lock::agent_id`).
+    /// Start a new execution run, recording who started it (`provenance`: the holder, as the
+    /// process holds locks, and the agent, see `lock::agent_id`).
     async fn start_run(
         &self,
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
-        holder: &str,
-        agent_id: Option<&str>,
+        provenance: &RunProvenance,
     ) -> Result<String>;
 
     /// Complete an execution run; `error_code` says why a failed run stopped.
@@ -299,10 +298,18 @@ pub trait StateBackend: Send + Sync {
         &self,
         workspace_id: &str,
         operation: &str,
-        holder: &str,
-        agent_id: Option<&str>,
+        provenance: &RunProvenance,
         error_code: &str,
         message: &str,
+    ) -> Result<String>;
+
+    /// Record a `plan -out` run, already completed (`succeeded`), so no `running` row is left.
+    /// Returns its id.
+    async fn record_plan_run(
+        &self,
+        workspace_id: &str,
+        provenance: &RunProvenance,
+        resources_planned: i32,
     ) -> Result<String>;
 
     /// Record per-resource results within a run, in one transaction, as upserts one after

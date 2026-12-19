@@ -16,7 +16,7 @@ fn quiet_broken_stdout() {
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or("");
         if msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe") {
-            std::process::exit(141);
+            telemetry::exit(141);
         }
         default(info);
     }));
@@ -25,7 +25,7 @@ fn quiet_broken_stdout() {
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use tracing_subscriber::EnvFilter;
+use tracing::Instrument;
 
 mod config;
 mod cty;
@@ -35,8 +35,10 @@ mod hcl;
 mod output;
 mod planner;
 mod private_fs;
+mod provenance;
 mod provider;
 mod state;
+mod telemetry;
 
 use config::loader;
 use config::types::StateBackendConfig;
@@ -551,7 +553,7 @@ fn usage_error(e: clap::Error) -> ! {
         e.exit()
     }
     let _ = e.print();
-    std::process::exit(1)
+    telemetry::exit(1)
 }
 
 /// Terraform spells long flags with one dash (`-refresh=false`); clap wants two, and would read
@@ -686,7 +688,7 @@ async fn main() -> Result<()> {
         .and_then(|args| tf_style_args(&command, args))
         .unwrap_or_else(|e| {
             eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
-            std::process::exit(1)
+            telemetry::exit(1)
         });
     let matches = command
         .try_get_matches_from(args)
@@ -696,7 +698,7 @@ async fn main() -> Result<()> {
     if let Some(dir) = &cli.chdir {
         if let Err(e) = std::env::set_current_dir(dir) {
             eprintln!("Error handling -chdir option: chdir {}: {e}", dir.display());
-            std::process::exit(1);
+            telemetry::exit(1);
         }
     }
     if cli.no_color {
@@ -711,62 +713,12 @@ async fn main() -> Result<()> {
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
     config::module_install::set_working_dir(&cli.working_dir);
 
-    let console_filter = if cli.verbose {
-        EnvFilter::new("debug")
-    } else {
-        EnvFilter::new("warn")
-    };
-
-    if let Some(ref log_path) = cli.log_file {
-        // Dual-layer: human console + structured JSON file
-        use tracing_subscriber::layer::SubscriberExt;
-        use tracing_subscriber::util::SubscriberInitExt;
-        use tracing_subscriber::Layer;
-
-        let log_dir = std::path::Path::new(log_path)
-            .parent()
-            .unwrap_or(std::path::Path::new("."));
-        let log_name = std::path::Path::new(log_path)
-            .file_name()
-            .unwrap_or(std::ffi::OsStr::new("oxid.log"));
-
-        // Owner-only: logs can hold resource values.
-        let file_appender = private_fs::create_dir(log_dir)
-            .and_then(|_| private_fs::open_append(&log_dir.join(log_name)))
-            .map(std::sync::Mutex::new)
-            .unwrap_or_else(|e| {
-                eprintln!("Error: cannot open log file {log_path}: {e}");
-                std::process::exit(1)
-            });
-
-        let file_layer = tracing_subscriber::fmt::layer()
-            .json()
-            .with_target(true)
-            .with_thread_ids(false)
-            .with_file(false)
-            .with_line_number(false)
-            .with_writer(file_appender);
-
-        let console_layer = tracing_subscriber::fmt::layer()
-            .with_target(false)
-            .with_ansi(!cli.no_color)
-            .with_writer(std::io::stderr);
-
-        let file_filter = EnvFilter::new("info");
-
-        tracing_subscriber::registry()
-            .with(console_layer.with_filter(console_filter))
-            .with(file_layer.with_filter(file_filter))
-            .init();
-    } else {
-        // Console only
-        tracing_subscriber::fmt()
-            .with_env_filter(console_filter)
-            .with_target(false)
-            .with_ansi(!cli.no_color)
-            .with_writer(std::io::stderr)
-            .init();
-    };
+    telemetry::init(&telemetry::Options {
+        verbose: cli.verbose,
+        log_file: cli.log_file.clone(),
+        no_color: cli.no_color,
+        otel: !matches!(cli.command, Commands::Watch),
+    });
 
     executor::provider_functions::set_cache_dir(format!("{}/providers", cli.working_dir).into());
     let streaming = matches!(
@@ -778,93 +730,102 @@ async fn main() -> Result<()> {
     if streaming {
         output::json_ui::start()?;
     }
-    let result = match cli.command {
-        Commands::Init {
-            upgrade,
-            ref plugin_dir,
-            ref backend_config,
-            ..
-        } => cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await,
-        Commands::Plan {
-            ref target,
-            json,
-            ui_json: _,
-            refresh,
-            destroy,
-            ref out_file,
-            detailed_exitcode,
-        } => match cmd_plan(&cli, target, json, refresh, destroy, out_file.as_deref()).await {
-            Ok(true) if detailed_exitcode => {
-                use std::io::Write;
-                std::io::stdout().flush()?;
-                std::process::exit(2);
-            }
-            r => r.map(|_| ()),
-        },
-        Commands::Show {
-            ref plan_file,
-            json,
-        } => cmd_show(plan_file, json),
-        Commands::Apply {
-            ref plan_file,
-            ref target,
-            auto_approve,
-            json: _,
-            refresh,
-        } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref(), refresh).await,
-        Commands::Destroy {
-            ref target,
-            auto_approve,
-            refresh,
-            suppress_forget_errors,
-            json: _,
-        } => cmd_destroy(&cli, target, auto_approve, refresh, suppress_forget_errors).await,
-        Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
-        Commands::State { ref command } => cmd_state(&cli, command).await,
-        Commands::Import {
-            ref command,
-            ref address,
-            ref id,
-        } => match (command, address, id) {
-            (Some(command), _, _) => cmd_import(&cli, command).await,
-            (None, Some(address), Some(id)) => {
-                let (address, id) = (address.clone(), id.clone());
-                cmd_import(&cli, &ImportCommands::Resource { address, id }).await
-            }
-            _ => unreachable!("clap requires a subcommand or ADDRESS and ID"),
-        },
-        Commands::Query {
-            ref sql,
-            ref format,
-            schema,
-        } => match sql {
-            Some(sql) if !schema => cmd_query(&cli, sql, format).await,
-            _ => cmd_query_schema(&cli, format).await,
-        },
-        Commands::Workspace { ref command } => cmd_workspace(&cli, command).await,
-        Commands::Graph { ref graph_type } => cmd_graph(&cli, graph_type).await,
-        Commands::Providers => cmd_providers(&cli).await,
-        Commands::Drift { no_refresh } => cmd_drift(&cli, !no_refresh).await,
-        Commands::Output {
-            ref name,
-            json,
-            raw,
-        } => cmd_output(&cli, name.as_deref(), json, raw).await,
-        Commands::Validate { json } => cmd_validate(&cli, json),
-        Commands::Version { json } => cmd_version(json),
-        Commands::BlastRadius {
-            ref resource,
-            plan,
-            state,
-            reverse,
-        } => cmd_blast_radius(&cli, resource.as_deref(), plan, state, reverse).await,
-        Commands::History {
-            ref address,
-            limit,
-            json,
-        } => cmd_history(&cli, address, limit, json).await,
-        Commands::Watch => cmd_watch().await,
-    };
+    let root = telemetry::root_span(
+        &provenance::current().provenance,
+        matches.subcommand_name().unwrap_or_default(),
+    );
+    // `Ok` wraps the command's result; an `Err` from the block returns from `main`, as `?` did.
+    let result = async {
+        anyhow::Ok(match cli.command {
+            Commands::Init {
+                upgrade,
+                ref plugin_dir,
+                ref backend_config,
+                ..
+            } => cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await,
+            Commands::Plan {
+                ref target,
+                json,
+                ui_json: _,
+                refresh,
+                destroy,
+                ref out_file,
+                detailed_exitcode,
+            } => match cmd_plan(&cli, target, json, refresh, destroy, out_file.as_deref()).await {
+                Ok(true) if detailed_exitcode => {
+                    use std::io::Write;
+                    std::io::stdout().flush()?;
+                    telemetry::exit(2);
+                }
+                r => r.map(|_| ()),
+            },
+            Commands::Show {
+                ref plan_file,
+                json,
+            } => cmd_show(plan_file, json),
+            Commands::Apply {
+                ref plan_file,
+                ref target,
+                auto_approve,
+                json: _,
+                refresh,
+            } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref(), refresh).await,
+            Commands::Destroy {
+                ref target,
+                auto_approve,
+                refresh,
+                suppress_forget_errors,
+                json: _,
+            } => cmd_destroy(&cli, target, auto_approve, refresh, suppress_forget_errors).await,
+            Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
+            Commands::State { ref command } => cmd_state(&cli, command).await,
+            Commands::Import {
+                ref command,
+                ref address,
+                ref id,
+            } => match (command, address, id) {
+                (Some(command), _, _) => cmd_import(&cli, command).await,
+                (None, Some(address), Some(id)) => {
+                    let (address, id) = (address.clone(), id.clone());
+                    cmd_import(&cli, &ImportCommands::Resource { address, id }).await
+                }
+                _ => unreachable!("clap requires a subcommand or ADDRESS and ID"),
+            },
+            Commands::Query {
+                ref sql,
+                ref format,
+                schema,
+            } => match sql {
+                Some(sql) if !schema => cmd_query(&cli, sql, format).await,
+                _ => cmd_query_schema(&cli, format).await,
+            },
+            Commands::Workspace { ref command } => cmd_workspace(&cli, command).await,
+            Commands::Graph { ref graph_type } => cmd_graph(&cli, graph_type).await,
+            Commands::Providers => cmd_providers(&cli).await,
+            Commands::Drift { no_refresh } => cmd_drift(&cli, !no_refresh).await,
+            Commands::Output {
+                ref name,
+                json,
+                raw,
+            } => cmd_output(&cli, name.as_deref(), json, raw).await,
+            Commands::Validate { json } => cmd_validate(&cli, json),
+            Commands::Version { json } => cmd_version(json),
+            Commands::BlastRadius {
+                ref resource,
+                plan,
+                state,
+                reverse,
+            } => cmd_blast_radius(&cli, resource.as_deref(), plan, state, reverse).await,
+            Commands::History {
+                ref address,
+                limit,
+                json,
+            } => cmd_history(&cli, address, limit, json).await,
+            Commands::Watch => cmd_watch().await,
+        })
+    }
+    .instrument(root)
+    .await?;
     if let (Some(e), true) = (result.as_ref().err(), output::json_ui::enabled()) {
         // Reported as a diagnostic message; failed resources were reported already.
         output::json_ui::flush_warnings();
@@ -873,16 +834,17 @@ async fn main() -> Result<()> {
         }
         if e.downcast_ref::<state::lock::Interrupted>().is_none() {
             provider::protocol::kill_live_providers();
-            std::process::exit(1);
+            telemetry::exit(1);
         }
     }
     if let Some(e) = result.as_ref().err() {
         if e.downcast_ref::<state::lock::Interrupted>().is_some() {
             provider::protocol::kill_live_providers();
             eprintln!("\n{}", "Interrupted. State locks were released.".yellow());
-            std::process::exit(130);
+            telemetry::exit(130);
         }
     }
+    telemetry::shutdown();
     result
 }
 
@@ -1532,18 +1494,34 @@ async fn existing_tfstate(
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
 /// plan knows an empty workspace is really empty.
 async fn record_import(backend: &dyn StateBackend, ws_id: &str, imported: usize) -> Result<()> {
+    let provenance = run_provenance();
+    let run_started = std::time::Instant::now();
     let run_id = backend
-        .start_run(
-            ws_id,
-            "import",
-            imported as i32,
-            state::lock::process_holder(),
-            state::lock::agent_id(),
-        )
+        .start_run(ws_id, "import", imported as i32, &provenance)
         .await?;
+    telemetry::audit_run_started(&provenance, &run_id, "import");
     backend
         .complete_run(&run_id, "succeeded", imported as i32, 0, None)
-        .await
+        .await?;
+    telemetry::audit_run_completed(
+        &run_id,
+        "import",
+        "succeeded",
+        None,
+        imported as i32,
+        0,
+        run_started,
+    );
+    Ok(())
+}
+
+/// Who started this run, for its row.
+fn run_provenance() -> state::models::RunProvenance {
+    state::models::RunProvenance {
+        holder: state::lock::process_holder().to_string(),
+        agent_id: state::lock::agent_id().map(String::from),
+        ..Default::default()
+    }
 }
 
 /// Refuse to plan an empty default workspace whose configuration has Terraform state that was
@@ -2342,15 +2320,17 @@ async fn cmd_apply(
         }
 
         output::json_ui::set_applying(&plan);
+        let provenance = run_provenance();
+        let run_started = std::time::Instant::now();
         let run_id = backend
             .start_run(
                 &ws.id,
                 "apply",
                 (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
-                state::lock::process_holder(),
-                state::lock::agent_id(),
+                &provenance,
             )
             .await?;
+        telemetry::audit_run_started(&provenance, &run_id, "apply");
 
         let summary = match engine
             .apply(
@@ -2373,6 +2353,15 @@ async fn cmd_apply(
                 let _ = backend
                     .complete_run(&run_id, status, 0, 0, Some(code))
                     .await;
+                telemetry::audit_run_completed(
+                    &run_id,
+                    "apply",
+                    status,
+                    Some(code),
+                    0,
+                    0,
+                    run_started,
+                );
                 return Err(match refused {
                     Some((code, message)) => {
                         state::error::Refused::error(code, format!("{message} {replan}"))
@@ -2391,6 +2380,15 @@ async fn cmd_apply(
                     Some("state_write_failed"),
                 )
                 .await;
+            telemetry::audit_run_completed(
+                &run_id,
+                "apply",
+                "failed",
+                Some("state_write_failed"),
+                0,
+                summary.failed as i32,
+                run_started,
+            );
             return Err(e);
         }
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -2425,6 +2423,15 @@ async fn cmd_apply(
                 (status == "failed").then_some("apply_failed"),
             )
             .await?;
+        telemetry::audit_run_completed(
+            &run_id,
+            "apply",
+            status,
+            (status == "failed").then_some("apply_failed"),
+            total_succeeded,
+            summary.failed as i32,
+            run_started,
+        );
         // Outputs (and dropping those no longer configured) still under the locks, from the
         // state this run saved: not once another run may hold them. Not after a failure, an
         // interrupt or lost locks (the run stopped). The summary follows the outputs'
@@ -2501,18 +2508,13 @@ async fn record_refusal(
         None if state::sqlite::is_busy(&e) => "state_busy",
         None => return e,
     };
-    if let Err(w) = backend
-        .record_refused_run(
-            workspace_id,
-            "apply",
-            state::lock::process_holder(),
-            state::lock::agent_id(),
-            code,
-            &format!("{e:#}"),
-        )
+    let provenance = run_provenance();
+    match backend
+        .record_refused_run(workspace_id, "apply", &provenance, code, &format!("{e:#}"))
         .await
     {
-        tracing::warn!(error = %format!("{w:#}"), "Failed to record the refused run");
+        Ok(run_id) => telemetry::audit_run_started(&provenance, &run_id, "apply"),
+        Err(w) => tracing::warn!(error = %format!("{w:#}"), "Failed to record the refused run"),
     }
     e
 }
@@ -3177,15 +3179,10 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any.
     let result = with_workspace_lock(cli, &*backend, &ws.id, async {
         // A run, as apply records, so the history rows of this sync share its id.
-        let run_id = backend
-            .start_run(
-                &ws.id,
-                "sync",
-                0,
-                state::lock::process_holder(),
-                state::lock::agent_id(),
-            )
-            .await?;
+        let provenance = run_provenance();
+        let run_started = std::time::Instant::now();
+        let run_id = backend.start_run(&ws.id, "sync", 0, &provenance).await?;
+        telemetry::audit_run_started(&provenance, &run_id, "sync");
         let synced = backend
             .sync_tfstate(&ws.id, &state_json, Some(&run_id))
             .await;
@@ -3196,6 +3193,15 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
         let completed = backend
             .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()), None)
             .await;
+        telemetry::audit_run_completed(
+            &run_id,
+            "sync",
+            status,
+            None,
+            succeeded,
+            i32::from(synced.is_err()),
+            run_started,
+        );
         let result = synced?;
         completed?;
         Ok(result)
@@ -3407,15 +3413,12 @@ async fn cmd_destroy(
         {
             bail!("State changed after this destroy plan was made (another run?). Re-run destroy.");
         }
+        let provenance = run_provenance();
+        let run_started = std::time::Instant::now();
         let run_id = backend
-            .start_run(
-                &ws.id,
-                "destroy",
-                deletes as i32,
-                state::lock::process_holder(),
-                state::lock::agent_id(),
-            )
+            .start_run(&ws.id, "destroy", deletes as i32, &provenance)
             .await?;
+        telemetry::audit_run_started(&provenance, &run_id, "destroy");
         let summary = engine
             .destroy(
                 &workspace,
@@ -3436,6 +3439,15 @@ async fn cmd_destroy(
                     Some("state_write_failed"),
                 )
                 .await;
+            telemetry::audit_run_completed(
+                &run_id,
+                "destroy",
+                "failed",
+                Some("state_write_failed"),
+                0,
+                summary.failed as i32,
+                run_started,
+            );
             return Err(e);
         }
         let status = if summary.failed == 0 && summary.skipped == 0 {
@@ -3452,6 +3464,15 @@ async fn cmd_destroy(
                 (status == "failed").then_some("apply_failed"),
             )
             .await?;
+        telemetry::audit_run_completed(
+            &run_id,
+            "destroy",
+            status,
+            (status == "failed").then_some("apply_failed"),
+            summary.destroyed as i32,
+            summary.failed as i32,
+            run_started,
+        );
         // As OpenTofu, a whole destroy leaves no root outputs in state.
         if targets.is_empty() && status == "succeeded" {
             backend.clear_outputs(&ws.id, "").await?;
@@ -5990,7 +6011,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         // Exit status 2 means drift, as `plan -detailed-exitcode` signals changes.
         use std::io::Write;
         std::io::stdout().flush()?;
-        std::process::exit(2);
+        telemetry::exit(2);
     }
 
     Ok(())
@@ -6343,7 +6364,7 @@ fn cmd_validate(cli: &Cli, json: bool) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&doc)?);
     if !valid {
-        std::process::exit(1);
+        telemetry::exit(1);
     }
     Ok(())
 }

@@ -9,7 +9,17 @@ use oxid::executor::engine::{PlanSummary, ResourceEngine};
 use oxid::hcl::parser::parse_hcl;
 use oxid::provider::manager::{instance_source, split_instance, ProviderManager};
 use oxid::state::backend::StateBackend;
+use oxid::state::models::RunProvenance;
 use oxid::state::sqlite::SqliteBackend;
+
+/// A run's provenance with only `holder` and `agent_id`, as runs were recorded before 0.9.
+fn prov(holder: &str, agent_id: Option<&str>) -> RunProvenance {
+    RunProvenance {
+        holder: holder.into(),
+        agent_id: agent_id.map(String::from),
+        ..Default::default()
+    }
+}
 
 const CONFIG: &str = r#"
 terraform {
@@ -149,7 +159,7 @@ async fn plan_is_identical_at_any_parallelism() {
         .await
         .unwrap();
     let apply_run = backend
-        .start_run(&ws_id, "apply", 20, "test", None)
+        .start_run(&ws_id, "apply", 20, &prov("test", None))
         .await
         .unwrap();
     let applied = engine
@@ -179,7 +189,7 @@ async fn plan_is_identical_at_any_parallelism() {
     }
 
     let destroy_run = backend
-        .start_run(&ws_id, "destroy", 20, "test", None)
+        .start_run(&ws_id, "destroy", 20, &prov("test", None))
         .await
         .unwrap();
     let destroyed = engine

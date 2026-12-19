@@ -1647,8 +1647,7 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
-        holder: &str,
-        agent_id: Option<&str>,
+        provenance: &RunProvenance,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_dt();
@@ -1661,8 +1660,8 @@ impl StateBackend for PostgresBackend {
         .bind(now)
         .bind(operation)
         .bind(resources_planned)
-        .bind(holder)
-        .bind(agent_id)
+        .bind(provenance.holder.as_str())
+        .bind(provenance.agent_id.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -1697,8 +1696,7 @@ impl StateBackend for PostgresBackend {
         &self,
         workspace_id: &str,
         operation: &str,
-        holder: &str,
-        agent_id: Option<&str>,
+        provenance: &RunProvenance,
         error_code: &str,
         message: &str,
     ) -> Result<String> {
@@ -1714,12 +1712,21 @@ impl StateBackend for PostgresBackend {
         .bind(run_status::REFUSED)
         .bind(operation)
         .bind(message)
-        .bind(holder)
-        .bind(agent_id)
+        .bind(provenance.holder.as_str())
+        .bind(provenance.agent_id.as_deref())
         .bind(error_code)
         .execute(&self.pool)
         .await?;
         Ok(id)
+    }
+
+    async fn record_plan_run(
+        &self,
+        _workspace_id: &str,
+        _provenance: &RunProvenance,
+        _resources_planned: i32,
+    ) -> Result<String> {
+        anyhow::bail!("not yet")
     }
 
     async fn record_resource_results(

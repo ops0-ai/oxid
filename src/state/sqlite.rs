@@ -877,8 +877,7 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         operation: &str,
         resources_planned: i32,
-        holder: &str,
-        agent_id: Option<&str>,
+        provenance: &RunProvenance,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now();
@@ -886,7 +885,15 @@ impl StateBackend for SqliteBackend {
         conn.execute(
             "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, holder, agent_id)
              VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7)",
-            params![id, workspace_id, now, operation, resources_planned, holder, agent_id],
+            params![
+                id,
+                workspace_id,
+                now,
+                operation,
+                resources_planned,
+                provenance.holder,
+                provenance.agent_id
+            ],
         )?;
         Ok(id)
     }
@@ -914,8 +921,7 @@ impl StateBackend for SqliteBackend {
         &self,
         workspace_id: &str,
         operation: &str,
-        holder: &str,
-        agent_id: Option<&str>,
+        provenance: &RunProvenance,
         error_code: &str,
         message: &str,
     ) -> Result<String> {
@@ -938,8 +944,8 @@ impl StateBackend for SqliteBackend {
                 run_status::REFUSED,
                 operation,
                 message,
-                holder,
-                agent_id,
+                provenance.holder,
+                provenance.agent_id,
                 error_code
             ],
         );
@@ -949,6 +955,15 @@ impl StateBackend for SqliteBackend {
         }
         inserted?;
         Ok(id)
+    }
+
+    async fn record_plan_run(
+        &self,
+        _workspace_id: &str,
+        _provenance: &RunProvenance,
+        _resources_planned: i32,
+    ) -> Result<String> {
+        anyhow::bail!("not yet")
     }
 
     async fn record_resource_results(
