@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased (0.7.2)
+
+### Upgrading from 0.7.1
+
+- **Usage errors exit with status 1**, as in OpenTofu, not 2 (which means "changes" under `-detailed-exitcode`).
+- **Unknown one-dash flags are refused** (`flag provided but not defined: -foo`) instead of being read as short flags: `plan -chdir=x` used to set the configuration directory to `hdir=x`. Short flags with an attached value (`-p5`) are refused the same way; write `-p 5`.
+- **`oxid state list` prints one address per line**, as `tofu state list`; the table is gone (`oxid state show` and `oxid query` have the details).
+- `-refresh`, `-input`, `-lock` and `workspace select -or-create` take their value only as `-flag=value` (`-refresh false` no longer works; `-refresh` alone is `true`), as in OpenTofu.
+
+### Added
+
+- Global `-chdir=DIR` before the command, as in OpenTofu.
+- Accepted for OpenTofu CI scripts: `-no-color` (all commands), `-refresh`/`-refresh=…` on `apply` too, `-lock=…`, `-compact-warnings` and `-concise` (no effect). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`, `-get=…` and `-backend=…` (no effect) and `-backend-config=…` (ignored, with a notice saying where oxid keeps state).
+- `TF_CLI_ARGS`, `TF_CLI_ARGS_<command>` and `TF_INPUT`, handled as OpenTofu handles them; a flag given twice takes the last value.
+- `-version` and `--version`, as `oxid version`.
+- `oxid workspace show`, `oxid workspace select -or-create NAME`, and `oxid init` creates the workspace `TF_WORKSPACE` names when missing, as `tofu init` does.
+- `oxid import ADDRESS ID`, as `tofu import` (same as `oxid import resource`).
+- `oxid state pull`: the state as a Terraform state file on stdout (as `state export`).
+- `oxid validate -json`, in the format of `tofu validate -json`.
+- A saved plan applied without the variable values it was made with (a separate CI job) is refused naming the variables that differ and the `-var` (names only) and `-var-file` options of the plan.
+
+### Fixed
+
+- A whole `oxid destroy` removes the root outputs from state, as OpenTofu does.
+
 ## v0.7.1 (2026-12-18)
 
 ### Upgrading from 0.7.0

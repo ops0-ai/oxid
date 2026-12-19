@@ -160,6 +160,7 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 oxid init                              # install modules and providers, create state, import existing state
 oxid init -upgrade                     # allow module and provider versions other than the pinned ones
 oxid init -plugin-dir=PATH             # install providers only from this local directory (repeatable)
+oxid -chdir=infra plan                 # run in another directory (before the command, as tofu)
 oxid plan                              # preview changes
 oxid plan -json                        # stream OpenTofu's machine-readable UI (one JSON object per line)
 oxid plan --json                       # the plan as one JSON document (as oxid show --json)
@@ -172,7 +173,7 @@ oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy t
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
-oxid state list                        # list managed resources
+oxid state list                        # managed resource addresses, one per line (as tofu)
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
 oxid state rm <address>                # forget a resource (or every one in a module instance, in one transaction) without destroying it
@@ -183,8 +184,10 @@ oxid state recover <file>              # save the objects of .oxid/errored-<run>
 oxid state pending clear <address>     # forget a journaled create that never happened
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid state export [-out=FILE]          # write the state as a Terraform .tfstate (holds secrets)
+oxid state pull                        # the same, to stdout
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import resource <address> <id>    # import one existing resource by its provider ID
+oxid import <address> <id>             # the same, as tofu import
 oxid query "SQL"                       # query state with SQL (--format table|json|csv; secrets redacted)
 oxid query --schema                    # the tables and columns a query can read
 oxid blast-radius <resource>           # downstream impact analysis
@@ -197,9 +200,10 @@ oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
 oxid providers                         # required providers, source and locked version
-oxid workspace new|select|list|delete  # workspaces; the selected one applies to other commands
-                                       # (`new` switches to it; `delete -force` if it has resources)
+oxid workspace new|select|list|delete|show  # workspaces; the selected one applies to other commands
+                                       # (`new` and `select -or-create` switch to it; `delete -force` if it has resources)
 oxid validate                          # validate configuration
+oxid validate -json                    # the result in tofu's validate -json format (exit 1 if invalid)
 oxid version [-json]                   # oxid version, OpenTofu version it follows (-json: terraform_version), locked providers
 ```
 
@@ -211,7 +215,19 @@ outside of Terraform" only when they matter to the plan. `oxid plan` doesn't lis
 `oxid drift` doesn't filter them, because working out which attributes matter needs a full plan.
 
 Terraform-style single-dash flags work too: `-auto-approve`, `-out=tfplan`, `-detailed-exitcode`,
-`-lock-timeout=30s`, `-input=false`.
+`-lock-timeout=30s`, `-input=false`. An unknown one (`-foo`) is refused rather than read as short
+flags, and usage errors exit with status 1, as in OpenTofu (2 means "changes" with
+`-detailed-exitcode`). `-version`, `--version` and `version` all print the version.
+
+OpenTofu's CI flags are accepted: `-no-color`, `-refresh`/`-refresh=false` (plan, apply, destroy),
+`-input=false`; `-lock=false`, `-compact-warnings` and `-concise` have no effect (oxid always
+takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`,
+`-get=…` and `-backend=…` with no effect, and `-backend-config=…` with a notice that it is ignored:
+oxid keeps state in `.oxid/oxid.db` (`-w`), or in PostgreSQL with `OXID_DATABASE_URL`.
+
+`TF_CLI_ARGS` and `TF_CLI_ARGS_<command>` (`TF_CLI_ARGS_plan`, `TF_CLI_ARGS_state_list`) add
+shell-quoted arguments right after the command name, before those on the command line (a flag
+given twice takes the last value), and `TF_INPUT=false` (or `0`) is `-input=false`, as in OpenTofu.
 The global options `-c`, `-w`, `-p`/`-parallelism=N`, `-lock-timeout=<duration>` (retry a held lock
 that long; default `0s`, fail at once) and `-input=false` (never prompt: `apply` and `destroy` then
 need `-auto-approve`) go before or after the subcommand.
@@ -325,7 +341,9 @@ nothing, when anything it was made from has changed:
 The refusal prints the command that makes the plan again, with the same `-target`s and file
 (`oxid plan -target=time_sleep.gateway -out=gateway.plan`, then `oxid apply gateway.plan`; for
 `oxid apply -auto-approve`, the same `apply` line), to run with the same `-var`, `-var-file`, `-c`
-and `-w` options. Pull first if your checkout may be older than
+and `-w` options. When only variable values differ (a separate CI job without the plan job's
+`-var` options, say), the refusal names those variables and the `-var` (names only) and
+`-var-file` options the plan was made with. Pull first if your checkout may be older than
 the change that made the plan stale: a plan made from it would revert that change. `apply
 -auto-approve` and `apply <planfile>` show the plan only once the locks are taken and the plan is
 known to be current, so a refused apply prints only the refusal; `apply` with a prompt still shows
@@ -350,7 +368,9 @@ writes it owner-only (0600 on Unix); treat it, and any CI artifact holding it, a
 
 The workspace a command uses is, in order: `OXID_WORKSPACE`, `TF_WORKSPACE` (both for one process,
 checked like `workspace select`, which refuses while either is set), the one `oxid workspace
-select` wrote to `.oxid/.workspace`, then `default`.
+select` wrote to `.oxid/.workspace`, then `default`. As `tofu init`, `oxid init` creates the
+workspace `TF_WORKSPACE` (or `OXID_WORKSPACE`) names when it does not exist; other commands refuse a
+missing one. `oxid workspace show` prints the workspace in use.
 
 #### Locks and crashes
 
