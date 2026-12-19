@@ -471,7 +471,7 @@ As built in T2 (where the design was unclear or wrong against the code, the safe
   --no-refresh`, `state export`, `import resource`, `validate`) expand such a `count`/`for_each`
   to the instances state holds under that address, which is what they act on. OpenTofu also reads
   a data source at plan when it depends on a managed resource with no pending change; Oxid does
-  not, and such an expansion errors.
+  not, and such an expansion errors (0.7.2 does, design 0005).
 - **Edges.** A child's `var.x` contributes the references of the call's argument in the caller;
   `module.c.o` contributes the references of the output's value, `precondition`s and `depends_on`
   in the child, the same way `resolve_through_locals` (`:634`) expands locals. `module.*` is
@@ -719,7 +719,7 @@ As built in T6 (where the design was unclear or wrong against the code, the safe
 - **T5's hand-off.** (1) Plan builds with `Expansion::Data`; while expansions wait, it reads the
   data sources they wait for (every instance of each, with what they read, which must be data
   sources: one reading a managed resource leaves the expansion unknown and the plan fails with
-  its error) through the same planner, and builds again; the reads are reused, not read twice.
+  its error; 0.7.2 plans managed resources there too, design 0005) through the same planner, and builds again; the reads are reused, not read twice.
   Apply builds from the plan's `Read` changes (whole data sources only), and so do
   `store_outputs` and the `-target` warning; destroy and the commands above build from stored
   rows. (2) No graph with waiting expansions is planned, searched for orphans or targeted: plan

@@ -27,8 +27,9 @@ again. This change lets them wait for managed resources too.
 - **Plan** (`expanded_graph`, `src/executor/engine.rs`). While expansions wait, plan what they
   wait for, data sources and managed resources, with everything those read, through the same
   planner as before (now with every stored row's prior state), and build again with their
-  planned values. Only the instances of the resources the expansions read go into the values
-  (a resource only read on the way may be planned in part); an instance planned with no value
+  planned values. Of the managed resources, only those the expansions read go into the values
+  (one only read on the way may be planned in part; data sources go in as before); an instance
+  planned with no value
   (a data source read at apply) leaves the expansion unknown, and an expansion still not known
   fails with its error, as today. Nothing waits after the loop, so T6's invariant holds: no
   graph with waiting expansions is planned, searched for orphans or targeted.
@@ -96,7 +97,10 @@ configuration decoded against the schema in the deferred path), OpenTofu's parti
 `tests/plan_time_expansion_test.rs` (the root configurations above, through the CLI),
 `tests/modules_graph_test.rs` (`pending` waits for a managed resource, expands from a known
 planned value, refuses an unknown one, expands from state), `tests/cli_regressions_test.rs`
-(`data_sources_reaching_pending_changes_through_locals_are_read_during_plan`).
+(`data_sources_reaching_pending_changes_through_locals_are_read_during_plan`: root and module).
+`test_unexpanded_module_rows_are_not_orphans` (`tests/modules_engine_test.rs`) keeps T6's
+invariant with a data source read at apply (its resource is replaced); with no change pending
+the call now expands, as in OpenTofu.
 
 ## Gates
 
