@@ -117,7 +117,8 @@ impl std::error::Error for ProviderNotKnown {}
 
 /// Registry and download requests fail when a connection takes this long to open...
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// ...or when a response goes this long without a byte (a stalled download).
+/// ...or when its response headers, or then the next chunk of its body, take this long (a
+/// stalled download). Not a total timeout: providers run to hundreds of MB on slow links.
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The OpenTofu/Terraform provider registry client.
@@ -144,7 +145,6 @@ impl RegistryClient {
 
     pub fn with_base_url(base_url: &str) -> Self {
         Self {
-            // No total timeout: providers run to hundreds of MB on slow links.
             http: reqwest::Client::builder()
                 .connect_timeout(HTTP_CONNECT_TIMEOUT)
                 .read_timeout(HTTP_READ_TIMEOUT)
