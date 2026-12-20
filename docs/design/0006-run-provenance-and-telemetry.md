@@ -282,9 +282,9 @@ Every provenance column is written **only by the INSERT**. No UPDATE touches the
 `cloud_identities` has one entry per configured provider instance (section 5):
 
 ```json
-[{"provider": "registry.terraform.io/hashicorp/aws", "config": "aws.west",
+[{"provider": "registry.terraform.io/hashicorp/aws", "config": "registry.terraform.io/hashicorp/aws.west",
   "region": "us-west-2", "account": "123456789012",
-  "principal": "arn:aws:iam::123456789012:role/deploy", "profile": null,
+  "principal": "arn:aws:iam::123456789012:role/deploy",
   "sources": {"region": "config", "principal": "config", "account": "derived"}}]
 ```
 
@@ -543,20 +543,23 @@ of scope for 0.9.0 (section 13).
 
 ### 5.3 User-agent tag (the join to cloud audit logs)
 
-`ProviderConnection::start` (`protocol.rs:455`) sets two variables in every provider's
+`ProviderConnection::start` (`protocol.rs:455`) sets one variable in every provider's
 environment:
 
 - `TF_APPEND_USER_AGENT` = the user's value, if any, plus a space plus
   `oxid-invocation/<invocation_id>`. If the user's value already contains the token, nothing
   is added.
-- `GOOGLE_TERRAFORM_USERAGENT_EXTENSION`, built the same way.
+- `GOOGLE_TERRAFORM_USERAGENT_EXTENSION` is left as the user set it: the Google provider
+  appends both it and `TF_APPEND_USER_AGENT`, so tagging both sent the token twice (seen live
+  with google 6.50.0 and google-beta 8.12.0).
 
 What the providers do with them:
 
 - The AWS provider documents that `TF_APPEND_USER_AGENT` is "directly appended to the
   `User-Agent` header". CloudTrail records `userAgent`, up to 1 KB (reports security-2 and
   identity-2).
-- The Google provider documents `GOOGLE_TERRAFORM_USERAGENT_EXTENSION`.
+- The Google provider appends `TF_APPEND_USER_AGENT` too; GCP audit logs record it as
+  `protoPayload.requestMetadata.callerSuppliedUserAgent`.
 - Azure is not claimed.
 
 The token is about 48 bytes. It uses `invocation_id`, not the run id: providers start before

@@ -722,16 +722,7 @@ fn test_child_env_user_agent_and_headers() {
         }
     };
     let (set, remove) = child_env(get(&[]));
-    assert_eq!(
-        set,
-        [
-            ("TF_APPEND_USER_AGENT".to_string(), token.clone()),
-            (
-                "GOOGLE_TERRAFORM_USERAGENT_EXTENSION".to_string(),
-                token.clone()
-            ),
-        ]
-    );
+    assert_eq!(set, [("TF_APPEND_USER_AGENT".to_string(), token.clone())]);
     let mut remove = remove;
     remove.sort();
     assert_eq!(
@@ -747,8 +738,11 @@ fn test_child_env_user_agent_and_headers() {
         ("TF_APPEND_USER_AGENT", "foo"),
         ("GOOGLE_TERRAFORM_USERAGENT_EXTENSION", "bar/1"),
     ]));
-    assert_eq!(set[0].1, format!("foo {token}"));
-    assert_eq!(set[1].1, format!("bar/1 {token}"));
+    // Google's own variable is left as the user set it: the provider appends both.
+    assert_eq!(
+        set,
+        [("TF_APPEND_USER_AGENT".to_string(), format!("foo {token}"))]
+    );
     // Already tagged: unchanged (not set again).
     let tagged: &'static str = Box::leak(format!("x {token}").into_boxed_str());
     let pairs: &'static [(&'static str, &'static str)] = Box::leak(Box::new([

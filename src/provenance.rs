@@ -961,15 +961,15 @@ pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>
     let mut set = Vec::new();
     if get("OXID_NO_USER_AGENT_TAG").as_deref() != Some("1") {
         let token = format!("oxid-invocation/{}", invocation_id());
-        for name in [
-            "TF_APPEND_USER_AGENT",
-            "GOOGLE_TERRAFORM_USERAGENT_EXTENSION",
-        ] {
-            let value = match get(name) {
-                Some(v) if v.contains(&token) => continue,
-                Some(v) if !v.trim().is_empty() => format!("{v} {token}"),
-                _ => token.clone(),
-            };
+        // The AWS and Google providers both append it; Google also appends its own
+        // GOOGLE_TERRAFORM_USERAGENT_EXTENSION, so tagging that too sent the token twice.
+        let name = "TF_APPEND_USER_AGENT";
+        let value = match get(name) {
+            Some(v) if v.contains(&token) => None,
+            Some(v) if !v.trim().is_empty() => Some(format!("{v} {token}")),
+            _ => Some(token.clone()),
+        };
+        if let Some(value) = value {
             set.push((name.to_string(), value));
         }
     }

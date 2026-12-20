@@ -150,11 +150,11 @@ they start, are not listed. With default credential chains (SSO, instance profil
 principal oxid would use is unknown without a call to the cloud, and is left out.
 
 **User-agent tag.** Providers get `oxid-invocation/<invocation_id>` appended to
-`TF_APPEND_USER_AGENT` and `GOOGLE_TERRAFORM_USERAGENT_EXTENSION`, which the AWS and Google
-providers document adding to their `User-Agent`: find a run's cloud calls with
+`TF_APPEND_USER_AGENT`, which the AWS and Google providers add to their `User-Agent`: find a run's cloud calls with
 `SELECT invocation_id FROM runs WHERE id = '<run>'`, then in CloudTrail Lake
-`... WHERE userAgent LIKE '%oxid-invocation/<invocation_id>%'`. `OXID_NO_USER_AGENT_TAG=1` leaves
-both variables as you set them. Providers never get the collector's `OTEL_EXPORTER_OTLP_*HEADERS`
+`... WHERE userAgent LIKE '%oxid-invocation/<invocation_id>%'`, or in GCP audit logs
+`gcloud logging read 'protoPayload.requestMetadata.callerSuppliedUserAgent:"oxid-invocation/<invocation_id>"'`.
+`OXID_NO_USER_AGENT_TAG=1` (exactly `1`) leaves it as you set it. Providers never get the collector's `OTEL_EXPORTER_OTLP_*HEADERS`
 variables, nor an `OTEL_EXPORTER_OTLP_*ENDPOINT` that holds a user name, password, query string
 or fragment.
 

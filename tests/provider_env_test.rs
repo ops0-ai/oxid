@@ -126,10 +126,7 @@ fn test_provider_env_drops_collector_headers_and_tags_user_agent() {
     assert!(token["oxid-invocation/".len()..]
         .bytes()
         .all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(
-        var(&dumped, "GOOGLE_TERRAFORM_USERAGENT_EXTENSION"),
-        Some(token)
-    );
+    assert_eq!(var(&dumped, "GOOGLE_TERRAFORM_USERAGENT_EXTENSION"), None);
     // Not leaked to oxid's own output either.
     let text = format!(
         "{}{}",
@@ -144,9 +141,13 @@ fn test_provider_env_user_agent_opt_out() {
     let (_, dumped) = stub_env(&[
         ("OXID_NO_USER_AGENT_TAG", "1".into()),
         ("TF_APPEND_USER_AGENT", "mine/1".into()),
+        ("GOOGLE_TERRAFORM_USERAGENT_EXTENSION", "goog/2".into()),
     ]);
     assert_eq!(var(&dumped, "TF_APPEND_USER_AGENT"), Some("mine/1"));
-    assert_eq!(var(&dumped, "GOOGLE_TERRAFORM_USERAGENT_EXTENSION"), None);
+    assert_eq!(
+        var(&dumped, "GOOGLE_TERRAFORM_USERAGENT_EXTENSION"),
+        Some("goog/2")
+    );
     assert!(!dumped.contains("oxid-invocation/"));
 }
 
