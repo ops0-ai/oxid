@@ -744,13 +744,16 @@ async fn main() -> Result<()> {
             return Err(e);
         }
     }
-    let root = telemetry::root_span(
-        &captured.provenance,
-        matches.subcommand_name().unwrap_or_default(),
-    );
-    // `Ok` wraps the command's result; an `Err` from the block returns from `main`, as `?` did.
+    // The subcommand path (`state rm`, `import tfstate`); never an argument.
+    let mut command = Vec::new();
+    let mut m = &matches;
+    while let Some((name, sub)) = m.subcommand() {
+        command.push(name);
+        m = sub;
+    }
+    let root = telemetry::root_span(&captured.provenance, &command.join(" "));
     let result = async {
-        anyhow::Ok(match cli.command {
+        let result = match cli.command {
             Commands::Init {
                 upgrade,
                 ref plugin_dir,
@@ -768,8 +771,10 @@ async fn main() -> Result<()> {
             } => match cmd_plan(&cli, target, json, refresh, destroy, out_file.as_deref()).await {
                 Ok(true) if detailed_exitcode => {
                     use std::io::Write;
-                    std::io::stdout().flush()?;
-                    Err(ExitStatus(2).into())
+                    match std::io::stdout().flush() {
+                        Ok(()) => Err(ExitStatus(2).into()),
+                        Err(e) => Err(e.into()),
+                    }
                 }
                 r => r.map(|_| ()),
             },
@@ -836,18 +841,19 @@ async fn main() -> Result<()> {
                 json,
             } => cmd_history(&cli, address, limit, json).await,
             Commands::Watch => cmd_watch().await,
-        })
+        };
+        // A failed or refused run, not an exit status: the code only, as on node spans.
+        if result
+            .as_ref()
+            .is_err_and(|e| e.downcast_ref::<ExitStatus>().is_none())
+        {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+        }
+        result
     }
     .instrument(root)
     .await;
     // The root span has ended: flushed with everything else.
-    let result = match result {
-        Ok(result) => result,
-        Err(e) => {
-            telemetry::shutdown();
-            return Err(e);
-        }
-    };
     if let Some(ExitStatus(code)) = result.as_ref().err().and_then(|e| e.downcast_ref()) {
         telemetry::exit(*code);
     }
@@ -2176,8 +2182,12 @@ fn lock_digest() -> Result<Option<String>> {
     }
 }
 
-/// Read a plan file written by `plan -out`, refusing one modified or damaged since.
-fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>> {
+/// Read a plan file written by `plan -out`, refusing one modified or damaged since. `origin` is
+/// set as soon as the file is known intact, so a refusal after that can record the plan.
+fn read_plan_file(
+    path: &str,
+    origin: &mut Option<PlanOrigin>,
+) -> Result<SavedPlan<executor::engine::PlanSummary>> {
     let data = std::fs::read(path).context(format!("Failed to read plan file: {}", path))?;
     // Parse errors are not shown: serde's messages can quote values, which may be secrets.
     let file: PlanFile = serde_json::from_slice(&data).map_err(|_| {
@@ -2197,6 +2207,10 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
             "{path}: integrity check failed: the plan file was modified or damaged after `oxid plan` wrote it. Re-run `oxid plan -out`."
         );
     }
+    *origin = Some(PlanOrigin {
+        sha256: file.sha256.clone(),
+        made_by: None,
+    });
     // The version first: another version may not parse.
     #[derive(serde::Deserialize)]
     struct Made {
@@ -2229,10 +2243,13 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
     saved.made_by = saved.made_by.map(provenance::sanitize_plan_maker);
     saved.sha256 = file.sha256;
+    if let Some(origin) = origin {
+        origin.made_by = saved.made_by.clone();
+    }
     Ok(saved)
 }
 
-/// The plan in `path` and its targets, if it was made from what is here now (the oxid version is checked
+/// The plan in `path` and its targets (`origin`: the plan, once read), if it was made from what is here now (the oxid version is checked
 /// when it is read): the same selected workspace, configuration and variable values, and lock file. Row versions are checked
 /// later, under the locks, as for any plan.
 fn saved_plan_for(
@@ -2241,8 +2258,9 @@ fn saved_plan_for(
     (config_sha256, lock_sha256): (String, Option<String>),
     ws: &state::models::Workspace,
     workspace: &config::types::WorkspaceConfig,
-) -> Result<(executor::engine::PlanSummary, Vec<String>, PlanOrigin)> {
-    let saved = read_plan_file(path)?;
+    origin: &mut Option<PlanOrigin>,
+) -> Result<(executor::engine::PlanSummary, Vec<String>)> {
+    let saved = read_plan_file(path, origin)?;
     let stale = |what: &str| {
         state::error::Refused::error(
             "saved_plan_mismatch",
@@ -2296,11 +2314,7 @@ fn saved_plan_for(
     if saved.lock_sha256 != lock_sha256 {
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
     }
-    let origin = PlanOrigin {
-        sha256: saved.sha256,
-        made_by: saved.made_by,
-    };
-    Ok((saved.plan, saved.targets, origin))
+    Ok((saved.plan, saved.targets))
 }
 
 /// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
@@ -2320,7 +2334,7 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
 fn cmd_show(plan_file: &str, json: bool) -> Result<()> {
     use executor::engine::PlanSummary;
 
-    let plan: PlanSummary = read_plan_file(plan_file)?.plan;
+    let plan: PlanSummary = read_plan_file(plan_file, &mut None)?.plan;
 
     if json {
         output::formatter::print_plan_json(&plan);
@@ -2380,10 +2394,17 @@ async fn cmd_apply(
 
     // Plan first, or the saved plan
     let (plan, targets, origin) = match (plan_file, here) {
-        (Some(path), Some(here)) => match saved_plan_for(path, here, &ws, &workspace) {
-            Ok((plan, targets, origin)) => (plan, targets, Some(origin)),
-            Err(e) => return Err(record_refusal(&*backend, &ws.id, "apply", None, e).await),
-        },
+        (Some(path), Some(here)) => {
+            let mut origin = None;
+            match saved_plan_for(path, here, &ws, &workspace, &mut origin) {
+                Ok((plan, targets)) => (plan, targets, origin),
+                Err(e) => {
+                    return Err(
+                        record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await,
+                    )
+                }
+            }
+        }
         _ => (
             engine
                 .plan(&workspace, &*backend, &ws.id, refresh, targets, false)

@@ -944,14 +944,15 @@ const OTLP_ENDPOINTS: [&str; 4] = [
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
 ];
 
-/// Whether `url` may carry userinfo (`https://user:pass@host`, or `user:pass@host`, which a
-/// URL parser reads as a scheme and a path): any `@` counts.
-fn has_userinfo(url: &str) -> bool {
-    url.contains('@')
+/// Whether `url` may carry a credential: userinfo (`https://user:pass@host`, or
+/// `user:pass@host`, which a URL parser reads as a scheme and a path; any `@` counts), or a
+/// query or fragment (`?token=…`).
+fn may_hold_credentials(url: &str) -> bool {
+    url.contains(['@', '?', '#'])
 }
 
 /// A provider's environment changes, from the variable lookup `get`: the variables to set,
-/// and the names to remove (the collector headers, and endpoints with userinfo). The
+/// and the names to remove (the collector headers, and endpoints that may hold credentials). The
 /// user-agent tag is appended to the user's own value (unless it already holds it, or
 /// `OXID_NO_USER_AGENT_TAG=1`); nothing else is changed.
 pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>, Vec<String>) {
@@ -972,7 +973,7 @@ pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>
     }
     let endpoints = OTLP_ENDPOINTS
         .into_iter()
-        .filter(|n| get(n).is_some_and(|v| has_userinfo(&v)));
+        .filter(|n| get(n).is_some_and(|v| may_hold_credentials(&v)));
     let remove = OTLP_HEADERS.into_iter().chain(endpoints);
     (set, remove.map(String::from).collect())
 }

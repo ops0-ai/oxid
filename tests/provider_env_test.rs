@@ -151,7 +151,7 @@ fn test_provider_env_user_agent_opt_out() {
 }
 
 #[test]
-fn test_provider_env_drops_collector_endpoints_with_userinfo() {
+fn test_provider_env_drops_collector_endpoints_with_credentials() {
     let (_, dumped) = stub_env(&[
         (
             "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -165,10 +165,15 @@ fn test_provider_env_drops_collector_endpoints_with_userinfo() {
             "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
             "https://collector.example/v1/logs".into(),
         ),
+        (
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            format!("https://collector.example/v1/metrics?token={CANARY}"),
+        ),
     ]);
     assert!(!dumped.contains(CANARY), "{dumped}");
     assert_eq!(var(&dumped, "OTEL_EXPORTER_OTLP_ENDPOINT"), None);
     assert_eq!(var(&dumped, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), None);
+    assert_eq!(var(&dumped, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"), None);
     // Without credentials, an endpoint is inherited as it is.
     assert_eq!(
         var(&dumped, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),

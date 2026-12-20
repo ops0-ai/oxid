@@ -576,6 +576,8 @@ is left unchanged: OpenTofu's own authenticated OTEL export needs those headers.
 - **Removed:** every `OTEL_EXPORTER_OTLP_*HEADERS` variable (`OTEL_EXPORTER_OTLP_HEADERS` and
   the `_TRACES_`, `_LOGS_` and `_METRICS_` variants). These often carry collector API keys. The
   two OTLP client key and certificate paths are left alone, because a path is not a secret.
+  Also removed: each `OTEL_EXPORTER_OTLP_*ENDPOINT` that may hold a credential, one with an `@`
+  (userinfo), a `?` (a query, such as `?token=`) or a `#`.
 - **Not added:** oxid never injects a `TRACEPARENT` of its own in v1. Inherited `TRACEPARENT`
   and `TRACESTATE` are left as they are, as OpenTofu leaves them, so behaviour does not change.
 - Nothing else changes in the inherited environment.
@@ -586,7 +588,7 @@ is left unchanged: OpenTofu's own authenticated OTEL export needs those headers.
    never iterates the environment, and never stores variable names it was not told to read.
    No `TF_VAR_*` is read except the six Spacelift names of 4.3, by exact name.
 2. **No argv.** The command line, `-var` values, `-backend-config` values and `TF_CLI_ARGS` are
-   never recorded or exported. `oxid.command` is the subcommand name only.
+   never recorded or exported. `oxid.command` is the subcommand path only (`apply`, `state rm`).
 3. **Every string goes through the sanitizer (4.4)** before it is inserted, logged or exported.
 4. **Capture never fails or blocks.** It makes no network calls (no IMDS, STS or OIDC), runs no
    subprocesses (no git), and reads no files. It runs once per process.
@@ -653,7 +655,10 @@ is left unchanged: OpenTofu's own authenticated OTEL export needs those headers.
     at 10000);
   - `OTEL_EXPORTER_OTLP_CERTIFICATE` (a PEM CA added to the client).
 - **Variables left to the SDK:** `OTEL_SERVICE_NAME` (default `oxid`), `OTEL_BSP_*` and
-  `OTEL_BLRP_*`.
+  `OTEL_BLRP_*`. Except a `*_MAX_QUEUE_SIZE` of 0, which the SDK would take and then drop
+  everything: the specification's valid values are positive, and an invalid value is warned
+  about and treated as not set, so oxid warns (once per variable, apart from 6.11's export
+  warning, which must still be shown) and uses the default (2048).
 
   Client certificates (mTLS) are not supported in 0.9.0. They are unverified with a custom
   client, and are future work.
@@ -672,7 +677,7 @@ All spans use `target: "run_span"`, at info level. They are `tracing` spans; the
 
 | Span (OpenTofu's name) | Where | Attributes |
 |---|---|---|
-| `oxid` (root; OpenTofu's is `tofu`) | `main.rs:781`: the `match cli.command` future, `.instrument(root)` | `oxid.command`, `oxid.invocation_id`, `oxid.run.id` (recorded after `start_run`), `oxid.initiator.kind`, `oxid.actor`, `oxid.actor.source`, `oxid.agent`, `oxid.agent.session`, `oxid.ci.system`, `oxid.ci.run_url`, `oxid.vcs.commit`, `oxid.reason`, `oxid.plan.sha256` |
+| `oxid` (root; OpenTofu's is `tofu`) | `main`: the `match cli.command` future, `.instrument(root)` | `oxid.command`, `oxid.invocation_id`, `oxid.run.id` (recorded after `start_run`), `oxid.initiator.kind`, `oxid.actor`, `oxid.actor.source`, `oxid.agent`, `oxid.agent.session`, `oxid.ci.system`, `oxid.ci.run_url`, `oxid.vcs.commit`, `oxid.reason`, `oxid.plan.sha256`; `otel.status_code=ERROR` when the command fails or is refused (an exit status, such as 2 under `-detailed-exitcode` or from drift, is not a failure) |
 | `Plan phase` | `#[instrument(name = "Plan phase", target = "run_span", skip_all, fields(...))]` on `ResourceEngine::plan` (`engine.rs:447`) | `oxid.plan.mode` (`normal` or `destroy`), `oxid.plan.refresh` |
 | `Apply phase` | the same, on `ResourceEngine::apply` (`engine.rs:1345`) and `destroy` (`engine.rs:2556`) | `oxid.apply.mode` (`apply` or `destroy`) |
 | `Configure provider` | around `conn.configure` (`manager.rs:575`) | `oxid.provider.source`, `oxid.provider_config.address` |
@@ -990,7 +995,9 @@ fixtures, unless a test is marked otherwise.
    - In `B/`, run `GITHUB_ACTIONS=true GITHUB_ACTOR=merger GITHUB_EVENT_NAME=push
      GITHUB_RUN_ID=200 GITHUB_RUN_ATTEMPT=1 GITHUB_REPOSITORY=o/r
      GITHUB_SERVER_URL=https://github.com oxid apply p.bin`. Set `GITHUB_RUN_ATTEMPT=1` in `A/`
-     as well.
+     as well. A plan made with `-var`, `-var-file` or `TF_VAR_*` values is applied with the same
+     ones (`oxid apply -var password=… p.bin`): with other values it is refused as
+     `saved_plan_mismatch`.
    - A variant with `GITHUB_SERVER_URL` unset gives `ci_run_url` NULL, with the run id still in
      `details.ci`.
    - Assert:

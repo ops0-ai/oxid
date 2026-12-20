@@ -10,8 +10,9 @@
 - **`state rm` and `import ADDRESS ID` are now runs** (operations `state rm` and `import resource`), and their history rows carry the run's id. After either, a workspace emptied by hand counts as having run: `init` no longer imports a `terraform.tfstate` into it, and `plan` no longer refuses it.
 - **Applying a saved plan, and `destroy -refresh=false`, configure the providers before taking the locks** (as a fresh plan already did), so a provider that fails to configure now fails before a run row exists.
 - **Providers get a user-agent tag**: `oxid-invocation/<id>` is appended to `TF_APPEND_USER_AGENT` and `GOOGLE_TERRAFORM_USERAGENT_EXTENSION` in their environment. `OXID_NO_USER_AGENT_TAG=1` leaves both as you set them.
-- **Providers no longer inherit `OTEL_EXPORTER_OTLP_*HEADERS`**, nor an `OTEL_EXPORTER_OTLP_*ENDPOINT` holding a user name or password. YAML mode's `terraform` keeps them.
+- **Providers no longer inherit `OTEL_EXPORTER_OTLP_*HEADERS`**, nor an `OTEL_EXPORTER_OTLP_*ENDPOINT` holding a user name, password, query string (`?token=`) or fragment. YAML mode's `terraform` keeps them.
 - **The lock holder and `runs.agent_id` are cleaned**: an `OXID_AGENT_ID` or `USER` that looks like a key or token is no longer stored (the holder then reads `unknown@...`).
+- **sqlx's statement log lines are gone** on PostgreSQL: its `slow statement` warning (any statement over 1 s) printed the SQL to stderr, and `-v` printed every statement. oxid reports a slow `plan -out` row write once, in its own warning.
 - `TF_LOG` and `TF_LOG_PATH` are still not read by oxid (providers inherit them, as before).
 
 ### Added

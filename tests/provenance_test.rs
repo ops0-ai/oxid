@@ -775,6 +775,16 @@ fn test_child_env_user_agent_and_headers() {
         .iter()
         .all(|(k, _)| !k.starts_with("OTEL") && k != "TRACEPARENT"));
     assert!(remove.iter().all(|r| r.ends_with("_HEADERS")));
+    // An endpoint with userinfo, a query or a fragment may hold a credential: removed.
+    const NAME: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+    for pairs in [
+        &[(NAME, "https://u:p@c")],
+        &[(NAME, "https://c/v1?token=t")],
+        &[(NAME, "https://c/v1#t")],
+    ] {
+        let (_, remove) = child_env(get(pairs));
+        assert!(remove.contains(&NAME.to_string()), "{pairs:?}");
+    }
 }
 
 // ─── Plan maker ───
