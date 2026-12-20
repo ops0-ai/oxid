@@ -5458,12 +5458,15 @@ async fn cmd_blast_radius(
             if let Some(neighbors) = adjacency.get(&node) {
                 for &neighbor in neighbors {
                     if !depth_map.contains_key(&neighbor) && !start_indices.contains(&neighbor) {
-                        depth_map.insert(neighbor, depth + 1);
-                        queue.push_back((neighbor, depth + 1));
+                        // A barrier only orders: what comes after it is one step away.
+                        let next = depth + usize::from(!graph[neighbor].is_barrier());
+                        depth_map.insert(neighbor, next);
+                        queue.push_back((neighbor, next));
                     }
                 }
             }
         }
+        depth_map.retain(|&idx, _| !graph[idx].is_barrier());
 
         // Apply --state filter
         if let Some(ref deployed) = deployed_addresses {
@@ -5554,7 +5557,8 @@ async fn cmd_blast_radius(
                 dag::resource_graph::DagNode::DataSource { resource_type, .. } => {
                     format!("data.{}", resource_type)
                 }
-                dag::resource_graph::DagNode::Output { .. } => "output".to_string(),
+                dag::resource_graph::DagNode::Output { .. }
+                | dag::resource_graph::DagNode::Barrier { .. } => "output".to_string(),
             };
             *type_counts.entry(type_name).or_insert(0) += 1;
         }
@@ -5602,7 +5606,8 @@ async fn cmd_blast_radius(
                 let symbol = match &graph[*idx] {
                     dag::resource_graph::DagNode::Resource { .. } => "~".yellow(),
                     dag::resource_graph::DagNode::DataSource { .. } => "~".blue(),
-                    dag::resource_graph::DagNode::Output { .. } => "~".dimmed(),
+                    dag::resource_graph::DagNode::Output { .. }
+                    | dag::resource_graph::DagNode::Barrier { .. } => "~".dimmed(),
                 };
                 let kind = match &graph[*idx] {
                     dag::resource_graph::DagNode::Output { .. } => " (output)".dimmed(),

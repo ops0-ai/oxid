@@ -75,7 +75,7 @@ fn provider_of(g: &BuiltGraph, address: &str) -> String {
         | DagNode::DataSource {
             provider_source, ..
         } => provider_source.clone(),
-        DagNode::Output { .. } => panic!("an output"),
+        DagNode::Output { .. } | DagNode::Barrier { .. } => panic!("not a resource"),
     }
 }
 
@@ -646,8 +646,9 @@ data "null_data_source" "dz" { inputs = { k = null_resource.z.id } }"#,
 }
 
 /// Data sources that each name one instance of a resource wait for all of them (OpenTofu
-/// counts the resource), and are ordered after them with edges that grow with the
-/// instances, not their square.
+/// counts the resource), and are ordered after them through one barrier of the resource,
+/// with edges that grow with the instances, not their square, and none between data
+/// sources. `oxid graph` does not show the barrier.
 #[test]
 fn test_data_waits_ordering_grows_linearly() {
     let g = graph(&[(
@@ -674,6 +675,74 @@ data "null_data_source" "top" {
     assert!(petgraph::algo::has_path_connecting(
         &g.graph, per, top, None
     ));
+    let barriers: Vec<_> = (g.graph.node_weights())
+        .filter(|n| n.is_barrier())
+        .collect();
+    assert_eq!(barriers.len(), 1);
+    assert_eq!(barriers[0].address(), "(null_resource.per)");
+    let data_to_data = (g.graph.raw_edges().iter()).any(|e| {
+        matches!(g.graph[e.source()], DagNode::DataSource { .. })
+            && matches!(g.graph[e.target()], DagNode::DataSource { .. })
+    });
+    assert!(!data_to_data);
+    let dot = oxid::dag::resource_graph::to_dot(&g.graph);
+    assert!(!dot.contains("(null_resource.per)"), "{dot}");
+    assert_eq!(dot.matches(" -> ").count(), 200, "{dot}");
+}
+
+/// Data sources that reference resources and one another get exactly the edges their
+/// references give (QA cold review 5): no barrier where every instance waited for is
+/// before the data source already, no edge between data sources that do not reference each
+/// other (which made this valid configuration a cycle, pulled `z` into a `-target` of
+/// `consumer` and skipped unrelated data sources when one failed), and `oxid graph` as
+/// before.
+#[test]
+fn test_data_sources_get_only_their_own_edges() {
+    let g = graph(&[(
+        "main.tf",
+        r#"resource "null_resource" "a" {}
+resource "null_resource" "b" {}
+resource "null_resource" "z" {}
+data "null_data_source" "a1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d7.outputs["r"] }
+}
+data "null_data_source" "b3" {
+  inputs = { r = null_resource.b.id, x = data.null_data_source.c5.outputs["r"] }
+}
+data "null_data_source" "c5" { inputs = { r = null_resource.a.id } }
+data "null_data_source" "d7" { inputs = { r = null_resource.b.id } }
+data "null_data_source" "d0" { inputs = { r = null_resource.z.id } }
+data "null_data_source" "d1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d0.outputs["r"] }
+}
+data "null_data_source" "d5" { inputs = { r = null_resource.a.id } }
+resource "null_resource" "consumer" {
+  triggers = { v = data.null_data_source.d5.outputs["r"] }
+}"#,
+    )]);
+    assert!(!g.graph.node_weights().any(|n| n.is_barrier()));
+    for (d, before) in [
+        (
+            "data.null_data_source.a1",
+            &["data.null_data_source.d7", "null_resource.a"][..],
+        ),
+        (
+            "data.null_data_source.b3",
+            &["data.null_data_source.c5", "null_resource.b"],
+        ),
+        ("data.null_data_source.c5", &["null_resource.a"]),
+        ("data.null_data_source.d7", &["null_resource.b"]),
+        (
+            "data.null_data_source.d1",
+            &["data.null_data_source.d0", "null_resource.a"],
+        ),
+        ("data.null_data_source.d5", &["null_resource.a"]),
+    ] {
+        assert_eq!(deps(&g, d), before, "{d}");
+    }
+    let dot = oxid::dag::resource_graph::to_dot(&g.graph);
+    // a1 2, b3 2, c5 1, d7 1, d0 1, d1 2, d5 1, consumer 1.
+    assert_eq!(dot.matches(" -> ").count(), 11, "{dot}");
 }
 
 /// `depends_on = [var.x]` and `[local.y]` (terraform-google-modules' `routes` writes

@@ -930,6 +930,61 @@ module "p" {
     }
 }
 
+/// A call's `depends_on` on one instance of a resource counts nothing, on the whole
+/// resource it counts it; a data source's own `depends_on` on one instance counts the
+/// resource (QA cold review 6). `tofu plan` (OpenTofu 1.11.5):
+///
+/// ```text
+///   # data.null_data_source.own will be read during apply
+///   # module.cr.data.null_data_source.plain will be read during apply
+///   # null_resource.cnt[0] will be created
+///   # null_resource.cnt[1] will be created
+/// Plan: 2 to add, 0 to change, 0 to destroy.
+/// module.ci.data.null_data_source.plain: Read complete after 0s [id=static]
+/// ```
+#[test]
+fn test_call_depends_on_a_resource_instance_counts_nothing() {
+    let dir = project(&[
+        (
+            "child/main.tf",
+            "data \"null_data_source\" \"plain\" { inputs = { k = \"known\" } }\n",
+        ),
+        (
+            "main.tf",
+            r#"
+resource "null_resource" "cnt" { count = 2 }
+module "ci" {
+  source     = "./child"
+  depends_on = [null_resource.cnt[0]]
+}
+module "cr" {
+  source     = "./child"
+  depends_on = [null_resource.cnt]
+}
+data "null_data_source" "own" {
+  inputs     = { k = "known" }
+  depends_on = [null_resource.cnt[0]]
+}
+"#,
+        ),
+    ]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert_eq!(
+        planned(&out),
+        [
+            "data.null_data_source.own will be read during apply",
+            "module.cr.data.null_data_source.plain will be read during apply",
+            "null_resource.cnt[0] will be created",
+            "null_resource.cnt[1] will be created",
+        ],
+        "{out}"
+    );
+    assert!(
+        out.contains("module.ci.data.null_data_source.plain: Read complete"),
+        "{out}"
+    );
+}
+
 /// A call's `depends_on` on a resource counts that resource and every resource before it
 /// (OpenTofu's `parentModuleDependsOn`); a data source's own `depends_on` on it counts only
 /// it. `x` is in state and unchanged, ordered after a new `p`. `tofu plan` (OpenTofu 1.11.5)
@@ -980,4 +1035,173 @@ data "null_data_source" "own_x" {
         out.contains("data.null_data_source.own_x: Read complete"),
         "{out}"
     );
+}
+
+/// Data sources referencing resources and one another plan (QA cold review 5: an ordering
+/// edge between data sources made this a cycle). `tofu plan` (OpenTofu 1.11.5):
+///
+/// ```text
+///   # data.null_data_source.a1 will be read during apply
+///   # data.null_data_source.b3 will be read during apply
+///   # data.null_data_source.c5 will be read during apply
+///   # data.null_data_source.d7 will be read during apply
+///   # null_resource.a will be created
+///   # null_resource.b will be created
+/// Plan: 2 to add, 0 to change, 0 to destroy.
+/// ```
+#[test]
+fn test_data_sources_referencing_one_another_plan() {
+    let dir = project(&[(
+        "main.tf",
+        r#"
+resource "null_resource" "a" {}
+resource "null_resource" "b" {}
+data "null_data_source" "a1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d7.outputs["r"] }
+}
+data "null_data_source" "b3" {
+  inputs = { r = null_resource.b.id, x = data.null_data_source.c5.outputs["r"] }
+}
+data "null_data_source" "c5" { inputs = { r = null_resource.a.id } }
+data "null_data_source" "d7" { inputs = { r = null_resource.b.id } }
+"#,
+    )]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    let read = |a: &str| format!("data.null_data_source.{a} will be read during apply");
+    assert_eq!(
+        planned(&out),
+        [
+            read("a1"),
+            read("b3"),
+            read("c5"),
+            read("d7"),
+            "null_resource.a will be created".to_string(),
+            "null_resource.b will be created".to_string(),
+        ],
+        "{out}"
+    );
+}
+
+/// What a data source waits for does not reach other data sources: `-target` of a
+/// resource reading `d5` (which names `a`) plans only `a`, `d5` and it, not `z`, which
+/// another data source naming `a` reads (QA cold review 5). `tofu plan
+/// -target=null_resource.consumer` (OpenTofu 1.11.5):
+///
+/// ```text
+///   # data.null_data_source.d5 will be read during apply
+///   # null_resource.a will be created
+///   # null_resource.consumer will be created
+/// Plan: 2 to add, 0 to change, 0 to destroy.
+/// ```
+#[test]
+fn test_target_through_a_data_source_plans_only_what_it_reads() {
+    let dir = project(&[("main.tf", CONSUMER)]);
+    let out = ok(oxid(
+        dir.path(),
+        &["plan", "-target=null_resource.consumer"],
+    ));
+    assert_eq!(
+        planned(&out),
+        [
+            "data.null_data_source.d5 will be read during apply",
+            "null_resource.a will be created",
+            "null_resource.consumer will be created",
+        ],
+        "{out}"
+    );
+}
+
+/// A failure skips only what depends on it: `z` fails its postcondition at apply, which
+/// skips `d0` and `d1` (they read it), not `d5` (it names `a`, as `d1` does) nor `consumer`
+/// (QA cold review 5: an ordering edge from `d1` to `d5` skipped them). As in OpenTofu, `a`
+/// and `consumer` are created.
+#[test]
+fn test_failure_skips_only_its_dependents() {
+    let config = CONSUMER.replace(
+        "resource \"null_resource\" \"z\" {}",
+        r#"resource "null_resource" "z" {
+  lifecycle {
+    postcondition {
+      condition     = self.id == "never"
+      error_message = "z fails"
+    }
+  }
+}"#,
+    );
+    let dir = project(&[("main.tf", &config)]);
+    let out = fails(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert!(out.contains("z fails"), "{out}");
+    let state = addresses(dir.path());
+    for created in ["null_resource.a", "null_resource.consumer"] {
+        assert!(
+            state.iter().any(|a| a == created),
+            "{created}: {state:?}\n{out}"
+        );
+    }
+}
+
+const CONSUMER: &str = r#"
+resource "null_resource" "a" {}
+resource "null_resource" "z" {}
+data "null_data_source" "d0" { inputs = { r = null_resource.z.id } }
+data "null_data_source" "d1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d0.outputs["r"] }
+}
+data "null_data_source" "d5" { inputs = { r = null_resource.a.id } }
+resource "null_resource" "consumer" {
+  triggers = { v = data.null_data_source.d5.outputs["r"] }
+}
+"#;
+
+/// A `depends_on` on a local reading a data source counts what is before that data source,
+/// not what other data sources naming the same resource read (QA cold review 5): `a` is in
+/// state, `z` is new, and `e` is read at plan. `tofu plan` (OpenTofu 1.11.5), with `a` in
+/// state:
+///
+/// ```text
+///   # data.null_data_source.d0 will be read during apply
+///   # data.null_data_source.d1 will be read during apply
+///   # null_resource.z will be created
+/// Plan: 1 to add, 0 to change, 0 to destroy.
+/// data.null_data_source.d5: Read complete after 0s [id=static]
+/// data.null_data_source.e: Read complete after 0s [id=static]
+/// ```
+#[test]
+fn test_depends_on_a_local_counts_only_what_its_data_source_reads() {
+    let dir = project(&[("main.tf", "resource \"null_resource\" \"a\" {}\n")]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        r#"
+resource "null_resource" "a" {}
+resource "null_resource" "z" {}
+data "null_data_source" "d0" { inputs = { r = null_resource.z.id } }
+data "null_data_source" "d1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d0.outputs["r"] }
+}
+data "null_data_source" "d5" { inputs = { r = null_resource.a.id } }
+locals { l = data.null_data_source.d5.outputs["r"] }
+data "null_data_source" "e" {
+  inputs     = { k = "known" }
+  depends_on = [local.l]
+}
+"#,
+    )
+    .unwrap();
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert_eq!(
+        planned(&out),
+        [
+            "data.null_data_source.d0 will be read during apply",
+            "data.null_data_source.d1 will be read during apply",
+            "null_resource.z will be created",
+        ],
+        "{out}"
+    );
+    for at_plan in ["d5", "e"] {
+        assert!(
+            out.contains(&format!("data.null_data_source.{at_plan}: Read complete")),
+            "{out}"
+        );
+    }
 }

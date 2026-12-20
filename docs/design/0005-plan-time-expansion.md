@@ -89,9 +89,15 @@ As built, found by the eks comparison:
   instances (`count = 0`) and what is before it, named directly or reached through it.
   OpenTofu's graph has one node per resource, so a resource counts with every instance and
   ancestors are taken by resource, except instances of the data source's own module other
-  than its own. The instances not before a data source in oxid's graph are ordered before
-  it: the data sources waiting for the same resources go through one of them
-  (`order_data_waits`, edges `Ordering`), so the edges grow with waits plus data sources.
+  than its own. Where some instance of a resource a data source waits for is not before it
+  in oxid's graph, a barrier node of that resource (`DagNode::Barrier`, one per resource, or
+  per module instance for the data source's own module) has every instance before it and
+  comes before the data source (`order_data_waits`, edges `Ordering`), as OpenTofu's resource
+  node: a cycle, `-target` or skip through it is one OpenTofu has too, data sources get no
+  edge from one another, and edges grow with instances plus data sources. Barriers are
+  planned and applied as nothing, and neither counted nor shown (`oxid graph` leaves them
+  and their edges out); a configuration where every instance waited for is before its data
+  source already has none.
 
 ## Comparison with OpenTofu 1.11.5
 

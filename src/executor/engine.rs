@@ -2436,6 +2436,7 @@ impl ResourceEngine {
                         // Outputs are evaluated after all resources
                         Ok(None)
                     }
+                    DagNode::Barrier { .. } => Ok(None),
                 }
             })
         });
@@ -4528,7 +4529,7 @@ impl NodeScopes {
             DagNode::DataSource { config, index, .. } => {
                 ctx.with_node_instance(config, true, index.as_ref())
             }
-            DagNode::Output { .. } => ctx,
+            DagNode::Output { .. } | DagNode::Barrier { .. } => ctx,
         }
     }
 }
@@ -5197,7 +5198,7 @@ impl NodePlanner {
                     configured_marks,
                 )))
             }
-            DagNode::Output { .. } => Ok(None),
+            DagNode::Output { .. } | DagNode::Barrier { .. } => Ok(None),
         }
     }
 }
@@ -7236,7 +7237,8 @@ fn collect_read_resources(
                 collect_read_resources(graph, dep, out);
             }
         }
-        DagNode::Output { .. } => {}
+        // Orders only: passes no value on.
+        DagNode::Output { .. } | DagNode::Barrier { .. } => {}
     }
 }
 
