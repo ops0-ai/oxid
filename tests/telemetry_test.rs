@@ -360,6 +360,7 @@ fn test_otel_good_collector_receives_spans_and_audit_events() {
         attr(&root.attributes, "oxid.command").as_deref(),
         Some("apply")
     );
+    assert_ne!(root.status.as_ref().map(|s| s.code), Some(2), "not ERROR");
 
     let plan = named("Plan phase");
     assert_eq!(plan.len(), 1);
@@ -477,10 +478,11 @@ fn test_otel_failed_node_span_carries_error_code_only() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
 
     let spans = collector.spans();
-    assert!(
-        spans.iter().any(|s| s.name == "oxid"),
-        "the root is exported: {spans:#?}"
-    );
+    let root = spans.iter().find(|s| s.name == "oxid");
+    let root = root.unwrap_or_else(|| panic!("the root is exported: {spans:#?}"));
+    // The failed run's root is an error too, with no message.
+    let status = root.status.as_ref().unwrap();
+    assert_eq!((status.code, status.message.as_str()), (2, ""), "ERROR");
     let failed: Vec<_> = (spans.iter())
         .filter(|s| s.name == "Apply resource instance changes")
         .collect();
@@ -780,4 +782,82 @@ fn test_otel_per_signal_endpoint_and_invalid_traceparent() {
     let root = spans.iter().find(|s| s.name == "oxid").unwrap();
     assert!(root.parent_span_id.is_empty());
     assert_ne!(hex::encode(&root.trace_id), "0".repeat(32));
+}
+
+/// The root span of a command: its status for a refused run and for an exit status, and its
+/// `oxid.command` for a subcommand.
+#[test]
+fn test_otel_root_span_status_and_command() {
+    let _serial = serial();
+    let collector = Collector::start(Answer::Ok);
+    let env = otel_env(&collector.endpoint());
+    let dir = workspace(1, "");
+    let d = dir.path();
+    let root = |args: &[&str], code: i32| {
+        let before = collector.spans().len();
+        let (o, _) = oxid(d, args, &refs(&env));
+        assert_eq!(o.status.code(), Some(code), "{args:?}: {}", stderr(&o));
+        let spans = collector.spans();
+        let roots: Vec<Span> = (spans[before..].iter())
+            .filter(|s| s.name == "oxid")
+            .cloned()
+            .collect();
+        assert_eq!(roots.len(), 1, "{args:?}: {spans:#?}");
+        roots[0].clone()
+    };
+    let error = |span: &Span| span.status.as_ref().is_some_and(|s| s.code == 2);
+
+    // Changes under -detailed-exitcode: exit status 2, not an error.
+    let span = root(&["plan", "-detailed-exitcode"], 2);
+    assert!(!error(&span), "{span:#?}");
+    // Refused (the configuration changed since the saved plan): an error.
+    succeeded(&oxid(d, &["plan", "-out", "p.bin"], &[]).0);
+    std::fs::write(
+        d.join("vars.tf"),
+        "variable \"v\" {\n  default = \"x\"\n}\n",
+    )
+    .unwrap();
+    let span = root(&["apply", "p.bin"], 1);
+    assert!(error(&span), "{span:#?}");
+    std::fs::remove_file(d.join("vars.tf")).unwrap();
+
+    succeeded(&apply(d, &[]).0);
+    let span = root(&["state", "rm", "terraform_data.r0"], 0);
+    assert_eq!(
+        attr(&span.attributes, "oxid.command").as_deref(),
+        Some("state rm")
+    );
+    assert!(!error(&span), "{span:#?}");
+}
+
+/// A queue size of 0 is invalid (the specification's valid values are positive): a warning for
+/// each, and the default queue, so the spans and events are still exported.
+#[test]
+fn test_otel_zero_queue_size_is_one_warning_and_the_default() {
+    let _serial = serial();
+    let collector = Collector::start(Answer::Ok);
+    let mut env = otel_env(&collector.endpoint());
+    env.push(("OTEL_BSP_MAX_QUEUE_SIZE", "0".to_string()));
+    env.push(("OTEL_BLRP_MAX_QUEUE_SIZE", "0".to_string()));
+    let (o, _) = apply(workspace(3, "").path(), &refs(&env));
+    succeeded(&o);
+    assert_eq!(warnings(&o), 2, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("OTEL_BSP_MAX_QUEUE_SIZE=0")
+            && stderr(&o).contains("OTEL_BLRP_MAX_QUEUE_SIZE=0"),
+        "{}",
+        stderr(&o)
+    );
+    let spans = collector.spans();
+    assert!(spans.iter().any(|s| s.name == "oxid"));
+    // Batched as by default (512 a request), not one request per span.
+    let requests = (collector.requests().iter())
+        .filter(|(p, _)| p == "/v1/traces")
+        .count();
+    assert!(
+        spans.len() >= 8 && requests <= 2,
+        "{requests} for {}",
+        spans.len()
+    );
+    assert!(!collector.logs().is_empty());
 }

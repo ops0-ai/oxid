@@ -473,6 +473,52 @@ both!(
     test_cli_github_plan_then_apply_postgres
 );
 
+/// A saved plan refused for other variable values, or another oxid version, still records the
+/// plan it read, as a stale one does.
+fn saved_plan_mismatch_records_the_plan(db: &Db) {
+    let dir = project(db, CONFIG);
+    let d = dir.path();
+    let pr = github("pr-author", "100", true);
+    ok(&oxid(
+        db,
+        d,
+        &["plan", "-out", "p.bin", "-var", "password=x"],
+        &refs(&pr),
+    ));
+    let sha = plan_file_sha256(&d.join("p.bin"));
+    let o = oxid(db, d, &["apply", "p.bin"], &[]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let run = last_run(db, d, "apply");
+    assert_eq!(run["status"], "refused");
+    assert_eq!(run["error_code"], "saved_plan_mismatch");
+    assert_eq!(run["plan_sha256"], sha.as_str());
+    let plan = &run["provenance_json"]["plan"];
+    assert_eq!(plan["sha256"], sha.as_str());
+    assert_eq!(plan["made_by"]["actor"], "pr-author");
+
+    // Another oxid version's plan: its maker is not read, its digest is recorded.
+    let mut file: Value = serde_json::from_slice(&std::fs::read(d.join("p.bin")).unwrap()).unwrap();
+    let mut body: Value = serde_json::from_str(file["body"].as_str().unwrap()).unwrap();
+    body["oxid_version"] = json!("0.0.1");
+    let body = body.to_string();
+    use sha2::Digest;
+    let sha = hex::encode(sha2::Sha256::digest(body.as_bytes()));
+    file["body"] = json!(body);
+    file["sha256"] = json!(sha);
+    std::fs::write(d.join("old.bin"), file.to_string()).unwrap();
+    let o = oxid(db, d, &["apply", "old.bin"], &[]);
+    assert!(text(&o).contains("made by oxid 0.0.1"), "{}", text(&o));
+    let run = last_run(db, d, "apply");
+    assert_eq!(run["error_code"], "saved_plan_mismatch");
+    assert_eq!(run["plan_sha256"], sha.as_str());
+    assert_eq!(run["provenance_json"]["plan"], json!({ "sha256": sha }));
+}
+both!(
+    saved_plan_mismatch_records_the_plan,
+    test_cli_saved_plan_mismatch_records_the_plan_sqlite,
+    test_cli_saved_plan_mismatch_records_the_plan_postgres
+);
+
 /// 10.3.4: the plan row is missing (on SQLite `B/` has the state from before the plan; on
 /// PostgreSQL the row write failed): the apply still records the maker from the file.
 fn plan_row_missing(db: &Db) {
@@ -542,6 +588,42 @@ both!(
     test_cli_plan_run_best_effort_sqlite,
     test_cli_plan_run_best_effort_postgres
 );
+
+/// A plan row write that times out (another session locks `runs`) is one warning: sqlx's own
+/// slow-statement line, which quotes the INSERT, is not shown.
+#[cfg(feature = "postgres")]
+#[test]
+fn test_cli_slow_plan_run_is_one_warning_postgres() {
+    let Some(url) = common::pg_url() else {
+        return;
+    };
+    let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+    let db = Db::Pg {
+        url: url.clone(),
+        schema: schema.clone(),
+    };
+    let dir = project(&db, CONFIG);
+    let d = dir.path();
+    let o = pg(async {
+        use sqlx::Connection;
+        let mut c = sqlx::PgConnection::connect(&url).await.unwrap();
+        let mut tx = c.begin().await.unwrap();
+        sqlx::query(&format!("LOCK TABLE {schema}.runs IN EXCLUSIVE MODE"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let o = oxid(&db, d, &["plan", "-out", "p.bin"], &[]);
+        tx.rollback().await.unwrap();
+        o
+    });
+    let t = ok(&o);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let lines: Vec<&str> = (stderr.lines())
+        .filter(|l| !l.trim().is_empty() && !l.contains("Using PostgreSQL backend"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{t}");
+    assert!(lines[0].contains("recording its run did not finish"), "{t}");
+}
 
 /// A Terraform state holding `terraform_data.a`, as init imports it.
 const TFSTATE: &str = r#"{"version":4,"terraform_version":"1.9.0","serial":1,"lineage":"l","outputs":{},"resources":[{"mode":"managed","type":"terraform_data","name":"a","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{"schema_version":0,"attributes":{"id":"t1","input":null,"output":null,"triggers_replace":null},"sensitive_attributes":[]}]}]}"#;

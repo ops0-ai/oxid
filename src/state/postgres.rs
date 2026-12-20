@@ -197,8 +197,12 @@ const TLS_HINT: &str = " (TLS is verified: sslmode=verify-full unless the URL se
 /// `OXID_STATE_ENCRYPTION_KEY` when `key_in_use`: it is sent over the connection).
 pub fn connect_options(url: &str, key_in_use: bool) -> Result<(PgConnectOptions, Option<String>)> {
     use std::str::FromStr;
-    let options = PgConnectOptions::from_str(url)
-        .with_context(|| format!("Invalid PostgreSQL URL {}", redact_url(url)))?;
+    // No statement logging: sqlx's lines (a slow statement is a warning) quote the SQL, and
+    // oxid reports its own slow writes once, in its own words.
+    let options = sqlx::ConnectOptions::disable_statement_logging(
+        PgConnectOptions::from_str(url)
+            .with_context(|| format!("Invalid PostgreSQL URL {}", redact_url(url)))?,
+    );
     // As sqlx reads them: the URL's decoded query, and `PGSSLMODE` when it parses.
     let in_url = reqwest::Url::parse(url).is_ok_and(|u| {
         u.query_pairs()

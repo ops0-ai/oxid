@@ -141,6 +141,7 @@ pub fn root_span(provenance: &RunProvenance, command: &str) -> tracing::Span {
         oxid.vcs.commit = p.vcs_commit.as_deref(),
         oxid.reason = p.reason.as_deref(),
         oxid.plan.sha256 = p.plan_sha256.as_deref(),
+        otel.status_code = tracing::field::Empty,
     );
     otel::adopt_root(&span);
     span
@@ -304,8 +305,22 @@ mod otel {
                 .build();
             match built {
                 Ok(exporter) => {
+                    use opentelemetry_sdk::trace as sdk;
+                    let mut config = sdk::BatchConfigBuilder::default();
+                    if queue_size_is_zero(sdk::OTEL_BSP_MAX_QUEUE_SIZE) {
+                        // The SDK has already lowered the batch size to that queue size.
+                        let batch = env(sdk::OTEL_BSP_MAX_EXPORT_BATCH_SIZE)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(sdk::OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT);
+                        config = config
+                            .with_max_queue_size(sdk::OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT)
+                            .with_max_export_batch_size(batch);
+                    }
+                    let processor = sdk::BatchSpanProcessor::builder(exporter)
+                        .with_batch_config(config.build())
+                        .build();
                     let provider = SdkTracerProvider::builder()
-                        .with_batch_exporter(exporter)
+                        .with_span_processor(processor)
                         .with_resource(resource.clone())
                         .build();
                     // Only the span's own fields: no code location, thread or timing attributes.
@@ -339,8 +354,16 @@ mod otel {
                 .build();
             match built {
                 Ok(exporter) => {
+                    use opentelemetry_sdk::logs as sdk;
+                    let mut config = sdk::BatchConfigBuilder::default();
+                    if queue_size_is_zero(sdk::OTEL_BLRP_MAX_QUEUE_SIZE) {
+                        config = config.with_max_queue_size(sdk::OTEL_BLRP_MAX_QUEUE_SIZE_DEFAULT);
+                    }
+                    let processor = sdk::BatchLogProcessor::builder(exporter)
+                        .with_batch_config(config.build())
+                        .build();
                     let provider = SdkLoggerProvider::builder()
-                        .with_batch_exporter(exporter)
+                        .with_log_processor(processor)
                         .with_resource(resource)
                         .build();
                     let layer =
@@ -359,6 +382,21 @@ mod otel {
 
         let _ = EXPORTERS.set(exporters);
         layers
+    }
+
+    /// Whether the queue size variable `name` is 0, which the SDK takes and then drops every
+    /// span or record. The specification's valid values are positive, and an invalid one is
+    /// warned about and treated as not set (sdk-environment-variables.md): so the default.
+    /// Not [`warn_once`]: export goes on, and its failure must still be reported.
+    fn queue_size_is_zero(name: &str) -> bool {
+        // Parsed as the SDK parses it: anything else it already ignores.
+        let zero = env(name).is_some_and(|v| v.parse::<usize>() == Ok(0));
+        if zero {
+            warn(&format!(
+                "{name}=0 is not a valid queue size: the default is used"
+            ));
+        }
+        zero
     }
 
     /// One signal's endpoint and client, or `None` with one warning when it cannot be exported.
