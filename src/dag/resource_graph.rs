@@ -42,7 +42,8 @@ pub enum DagNode {
     },
     /// Every instance of one resource, as OpenTofu's graph has one node for it: the instances
     /// come before it and it comes before each data source that waits for the resource (see
-    /// [`data_waits`]). Planned and applied as nothing, counted and shown nowhere. `address`
+    /// [`data_waits`]), or before each dependent of every instance (a fan-out, see
+    /// [`Builder::add_fan`]). Planned and applied as nothing, counted and shown nowhere. `address`
     /// (`(null_resource.r)`, `(module.a[0].null_resource.r)` for the instances of one module
     /// instance) is no resource's.
     Barrier {
@@ -279,6 +280,8 @@ pub fn build_graph_in(
         memo: RefCell::default(),
         visiting: RefCell::default(),
         data_edges: Vec::new(),
+        fan_barriers: HashMap::new(),
+        fan_direct: HashMap::new(),
     };
     b.expand(workspace, ctx, None, None)?;
     let pending = b.settle()?;
@@ -377,6 +380,10 @@ struct Builder<'w> {
     /// nodes (its own and its calls', shared by its instances) and what its own expressions
     /// reach.
     data_edges: Vec<(NodeIndex, Arc<Vec<DepEdge>>, Vec<NodeIndex>)>,
+    /// Each resource's fan-out barrier (see [`Builder::add_fan`]), and the edges its
+    /// instances got directly so far, by the resource's first instance.
+    fan_barriers: HashMap<NodeIndex, NodeIndex>,
+    fan_direct: HashMap<NodeIndex, usize>,
 }
 
 /// `address` in the module instance `module`.
@@ -728,6 +735,9 @@ impl<'w> Builder<'w> {
                 }
             }
             let (call_deps, call_refs) = self.call_deps(id)?;
+            let implicit_refs: Vec<DepEdge> = (call_refs.iter())
+                .map(|&n| (n, DependencyEdge::Implicit))
+                .collect();
             for (r, is_data) in (ws.resources.iter().map(|r| (r, false)))
                 .chain(ws.data_sources.iter().map(|d| (d, true)))
             {
@@ -742,19 +752,9 @@ impl<'w> Builder<'w> {
                     let nodes = self.dep_nodes(id, &base_address, dep)?;
                     explicit.extend(nodes.into_iter().map(|n| (n, edge)));
                 }
-                for &(from, edge) in &explicit {
-                    for &to in &to_indices {
-                        if from != to {
-                            self.graph.add_edge(from, to, edge);
-                        }
-                    }
-                }
+                self.add_fan(&explicit, &to_indices, true);
                 let explicit = Arc::new(explicit);
-                for &from in &call_refs {
-                    for &to in &to_indices {
-                        self.graph.add_edge(from, to, DependencyEdge::Implicit);
-                    }
-                }
+                self.add_fan(&implicit_refs, &to_indices, false);
 
                 // Implicit dependencies from expressions (including through locals)
                 let mut refs = extract_references_from_attributes(&r.attributes);
@@ -785,9 +785,10 @@ impl<'w> Builder<'w> {
                         self.blocked.insert(to);
                     }
                     found.nodes.retain(|&from| from != to);
-                    for &from in &found.nodes {
-                        self.graph.add_edge(from, to, DependencyEdge::Implicit);
-                    }
+                    let from: Vec<DepEdge> = (found.nodes.iter())
+                        .map(|&n| (n, DependencyEdge::Implicit))
+                        .collect();
+                    self.add_fan(&from, &[to], false);
                     if is_data {
                         self.data_edges
                             .push((to, Arc::clone(&explicit), found.nodes));
@@ -817,6 +818,106 @@ impl<'w> Builder<'w> {
             }
         }
         Ok(())
+    }
+
+    /// Adds an edge from each of `from` (with its kind) to each of `to`, in that order, but
+    /// `from` to itself with `skip_self`. Every instance (more than one) of a resource among
+    /// `from`, with one kind, reaches `to` through the resource's [`DagNode::Barrier`] instead
+    /// once [`FAN_DIRECT`] edges have come from them directly: `n` dependents of `m`
+    /// instances take `n + m` edges, not `n * m`. Its instances have an `Ordering` edge to
+    /// it, and it has the kind's edge to each of `to`: what is before what stays the same,
+    /// and below that many, so does every edge (see [`edges_in`]).
+    fn add_fan(&mut self, from: &[DepEdge], to: &[NodeIndex], skip_self: bool) {
+        let graph = &self.graph;
+        // `from` by resource and kind. A resource's instances come in a run, in the order of
+        // `base_to_indices`, so the map is rarely used.
+        type Key<'k> = (&'k str, DependencyEdge);
+        let mut groups: Vec<(Key<'_>, Vec<NodeIndex>)> = Vec::new();
+        let mut at: HashMap<Key<'_>, usize> = HashMap::new();
+        for &(n, e) in from.iter().filter(|_| from.len() > 1) {
+            let key = (graph[n].base_address(), e);
+            let i = match groups.last() {
+                Some((k, _)) if *k == key => groups.len() - 1,
+                _ => *at.entry(key).or_insert_with(|| {
+                    groups.push((key, Vec::new()));
+                    groups.len() - 1
+                }),
+            };
+            groups[i].1.push(n);
+        }
+        let mut fanned: Vec<(NodeIndex, DependencyEdge)> = Vec::new();
+        for ((base, e), mut of) in groups {
+            let Some(all) = self.base_to_indices.get(base) else {
+                continue;
+            };
+            // Every instance of the resource (more than one), and none of `to`'s: from a
+            // resource to itself is no fan-out.
+            if all.len() < 2 || of.len() < all.len() {
+                continue;
+            }
+            if of != *all {
+                of.sort_unstable();
+                of.dedup();
+                if of.len() != all.len() {
+                    continue;
+                }
+            }
+            if to.iter().any(|&t| graph[t].base_address() == base) {
+                continue;
+            }
+            let first = all[0];
+            if !self.fan_barriers.contains_key(&first) {
+                let direct = self.fan_direct.entry(first).or_default();
+                let more = of.len().saturating_mul(to.len());
+                if *direct + more <= FAN_DIRECT {
+                    *direct += more;
+                    continue;
+                }
+            }
+            fanned.push((first, e));
+        }
+        if fanned.is_empty() {
+            for &(f, e) in from {
+                for &t in to {
+                    if !skip_self || f != t {
+                        self.graph.add_edge(f, t, e);
+                    }
+                }
+            }
+            return;
+        }
+        fanned.sort_unstable();
+        let skip: HashSet<(&str, DependencyEdge)> = (fanned.iter())
+            .map(|&(first, e)| (self.graph[first].base_address(), e))
+            .collect();
+        let direct: Vec<(NodeIndex, NodeIndex, DependencyEdge)> = (from.iter())
+            .filter(|&&(f, e)| !skip.contains(&(self.graph[f].base_address(), e)))
+            .flat_map(|&(f, e)| to.iter().map(move |&t| (f, t, e)))
+            .filter(|&(f, t, _)| !skip_self || f != t)
+            .collect();
+        for (f, t, e) in direct {
+            self.graph.add_edge(f, t, e);
+        }
+        for (first, e) in fanned {
+            let b = match self.fan_barriers.get(&first) {
+                Some(&b) => b,
+                None => {
+                    let b = self.graph.add_node(DagNode::Barrier {
+                        address: format!("({})", self.graph[first].base_address()),
+                        module: self.graph[first].module().to_string(),
+                    });
+                    let base = self.graph[first].base_address();
+                    for &n in &self.base_to_indices[base] {
+                        self.graph.add_edge(n, b, DependencyEdge::Ordering);
+                    }
+                    self.fan_barriers.insert(first, b);
+                    b
+                }
+            };
+            for &t in to {
+                self.graph.add_edge(b, t, e);
+            }
+        }
     }
 
     /// The nodes and pending expansions the expressions `exprs` of the instance `id` reach,
@@ -1294,7 +1395,7 @@ impl<'w> Builder<'w> {
 }
 
 /// A node a `depends_on` entry names, with the edge it gives it.
-type DepEdge = (NodeIndex, DependencyEdge);
+pub type DepEdge = (NodeIndex, DependencyEdge);
 
 /// The edge a `depends_on` entry gives what it names: [`DependencyEdge::Explicit`] for a
 /// resource or data source (or an instance of one), [`DependencyEdge::DependsOnInstance`]
@@ -1309,6 +1410,44 @@ fn dep_edge(dep: &str) -> DependencyEdge {
         Some(("var" | "local", _)) => DependencyEdge::DependsOnAncestors,
         _ => DependencyEdge::Explicit,
     }
+}
+
+/// The edges into `n` (each source with its kind) as without fan-out barriers (see
+/// [`Builder::add_fan`]): one from such a barrier is one from each of its instances. Its
+/// edges out are of the kinds they stand for; a data-wait barrier's are all `Ordering`.
+pub fn edges_in(graph: &ResourceGraph, n: NodeIndex) -> Vec<DepEdge> {
+    use petgraph::visit::EdgeRef;
+    let mut out = Vec::new();
+    for e in graph.edges_directed(n, petgraph::Direction::Incoming) {
+        let (s, kind) = (e.source(), *e.weight());
+        match graph[s].is_barrier() && kind != DependencyEdge::Ordering {
+            true => out.extend(
+                (graph.neighbors_directed(s, petgraph::Direction::Incoming)).map(|m| (m, kind)),
+            ),
+            false => out.push((s, kind)),
+        }
+    }
+    out
+}
+
+/// The edges out of `n` (each target with its kind) as without fan-out barriers: see
+/// [`edges_in`].
+pub fn edges_out(graph: &ResourceGraph, n: NodeIndex) -> Vec<DepEdge> {
+    use petgraph::visit::EdgeRef;
+    let mut out = Vec::new();
+    for e in graph.edges_directed(n, petgraph::Direction::Outgoing) {
+        let t = e.target();
+        let before = out.len();
+        if graph[t].is_barrier() {
+            let fans = (graph.edges_directed(t, petgraph::Direction::Outgoing))
+                .filter(|f| *f.weight() != DependencyEdge::Ordering);
+            out.extend(fans.map(|f| (f.target(), *f.weight())));
+        }
+        if out.len() == before {
+            out.push((t, *e.weight()));
+        }
+    }
+    out
 }
 
 /// The nodes before `from` in `graph`, by any edge.
@@ -1348,10 +1487,17 @@ pub fn data_waits(graph: &ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex
         };
         let named = index.named(d, config, module);
         let sources = (graph.edges_directed(d, petgraph::Direction::Incoming)).map(|e| {
+            let mut source = e.source();
+            // A fan-out barrier's instances (see `edges_in`) are of one resource: one of them
+            // counts as all.
+            if graph[source].is_barrier() && *e.weight() != DependencyEdge::Ordering {
+                let mut of = graph.neighbors_directed(source, petgraph::Direction::Incoming);
+                source = of.next().unwrap_or(source);
+            }
             let named = *e.weight() == DependencyEdge::Implicit
-                && index.managed(e.source())
-                && named.contains(graph[e.source()].base_address());
-            (e.source(), *e.weight(), named)
+                && index.managed(source)
+                && named.contains(graph[source].base_address());
+            (source, *e.weight(), named)
         });
         let sources: Vec<_> = sources.collect();
         if let Some(w) = index.waits(d, sources) {
@@ -1552,6 +1698,11 @@ impl<'g> WaitsIndex<'g> {
         })
     }
 }
+
+/// The most edges the instances of one resource get directly to what depends on every one
+/// of them (see [`Builder::add_fan`]); beyond that, they go through its barrier. Graphs
+/// below it are built edge for edge as without barriers, so `oxid graph` shows each edge.
+const FAN_DIRECT: usize = 4096;
 
 /// What a module call reference is written as among the references [`collect_references`]
 /// gives: `"\0module\0" name "\0" index "\0" output` (index `[k]` and output may be empty),
