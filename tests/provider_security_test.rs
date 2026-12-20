@@ -788,3 +788,172 @@ fn lock_file_refuses_a_different_version() {
         .is_none());
     assert!(cache.find_exact("hashicorp", "random", "3.6.0").is_err());
 }
+
+// ── stalled downloads ──────────────────────────────────────────────────────
+
+/// A server on 127.0.0.1 that answers each connection with `respond`; returns its base URL.
+async fn stalling_server<F, Fut>(respond: F) -> String
+where
+    F: Fn(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(respond(sock));
+        }
+    });
+    base
+}
+
+/// Accepts, reads the request and never answers.
+async fn silent(mut sock: tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+    let _ = sock.read(&mut [0; 4096]).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+}
+
+/// Sends headers for a 1 MB body, then 1 byte every 30 s: each read beats the read timeout.
+async fn trickle(mut sock: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = sock.read(&mut [0; 4096]).await;
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+    if sock.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        if sock.write_all(b"x").await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `download_provider` of an archive at `url` fails, in bounded time, with an error naming it.
+async fn download_gives_up(url: String, why: &str) {
+    use oxid::provider::registry::{detect_platform, ProviderSource, RegistryClient};
+    let (os, arch) = detect_platform();
+    let source = ProviderSource {
+        namespace: "acme".into(),
+        provider_type: "null".into(),
+        version: "1.0.0".into(),
+        filename: format!("terraform-provider-null_1.0.0_{os}_{arch}.zip"),
+        os,
+        arch,
+        download_url: url,
+        shasum: "0".repeat(64),
+        protocols: vec!["5.0".into()],
+        shasums_url: "http://127.0.0.1:9/SHA256SUMS".into(),
+        shasums_signature_url: "http://127.0.0.1:9/SHA256SUMS.sig".into(),
+        signing_keys: vec![],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let client = RegistryClient::with_base_url("http://127.0.0.1:9")
+        .with_lock_file(dir.path().join(".terraform.lock.hcl"));
+    let started = std::time::Instant::now();
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        client.download_provider(&source, &dir.path().join("null")),
+    )
+    .await
+    .expect("the download hung past 180 s");
+    let e = format!("{:#}", got.unwrap_err());
+    assert!(
+        e.contains("provider archive") && e.contains("127.0.0.1") && e.contains(why),
+        "{e}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(130),
+        "{e}"
+    );
+}
+
+/// A server that accepts and never answers fails the download once the read timeout passes.
+#[tokio::test]
+async fn download_from_a_silent_server_gives_up() {
+    let base = stalling_server(silent).await;
+    download_gives_up(format!("{base}/p.zip"), "timed out").await;
+}
+
+/// A server trickling 1 byte every 30 s stays under the per-read timeout: the low-speed rule
+/// fails it.
+#[tokio::test]
+async fn download_from_a_trickling_server_gives_up() {
+    let base = stalling_server(trickle).await;
+    download_gives_up(format!("{base}/p.zip"), "too slow").await;
+}
+
+/// A redirect (as the registry's to GitHub release assets) to a silent or trickling server
+/// fails the same way.
+#[tokio::test]
+async fn download_redirected_to_a_stalling_server_gives_up() {
+    let redirect_to = |target: String| {
+        stalling_server(move |mut sock| {
+            let location = format!("{target}/asset.zip");
+            async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let _ = sock.read(&mut [0; 4096]).await;
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+            }
+        })
+    };
+    let to_silent = redirect_to(stalling_server(silent).await).await;
+    let to_trickle = redirect_to(stalling_server(trickle).await).await;
+    tokio::join!(
+        download_gives_up(format!("{to_silent}/p.zip"), "timed out"),
+        download_gives_up(format!("{to_trickle}/p.zip"), "too slow"),
+    );
+}
+
+/// The registry API (versions list) of a silent or trickling server fails too.
+#[tokio::test]
+async fn registry_query_to_a_stalling_server_gives_up() {
+    use oxid::provider::registry::RegistryClient;
+    let gives_up = |base: String, why: &'static str| async move {
+        let started = std::time::Instant::now();
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            RegistryClient::with_base_url(&base).list_versions("acme", "null"),
+        )
+        .await
+        .expect("the registry query hung past 180 s");
+        let e = format!("{:#}", got.unwrap_err());
+        assert!(e.contains(why), "{e}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(130),
+            "{e}"
+        );
+    };
+    tokio::join!(
+        gives_up(stalling_server(silent).await, "timed out"),
+        gives_up(stalling_server(trickle).await, "too slow"),
+    );
+}
+
+/// A short answer whose last byte comes after the low-speed window is complete, not too slow.
+#[tokio::test]
+async fn slow_but_complete_registry_answer_is_read() {
+    use oxid::provider::registry::RegistryClient;
+    let base = stalling_server(|mut sock| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = sock.read(&mut [0; 4096]).await;
+        let body = br#"{"versions":[]}"#;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let _ = sock.write_all(head.as_bytes()).await;
+        // Each gap under the read timeout, the last byte past the low-speed window.
+        for part in [&body[..1], &body[1..2], &body[2..]] {
+            let _ = sock.write_all(part).await;
+            tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+        }
+    })
+    .await;
+    let versions = RegistryClient::with_base_url(&base)
+        .list_versions("acme", "null")
+        .await
+        .unwrap();
+    assert!(versions.is_empty());
+}
