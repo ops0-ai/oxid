@@ -686,3 +686,197 @@ async fn test_walk_stops_and_skips_through_the_barrier() {
         assert!(!results.iter().any(|r| r.address.starts_with('(')));
     }
 }
+
+/// A reference to a whole resource, resolved once for every instance past the threshold,
+/// gives each instance the edges it gives without that: alongside a single-instance
+/// resource, and with `count.index` (resolved per instance).
+#[test]
+fn test_whole_resource_references_resolved_once() {
+    let config = |n: usize| {
+        format!(
+            r#"resource "null_resource" "gate" {{}}
+resource "null_resource" "per" {{ count = {n} }}
+resource "null_resource" "refs" {{
+  count    = {n}
+  triggers = {{ a = length(null_resource.per), g = null_resource.gate.id }}
+}}
+resource "null_resource" "idx" {{
+  count    = {n}
+  triggers = {{ a = length(null_resource.per), b = null_resource.per[count.index].id }}
+}}
+data "null_data_source" "d" {{
+  count  = {n}
+  inputs = {{ n = length(null_resource.per), g = null_resource.gate.id }}
+}}
+"#
+        )
+    };
+    // Three dependents of `per`: 36 x 36 each is direct (3 x 1296 edges), 70 x 70 is not.
+    for n in [36, 70] {
+        let g = graph(&[("main.tf", &config(n))]);
+        assert_eq!(barriers(&g).len(), usize::from(n == 70));
+        let node = |a: &str| *g.nodes.get(a).unwrap_or_else(|| panic!("no {a}"));
+        let mut gate_and_per = instances("null_resource.per", n);
+        gate_and_per.push("null_resource.gate".into());
+        gate_and_per.sort();
+        let waits = data_waits(&g.graph);
+        let mut want: Vec<NodeIndex> = gate_and_per.iter().map(|a| node(a)).collect();
+        want.sort();
+        for i in 0..n {
+            for a in ["refs", "idx"] {
+                let a = format!("null_resource.{a}[{i}]");
+                let mut e: Vec<String> = (edges_in(&g.graph, node(&a)).into_iter())
+                    .map(|(s, k)| {
+                        assert_eq!(k, DependencyEdge::Implicit);
+                        g.graph[s].address().to_string()
+                    })
+                    .collect();
+                // `idx[i]` names `per[i]` twice: the barrier stands for both edges.
+                e.sort();
+                e.dedup();
+                let mut expected = instances("null_resource.per", n);
+                if a.starts_with("null_resource.refs") {
+                    expected.push("null_resource.gate".into());
+                }
+                expected.sort();
+                assert_eq!(e, expected, "{n}: {a}");
+            }
+            let d = node(&format!("data.null_data_source.d[{i}]"));
+            assert_eq!(before(&g, d), gate_and_per);
+            assert_eq!(*waits[&d], want, "{n}: {i}");
+        }
+    }
+}
+
+/// `per` and `dep` as in `project`: `k` replaces `per` alone, `k_dep` `dep` alone, `all`
+/// both; with `cbd`, both are `create_before_destroy`.
+fn project_dep(n: usize, cbd: bool) -> tempfile::TempDir {
+    let main = format!(
+        r#"terraform {{
+  required_providers {{
+    null = {{ source = "hashicorp/null", version = "3.2.4" }}
+  }}
+}}
+variable "k" {{ default = "one" }}
+variable "k_dep" {{ default = "one" }}
+variable "all" {{ default = "one" }}
+variable "fail" {{ default = false }}
+resource "null_resource" "gate" {{}}
+resource "null_resource" "per" {{
+  count    = {n}
+  triggers = {{ k = var.k, all = var.all }}
+  lifecycle {{
+    create_before_destroy = {cbd}
+    postcondition {{
+      condition     = var.fail && count.index == 3 ? self.id == "never" : true
+      error_message = "per[3] fails"
+    }}
+  }}
+}}
+resource "null_resource" "dep" {{
+  count      = {n}
+  triggers   = {{ k = var.k_dep, all = var.all }}
+  depends_on = [null_resource.gate, null_resource.per]
+  lifecycle {{
+    create_before_destroy = {cbd}
+  }}
+}}
+"#
+    );
+    let dir = write(&[("main.tf", &main)]);
+    ok(oxid(dir.path(), &["init"]));
+    dir
+}
+
+/// Re-applying a change to `dep` alone checks every `per` it reads, as without the
+/// barrier: it applies, and a saved plan whose `per` another run replaced since is
+/// refused, naming a `per` read by a `dep`.
+#[test]
+fn test_reapply_checks_what_it_reads() {
+    for n in [64, 65] {
+        let dir = project_dep(n, false);
+        ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+        let two = [("TF_VAR_k_dep", "two")];
+        let out = ok(oxid_env(dir.path(), &["apply", "-auto-approve"], &two));
+        assert!(
+            out.contains(&format!("{n} added, 0 changed, {n} destroyed")),
+            "{n}: {out}"
+        );
+        let three = [("TF_VAR_k_dep", "three")];
+        ok(oxid_env(dir.path(), &["plan", "-out=t.plan"], &three));
+        // Another run replaces every `per`, and no `dep`.
+        let out = ok(oxid_env(
+            dir.path(),
+            &["apply", "-auto-approve"],
+            &[("TF_VAR_k", "two"), ("TF_VAR_k_dep", "two")],
+        ));
+        assert!(
+            out.contains(&format!("{n} added, 0 changed, {n} destroyed")),
+            "{n}: {out}"
+        );
+        let out = fails(oxid_env(dir.path(), &["apply", "t.plan"], &three));
+        assert!(out.contains("(read by null_resource.dep["), "{n}: {out}");
+        assert!(
+            out.contains("changed in state after this plan was made"),
+            "{n}: {out}"
+        );
+        assert!(!out.contains("(null_resource"), "{n}: {out}");
+    }
+}
+
+/// A replacement of both `per` and `dep`: delete-then-create destroys every `dep` before
+/// any `per` (`add_destroy_first`), create-before-destroy creates every `per` before any
+/// `dep` and destroys every old `dep` before any old `per` (`add_deposed`); a failed `per`
+/// skips the same, as without the barrier.
+#[test]
+fn test_replacement_order_and_skips_are_the_same() {
+    for cbd in [false, true] {
+        for n in [64, 65] {
+            let dir = project_dep(n, cbd);
+            ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+            let out = ok(oxid_env(
+                dir.path(),
+                &["apply", "-auto-approve"],
+                &[("TF_VAR_all", "two")],
+            ));
+            assert!(
+                out.contains(&format!("{} added, 0 changed, {} destroyed", 2 * n, 2 * n)),
+                "{cbd} {n}: {out}"
+            );
+            assert!(!out.contains("(null_resource"), "{out}");
+            let h = history(dir.path());
+            let (dep, per) = ("null_resource.dep[", "null_resource.per[");
+            all_before(&h, ("replace-create", per), ("replace-create", dep));
+            all_before(&h, ("replace-destroy", dep), ("replace-destroy", per));
+            match cbd {
+                // Each `dep` is gone before any `per` is replaced.
+                false => all_before(&h, ("replace-destroy", dep), ("replace-create", per)),
+                // Old objects go after every new one.
+                true => all_before(&h, ("replace-create", dep), ("replace-destroy", per)),
+            }
+
+            let out = fails(oxid_env(
+                dir.path(),
+                &["apply", "-auto-approve"],
+                &[("TF_VAR_all", "three"), ("TF_VAR_fail", "true")],
+            ));
+            assert!(out.contains("per[3] fails"), "{out}");
+            assert!(!out.contains("(null_resource"), "{out}");
+            let mut skipped: Vec<String> = (out.lines())
+                .filter(|l| l.contains(": Skipped"))
+                .map(|l| l.split(": Skipped").next().unwrap().to_string())
+                .collect();
+            skipped.sort();
+            // Each `dep` after the failed `per[3]`; create-before-destroy, every old `dep`
+            // after its `dep`, and every old `per` after those.
+            let mut want = instances("null_resource.dep", n);
+            if cbd {
+                let old = |a: &String| format!("{a} (deposed object)");
+                want.extend(instances("null_resource.dep", n).iter().map(old));
+                want.extend(instances("null_resource.per", n).iter().map(old));
+            }
+            want.sort();
+            assert_eq!(skipped, want, "{cbd} {n}: {out}");
+        }
+    }
+}

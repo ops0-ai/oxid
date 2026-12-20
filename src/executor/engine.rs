@@ -1470,50 +1470,105 @@ impl ResourceEngine {
             .map(|c| (c.address.as_str(), c))
             .collect();
         // The unchanged resources each change reads, with their planned versions: this run does
-        // not lock them, so they are checked again just before the change is made.
-        let mut read_deps: HashMap<String, Vec<(String, Option<i64>)>> = HashMap::new();
+        // not lock them, so they are checked again just before the change is made. The
+        // instances of a fan-out barrier (see `resource_graph::edges_in`), read by every change
+        // after it, are checked and listed once and shared.
+        use petgraph::visit::EdgeRef;
+        type Reads = Vec<Arc<Vec<(String, Option<i64>)>>>;
+        type Fan = (Arc<HashSet<NodeIndex>>, Arc<Vec<(String, Option<i64>)>>);
+        let read_of =
+            |c: &PlannedChange, dep: NodeIndex| -> Result<Option<(String, Option<i64>)>> {
+                let Some(p) = planned.get(graph[dep].address()) else {
+                    return Ok(None);
+                };
+                let unchanged = p.action == ResourceAction::NoOp && p.moved_from.is_none();
+                // Another apply saved the state this plan refreshed (`save_upgraded_states`):
+                // the same object and values, at a new version.
+                let saved_as_refreshed = unchanged
+                    && stored_states
+                        .get(&p.address)
+                        .is_some_and(|s| p.prior_state.as_ref() == Some(&s.state));
+                if !unchanged_since_plan(p) && !saved_as_refreshed {
+                    return Err(crate::state::error::Refused::error(
+                        "plan_stale",
+                        format!(
+                            "{} (read by {}) changed in state after this plan was made \
+                     (another run?).",
+                            p.address, c.address
+                        ),
+                    ));
+                }
+                Ok(unchanged.then(|| {
+                    let version = stored_states.get(&p.address).map(|s| s.version);
+                    (p.address.clone(), version)
+                }))
+            };
+        let mut read_deps: HashMap<String, Reads> = HashMap::new();
+        let mut fans: HashMap<NodeIndex, Option<Fan>> = HashMap::new();
         for c in &changing {
             let Some(&idx) = node_map.get(&c.address) else {
                 continue;
             };
             let mut deps = std::collections::HashSet::new();
-            for (dep, _) in resource_graph::edges_in(&graph, idx) {
-                collect_read_resources(&graph, dep, &mut deps);
-            }
-            for dep in deps {
-                if let Some(p) = planned.get(graph[dep].address()) {
-                    let unchanged = p.action == ResourceAction::NoOp && p.moved_from.is_none();
-                    // Another apply saved the state this plan refreshed (`save_upgraded_states`):
-                    // the same object and values, at a new version.
-                    let saved_as_refreshed = unchanged
-                        && stored_states
-                            .get(&p.address)
-                            .is_some_and(|s| p.prior_state.as_ref() == Some(&s.state));
-                    if unchanged {
-                        read_deps.entry(c.address.clone()).or_default().push((
-                            p.address.clone(),
-                            stored_states.get(&p.address).map(|s| s.version),
-                        ));
+            let mut shared: Vec<(NodeIndex, Fan)> = Vec::new();
+            for e in graph.edges_directed(idx, petgraph::Direction::Incoming) {
+                let (s, kind) = (e.source(), *e.weight());
+                if !graph[s].is_barrier() || kind == resource_graph::DependencyEdge::Ordering {
+                    collect_read_resources(&graph, s, &mut deps);
+                    continue;
+                }
+                let of = || graph.neighbors_directed(s, petgraph::Direction::Incoming);
+                let fan = match fans.entry(s) {
+                    std::collections::hash_map::Entry::Occupied(f) => f.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(f) => {
+                        let resources = of().all(|m| matches!(graph[m], DagNode::Resource { .. }));
+                        let mut fan = None;
+                        if resources {
+                            let mut reads = Vec::new();
+                            for m in of() {
+                                reads.extend(read_of(c, m)?);
+                            }
+                            fan = Some((Arc::new(of().collect()), Arc::new(reads)));
+                        }
+                        f.insert(fan)
                     }
-                    if !unchanged_since_plan(p) && !saved_as_refreshed {
-                        return Err(crate::state::error::Refused::error(
-                            "plan_stale",
-                            format!(
-                                "{} (read by {}) changed in state after this plan was made \
-                             (another run?).",
-                                p.address, c.address
-                            ),
-                        ));
+                };
+                match fan {
+                    Some((all, reads)) => {
+                        if !shared.iter().any(|(b, _)| *b == s) {
+                            shared.push((s, (Arc::clone(all), Arc::clone(reads))));
+                        }
+                    }
+                    None => {
+                        for m in of() {
+                            collect_read_resources(&graph, m, &mut deps);
+                        }
                     }
                 }
+            }
+            deps.retain(|d| !shared.iter().any(|(_, (all, _))| all.contains(d)));
+            let mut own = Vec::new();
+            for dep in deps {
+                own.extend(read_of(c, dep)?);
+            }
+            let reads = (!own.is_empty()).then(|| Arc::new(own));
+            let reads = reads
+                .into_iter()
+                .chain(shared.into_iter().map(|(_, (_, r))| r));
+            let reads: Reads = reads.filter(|r| !r.is_empty()).collect();
+            if !reads.is_empty() {
+                read_deps
+                    .entry(c.address.clone())
+                    .or_default()
+                    .extend(reads);
             }
         }
         // A read resource another run is changing (it is locked, or journaled by a live run)
         // has no new version yet; the object it read may be the one being replaced.
-        let mut read: Vec<String> = read_deps
-            .values()
-            .flatten()
-            .map(|(a, _)| a.clone())
+        let mut seen = HashSet::new();
+        let mut read: Vec<String> = (read_deps.values().flatten())
+            .filter(|r| seen.insert(Arc::as_ptr(r)))
+            .flat_map(|r| r.iter().map(|(a, _)| a.clone()))
             .collect();
         read.sort();
         read.dedup();
@@ -1845,11 +1900,15 @@ impl ResourceEngine {
                         // change is in flight, is not caught; lock read dependencies if that
                         // ever matters.
                         if let Some(deps) = read_deps.get(address) {
+                            let deps: Vec<&(String, Option<i64>)> =
+                                deps.iter().flat_map(|r| r.iter()).collect();
                             let names: Vec<String> = deps.iter().map(|(a, _)| a.clone()).collect();
                             refuse_changing_reads(&*backend, &ws_id, &names, Some(address)).await?;
                             let now = backend.get_resource_versions(&ws_id, &names).await?;
                             let mut changed = None;
-                            for (dep, v) in deps.iter().filter(|(a, v)| now.get(a) != v.as_ref()) {
+                            for (dep, v) in
+                                (deps.iter().copied()).filter(|(a, v)| now.get(a) != v.as_ref())
+                            {
                                 // Another apply saved the state this plan refreshed: same values.
                                 let row = backend.get_resource(&ws_id, dep).await?;
                                 let saved = row
@@ -3205,7 +3264,28 @@ fn add_deposed(
         .filter(|c| c.action != ResourceAction::NoOp)
         .map(|c| c.address.as_str())
         .collect();
+    // What is below `x` and changed; with `stop`, not past a fan-out barrier (see
+    // `resource_graph::add_fan`), given apart: what is below one is worked out once.
+    let below_of = |graph: &resource_graph::ResourceGraph, x: NodeIndex, stop: bool| {
+        let (mut below, mut fans, mut stack) = (HashSet::from([x]), Vec::new(), vec![x]);
+        while let Some(n) = stack.pop() {
+            for m in graph.neighbors_directed(n, petgraph::Direction::Outgoing) {
+                if !below.insert(m) {
+                    continue;
+                }
+                match stop && resource_graph::is_fan(graph, m) {
+                    true => fans.push(m),
+                    false => stack.push(m),
+                }
+            }
+        }
+        let below: Vec<NodeIndex> = (below.into_iter())
+            .filter(|&d| d != x && changed.contains(graph[d].address()))
+            .collect();
+        (below, fans)
+    };
     let mut old_of = HashMap::new();
+    let mut fans: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::new();
     for c in &plan.changes {
         if c.action != ResourceAction::Replace || !c.create_before_destroy {
             continue;
@@ -3215,24 +3295,46 @@ fn add_deposed(
         };
         // Old-object nodes have no edges yet; `add_destroy_first` nodes reached through an orphan
         // are not in `changed` (what they lead to may be; a cycle is refused below).
-        let mut below = HashSet::new();
-        collect_reachable(graph, x, petgraph::Direction::Outgoing, &mut below);
-        let dependents: Vec<NodeIndex> = below
-            .into_iter()
-            .filter(|&d| d != x && changed.contains(graph[d].address()))
-            .collect();
+        let (dependents, at) = below_of(graph, x, true);
+        let mut via = Vec::new();
+        for f in at {
+            let of = fans.entry(f).or_insert_with(|| below_of(graph, f, false).0);
+            if !of.is_empty() {
+                via.push(f);
+            }
+        }
         let mut node = graph[x].clone();
         if let DagNode::Resource { address, .. } = &mut node {
             *address = deposed_label(address);
         }
-        old_of.insert(x, (graph.add_node(node), dependents));
+        old_of.insert(x, (graph.add_node(node), dependents, via));
     }
-    for (&x, (dx, dependents)) in &old_of {
+    // A fan-out barrier's own node, after what is below it and their old objects, before the
+    // old objects of what is above it: an edge from each of them to each of those.
+    let mut waits = HashMap::new();
+    for (&x, (dx, dependents, via)) in &old_of {
         graph.add_edge(x, *dx, Implicit);
         for d in dependents {
             graph.add_edge(*d, *dx, Implicit);
-            if let Some((dd, _)) = old_of.get(d) {
+            if let Some((dd, ..)) = old_of.get(d) {
                 graph.add_edge(*dd, *dx, Implicit);
+            }
+        }
+        for f in via {
+            let w = *waits.entry(*f).or_insert_with(|| {
+                graph.add_node(DagNode::Barrier {
+                    address: format!("{} (deposed)", graph[*f].address()),
+                    module: graph[*f].module().to_string(),
+                })
+            });
+            graph.add_edge(w, *dx, Implicit);
+        }
+    }
+    for (f, w) in &waits {
+        for d in &fans[f] {
+            graph.add_edge(*d, *w, Implicit);
+            if let Some((dd, ..)) = old_of.get(d) {
+                graph.add_edge(*dd, *w, Implicit);
             }
         }
     }
@@ -3243,7 +3345,7 @@ fn add_deposed(
     );
     Ok(old_of
         .into_iter()
-        .map(|(x, (dx, _))| (dx, graph[x].address().to_string()))
+        .map(|(x, (dx, ..))| (dx, graph[x].address().to_string()))
         .collect())
 }
 
@@ -3315,21 +3417,23 @@ fn add_destroy_first(
         })
         .map(|c| c.address.as_str())
         .collect();
-    let mut first = HashMap::new();
-    for c in &plan.changes {
-        let dbc = c.action == ResourceAction::Replace && !c.create_before_destroy;
-        if !dbc || c.forget_prior || c.prior_state.is_none() {
-            continue;
-        }
-        let Some(&x) = node_map.get(&c.address) else {
-            continue;
-        };
-        // What it depends on through the configuration (not through orphans' inferred edges).
-        let (mut above, mut stack) = (HashSet::new(), vec![x]);
+    // What `x` depends on through the configuration (not through orphans' inferred edges) and
+    // is changed; with `stop`, not past a fan-out barrier (see `resource_graph::add_fan`),
+    // given apart: what is above one is worked out once.
+    let above_of = |graph: &resource_graph::ResourceGraph, x: NodeIndex, stop: bool| {
+        use petgraph::visit::EdgeRef;
+        let (mut above, mut fans, mut stack) = (HashSet::new(), Vec::new(), vec![x]);
         while let Some(n) = stack.pop() {
-            for m in graph.neighbors_directed(n, petgraph::Direction::Incoming) {
-                if !orphans.contains(graph[m].address()) && above.insert(m) {
-                    stack.push(m);
+            for e in graph.edges_directed(n, petgraph::Direction::Incoming) {
+                let m = e.source();
+                if orphans.contains(graph[m].address()) || !above.insert(m) {
+                    continue;
+                }
+                let fan = graph[m].is_barrier()
+                    && *e.weight() != resource_graph::DependencyEdge::Ordering;
+                match stop && fan {
+                    true => fans.push(m),
+                    false => stack.push(m),
                 }
             }
         }
@@ -3338,26 +3442,66 @@ fn add_destroy_first(
                 matches!(graph[a], DagNode::Resource { .. }) && changed.contains(graph[a].address())
             })
             .collect();
-        if above.is_empty() {
+        (above, fans)
+    };
+    let mut first = HashMap::new();
+    let mut fans: HashMap<NodeIndex, Vec<NodeIndex>> = HashMap::new();
+    for c in &plan.changes {
+        let dbc = c.action == ResourceAction::Replace && !c.create_before_destroy;
+        if !dbc || c.forget_prior || c.prior_state.is_none() {
+            continue;
+        }
+        let Some(&x) = node_map.get(&c.address) else {
+            continue;
+        };
+        let (above, at) = above_of(graph, x, true);
+        let mut via = Vec::new();
+        for f in at {
+            let of = fans.entry(f).or_insert_with(|| above_of(graph, f, false).0);
+            if !of.is_empty() {
+                via.push(f);
+            }
+        }
+        if above.is_empty() && via.is_empty() {
             continue;
         }
         let mut node = graph[x].clone();
         if let DagNode::Resource { address, .. } = &mut node {
             *address = destroy_first_label(address);
         }
-        first.insert(x, (graph.add_node(node), above));
+        first.insert(x, (graph.add_node(node), above, via));
     }
-    for (&x, (dx, above)) in &first {
+    // A fan-out barrier's own node, after the destroys of what is below it, before what is
+    // above it and their destroys: an edge from each of those to each of these.
+    let mut destroys = HashMap::new();
+    for (&x, (dx, above, via)) in &first {
         graph.add_edge(*dx, x, Implicit);
         for a in above {
             graph.add_edge(*dx, *a, Implicit);
-            if let Some((da, _)) = first.get(a) {
+            if let Some((da, ..)) = first.get(a) {
                 graph.add_edge(*dx, *da, Implicit);
+            }
+        }
+        for f in via {
+            let q = *destroys.entry(*f).or_insert_with(|| {
+                graph.add_node(DagNode::Barrier {
+                    address: format!("{} (destroy)", graph[*f].address()),
+                    module: graph[*f].module().to_string(),
+                })
+            });
+            graph.add_edge(*dx, q, Implicit);
+        }
+    }
+    for (f, q) in &destroys {
+        for a in &fans[f] {
+            graph.add_edge(*q, *a, Implicit);
+            if let Some((da, ..)) = first.get(a) {
+                graph.add_edge(*q, *da, Implicit);
             }
         }
     }
     // Once every node above has its edges, so a path checked here is complete.
-    for (&x, (dx, _)) in &first {
+    for (&x, (dx, ..)) in &first {
         // An orphan that holds its id goes before it (see `add_orphans`): so before its destroy.
         let before: Vec<NodeIndex> = (graph.neighbors_directed(x, petgraph::Direction::Incoming))
             .filter(|&o| orphans.contains(graph[o].address()))
@@ -3374,7 +3518,7 @@ fn add_destroy_first(
     );
     Ok(first
         .into_iter()
-        .map(|(x, (dx, _))| (dx, graph[x].address().to_string()))
+        .map(|(x, (dx, ..))| (dx, graph[x].address().to_string()))
         .collect())
 }
 
