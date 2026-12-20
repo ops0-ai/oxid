@@ -710,6 +710,14 @@ fn test_otel_cleartext_credentials_disable_export() {
     assert_eq!(warnings(&o), 1, "{}", stderr(&o));
     assert!(stderr(&o).contains("plain http"), "{}", stderr(&o));
     assert!(!stderr(&o).contains("secret"));
+
+    // So does a query string.
+    let env = otel_env(&format!("http://192.0.2.1:4318/?token={CANARY}"));
+    let (o, _) = apply(workspace(1, "").path(), &refs(&env));
+    succeeded(&o);
+    assert_eq!(warnings(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("plain http"), "{}", stderr(&o));
+    assert!(!stderr(&o).contains(CANARY));
 }
 
 #[test]

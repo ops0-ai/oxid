@@ -611,8 +611,9 @@ is left unchanged: OpenTofu's own authenticated OTEL export needs those headers.
    or passed to provider processes (5.4). YAML mode's `terraform` child keeps them, because
    OpenTofu's own export needs them.
 9. **No cleartext credentials.** If the endpoint is `http://` to a host that is not loopback
-   *and* headers are configured, export is disabled with one warning. Plain `http` without
-   headers is allowed: in-cluster collectors use it, and spans carry no values.
+   *and* headers are configured (or the URL holds a user name, password or query string, such
+   as `?token=`), export is disabled with one warning. Plain `http` without
+   credentials is allowed: in-cluster collectors use it, and spans carry no values.
 10. **No redirects and no retries.** The OTLP client follows no redirects, so headers cannot
     be replayed to another host. The exporters never retry, so a throttling collector cannot
     stall the export thread. It never reads a response body, so a hostile collector cannot make oxid
@@ -866,7 +867,7 @@ SELECT a.started_at AS applied_at, a.actor AS applied_by, a.ci_run_url AS apply_
 FROM runs a
 LEFT JOIN runs p ON p.workspace_id = a.workspace_id AND p.operation = 'plan'
                 AND p.plan_sha256 = a.plan_sha256
-WHERE a.operation = 'apply' AND a.plan_sha256 IS NOT NULL
+WHERE a.operation = 'apply' AND a.plan_sha256 IS NOT NULL AND a.status <> 'refused'
 ORDER BY a.started_at DESC;
 -- PostgreSQL: a.provenance_json->'plan'->'made_by'->>'actor' in place of json_extract(...)
 ```
@@ -876,11 +877,11 @@ ORDER BY a.started_at DESC;
 ```sql
 -- SQLite
 SELECT started_at, operation, actor, cloud_identities FROM runs
-WHERE cloud_identities LIKE '%"account":"123456789012"%';
+WHERE cloud_identities LIKE '%"account":"123456789012"%' AND status <> 'refused';
 -- PostgreSQL
 SELECT r.started_at, r.operation, r.actor, c->>'principal' AS principal
 FROM runs r, jsonb_array_elements(r.cloud_identities) c
-WHERE c->>'account' = '123456789012';
+WHERE c->>'account' = '123456789012' AND r.status <> 'refused';
 ```
 
 The SQLite `LIKE` relies on serde_json's compact output (no spaces), which is what is stored.
@@ -1098,8 +1099,9 @@ what is checked there (Done #6).
      `-json` apply error (1) and Ctrl-C during apply (130) still sends its root span to the
      good collector.
    - `cargo clippy` with `clippy.toml` proves no bare `std::process::exit` is left.
-7. **Cleartext credentials.** An `http://` non-loopback endpoint with headers disables export,
-   with one warning. Without headers, export happens.
+7. **Cleartext credentials.** An `http://` non-loopback endpoint with headers, or with a user
+   name, password or query string in the URL, disables export, with one warning. Without them,
+   export happens.
 8. **`TF_LOG`.**
    - Each level selects what is shown.
    - `TF_LOG=JSON` lines parse and carry `@level`, `@message`, `@module` and `@timestamp`.
@@ -1285,7 +1287,7 @@ change gets the four review passes.
 | Cloud join token | security-2 and identity-2: the run id | **`invocation_id`.** Providers start before the run row exists (`main.rs:2207` comes before 2346). |
 | When plan writes a run | security-2: every plan. tf-2: `-out` only | **`-out` only, best effort** (owner). It is excluded from `list_runs`, which none of the reports noticed (`main.rs:1390, 1563`). |
 | Git metadata | identity-1: `git rev-parse` / `status` with a timeout. security-1: read `.git` directly | **Neither.** No git process and no file reads (owner; `core.fsmonitor` risk). The commit comes from CI env only. Local commit is future work. |
-| HTTPS for OTLP | security-1 M6: refuse non-loopback `http` | **Allow `http`; refuse only `http` plus headers to a non-loopback host.** Sidecar collectors use plain `http`, and no values are exported. |
+| HTTPS for OTLP | security-1 M6: refuse non-loopback `http` | **Allow `http`; refuse only `http` plus headers (or a user name, password or query string in the URL) to a non-loopback host.** Sidecar collectors use plain `http`, and no values are exported. |
 | Provider stderr in OTEL logs | security-3: bridge warn lines (masked) | **Nothing from existing events, only the `run_audit` target.** The owner excludes provider stderr. Existing events carry `error` text and `resource_id`. |
 | Error text on spans | security-3: masked message | **Error code only.** Masking misses transformed secrets (`engine.rs` `Secrets` notes this). |
 | Flush cap, export timeout | OpenTofu: 5 s. security-3: ≤ 2 s and 3 s. security-1: 2-5 s and ≤ 5 s | **2 s cap and 3 s timeout.** The cap bounds what a dead collector costs the run. |

@@ -400,7 +400,7 @@ const PLAN_JOIN: &str = "SELECT p.actor AS planned_by, p.ci_run_url AS plan_job,
     FROM runs a
     LEFT JOIN runs p ON p.workspace_id = a.workspace_id AND p.operation = 'plan'
                     AND p.plan_sha256 = a.plan_sha256
-    WHERE a.operation = 'apply' AND a.plan_sha256 IS NOT NULL
+    WHERE a.operation = 'apply' AND a.plan_sha256 IS NOT NULL AND a.status <> 'refused'
     ORDER BY a.started_at DESC";
 
 /// 10.3.3: a PR job plans in `A/`, a merge job applies the plan in `B/` (the same workspace):
@@ -1160,7 +1160,7 @@ async fn test_documented_queries_run_on_sqlite() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     let stored: String = conn
         .query_row(
-            "SELECT cloud_identities FROM runs WHERE operation = 'apply'",
+            "SELECT cloud_identities FROM runs WHERE operation = 'apply' AND status = 'succeeded'",
             [],
             |r| r.get(0),
         )
@@ -1209,7 +1209,8 @@ fn check_rows(sql: &str, rows: &[Value], expect: &[Value]) {
     }
 }
 
-/// A plan run and the apply of its plan, by different actors, with an AWS identity.
+/// A plan run and the apply of its plan, by different actors, with an AWS identity, and a
+/// refused apply of the same plan.
 async fn documented_rows(backend: &dyn oxid::state::backend::StateBackend, ws: &str, dir: &Path) {
     use oxid::state::models::{PlanMaker, RunProvenance};
     let pm = oxid::provider::manager::ProviderManager::new(dir.join("providers"));
@@ -1244,12 +1245,25 @@ async fn documented_rows(backend: &dyn oxid::state::backend::StateBackend, ws: &
         agent: Some("claude-code".into()),
         plan_sha256: Some("s1".into()),
         details: Some(json!({"v": 1, "plan": {"sha256": "s1", "made_by": maker}})),
-        cloud_identities: Some(json!([identity])),
+        cloud_identities: Some(json!([identity.clone()])),
         ..Default::default()
     };
     let run = backend.start_run(ws, "apply", 1, &apply).await.unwrap();
     backend
         .complete_run(&run, "succeeded", 1, 0, None)
+        .await
+        .unwrap();
+    // A refused apply of the same plan, with the same identity: the documented queries leave it
+    // out.
+    let refused = RunProvenance {
+        holder: "h".into(),
+        actor: Some("refused-applier".into()),
+        plan_sha256: Some("s1".into()),
+        cloud_identities: Some(json!([identity])),
+        ..Default::default()
+    };
+    backend
+        .record_refused_run(ws, "apply", &refused, "lock_held", "held")
         .await
         .unwrap();
 }

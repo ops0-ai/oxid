@@ -1099,6 +1099,30 @@ fn test_record_cloud_replaces_a_restarted_instance() {
 }
 
 #[test]
+fn test_cloud_identities_are_ordered_by_config() {
+    // Recorded in start order, which varies between runs.
+    let src = "example.com/acme/ordered";
+    for key in ["c", "a", "b"] {
+        record_cloud(&format!("{src}.{key}"), src, &json!({}));
+    }
+    let all = cloud_identities().unwrap();
+    let configs: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["config"].as_str().unwrap())
+        .collect();
+    let mut sorted = configs.clone();
+    sorted.sort();
+    assert_eq!(configs, sorted);
+    let mine: Vec<&str> = configs.into_iter().filter(|c| c.starts_with(src)).collect();
+    assert_eq!(
+        mine,
+        [format!("{src}.a"), format!("{src}.b"), format!("{src}.c")]
+    );
+}
+
+#[test]
 fn test_hostile_values_in_other_ci_rows_and_cloud_env() {
     let junk = format!("\x1b{}\u{0}", "ж".repeat(200_000));
     let names = [

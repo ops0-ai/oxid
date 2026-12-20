@@ -155,7 +155,8 @@ providers document adding to their `User-Agent`: find a run's cloud calls with
 `SELECT invocation_id FROM runs WHERE id = '<run>'`, then in CloudTrail Lake
 `... WHERE userAgent LIKE '%oxid-invocation/<invocation_id>%'`. `OXID_NO_USER_AGENT_TAG=1` leaves
 both variables as you set them. Providers never get the collector's `OTEL_EXPORTER_OTLP_*HEADERS`
-variables, nor an `OTEL_EXPORTER_OTLP_*ENDPOINT` that holds a user name or password.
+variables, nor an `OTEL_EXPORTER_OTLP_*ENDPOINT` that holds a user name, password, query string
+or fragment.
 
 Who changed a resource (SQLite and PostgreSQL):
 
@@ -186,22 +187,24 @@ SELECT a.started_at AS applied_at, a.actor AS applied_by, a.ci_run_url AS apply_
 FROM runs a
 LEFT JOIN runs p ON p.workspace_id = a.workspace_id AND p.operation = 'plan'
                 AND p.plan_sha256 = a.plan_sha256
-WHERE a.operation = 'apply' AND a.plan_sha256 IS NOT NULL
+WHERE a.operation = 'apply' AND a.plan_sha256 IS NOT NULL AND a.status <> 'refused'
 ORDER BY a.started_at DESC;
 -- PostgreSQL: a.provenance_json->'plan'->'made_by'->>'actor' in place of json_extract(...)
 ```
 
-Runs that used an AWS account:
+Runs that used an AWS account (`account` and `principal` are filled only from `assume_role`,
+`assume_role_with_web_identity`, `AWS_ROLE_ARN` or a single `allowed_account_ids`: oxid makes no
+STS call, so with plain access keys or SSO alone this returns nothing):
 
 ```sql
 -- SQLite
 SELECT r.started_at, r.operation, r.actor, json_extract(c.value, '$.principal') AS principal
 FROM runs r, json_each(r.cloud_identities) c
-WHERE json_extract(c.value, '$.account') = '123456789012';
+WHERE json_extract(c.value, '$.account') = '123456789012' AND r.status <> 'refused';
 -- PostgreSQL
 SELECT r.started_at, r.operation, r.actor, c->>'principal' AS principal, c->>'config' AS config
 FROM runs r, jsonb_array_elements(r.cloud_identities) c
-WHERE c->>'account' = '123456789012';
+WHERE c->>'account' = '123456789012' AND r.status <> 'refused';
 ```
 
 A `plan -out` row is written after the file, best effort: if it cannot be written (or takes more
@@ -258,7 +261,8 @@ oxid apply -auto-approve
   configuration, error messages or provider output. A failed resource's span, and the root span
   of a command that fails or is refused, have status ERROR; an exit status that reports a result
   (2: changes under `-detailed-exitcode`, or drift; 1: `validate -json` found errors) is not one.
-- Headers to an `http://` endpoint that is not this machine turn export off, with a warning.
+- Headers, or a user name, password or query string (`?token=`) in the URL, to an `http://`
+  endpoint that is not this machine turn export off, with a warning.
   There are no retries and no redirects.
 - A collector that is down or slow costs at most 2 s at exit and one warning line; it never changes
   the exit code or the output.
