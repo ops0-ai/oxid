@@ -2,6 +2,8 @@
 //! their type through the msgpack codec, oxid's JSON (plans, rows), configuration decoding,
 //! `terraform_data` and `state export`, as OpenTofu 1.11.5 keeps them.
 
+#[cfg(feature = "postgres")]
+mod common;
 #[path = "common/tofu.rs"]
 mod tofu;
 
@@ -517,12 +519,17 @@ fn stdout(dir: &Path, args: &[&str]) -> String {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
+    run_env(dir, args, &[])
+}
+
+fn run_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oxid"))
         .current_dir(dir)
         .args(["-c", ".", "-w", ".oxid"])
         .args(args)
         .env("NO_COLOR", "1")
         .env_remove("OXID_DATABASE_URL")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -666,4 +673,142 @@ fn test_terraform_data_matches_opentofu() {
         .filter_map(|tool| tofu::plans_no_changes(tool, d, &files, exported.as_bytes()))
         .collect();
     tofu::require_checked(&checked);
+}
+
+/// Applies [`TERRAFORM_DATA`] with `env` (the state backend), then plans no changes and
+/// exports each dynamic value with its type.
+fn apply_terraform_data(d: &Path, env: &[(&str, &str)]) {
+    let ok = |args: &[&str]| {
+        let o = run_env(d, args, env);
+        let t = text(&o);
+        assert!(o.status.success(), "oxid {args:?} failed:\n{t}");
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    std::fs::write(d.join("main.tf"), TERRAFORM_DATA).unwrap();
+    ok(&["init"]);
+    let apply = ok(&["apply", "--auto-approve"]);
+    assert!(apply.contains("7 added, 0 changed, 0 destroyed"), "{apply}");
+    check_terraform_data_state(d, env);
+}
+
+/// The state [`apply_terraform_data`] left plans no changes and exports with its types.
+fn check_terraform_data_state(d: &Path, env: &[(&str, &str)]) {
+    let ok = |args: &[&str]| {
+        let o = run_env(d, args, env);
+        assert!(o.status.success(), "oxid {args:?} failed:\n{}", text(&o));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    let plan = ok(&["plan"]);
+    assert!(plan.contains("No changes"), "{plan}");
+    let exported = ok(&["state", "export"]);
+    let state: serde_json::Value =
+        serde_json::from_str(&exported[exported.find('{').unwrap()..]).unwrap();
+    let str_attrs = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "str")
+        .unwrap()["instances"][0]["attributes"]
+        .clone();
+    let hello = serde_json::json!({"value": "hello", "type": "string"});
+    assert_eq!(str_attrs["input"], hello);
+    assert_eq!(str_attrs["output"], hello);
+}
+
+/// PostgreSQL JSONB holds no NUL character, in keys or values: the PostgreSQL backend stores
+/// the typed-value key (`TYPED_KEY`, with NUL) as `JSONB_TYPED_KEY`, or the journal and state
+/// writes of `terraform_data` fail.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_terraform_data_applies_on_postgres() {
+    let Some(url) = common::pg_url() else {
+        return;
+    };
+    let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+    let (u, s) = (url.clone(), schema.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        apply_terraform_data(
+            dir.path(),
+            &[
+                ("OXID_DATABASE_URL", u.as_str()),
+                ("OXID_DATABASE_SCHEMA", s.as_str()),
+            ],
+        );
+    })
+    .await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let (mut stored, mut read_back, mut history) = (vec![], None, None);
+    if result.is_ok() {
+        // Read back as the encoder writes it (and SQLite stores it), so a stored row equals
+        // a freshly encoded one.
+        use oxid::state::backend::StateBackend;
+        let b = oxid::state::postgres::PostgresBackend::connect(&url, &schema)
+            .await
+            .unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        let str_row = b.get_resource(&ws, "terraform_data.str").await.unwrap();
+        read_back = str_row.map(|r| r.attributes_json);
+        let h = b.get_resource_history(&ws, "terraform_data.str", 1).await;
+        history = h.unwrap().pop().and_then(|h| h.attributes_json);
+        for table in ["resources", "resource_history"] {
+            let n: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM {schema}.{table} WHERE strpos(attributes_json::text, $1) > 0"
+            ))
+            .bind(r"\u0001oxid:typed")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            stored.push(n);
+        }
+    }
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    result.unwrap();
+    // 6 of the 7 hold a typed value (`nul` is plain).
+    assert!(stored.iter().all(|n| *n >= 6), "{stored:?}");
+    let typed = r#""input":{"\u0000oxid:typed":["string","hello"]}"#;
+    for row in [read_back, history] {
+        let row = row.unwrap();
+        assert!(row.contains(typed) && !row.contains("\\u0001"), "{row}");
+    }
+}
+
+/// SQLite rows keep the typed-value key 0.7.1 writes and reads (`TYPED_KEY`, with NUL), byte
+/// for byte, so a downgrade reads them; a row holding the PostgreSQL form of the key
+/// (`JSONB_TYPED_KEY`) reads the same.
+#[test]
+fn test_sqlite_rows_keep_the_typed_key_of_0_7_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    apply_terraform_data(d, &[]);
+    let db = rusqlite::Connection::open(d.join(".oxid/oxid.db")).unwrap();
+    let str_row: String = db
+        .query_row(
+            "SELECT attributes_json FROM resources WHERE address = 'terraform_data.str'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        str_row.contains(r#""input":{"\u0000oxid:typed":["string","hello"]}"#),
+        "{str_row}"
+    );
+    db.execute(
+        "UPDATE resources SET attributes_json = replace(attributes_json, ?1, ?2)",
+        [r"\u0000oxid:typed", r"\u0001oxid:typed"],
+    )
+    .unwrap();
+    let jsonb: i64 = db
+        .query_row(
+            "SELECT count(*) FROM resources WHERE instr(attributes_json, ?1) > 0",
+            [r"\u0001oxid:typed"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(jsonb, 6, "rows holding the PostgreSQL key");
+    drop(db);
+    check_terraform_data_state(d, &[]);
 }

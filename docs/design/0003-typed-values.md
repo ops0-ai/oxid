@@ -554,7 +554,9 @@ schema-sensitive path. The text matching in `mask_text` (`:405-437`) is unchange
   list, set or map, or it holds a number JSON cannot hold; then it is written with its type as
   `{"\u0000oxid:typed": [type, value]}` (`cty::json::TYPED_KEY`, a key with NUL bytes, as the
   unknown sentinel has, so no configuration or provider value is taken for one, and one in a
-  value is refused at the boundary). The form is decided by the type, so a value is written
+  value is refused at the boundary; PostgreSQL's JSONB refuses NUL, so that backend stores the
+  key as `JSONB_TYPED_KEY`, `"\u0001oxid:typed"`, and turns it back on read).
+  The form is decided by the type, so a value is written
   alike whether or not it is known yet and an approved plan's value matches the plan at apply
   (`known_values_match`). `from_oxid_json` reads it back wherever it is, so a reader without a
   schema finds it at any depth; `from_plain_json` (the configuration in `decode_config`, a

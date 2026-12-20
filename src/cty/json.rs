@@ -524,6 +524,17 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, mode: Mode) -> Result<Value> {
 /// NUL bytes, as [`UNKNOWN_SENTINEL`] does, so no configuration or provider value is read so.
 pub const TYPED_KEY: &str = "\u{0}oxid:typed";
 
+/// [`TYPED_KEY`] as the PostgreSQL backend stores it: JSONB refuses `\u0000` anywhere, so
+/// there it starts with U+0001 instead, and is turned back into [`TYPED_KEY`] on read. Never
+/// written by [`to_oxid_json`] (SQLite rows and plan files stay as 0.7.1 reads them); read
+/// as [`TYPED_KEY`] is, and refused as a map key the same.
+pub const JSONB_TYPED_KEY: &str = "\u{1}oxid:typed";
+
+/// Whether `k` is [`TYPED_KEY`] or [`JSONB_TYPED_KEY`].
+fn is_typed_key(k: &str) -> bool {
+    k == TYPED_KEY || k == JSONB_TYPED_KEY
+}
+
 /// A value written with its type (see [`TYPED_KEY`]): the type and the value.
 fn wrapped(t: &Tok) -> Option<(Type, &Tok)> {
     let Tok::Obj(entries) = t else {
@@ -535,14 +546,16 @@ fn wrapped(t: &Tok) -> Option<(Type, &Tok)> {
     let [ty, v] = pair.as_slice() else {
         return None;
     };
-    (k == TYPED_KEY).then_some(())?;
+    is_typed_key(k).then_some(())?;
     Some((Type::from_json(&to_serde(ty)).ok()?, v))
 }
 
 /// [`wrapped`] of JSON: the type and the value of a value written with its type.
 pub fn wrapped_json(j: &Json) -> Option<(Type, &Json)> {
     let m = j.as_object().filter(|m| m.len() == 1)?;
-    let [ty, v] = m.get(TYPED_KEY)?.as_array()?.as_slice() else {
+    let (k, pair) = m.iter().next()?;
+    is_typed_key(k).then_some(())?;
+    let [ty, v] = pair.as_array()?.as_slice() else {
         return None;
     };
     Some((Type::from_json(ty).ok()?, v))
@@ -751,7 +764,7 @@ fn oxid_json(v: &Value, ty: &Type) -> Result<Json> {
         Value::Map(_, m) | Value::Object(m) => Json::Object(
             m.iter()
                 .map(|(k, x)| {
-                    if k == TYPED_KEY {
+                    if is_typed_key(k) {
                         return Err(Unsupported(
                             "a key equal to oxid's typed-value marker is not supported".into(),
                         )
