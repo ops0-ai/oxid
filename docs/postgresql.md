@@ -91,3 +91,12 @@ role set up by an earlier version can still read the tables: `oxid query` refuse
 `setup-query-role` is re-run, which revokes that. Set
 `OXID_QUERY_ROLE_PASSWORD` again when you do: a re-run without it turns the role back to
 `NOLOGIN`.
+
+### Who wrote a run: `db_user`
+
+`runs.db_user` is filled by PostgreSQL itself, with `session_user`: the database login that wrote
+the row through oxid. It is the one run field oxid does not take from the environment, and it is
+only as good as who holds that login: oxid's user owns the schema (it runs the migrations), so
+anyone with its credentials can also write `runs` rows by hand. Give each person or pipeline its
+own login to make it meaningful. Rows written before 0.9 read NULL; a migration does not fill them
+in with whoever ran it.
