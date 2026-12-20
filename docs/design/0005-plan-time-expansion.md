@@ -75,6 +75,29 @@ As built, found by the eks comparison:
   `for_each` and conditions name (`resource_graph::direct_managed_references`), not those
   reached through variables, locals or module outputs (`data_deps`). Checked with `tofu plan`
   on a root configuration (a local, a module variable and a direct reference).
+  `resource_graph::data_waits` decides it as OpenTofu's `ReferenceMap.dependsOn` does (QA N1).
+  A `depends_on` entry on a resource counts that resource (edge `Explicit`). One on a module
+  call, its output, a variable or a local (`DependsOnAncestors`) counts every resource before
+  what it reaches. As OpenTofu's close node, a call reaches its instances and what its
+  arguments, `count`, `for_each` and `depends_on` read, with or without instances, and what
+  the calls above it wait for (`close`, `call_reach`). As OpenTofu's variable and local nodes,
+  a module's variable or local also reaches its expansion (`call_deps`). A data source's own
+  entry on an instance of a call (`module.x[0]`, `DependsOnInstance`) only orders, as does
+  its module calls'; reached through a variable, local or call it counts. As OpenTofu's
+  `parentModuleDependsOn`, a module call's entry on a resource counts what is before it too.
+  Not followed (a known limit): deletes of instances only in state, and a resource with no
+  instances (`count = 0`) and what is before it, named directly or reached through it.
+  OpenTofu's graph has one node per resource, so a resource counts with every instance and
+  ancestors are taken by resource, except instances of the data source's own module other
+  than its own. Where some instance of a resource a data source waits for is not before it
+  in oxid's graph, a barrier node of that resource (`DagNode::Barrier`, one per resource, or
+  per module instance for the data source's own module) has every instance before it and
+  comes before the data source (`order_data_waits`, edges `Ordering`), as OpenTofu's resource
+  node: a cycle, `-target` or skip through it is one OpenTofu has too, data sources get no
+  edge from one another, and edges grow with instances plus data sources. Barriers are
+  planned and applied as nothing, and neither counted nor shown (`oxid graph` leaves them
+  and their edges out); a configuration where every instance waited for is before its data
+  source already has none.
 
 ## Comparison with OpenTofu 1.11.5
 

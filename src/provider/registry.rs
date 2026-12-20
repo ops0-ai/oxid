@@ -120,6 +120,33 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// ...or when its response headers (counted from the request's start, redirects included),
 /// or then the next chunk of its body, take this long (a stalled download). Not a total timeout: providers run to hundreds of MB on slow links.
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// ...or, as git's `http.lowSpeedLimit`, when its body averages under 100 bytes/s over a window
+/// of at least this long: a server trickling a byte at a time keeps every read under the read
+/// timeout. Checked as data arrives, so a window lasts 60–120 s and a transfer fails within
+/// 180 s of slowing down (120 s when it trickles from the start).
+const HTTP_LOW_SPEED_TIME: Duration = Duration::from_secs(60);
+const HTTP_LOW_SPEED_BYTES_PER_SEC: f64 = 100.0;
+
+/// The body of `resp`; fails when the transfer stalls (see [`HTTP_LOW_SPEED_TIME`]).
+async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+    let length = resp.content_length();
+    let mut body = Vec::new();
+    let (mut since, mut got) = (std::time::Instant::now(), 0);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
+        got += chunk.len();
+        body.extend_from_slice(&chunk);
+        let secs = since.elapsed().as_secs_f64();
+        // A body that just completed is not refused for its last window.
+        // shortcut: only with a Content-Length; a chunked answer ending slowly is refused.
+        if secs >= HTTP_LOW_SPEED_TIME.as_secs_f64() && length != Some(body.len() as u64) {
+            if (got as f64) < secs * HTTP_LOW_SPEED_BYTES_PER_SEC {
+                bail!("the transfer is too slow: {got} bytes in {secs:.0}s, under 100 bytes/s");
+            }
+            (since, got) = (std::time::Instant::now(), 0);
+        }
+    }
+    Ok(body)
+}
 
 /// The OpenTofu/Terraform provider registry client.
 /// Discovers and downloads provider binaries from registry.opentofu.org
@@ -269,9 +296,9 @@ impl RegistryClient {
             );
         }
 
-        let resp: VersionsResponse = response
-            .json()
+        let resp: VersionsResponse = read_body(response)
             .await
+            .and_then(|b| Ok(serde_json::from_slice(&b)?))
             .with_context(|| format!("Failed to read the registry response from {url}"))?;
 
         // Versions become cache directory names: drop anything that could escape the cache dir.
@@ -468,9 +495,9 @@ impl RegistryClient {
             );
         }
 
-        let resp: DownloadResponse = response
-            .json()
+        let resp: DownloadResponse = read_body(response)
             .await
+            .and_then(|b| Ok(serde_json::from_slice(&b)?))
             .with_context(|| format!("Failed to read the download response from {url}"))?;
 
         Ok(ProviderSource {
@@ -505,12 +532,9 @@ impl RegistryClient {
             .and_then(|r| r.error_for_status())
             .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to download {what} from {shown}"))?;
-        Ok(resp
-            .bytes()
+        read_body(resp)
             .await
-            .map_err(|e| e.without_url())
-            .with_context(|| format!("Failed to read {what} from {shown}"))?
-            .to_vec())
+            .with_context(|| format!("Failed to read {what} from {shown}"))
     }
 
     /// Download a provider binary to the specified directory.

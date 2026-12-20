@@ -2664,6 +2664,37 @@ module "m" {{
     }
 }
 
+/// A provider's log lines that oxid shows (local's `ERROR Response contains error
+/// diagnostic`) are colored as the rest of the output: not with `NO_COLOR` (which `oxid`
+/// sets here) or `-no-color`, even when `CLICOLOR_FORCE` would color.
+#[test]
+fn provider_log_lines_honor_no_color() {
+    let dir = project(&format!(
+        r#"{NULL_RANDOM_LOCAL}
+data "local_file" "missing" {{
+  filename = "${{path.module}}/missing.txt"
+}}
+"#
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let stderr = |o: Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let plain = stderr(oxid(dir.path(), &["plan"]));
+    assert!(
+        plain.contains("Response contains error diagnostic"),
+        "{plain}"
+    );
+    assert!(!plain.contains('\u{1b}'), "{plain:?}");
+    let forced = [("CLICOLOR_FORCE", "1")];
+    let colored = stderr(oxid_env(dir.path(), &["plan"], &forced));
+    assert!(colored.contains("\u{1b}["), "{colored:?}");
+    let no_color = stderr(oxid_env(dir.path(), &["plan", "-no-color"], &forced));
+    assert!(
+        no_color.contains("Response contains error diagnostic"),
+        "{no_color}"
+    );
+    assert!(!no_color.contains('\u{1b}'), "{no_color:?}");
+}
+
 /// A targeted apply skips outputs that depend on something untargeted, as the plan does
 /// and as OpenTofu does, instead of failing on them.
 #[test]
