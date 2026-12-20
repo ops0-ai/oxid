@@ -77,10 +77,18 @@ impl DagNode {
 }
 
 /// The type of dependency between nodes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DependencyEdge {
-    /// Explicitly declared via `depends_on`.
+    /// Explicitly declared via `depends_on` on a resource or data source.
     Explicit,
+    /// Declared via `depends_on` on a module call (`module.x`, `module.x.o`), a variable or a
+    /// local: what it reaches. A data source's read waits for every managed resource before
+    /// those, as OpenTofu's resource ancestors (see [`data_waits`]).
+    DependsOnAncestors,
+    /// Declared via `depends_on` on one instance of a module call (`module.x[0]`,
+    /// `module.x["k"].o`): ordering only, as OpenTofu finds no node for it when deciding
+    /// whether to defer a data source's read.
+    DependsOnInstance,
     /// Inferred from expression references (e.g. `aws_vpc.main.id`).
     Implicit,
     /// Data source dependency (data sources run during planning).
@@ -704,12 +712,14 @@ impl<'w> Builder<'w> {
                 };
                 let mut explicit = call_deps.clone();
                 for dep in &r.depends_on {
-                    explicit.extend(self.dep_nodes(id, &base_address, dep)?);
+                    let edge = dep_edge(dep);
+                    let nodes = self.dep_nodes(id, &base_address, dep)?;
+                    explicit.extend(nodes.into_iter().map(|n| (n, edge)));
                 }
-                for &from in &explicit {
+                for &(from, edge) in &explicit {
                     for &to in &to_indices {
                         if from != to {
-                            self.graph.add_edge(from, to, DependencyEdge::Explicit);
+                            self.graph.add_edge(from, to, edge);
                         }
                     }
                 }
@@ -755,6 +765,7 @@ impl<'w> Builder<'w> {
                 }
             }
         }
+        self.order_data_waits();
 
         // Root outputs
         for output in &workspace.outputs {
@@ -836,14 +847,16 @@ impl<'w> Builder<'w> {
                 let call = absolute(&inst.ctx.scope.module, &call).into_owned();
                 if self.waiting_at.contains(&call) {
                     found.pending.push(call);
+                } else if output.is_empty() {
+                    // A call with no instances (`count = 0`): still what it reads.
+                    self.close(id, name, found);
                 }
                 return;
             };
             // Without an output (`module.c`, `length(module.c)`, `module.c[1]`): OpenTofu's
             // `module.c (close)`, every node and output of every instance.
             if output.is_empty() {
-                let ids: Vec<usize> = instances.iter().map(|(_, i)| *i).collect();
-                self.close(ids, found);
+                self.close(id, name, found);
                 return;
             }
             // `module.c[k].o` reads one instance when `k` is known before planning.
@@ -897,19 +910,66 @@ impl<'w> Builder<'w> {
                 }
                 // Checked when the instance's own edges are added.
                 let (explicit, implicit) = self.call_deps(id).unwrap_or_default();
-                f.nodes.extend(explicit);
+                f.nodes.extend(explicit.into_iter().map(|(n, _)| n));
                 f.nodes.extend(implicit);
                 f
             });
         }
     }
 
-    /// OpenTofu's module close node: every node and output under the instances `ids`.
-    fn close(&self, mut ids: Vec<usize>, found: &mut Found) {
-        while let Some(c) = ids.pop() {
-            found.nodes.extend_from_slice(&self.insts[c].nodes);
-            self.outputs_reach(c, None, found);
-            ids.extend(self.insts[c].calls.values().flatten().map(|(_, i)| *i));
+    /// OpenTofu's close node of the call `name` in the instance `id`: every node and output
+    /// under its instances, and what it and every call under it reads with its arguments,
+    /// `count`, `for_each` and `depends_on`, which the close node waits for even with no
+    /// instances.
+    fn close(&self, id: usize, name: &str, found: &mut Found) {
+        let mut calls = vec![(id, name)];
+        while let Some((caller, name)) = calls.pop() {
+            let inst = &self.insts[caller];
+            if let Some(call) = inst.ws.modules.iter().find(|m| m.name == name) {
+                self.call_reach(caller, call, found);
+            }
+            for &(_, c) in inst.calls.get(name).into_iter().flatten() {
+                found.nodes.extend_from_slice(&self.insts[c].nodes);
+                self.outputs_reach(c, None, found);
+                let ws = self.insts[c].ws;
+                calls.extend(ws.modules.iter().map(|m| (c, m.name.as_str())));
+            }
+        }
+    }
+
+    /// What the call `call` of the instance `id` reads with its arguments, `count`,
+    /// `for_each` and `depends_on`, whatever its instances, and what the calls that made `id`
+    /// wait for (OpenTofu's expansion node of `call` waits for theirs).
+    fn call_reach(&self, id: usize, call: &ModuleRef, found: &mut Found) {
+        self.memoized(id, &format!("call.{}", call.name), found, || {
+            let exprs = (call.variables.values())
+                .chain(&call.count)
+                .chain(&call.for_each);
+            let mut f = self.reached(id, exprs, None);
+            for dep in &call.depends_on {
+                // Checked when the instance's own edges are added.
+                f.nodes
+                    .extend(self.dep_nodes(id, "", dep).unwrap_or_default());
+            }
+            let (explicit, implicit) = self.call_deps(id).unwrap_or_default();
+            f.nodes.extend(expansion_deps(explicit));
+            f.nodes.extend(implicit);
+            f
+        });
+    }
+
+    /// Orders each data source after every managed resource whose change defers its read
+    /// ([`data_waits`]) and that is not before it already: OpenTofu's graph has one node per
+    /// resource, so every instance of one comes first (`r[1]` when `r[0]` is reached).
+    fn order_data_waits(&mut self) {
+        for (d, waits) in data_waits(&self.graph) {
+            if waits.is_empty() {
+                continue;
+            }
+            let before = ancestors(&self.graph, [d]);
+            for w in waits.into_iter().filter(|w| !before.contains(w)) {
+                self.graph.add_edge(w, d, DependencyEdge::Implicit);
+            }
         }
     }
 
@@ -960,6 +1020,10 @@ impl<'w> Builder<'w> {
             for r in resolve_through_locals(vec![format!("{kind}.{name}")], &inst.ws.locals) {
                 self.reference(id, &r, None, false, &mut found);
             }
+            // In a module, OpenTofu's variable and local nodes wait for its expansion node.
+            let (explicit, implicit) = self.call_deps(id)?;
+            found.nodes.extend(expansion_deps(explicit));
+            found.nodes.extend(implicit);
             found.nodes.sort_unstable();
             found.nodes.dedup();
             return Ok(found.nodes);
@@ -1014,7 +1078,7 @@ impl<'w> Builder<'w> {
             match output {
                 // `module.x` and `module.x[k]`: `module.x (close)`, every instance, as
                 // OpenTofu reads a module instance in `depends_on`.
-                None => self.close(instances.map(|(_, i)| *i).collect(), &mut found),
+                None => self.close(id, name, &mut found),
                 Some(o) => {
                     for (k, cid) in instances {
                         let other = key
@@ -1043,26 +1107,199 @@ impl<'w> Builder<'w> {
 
     /// The nodes every node of the instance `id` waits for through the calls that made it and
     /// its callers: what their `depends_on` names, and (as OpenTofu's module expansion node)
-    /// what their `count` / `for_each` read.
-    fn call_deps(&self, id: usize) -> Result<(Vec<NodeIndex>, Vec<NodeIndex>)> {
+    /// what their `count` / `for_each` read. The `depends_on` nodes come with their edge
+    /// ([`dep_edge`]; OpenTofu's `parentModuleDependsOn`).
+    fn call_deps(&self, id: usize) -> Result<(Vec<DepEdge>, Vec<NodeIndex>)> {
         let (mut explicit, mut implicit) = (Vec::new(), Vec::new());
         let mut at = id;
         while let Some((caller, call)) = self.insts[at].parent {
             let module = &self.insts[caller].ctx.scope.module;
             let owner = absolute(module, &format!("module.{}", call.name)).into_owned();
             for dep in &call.depends_on {
-                explicit.extend(self.dep_nodes(caller, &owner, dep)?);
+                let edge = dep_edge(dep);
+                let nodes = self.dep_nodes(caller, &owner, dep)?;
+                explicit.extend(nodes.into_iter().map(|n| (n, edge)));
             }
             let expansion = call.count.iter().chain(&call.for_each);
             implicit.extend(self.reached(caller, expansion, None).nodes);
             at = caller;
         }
-        for v in [&mut explicit, &mut implicit] {
-            v.sort_unstable();
-            v.dedup();
-        }
+        explicit.sort_unstable();
+        explicit.dedup();
+        implicit.sort_unstable();
+        implicit.dedup();
         Ok((explicit, implicit))
     }
+}
+
+/// A node a `depends_on` entry names, with the edge it gives it.
+type DepEdge = (NodeIndex, DependencyEdge);
+
+/// The edge a `depends_on` entry gives what it names: [`DependencyEdge::Explicit`] for a
+/// resource or data source (or an instance of one), [`DependencyEdge::DependsOnInstance`]
+/// for an instance of a module call or its output, [`DependencyEdge::DependsOnAncestors`]
+/// for a module call, its output, a variable or a local.
+fn dep_edge(dep: &str) -> DependencyEdge {
+    match dep.split_once('.') {
+        Some(("module", rest)) => match rest.find(['[', '.']).map(|i| &rest[i..=i]) {
+            Some("[") => DependencyEdge::DependsOnInstance,
+            _ => DependencyEdge::DependsOnAncestors,
+        },
+        Some(("var" | "local", _)) => DependencyEdge::DependsOnAncestors,
+        _ => DependencyEdge::Explicit,
+    }
+}
+
+/// The nodes of `call_deps`'s `depends_on` part that OpenTofu's module expansion node waits
+/// for: not those of an entry on an instance of a module call, for which it has no node.
+fn expansion_deps(deps: Vec<DepEdge>) -> impl Iterator<Item = NodeIndex> {
+    (deps.into_iter())
+        .filter(|(_, e)| *e != DependencyEdge::DependsOnInstance)
+        .map(|(n, _)| n)
+}
+
+/// The nodes before `from` in `graph`, by any edge.
+fn ancestors(
+    graph: &ResourceGraph,
+    from: impl IntoIterator<Item = NodeIndex>,
+) -> HashSet<NodeIndex> {
+    let mut stack: Vec<NodeIndex> = from.into_iter().collect();
+    let mut seen = HashSet::new();
+    while let Some(n) = stack.pop() {
+        for p in graph.neighbors_directed(n, petgraph::Direction::Incoming) {
+            if seen.insert(p) {
+                stack.push(p);
+            }
+        }
+    }
+    seen
+}
+
+/// The managed resource instances whose pending change defers each data source's read to
+/// apply, as OpenTofu's `forcePlanReadData` decides it from `ReferenceMap.dependsOn`: what its
+/// `depends_on` (and its module calls') names on a resource ([`DependencyEdge::Explicit`]) and
+/// the managed resources its own arguments name; every resource before what such a
+/// `depends_on` reaches on a module call, variable or local
+/// ([`DependencyEdge::DependsOnAncestors`]); nothing for one on an instance of a module call.
+/// OpenTofu's graph has one node per resource, so a resource counts with all its instances,
+/// and ancestors are taken over resources, not instances; as in OpenTofu, an instance of
+/// the data source's own module other than its own does not count.
+pub fn data_waits(graph: &ResourceGraph) -> HashMap<NodeIndex, Vec<NodeIndex>> {
+    use petgraph::visit::EdgeRef;
+    // Each node's class, a resource or data source as configured (module path without keys,
+    // mode, type, name), by number; outputs have none.
+    let mut ids: HashMap<(String, bool, &str, &str), usize> = HashMap::new();
+    let mut members: Vec<Vec<NodeIndex>> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut class_of: Vec<Option<usize>> = vec![None; graph.node_count()];
+    for n in graph.node_indices() {
+        let key = match &graph[n] {
+            DagNode::Resource {
+                module,
+                resource_type,
+                name,
+                ..
+            } => (
+                config_path(module),
+                false,
+                resource_type.as_str(),
+                name.as_str(),
+            ),
+            DagNode::DataSource {
+                module,
+                resource_type,
+                name,
+                ..
+            } => (
+                config_path(module),
+                true,
+                resource_type.as_str(),
+                name.as_str(),
+            ),
+            DagNode::Output { .. } => continue,
+        };
+        let next = ids.len();
+        let path = key.0.clone();
+        let c = *ids.entry(key).or_insert(next);
+        if c == members.len() {
+            members.push(Vec::new());
+            paths.push(path);
+        }
+        members[c].push(n);
+        class_of[n.index()] = Some(c);
+    }
+    let class = |n: NodeIndex| class_of[n.index()];
+    let managed = |n: &NodeIndex| matches!(graph[*n], DagNode::Resource { .. });
+    // Every class before `seeds` (and they), by class.
+    let mut closures: HashMap<Vec<usize>, Vec<NodeIndex>> = HashMap::new();
+    let mut out = HashMap::new();
+    for d in graph.node_indices() {
+        let DagNode::DataSource { config, module, .. } = &graph[d] else {
+            continue;
+        };
+        let named: HashSet<String> = direct_managed_references(config)
+            .into_iter()
+            .map(|r| match module.as_str() {
+                "" => r,
+                m => format!("{m}.{r}"),
+            })
+            .collect();
+        let (mut direct, mut seeds) = (Vec::new(), Vec::new());
+        for e in graph.edges_directed(d, petgraph::Direction::Incoming) {
+            let source = &graph[e.source()];
+            match e.weight() {
+                DependencyEdge::DependsOnAncestors => seeds.extend(class(e.source())),
+                DependencyEdge::Explicit if managed(&e.source()) => {
+                    direct.extend(class(e.source()))
+                }
+                DependencyEdge::Implicit
+                    if managed(&e.source()) && named.contains(source.base_address()) =>
+                {
+                    direct.extend(class(e.source()))
+                }
+                _ => {}
+            }
+        }
+        seeds.sort_unstable();
+        seeds.dedup();
+        let mut waits: Vec<NodeIndex> = (direct.iter())
+            .flat_map(|&c| members[c].iter().copied())
+            .collect();
+        if !seeds.is_empty() {
+            let closure = closures.entry(seeds).or_insert_with_key(|seeds| {
+                let mut seen = vec![false; members.len()];
+                for &c in seeds {
+                    seen[c] = true;
+                }
+                let mut stack = seeds.clone();
+                let mut all = Vec::new();
+                while let Some(c) = stack.pop() {
+                    all.extend_from_slice(&members[c]);
+                    for &m in &members[c] {
+                        for p in graph.neighbors_directed(m, petgraph::Direction::Incoming) {
+                            if let Some(pc) = class(p).filter(|&pc| !seen[pc]) {
+                                seen[pc] = true;
+                                stack.push(pc);
+                            }
+                        }
+                    }
+                }
+                all
+            });
+            waits.extend_from_slice(closure);
+        }
+        let own = class(d).map(|c| &paths[c]);
+        waits.retain(|w| {
+            let DagNode::Resource { module: m, .. } = &graph[*w] else {
+                return false;
+            };
+            *w != d && (m == module || class(*w).map(|c| &paths[c]) != own)
+        });
+        waits.sort_unstable();
+        waits.dedup();
+        out.insert(d, waits);
+    }
+    out
 }
 
 /// What a module call reference is written as among the references [`collect_references`]
@@ -2202,7 +2439,9 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
     for edge in graph.edge_indices() {
         if let Some((from, to)) = graph.edge_endpoints(edge) {
             let style = match &graph[edge] {
-                DependencyEdge::Explicit => "solid",
+                DependencyEdge::Explicit
+                | DependencyEdge::DependsOnAncestors
+                | DependencyEdge::DependsOnInstance => "solid",
                 DependencyEdge::Implicit => "dashed",
                 DependencyEdge::DataDependency => "dotted",
                 DependencyEdge::ProviderDep => "bold",

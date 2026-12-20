@@ -711,6 +711,9 @@ async fn main() -> Result<()> {
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
     config::module_install::set_working_dir(&cli.working_dir);
 
+    // Log lines (provider ones too) are colored as the rest of the output: not with
+    // `-no-color`, `NO_COLOR` or a stdout that is not a terminal.
+    let ansi = colored::control::SHOULD_COLORIZE.should_colorize();
     let console_filter = if cli.verbose {
         EnvFilter::new("debug")
     } else {
@@ -749,7 +752,7 @@ async fn main() -> Result<()> {
 
         let console_layer = tracing_subscriber::fmt::layer()
             .with_target(false)
-            .with_ansi(!cli.no_color)
+            .with_ansi(ansi)
             .with_writer(std::io::stderr);
 
         let file_filter = EnvFilter::new("info");
@@ -763,7 +766,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(console_filter)
             .with_target(false)
-            .with_ansi(!cli.no_color)
+            .with_ansi(ansi)
             .with_writer(std::io::stderr)
             .init();
     };

@@ -75,6 +75,18 @@ As built, found by the eks comparison:
   `for_each` and conditions name (`resource_graph::direct_managed_references`), not those
   reached through variables, locals or module outputs (`data_deps`). Checked with `tofu plan`
   on a root configuration (a local, a module variable and a direct reference).
+  `resource_graph::data_waits` decides it as OpenTofu's `ReferenceMap.dependsOn` does (QA N1).
+  A `depends_on` entry on a resource counts that resource (edge `Explicit`). One on a module
+  call, its output, a variable or a local (`DependsOnAncestors`) counts every resource before
+  what it reaches. As OpenTofu's close node, a call reaches its instances and what its
+  arguments, `count`, `for_each` and `depends_on` read, with or without instances, and what
+  the calls above it wait for (`close`, `call_reach`). As OpenTofu's variable and local nodes,
+  a module's variable or local also reaches its expansion (`call_deps`). One on an instance
+  of a call (`module.x[0]`, `DependsOnInstance`) only orders. OpenTofu's graph has one node
+  per resource, so a resource counts with every instance and ancestors are taken by
+  resource, except instances of the data source's own module other than its own; the
+  instances that are not before the data source in oxid's graph get an edge to it
+  (`order_data_waits`).
 
 ## Comparison with OpenTofu 1.11.5
 

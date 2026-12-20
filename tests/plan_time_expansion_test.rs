@@ -471,3 +471,375 @@ resource "null_resource" "c" {
         "{out}"
     );
 }
+
+/// `depends_on` on a module call waits for everything OpenTofu's close node of that call
+/// waits for: its instances, and what its arguments, `count`, `for_each` and `depends_on`
+/// read, even with no instances (QA N1, avm-res-storage-storageaccount). `tofu plan` on this
+/// configuration reads every data source during apply except `m_literal`'s.
+#[test]
+fn test_depends_on_a_module_waits_for_what_its_call_reads() {
+    let b = r#"
+variable "id" {}
+resource "null_resource" "a" { triggers = { id = var.id } }
+"#;
+    let child = r#"
+data "null_data_source" "d" { inputs = { k = "known" } }
+output "k" { value = data.null_data_source.d.outputs["k"] }
+"#;
+    let outer = r#"
+variable "id" {}
+module "b" {
+  source = "../b"
+  count  = 0
+  id     = var.id
+}
+"#;
+    let root = r#"
+resource "null_resource" "root" {}
+locals { l = null_resource.root.id }
+module "zero" {
+  source = "./b"
+  count  = 0
+  id     = null_resource.root.id
+}
+module "none" {
+  source   = "./b"
+  for_each = {}
+  id       = null_resource.root.id
+}
+module "unused" {
+  source = "./unused"
+  id     = null_resource.root.id
+}
+module "via_local" {
+  source = "./b"
+  count  = 0
+  id     = local.l
+}
+module "outer" {
+  source = "./outer"
+  id     = null_resource.root.id
+}
+module "call_dep" {
+  source     = "./unused"
+  count      = 0
+  id         = "x"
+  depends_on = [null_resource.root]
+}
+module "literal" {
+  source = "./b"
+  count  = 0
+  id     = "x"
+}
+module "m_zero" {
+  source     = "./child"
+  depends_on = [module.zero]
+}
+module "m_none" {
+  source     = "./child"
+  depends_on = [module.none]
+}
+module "m_unused" {
+  source     = "./child"
+  depends_on = [module.unused]
+}
+module "m_via_local" {
+  source     = "./child"
+  depends_on = [module.via_local]
+}
+module "m_outer" {
+  source     = "./child"
+  depends_on = [module.outer]
+}
+module "m_call_dep" {
+  source     = "./child"
+  depends_on = [module.call_dep]
+}
+module "m_literal" {
+  source     = "./child"
+  depends_on = [module.literal]
+}
+module "w" {
+  source     = "./wrap"
+  depends_on = [module.zero]
+}
+data "null_data_source" "own" {
+  inputs     = { k = "known" }
+  depends_on = [module.zero]
+}
+output "o" { value = module.m_zero.k }
+"#;
+    let dir = project(&[
+        ("b/main.tf", b),
+        ("child/main.tf", child),
+        ("outer/main.tf", outer),
+        (
+            "unused/main.tf",
+            "variable \"id\" {}\noutput \"x\" { value = \"y\" }\n",
+        ),
+        ("wrap/main.tf", "module \"m\" { source = \"../child\" }\n"),
+        ("main.tf", root),
+    ]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    let read = |a: &str| format!("{a} will be read during apply");
+    assert_eq!(
+        planned(&out),
+        [
+            read("data.null_data_source.own"),
+            read("module.m_call_dep.data.null_data_source.d"),
+            read("module.m_none.data.null_data_source.d"),
+            read("module.m_outer.data.null_data_source.d"),
+            read("module.m_unused.data.null_data_source.d"),
+            read("module.m_via_local.data.null_data_source.d"),
+            read("module.m_zero.data.null_data_source.d"),
+            read("module.w.module.m.data.null_data_source.d"),
+            "null_resource.root will be created".to_string(),
+        ],
+        "{out}"
+    );
+    assert!(
+        out.contains("module.m_literal.data.null_data_source.d: Read complete"),
+        "{out}"
+    );
+    assert!(out.contains("+ o = (known after apply)"), "{out}");
+}
+
+/// What a `depends_on` on a module call waits for is transitive, as OpenTofu's resource
+/// ancestors of the call's close node: a call argument reaching the pending resource only
+/// through a data source (one that names it, read at apply, or one through a local, read at
+/// plan), and a call with no instances under a call whose `count` reads it. `tofu plan` on
+/// this configuration reads every data source during apply but `via_local`.
+#[test]
+fn test_depends_on_a_module_waits_for_every_resource_before_it() {
+    let b = r#"
+variable "id" {}
+resource "null_resource" "a" { triggers = { id = var.id } }
+"#;
+    let child = r#"
+data "null_data_source" "d" { inputs = { k = "known" } }
+output "k" { value = data.null_data_source.d.outputs["k"] }
+"#;
+    let p = r#"
+module "b" {
+  source = "../b"
+  count  = 0
+  id     = "x"
+}
+module "m" {
+  source     = "../child"
+  depends_on = [module.b]
+}
+"#;
+    let root = r#"
+resource "null_resource" "root" { triggers = { a = "1" } }
+locals { l = null_resource.root.triggers["a"] }
+data "null_data_source" "direct" { inputs = { v = null_resource.root.triggers["a"] } }
+module "b_direct" {
+  source = "./b"
+  count  = 0
+  id     = data.null_data_source.direct.outputs["v"]
+}
+module "m_direct" {
+  source     = "./child"
+  depends_on = [module.b_direct]
+}
+data "null_data_source" "via_local" { inputs = { v = local.l } }
+module "b_via_local" {
+  source = "./b"
+  count  = 0
+  id     = data.null_data_source.via_local.outputs["v"]
+}
+module "m_via_local" {
+  source     = "./child"
+  depends_on = [module.b_via_local]
+}
+module "p" {
+  source = "./p"
+  count  = length(null_resource.root.triggers)
+}
+"#;
+    let dir = project(&[
+        ("b/main.tf", b),
+        ("child/main.tf", child),
+        ("p/main.tf", p),
+        ("main.tf", root),
+    ]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    let read = |a: &str| format!("{a} will be read during apply");
+    assert_eq!(
+        planned(&out),
+        [
+            read("data.null_data_source.direct"),
+            read("module.m_direct.data.null_data_source.d"),
+            read("module.m_via_local.data.null_data_source.d"),
+            read("module.p[0].module.m.data.null_data_source.d"),
+            "null_resource.root will be created".to_string(),
+        ],
+        "{out}"
+    );
+    assert!(
+        out.contains("data.null_data_source.via_local: Read complete"),
+        "{out}"
+    );
+}
+
+/// The kinds of `depends_on` entry, as OpenTofu defers a data source's read for them: a
+/// resource counts with all its instances (`r[0]` exists, `r[1]` is new); a module call,
+/// one of its outputs, a variable or a local counts every resource before it, a module's
+/// variable and local also what its call's `count` reads; an instance of a module call
+/// (`module.cr[0]`, `module.uk[0].o`) counts nothing. `tofu plan` on this configuration, with
+/// `r[0]` and `keep` in state, gives the reads asserted.
+#[test]
+fn test_depends_on_kinds_defer_reads_as_opentofu() {
+    let b = r#"
+variable "id" {}
+resource "null_resource" "a" { triggers = { id = var.id } }
+"#;
+    let child = r#"
+data "null_data_source" "d" { inputs = { k = "known" } }
+output "k" { value = data.null_data_source.d.outputs["k"] }
+"#;
+    let dep = r#"
+variable "dep" {}
+data "null_data_source" "d" {
+  inputs     = { k = "known" }
+  depends_on = [var.dep]
+}
+"#;
+    let loc = r#"
+locals { l = "const" }
+data "null_data_source" "d" {
+  inputs     = { k = "known" }
+  depends_on = [local.l]
+}
+"#;
+    let out_module = r#"
+variable "id" {}
+output "o" { value = var.id }
+output "c" { value = "const" }
+"#;
+    let dir = project(&[(
+        "main.tf",
+        "resource \"null_resource\" \"r\" { count = 1 }\nresource \"null_resource\" \"keep\" {}\n",
+    )]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    for (name, src) in [
+        ("b/main.tf", b),
+        ("child/main.tf", child),
+        ("dep/main.tf", dep),
+        ("loc/main.tf", loc),
+        ("out/main.tf", out_module),
+    ] {
+        let p = dir.path().join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    let root = r#"
+resource "null_resource" "root" { triggers = { a = "1" } }
+resource "null_resource" "r" { count = 2 }
+resource "null_resource" "keep" {}
+module "zero" {
+  source = "./b"
+  count  = 0
+  id     = null_resource.root.id
+}
+locals { l_mod = module.zero }
+data "null_data_source" "on_local_mod" {
+  inputs     = { k = "known" }
+  depends_on = [local.l_mod]
+}
+module "dep_cnt" {
+  source = "./dep"
+  count  = length(null_resource.root.triggers)
+  dep    = "c"
+}
+module "loc_cnt" {
+  source = "./loc"
+  count  = length(null_resource.root.triggers)
+}
+module "loc_plain" { source = "./loc" }
+module "b0" {
+  source = "./b"
+  count  = 0
+  id     = null_resource.r[0].id
+}
+module "m_b0" {
+  source     = "./child"
+  depends_on = [module.b0]
+}
+data "null_data_source" "on_r0" {
+  inputs     = { k = "known" }
+  depends_on = [null_resource.r[0]]
+}
+data "null_data_source" "named_r0" { inputs = { k = null_resource.r[0].id } }
+module "cr" {
+  source = "./b"
+  count  = 1
+  id     = "x"
+}
+data "null_data_source" "on_cr0" {
+  inputs     = { k = "known" }
+  depends_on = [module.cr[0]]
+}
+data "null_data_source" "on_cr" {
+  inputs     = { k = "known" }
+  depends_on = [module.cr]
+}
+module "u" {
+  source = "./out"
+  id     = null_resource.root.id
+}
+data "null_data_source" "on_u_o" {
+  inputs     = { k = "known" }
+  depends_on = [module.u.o]
+}
+data "null_data_source" "on_u_c" {
+  inputs     = { k = "known" }
+  depends_on = [module.u.c]
+}
+module "uk" {
+  source = "./out"
+  count  = 1
+  id     = null_resource.root.id
+}
+data "null_data_source" "on_uk0_o" {
+  inputs     = { k = "known" }
+  depends_on = [module.uk[0].o]
+}
+data "null_data_source" "on_keep" {
+  inputs     = { k = "known" }
+  depends_on = [null_resource.keep]
+}
+"#;
+    std::fs::write(dir.path().join("main.tf"), root).unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["plan"]));
+    let read = |a: &str| format!("{a} will be read during apply");
+    let created = |a: &str| format!("{a} will be created");
+    assert_eq!(
+        planned(&out),
+        [
+            read("data.null_data_source.named_r0"),
+            read("data.null_data_source.on_cr"),
+            read("data.null_data_source.on_local_mod"),
+            read("data.null_data_source.on_r0"),
+            read("data.null_data_source.on_u_o"),
+            created("module.cr[0].null_resource.a"),
+            read("module.dep_cnt[0].data.null_data_source.d"),
+            read("module.loc_cnt[0].data.null_data_source.d"),
+            read("module.m_b0.data.null_data_source.d"),
+            created("null_resource.r[1]"),
+            created("null_resource.root"),
+        ],
+        "{out}"
+    );
+    for at_plan in [
+        "data.null_data_source.on_cr0",
+        "data.null_data_source.on_keep",
+        "data.null_data_source.on_u_c",
+        "data.null_data_source.on_uk0_o",
+        "module.loc_plain.data.null_data_source.d",
+    ] {
+        assert!(out.contains(&format!("{at_plan}: Read complete")), "{out}");
+    }
+}

@@ -561,13 +561,15 @@ fn test_depends_on_a_module_and_on_a_module_call() {
     ] {
         assert_eq!(deps(&g, a), ["null_resource.other"], "{a}");
     }
-    // `depends_on = [module.d]`: every node under every instance.
+    // `depends_on = [module.d]`: every node under every instance, and what the call's own
+    // `depends_on` names (`module.d (close)` waits for `module.d (expand)`).
     assert_eq!(
         deps(&g, "null_resource.after_d"),
         [
             "module.d.data.null_data_source.y",
             "module.d.module.inner.null_resource.z",
             "module.d.null_resource.x",
+            "null_resource.other",
         ]
     );
     let e = err(&[(
@@ -575,6 +577,72 @@ fn test_depends_on_a_module_and_on_a_module_call() {
         r#"resource "null_resource" "r" { depends_on = [module.nope] }"#,
     )]);
     assert!(e.contains("depends_on refers to `module.nope`"), "{e}");
+}
+
+/// The managed resources whose change defers a data source's read (`data_waits`), as
+/// OpenTofu's `forcePlanReadData` takes them: a resource with all its instances, every
+/// resource before what a `depends_on` on a module call reaches, only the resource a
+/// `depends_on` on a resource names, nothing for a `depends_on` on a module instance, and
+/// in a module only its own instance's resources.
+#[test]
+fn test_data_waits() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"resource "null_resource" "root" {}
+resource "null_resource" "mid" { triggers = { r = null_resource.root.id } }
+resource "null_resource" "r" { count = 2 }
+module "b" {
+  source = "./b"
+  count  = 0
+  id     = null_resource.mid.id
+}
+module "c" {
+  source = "./c"
+  count  = 2
+}
+data "null_data_source" "on_module" { depends_on = [module.b] }
+data "null_data_source" "on_resource" { depends_on = [null_resource.mid] }
+data "null_data_source" "on_instance" { depends_on = [module.c[0]] }
+data "null_data_source" "named" { inputs = { k = null_resource.r[0].id } }"#,
+        ),
+        (
+            "b/main.tf",
+            r#"variable "id" {}
+resource "null_resource" "a" { triggers = { id = var.id } }"#,
+        ),
+        (
+            "c/main.tf",
+            r#"resource "null_resource" "z" {}
+data "null_data_source" "dz" { inputs = { k = null_resource.z.id } }"#,
+        ),
+    ]);
+    let waits = oxid::dag::resource_graph::data_waits(&g.graph);
+    let of = |d: &str| {
+        let mut w: Vec<String> = waits[&g.nodes[d]]
+            .iter()
+            .map(|&n| g.graph[n].address().to_string())
+            .collect();
+        w.sort();
+        w
+    };
+    assert_eq!(
+        of("data.null_data_source.on_module"),
+        ["null_resource.mid", "null_resource.root"]
+    );
+    assert_eq!(
+        of("data.null_data_source.on_resource"),
+        ["null_resource.mid"]
+    );
+    assert!(of("data.null_data_source.on_instance").is_empty());
+    assert_eq!(
+        of("data.null_data_source.named"),
+        ["null_resource.r[0]", "null_resource.r[1]"]
+    );
+    assert_eq!(
+        of("module.c[1].data.null_data_source.dz"),
+        ["module.c[1].null_resource.z"]
+    );
 }
 
 /// `depends_on = [var.x]` and `[local.y]` (terraform-google-modules' `routes` writes
