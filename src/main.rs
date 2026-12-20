@@ -516,6 +516,25 @@ enum WorkspaceCommands {
 
 const DEFAULT_WORKSPACE: &str = "default";
 
+/// Whether log lines, provider lines oxid forwards too, are colored: never with `-no-color`;
+/// otherwise as the `colored` crate decides for the rest of the output (`CLICOLOR_FORCE` set
+/// and not `0` colors, then `NO_COLOR` set does not, then `CLICOLOR=0` does not), but by
+/// whether standard error, where log lines go, is a terminal.
+fn log_colors(no_color: bool) -> bool {
+    use std::io::IsTerminal;
+    let set = |k: &str| std::env::var(k).ok().map(|v| v != "0");
+    if no_color {
+        return false;
+    }
+    if set("CLICOLOR_FORCE") == Some(true) {
+        return true;
+    }
+    if set("NO_COLOR").is_some() {
+        return false;
+    }
+    set("CLICOLOR").unwrap_or(true) && std::io::stderr().is_terminal()
+}
+
 /// `-var` and `-var-file` in command-line order: as in Terraform, a later one overrides an earlier.
 fn cli_vars_in_order(matches: &clap::ArgMatches) -> Vec<crate::hcl::CliVar> {
     // Global args land on the subcommand's matches.
@@ -711,6 +730,7 @@ async fn main() -> Result<()> {
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
     config::module_install::set_working_dir(&cli.working_dir);
 
+    let ansi = log_colors(cli.no_color);
     let console_filter = if cli.verbose {
         EnvFilter::new("debug")
     } else {
@@ -749,7 +769,7 @@ async fn main() -> Result<()> {
 
         let console_layer = tracing_subscriber::fmt::layer()
             .with_target(false)
-            .with_ansi(!cli.no_color)
+            .with_ansi(ansi)
             .with_writer(std::io::stderr);
 
         let file_filter = EnvFilter::new("info");
@@ -763,7 +783,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(console_filter)
             .with_target(false)
-            .with_ansi(!cli.no_color)
+            .with_ansi(ansi)
             .with_writer(std::io::stderr)
             .init();
     };
