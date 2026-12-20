@@ -75,7 +75,7 @@ fn provider_of(g: &BuiltGraph, address: &str) -> String {
         | DagNode::DataSource {
             provider_source, ..
         } => provider_source.clone(),
-        DagNode::Output { .. } => panic!("an output"),
+        DagNode::Output { .. } | DagNode::Barrier { .. } => panic!("not a resource"),
     }
 }
 
@@ -561,13 +561,15 @@ fn test_depends_on_a_module_and_on_a_module_call() {
     ] {
         assert_eq!(deps(&g, a), ["null_resource.other"], "{a}");
     }
-    // `depends_on = [module.d]`: every node under every instance.
+    // `depends_on = [module.d]`: every node under every instance, and what the call's own
+    // `depends_on` names (`module.d (close)` waits for `module.d (expand)`).
     assert_eq!(
         deps(&g, "null_resource.after_d"),
         [
             "module.d.data.null_data_source.y",
             "module.d.module.inner.null_resource.z",
             "module.d.null_resource.x",
+            "null_resource.other",
         ]
     );
     let e = err(&[(
@@ -575,6 +577,172 @@ fn test_depends_on_a_module_and_on_a_module_call() {
         r#"resource "null_resource" "r" { depends_on = [module.nope] }"#,
     )]);
     assert!(e.contains("depends_on refers to `module.nope`"), "{e}");
+}
+
+/// The managed resources whose change defers a data source's read (`data_waits`), as
+/// OpenTofu's `forcePlanReadData` takes them: a resource with all its instances, every
+/// resource before what a `depends_on` on a module call reaches, only the resource a
+/// `depends_on` on a resource names, nothing for a `depends_on` on a module instance, and
+/// in a module only its own instance's resources.
+#[test]
+fn test_data_waits() {
+    let g = graph(&[
+        (
+            "main.tf",
+            r#"resource "null_resource" "root" {}
+resource "null_resource" "mid" { triggers = { r = null_resource.root.id } }
+resource "null_resource" "r" { count = 2 }
+module "b" {
+  source = "./b"
+  count  = 0
+  id     = null_resource.mid.id
+}
+module "c" {
+  source = "./c"
+  count  = 2
+}
+data "null_data_source" "on_module" { depends_on = [module.b] }
+data "null_data_source" "on_resource" { depends_on = [null_resource.mid] }
+data "null_data_source" "on_instance" { depends_on = [module.c[0]] }
+data "null_data_source" "named" { inputs = { k = null_resource.r[0].id } }"#,
+        ),
+        (
+            "b/main.tf",
+            r#"variable "id" {}
+resource "null_resource" "a" { triggers = { id = var.id } }"#,
+        ),
+        (
+            "c/main.tf",
+            r#"resource "null_resource" "z" {}
+data "null_data_source" "dz" { inputs = { k = null_resource.z.id } }"#,
+        ),
+    ]);
+    let waits = oxid::dag::resource_graph::data_waits(&g.graph);
+    let of = |d: &str| {
+        let mut w: Vec<String> = waits[&g.nodes[d]]
+            .iter()
+            .map(|&n| g.graph[n].address().to_string())
+            .collect();
+        w.sort();
+        w
+    };
+    assert_eq!(
+        of("data.null_data_source.on_module"),
+        ["null_resource.mid", "null_resource.root"]
+    );
+    assert_eq!(
+        of("data.null_data_source.on_resource"),
+        ["null_resource.mid"]
+    );
+    assert!(of("data.null_data_source.on_instance").is_empty());
+    assert_eq!(
+        of("data.null_data_source.named"),
+        ["null_resource.r[0]", "null_resource.r[1]"]
+    );
+    assert_eq!(
+        of("module.c[1].data.null_data_source.dz"),
+        ["module.c[1].null_resource.z"]
+    );
+}
+
+/// Data sources that each name one instance of a resource wait for all of them (OpenTofu
+/// counts the resource), and are ordered after them through one barrier of the resource,
+/// with edges that grow with the instances, not their square, and none between data
+/// sources. `oxid graph` does not show the barrier.
+#[test]
+fn test_data_waits_ordering_grows_linearly() {
+    let g = graph(&[(
+        "main.tf",
+        r#"locals { keys = toset([for i in range(200) : tostring(i)]) }
+resource "null_resource" "per" { for_each = local.keys }
+data "null_data_source" "top" {
+  for_each = local.keys
+  inputs   = { r = null_resource.per[each.key].id }
+}"#,
+    )]);
+    let waits = oxid::dag::resource_graph::data_waits(&g.graph);
+    assert_eq!(
+        waits[&g.nodes["data.null_data_source.top[\"7\"]"]].len(),
+        200
+    );
+    let into_data = (g.graph.raw_edges().iter())
+        .filter(|e| matches!(g.graph[e.target()], DagNode::DataSource { .. }))
+        .count();
+    assert!(into_data < 3 * 200, "{into_data} edges into data sources");
+    // Every `per` instance comes before every `top` instance.
+    let top = g.nodes["data.null_data_source.top[\"7\"]"];
+    let per = g.nodes["null_resource.per[\"150\"]"];
+    assert!(petgraph::algo::has_path_connecting(
+        &g.graph, per, top, None
+    ));
+    let barriers: Vec<_> = (g.graph.node_weights())
+        .filter(|n| n.is_barrier())
+        .collect();
+    assert_eq!(barriers.len(), 1);
+    assert_eq!(barriers[0].address(), "(null_resource.per)");
+    let data_to_data = (g.graph.raw_edges().iter()).any(|e| {
+        matches!(g.graph[e.source()], DagNode::DataSource { .. })
+            && matches!(g.graph[e.target()], DagNode::DataSource { .. })
+    });
+    assert!(!data_to_data);
+    let dot = oxid::dag::resource_graph::to_dot(&g.graph);
+    assert!(!dot.contains("(null_resource.per)"), "{dot}");
+    assert_eq!(dot.matches(" -> ").count(), 200, "{dot}");
+}
+
+/// Data sources that reference resources and one another get exactly the edges their
+/// references give (QA cold review 5): no barrier where every instance waited for is
+/// before the data source already, no edge between data sources that do not reference each
+/// other (which made this valid configuration a cycle, pulled `z` into a `-target` of
+/// `consumer` and skipped unrelated data sources when one failed), and `oxid graph` as
+/// before.
+#[test]
+fn test_data_sources_get_only_their_own_edges() {
+    let g = graph(&[(
+        "main.tf",
+        r#"resource "null_resource" "a" {}
+resource "null_resource" "b" {}
+resource "null_resource" "z" {}
+data "null_data_source" "a1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d7.outputs["r"] }
+}
+data "null_data_source" "b3" {
+  inputs = { r = null_resource.b.id, x = data.null_data_source.c5.outputs["r"] }
+}
+data "null_data_source" "c5" { inputs = { r = null_resource.a.id } }
+data "null_data_source" "d7" { inputs = { r = null_resource.b.id } }
+data "null_data_source" "d0" { inputs = { r = null_resource.z.id } }
+data "null_data_source" "d1" {
+  inputs = { r = null_resource.a.id, x = data.null_data_source.d0.outputs["r"] }
+}
+data "null_data_source" "d5" { inputs = { r = null_resource.a.id } }
+resource "null_resource" "consumer" {
+  triggers = { v = data.null_data_source.d5.outputs["r"] }
+}"#,
+    )]);
+    assert!(!g.graph.node_weights().any(|n| n.is_barrier()));
+    for (d, before) in [
+        (
+            "data.null_data_source.a1",
+            &["data.null_data_source.d7", "null_resource.a"][..],
+        ),
+        (
+            "data.null_data_source.b3",
+            &["data.null_data_source.c5", "null_resource.b"],
+        ),
+        ("data.null_data_source.c5", &["null_resource.a"]),
+        ("data.null_data_source.d7", &["null_resource.b"]),
+        (
+            "data.null_data_source.d1",
+            &["data.null_data_source.d0", "null_resource.a"],
+        ),
+        ("data.null_data_source.d5", &["null_resource.a"]),
+    ] {
+        assert_eq!(deps(&g, d), before, "{d}");
+    }
+    let dot = oxid::dag::resource_graph::to_dot(&g.graph);
+    // a1 2, b3 2, c5 1, d7 1, d0 1, d1 2, d5 1, consumer 1.
+    assert_eq!(dot.matches(" -> ").count(), 11, "{dot}");
 }
 
 /// `depends_on = [var.x]` and `[local.y]` (terraform-google-modules' `routes` writes

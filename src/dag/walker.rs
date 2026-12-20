@@ -114,7 +114,13 @@ impl DagWalker {
         // with a filter only those it names, so the first completion reads [1/N].
         let resource_count = graph
             .node_indices()
-            .filter(|idx| walked(idx) && !matches!(graph[*idx], DagNode::Output { .. }))
+            .filter(|idx| {
+                walked(idx)
+                    && !matches!(
+                        graph[*idx],
+                        DagNode::Output { .. } | DagNode::Barrier { .. }
+                    )
+            })
             .filter(|idx| {
                 (changed_addresses.as_ref()).is_none_or(|c| c.contains_key(graph[*idx].address()))
             })
@@ -216,7 +222,10 @@ impl DagWalker {
                 Some(WalkerMessage::NodeCompleted(result)) => {
                     let node_idx = result.node_index;
                     let succeeded = result.status == NodeStatus::Succeeded;
-                    let is_output = matches!(graph[node_idx], DagNode::Output { .. });
+                    let is_output = matches!(
+                        graph[node_idx],
+                        DagNode::Output { .. } | DagNode::Barrier { .. }
+                    );
 
                     // Calculate elapsed time for this node
                     let elapsed_secs = start_times
@@ -289,13 +298,15 @@ impl DagWalker {
                         }
                     }
 
-                    debug!(
-                        address = %result.address,
-                        status = ?result.status,
-                        elapsed_secs = elapsed_secs,
-                        progress = format!("{}/{}", completed_count, node_count),
-                        "Node completed"
-                    );
+                    if !graph[node_idx].is_barrier() {
+                        debug!(
+                            address = %result.address,
+                            status = ?result.status,
+                            elapsed_secs = elapsed_secs,
+                            progress = format!("{}/{}", completed_count, node_count),
+                            "Node completed"
+                        );
+                    }
 
                     if succeeded {
                         if let Some(deps) = dependents.get(&node_idx) {
@@ -338,7 +349,10 @@ impl DagWalker {
                                 continue;
                             }
                             let skip_address = graph[skip_idx].address().to_string();
-                            let skip_is_output = matches!(graph[skip_idx], DagNode::Output { .. });
+                            let skip_is_output = matches!(
+                                graph[skip_idx],
+                                DagNode::Output { .. } | DagNode::Barrier { .. }
+                            );
                             let reason = match &result.status {
                                 NodeStatus::Skipped(why) => why.clone(),
                                 _ => format!("Dependency '{}' failed", result.address),
@@ -357,16 +371,21 @@ impl DagWalker {
                             statuses.insert(skip_idx, NodeStatus::Skipped(reason.clone()));
                             completed_count += 1;
 
-                            results.push(NodeResult {
-                                node_index: skip_idx,
-                                address: skip_address,
-                                status: NodeStatus::Skipped(reason),
-                                outputs: None,
-                            });
+                            // A barrier only orders: no result to report.
+                            if !graph[skip_idx].is_barrier() {
+                                results.push(NodeResult {
+                                    node_index: skip_idx,
+                                    address: skip_address,
+                                    status: NodeStatus::Skipped(reason),
+                                    outputs: None,
+                                });
+                            }
                         }
                     }
 
-                    results.push(result);
+                    if !graph[node_idx].is_barrier() {
+                        results.push(result);
+                    }
                 }
                 None => break,
             }
@@ -397,7 +416,7 @@ fn spawn_node(
 ) {
     let node = graph[idx].clone();
     let address = node.address().to_string();
-    let is_output = matches!(node, DagNode::Output { .. });
+    let is_output = matches!(node, DagNode::Output { .. } | DagNode::Barrier { .. });
     let is_data = matches!(node, DagNode::DataSource { .. });
     let executor = Arc::clone(executor);
     let semaphore = Arc::clone(semaphore);

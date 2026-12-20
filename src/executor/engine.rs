@@ -2436,6 +2436,7 @@ impl ResourceEngine {
                         // Outputs are evaluated after all resources
                         Ok(None)
                     }
+                    DagNode::Barrier { .. } => Ok(None),
                 }
             })
         });
@@ -3509,38 +3510,10 @@ fn json_at<'v>(v: &'v serde_json::Value, path: &[String]) -> Option<&'v serde_js
     Some(at)
 }
 
-/// What each data source of `graph` depends on in a way that makes a pending change defer its
-/// read to apply, as OpenTofu's `forcePlanReadData` decides it: `depends_on` (its own and its
-/// module calls'), the managed resources its configuration names itself (not those it reaches
-/// through variables, locals or module outputs), and data sources.
-fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Vec<NodeIndex>> {
-    use petgraph::visit::EdgeRef;
-    graph
-        .node_indices()
-        .filter_map(|i| {
-            let DagNode::DataSource { config, module, .. } = &graph[i] else {
-                return None;
-            };
-            let named: HashSet<String> = resource_graph::direct_managed_references(config)
-                .into_iter()
-                .map(|r| match module.as_str() {
-                    "" => r,
-                    m => format!("{m}.{r}"),
-                })
-                .collect();
-            let deps = graph
-                .edges_directed(i, petgraph::Direction::Incoming)
-                .filter(|e| match &graph[e.source()] {
-                    DagNode::Resource { base_address, .. } => {
-                        matches!(e.weight(), resource_graph::DependencyEdge::Explicit)
-                            || named.contains(base_address)
-                    }
-                    _ => true,
-                })
-                .map(|e| e.source());
-            Some((i, deps.collect()))
-        })
-        .collect()
+/// The managed resource instances whose pending change defers each data source's read to
+/// apply (see [`resource_graph::data_waits`]).
+fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex>>> {
+    resource_graph::data_waits(graph)
 }
 
 /// A provider source by registry address, as the graph builder writes a child's own
@@ -4556,7 +4529,7 @@ impl NodeScopes {
             DagNode::DataSource { config, index, .. } => {
                 ctx.with_node_instance(config, true, index.as_ref())
             }
-            DagNode::Output { .. } => ctx,
+            DagNode::Output { .. } | DagNode::Barrier { .. } => ctx,
         }
     }
 }
@@ -4593,7 +4566,7 @@ struct NodePlanner {
     forgotten: HashSet<String>,
     targets: Option<std::collections::HashSet<NodeIndex>>,
     /// What each data source depends on (explicitly or by reference).
-    data_deps: HashMap<NodeIndex, Vec<NodeIndex>>,
+    data_deps: HashMap<NodeIndex, Arc<Vec<NodeIndex>>>,
     /// The graph's nodes by address, and resources' instances by base address (for
     /// `replace_triggered_by`).
     nodes: HashMap<String, NodeIndex>,
@@ -5225,7 +5198,7 @@ impl NodePlanner {
                     configured_marks,
                 )))
             }
-            DagNode::Output { .. } => Ok(None),
+            DagNode::Output { .. } | DagNode::Barrier { .. } => Ok(None),
         }
     }
 }
@@ -7264,7 +7237,8 @@ fn collect_read_resources(
                 collect_read_resources(graph, dep, out);
             }
         }
-        DagNode::Output { .. } => {}
+        // Orders only: passes no value on.
+        DagNode::Output { .. } | DagNode::Barrier { .. } => {}
     }
 }
 

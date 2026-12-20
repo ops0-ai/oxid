@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (0.8.0-rc.2)
+
+### Fixed
+
+- **A data source was read at plan though a `depends_on` naming a module call with no instances made OpenTofu read it at apply.** avm-res-storage-storageaccount's containers have `depends_on = [module.blob_service]`, a call with `count = 0` and `storage_account_id = azapi_resource.this.id`. Such an entry now counts as OpenTofu counts it: every managed resource before the call, including what its arguments, `count`, `for_each` and `depends_on` read, and what the calls above it wait for, through locals, data sources and nested calls, with or without instances. A `depends_on` on a variable or local counts the same way, and in a module also what the module's `count`, `for_each` and `depends_on` read. A module call's `depends_on` on a resource counts that resource and every resource before it (on one instance of it, `null_resource.x["a"]`, nothing), a data source's own only that resource. A resource counts with all its instances (`depends_on = [null_resource.r[0]]`, or an argument naming `null_resource.r[0]`, waits for a new `r[1]` too). A data source's own `depends_on` on one instance of a module call (`module.x[0]`, `module.x["k"].o`) counts nothing, nor does its module call's; one reached through a variable, local or call counts, as in OpenTofu.
+
+### Known limits
+
+- A pending delete of an instance that is only in state does not defer a data source's read, where OpenTofu's does: `depends_on = [null_resource.cnt]` with `cnt[1]` left in state by `count = 1`, a `count = 0` resource or module call with objects in state, or a `for_each` call losing a key. Oxid also does not count a resource with no instances (`count = 0`) or what is before it, named directly (a module call's `depends_on = [null_resource.z]`) or reached through it (a local holding it). A `-target` of such a data source does not plan those deletes either.
+- For a data source's own module, what it waits for and what a `-target` of it or a failure before it reaches is taken in its own module instance only, where OpenTofu takes every instance of the module (`-target=module.m[0].data.x.d` does not plan a change in `module.m[1]`). `oxid graph` does not show that a data source waits for every instance of a resource it names (`x[1]` before a data source naming `x[0]`).
+
 ## v0.8.0-rc.1 (2026-12-20, pre-release)
 
 ### Upgrading from 0.7.1
