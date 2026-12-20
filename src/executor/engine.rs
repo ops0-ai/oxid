@@ -1460,7 +1460,7 @@ impl ResourceEngine {
                 continue;
             };
             let mut deps = std::collections::HashSet::new();
-            for dep in graph.neighbors_directed(idx, petgraph::Direction::Incoming) {
+            for (dep, _) in resource_graph::edges_in(&graph, idx) {
                 collect_read_resources(&graph, dep, &mut deps);
             }
             for dep in deps {
@@ -7233,7 +7233,7 @@ fn collect_read_resources(
             out.insert(idx);
         }
         DagNode::DataSource { .. } => {
-            for dep in graph.neighbors_directed(idx, petgraph::Direction::Incoming) {
+            for (dep, _) in crate::dag::resource_graph::edges_in(graph, idx) {
                 collect_read_resources(graph, dep, out);
             }
         }

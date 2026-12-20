@@ -1689,9 +1689,9 @@ fn left_out_dependents(
         .iter()
         .filter(changes)
         .filter_map(|c| node_map.get(c.address.as_str()))
-        .flat_map(|&idx| graph.edges_directed(idx, petgraph::Direction::Outgoing))
-        .filter(|e| matches!(e.weight(), dag::resource_graph::DependencyEdge::Implicit))
-        .map(|e| &graph[petgraph::visit::EdgeRef::target(&e)])
+        .flat_map(|&idx| dag::resource_graph::edges_out(&graph, idx))
+        .filter(|(_, e)| matches!(e, dag::resource_graph::DependencyEdge::Implicit))
+        .map(|(n, _)| &graph[n])
         // Outputs depending on the targets are planned with them.
         .filter(|n| matches!(n, dag::resource_graph::DagNode::Resource { .. }))
         .map(|n| n.address())
@@ -5461,7 +5461,11 @@ async fn cmd_blast_radius(
                         // A barrier only orders: what comes after it is one step away.
                         let next = depth + usize::from(!graph[neighbor].is_barrier());
                         depth_map.insert(neighbor, next);
-                        queue.push_back((neighbor, next));
+                        // A barrier first, at its depth: each depth is then the fewest steps.
+                        match next == depth {
+                            true => queue.push_front((neighbor, next)),
+                            false => queue.push_back((neighbor, next)),
+                        }
                     }
                 }
             }

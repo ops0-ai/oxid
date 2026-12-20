@@ -418,6 +418,10 @@ fn spawn_node(
     let address = node.address().to_string();
     let is_output = matches!(node, DagNode::Output { .. } | DagNode::Barrier { .. });
     let is_data = matches!(node, DagNode::DataSource { .. });
+    // A fan-out barrier (edges out of other kinds than `Ordering`) stands for direct edges.
+    let fan = node.is_barrier()
+        && (graph.edges_directed(idx, petgraph::Direction::Outgoing))
+            .any(|e| *e.weight() != crate::dag::resource_graph::DependencyEdge::Ordering);
     let executor = Arc::clone(executor);
     let semaphore = Arc::clone(semaphore);
     let statuses = Arc::clone(statuses);
@@ -481,7 +485,9 @@ fn spawn_node(
         // walk waits forever.
         // After an interrupt (or lost locks, or a failed state write) nothing new starts;
         // running nodes finish.
-        let stopped = crate::state::lock::stop_requested();
+        // It only orders: it completes, so what waits for it stops as it would after the
+        // instances themselves (unreported, its own dependents skipped).
+        let stopped = !fan && crate::state::lock::stop_requested();
         let result = if stopped {
             Ok(None)
         } else {

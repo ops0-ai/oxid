@@ -53,13 +53,12 @@ fn addresses(g: &BuiltGraph) -> Vec<String> {
     a
 }
 
-/// The addresses `to` depends on, sorted.
+/// The addresses `to` depends on, sorted (a fan-out barrier's as its instances).
 fn deps(g: &BuiltGraph, to: &str) -> Vec<String> {
     let idx = *g.nodes.get(to).unwrap_or_else(|| panic!("no node {to}"));
-    let mut d: Vec<String> = g
-        .graph
-        .neighbors_directed(idx, petgraph::Direction::Incoming)
-        .map(|i| g.graph[i].address().to_string())
+    let mut d: Vec<String> = oxid::dag::resource_graph::edges_in(&g.graph, idx)
+        .into_iter()
+        .map(|(i, _)| g.graph[i].address().to_string())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -1107,10 +1106,13 @@ fn test_many_waiting_expansions_build_in_bounded_time() {
     let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
     let took = started.elapsed();
     assert_eq!(g.nodes.len(), 2 + 3000 * 2);
-    assert_eq!(
-        deps(&g, "null_resource.r7[\"b\"]"),
-        ["null_resource.base[\"a\"]", "null_resource.base[\"b\"]"]
-    );
+    // `r2999` comes after `base` through its barrier (12,000 edges from it).
+    for r in ["null_resource.r7[\"b\"]", "null_resource.r2999[\"a\"]"] {
+        assert_eq!(
+            deps(&g, r),
+            ["null_resource.base[\"a\"]", "null_resource.base[\"b\"]"]
+        );
+    }
     assert!(took < Duration::from_secs(20), "{took:?}");
 }
 

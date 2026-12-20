@@ -97,7 +97,13 @@ As built, found by the eks comparison:
   edge from one another, and edges grow with instances plus data sources. Barriers are
   planned and applied as nothing, and neither counted nor shown (`oxid graph` leaves them
   and their edges out); a configuration where every instance waited for is before its data
-  source already has none.
+  source already has none. The same barrier kind stands for direct edges where every
+  instance of a resource comes before each instance of another (a `depends_on`, a module
+  call's `depends_on`, `count` or `for_each`, a whole-resource reference): past 4096 such
+  edges from one resource (`FAN_DIRECT`), its instances go to one barrier (`Ordering`) and
+  the barrier to each dependent with the edge's own kind (`Builder::add_fan`), so the edges
+  grow with instances, not their product. `edges_in` / `edges_out` give such a barrier's
+  edges as the direct ones (a data-wait barrier's are all `Ordering`).
 
 ## Comparison with OpenTofu 1.11.5
 
