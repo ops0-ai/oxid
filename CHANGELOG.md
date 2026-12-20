@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.7.2)
+## v0.8.0-rc.1 (2026-12-20, pre-release)
 
 ### Upgrading from 0.7.1
 
@@ -46,6 +46,7 @@
 
 - With `-target`, a resource that a `count` or `for_each` reads is refreshed and planned even when no target reaches that expansion (OpenTofu refreshes only what the targets need), so an error there fails the targeted plan.
 - A data source read at apply shows every attribute it is not given as `(known after apply)`, where OpenTofu leaves optional attributes that are not computed out (null), and a set inside its configured nested blocks keeps the configuration's order, where OpenTofu sorts it (eks: `tls_certificate.this`, kms's `aws_iam_policy_document.this`).
+- A data source is still read at plan, where OpenTofu reads it at apply, in a few `depends_on` cases (as in 0.7.1): when a module call it depends on has no instances but its arguments reach a resource with a change pending, when what it waits for has only deletes pending (instances left in state by a smaller `count` or `for_each`), and through a module call's `depends_on` on a resource whose own dependencies have changes pending. A fix is planned for a later release candidate.
 
 ## v0.7.1 (2026-12-18)
 
