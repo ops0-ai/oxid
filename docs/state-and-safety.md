@@ -55,7 +55,7 @@ is answered with the real ones. On SQLite, `SELECT name FROM sqlite_master` list
 | `workspaces` | workspace | `name`; `serial` goes up with every state change; `lineage` |
 | `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below); `skip_destroy` (`lifecycle { destroy = false }` when last applied) |
 | `resource_history` | change to a resource | `address`, `action` (`create`, `update`, `delete`, `replace`, `move`, `import`), `attributes_json` after the change (stored masked), `captured_at`, `run_id`; `stored_masked` is 1 for rows recorded as masked when written (NULL: written by an earlier version, redacted when queried) |
-| `runs` | `apply`, `destroy`, `sync` or `import`, including refused applies | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message` |
+| `runs` | `apply`, `destroy`, `sync`, `import` (`import tfstate`), `import resource`, `state rm` or `plan` (`plan -out`), including refused runs | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message`; who and what started it: `invocation_id`, `initiator_kind`, `actor`, `actor_source`, `os_user`, `hostname`, `agent`, `agent_session`, `ci_system`, `ci_run_url`, `vcs_commit`, `reason`, `plan_sha256`, `trace_id`, `oxid_version`, `db_user` (PostgreSQL), `provenance_json`, `cloud_identities` ([run provenance](commands.md#run-provenance-who-and-what-ran-it); NULL in rows written before 0.9) |
 | `run_resources` | resource a run changed | `run_id`, `resource_address`, `action`, `status`, `error_message` |
 | `resource_locks` | lock held | `resource_address`, `locked_by`, `locked_at`, `expires_at` |
 | `pending_ops` | operation started but never saved (the crash journal) | `address`, `action`, `run_id`, `created_at` |
@@ -68,13 +68,33 @@ it never repeats for an address: three resources created together read 1, 2 and 
 replaced twice can read 12.
 
 **`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died; `completed_at`
-stays empty, since when it stopped is unknown) or `refused` (an apply refused before it changed
-anything, with `error_code` `lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or
-`pending_operations`). A failed apply or destroy has `error_code` `apply_failed`, or
-`state_write_failed` when saving state failed. Which agent changed what is one join:
+stays empty, since when it stopped is unknown) or `refused` (an apply or `state rm` refused before
+it changed anything, or an `import ADDRESS ID` refused before it saved, with `error_code`
+`lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or `pending_operations`). A failed
+apply or destroy has `error_code` `apply_failed`, or `state_write_failed` when saving state failed
+(as a failed `state rm` or `import ADDRESS ID` does). A `plan` row is written already
+`succeeded`. Which agent changed what is one join:
 
 ```sql
 SELECT h.captured_at, h.address, h.action, r.agent_id, r.status
 FROM resource_history h JOIN runs r ON r.id = h.run_id
 ORDER BY h.captured_at DESC;
 ```
+
+### Retention and tamper evidence
+
+Runs are kept forever. To keep less, delete old rows yourself; their history rows keep their
+`run_id` and lose the actor it led to:
+
+```sql
+DELETE FROM runs WHERE started_at < '2026-01-01';   -- run with your own database tools
+```
+
+(`oxid query` is read-only.) A deleted run takes its `run_resources` rows with it. Deleting a
+workspace deletes its runs too, and with them its audit trail.
+
+Whoever can write `.oxid/oxid.db` can rewrite its rows, and oxid's PostgreSQL user owns its
+schema, so whoever holds that login can too. The records that hold up are: PostgreSQL's `db_user`
+with one database login per person or pipeline; an OpenTelemetry collector the runner does not
+control; and the cloud's own audit log, joined to a run through the
+[user-agent tag](commands.md#run-provenance-who-and-what-ran-it).

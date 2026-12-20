@@ -936,9 +936,24 @@ const OTLP_HEADERS: [&str; 4] = [
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
 ];
 
+/// Collector endpoint variables: removed only when they hold credentials (URL userinfo).
+const OTLP_ENDPOINTS: [&str; 4] = [
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+];
+
+/// Whether `url` may carry userinfo (`https://user:pass@host`, or `user:pass@host`, which a
+/// URL parser reads as a scheme and a path): any `@` counts.
+fn has_userinfo(url: &str) -> bool {
+    url.contains('@')
+}
+
 /// A provider's environment changes, from the variable lookup `get`: the variables to set,
-/// and the names to remove. The user-agent tag is appended to the user's own value (unless it
-/// already holds it, or `OXID_NO_USER_AGENT_TAG=1`); nothing else is changed.
+/// and the names to remove (the collector headers, and endpoints with userinfo). The
+/// user-agent tag is appended to the user's own value (unless it already holds it, or
+/// `OXID_NO_USER_AGENT_TAG=1`); nothing else is changed.
 pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>, Vec<String>) {
     let mut set = Vec::new();
     if get("OXID_NO_USER_AGENT_TAG").as_deref() != Some("1") {
@@ -955,7 +970,11 @@ pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>
             set.push((name.to_string(), value));
         }
     }
-    (set, OTLP_HEADERS.iter().map(|n| n.to_string()).collect())
+    let endpoints = OTLP_ENDPOINTS
+        .into_iter()
+        .filter(|n| get(n).is_some_and(|v| has_userinfo(&v)));
+    let remove = OTLP_HEADERS.into_iter().chain(endpoints);
+    (set, remove.map(String::from).collect())
 }
 
 /// A plan file's `made_by`, with every field sanitized: the file can be rewritten by anyone

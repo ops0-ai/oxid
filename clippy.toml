@@ -1,0 +1,4 @@
+# Every exit goes through `telemetry::exit`, which flushes telemetry first (design 0006, 7.4).
+disallowed-methods = [
+    { path = "std::process::exit", reason = "use telemetry::exit, which flushes telemetry first" },
+]

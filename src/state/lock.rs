@@ -115,9 +115,12 @@ pub fn run_lock_ttl_secs() -> u64 {
 pub fn process_holder() -> &'static str {
     static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOLDER.get_or_init(|| {
+        // Sanitized as provenance is (design 0006, 4.4): a secret-shaped value is not stored.
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "unknown".into());
+            .ok()
+            .and_then(|u| crate::provenance::sanitize(&u, 256))
+            .unwrap_or_else(|| "unknown".into());
         let agent = agent_id()
             .map(|a| format!(" agent={a}"))
             .unwrap_or_default();
@@ -131,14 +134,15 @@ pub fn process_holder() -> &'static str {
     })
 }
 
-/// The agent running this process, from `OXID_AGENT_ID` when it is set and not empty:
-/// recorded in `runs.agent_id` and in the lock holder.
+/// The agent running this process, from `OXID_AGENT_ID` when it is set and not empty, and
+/// passes the provenance sanitizer (design 0006, 4.4): recorded in `runs.agent_id` and in the
+/// lock holder.
 pub fn agent_id() -> Option<&'static str> {
     static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
         std::env::var("OXID_AGENT_ID")
             .ok()
-            .filter(|a| !a.is_empty())
+            .and_then(|a| crate::provenance::sanitize(&a, 256))
     })
     .as_deref()
 }

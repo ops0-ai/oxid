@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased (0.9.0)
+
+### Upgrading
+
+- **The state schema moves to version 10** (new `runs` columns, all nullable). A database upgraded by 0.9 is refused by earlier oxid versions ("newer schema"), so upgrade every runner and CI job that shares it together; release candidates too.
+- **`--log-file` lines gain `span` and `spans` keys**, and two audit events per run (`run.started`, `run.completed`, target `run_audit`). Keys are only added: nothing is renamed or removed.
+- **`plan -out` now writes a run row** (operation `plan`, already `succeeded`), after the file. It is best effort: a row that cannot be written gives one warning and never fails the plan. Plan rows do not count as the workspace having run.
+- **`state rm` and `import ADDRESS ID` are now runs** (operations `state rm` and `import resource`), and their history rows carry the run's id. After either, a workspace emptied by hand counts as having run: `init` no longer imports a `terraform.tfstate` into it, and `plan` no longer refuses it.
+- **Applying a saved plan, and `destroy -refresh=false`, configure the providers before taking the locks** (as a fresh plan already did), so a provider that fails to configure now fails before a run row exists.
+- **Providers get a user-agent tag**: `oxid-invocation/<id>` is appended to `TF_APPEND_USER_AGENT` and `GOOGLE_TERRAFORM_USERAGENT_EXTENSION` in their environment. `OXID_NO_USER_AGENT_TAG=1` leaves both as you set them.
+- **Providers no longer inherit `OTEL_EXPORTER_OTLP_*HEADERS`**, nor an `OTEL_EXPORTER_OTLP_*ENDPOINT` holding a user name or password. YAML mode's `terraform` keeps them.
+- **The lock holder and `runs.agent_id` are cleaned**: an `OXID_AGENT_ID` or `USER` that looks like a key or token is no longer stored (the holder then reads `unknown@...`).
+- `TF_LOG` and `TF_LOG_PATH` are still not read by oxid (providers inherit them, as before).
+
+### Added
+
+- **Run provenance**: every run row records who or what started it (`initiator_kind` human, agent, ci or unknown; `actor`, the OS user and host, the AI agent and session, the CI system, run URL and commit), `--reason` / `OXID_REASON`, the saved plan it applied (`plan_sha256`, and who made the plan), the trace id, the oxid version, the cloud identities its providers were configured with, and on PostgreSQL the database login (`db_user`). `oxid query` reads them; see [run provenance](docs/commands.md#run-provenance-who-and-what-ran-it). They are attribution, not authentication. New variables: `OXID_ACTOR`, `OXID_AGENT_SESSION`, `OXID_REQUEST_ID`, `OXID_REASON`, `OXID_RUN_CONTEXT`.
+- **OpenTelemetry export (experimental)**: traces, named as OpenTofu's, and the two audit events, over OTLP http/protobuf, when `OTEL_TRACES_EXPORTER=otlp` / `OTEL_LOGS_EXPORTER=otlp`. No values, provider configuration, error messages or provider output are exported. A dead or slow collector costs at most 2 s and one warning, never the exit code.
+- A saved plan file records who made it (`made_by`); `apply` of it records the plan's SHA-256.
+
 ## Unreleased (0.7.2)
 
 ### Upgrading from 0.7.1

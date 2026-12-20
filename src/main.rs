@@ -67,6 +67,10 @@ struct Cli {
     #[arg(long, global = true)]
     log_file: Option<String>,
 
+    /// Why this run is made, recorded with it in `runs.reason` (`OXID_REASON` too)
+    #[arg(long, global = true, value_name = "TEXT")]
+    reason: Option<String>,
+
     /// Working directory for .oxid state and cache
     #[arg(short, long, default_value = ".oxid", global = true)]
     working_dir: String,
@@ -291,7 +295,9 @@ enum Commands {
         #[arg(short, long, default_value = "table")]
         format: String,
 
-        /// List the tables a query can read and their columns instead (JSON with --format json)
+        /// List the tables a query can read and their columns instead (JSON with --format json).
+        /// The `runs` columns about who started a run (actor, agent, CI, reason, ...) are
+        /// attribution, not authentication: whoever starts oxid can set them
         #[arg(long, conflicts_with = "sql")]
         schema: bool,
     },
@@ -713,12 +719,17 @@ async fn main() -> Result<()> {
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
     config::module_install::set_working_dir(&cli.working_dir);
 
+    // Before the root span, which carries it.
+    let captured = provenance::init(cli.reason.as_deref());
     telemetry::init(&telemetry::Options {
         verbose: cli.verbose,
         log_file: cli.log_file.clone(),
         no_color: cli.no_color,
         otel: !matches!(cli.command, Commands::Watch),
     });
+    for warning in &captured.warnings {
+        tracing::warn!("{warning}");
+    }
 
     executor::provider_functions::set_cache_dir(format!("{}/providers", cli.working_dir).into());
     let streaming = matches!(
@@ -728,10 +739,13 @@ async fn main() -> Result<()> {
             | Commands::Destroy { json: true, .. }
     );
     if streaming {
-        output::json_ui::start()?;
+        if let Err(e) = output::json_ui::start() {
+            telemetry::shutdown();
+            return Err(e);
+        }
     }
     let root = telemetry::root_span(
-        &provenance::current().provenance,
+        &captured.provenance,
         matches.subcommand_name().unwrap_or_default(),
     );
     // `Ok` wraps the command's result; an `Err` from the block returns from `main`, as `?` did.
@@ -755,7 +769,7 @@ async fn main() -> Result<()> {
                 Ok(true) if detailed_exitcode => {
                     use std::io::Write;
                     std::io::stdout().flush()?;
-                    telemetry::exit(2);
+                    Err(ExitStatus(2).into())
                 }
                 r => r.map(|_| ()),
             },
@@ -825,7 +839,18 @@ async fn main() -> Result<()> {
         })
     }
     .instrument(root)
-    .await?;
+    .await;
+    // The root span has ended: flushed with everything else.
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            telemetry::shutdown();
+            return Err(e);
+        }
+    };
+    if let Some(ExitStatus(code)) = result.as_ref().err().and_then(|e| e.downcast_ref()) {
+        telemetry::exit(*code);
+    }
     if let (Some(e), true) = (result.as_ref().err(), output::json_ui::enabled()) {
         // Reported as a diagnostic message; failed resources were reported already.
         output::json_ui::flush_warnings();
@@ -849,6 +874,20 @@ async fn main() -> Result<()> {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/// The exit status of a command that has already printed its outcome (2: changes under
+/// `-detailed-exitcode`, or drift; 1: `validate -json` found errors). `main` exits with it once
+/// the root span has ended, so the span is exported; it is never reported as an error.
+#[derive(Debug)]
+struct ExitStatus(i32);
+
+impl std::fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit status {}", self.0)
+    }
+}
+
+impl std::error::Error for ExitStatus {}
 
 fn resolve_backend_config() -> StateBackendConfig {
     if let Ok(url) = std::env::var("OXID_DATABASE_URL") {
@@ -1494,34 +1533,123 @@ async fn existing_tfstate(
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
 /// plan knows an empty workspace is really empty.
 async fn record_import(backend: &dyn StateBackend, ws_id: &str, imported: usize) -> Result<()> {
-    let provenance = run_provenance();
-    let run_started = std::time::Instant::now();
-    let run_id = backend
-        .start_run(ws_id, "import", imported as i32, &provenance)
-        .await?;
-    telemetry::audit_run_started(&provenance, &run_id, "import");
-    backend
-        .complete_run(&run_id, "succeeded", imported as i32, 0, None)
-        .await?;
-    telemetry::audit_run_completed(
-        &run_id,
-        "import",
-        "succeeded",
-        None,
-        imported as i32,
-        0,
-        run_started,
-    );
-    Ok(())
+    let n = imported as i32;
+    let run = begin_run(backend, ws_id, "import", n, &run_provenance(None)).await?;
+    finish_run(backend, &run, "succeeded", n, 0, None).await
 }
 
-/// Who started this run, for its row.
-fn run_provenance() -> state::models::RunProvenance {
-    state::models::RunProvenance {
-        holder: state::lock::process_holder().to_string(),
-        agent_id: state::lock::agent_id().map(String::from),
-        ..Default::default()
+/// The saved plan an apply applies, for its run row.
+struct PlanOrigin {
+    sha256: String,
+    made_by: Option<state::models::PlanMaker>,
+}
+
+/// Who started this run, for its row: this process's capture, its lock holder, the trace and
+/// the cloud identities its providers were configured with so far, and the saved plan it
+/// applies.
+fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
+    let mut p = provenance::current().provenance.clone();
+    p.holder = state::lock::process_holder().to_string();
+    p.agent_id = state::lock::agent_id().map(String::from);
+    let details = p
+        .details
+        .get_or_insert_with(|| serde_json::json!({ "v": 1 }));
+    let mut source = |field: &str, label: &str| {
+        if let Some(d) = details.as_object_mut() {
+            let sources = d.entry("sources").or_insert_with(|| serde_json::json!({}));
+            if let Some(sources) = sources.as_object_mut() {
+                sources.insert(field.into(), label.into());
+            }
+        }
+    };
+    if p.trace_id.is_none() {
+        p.trace_id = telemetry::trace_id();
+        if p.trace_id.is_some() {
+            source("trace_id", "otel");
+        }
     }
+    if let Some(plan) = plan {
+        p.plan_sha256 = Some(plan.sha256.clone());
+        source("plan_sha256", "plan");
+        let mut entry = serde_json::json!({ "sha256": plan.sha256 });
+        if let Some(made_by) = &plan.made_by {
+            entry["made_by"] = serde_json::to_value(made_by).unwrap_or_default();
+        }
+        if let Some(d) = details.as_object_mut() {
+            d.insert("plan".into(), entry);
+        }
+    }
+    p.cloud_identities = provenance::cloud_identities();
+    p
+}
+
+/// A run row being written: its id, operation, and when it began.
+struct Run {
+    id: String,
+    operation: &'static str,
+    started: std::time::Instant,
+}
+
+/// Start a run: its row, the root span's `oxid.run.id`, and the `run.started` audit event.
+async fn begin_run(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    operation: &'static str,
+    resources_planned: i32,
+    provenance: &state::models::RunProvenance,
+) -> Result<Run> {
+    let started = std::time::Instant::now();
+    let id = backend
+        .start_run(workspace_id, operation, resources_planned, provenance)
+        .await?;
+    record_on_root(&id, provenance);
+    telemetry::audit_run_started(provenance, &id, operation);
+    Ok(Run {
+        id,
+        operation,
+        started,
+    })
+}
+
+/// The run's id, and the saved plan it applies, on the root span: no child span is open at
+/// any run site.
+fn record_on_root(run_id: &str, provenance: &state::models::RunProvenance) {
+    let root = tracing::Span::current();
+    root.record("oxid.run.id", run_id);
+    if let Some(sha256) = &provenance.plan_sha256 {
+        root.record("oxid.plan.sha256", sha256.as_str());
+    }
+}
+
+/// Complete a run, and emit `run.completed` whether or not its row could be written: the event
+/// reports the run's outcome, and a lost row write must not also lose the audit record.
+async fn finish_run(
+    backend: &dyn StateBackend,
+    run: &Run,
+    status: &str,
+    resources_succeeded: i32,
+    resources_failed: i32,
+    error_code: Option<&str>,
+) -> Result<()> {
+    let written = backend
+        .complete_run(
+            &run.id,
+            status,
+            resources_succeeded,
+            resources_failed,
+            error_code,
+        )
+        .await;
+    telemetry::audit_run_completed(
+        &run.id,
+        run.operation,
+        status,
+        error_code,
+        resources_succeeded,
+        resources_failed,
+        run.started,
+    );
+    written
 }
 
 /// Refuse to plan an empty default workspace whose configuration has Terraform state that was
@@ -1748,6 +1876,20 @@ async fn cmd_plan(
                 ".terraform.lock.hcl changed during the plan (a provider was added to it), so the plan was not saved: run `oxid plan -out` again."
             );
         }
+        let mut provenance = run_provenance(None);
+        let p = &provenance;
+        let made_by = state::models::PlanMaker {
+            invocation_id: p.invocation_id.clone(),
+            initiator_kind: p.initiator_kind.clone(),
+            actor: p.actor.clone(),
+            actor_source: p.actor_source.clone(),
+            agent: p.agent.clone(),
+            ci_system: p.ci_system.clone(),
+            ci_run_url: p.ci_run_url.clone(),
+            vcs_commit: p.vcs_commit.clone(),
+            reason: p.reason.clone(),
+            trace_id: p.trace_id.clone(),
+        };
         let saved = SavedPlan {
             oxid_version: env!("CARGO_PKG_VERSION").to_string(),
             workspace: ws.name.clone(),
@@ -1758,7 +1900,9 @@ async fn cmd_plan(
             targets: targets.to_vec(),
             variables: variable_digests(&workspace)?,
             var_options: var_options(),
+            made_by: Some(provenance::sanitize_plan_maker(made_by)),
             plan: &plan,
+            sha256: String::new(),
         };
         let body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
         let file = PlanFile {
@@ -1768,6 +1912,10 @@ async fn cmd_plan(
         };
         write_private_file(Path::new(path), &serde_json::to_vec(&file)?)
             .context(format!("Failed to write plan file: {}", path))?;
+        // Then its run row, best effort: the file does not need it (it names its maker).
+        provenance.plan_sha256 = Some(file.sha256.clone());
+        let planned = (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32;
+        record_plan_run(&*backend, &ws.id, &provenance, planned).await;
         println!(
             "\nSaved plan to {}. To view: {}. To apply exactly this plan: {}",
             path.bold(),
@@ -1794,6 +1942,41 @@ async fn cmd_plan(
             .outputs
             .iter()
             .any(|o| o.action != executor::engine::ResourceAction::NoOp))
+}
+
+/// How long `plan -out` waits for its run row: PostgreSQL's pool and statement timeouts are
+/// much longer, and the plan never waits on its row for long (design 0006, 3.4).
+const PLAN_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Record a `plan -out` run, best effort: a failure is one warning and never fails the plan.
+async fn record_plan_run(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    provenance: &state::models::RunProvenance,
+    planned: i32,
+) {
+    let warning = "warning:".yellow().bold();
+    let recorded = tokio::time::timeout(PLAN_RUN_TIMEOUT, async {
+        if executor::test_fault("fail-plan-run", "plan") {
+            bail!("injected plan run failure");
+        }
+        backend
+            .record_plan_run(workspace_id, provenance, planned)
+            .await
+    })
+    .await;
+    match recorded {
+        Ok(Ok(run_id)) => {
+            record_on_root(&run_id, provenance);
+            telemetry::audit_run_started(provenance, &run_id, state::models::PLAN_OPERATION);
+        }
+        Ok(Err(e)) => eprintln!("{warning} the plan was saved, but its run was not recorded: {e:#}"),
+        // The INSERT may still complete after this.
+        Err(_) => eprintln!(
+            "{warning} the plan was saved, but recording its run did not finish within {}s; it may not have been recorded",
+            PLAN_RUN_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// Sends stdout to stderr until dropped: every print, including the engine's progress lines.
@@ -1857,7 +2040,14 @@ struct SavedPlan<P> {
     variables: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     var_options: Vec<String>,
+    /// Who made the plan: self-asserted by whoever can write the file, so sanitized again
+    /// when read.
+    #[serde(default)]
+    made_by: Option<state::models::PlanMaker>,
     plan: P,
+    /// The file's SHA-256, from `read_plan_file`: not part of the body it covers.
+    #[serde(skip)]
+    sha256: String,
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -2035,8 +2225,11 @@ fn read_plan_file(path: &str) -> Result<SavedPlan<executor::engine::PlanSummary>
             ),
         ));
     }
-    serde_json::from_str(&file.body)
-        .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))
+    let mut saved: SavedPlan<executor::engine::PlanSummary> = serde_json::from_str(&file.body)
+        .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
+    saved.made_by = saved.made_by.map(provenance::sanitize_plan_maker);
+    saved.sha256 = file.sha256;
+    Ok(saved)
 }
 
 /// The plan in `path` and its targets, if it was made from what is here now (the oxid version is checked
@@ -2048,7 +2241,7 @@ fn saved_plan_for(
     (config_sha256, lock_sha256): (String, Option<String>),
     ws: &state::models::Workspace,
     workspace: &config::types::WorkspaceConfig,
-) -> Result<(executor::engine::PlanSummary, Vec<String>)> {
+) -> Result<(executor::engine::PlanSummary, Vec<String>, PlanOrigin)> {
     let saved = read_plan_file(path)?;
     let stale = |what: &str| {
         state::error::Refused::error(
@@ -2103,7 +2296,11 @@ fn saved_plan_for(
     if saved.lock_sha256 != lock_sha256 {
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
     }
-    Ok((saved.plan, saved.targets))
+    let origin = PlanOrigin {
+        sha256: saved.sha256,
+        made_by: saved.made_by,
+    };
+    Ok((saved.plan, saved.targets, origin))
 }
 
 /// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
@@ -2182,16 +2379,17 @@ async fn cmd_apply(
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
 
     // Plan first, or the saved plan
-    let (plan, targets) = match (plan_file, here) {
+    let (plan, targets, origin) = match (plan_file, here) {
         (Some(path), Some(here)) => match saved_plan_for(path, here, &ws, &workspace) {
-            Ok(saved) => saved,
-            Err(e) => return Err(record_refusal(&*backend, &ws.id, e).await),
+            Ok((plan, targets, origin)) => (plan, targets, Some(origin)),
+            Err(e) => return Err(record_refusal(&*backend, &ws.id, "apply", None, e).await),
         },
         _ => (
             engine
                 .plan(&workspace, &*backend, &ws.id, refresh, targets, false)
                 .await?,
             targets.to_vec(),
+            None,
         ),
     };
     // A plan made stale by another run is made again with the same command.
@@ -2223,7 +2421,7 @@ async fn cmd_apply(
     reap_dead_runs(&*backend, &ws.id).await?;
     if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), true).await {
         engine.shutdown().await?;
-        return Err(record_refusal(&*backend, &ws.id, e).await);
+        return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
     }
 
     if !plan.has_changes() {
@@ -2292,15 +2490,23 @@ async fn cmd_apply(
         .flat_map(|c| [Some(c.address.clone()), c.moved_from.clone()])
         .flatten()
         .collect();
+    // A saved plan's providers are configured here, before the locks, as a fresh plan's
+    // were: its run row then records their cloud identities (design 0006, 5.1).
+    if plan_file.is_some() {
+        if let Err(e) = engine.initialize_providers(&workspace).await {
+            let _ = engine.shutdown().await;
+            return Err(e);
+        }
+    }
     let locks = match acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await {
         Ok(locks) => locks,
-        Err(e) => return Err(record_refusal(&*backend, &ws.id, e).await),
+        Err(e) => return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await),
     };
 
     let applied = hold_run_locks(&*backend, &locks, async {
         // Again under the locks: a run that held them while we planned may have died since.
         if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), false).await {
-            return Err(record_refusal(&*backend, &ws.id, e).await);
+            return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
         }
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
         if let Some(address) = changed
@@ -2313,24 +2519,22 @@ async fn cmd_apply(
                     "{address} changed in state after this plan was made (another run?). {replan}"
                 ),
             );
-            return Err(record_refusal(&*backend, &ws.id, e).await);
+            return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
         }
         if auto_approve {
             show_plan();
         }
 
         output::json_ui::set_applying(&plan);
-        let provenance = run_provenance();
-        let run_started = std::time::Instant::now();
-        let run_id = backend
-            .start_run(
-                &ws.id,
-                "apply",
-                (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
-                &provenance,
-            )
-            .await?;
-        telemetry::audit_run_started(&provenance, &run_id, "apply");
+        let run = begin_run(
+            &*backend,
+            &ws.id,
+            "apply",
+            (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
+            &run_provenance(origin.as_ref()),
+        )
+        .await?;
+        let run_id = run.id.as_str();
 
         let summary = match engine
             .apply(
@@ -2338,7 +2542,7 @@ async fn cmd_apply(
                 Arc::clone(&backend),
                 &ws.id,
                 &plan,
-                Some(&run_id),
+                Some(run_id),
             )
             .await
         {
@@ -2350,18 +2554,7 @@ async fn cmd_apply(
                     Some((code, _)) => (state::models::run_status::REFUSED, *code),
                     None => ("failed", "apply_failed"),
                 };
-                let _ = backend
-                    .complete_run(&run_id, status, 0, 0, Some(code))
-                    .await;
-                telemetry::audit_run_completed(
-                    &run_id,
-                    "apply",
-                    status,
-                    Some(code),
-                    0,
-                    0,
-                    run_started,
-                );
+                let _ = finish_run(&*backend, &run, status, 0, 0, Some(code)).await;
                 return Err(match refused {
                     Some((code, message)) => {
                         state::error::Refused::error(code, format!("{message} {replan}"))
@@ -2370,25 +2563,10 @@ async fn cmd_apply(
                 });
             }
         };
-        if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {
-            let _ = backend
-                .complete_run(
-                    &run_id,
-                    "failed",
-                    0,
-                    summary.failed as i32,
-                    Some("state_write_failed"),
-                )
-                .await;
-            telemetry::audit_run_completed(
-                &run_id,
-                "apply",
-                "failed",
-                Some("state_write_failed"),
-                0,
-                summary.failed as i32,
-                run_started,
-            );
+        if let Some(e) = state_write_failed(cli, &ws, run_id, &summary) {
+            let failed = summary.failed as i32;
+            let code = Some("state_write_failed");
+            let _ = finish_run(&*backend, &run, "failed", 0, failed, code).await;
             return Err(e);
         }
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -2414,24 +2592,15 @@ async fn cmd_apply(
                 })
             })
             .count() as i32;
-        backend
-            .complete_run(
-                &run_id,
-                status,
-                total_succeeded,
-                summary.failed as i32,
-                (status == "failed").then_some("apply_failed"),
-            )
-            .await?;
-        telemetry::audit_run_completed(
-            &run_id,
-            "apply",
+        finish_run(
+            &*backend,
+            &run,
             status,
-            (status == "failed").then_some("apply_failed"),
             total_succeeded,
             summary.failed as i32,
-            run_started,
-        );
+            (status == "failed").then_some("apply_failed"),
+        )
+        .await?;
         // Outputs (and dropping those no longer configured) still under the locks, from the
         // state this run saved: not once another run may hold them. Not after a failure, an
         // interrupt or lost locks (the run stopped). The summary follows the outputs'
@@ -2495,12 +2664,14 @@ fn refusal(e: &anyhow::Error) -> Option<&state::error::Refused> {
         .find_map(|c| c.downcast_ref::<state::error::Refused>())
 }
 
-/// `e`, after recording it as a `refused` run when `apply` was refused before changing
-/// anything (a held lock, a busy database, a stale plan, journaled operations). Best effort:
-/// a failed write is logged and never replaces the refusal.
+/// `e`, after recording it as a `refused` run of `operation` when it was refused before
+/// changing anything (a held lock, a busy database, a stale plan, journaled operations). Best
+/// effort: a failed write is logged and never replaces the refusal.
 async fn record_refusal(
     backend: &dyn StateBackend,
     workspace_id: &str,
+    operation: &str,
+    plan: Option<&PlanOrigin>,
     e: anyhow::Error,
 ) -> anyhow::Error {
     let code = match refusal(&e) {
@@ -2508,12 +2679,21 @@ async fn record_refusal(
         None if state::sqlite::is_busy(&e) => "state_busy",
         None => return e,
     };
-    let provenance = run_provenance();
+    let provenance = run_provenance(plan);
     match backend
-        .record_refused_run(workspace_id, "apply", &provenance, code, &format!("{e:#}"))
+        .record_refused_run(
+            workspace_id,
+            operation,
+            &provenance,
+            code,
+            &format!("{e:#}"),
+        )
         .await
     {
-        Ok(run_id) => telemetry::audit_run_started(&provenance, &run_id, "apply"),
+        Ok(run_id) => {
+            record_on_root(&run_id, &provenance);
+            telemetry::audit_run_started(&provenance, &run_id, operation);
+        }
         Err(w) => tracing::warn!(error = %format!("{w:#}"), "Failed to record the refused run"),
     }
     e
@@ -2948,7 +3128,15 @@ async fn store_outputs(
     }
     let mut summary = Summary(summary, counts);
     if executor::test_fault("pause-before-outputs", "run") {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        // Until the file `OXID_TEST_PAUSE_FILE` names exists, when set; else 5 s.
+        match std::env::var_os("OXID_TEST_PAUSE_FILE") {
+            Some(file) => {
+                while !Path::new(&file).exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            None => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+        }
     }
     // Typed with their schemas' types, and marked as stored and by the schemas.
     let types = executor::engine::EvalScope::default().with_types(types);
@@ -3179,29 +3367,16 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any.
     let result = with_workspace_lock(cli, &*backend, &ws.id, async {
         // A run, as apply records, so the history rows of this sync share its id.
-        let provenance = run_provenance();
-        let run_started = std::time::Instant::now();
-        let run_id = backend.start_run(&ws.id, "sync", 0, &provenance).await?;
-        telemetry::audit_run_started(&provenance, &run_id, "sync");
+        let run = begin_run(&*backend, &ws.id, "sync", 0, &run_provenance(None)).await?;
         let synced = backend
-            .sync_tfstate(&ws.id, &state_json, Some(&run_id))
+            .sync_tfstate(&ws.id, &state_json, Some(&run.id))
             .await;
         let (status, succeeded) = match &synced {
             Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
             Err(_) => ("failed", 0),
         };
-        let completed = backend
-            .complete_run(&run_id, status, succeeded, i32::from(synced.is_err()), None)
-            .await;
-        telemetry::audit_run_completed(
-            &run_id,
-            "sync",
-            status,
-            None,
-            succeeded,
-            i32::from(synced.is_err()),
-            run_started,
-        );
+        let failed = i32::from(synced.is_err());
+        let completed = finish_run(&*backend, &run, status, succeeded, failed, None).await;
         let result = synced?;
         completed?;
         Ok(result)
@@ -3397,6 +3572,14 @@ async fn cmd_destroy(
             .cloned()
             .collect()
     };
+    // Without the refresh, no provider has been configured yet: configured here, before the
+    // locks, so the run row records their cloud identities (design 0006, 5.1).
+    if !refresh {
+        if let Err(e) = engine.initialize_providers(&workspace).await {
+            let _ = engine.shutdown().await;
+            return Err(e);
+        }
+    }
     let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await?;
     let destroyed = hold_run_locks(&*backend, &locks, async {
         let mut rows = backend
@@ -3413,41 +3596,29 @@ async fn cmd_destroy(
         {
             bail!("State changed after this destroy plan was made (another run?). Re-run destroy.");
         }
-        let provenance = run_provenance();
-        let run_started = std::time::Instant::now();
-        let run_id = backend
-            .start_run(&ws.id, "destroy", deletes as i32, &provenance)
-            .await?;
-        telemetry::audit_run_started(&provenance, &run_id, "destroy");
+        let run = begin_run(
+            &*backend,
+            &ws.id,
+            "destroy",
+            deletes as i32,
+            &run_provenance(None),
+        )
+        .await?;
+        let run_id = run.id.as_str();
         let summary = engine
             .destroy(
                 &workspace,
                 Arc::clone(&backend),
                 &ws.id,
                 targets,
-                Some(&run_id),
+                Some(run_id),
                 refreshed.as_ref(),
             )
             .await?;
-        if let Some(e) = state_write_failed(cli, &ws, &run_id, &summary) {
-            let _ = backend
-                .complete_run(
-                    &run_id,
-                    "failed",
-                    0,
-                    summary.failed as i32,
-                    Some("state_write_failed"),
-                )
-                .await;
-            telemetry::audit_run_completed(
-                &run_id,
-                "destroy",
-                "failed",
-                Some("state_write_failed"),
-                0,
-                summary.failed as i32,
-                run_started,
-            );
+        if let Some(e) = state_write_failed(cli, &ws, run_id, &summary) {
+            let failed = summary.failed as i32;
+            let code = Some("state_write_failed");
+            let _ = finish_run(&*backend, &run, "failed", 0, failed, code).await;
             return Err(e);
         }
         let status = if summary.failed == 0 && summary.skipped == 0 {
@@ -3455,24 +3626,15 @@ async fn cmd_destroy(
         } else {
             "failed"
         };
-        backend
-            .complete_run(
-                &run_id,
-                status,
-                summary.destroyed as i32,
-                summary.failed as i32,
-                (status == "failed").then_some("apply_failed"),
-            )
-            .await?;
-        telemetry::audit_run_completed(
-            &run_id,
-            "destroy",
+        finish_run(
+            &*backend,
+            &run,
             status,
-            (status == "failed").then_some("apply_failed"),
             summary.destroyed as i32,
             summary.failed as i32,
-            run_started,
-        );
+            (status == "failed").then_some("apply_failed"),
+        )
+        .await?;
         // As OpenTofu, a whole destroy leaves no root outputs in state.
         if targets.is_empty() && status == "succeeded" {
             backend.clear_outputs(&ws.id, "").await?;
@@ -3845,14 +4007,24 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 return Err(not_found(&*backend, &ws.id, address).await);
             }
             let addresses: Vec<String> = planned.iter().map(|r| r.address.clone()).collect();
-            let locks = acquire_run_locks(&*backend, &ws.id, &addresses, cli.lock_timeout).await?;
+            const OPERATION: &str = "state rm";
+            let locks = match acquire_run_locks(&*backend, &ws.id, &addresses, cli.lock_timeout)
+                .await
+            {
+                Ok(locks) => locks,
+                Err(e) => return Err(record_refusal(&*backend, &ws.id, OPERATION, None, e).await),
+            };
             // Read again under the locks: a row added meanwhile would be left behind unlocked.
             let removed = async {
                 let rows = state_rows_at(&*backend, &ws.id, address).await?;
                 if rows.iter().map(|r| &r.address).ne(&addresses) {
                     bail!("{}", state_changed(address));
                 }
-                refuse_pending_at(&*backend, &ws.id, address, &addresses).await?;
+                if let Err(e) = refuse_pending_at(&*backend, &ws.id, address, &addresses).await {
+                    return Err(record_refusal(&*backend, &ws.id, OPERATION, None, e).await);
+                }
+                let n = rows.len() as i32;
+                let run = begin_run(&*backend, &ws.id, OPERATION, n, &run_provenance(None)).await?;
                 // One transaction, each delete checked against the version just read, with
                 // its history row.
                 let writes: Vec<state::models::BatchWrite> = rows
@@ -3861,7 +4033,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         state::models::BatchWrite::Change(state::models::ChangeCommit {
                             workspace_id: &ws.id,
                             address: &r.address,
-                            run_id: None,
+                            run_id: Some(&run.id),
                             write: state::models::RowWrite::Delete(r.version),
                             history_action: "delete",
                             history_attributes: None,
@@ -3870,10 +4042,23 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         })
                     })
                     .collect();
-                backend
-                    .commit_batch(&writes, Some(state::lock::process_holder()))
-                    .await?;
-                Ok(())
+                let committed = match executor::test_fault("fail-run-commit", OPERATION) {
+                    true => Err(anyhow::anyhow!("injected commit failure")),
+                    false => {
+                        backend
+                            .commit_batch(&writes, Some(state::lock::process_holder()))
+                            .await
+                    }
+                };
+                let finished = match &committed {
+                    Ok(_) => finish_run(&*backend, &run, "succeeded", n, 0, None).await,
+                    Err(_) => {
+                        let code = Some("state_write_failed");
+                        finish_run(&*backend, &run, "failed", 0, n, code).await
+                    }
+                };
+                committed?;
+                finished
             }
             .await;
             release_run_locks(&*backend, &locks).await;
@@ -4217,12 +4402,15 @@ async fn refuse_pending_at(
         .map(|op| format!("{} ({})", op.address, op.action))
         .collect();
     if !pending.is_empty() {
-        bail!(
-            "Operations were started but never saved at {}. Run `oxid plan` to see them and \
-             resolve them (`oxid apply`, or `oxid state pending clear <address>`) first. \
-             Nothing was changed.",
-            pending.join(", ")
-        );
+        return Err(state::error::Refused::error(
+            "pending_operations",
+            format!(
+                "Operations were started but never saved at {}. Run `oxid plan` to see them and \
+                 resolve them (`oxid apply`, or `oxid state pending clear <address>`) first. \
+                 Nothing was changed.",
+                pending.join(", ")
+            ),
+        ));
     }
     Ok(())
 }
@@ -4503,28 +4691,44 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             };
             // Under the address's lock: a live run's journal row there is not ours to clear.
             // Fails if another run stored the address meanwhile; clears its pending operations.
-            let locks = acquire_run_locks(
-                &*backend,
-                &ws.id,
-                std::slice::from_ref(address),
-                cli.lock_timeout,
-            )
-            .await?;
-            let saved = backend
-                .commit_change(
-                    &state::models::ChangeCommit {
-                        workspace_id: &ws.id,
-                        address,
-                        run_id: None,
-                        write: state::models::RowWrite::Upsert(&resource, None),
-                        history_action: "import",
-                        history_attributes: Some(&history),
-                        clears: state::models::JournalClear::Address,
-                        journal: None,
-                    },
-                    Some(state::lock::process_holder()),
-                )
-                .await;
+            const OPERATION: &str = "import resource";
+            let addresses = std::slice::from_ref(address);
+            let locks = match acquire_run_locks(&*backend, &ws.id, addresses, cli.lock_timeout)
+                .await
+            {
+                Ok(locks) => locks,
+                Err(e) => return Err(record_refusal(&*backend, &ws.id, OPERATION, None, e).await),
+            };
+            let saved = async {
+                let run = begin_run(&*backend, &ws.id, OPERATION, 1, &run_provenance(None)).await?;
+                let saved = match executor::test_fault("fail-run-commit", OPERATION) {
+                    true => Err(anyhow::anyhow!("injected commit failure")),
+                    false => {
+                        let change = state::models::ChangeCommit {
+                            workspace_id: &ws.id,
+                            address,
+                            run_id: Some(&run.id),
+                            write: state::models::RowWrite::Upsert(&resource, None),
+                            history_action: "import",
+                            history_attributes: Some(&history),
+                            clears: state::models::JournalClear::Address,
+                            journal: None,
+                        };
+                        let holder = Some(state::lock::process_holder());
+                        backend.commit_change(&change, holder).await
+                    }
+                };
+                let finished = match &saved {
+                    Ok(_) => finish_run(&*backend, &run, "succeeded", 1, 0, None).await,
+                    Err(_) => {
+                        let code = Some("state_write_failed");
+                        finish_run(&*backend, &run, "failed", 0, 1, code).await
+                    }
+                };
+                saved?;
+                finished
+            }
+            .await;
             release_run_locks(&*backend, &locks).await;
             saved?;
 
@@ -6011,7 +6215,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
         // Exit status 2 means drift, as `plan -detailed-exitcode` signals changes.
         use std::io::Write;
         std::io::stdout().flush()?;
-        telemetry::exit(2);
+        return Err(ExitStatus(2).into());
     }
 
     Ok(())
@@ -6364,7 +6568,7 @@ fn cmd_validate(cli: &Cli, json: bool) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&doc)?);
     if !valid {
-        telemetry::exit(1);
+        return Err(ExitStatus(1).into());
     }
     Ok(())
 }

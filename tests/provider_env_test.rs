@@ -149,3 +149,29 @@ fn test_provider_env_user_agent_opt_out() {
     assert_eq!(var(&dumped, "GOOGLE_TERRAFORM_USERAGENT_EXTENSION"), None);
     assert!(!dumped.contains("oxid-invocation/"));
 }
+
+#[test]
+fn test_provider_env_drops_collector_endpoints_with_userinfo() {
+    let (_, dumped) = stub_env(&[
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            format!("https://user:{CANARY}@collector.example:4318"),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            format!("https://{CANARY}@collector.example/v1/traces"),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            "https://collector.example/v1/logs".into(),
+        ),
+    ]);
+    assert!(!dumped.contains(CANARY), "{dumped}");
+    assert_eq!(var(&dumped, "OTEL_EXPORTER_OTLP_ENDPOINT"), None);
+    assert_eq!(var(&dumped, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), None);
+    // Without credentials, an endpoint is inherited as it is.
+    assert_eq!(
+        var(&dumped, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+        Some("https://collector.example/v1/logs")
+    );
+}
