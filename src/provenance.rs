@@ -792,9 +792,11 @@ pub fn record_cloud(instance: &str, source: &str, config: &serde_json::Value) {
     let mut list = CLOUD.lock().unwrap_or_else(|p| p.into_inner());
     list.retain(|e| e.get("config") != entry.get("config"));
     list.push(entry);
+    // Instances start concurrently: keep the stored order the same on every run.
+    list.sort_by(|a, b| a["config"].as_str().cmp(&b["config"].as_str()));
 }
 
-/// The cloud identities recorded so far.
+/// The cloud identities recorded so far, ordered by `config`.
 pub fn cloud_identities() -> Option<serde_json::Value> {
     let list = CLOUD.lock().unwrap_or_else(|p| p.into_inner());
     (!list.is_empty()).then(|| Value::Array(list.clone()))
