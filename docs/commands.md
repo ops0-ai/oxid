@@ -248,14 +248,16 @@ oxid apply -auto-approve
   (plus `/v1/traces` or `/v1/logs`; default `http://localhost:4318`), `..._HEADERS`,
   `OTEL_EXPORTER_OTLP_TIMEOUT` (milliseconds, default 3000, at most 10000),
   `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_SERVICE_NAME` (default `oxid`), `OTEL_BSP_*` and
-  `OTEL_BLRP_*`. The protocol must be `http/protobuf`: `grpc` and `http/json` turn the signal off
+  `OTEL_BLRP_*` (a `*_MAX_QUEUE_SIZE` of 0 is invalid: a warning, and the default 2048). The protocol must be `http/protobuf`: `grpc` and `http/json` turn the signal off
   with a warning. Client certificates are not supported.
 - `TRACEPARENT` and `TRACESTATE` make the run's root span a child of your CI's trace.
 - Spans, named as OpenTofu names them: `oxid` (the root, with the provenance fields above),
   `Plan phase`, `Apply phase`, `Configure provider`, and one `Plan resource instance changes` or
   `Apply resource instance changes` per resource instance. They carry addresses, actions and an
   error code on failure, never attribute values, variable or output values, provider
-  configuration, error messages or provider output.
+  configuration, error messages or provider output. A failed resource's span, and the root span
+  of a command that fails or is refused, have status ERROR; an exit status that reports a result
+  (2: changes under `-detailed-exitcode`, or drift; 1: `validate -json` found errors) is not one.
 - Headers to an `http://` endpoint that is not this machine turn export off, with a warning.
   There are no retries and no redirects.
 - A collector that is down or slow costs at most 2 s at exit and one warning line; it never changes
@@ -325,7 +327,7 @@ oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: change
 oxid plan -out=tfplan                  # save the plan (holds secrets: the file is 0600)
 oxid show tfplan                       # show a saved plan (sensitive values masked)
 oxid apply                             # apply changes (exit 1 if you decline)
-oxid apply tfplan                      # apply exactly the saved plan, without a prompt
+oxid apply tfplan                      # apply exactly the saved plan, without a prompt (same -var/-var-file)
 oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy takes -json too)
 oxid apply --reason "rotate keys"      # record why with the run (any command; OXID_REASON too)
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
