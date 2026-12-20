@@ -352,6 +352,11 @@ impl Found {
     }
 }
 
+/// What [`Builder::add_fan`] gives the instances of one resource once their references
+/// resolve to the same everywhere: what they found, as a set, and its direct sources and
+/// barriers.
+type Steady = (Found, HashSet<NodeIndex>, Vec<DepEdge>, Vec<DepEdge>);
+
 struct Builder<'w> {
     graph: ResourceGraph,
     node_map: HashMap<String, NodeIndex>,
@@ -771,7 +776,26 @@ impl<'w> Builder<'w> {
                 let mut refs = resolve_through_locals(refs, &ws.locals);
                 refs.sort_unstable();
                 refs.dedup();
+                // References naming no `count.index` or `each.*` resolve the same in every
+                // instance: once their fan-outs have barriers, the edges are added from that.
+                let same = !(refs.iter()).any(|r| r.contains("count.") || r.contains("each."));
+                let mut steady: Option<Steady> = None;
                 for &to in &to_indices {
+                    if let Some((found, has, direct, barriers)) = &steady {
+                        if !has.contains(&to) {
+                            if !found.pending.is_empty() {
+                                self.blocked.insert(to);
+                            }
+                            for &(f, e) in direct.iter().chain(barriers) {
+                                self.graph.add_edge(f, to, e);
+                            }
+                            if is_data {
+                                let nodes = found.nodes.clone();
+                                self.data_edges.push((to, Arc::clone(&explicit), nodes));
+                            }
+                            continue;
+                        }
+                    }
                     let at = self.graph[to].index().cloned();
                     let mut found = Found::default();
                     for reference in &refs {
@@ -784,11 +808,19 @@ impl<'w> Builder<'w> {
                     if !found.pending.is_empty() {
                         self.blocked.insert(to);
                     }
+                    let all = (same && steady.is_none()).then(|| found.nodes.clone());
                     found.nodes.retain(|&from| from != to);
                     let from: Vec<DepEdge> = (found.nodes.iter())
                         .map(|&n| (n, DependencyEdge::Implicit))
                         .collect();
-                    self.add_fan(&from, &[to], false);
+                    let fanned = self.add_fan(&from, &[to], false);
+                    if let (Some(nodes), Some((direct, barriers))) = (all, fanned) {
+                        if nodes.len() == found.nodes.len() {
+                            let has = nodes.iter().copied().collect();
+                            let pending = found.pending.clone();
+                            steady = Some((Found { nodes, pending }, has, direct, barriers));
+                        }
+                    }
                     if is_data {
                         self.data_edges
                             .push((to, Arc::clone(&explicit), found.nodes));
@@ -826,8 +858,15 @@ impl<'w> Builder<'w> {
     /// once [`FAN_DIRECT`] edges have come from them directly: `n` dependents of `m`
     /// instances take `n + m` edges, not `n * m`. Its instances have an `Ordering` edge to
     /// it, and it has the kind's edge to each of `to`: what is before what stays the same,
-    /// and below that many, so does every edge (see [`edges_in`]).
-    fn add_fan(&mut self, from: &[DepEdge], to: &[NodeIndex], skip_self: bool) {
+    /// and below that many, so does every edge (see [`edges_in`]). Once each resource that
+    /// can fan has its barrier, it returns what each further call with the same `from` (and
+    /// `to` of the same resource) adds edges from: the direct sources, then the barriers.
+    fn add_fan(
+        &mut self,
+        from: &[DepEdge],
+        to: &[NodeIndex],
+        skip_self: bool,
+    ) -> Option<(Vec<DepEdge>, Vec<DepEdge>)> {
         let graph = &self.graph;
         // `from` by resource and kind. A resource's instances come in a run, in the order of
         // `base_to_indices`, so the map is rarely used.
@@ -846,6 +885,7 @@ impl<'w> Builder<'w> {
             groups[i].1.push(n);
         }
         let mut fanned: Vec<(NodeIndex, DependencyEdge)> = Vec::new();
+        let mut counted = false;
         for ((base, e), mut of) in groups {
             let Some(all) = self.base_to_indices.get(base) else {
                 continue;
@@ -871,6 +911,7 @@ impl<'w> Builder<'w> {
                 let more = of.len().saturating_mul(to.len());
                 if *direct + more <= FAN_DIRECT {
                     *direct += more;
+                    counted = true;
                     continue;
                 }
             }
@@ -884,20 +925,24 @@ impl<'w> Builder<'w> {
                     }
                 }
             }
-            return;
+            return (!counted).then(|| (from.to_vec(), Vec::new()));
         }
         fanned.sort_unstable();
         let skip: HashSet<(&str, DependencyEdge)> = (fanned.iter())
             .map(|&(first, e)| (self.graph[first].base_address(), e))
             .collect();
-        let direct: Vec<(NodeIndex, NodeIndex, DependencyEdge)> = (from.iter())
+        let sources: Vec<DepEdge> = (from.iter())
             .filter(|&&(f, e)| !skip.contains(&(self.graph[f].base_address(), e)))
+            .copied()
+            .collect();
+        let direct: Vec<(NodeIndex, NodeIndex, DependencyEdge)> = (sources.iter())
             .flat_map(|&(f, e)| to.iter().map(move |&t| (f, t, e)))
             .filter(|&(f, t, _)| !skip_self || f != t)
             .collect();
         for (f, t, e) in direct {
             self.graph.add_edge(f, t, e);
         }
+        let mut barriers = Vec::new();
         for (first, e) in fanned {
             let b = match self.fan_barriers.get(&first) {
                 Some(&b) => b,
@@ -917,7 +962,9 @@ impl<'w> Builder<'w> {
             for &t in to {
                 self.graph.add_edge(b, t, e);
             }
+            barriers.push((b, e));
         }
+        (!counted).then_some((sources, barriers))
     }
 
     /// The nodes and pending expansions the expressions `exprs` of the instance `id` reach,
@@ -1428,6 +1475,14 @@ pub fn edges_in(graph: &ResourceGraph, n: NodeIndex) -> Vec<DepEdge> {
         }
     }
     out
+}
+
+/// Whether `n` is a fan-out barrier (see [`Builder::add_fan`]): one with edges out of other
+/// kinds than `Ordering`, which stand for an edge from each of its instances.
+pub fn is_fan(graph: &ResourceGraph, n: NodeIndex) -> bool {
+    graph[n].is_barrier()
+        && (graph.edges_directed(n, petgraph::Direction::Outgoing))
+            .any(|e| *e.weight() != DependencyEdge::Ordering)
 }
 
 /// The edges out of `n` (each target with its kind) as without fan-out barriers: see
