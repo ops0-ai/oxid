@@ -120,12 +120,12 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// ...or when its response headers (counted from the request's start, redirects included),
 /// or then the next chunk of its body, take this long (a stalled download). Not a total timeout: providers run to hundreds of MB on slow links.
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// ...or, as git's `http.lowSpeedLimit`, when its body averages under 1 KiB/s over a window
+/// ...or, as git's `http.lowSpeedLimit`, when its body averages under 100 bytes/s over a window
 /// of at least this long: a server trickling a byte at a time keeps every read under the read
 /// timeout. Checked as data arrives, so a window lasts 60–120 s and a transfer fails within
 /// 180 s of slowing down (120 s when it trickles from the start).
 const HTTP_LOW_SPEED_TIME: Duration = Duration::from_secs(60);
-const HTTP_LOW_SPEED_BYTES_PER_SEC: f64 = 1024.0;
+const HTTP_LOW_SPEED_BYTES_PER_SEC: f64 = 100.0;
 
 /// The body of `resp`; fails when the transfer stalls (see [`HTTP_LOW_SPEED_TIME`]).
 async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
@@ -140,7 +140,7 @@ async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
         // shortcut: only with a Content-Length; a chunked answer ending slowly is refused.
         if secs >= HTTP_LOW_SPEED_TIME.as_secs_f64() && length != Some(body.len() as u64) {
             if (got as f64) < secs * HTTP_LOW_SPEED_BYTES_PER_SEC {
-                bail!("the transfer is too slow: {got} bytes in {secs:.0}s, under 1 KiB/s");
+                bail!("the transfer is too slow: {got} bytes in {secs:.0}s, under 100 bytes/s");
             }
             (since, got) = (std::time::Instant::now(), 0);
         }
