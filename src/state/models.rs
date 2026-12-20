@@ -741,9 +741,9 @@ pub fn mark_path<'a>(
     for step in steps.iter().flatten() {
         // A dynamic attribute's value is stored with its type: follow that type, as OpenTofu
         // writes the path (`get_attr` into an object, `index` into a map).
-        if let (Some(SchemaAt::Type(serde_json::Value::String(ty))), Some(typed)) =
-            (&at, value.and_then(|v| v.get(crate::cty::json::TYPED_KEY)))
-        {
+        use crate::cty::json::{JSONB_TYPED_KEY, TYPED_KEY};
+        let typed = value.and_then(|v| v.get(TYPED_KEY).or_else(|| v.get(JSONB_TYPED_KEY)));
+        if let (Some(SchemaAt::Type(serde_json::Value::String(ty))), Some(typed)) = (&at, typed) {
             if ty == "dynamic" {
                 if let (Some(t), Some(v)) = (typed.get(0), typed.get(1)) {
                     at = Some(SchemaAt::Type(t));
@@ -1208,6 +1208,13 @@ mod tests {
         assert_eq!(
             mark_path("input[0]", Some(&schema), Some(&set)),
             json!([attr("input")])
+        );
+        // A row as PostgreSQL stores it.
+        let jsonb =
+            json!({"input": {crate::cty::json::JSONB_TYPED_KEY: [["map", "string"], {"p": "x"}]}});
+        assert_eq!(
+            mark_path(r#"input["p"]"#, Some(&schema), Some(&jsonb)),
+            json!([attr("input"), index(json!("p"))])
         );
     }
 

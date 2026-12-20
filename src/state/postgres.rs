@@ -908,7 +908,38 @@ fn pg_numeric_text(b: &[u8]) -> Result<String> {
 
 /// Parse a JSON string into serde_json::Value for binding to JSONB columns.
 fn parse_json(s: &str) -> serde_json::Value {
-    serde_json::from_str(s).unwrap_or(serde_json::json!({}))
+    jsonb_keys(serde_json::from_str(s).unwrap_or(serde_json::json!({})))
+}
+
+/// `v` with each object key equal to `TYPED_KEY` (which holds NUL, refused by JSONB) as
+/// `JSONB_TYPED_KEY`, for every JSONB write. Values and other keys are left as they are.
+fn jsonb_keys(v: serde_json::Value) -> serde_json::Value {
+    use crate::cty::json::{JSONB_TYPED_KEY, TYPED_KEY};
+    rename_key(v, TYPED_KEY, JSONB_TYPED_KEY)
+}
+
+/// [`jsonb_keys`] undone, for every JSONB read: oxid's JSON as the encoder writes it, so a
+/// stored row compares equal to a freshly encoded one (refresh, saved plans).
+fn oxid_keys(v: serde_json::Value) -> serde_json::Value {
+    use crate::cty::json::{JSONB_TYPED_KEY, TYPED_KEY};
+    rename_key(v, JSONB_TYPED_KEY, TYPED_KEY)
+}
+
+/// `v` with each object key equal to `from` as `to`, at any depth.
+fn rename_key(v: serde_json::Value, from: &str, to: &str) -> serde_json::Value {
+    match v {
+        serde_json::Value::Array(items) => {
+            items.into_iter().map(|v| rename_key(v, from, to)).collect()
+        }
+        serde_json::Value::Object(m) => m
+            .into_iter()
+            .map(|(k, v)| {
+                let k = if k == from { to.to_string() } else { k };
+                (k, rename_key(v, from, to))
+            })
+            .collect(),
+        v => v,
+    }
 }
 
 /// A journal row's planned object for JSONB, which cannot hold NUL characters: those of its
@@ -946,7 +977,7 @@ fn provenance_json(v: &serde_json::Value) -> serde_json::Value {
 /// Read a JSONB column as a String (for model compatibility).
 fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -> String {
     row.try_get::<serde_json::Value, _>(col)
-        .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| default.to_string()))
+        .map(|v| serde_json::to_string(&oxid_keys(v)).unwrap_or_else(|_| default.to_string()))
         .unwrap_or_else(|_| default.to_string())
 }
 
@@ -1835,6 +1866,7 @@ impl StateBackend for PostgresBackend {
                 r.diff_json
                     .as_ref()
                     .and_then(|s| serde_json::from_str(s).ok())
+                    .map(jsonb_keys)
             })
             .collect();
 
@@ -1956,7 +1988,9 @@ impl StateBackend for PostgresBackend {
                     workspace_id: r.get("workspace_id"),
                     address: r.get("address"),
                     action: r.get("action"),
-                    attributes_json: r.get("attributes_json"),
+                    attributes_json: r
+                        .get::<Option<String>, _>("attributes_json")
+                        .map(|t| serde_json::from_str(&t).map_or(t, |v| oxid_keys(v).to_string())),
                     run_id: r.get("run_id"),
                     captured_at: captured.to_rfc3339(),
                 }
@@ -2186,7 +2220,7 @@ impl StateBackend for PostgresBackend {
             .bind(&r.provider)
             .bind(super::models::tfstate_index_key(instance.index_key.as_ref()))
             .bind(&address)
-            .bind(&instance.attributes)
+            .bind(jsonb_keys(instance.attributes.clone()))
             .bind(serde_json::to_value(&marks)?)
             .bind(instance.schema_version.unwrap_or(0))
             .bind(now)
@@ -2253,7 +2287,8 @@ impl StateBackend for PostgresBackend {
             .fetch_optional(&mut *tx)
             .await?;
             let existing = existing.map(|row| {
-                let attrs: serde_json::Value = row.try_get("attributes_json").unwrap_or_default();
+                let attrs: serde_json::Value =
+                    oxid_keys(row.try_get("attributes_json").unwrap_or_default());
                 let stored: serde_json::Value = row
                     .try_get("sensitive_attrs")
                     .unwrap_or(serde_json::Value::Bool(false));
@@ -2296,7 +2331,7 @@ impl StateBackend for PostgresBackend {
             .bind(&r.provider)
             .bind(super::models::tfstate_index_key(instance.index_key.as_ref()))
             .bind(&address)
-            .bind(&instance.attributes)
+            .bind(jsonb_keys(instance.attributes.clone()))
             .bind(serde_json::to_value(&marks)?)
             .bind(instance.schema_version.unwrap_or(0))
             .bind(now)
@@ -2421,7 +2456,8 @@ async fn v6_marks(tx: &mut sqlx::PgConnection) -> Result<()> {
         }
         let ws: String = row.try_get("workspace_id")?;
         let address: String = row.try_get("address")?;
-        let attributes: serde_json::Value = row.try_get("attributes_json").unwrap_or_default();
+        let attributes: serde_json::Value =
+            oxid_keys(row.try_get("attributes_json").unwrap_or_default());
         let marks = super::models::stored_marks(&stored, &attributes);
         sqlx::query(
             "UPDATE resources SET sensitive_attrs = $1 WHERE workspace_id = $2 AND address = $3",
@@ -2441,7 +2477,7 @@ async fn v6_marks(tx: &mut sqlx::PgConnection) -> Result<()> {
         .await?;
         for h in history {
             let id: String = h.try_get("id")?;
-            let state: serde_json::Value = h.try_get("attributes_json")?;
+            let state: serde_json::Value = oxid_keys(h.try_get("attributes_json")?);
             let masked = crate::executor::engine::history_attributes(&state, &marks)?;
             sqlx::query("UPDATE resource_history SET attributes_json = $1 WHERE id = $2")
                 .bind(parse_json(&masked))
@@ -2928,7 +2964,7 @@ fn pending_op_from_row(r: &sqlx::postgres::PgRow) -> PendingOp {
         action: r.get("action"),
         planned_json: r
             .get::<Option<serde_json::Value>, _>("planned_json")
-            .map(|v| v.to_string()),
+            .map(|v| oxid_keys(v).to_string()),
         created_at: read_ts(r, "created_at"),
     }
 }
