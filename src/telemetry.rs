@@ -438,7 +438,9 @@ mod otel {
             .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_HEADERS"))
             .is_ok_and(|headers| !headers.trim().is_empty())
             || !endpoint.username().is_empty()
-            || endpoint.password().is_some();
+            || endpoint.password().is_some()
+            // A query (`?token=`) carries credentials as headers do.
+            || endpoint.query().is_some();
         let loopback = endpoint.host_str().is_some_and(|host| {
             host.eq_ignore_ascii_case("localhost")
                 || (host.trim_matches(['[', ']']).parse::<std::net::IpAddr>())
