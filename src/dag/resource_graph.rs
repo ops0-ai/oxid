@@ -89,6 +89,9 @@ pub enum DependencyEdge {
     /// `module.x["k"].o`): ordering only, as OpenTofu finds no node for it when deciding
     /// whether to defer a data source's read.
     DependsOnInstance,
+    /// Ordering only: a data source is planned after every resource whose change would defer
+    /// its read ([`data_waits`]), directly or after another data source waiting for the same.
+    Ordering,
     /// Inferred from expression references (e.g. `aws_vpc.main.id`).
     Implicit,
     /// Data source dependency (data sources run during planning).
@@ -258,6 +261,7 @@ pub fn build_graph_in(
         destroy,
         memo: RefCell::default(),
         visiting: RefCell::default(),
+        data_edges: Vec::new(),
     };
     b.expand(workspace, ctx, None, None)?;
     let pending = b.settle()?;
@@ -351,6 +355,11 @@ struct Builder<'w> {
     /// The module variables and outputs being resolved: one reached again is a cycle, which
     /// evaluation reports, so it is cut here.
     visiting: RefCell<HashSet<(usize, String)>>,
+    /// Each data source instance's incoming edges that count for its read, as `add_edges`
+    /// adds them (for `order_data_waits`, which so walks no edge lists): its `depends_on`
+    /// nodes (its own and its calls', shared by its instances) and what its own expressions
+    /// reach.
+    data_edges: Vec<(NodeIndex, Arc<Vec<DepEdge>>, Vec<NodeIndex>)>,
 }
 
 /// `address` in the module instance `module`.
@@ -723,6 +732,7 @@ impl<'w> Builder<'w> {
                         }
                     }
                 }
+                let explicit = Arc::new(explicit);
                 for &from in &call_refs {
                     for &to in &to_indices {
                         self.graph.add_edge(from, to, DependencyEdge::Implicit);
@@ -757,10 +767,13 @@ impl<'w> Builder<'w> {
                     if !found.pending.is_empty() {
                         self.blocked.insert(to);
                     }
-                    for from in found.nodes {
-                        if from != to {
-                            self.graph.add_edge(from, to, DependencyEdge::Implicit);
-                        }
+                    found.nodes.retain(|&from| from != to);
+                    for &from in &found.nodes {
+                        self.graph.add_edge(from, to, DependencyEdge::Implicit);
+                    }
+                    if is_data {
+                        self.data_edges
+                            .push((to, Arc::clone(&explicit), found.nodes));
                     }
                 }
             }
@@ -952,24 +965,90 @@ impl<'w> Builder<'w> {
                     .extend(self.dep_nodes(id, "", dep).unwrap_or_default());
             }
             let (explicit, implicit) = self.call_deps(id).unwrap_or_default();
-            f.nodes.extend(expansion_deps(explicit));
+            f.nodes.extend(explicit.into_iter().map(|(n, _)| n));
             f.nodes.extend(implicit);
             f
         });
     }
 
     /// Orders each data source after every managed resource whose change defers its read
-    /// ([`data_waits`]) and that is not before it already: OpenTofu's graph has one node per
-    /// resource, so every instance of one comes first (`r[1]` when `r[0]` is reached).
+    /// ([`data_waits`]): OpenTofu's graph has one node per resource, so every instance of one
+    /// comes first (`r[1]` when `r[0]` is reached, every `per` instance when `per[each.key]`
+    /// is). The data sources waiting for the same resources are ordered through one of them:
+    /// the waits it does not come after already get an edge to it, and it gets one to each of
+    /// the others, so the edges grow with the waits plus the data sources, not their product.
+    /// One of the others that it comes after gets its own edges.
     fn order_data_waits(&mut self) {
-        for (d, waits) in data_waits(&self.graph) {
-            if waits.is_empty() {
+        let records = std::mem::take(&mut self.data_edges);
+        let graph = &self.graph;
+        let mut index = WaitsIndex::new(graph);
+        // The waits by the shared lists, the managed resources the data source's
+        // configuration names among its references, and its module instance.
+        type ListsKey<'k> = (*const Vec<DepEdge>, Vec<NodeIndex>, &'k str);
+        let mut waits_of: HashMap<ListsKey<'_>, Option<Arc<Vec<NodeIndex>>>> = HashMap::new();
+        // The data sources by the waits they share (the `Arc`s live in `index`).
+        type Group = (Arc<Vec<NodeIndex>>, Vec<NodeIndex>);
+        let mut groups: HashMap<*const Vec<NodeIndex>, Group> = HashMap::new();
+        for (d, explicit, refs) in &records {
+            let DagNode::DataSource { config, module, .. } = &graph[*d] else {
                 continue;
+            };
+            let names = index.named(*d, config, module);
+            let mut named: Vec<NodeIndex> = (refs.iter().copied())
+                .filter(|&n| index.managed(n) && names.contains(graph[n].base_address()))
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            // The calls' expansion reads are not counted, so not in the key.
+            let waits_key = (Arc::as_ptr(explicit), named, module.as_str());
+            let waits = match waits_of.get(&waits_key) {
+                Some(w) => w.clone(),
+                None => {
+                    let sources = (explicit.iter().map(|&(n, e)| (n, e, false))).chain(
+                        waits_key
+                            .1
+                            .iter()
+                            .map(|&n| (n, DependencyEdge::Implicit, true)),
+                    );
+                    let w = index.waits(*d, sources.collect::<Vec<_>>());
+                    waits_of.insert(waits_key, w.clone());
+                    w
+                }
+            };
+            let Some(waits) = waits.filter(|w| !w.is_empty()) else {
+                continue;
+            };
+            let group = groups
+                .entry(Arc::as_ptr(&waits))
+                .or_insert_with(|| (waits, Vec::new()));
+            group.1.push(*d);
+        }
+        let mut add = Vec::new();
+        let missing = |d: NodeIndex, waits: &[NodeIndex], add: &mut Vec<(NodeIndex, NodeIndex)>| {
+            let before = ancestors(graph, [d]);
+            let edges = waits
+                .iter()
+                .filter(|w| !before.contains(w))
+                .map(|&w| (w, d));
+            add.extend(edges);
+            before
+        };
+        for (waits, mut data) in groups.into_values() {
+            data.sort_unstable();
+            data.dedup();
+            let (first, others) = data.split_first().expect("a group has a data source");
+            let before = missing(*first, &waits, &mut add);
+            for &d in others {
+                match before.contains(&d) {
+                    true => {
+                        missing(d, &waits, &mut add);
+                    }
+                    false => add.push((*first, d)),
+                }
             }
-            let before = ancestors(&self.graph, [d]);
-            for w in waits.into_iter().filter(|w| !before.contains(w)) {
-                self.graph.add_edge(w, d, DependencyEdge::Implicit);
-            }
+        }
+        for (w, d) in add {
+            self.graph.add_edge(w, d, DependencyEdge::Ordering);
         }
     }
 
@@ -1022,7 +1101,7 @@ impl<'w> Builder<'w> {
             }
             // In a module, OpenTofu's variable and local nodes wait for its expansion node.
             let (explicit, implicit) = self.call_deps(id)?;
-            found.nodes.extend(expansion_deps(explicit));
+            found.nodes.extend(explicit.into_iter().map(|(n, _)| n));
             found.nodes.extend(implicit);
             found.nodes.sort_unstable();
             found.nodes.dedup();
@@ -1107,8 +1186,10 @@ impl<'w> Builder<'w> {
 
     /// The nodes every node of the instance `id` waits for through the calls that made it and
     /// its callers: what their `depends_on` names, and (as OpenTofu's module expansion node)
-    /// what their `count` / `for_each` read. The `depends_on` nodes come with their edge
-    /// ([`dep_edge`]; OpenTofu's `parentModuleDependsOn`).
+    /// what their `count` / `for_each` read. The `depends_on` nodes come with their edge, as
+    /// OpenTofu's `parentModuleDependsOn` takes them: every resource before what an entry
+    /// names counts, also for an entry on a resource; an entry on an instance of a call
+    /// counts nothing.
     fn call_deps(&self, id: usize) -> Result<(Vec<DepEdge>, Vec<NodeIndex>)> {
         let (mut explicit, mut implicit) = (Vec::new(), Vec::new());
         let mut at = id;
@@ -1116,7 +1197,10 @@ impl<'w> Builder<'w> {
             let module = &self.insts[caller].ctx.scope.module;
             let owner = absolute(module, &format!("module.{}", call.name)).into_owned();
             for dep in &call.depends_on {
-                let edge = dep_edge(dep);
+                let edge = match dep_edge(dep) {
+                    DependencyEdge::Explicit => DependencyEdge::DependsOnAncestors,
+                    e => e,
+                };
                 let nodes = self.dep_nodes(caller, &owner, dep)?;
                 explicit.extend(nodes.into_iter().map(|n| (n, edge)));
             }
@@ -1150,14 +1234,6 @@ fn dep_edge(dep: &str) -> DependencyEdge {
     }
 }
 
-/// The nodes of `call_deps`'s `depends_on` part that OpenTofu's module expansion node waits
-/// for: not those of an entry on an instance of a module call, for which it has no node.
-fn expansion_deps(deps: Vec<DepEdge>) -> impl Iterator<Item = NodeIndex> {
-    (deps.into_iter())
-        .filter(|(_, e)| *e != DependencyEdge::DependsOnInstance)
-        .map(|(n, _)| n)
-}
-
 /// The nodes before `from` in `graph`, by any edge.
 fn ancestors(
     graph: &ResourceGraph,
@@ -1183,123 +1259,211 @@ fn ancestors(
 /// ([`DependencyEdge::DependsOnAncestors`]); nothing for one on an instance of a module call.
 /// OpenTofu's graph has one node per resource, so a resource counts with all its instances,
 /// and ancestors are taken over resources, not instances; as in OpenTofu, an instance of
-/// the data source's own module other than its own does not count.
-pub fn data_waits(graph: &ResourceGraph) -> HashMap<NodeIndex, Vec<NodeIndex>> {
+/// the data source's own module other than its own does not count. Data sources waiting for
+/// the same resources share one list.
+pub fn data_waits(graph: &ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex>>> {
     use petgraph::visit::EdgeRef;
-    // Each node's class, a resource or data source as configured (module path without keys,
-    // mode, type, name), by number; outputs have none.
-    let mut ids: HashMap<(String, bool, &str, &str), usize> = HashMap::new();
-    let mut members: Vec<Vec<NodeIndex>> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    let mut class_of: Vec<Option<usize>> = vec![None; graph.node_count()];
-    for n in graph.node_indices() {
-        let key = match &graph[n] {
-            DagNode::Resource {
-                module,
-                resource_type,
-                name,
-                ..
-            } => (
-                config_path(module),
-                false,
-                resource_type.as_str(),
-                name.as_str(),
-            ),
-            DagNode::DataSource {
-                module,
-                resource_type,
-                name,
-                ..
-            } => (
-                config_path(module),
-                true,
-                resource_type.as_str(),
-                name.as_str(),
-            ),
-            DagNode::Output { .. } => continue,
-        };
-        let next = ids.len();
-        let path = key.0.clone();
-        let c = *ids.entry(key).or_insert(next);
-        if c == members.len() {
-            members.push(Vec::new());
-            paths.push(path);
-        }
-        members[c].push(n);
-        class_of[n.index()] = Some(c);
-    }
-    let class = |n: NodeIndex| class_of[n.index()];
-    let managed = |n: &NodeIndex| matches!(graph[*n], DagNode::Resource { .. });
-    // Every class before `seeds` (and they), by class.
-    let mut closures: HashMap<Vec<usize>, Vec<NodeIndex>> = HashMap::new();
+    let mut index = WaitsIndex::new(graph);
     let mut out = HashMap::new();
     for d in graph.node_indices() {
         let DagNode::DataSource { config, module, .. } = &graph[d] else {
             continue;
         };
-        let named: HashSet<String> = direct_managed_references(config)
-            .into_iter()
-            .map(|r| match module.as_str() {
-                "" => r,
-                m => format!("{m}.{r}"),
-            })
-            .collect();
-        let (mut direct, mut seeds) = (Vec::new(), Vec::new());
-        for e in graph.edges_directed(d, petgraph::Direction::Incoming) {
-            let source = &graph[e.source()];
-            match e.weight() {
-                DependencyEdge::DependsOnAncestors => seeds.extend(class(e.source())),
-                DependencyEdge::Explicit if managed(&e.source()) => {
-                    direct.extend(class(e.source()))
-                }
-                DependencyEdge::Implicit
-                    if managed(&e.source()) && named.contains(source.base_address()) =>
-                {
-                    direct.extend(class(e.source()))
-                }
-                _ => {}
-            }
+        let named = index.named(d, config, module);
+        let sources = (graph.edges_directed(d, petgraph::Direction::Incoming)).map(|e| {
+            let named = *e.weight() == DependencyEdge::Implicit
+                && index.managed(e.source())
+                && named.contains(graph[e.source()].base_address());
+            (e.source(), *e.weight(), named)
+        });
+        let sources: Vec<_> = sources.collect();
+        if let Some(w) = index.waits(d, sources) {
+            out.insert(d, w);
         }
-        seeds.sort_unstable();
-        seeds.dedup();
+    }
+    out
+}
+
+/// The resources and data sources of a graph by class (as configured: module path without
+/// keys, mode, type, name), and what [`data_waits`] computed so far, shared.
+struct WaitsIndex<'g> {
+    graph: &'g ResourceGraph,
+    /// Each node's class by index (outputs have none), and whether it is a managed resource.
+    class_of: Vec<Option<usize>>,
+    managed: Vec<bool>,
+    /// Each class's instances and module path.
+    members: Vec<Vec<NodeIndex>>,
+    paths: Vec<String>,
+    /// Every instance of the classes before some classes (and of they).
+    closures: HashMap<Vec<usize>, Vec<NodeIndex>>,
+    /// The resources a data source's configuration names, by class and module instance.
+    named: HashMap<(usize, &'g str), Arc<HashSet<String>>>,
+    /// The waits by the classes counted directly and as ancestors, and the module instance.
+    shared: HashMap<WaitsKey<'g>, Arc<Vec<NodeIndex>>>,
+}
+
+/// The classes a data source counts directly and as ancestors, and its module instance.
+type WaitsKey<'g> = (Vec<usize>, Vec<usize>, &'g str);
+
+impl<'g> WaitsIndex<'g> {
+    fn new(graph: &'g ResourceGraph) -> Self {
+        let mut ids: HashMap<(String, bool, &str, &str), usize> = HashMap::new();
+        let (mut members, mut paths): (Vec<Vec<NodeIndex>>, Vec<String>) = Default::default();
+        let mut class_of = vec![None; graph.node_count()];
+        let mut managed = vec![false; graph.node_count()];
+        for n in graph.node_indices() {
+            let (module, data, resource_type, name) = match &graph[n] {
+                DagNode::Resource {
+                    module,
+                    resource_type,
+                    name,
+                    ..
+                } => (module, false, resource_type, name),
+                DagNode::DataSource {
+                    module,
+                    resource_type,
+                    name,
+                    ..
+                } => (module, true, resource_type, name),
+                DagNode::Output { .. } => continue,
+            };
+            let key = (
+                config_path(module),
+                data,
+                resource_type.as_str(),
+                name.as_str(),
+            );
+            let next = ids.len();
+            let path = key.0.clone();
+            let c = *ids.entry(key).or_insert(next);
+            if c == members.len() {
+                members.push(Vec::new());
+                paths.push(path);
+            }
+            members[c].push(n);
+            class_of[n.index()] = Some(c);
+            managed[n.index()] = !data;
+        }
+        WaitsIndex {
+            graph,
+            class_of,
+            managed,
+            members,
+            paths,
+            closures: HashMap::new(),
+            named: HashMap::new(),
+            shared: HashMap::new(),
+        }
+    }
+
+    fn managed(&self, n: NodeIndex) -> bool {
+        self.managed[n.index()]
+    }
+
+    /// The managed resources the configuration of the data source `d` names, by address.
+    fn named(
+        &mut self,
+        d: NodeIndex,
+        config: &ResourceConfig,
+        module: &'g str,
+    ) -> Arc<HashSet<String>> {
+        let Some(c) = self.class_of[d.index()] else {
+            return Arc::default();
+        };
+        let named = self.named.entry((c, module)).or_insert_with(|| {
+            let refs = direct_managed_references(config).into_iter();
+            Arc::new(
+                refs.map(|r| match module {
+                    "" => r,
+                    m => format!("{m}.{r}"),
+                })
+                .collect(),
+            )
+        });
+        Arc::clone(named)
+    }
+
+    /// The waits of the data source `d` from the nodes before it: each with its edge, and
+    /// whether it is a managed resource its configuration names.
+    fn waits(
+        &mut self,
+        d: NodeIndex,
+        sources: impl IntoIterator<Item = (NodeIndex, DependencyEdge, bool)>,
+    ) -> Option<Arc<Vec<NodeIndex>>> {
+        let graph = self.graph;
+        let DagNode::DataSource { module, .. } = &graph[d] else {
+            return None;
+        };
+        let own_class = self.class_of[d.index()]?;
+        let (mut direct, mut seeds) = (Vec::new(), Vec::new());
+        for (source, edge, named) in sources {
+            let Some(c) = self.class_of[source.index()] else {
+                continue;
+            };
+            let managed = self.managed[source.index()];
+            let list = match edge {
+                DependencyEdge::DependsOnAncestors => &mut seeds,
+                DependencyEdge::Explicit if managed => &mut direct,
+                DependencyEdge::Implicit if managed && named => &mut direct,
+                _ => continue,
+            };
+            list.push(c);
+        }
+        // Sources come in runs from one class; sorting what is left is cheap.
+        for v in [&mut direct, &mut seeds] {
+            v.dedup();
+            v.sort_unstable();
+            v.dedup();
+        }
+        let key = (direct, seeds, module.as_str());
+        if let Some(w) = self.shared.get(&key) {
+            return Some(Arc::clone(w));
+        }
+        let (direct, seeds, _) = &key;
         let mut waits: Vec<NodeIndex> = (direct.iter())
-            .flat_map(|&c| members[c].iter().copied())
+            .flat_map(|&c| self.members[c].iter().copied())
             .collect();
         if !seeds.is_empty() {
-            let closure = closures.entry(seeds).or_insert_with_key(|seeds| {
-                let mut seen = vec![false; members.len()];
-                for &c in seeds {
-                    seen[c] = true;
-                }
-                let mut stack = seeds.clone();
-                let mut all = Vec::new();
-                while let Some(c) = stack.pop() {
-                    all.extend_from_slice(&members[c]);
-                    for &m in &members[c] {
-                        for p in graph.neighbors_directed(m, petgraph::Direction::Incoming) {
-                            if let Some(pc) = class(p).filter(|&pc| !seen[pc]) {
-                                seen[pc] = true;
-                                stack.push(pc);
-                            }
-                        }
-                    }
-                }
-                all
-            });
-            waits.extend_from_slice(closure);
+            waits.extend_from_slice(self.closure(seeds));
         }
-        let own = class(d).map(|c| &paths[c]);
+        let own = &self.paths[own_class];
         waits.retain(|w| {
             let DagNode::Resource { module: m, .. } = &graph[*w] else {
                 return false;
             };
-            *w != d && (m == module || class(*w).map(|c| &paths[c]) != own)
+            m == module || self.class_of[w.index()].map(|c| &self.paths[c]) != Some(own)
         });
         waits.sort_unstable();
         waits.dedup();
-        out.insert(d, waits);
+        let waits = Arc::new(waits);
+        self.shared.insert(key, Arc::clone(&waits));
+        Some(waits)
     }
-    out
+
+    /// Every instance of the classes before `seeds` and of they.
+    fn closure(&mut self, seeds: &[usize]) -> &[NodeIndex] {
+        let (graph, members, class_of) = (self.graph, &self.members, &self.class_of);
+        self.closures.entry(seeds.to_vec()).or_insert_with(|| {
+            let mut seen = vec![false; members.len()];
+            for &c in seeds {
+                seen[c] = true;
+            }
+            let mut stack = seeds.to_vec();
+            let mut all = Vec::new();
+            while let Some(c) = stack.pop() {
+                all.extend_from_slice(&members[c]);
+                for &m in &members[c] {
+                    for p in graph.neighbors_directed(m, petgraph::Direction::Incoming) {
+                        if let Some(pc) = class_of[p.index()].filter(|&pc| !seen[pc]) {
+                            seen[pc] = true;
+                            stack.push(pc);
+                        }
+                    }
+                }
+            }
+            all
+        })
+    }
 }
 
 /// What a module call reference is written as among the references [`collect_references`]
@@ -2442,6 +2606,7 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
                 DependencyEdge::Explicit
                 | DependencyEdge::DependsOnAncestors
                 | DependencyEdge::DependsOnInstance => "solid",
+                DependencyEdge::Ordering => "dotted",
                 DependencyEdge::Implicit => "dashed",
                 DependencyEdge::DataDependency => "dotted",
                 DependencyEdge::ProviderDep => "bold",

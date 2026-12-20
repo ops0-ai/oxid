@@ -645,6 +645,37 @@ data "null_data_source" "dz" { inputs = { k = null_resource.z.id } }"#,
     );
 }
 
+/// Data sources that each name one instance of a resource wait for all of them (OpenTofu
+/// counts the resource), and are ordered after them with edges that grow with the
+/// instances, not their square.
+#[test]
+fn test_data_waits_ordering_grows_linearly() {
+    let g = graph(&[(
+        "main.tf",
+        r#"locals { keys = toset([for i in range(200) : tostring(i)]) }
+resource "null_resource" "per" { for_each = local.keys }
+data "null_data_source" "top" {
+  for_each = local.keys
+  inputs   = { r = null_resource.per[each.key].id }
+}"#,
+    )]);
+    let waits = oxid::dag::resource_graph::data_waits(&g.graph);
+    assert_eq!(
+        waits[&g.nodes["data.null_data_source.top[\"7\"]"]].len(),
+        200
+    );
+    let into_data = (g.graph.raw_edges().iter())
+        .filter(|e| matches!(g.graph[e.target()], DagNode::DataSource { .. }))
+        .count();
+    assert!(into_data < 3 * 200, "{into_data} edges into data sources");
+    // Every `per` instance comes before every `top` instance.
+    let top = g.nodes["data.null_data_source.top[\"7\"]"];
+    let per = g.nodes["null_resource.per[\"150\"]"];
+    assert!(petgraph::algo::has_path_connecting(
+        &g.graph, per, top, None
+    ));
+}
+
 /// `depends_on = [var.x]` and `[local.y]` (terraform-google-modules' `routes` writes
 /// `depends_on = [var.module_depends_on]`): what the value reads, as OpenTofu's edge to the
 /// variable or local gives; an undeclared one is refused.

@@ -81,12 +81,17 @@ As built, found by the eks comparison:
   what it reaches. As OpenTofu's close node, a call reaches its instances and what its
   arguments, `count`, `for_each` and `depends_on` read, with or without instances, and what
   the calls above it wait for (`close`, `call_reach`). As OpenTofu's variable and local nodes,
-  a module's variable or local also reaches its expansion (`call_deps`). One on an instance
-  of a call (`module.x[0]`, `DependsOnInstance`) only orders. OpenTofu's graph has one node
-  per resource, so a resource counts with every instance and ancestors are taken by
-  resource, except instances of the data source's own module other than its own; the
-  instances that are not before the data source in oxid's graph get an edge to it
-  (`order_data_waits`).
+  a module's variable or local also reaches its expansion (`call_deps`). A data source's own
+  entry on an instance of a call (`module.x[0]`, `DependsOnInstance`) only orders, as does
+  its module calls'; reached through a variable, local or call it counts. As OpenTofu's
+  `parentModuleDependsOn`, a module call's entry on a resource counts what is before it too.
+  Not followed (a known limit): deletes of instances only in state, and a resource with no
+  instances (`count = 0`) and what is before it, named directly or reached through it.
+  OpenTofu's graph has one node per resource, so a resource counts with every instance and
+  ancestors are taken by resource, except instances of the data source's own module other
+  than its own. The instances not before a data source in oxid's graph are ordered before
+  it: the data sources waiting for the same resources go through one of them
+  (`order_data_waits`, edges `Ordering`), so the edges grow with waits plus data sources.
 
 ## Comparison with OpenTofu 1.11.5
 

@@ -3511,7 +3511,7 @@ fn json_at<'v>(v: &'v serde_json::Value, path: &[String]) -> Option<&'v serde_js
 
 /// The managed resource instances whose pending change defers each data source's read to
 /// apply (see [`resource_graph::data_waits`]).
-fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Vec<NodeIndex>> {
+fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex>>> {
     resource_graph::data_waits(graph)
 }
 
@@ -4565,7 +4565,7 @@ struct NodePlanner {
     forgotten: HashSet<String>,
     targets: Option<std::collections::HashSet<NodeIndex>>,
     /// What each data source depends on (explicitly or by reference).
-    data_deps: HashMap<NodeIndex, Vec<NodeIndex>>,
+    data_deps: HashMap<NodeIndex, Arc<Vec<NodeIndex>>>,
     /// The graph's nodes by address, and resources' instances by base address (for
     /// `replace_triggered_by`).
     nodes: HashMap<String, NodeIndex>,

@@ -843,3 +843,141 @@ data "null_data_source" "on_keep" {
         assert!(out.contains(&format!("{at_plan}: Read complete")), "{out}");
     }
 }
+
+/// A call's `depends_on` on one instance of another call (`module.y[0]`) counts when it is
+/// reached through what is before the module (a variable's `depends_on`, a call's close),
+/// not for a data source that only inherits it. `tofu plan` (OpenTofu 1.11.5) on this
+/// configuration:
+///
+/// ```text
+///   # data.null_data_source.on_x will be read during apply
+///   # module.m.data.null_data_source.d will be read during apply
+///   # module.p.module.m.data.null_data_source.d will be read during apply
+///   # module.y[0].null_resource.a will be created
+/// module.m.data.null_data_source.plain: Read complete after 0s [id=static]
+/// module.x.data.null_data_source.d: Read complete after 0s [id=static]
+/// ```
+#[test]
+fn test_depends_on_a_module_instance_counts_through_what_is_before_it() {
+    let dep = r#"
+variable "dep" {}
+data "null_data_source" "d" {
+  inputs     = { k = "known" }
+  depends_on = [var.dep]
+}
+data "null_data_source" "plain" { inputs = { k = "known" } }
+"#;
+    let p = r#"
+module "b" {
+  source = "../b"
+  count  = 0
+}
+module "m" {
+  source     = "../child"
+  depends_on = [module.b]
+}
+"#;
+    let root = r#"
+module "y" {
+  source = "./b"
+  count  = 1
+}
+module "m" {
+  source     = "./dep"
+  dep        = "c"
+  depends_on = [module.y[0]]
+}
+module "x" {
+  source     = "./child"
+  depends_on = [module.y[0]]
+}
+data "null_data_source" "on_x" {
+  inputs     = { k = "known" }
+  depends_on = [module.x]
+}
+module "p" {
+  source     = "./p"
+  depends_on = [module.y[0]]
+}
+"#;
+    let dir = project(&[
+        ("b/main.tf", "resource \"null_resource\" \"a\" {}\n"),
+        (
+            "child/main.tf",
+            "data \"null_data_source\" \"d\" { inputs = { k = \"known\" } }\n",
+        ),
+        ("dep/main.tf", dep),
+        ("p/main.tf", p),
+        ("main.tf", root),
+    ]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    let read = |a: &str| format!("{a} will be read during apply");
+    assert_eq!(
+        planned(&out),
+        [
+            read("data.null_data_source.on_x"),
+            read("module.m.data.null_data_source.d"),
+            read("module.p.module.m.data.null_data_source.d"),
+            "module.y[0].null_resource.a will be created".to_string(),
+        ],
+        "{out}"
+    );
+    for at_plan in [
+        "module.m.data.null_data_source.plain",
+        "module.x.data.null_data_source.d",
+    ] {
+        assert!(out.contains(&format!("{at_plan}: Read complete")), "{out}");
+    }
+}
+
+/// A call's `depends_on` on a resource counts that resource and every resource before it
+/// (OpenTofu's `parentModuleDependsOn`); a data source's own `depends_on` on it counts only
+/// it. `x` is in state and unchanged, ordered after a new `p`. `tofu plan` (OpenTofu 1.11.5)
+/// on this configuration, with `x` in state:
+///
+/// ```text
+///   # module.q.data.null_data_source.d will be read during apply
+///   # null_resource.p will be created
+/// data.null_data_source.own_x: Read complete after 0s [id=static]
+/// ```
+#[test]
+fn test_call_depends_on_a_resource_counts_what_is_before_it() {
+    let dir = project(&[("main.tf", "resource \"null_resource\" \"x\" {}\n")]);
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    std::fs::create_dir_all(dir.path().join("child")).unwrap();
+    std::fs::write(
+        dir.path().join("child/main.tf"),
+        "data \"null_data_source\" \"d\" { inputs = { k = \"known\" } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        r#"
+resource "null_resource" "p" {}
+resource "null_resource" "x" { depends_on = [null_resource.p] }
+module "q" {
+  source     = "./child"
+  depends_on = [null_resource.x]
+}
+data "null_data_source" "own_x" {
+  inputs     = { k = "known" }
+  depends_on = [null_resource.x]
+}
+"#,
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert_eq!(
+        planned(&out),
+        [
+            "module.q.data.null_data_source.d will be read during apply",
+            "null_resource.p will be created",
+        ],
+        "{out}"
+    );
+    assert!(
+        out.contains("data.null_data_source.own_x: Read complete"),
+        "{out}"
+    );
+}
