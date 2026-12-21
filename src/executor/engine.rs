@@ -5402,11 +5402,7 @@ fn build_plan_configuration(
     // --- Provider configs ---
     let mut provider_config = serde_json::Map::new();
     for provider in &workspace.providers {
-        let full_name = if provider.source.matches('/').count() == 1 {
-            format!("registry.terraform.io/{}", provider.source)
-        } else {
-            provider.source.clone()
-        };
+        let full_name = provider_fqn(&provider.source);
         let blocks = provider.block_paths.clone().unwrap_or_default();
         let mut expressions = serde_json::Map::new();
         for (key, expr) in &provider.config {

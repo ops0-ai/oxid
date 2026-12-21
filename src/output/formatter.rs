@@ -1092,15 +1092,10 @@ fn address_parts(address: &str) -> (String, &'static str, String, String) {
     }
 }
 
-/// Normalize provider source to full registry path.
-/// e.g. "hashicorp/aws" → "registry.terraform.io/hashicorp/aws"
+/// Normalize provider source to full registry path, in lower case as OpenTofu writes it.
+/// e.g. "Azure/azapi" → "registry.terraform.io/azure/azapi"
 fn normalize_provider_name(source: &str) -> String {
-    let source = crate::provider::manager::split_instance(source).0;
-    if source.matches('/').count() == 1 {
-        format!("registry.terraform.io/{}", source)
-    } else {
-        source.to_string()
-    }
+    crate::executor::engine::provider_fqn(crate::provider::manager::split_instance(source).0)
 }
 
 /// `v` without its unknown parts, as OpenTofu writes planned values (`omitUnknowns`): an
@@ -1807,6 +1802,22 @@ mod tests {
             &serde_json::json!(MASKED),
         );
         assert_eq!(shown, planned);
+    }
+
+    /// Plan JSON's `provider_name` is lower case, as OpenTofu 1.11.5 writes azapi's
+    /// (`registry.terraform.io/azure/azapi` for `source = "Azure/azapi"`).
+    #[test]
+    fn provider_names_are_lower_case() {
+        for source in [
+            "Azure/azapi",
+            "registry.terraform.io/Azure/azapi",
+            "registry.terraform.io/Azure/azapi.west",
+        ] {
+            assert_eq!(
+                normalize_provider_name(source),
+                "registry.terraform.io/azure/azapi"
+            );
+        }
     }
 
     /// OpenTofu's order of resource instances: the root first, shorter module paths
