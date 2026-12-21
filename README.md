@@ -8,7 +8,7 @@ in SQL.
 [![Release](https://img.shields.io/github/v/release/ops0-ai/oxid?style=flat-square&color=blue)](https://github.com/ops0-ai/oxid/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square)](LICENSE)
 
-![Two AI agents share one oxid workspace](examples/agents/demo.gif)
+![An AI agent and a person share one oxid workspace; oxid query shows who did what](examples/agents/demo.gif)
 
 ## Why oxid
 

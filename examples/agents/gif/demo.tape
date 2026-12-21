@@ -1,5 +1,6 @@
-# Records examples/agents/demo.gif from real oxid runs: agent-a and agent-b share one workspace.
-# Needs vhs, tmux, oxid 0.9.0-rc.2+ on PATH, and the providers cached by one run of
+# Records examples/agents/demo.gif from real oxid runs: an AI agent and a person share one
+# workspace a CI job applied first, and oxid query shows who did what.
+# Needs vhs, tmux, oxid 0.9.0+ on PATH, and the providers cached by one run of
 # ./examples/agents/demo.sh. From the repository root: vhs examples/agents/gif/demo.tape
 # Each pane sets OXID_AGENT_ID and TF_CLI_ARGS_apply=-auto-approve (see setup.sh and zshrc), and
 # hides plan detail and the lock holder's pid and host id; every line shown is oxid's own output.
@@ -36,7 +37,7 @@ Sleep 5s
 
 Ctrl+B
 Down
-Type `oxid query "SELECT agent_id, status, error_code, reason FROM runs"` Enter
+Type `oxid query "SELECT initiator_kind, actor, agent, status, error_code, reason FROM runs"` Enter
 Sleep 7s
 
 Hide

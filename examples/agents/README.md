@@ -5,9 +5,10 @@ cloud account: it uses `hashicorp/random`, `hashicorp/time` and the built-in `te
 It takes about 17 seconds once the providers are cached. It exits non-zero if any expectation
 fails, so CI can run it.
 
-![agent-a and agent-b apply at the same time; agent-b is refused on the key agent-a holds; oxid query lists every run](demo.gif)
+![An AI agent and a person apply at the same time; the person is refused on the key the agent holds; oxid query lists every run with who started it](demo.gif)
 
-The GIF is a shorter version of steps 1, 2 and 4, recorded from real runs of oxid 0.9.0-rc.2 by
+The GIF follows steps 1, 2 and 4 with an AI agent, a person and a CI job instead of two agents,
+recorded from real runs of oxid 0.9.0 by
 [`gif/demo.tape`](gif) (`vhs examples/agents/gif/demo.tape` from the repository root, with vhs and
 tmux installed, after one run of `demo.sh` has cached the providers). Its panes show only the
 progress and result lines, without ids, timings and the lock holder's pid and host id.

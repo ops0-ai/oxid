@@ -1,9 +1,9 @@
-# Shell for each pane of demo.gif. PANE is agent-a, agent-b or audit.
+# Shell for each pane of demo.gif. PANE is agent-a, human or audit.
 unsetopt monitor
 setopt interactivecomments
 case $PANE in
   agent-a) PROMPT='%B%F{cyan}agent-a%f%b $ '; export OXID_AGENT_ID=agent-a ;;
-  agent-b) PROMPT='%B%F{magenta}agent-b%f%b $ '; export OXID_AGENT_ID=agent-b ;;
+  human) PROMPT='%B%F{magenta}sam%f%b $ ' ;;
   *) PROMPT='%B%F{green}$%f%b ' ;;
 esac
 # Show only the lines that tell the story; the full output is unchanged otherwise.
