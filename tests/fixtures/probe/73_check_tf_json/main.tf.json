@@ -1,2 +1,2 @@
 {"resource": {"terraform_data": {"a": {"input": "x", "lifecycle": {"ignore_changes": ["input"]}}}},
- "check": {"c": {"assert": {"condition": "${terraform_data.a.input == \"x\"}", "error_message": "no"}}}}
+ "check": {"c": {"assert": {"condition": "${terraform_data.a.input == \"y\"}", "error_message": "no"}}}}

@@ -11,3 +11,4 @@ exit 2
 
 Plan: 1 to add, 0 to change, 0 to destroy.
 --- diagnostics
+Warning: Check block assertion failed

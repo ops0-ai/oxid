@@ -10,8 +10,9 @@
 //!   must refuse (`init` or `plan`), and every other line must appear in what oxid prints.
 //! - `plan.args`: extra `plan` arguments, given to both tools.
 //!
-//! The providers (null, random, local and the built-in `terraform_data`) are downloaded from the
-//! registries on each `init`, so these tests need registry access (section 10.2).
+//! The providers (random 3.9.1, local 2.9.1, pinned, and the built-in `terraform_data`) are
+//! downloaded from the registries, so these tests need registry access (section 10.2). A case
+//! using another provider must add it to the warm-up in `recorded_expectations_match_tofu`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -64,12 +65,14 @@ fn run(program: &str, dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Outpu
         .env("TF_IN_AUTOMATION", "1")
         .env("CHECKPOINT_DISABLE", "1")
         .stdin(Stdio::null());
-    for (name, _) in std::env::vars() {
-        let tool_var = name.starts_with("TF_") || name.starts_with("OXID_");
-        if tool_var && name != "TF_PLUGIN_CACHE_DIR" {
-            cmd.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("TF_") || name.starts_with("OXID_") {
+            cmd.env_remove(&*name);
         }
     }
+    // Not the developer's ~/.tofurc (mirrors, caches, credentials).
+    cmd.env("TF_CLI_CONFIG_FILE", "/dev/null");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -132,7 +135,6 @@ fn normalize(status: &str, output: &str) -> String {
         .map(|l| l.to_string())
         .collect();
     diagnostics.sort();
-    diagnostics.dedup();
     out.extend(diagnostics);
     out.join("\n") + "\n"
 }
@@ -173,8 +175,9 @@ fn refusal(case: &str) -> Option<String> {
 }
 
 /// Whether oxid's normalized result matches tofu's: the same status and plan, and one oxid
-/// diagnostic per tofu diagnostic that starts with tofu's summary (oxid puts the detail on the
-/// summary line: "Error: Invalid value for variable `n`: n must be >= min (5)").
+/// diagnostic per tofu diagnostic, of the same severity and holding tofu's summary (oxid puts
+/// the address before it and the detail after it on one line: "Error: terraform_data.a:
+/// Resource postcondition failed: bad").
 fn matches(oxid: &str, tofu: &str) -> bool {
     let split = |s: &'static str, t: &str| -> (String, Vec<String>) {
         let (head, diags) = t.split_once(s).unwrap_or((t, ""));
@@ -186,9 +189,15 @@ fn matches(oxid: &str, tofu: &str) -> bool {
         return false;
     }
     tofu_diags.iter().all(|summary| {
-        let found = oxid_diags
-            .iter()
-            .position(|d| d.starts_with(summary.as_str()));
+        let found =
+            oxid_diags
+                .iter()
+                .position(|d| match (summary.split_once(": "), d.split_once(": ")) {
+                    (Some((severity, text)), Some((s, rest))) => {
+                        s == severity && rest.contains(text)
+                    }
+                    _ => false,
+                });
         found.map(|i| oxid_diags.swap_remove(i)).is_some()
     })
 }
@@ -251,6 +260,9 @@ probes! {
     probe_01b_ephemeral_resource_count_zero => "01b_ephemeral_resource_count_zero";
     #[ignore = "0.10: needs A and B"]
     probe_02_ephemeral_variable => "02_ephemeral_variable";
+    // Section 4.1's sink check: an ephemeral value in a resource argument.
+    #[ignore = "0.10: needs A, B and C1"]
+    probe_02b_ephemeral_variable_in_resource => "02b_ephemeral_variable_in_resource";
     #[ignore = "0.10: needs A, B, C2 and D"]
     probe_03_check_assert => "03_check_assert";
     #[ignore = "0.10: needs A, B, C2 and D"]
@@ -280,6 +292,7 @@ probes! {
     probe_15_templatestring => "15_templatestring";
     // L-18 is later: base64gzip stays refused.
     probe_15b_base64gzip => "15b_base64gzip";
+    // A failing postcondition on `self`, refused at plan by both.
     probe_16_self_postcondition => "16_self_postcondition";
     #[ignore = "0.10: needs B and C1"]
     probe_17_terraform_applying => "17_terraform_applying";
@@ -293,7 +306,7 @@ probes! {
     probe_31_ephemeral_output => "31_ephemeral_output";
     #[ignore = "0.10: needs A, B, C2 and D"]
     probe_37_import_into_module => "37_import_into_module";
-    #[ignore = "0.10: needs A and B"]
+    #[ignore = "0.10: needs A, B and E1"]
     probe_49_deprecated_output => "49_deprecated_output";
     #[ignore = "0.10: needs D"]
     probe_54_sensitive_paths => "54_sensitive_paths";
@@ -301,18 +314,24 @@ probes! {
     probe_71_enabled_reference => "71_enabled_reference";
     #[ignore = "0.10: needs A, B and E1"]
     probe_72_deprecated_variable_set => "72_deprecated_variable_set";
+    // A failing assertion in .tf.json: tofu's warning.
     #[ignore = "0.10: needs A, B and C2"]
     probe_73_check_tf_json => "73_check_tf_json";
 }
 
 #[test]
-fn diagnostics_match_by_summary_prefix() {
-    let tofu = "exit 1\n--- plan\n--- diagnostics\nError: A\nWarning: B\n";
-    let oxid = "exit 1\n--- plan\n--- diagnostics\nError: A `x`: detail\nWarning: B\n";
+fn diagnostics_match_by_severity_and_summary() {
+    let tofu = "exit 1\n--- plan\n--- diagnostics\nError: Alpha\nWarning: Beta\n";
+    let oxid = "exit 1\n--- plan\n--- diagnostics\nError: a.b: Alpha: detail\nWarning: Beta\n";
     assert!(matches(oxid, tofu));
-    assert!(!matches(tofu, oxid), "tofu's summary must be the prefix");
+    assert!(
+        !matches(tofu, oxid),
+        "tofu's summary must be held by oxid's line"
+    );
+    let swapped = "exit 1\n--- plan\n--- diagnostics\nError: Beta\nWarning: Alpha\n";
+    assert!(!matches(swapped, tofu), "the severity must match");
     assert!(!matches(
-        "exit 1\n--- plan\n--- diagnostics\nError: A\n",
+        "exit 1\n--- plan\n--- diagnostics\nError: Alpha\n",
         tofu
     ));
     assert!(!matches(&oxid.replace("exit 1", "exit 0"), tofu));
@@ -363,23 +382,33 @@ fn recorded_expectations_match_tofu() {
     // -plugin-dir and asks no registry (its lookups sometimes stall for minutes).
     let cache = tempfile::tempdir().unwrap();
     let warm = tempfile::tempdir().unwrap();
-    let providers = "terraform {\n  required_providers {\n    random = { source = \"hashicorp/random\" }\n    local  = { source = \"hashicorp/local\" }\n  }\n}\n";
+    let providers = "terraform {\n  required_providers {\n    random = { source = \"hashicorp/random\", version = \"= 3.9.1\" }\n    local  = { source = \"hashicorp/local\", version = \"= 2.9.1\" }\n  }\n}\n";
     std::fs::write(warm.path().join("main.tf"), providers).unwrap();
     let env = [("TF_PLUGIN_CACHE_DIR", cache.path())];
-    let init = run(
-        "tofu",
-        warm.path(),
-        &["init", "-input=false", "-no-color"],
-        &env,
-    );
-    assert!(init.status.success(), "tofu init:\n{}", text(&init));
+    // Retried: a download reset by the network is not what this test checks.
+    let init = || {
+        run(
+            "tofu",
+            warm.path(),
+            &["init", "-input=false", "-no-color"],
+            &env,
+        )
+    };
+    let installed = (0..3).any(|_| init().status.success());
+    assert!(installed, "tofu init failed 3 times (registry access?)");
     let plugin_dir = format!("-plugin-dir={}", cache.path().display());
     let mut differ = Vec::new();
-    for case in CASES.iter().filter(|c| refusal(c).is_none()) {
+    for case in CASES {
         let started = std::time::Instant::now();
         let (got, raw) = plan_with("tofu", case, &[&plugin_dir]);
         eprintln!("{case}: {:.1?}", started.elapsed());
-        if record {
+        if refusal(case).is_some() {
+            // What oxid refuses by design, tofu plans.
+            let planned = got.starts_with("exit 0\n") || got.starts_with("exit 2\n");
+            if !planned {
+                differ.push(format!("{case}: tofu does not plan it:\n{raw}"));
+            }
+        } else if record {
             let path = fixtures().join(case).join("expected.txt");
             std::fs::write(path, format!("{RECORDED}{got}")).unwrap();
         } else if got != expected(case) {

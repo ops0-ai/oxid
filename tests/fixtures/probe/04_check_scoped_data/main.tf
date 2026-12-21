@@ -1,3 +1,8 @@
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "= 2.9.1" }
+  }
+}
 check "c" {
   data "local_file" "f" { filename = "${path.module}/nope.txt" }
   assert {

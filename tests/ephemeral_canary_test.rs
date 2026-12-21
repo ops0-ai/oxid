@@ -224,11 +224,19 @@ fn refs<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
     env.iter().map(|(k, v)| (*k, v.as_str())).collect()
 }
 
-/// No canary byte in `bytes`, which `name` describes.
+/// No canary in `bytes`, which `name` describes: as text, hex (PostgreSQL's `bytea` text) or
+/// base64 (the errored file's private data).
 #[track_caller]
 fn clean(name: &str, bytes: &[u8]) {
-    let found = bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes());
-    assert!(!found, "a canary is in {name}");
+    use base64::Engine;
+    let mut needles = vec![CANARY.to_string(), hex::encode(CANARY)];
+    for canary in [EPHEMERAL, GATED, SENSITIVE] {
+        needles.push(base64::engine::general_purpose::STANDARD.encode(canary));
+    }
+    for needle in needles {
+        let found = bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
+        assert!(!found, "a canary ({needle}) is in {name}");
+    }
 }
 
 /// The `errored-<run_id>.json` files in the working directory.
@@ -270,14 +278,15 @@ locals {
 }
 resource "terraform_data" "a" {
   provisioner "local-exec" {
-    command     = "test -n \"$TOKEN\" && test -n \"$GATED\" && test -n \"$PASSWORD\""
+    command     = "test -n \"$TOKEN\" && test \"$GATED\" != planning && test -n \"$PASSWORD\""
     environment = local.env
   }
 }
 resource "terraform_data" "f" {
   count = var.fail ? 1 : 0
   provisioner "local-exec" {
-    command     = "test -n \"$TOKEN\" && exit 3"
+    # Its output must be suppressed (section 4.2): it prints every canary.
+    command     = "echo \"$TOKEN $GATED $PASSWORD\" >&2; exit 3"
     environment = local.env
   }
 }
@@ -294,8 +303,9 @@ output "planned" {
 "#;
 
 /// Plan, `plan -out`, `show --json`, the saved plan's apply, a refresh-only apply, a failing
-/// provisioner, a failed state write and (on PostgreSQL, whose state is not in the working
-/// directory) one whose errored file cannot be written either: no canary in the state, the plan
+/// provisioner, a failed state write and (on PostgreSQL only, whose state is not in the working
+/// directory as SQLite's is) one whose errored file cannot be written either: no canary in the
+/// state, the plan
 /// file, the errored file, the stderr fallback, `--log-file`, `TF_LOG_PATH`, OTEL, the output
 /// or `runs.error_message`.
 fn canaries(db: &Db) {
@@ -402,7 +412,9 @@ both!(
 /// No offline provider has a write-only attribute (null, random, local 2.9.1 and time checked
 /// with `tofu providers schema -json`), so no ephemeral value can reach a configuration sent to
 /// a provider. The echoed value is the sensitive canary instead, which the run notes with its
-/// secrets as it notes ephemeral ones; the apply fails, so the object is never stored.
+/// secrets as it notes ephemeral ones; the apply fails, so the object is never stored. So this
+/// checks the masking path of echoed provider errors, not that ephemeral values are noted
+/// (`canaries` covers that through the `local-exec` output).
 const ECHO_CONFIG: &str = r#"
 resource "null_resource" "e" {
   triggers = {

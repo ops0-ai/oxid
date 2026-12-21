@@ -1,3 +1,8 @@
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "= 3.9.1" }
+  }
+}
 variable "make" { default = false }
 ephemeral "random_password" "p" {
   count  = var.make ? 1 : 0

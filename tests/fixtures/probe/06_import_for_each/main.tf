@@ -1,3 +1,8 @@
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "= 3.9.1" }
+  }
+}
 locals { ids = { a = "p-9hUg", b = "AAAAAA" } }
 import {
   for_each = local.ids
