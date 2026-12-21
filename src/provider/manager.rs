@@ -383,13 +383,15 @@ impl ProviderManager {
                 })
                 .await
                 .context("provider cache lookup panicked")??;
+                // The record must be of this very package: in a shared cache it outlives
+                // whatever the directory it names holds.
                 anyhow::Ok(found.filter(|p| {
                     !needs_pin
-                        || super::cache::marker_has(
-                            &p.meta,
-                            crate::provider::registry::PINNED_KEY_MARKER,
-                        )
-                        || super::install::installed_locally(&p.meta)
+                        || (super::cache::marker_has(&p.meta, &p.h1)
+                            && (super::cache::marker_has(
+                                &p.meta,
+                                crate::provider::registry::PINNED_KEY_MARKER,
+                            ) || super::install::installed_locally(&p.meta)))
                 }))
             }
         };
@@ -517,6 +519,17 @@ impl ProviderManager {
                 .with_context(|| format!("Provider {address}"))?
             };
 
+            // Readonly: a version other than the locked one is refused before it is installed.
+            if self.readonly {
+                let lock = super::lockfile::LockFile::load(lock_file)?;
+                if lock
+                    .providers
+                    .get(&address)
+                    .is_some_and(|l| l.version != version)
+                {
+                    return Err(super::lockfile::readonly_changed());
+                }
+            }
             if let Some(cached) = lookup(Some(version.clone())).await? {
                 debug!("Provider {}@{} found in cache", key, version);
                 cached

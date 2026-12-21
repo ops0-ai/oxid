@@ -128,11 +128,19 @@ const HTTP_LOW_SPEED_TIME: Duration = Duration::from_secs(60);
 const HTTP_LOW_SPEED_BYTES_PER_SEC: f64 = 100.0;
 
 /// The body of `resp`; fails when the transfer stalls (see [`HTTP_LOW_SPEED_TIME`]).
-async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>> {
+    read_body_capped(resp, usize::MAX).await
+}
+
+/// [`read_body`], failing once the body passes `cap` bytes.
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
     let length = resp.content_length();
     let mut body = Vec::new();
     let (mut since, mut got) = (std::time::Instant::now(), 0);
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
+        if body.len().saturating_add(chunk.len()) > cap {
+            bail!("the response is larger than {} MiB", cap >> 20);
+        }
         got += chunk.len();
         body.extend_from_slice(&chunk);
         let secs = since.elapsed().as_secs_f64();
@@ -279,14 +287,11 @@ impl RegistryClient {
             .error_for_status()
             .map_err(|e| e.without_url())
             .with_context(|| format!("The provider mirror at {shown} failed"))?;
-        let body = read_body(resp)
-            .await
-            .with_context(|| format!("Failed to read {shown}"))?;
         // An index or version document is small.
-        if body.len() > 16 << 20 {
-            bail!("{shown} is larger than 16 MiB");
-        }
-        Ok(Some(body))
+        read_body_capped(resp, 16 << 20)
+            .await
+            .map(Some)
+            .with_context(|| format!("Failed to read {shown}"))
     }
 
     /// Allow versions other than the locked ones (`oxid init -upgrade`).

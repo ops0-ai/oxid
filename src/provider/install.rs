@@ -878,13 +878,15 @@ pub fn install_mirrored(
     target: &Target,
     lock: &LockUse,
 ) -> Result<VerifiedProvider> {
-    let staging = super::cache::staging(target)?;
-    let own = unpack_zip(bytes, staging.path())?;
+    // Checked before a byte of it is unpacked.
+    let own = [format!("zh:{}", sha256_hex(bytes)), h1_hash(bytes)?];
     if !listed.is_empty() && !own.iter().any(|h| listed.contains(h)) {
         bail!(
             "the archive the mirror served for {address} {version} doesn't match any of the checksums the mirror lists for it"
         );
     }
+    let staging = super::cache::staging(target)?;
+    extract_provider_archive(bytes, staging.path())?;
     finish(staging, &own, listed, address, version, target, lock)
 }
 
