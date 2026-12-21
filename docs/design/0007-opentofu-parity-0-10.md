@@ -1400,8 +1400,9 @@ track owns, so that the tracks own disjoint files:
 
 Behaviour identical to main except hidden flags that do nothing yet. Gates: fmt, clippy, the full
 suite. As built: rather than being ignored, `-replace`, `-refresh-only` and `-exclude` are
-refused before the command starts, in the words used when they were unknown flags
-(`PlanOptions::refuse_unbuilt` in `engine.rs`, which C2 relaxes mode by mode; `main.rs` refuses
+refused right after argument parsing, before telemetry or state, in the words used when they
+were unknown flags (`main` calls `PlanOptions::refuse_unbuilt` in `engine.rs`, which `plan`
+also calls and C2 relaxes mode by mode; `main.rs` refuses
 them separately for a saved plan and for `cmd_destroy`, which E1 relaxes), and `-target-file`
 and `-exclude-file` by `read_address_files` in `main.rs` (E1), so no flag is silently ignored.
 

@@ -292,6 +292,9 @@ pub fn assert_no_ephemeral_bytes(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// An open journal row: (id, action, old object of a `replace-destroy`).
+type OpenOp = (String, String, Option<serde_json::Value>);
+
 /// Saves a run's provider operations (see the module docs). Cheap to clone.
 #[derive(Clone)]
 pub struct StateWriter {
@@ -299,8 +302,9 @@ pub struct StateWriter {
     ws_id: String,
     run_id: Option<String>,
     failure: Arc<Mutex<StateFailure>>,
-    /// This run's open journal row per address: (id, action).
-    ops: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// This run's open journal row per address: (id, action, and a `replace-destroy`'s old
+    /// object, for the errored file if a later keep-open write fails).
+    ops: Arc<Mutex<HashMap<String, OpenOp>>>,
     /// To the writer task ([`save_queued`]).
     queue: tokio::sync::mpsc::UnboundedSender<(Queued, Reply)>,
 }
@@ -350,7 +354,7 @@ impl StateWriter {
         f.unsaved.extend(unsaved);
     }
 
-    fn ops(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, String)>> {
+    fn ops(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenOp>> {
         self.ops.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -437,7 +441,7 @@ impl StateWriter {
             history_action,
             history_attributes,
             clears: match open {
-                Some((ref id, _)) => JournalClear::Op(id),
+                Some((ref id, ..)) => JournalClear::Op(id),
                 None => JournalClear::Nothing,
             },
             journal: next.as_ref(),
@@ -451,14 +455,17 @@ impl StateWriter {
             },
             history_action: history_action.to_string(),
             history_attributes: history_attributes.map(str::to_string),
-            clears: open.as_ref().map(|(id, _)| id.clone()),
+            clears: open.as_ref().map(|(id, ..)| id.clone()),
             journal: next.clone(),
         };
         match self.save(queued).await {
             Ok(v) => {
                 let mut ops = self.ops();
                 match next {
-                    Some(op) => ops.insert(address.to_string(), (op.id, op.action)),
+                    Some(op) => {
+                        let old = then_destroy.cloned();
+                        ops.insert(address.to_string(), (op.id, op.action, old))
+                    }
                     None if keep_open => None,
                     None => ops.remove(address),
                 };
@@ -466,7 +473,12 @@ impl StateWriter {
             }
             Err(e) => {
                 let mut unsaved = UnsavedObject::new(&change, &e);
-                unsaved.old_object = then_destroy.cloned();
+                // A keep-open write's old object is still to be destroyed: kept for recover,
+                // which journals it again.
+                unsaved.old_object = match keep_open {
+                    true => self.ops().get(address).and_then(|(.., old)| old.clone()),
+                    false => then_destroy.cloned(),
+                };
                 self.failed(&e, Some(unsaved));
                 Err(e.context(format!(
                     "{address}: saving the new state failed; no new operations start"
@@ -515,7 +527,7 @@ impl StateWriter {
 
     /// The provider answered and nothing is left to record: end this run's journal row.
     pub async fn forget(&self, address: &str) {
-        let Some((id, _)) = self.ops().remove(address) else {
+        let Some((id, ..)) = self.ops().remove(address) else {
             return;
         };
         if let Err(e) = self.backend.remove_pending_op(&id).await {
@@ -535,7 +547,7 @@ impl StateWriter {
         object: Option<&serde_json::Value>,
         op: impl std::future::Future<Output = Result<ApplyResult>>,
     ) -> Result<ApplyResult> {
-        let journaled = self.ops().get(address).is_some_and(|(_, a)| a == action);
+        let journaled = self.ops().get(address).is_some_and(|(_, a, _)| a == action);
         if !journaled {
             let pending = self.pending_op(address, action, object);
             if let Err(e) = self.save(Queued::Journal(pending.clone())).await {
@@ -550,7 +562,7 @@ impl StateWriter {
                 )));
             }
             self.ops()
-                .insert(address.to_string(), (pending.id, pending.action));
+                .insert(address.to_string(), (pending.id, pending.action, None));
         }
         let result = op.await;
         #[cfg(all(debug_assertions, unix))]

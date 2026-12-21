@@ -551,9 +551,9 @@ impl ResourceEngine {
     }
 
     /// Plan all resources in the workspace, as `opts` says.
-    /// When `refresh` is true, reads each resource from the cloud provider (detects drift, slower).
-    /// When `refresh` is false, uses cached state from the database (fast).
-    /// When `targets` is non-empty, only plan those resources and their transitive dependencies.
+    /// With `opts.refresh`, reads each resource from the cloud provider (detects drift, slower);
+    /// without, uses cached state from the database (fast).
+    /// With `opts.targets`, only plans those resources and their transitive dependencies.
     ///
     /// Nodes are planned through the DAG walker (`parallelism` at a time); a node starts once
     /// its dependencies' planned states are in the shared map. Changes are returned in

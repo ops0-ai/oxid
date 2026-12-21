@@ -841,6 +841,33 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|e| usage_error(e));
     let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
         .unwrap_or_else(|e| usage_error(e));
+    // The plan modes not built yet are refused here, where unknown flags were.
+    let mode = match &cli.command {
+        Commands::Plan {
+            target,
+            refresh,
+            destroy,
+            mode,
+            ..
+        } => Some(mode.options(target, *refresh, *destroy)),
+        Commands::Apply {
+            target,
+            refresh,
+            mode,
+            ..
+        } => Some(mode.options(target, *refresh, false)),
+        Commands::Destroy {
+            target,
+            refresh,
+            mode,
+            ..
+        } => Some(mode.options(target, *refresh, true)),
+        _ => None,
+    };
+    if let Some(Err(e)) = mode {
+        eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
+        telemetry::exit(1);
+    }
     if let Some(dir) = &cli.chdir {
         if let Err(e) = std::env::set_current_dir(dir) {
             eprintln!("Error handling -chdir option: chdir {}: {e}", dir.display());
@@ -2094,8 +2121,8 @@ async fn cmd_plan(
     if json {
         output::formatter::print_plan_json(&plan);
     } else if output::json_ui::enabled() {
-        output::json_ui::plan(&plan, false);
         output::json_ui::refresh_only_drift(&plan);
+        output::json_ui::plan(&plan, false);
         output::json_ui::check_results(&plan.checks);
     } else {
         output::formatter::print_resource_plan(&plan, targets);
@@ -2584,8 +2611,8 @@ async fn cmd_apply(
     let show_plan = || {
         match output::json_ui::enabled() {
             true => {
-                output::json_ui::plan(&plan, plan_file.is_some());
                 output::json_ui::refresh_only_drift(&plan);
+                output::json_ui::plan(&plan, plan_file.is_some());
                 output::json_ui::check_results(&plan.checks);
             }
             false => output::formatter::print_resource_plan(&plan, &[]),
@@ -2746,11 +2773,18 @@ async fn cmd_apply(
                     Some(r) => {
                         // A read held by another run is not a stale plan: no advice to plan again.
                         let e = match r.code {
-                            "lock_held" => state::error::Refused::error(r.code, r.message.clone()),
-                            _ => state::error::Refused::error(
-                                r.code,
-                                format!("{} {replan}", r.message),
-                            ),
+                            "lock_held" => state::error::Refused {
+                                code: r.code,
+                                message: r.message.clone(),
+                                details: r.details.clone(),
+                            }
+                            .into(),
+                            _ => state::error::Refused {
+                                code: r.code,
+                                message: format!("{} {replan}", r.message),
+                                details: r.details.clone(),
+                            }
+                            .into(),
                         };
                         let message = Some(format!("{e:#}"));
                         (state::models::run_status::REFUSED, r.code, message, e)
