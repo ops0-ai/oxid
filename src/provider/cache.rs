@@ -108,7 +108,16 @@ pub fn put_package(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755))?;
     }
-    if std::fs::rename(staging.path(), dir).is_err() {
+    if let Err(e) = std::fs::rename(staging.path(), dir) {
+        // Not a lost race: nothing is there.
+        if !dir.exists() {
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed to install into the shared cache at {}",
+                    dir.display()
+                )
+            });
+        }
         let theirs = package_h1(dir).with_context(|| {
             format!(
                 "Failed to install into the shared cache at {}",

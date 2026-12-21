@@ -460,9 +460,14 @@ fn test_registry_without_provider_service() {
 /// A network mirror at `/m/` serving `example.com/acme/null` 1.0.0 and 1.1.0, listing
 /// `hashes` for 1.1.0's archive (its real `h1:` when `None`).
 fn mirror(hashes: Option<Vec<String>>) -> (Server, Vec<u8>) {
+    mirror_of("example.com", hashes)
+}
+
+/// [`mirror`] for the provider host `host`.
+fn mirror_of(host: &str, hashes: Option<Vec<String>>) -> (Server, Vec<u8>) {
     let m = Server::start();
     m.route(
-        "/m/example.com/acme/null/index.json",
+        &format!("/m/{host}/acme/null/index.json"),
         br#"{"versions":{"1.0.0":{},"1.1.0":{}}}"#,
     );
     let zip = package("null", "1.1.0");
@@ -472,7 +477,7 @@ fn mirror(hashes: Option<Vec<String>>) -> (Server, Vec<u8>) {
         "plan9_amd64": {"url": "https://elsewhere.example/x.zip"},
     }});
     m.route(
-        "/m/example.com/acme/null/1.1.0.json",
+        &format!("/m/{host}/acme/null/1.1.0.json"),
         doc.to_string().as_bytes(),
     );
     m.route("/dl/null-1.1.0.zip", &zip);
@@ -558,6 +563,30 @@ fn test_network_mirror_include_exclude() {
     assert_eq!(p.lock().providers["example.com/acme/null"].version, "1.1.0");
 }
 
+/// A provider host with a port is a path in the mirror, not a URL scheme; a version the
+/// mirror has for other platforms only is not available here.
+#[test]
+fn test_network_mirror_host_with_port_and_other_platforms() {
+    let (m, _) = mirror_of("example.com:8443", None);
+    let p = Project::new(&requires("example.com:8443/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    p.init_ok();
+    assert_eq!(
+        p.lock().providers["example.com:8443/acme/null"].version,
+        "1.1.0"
+    );
+
+    // 1.0.0 is in the index, but its version document has no archive for this platform.
+    m.route(
+        "/m/example.com:8443/acme/null/1.0.0.json",
+        br#"{"archives":{"plan9_amd64":{"url":"x.zip"}}}"#,
+    );
+    let p = Project::new(&requires("example.com:8443/acme/null", "1.0.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    let out = p.init_err();
+    assert!(out.contains("is not available for"), "{out}");
+}
+
 /// A mirror URL that is not https is refused (outside the debug-only test fault).
 #[test]
 fn test_network_mirror_must_be_https() {
@@ -624,6 +653,22 @@ fn test_shared_cache_between_working_directories() {
     .unwrap();
     let out = b.init_err();
     assert!(out.contains("holds another package"), "{out}");
+}
+
+/// Packages installed in the working directory's own cache before a shared cache was set
+/// are still used.
+#[test]
+fn test_shared_cache_keeps_the_working_directory_cache() {
+    let (m, _) = mirror(None);
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    p.init_ok();
+    let cache = tempfile::tempdir().unwrap();
+    let p = p.env("TF_PLUGIN_CACHE_DIR", cache.path().to_str().unwrap());
+    let out = p.init_ok();
+    assert!(out.contains("Using cached provider"), "{out}");
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 1);
+    assert!(files(cache.path()).is_empty());
 }
 
 /// Two `oxid init` at once on one empty cache: both succeed, one package, no leftovers.

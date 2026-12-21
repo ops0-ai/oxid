@@ -189,6 +189,19 @@ impl RegistryClient {
             http: reqwest::Client::builder()
                 .connect_timeout(HTTP_CONNECT_TIMEOUT)
                 .read_timeout(HTTP_READ_TIMEOUT)
+                // An https request is never redirected to plain http: the registry's answers
+                // carry the signing keys of non-HashiCorp providers.
+                .redirect(reqwest::redirect::Policy::custom(|a| {
+                    let downgrade = a.url().scheme() != "https"
+                        && a.previous().iter().any(|u| u.scheme() == "https");
+                    if a.previous().len() >= 10 {
+                        a.error("too many redirects")
+                    } else if downgrade {
+                        a.error("redirect from https to a URL that is not https")
+                    } else {
+                        a.follow()
+                    }
+                }))
                 .build()
                 .expect("an HTTP client with timeouts only builds"),
             host: base_url
@@ -266,10 +279,14 @@ impl RegistryClient {
             .error_for_status()
             .map_err(|e| e.without_url())
             .with_context(|| format!("The provider mirror at {shown} failed"))?;
-        read_body(resp)
+        let body = read_body(resp)
             .await
-            .map(Some)
-            .with_context(|| format!("Failed to read {shown}"))
+            .with_context(|| format!("Failed to read {shown}"))?;
+        // An index or version document is small.
+        if body.len() > 16 << 20 {
+            bail!("{shown} is larger than 16 MiB");
+        }
+        Ok(Some(body))
     }
 
     /// Allow versions other than the locked ones (`oxid init -upgrade`).

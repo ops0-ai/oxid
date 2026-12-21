@@ -340,6 +340,11 @@ impl ProviderManager {
             }
             _ => (&self.registry, &store),
         };
+        // With a shared cache, packages installed before it was set (or by an init without
+        // it) are still found in the working directory's own cache.
+        let own = cache
+            .is_shared()
+            .then(|| self.cache.for_host(registry.host()));
 
         let install = Arc::clone(
             lock(&self.installs)
@@ -359,13 +364,22 @@ impl ProviderManager {
             && std::env::var(crate::provider::registry::SKIP_SIGNATURE_ENV).as_deref() != Ok("1");
         // Hashing a cached package reads the whole binary: keep it off the async workers.
         let lookup = |version: Option<String>| {
-            let cache = cache.clone();
+            let caches: Vec<ProviderCache> =
+                std::iter::once(cache.clone()).chain(own.clone()).collect();
             let (namespace, provider_type) = (namespace.clone(), provider_type.clone());
             let constraint = version_constraint.to_string();
             async move {
-                let found = tokio::task::spawn_blocking(move || match version {
-                    Some(v) => cache.find_exact(&namespace, &provider_type, &v),
-                    None => cache.find(&namespace, &provider_type, &constraint),
+                let found = tokio::task::spawn_blocking(move || {
+                    for cache in caches {
+                        let found = match &version {
+                            Some(v) => cache.find_exact(&namespace, &provider_type, v)?,
+                            None => cache.find(&namespace, &provider_type, &constraint)?,
+                        };
+                        if found.is_some() {
+                            return Ok(found);
+                        }
+                    }
+                    anyhow::Ok(None)
                 })
                 .await
                 .context("provider cache lookup panicked")??;
@@ -508,10 +522,11 @@ impl ProviderManager {
                 cached
             } else {
                 // The first source with a package for this platform, in order.
-                enum Pick<'a> {
+                enum Pick {
                     Registry,
                     Local(super::install::Package),
-                    Network(&'a reqwest::Url),
+                    /// The archive's URL and the hashes the mirror lists for it.
+                    Network(reqwest::Url, Vec<String>),
                 }
                 let platform = super::install::current_platform();
                 let mut chosen = None;
@@ -534,9 +549,15 @@ impl ProviderManager {
                                 break;
                             }
                         }
+                        // As a local mirror: only with an archive for this platform.
                         Source::Network(url, versions) if versions.contains(&version) => {
-                            chosen = Some(Pick::Network(url));
-                            break;
+                            let archive =
+                                super::install::mirror_archive(registry, url, &address, &version)
+                                    .await?;
+                            if let Some((archive, listed)) = archive {
+                                chosen = Some(Pick::Network(archive, listed));
+                                break;
+                            }
                         }
                         _ => {}
                     }
@@ -569,17 +590,13 @@ impl ProviderManager {
                         .context("provider install panicked")?
                         .with_context(|| format!("Error while installing {key} v{}", version))?
                     }
-                    Some(Pick::Network(url)) => {
+                    Some(Pick::Network(archive, listed)) => {
                         info!(
                             event = "provider.install.mirror",
                             provider = %key,
                             version = %version,
                             "Installing provider from a network mirror"
                         );
-                        let (archive, listed) =
-                            super::install::mirror_archive(registry, url, &address, &version)
-                                .await?
-                                .ok_or_else(not_available)?;
                         let bytes = registry.fetch(archive.as_str(), "provider archive").await?;
                         let (lock_file, upgrade, readonly) =
                             (lock_file.to_path_buf(), self.upgrade, self.readonly);

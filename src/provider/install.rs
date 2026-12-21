@@ -980,7 +980,8 @@ pub async fn mirror_versions(
     struct Index {
         versions: BTreeMap<String, serde_json::Value>,
     }
-    let url = base.join(&format!("{address}/index.json"))?;
+    // `./`: a host with a port (`h:8443/…`) would read as a URL scheme.
+    let url = base.join(&format!("./{address}/index.json"))?;
     let Some(body) = registry.get_mirror_doc(&url).await? else {
         return Ok(Vec::new());
     };
@@ -1014,7 +1015,7 @@ pub async fn mirror_archive(
     struct Version {
         archives: BTreeMap<String, Archive>,
     }
-    let url = base.join(&format!("{address}/{version}.json"))?;
+    let url = base.join(&format!("./{address}/{version}.json"))?;
     let invalid = || {
         format!(
             "the provider mirror at {base} answered an invalid document for {address} {version}"
@@ -1035,7 +1036,11 @@ pub async fn mirror_archive(
             "the provider mirror at {base} offers {address} {version} at a URL that is not https"
         );
     }
-    Ok(Some((archive_url, archive.hashes)))
+    // Only hashes of the schemes oxid and OpenTofu lock with go into the lock file.
+    let hashes = (archive.hashes.into_iter())
+        .filter(|h| h.starts_with("h1:") || h.starts_with("zh:"))
+        .collect();
+    Ok(Some((archive_url, hashes)))
 }
 
 /// Copy an unpacked package's files (following symlinks) into `to`. A package holds files
