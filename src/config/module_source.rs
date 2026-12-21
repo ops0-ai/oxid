@@ -488,7 +488,8 @@ fn clean_local(raw: &str) -> String {
     let clean = normalize(Path::new(&raw))
         .to_string_lossy()
         .replace('\\', "/");
-    match clean.starts_with("../") || clean == ".." {
+    // Go's path.Clean, then OpenTofu's `./` before anything not starting `../` (`..` too).
+    match clean.starts_with("../") {
         true => clean,
         false => format!("./{clean}"),
     }

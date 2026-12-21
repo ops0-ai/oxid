@@ -720,6 +720,10 @@ fn test_refused_source_forms() {
 fn test_accepted_source_forms() {
     for (source, normalized) in [
         ("./m", "./m"),
+        // As OpenTofu 1.11.5 writes them in modules.json.
+        ("../", "./.."),
+        ("../../m/", "../../m"),
+        (".\\m\\n", "./m/n"),
         (
             "hashicorp/consul/aws",
             "registry.opentofu.org/hashicorp/consul/aws",
