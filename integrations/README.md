@@ -1,0 +1,52 @@
+# Integrations
+
+Ways to run oxid from coding agents and CI with a human in charge of every change.
+Steps marked 0.9 need oxid 0.9.0-rc.1 or later; the rest work with 0.8.0.
+
+## Claude Code skill: `claude-code/oxid/`
+
+Copy the directory into a project as `.claude/skills/oxid/` (or `~/.claude/skills/oxid/`
+for all your projects). Claude Code loads it when a task involves oxid; `/oxid` loads it by
+hand. It sets no `allowed-tools`, so every oxid command still goes through your normal
+permission prompts. To record the agent without a prefix on every command, set
+`OXID_AGENT_ID` in the project's `.claude/settings.json` under `env`.
+
+It makes the agent plan to a file, show the plan, apply only that file after an explicit
+yes, set `OXID_AGENT_ID` and (0.9) `--reason` on every command, wait or report on a held
+lock instead of unlocking it, plan again after a stale-plan refusal, answer state
+questions with read-only `oxid query`, and stay away from the outputs that hold secrets.
+
+## Codex: `codex/AGENTS.md`
+
+The same rules as plain Markdown. Append it to the `AGENTS.md` at the root of the
+project (Codex reads `AGENTS.md` files from the project root down to the working
+directory).
+
+## GitHub Actions: `github-actions/`
+
+A composite action that installs a pinned oxid release, checks its SHA-256 against the
+release's `.sha256` file (and, if you give one, your own pinned hash), sets
+`OXID_AGENT_ID` and `OXID_REASON`, and runs `oxid plan -out` with the plan in the job
+summary. Examples:
+
+- `examples/oxid-plan.yml`: plan on pull requests, `contents: read` only.
+- `examples/oxid-apply.yml`: plan on push to main, then apply after a reviewer approves
+  the `production` environment. The apply job plans again and applies only if its plan
+  is the same as the reviewed one (compared by SHA-256 of `oxid show -no-color`).
+
+Things to know:
+
+- State must outlive the runner, so use PostgreSQL (`OXID_DATABASE_URL` as a secret).
+  Store the apply job's database URL and cloud write credentials as secrets of the
+  `production` environment, not of the repository: only then does the approval gate
+  protect them. The plan secret is readable by anyone who can push a branch.
+- The reviewed-plan check hashes the masked plan text, so a change to a sensitive value
+  alone between review and apply is not detected.
+- The plan text in the summary masks sensitive values, but resource names and other
+  values are visible to everyone who can see the workflow run (everyone, on a public
+  repository).
+- The saved plan file holds secrets and is never uploaded as an artifact.
+- No `pull_request_target`, and no PR comment (that would need `pull-requests: write`).
+- Variables go in `TF_VAR_*`. Put `-var`, `-var-file`, `-c` or `-w` in `TF_CLI_ARGS`
+  (every command), not `TF_CLI_ARGS_plan`: the apply must get the same values as the
+  plan, or it is refused as stale.

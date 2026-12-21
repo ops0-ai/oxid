@@ -1,0 +1,187 @@
+name: Set up oxid
+description: >-
+  Install a pinned oxid release (checksum verified), record who ran it, and
+  optionally run `oxid plan` and post the plan to the job summary.
+author: ops0-ai
+
+inputs:
+  version:
+    description: >-
+      oxid release to install, such as 0.8.0 or 0.9.0-rc.1. Required: pin it,
+      there is no "latest".
+    required: true
+  sha256:
+    description: >-
+      Optional SHA-256 of the release tarball for this runner (for example
+      oxid-linux-amd64.tar.gz). When set, the download must match it as well
+      as the .sha256 file published with the release.
+    required: false
+    default: ""
+  working-directory:
+    description: Directory that holds the configuration.
+    required: false
+    default: "."
+  plan:
+    description: >-
+      "true" runs `oxid init` and `oxid plan -out`, then writes the plan to the
+      job summary. "false" only installs.
+    required: false
+    default: "true"
+  plan-file:
+    description: >-
+      Where the saved plan goes, relative to working-directory. It holds
+      sensitive values in plain text: never upload it as an artifact.
+    required: false
+    default: "oxid.tfplan"
+  agent-id:
+    description: >-
+      Recorded as OXID_AGENT_ID on every run and lock (runs.agent_id, oxid 0.8
+      and later). Attribution only, not authentication.
+    required: false
+    default: "github-actions"
+  reason:
+    description: >-
+      Why this run is made, recorded as OXID_REASON in runs.reason. Needs oxid
+      0.9.0-rc.1 or later; older releases ignore it.
+    required: false
+    default: ""
+
+outputs:
+  exitcode:
+    description: "`oxid plan -detailed-exitcode` status: 0 no changes, 2 changes (empty when plan is false)."
+    value: ${{ steps.plan.outputs.exitcode }}
+  has-changes:
+    description: '"true" when the plan has changes.'
+    value: ${{ steps.plan.outputs.has-changes }}
+  plan-sha256:
+    description: >-
+      SHA-256 of the human-readable plan (`oxid show -no-color`). Compare it in
+      a later job to check that the plan applied is the plan reviewed.
+    value: ${{ steps.plan.outputs.plan-sha256 }}
+  plan-file:
+    description: Path of the saved plan, relative to working-directory.
+    value: ${{ steps.plan.outputs.plan-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install oxid
+      shell: bash
+      env:
+        OXID_INSTALL_VERSION: ${{ inputs.version }}
+        OXID_INSTALL_SHA256: ${{ inputs.sha256 }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        version="v${OXID_INSTALL_VERSION#v}"
+        if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+          echo "::error::version must look like 0.8.0 or 0.9.0-rc.1"
+          exit 1
+        fi
+        case "$RUNNER_OS_NAME" in
+          Linux) os=linux ;;
+          macOS) os=darwin ;;
+          *) echo "::error::oxid has no release for $RUNNER_OS_NAME"; exit 1 ;;
+        esac
+        case "$RUNNER_ARCH_NAME" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "::error::oxid has no release for $RUNNER_ARCH_NAME"; exit 1 ;;
+        esac
+        # Same asset names and checks as install.sh, without its musl detection: GitHub-hosted
+        # runners use glibc.
+        artifact="oxid-${os}-${arch}"
+        url="https://github.com/ops0-ai/oxid/releases/download/${version}/${artifact}.tar.gz"
+        dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/oxid-install.XXXXXX")"
+        curl -fsSL --retry 3 "$url" -o "${dir}/${artifact}.tar.gz"
+        curl -fsSL --retry 3 "${url}.sha256" -o "${dir}/${artifact}.tar.gz.sha256"
+        # The checksum file must cover exactly this archive (an empty file must not pass).
+        if ! grep -Eq "^[0-9a-fA-F]{64} [ *]${artifact}\.tar\.gz$" "${dir}/${artifact}.tar.gz.sha256" \
+          || [ "$(wc -l < "${dir}/${artifact}.tar.gz.sha256" | tr -d ' ')" != "1" ]; then
+          echo "::error::malformed checksum file for ${artifact}.tar.gz"
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          sum() { sha256sum "$1" | cut -d' ' -f1; }
+        else
+          sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
+        fi
+        actual="$(sum "${dir}/${artifact}.tar.gz")"
+        published="$(cut -d' ' -f1 "${dir}/${artifact}.tar.gz.sha256" | tr 'A-F' 'a-f')"
+        if [ "$actual" != "$published" ]; then
+          echo "::error::checksum verification failed for ${artifact}.tar.gz"
+          exit 1
+        fi
+        if [ -n "$OXID_INSTALL_SHA256" ] && [ "$actual" != "$(printf '%s' "$OXID_INSTALL_SHA256" | tr 'A-F' 'a-f')" ]; then
+          echo "::error::${artifact}.tar.gz does not match the sha256 input"
+          exit 1
+        fi
+        echo "Checksum verified: ${actual}"
+        mkdir -p "${dir}/bin"
+        tar xzf "${dir}/${artifact}.tar.gz" -C "${dir}/bin" oxid
+        chmod +x "${dir}/bin/oxid"
+        echo "${dir}/bin" >> "$GITHUB_PATH"
+        "${dir}/bin/oxid" --version
+
+    - name: Record who runs oxid
+      shell: bash
+      env:
+        AGENT_ID: ${{ inputs.agent-id }}
+        REASON: ${{ inputs.reason }}
+      run: |
+        set -euo pipefail
+        # One line each: a newline in an input must not add other variables.
+        agent_id="${AGENT_ID//[$'\r\n']/ }"
+        reason="${REASON//[$'\r\n']/ }"
+        echo "OXID_AGENT_ID=${agent_id}" >> "$GITHUB_ENV"
+        if [ -n "$reason" ]; then
+          echo "OXID_REASON=${reason}" >> "$GITHUB_ENV"
+        fi
+        echo "TF_INPUT=false" >> "$GITHUB_ENV"
+
+    - name: oxid plan
+      id: plan
+      if: inputs.plan == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PLAN_FILE: ${{ inputs.plan-file }}
+      run: |
+        set -uo pipefail
+        if [ -z "${OXID_DATABASE_URL:-}" ]; then
+          echo "::warning::OXID_DATABASE_URL is not set: planning against a new, empty SQLite state on this runner"
+        fi
+        oxid init -input=false -no-color || exit 1
+        oxid plan -input=false -no-color -detailed-exitcode -out="$PLAN_FILE"
+        code=$?
+        if [ "$code" != 0 ] && [ "$code" != 2 ]; then
+          echo "::error::oxid plan failed (exit $code)"
+          exit "$code"
+        fi
+        # The human-readable plan masks sensitive values; `plan --json` and `show --json` do not.
+        text="$(mktemp "${RUNNER_TEMP:-/tmp}/oxid-plan.XXXXXX")"
+        oxid show -no-color "$PLAN_FILE" > "$text" || exit 1
+        sha="$(sha256sum "$text" 2>/dev/null || shasum -a 256 "$text")"
+        {
+          echo "exitcode=$code"
+          if [ "$code" = 2 ]; then echo "has-changes=true"; else echo "has-changes=false"; fi
+          echo "plan-sha256=${sha%% *}"
+          echo "plan-file=$PLAN_FILE"
+        } >> "$GITHUB_OUTPUT"
+        {
+          echo "### oxid plan"
+          echo
+          echo "Plan SHA-256: \`${sha%% *}\`"
+          echo
+          echo '~~~~text'
+          # Job summaries are capped at 1 MiB per step.
+          head -c 900000 "$text"
+          echo
+          echo '~~~~'
+          if [ "$(wc -c < "$text")" -gt 900000 ]; then
+            echo
+            echo "Plan cut at 900 kB; the full plan is in this step's log."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        rm -f "$text"

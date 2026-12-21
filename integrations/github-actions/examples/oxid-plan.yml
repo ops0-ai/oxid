@@ -1,0 +1,46 @@
+# Plan only: runs on pull requests and posts the plan to the job summary.
+# Copy to .github/workflows/oxid-plan.yml and adjust paths, version and secrets.
+name: oxid plan
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+
+# Read the code, nothing else. No pull_request_target: fork PRs never get secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: oxid-plan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    # Fork PRs get no secrets, so they would plan against empty state: skip them.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: oxid plan
+        # Pin the action to a full commit SHA of ops0-ai/oxid.
+        uses: ops0-ai/oxid/integrations/github-actions@0000000000000000000000000000000000000000
+        with:
+          version: 0.8.0
+          working-directory: infra
+          agent-id: github-actions
+          reason: "plan for PR #${{ github.event.pull_request.number }}" # recorded from oxid 0.9.0-rc.1
+        env:
+          # State must outlive the runner: use PostgreSQL. Give plans their own database login,
+          # separate from the apply job's, so it can be revoked alone (and, from 0.9, runs.db_user
+          # tells them apart). Anyone who can push a branch to this repository can read this secret.
+          OXID_DATABASE_URL: ${{ secrets.OXID_PLAN_DATABASE_URL }}
+
+      - name: Remove the saved plan (it holds secrets)
+        if: always()
+        working-directory: infra
+        run: rm -f oxid.tfplan

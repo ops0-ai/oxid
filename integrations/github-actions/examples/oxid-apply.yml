@@ -1,0 +1,94 @@
+# Plan on push to main, then apply that plan after a reviewer approves the
+# "production" environment. Copy to .github/workflows/oxid-apply.yml.
+#
+# Set up first: Settings > Environments > production > Required reviewers,
+# limit the environment to the main branch, and store OXID_DATABASE_URL and any
+# cloud write credentials as secrets of that environment, not of the repository:
+# a repository secret can be read by any branch's workflow without review.
+name: oxid apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+
+permissions:
+  contents: read
+
+# One apply at a time, never cancelled half way.
+concurrency:
+  group: oxid-apply
+  cancel-in-progress: false
+
+env:
+  OXID_VERSION: 0.8.0
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      has-changes: ${{ steps.oxid.outputs.has-changes }}
+      plan-sha256: ${{ steps.oxid.outputs.plan-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: oxid
+        # Pin the action to a full commit SHA of ops0-ai/oxid.
+        uses: ops0-ai/oxid/integrations/github-actions@0000000000000000000000000000000000000000
+        with:
+          version: ${{ env.OXID_VERSION }}
+          working-directory: infra
+          reason: "plan for ${{ github.sha }}" # recorded from oxid 0.9.0-rc.1
+        env:
+          OXID_DATABASE_URL: ${{ secrets.OXID_PLAN_DATABASE_URL }}
+      # The saved plan holds secrets, so it is not uploaded. The apply job plans
+      # again and applies only when its plan matches the one reviewed here.
+      - name: Remove the saved plan
+        if: always()
+        working-directory: infra
+        run: rm -f oxid.tfplan
+
+  apply:
+    needs: plan
+    if: needs.plan.outputs.has-changes == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The approval gate: the job waits here for a required reviewer.
+    environment: production
+    # For cloud credentials, prefer OIDC: add `id-token: write` to this job only.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: oxid
+        uses: ops0-ai/oxid/integrations/github-actions@0000000000000000000000000000000000000000
+        with:
+          version: ${{ env.OXID_VERSION }}
+          working-directory: infra
+          reason: "apply ${{ github.sha }}, approved in run ${{ github.run_id }}" # recorded from oxid 0.9.0-rc.1
+        env:
+          OXID_DATABASE_URL: ${{ secrets.OXID_DATABASE_URL }}
+      - name: Apply the reviewed plan
+        working-directory: infra
+        env:
+          OXID_DATABASE_URL: ${{ secrets.OXID_DATABASE_URL }}
+          REVIEWED_SHA256: ${{ needs.plan.outputs.plan-sha256 }}
+          PLAN_SHA256: ${{ steps.oxid.outputs.plan-sha256 }}
+          PLAN_FILE: ${{ steps.oxid.outputs.plan-file }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_SHA256" != "$REVIEWED_SHA256" ]; then
+            echo "::error::The plan changed since it was reviewed (state or providers moved on). Re-run the workflow and review the new plan."
+            exit 1
+          fi
+          # Applies exactly the saved plan; oxid refuses it if state changed since (plan_stale).
+          oxid apply -input=false -no-color "$PLAN_FILE"
+      - name: Remove the saved plan
+        if: always()
+        working-directory: infra
+        run: rm -f oxid.tfplan
