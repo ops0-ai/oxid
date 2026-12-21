@@ -1367,6 +1367,8 @@ impl ResourceEngine {
         plan: &PlanSummary,
         // The run its history rows belong to
         run_id: Option<&str>,
+        // Called once the plan is known not to be stale, before anything is changed
+        checked: impl FnOnce(),
     ) -> Result<ApplySummary> {
         // What the plan's functions read must be what they would read now: nothing is
         // changed otherwise.
@@ -1573,6 +1575,7 @@ impl ResourceEngine {
         read.sort();
         read.dedup();
         refuse_changing_reads(&*backend, workspace_id, &read, None).await?;
+        checked();
         let read_deps = Arc::new(read_deps);
         // The approved plan: each apply-time provider plan is compared with it, and unchanged
         // resources pass on the (refreshed) values it was planned with.

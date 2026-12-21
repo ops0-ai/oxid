@@ -1075,7 +1075,7 @@ async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
         .start_run(&ws, "apply", 1, &prov("me", None))
         .await
         .unwrap();
-    b.complete_run(&done, "failed", 0, 1, Some("apply_failed"))
+    b.complete_run(&done, "failed", 0, 1, Some("apply_failed"), None)
         .await
         .unwrap();
     let latest = b.get_latest_run(&ws).await.unwrap().unwrap();
@@ -1243,7 +1243,7 @@ async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Opti
     // No UPDATE touches the provenance columns.
     b.release_holder(&ws, "prov-holder").await.unwrap();
     assert_eq!(provenance_row(b, &run).await["status"], "crashed");
-    b.complete_run(&run, "failed", 1, 1, Some("apply_failed"))
+    b.complete_run(&run, "failed", 1, 1, Some("apply_failed"), None)
         .await
         .unwrap();
     let after = provenance_row(b, &run).await;

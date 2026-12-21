@@ -1250,7 +1250,7 @@ async fn documented_rows(backend: &dyn oxid::state::backend::StateBackend, ws: &
     };
     let run = backend.start_run(ws, "apply", 1, &apply).await.unwrap();
     backend
-        .complete_run(&run, "succeeded", 1, 0, None)
+        .complete_run(&run, "succeeded", 1, 0, None, None)
         .await
         .unwrap();
     // A refused apply of the same plan, with the same identity: the documented queries leave it
