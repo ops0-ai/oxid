@@ -1033,11 +1033,12 @@ fn test_tf_log_keeps_provider_stderr_quiet_without_tf_log_provider() {
     let dev = d.join("dev");
     std::fs::create_dir_all(&dev).unwrap();
     let bin = dev.join("terraform-provider-stub");
+    // The sleep gives oxid's stderr drain time to log the lines before the start fails.
     std::fs::write(
         &bin,
         format!(
             "#!/bin/sh\necho '{{\"@level\":\"debug\",\"@message\":\"json {CANARY}\"}}' >&2\n\
-             echo 'plain {CANARY}' >&2\nsleep 1\nexit 1\n"
+             echo 'plain {CANARY}' >&2\nsleep 2\nexit 1\n"
         ),
     )
     .unwrap();
