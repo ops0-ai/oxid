@@ -44,7 +44,11 @@ pub fn load_config(path: &str) -> Result<YamlConfig> {
 fn load_from_directory(dir: &Path) -> Result<YamlConfig> {
     let yamls = find_yaml_files(dir)?;
     if yamls.is_empty() {
-        bail!("No .yaml files found in directory: {}", dir.display());
+        bail!(
+            "No configuration files in {}: create a configuration file (.tf, .tofu or \
+             .tf.json, or an oxid .yaml file) and try again",
+            dir.display()
+        );
     }
     merge_yaml_files(&yamls)
 }
