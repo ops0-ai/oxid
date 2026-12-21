@@ -397,6 +397,17 @@ fn locked_version_wins_when_it_satisfies_constraint() {
     assert!(select_version(&versions, "9.9.9", None).is_err());
     // Used to panic (empty version after "~>").
     assert!(select_version(&versions, "~>", None).is_err());
+    // A `v` prefix is go-version's; a part that is no number never matches what is left.
+    assert_eq!(select_version(&versions, "v2.0.0", None).unwrap(), "2.0.0");
+    assert_eq!(select_version(&versions, ">= v3.6", None).unwrap(), "3.7.0");
+    let tags: Vec<String> = ["0", "2.0.0"].map(String::from).to_vec();
+    for constraint in ["x2.0.0", ">= 2.x"] {
+        let e = select_version(&tags, constraint, None).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("Invalid version constraint"),
+            "{e:#}"
+        );
+    }
 }
 
 #[test]

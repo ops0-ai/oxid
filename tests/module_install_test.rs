@@ -356,7 +356,8 @@ fn test_registry_module_installs_from_204_and_annotated_tag() {
 }
 
 /// A registry listing a moving major tag (`2`, as cloudposse's) before `2.0.0`: `version =
-/// "2.0.0"` installs the 2.0.0 release, not the tag that follows the latest 2.x.
+/// "2.0.0"` (or `"v2.0.0"`, as OpenTofu reads it) installs the 2.0.0 release, not the tag that
+/// follows the latest 2.x.
 #[test]
 fn test_registry_exact_version_beats_floating_major_tag() {
     let repo = git_repo(&[("main.tf", CHILD)]);
@@ -366,8 +367,13 @@ fn test_registry_exact_version_beats_floating_major_tag() {
     git(repo.path(), &["tag", "v2"]);
 
     let server = Server::start();
-    server.registry("/v1/modules/", "acme/m/null", &["2", "2.1.0", "2.0.0"]);
-    for (version, tag) in [("2", "v2"), ("2.1.0", "v2"), ("2.0.0", "v2.0.0")] {
+    server.registry("/v1/modules/", "acme/m/null", &["0", "2", "2.1.0", "2.0.0"]);
+    for (version, tag) in [
+        ("0", "v2"),
+        ("2", "v2"),
+        ("2.1.0", "v2"),
+        ("2.0.0", "v2.0.0"),
+    ] {
         let location = format!("git::{}?ref={tag}", file_url(repo.path()));
         server.route(
             &format!("/v1/modules/acme/m/null/{version}/download"),
@@ -377,7 +383,16 @@ fn test_registry_exact_version_beats_floating_major_tag() {
         );
     }
 
-    for constraint in ["2.0.0", "= 2.0.0", "2", "< 2.1"] {
+    // A `v` prefix is go-version's: `v2.0.0` is 2.0.0, never the floating tag `0`.
+    for constraint in [
+        "2.0.0",
+        "= 2.0.0",
+        "2",
+        "< 2.1",
+        "v2.0.0",
+        "= v2.0.0",
+        "~> v2.0.0",
+    ] {
         let p = Project::new(&registry_main(&server.host(), constraint));
         p.init_ok(&[]);
         let lock = p.lock();

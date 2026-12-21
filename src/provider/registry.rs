@@ -351,7 +351,9 @@ pub fn exact_version(constraint: &str) -> Option<&str> {
     if c.starts_with(['~', '>', '<', '!']) || c.contains(',') {
         return None;
     }
-    Some(c.strip_prefix('=').map_or(c, str::trim))
+    let v = c.strip_prefix('=').map_or(c, str::trim);
+    // go-version reads `v1.2.3` as 1.2.3.
+    Some(v.strip_prefix('v').unwrap_or(v))
 }
 
 /// Pick the version to install from the registry's `versions` for `constraint`.
@@ -366,10 +368,16 @@ pub fn select_version(
 ) -> Result<String> {
     let constraint = constraint.trim();
     let parse = |v: &str| -> Vec<u64> { v.split('.').filter_map(|p| p.parse().ok()).collect() };
+    // A release with a part that is no number (`x2.0`) names no version: never let the parts
+    // left over match another (a floating tag `0`).
+    let release = |v: &str| !v.contains(['-', '+']);
+    let invalid = |v: &str| release(v) && parse(v).len() != v.split('.').count();
 
     let matching: Vec<&str> = if let Some(exact) = exact_version(constraint) {
         // `6.9` names 6.9.0, as go-version compares them; pre-releases only by their text.
-        let release = |v: &str| !v.contains(['-', '+']);
+        if invalid(exact) {
+            bail!("Invalid version constraint '{}'", constraint);
+        }
         versions
             .iter()
             .map(String::as_str)
@@ -389,8 +397,10 @@ pub fn select_version(
                 .into_iter()
                 .find(|op| part.starts_with(op))
                 .unwrap_or("=");
-            let want = parse(part.trim_start_matches(op).trim());
-            if want.is_empty() {
+            let text = part.trim_start_matches(op).trim();
+            let text = text.strip_prefix('v').unwrap_or(text);
+            let want = parse(text);
+            if want.is_empty() || invalid(text) {
                 bail!("Invalid version constraint '{}'", constraint);
             }
             parts.push((op, want));
