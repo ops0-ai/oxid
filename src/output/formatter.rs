@@ -146,7 +146,13 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
 
     if !outputs.is_empty() {
         println!("Changes to Outputs:");
-        let name_width = outputs.iter().map(|o| o.name.len()).max().unwrap_or(10);
+        // Padded to every output's name, unchanged and null ones too, as OpenTofu pads them.
+        let name_width = plan
+            .outputs
+            .iter()
+            .map(|o| o.name.len())
+            .max()
+            .unwrap_or(10);
         for output in &outputs {
             let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match output.action {
                 ResourceAction::Update => ("~", |s: &str| s.yellow()),

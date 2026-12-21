@@ -304,3 +304,27 @@ fn destroy_removes_root_outputs() {
     assert_eq!(state["outputs"], serde_json::json!({}), "{state}");
     assert!(!outputs(d).contains("\"o\""));
 }
+
+/// Output changes are padded to every output's name, a null or unchanged one's too, as
+/// OpenTofu 1.11.5 pads them: `+ a                         = 2`.
+#[test]
+fn output_changes_pad_to_every_output_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |src: &str| std::fs::write(d.join("main.tf"), src).unwrap();
+    write("output \"a\" { value = 2 }\noutput \"a_much_longer_output_name\" { value = null }\n");
+    ok(oxid(d, &["init"]));
+    let plan = stdout(&ok(oxid(d, &["plan"])));
+    assert!(
+        plan.contains("\n  + a                         = 2\n"),
+        "{plan}"
+    );
+    write("output \"c_very_long_name_unchanged\" { value = 1 }\n");
+    ok(oxid(d, &["apply", "-auto-approve"]));
+    write("output \"c_very_long_name_unchanged\" { value = 1 }\noutput \"a\" { value = 2 }\n");
+    let plan = stdout(&ok(oxid(d, &["plan"])));
+    assert!(
+        plan.contains("\n  + a                          = 2\n"),
+        "{plan}"
+    );
+}
