@@ -455,13 +455,14 @@ impl PostgresBackend {
     }
 
     /// pgcrypto's schema as a qualifier (`"public".`), so `pgp_*` calls resolve whatever the
-    /// search_path of this oxid schema.
-    async fn pgcrypto(&self) -> Result<String> {
+    /// search_path of this oxid schema. Read over `executor`: a write asks on its own
+    /// transaction's connection, so it never waits for a second one from the pool.
+    async fn pgcrypto<'e, E: sqlx::PgExecutor<'e>>(&self, executor: E) -> Result<String> {
         let schema: Option<String> = sqlx::query_scalar(
             "SELECT n.nspname::text FROM pg_extension e
              JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await?;
         let schema = schema.context(
             "The pgcrypto extension is not installed, and sensitive outputs are stored encrypted with it. \
@@ -472,9 +473,9 @@ impl PostgresBackend {
 
     /// Insert or replace an output, encrypting it when sensitive.
     #[allow(clippy::too_many_arguments)]
-    async fn write_output<'e, E: sqlx::PgExecutor<'e>>(
+    async fn write_output(
         &self,
-        executor: E,
+        conn: &mut sqlx::PgConnection,
         workspace_id: &str,
         module_path: &str,
         name: &str,
@@ -483,7 +484,7 @@ impl PostgresBackend {
     ) -> Result<()> {
         // Non-sensitive outputs must not need pgcrypto or a key.
         let crypto = match sensitive {
-            true => Some((self.pgcrypto().await?, self.require_key(name)?)),
+            true => Some((self.pgcrypto(&mut *conn).await?, self.require_key(name)?)),
             false => None,
         };
         let value_sql = match &crypto {
@@ -508,7 +509,7 @@ impl PostgresBackend {
         if let Some((_, key)) = crypto {
             query = query.bind(key);
         }
-        query.execute(executor).await?;
+        query.execute(conn).await?;
         Ok(())
     }
 
@@ -527,7 +528,7 @@ impl PostgresBackend {
     /// new key when the output is next written).
     async fn decrypt_output(&self, output: &str, ciphertext: &str) -> Result<String> {
         let p = self
-            .pgcrypto()
+            .pgcrypto(&self.pool)
             .await
             .with_context(|| format!("cannot decrypt sensitive output \"{output}\""))?;
         let sql = format!("SELECT {p}pgp_sym_decrypt(decode($1, 'base64'), $2::text)");
@@ -1776,7 +1777,7 @@ impl StateBackend for PostgresBackend {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         check_workspace_fence(&mut tx, workspace_id, fence).await?;
-        self.write_output(&mut *tx, workspace_id, module_path, name, value, sensitive)
+        self.write_output(&mut tx, workspace_id, module_path, name, value, sensitive)
             .await?;
         bump_serial(&mut *tx, workspace_id).await?;
         tx.commit().await?;
@@ -2370,7 +2371,7 @@ impl StateBackend for PostgresBackend {
         for (name, output) in &state.outputs {
             let value = serde_json::to_string(&output.value)?;
             let sensitive = output.sensitive.unwrap_or(false);
-            self.write_output(&mut *tx, workspace_id, "", name, &value, sensitive)
+            self.write_output(&mut tx, workspace_id, "", name, &value, sensitive)
                 .await
                 .with_context(|| format!("Failed to import output \"{name}\""))?;
         }
@@ -2478,7 +2479,7 @@ impl StateBackend for PostgresBackend {
         for (name, output) in &state.outputs {
             let value = serde_json::to_string(&output.value)?;
             let sensitive = output.sensitive.unwrap_or(false);
-            self.write_output(&mut *tx, workspace_id, "", name, &value, sensitive)
+            self.write_output(&mut tx, workspace_id, "", name, &value, sensitive)
                 .await
                 .with_context(|| format!("Failed to sync output \"{name}\""))?;
         }

@@ -21,8 +21,9 @@ pub trait StateBackend: Send + Sync {
 
     /// Apply the pending schema migrations in one transaction, under the lock that serializes
     /// migrators, and return their versions in order (empty when the schema is current).
-    /// `dry_run` returns the same versions and changes nothing. Refuses a database written by a
-    /// newer oxid (`StateError::SchemaTooNew`).
+    /// `dry_run` returns the same versions and only reads (opening the backend may still
+    /// create an empty SQLite file or PostgreSQL schema). Refuses a database written by a newer
+    /// oxid (`StateError::SchemaTooNew`).
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>>;
 
     // ─── Workspace Operations ───────────────────────────────────────────────

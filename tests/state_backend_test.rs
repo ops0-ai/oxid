@@ -1613,18 +1613,20 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         .await
         .unwrap();
     assert!(same.is_empty());
-    // Another holder's lock, or none: refused, nothing written.
-    let other = b.acquire_locks(&ws, &s(&["a"]), "B", 600).await.unwrap();
+    let all = s(&["a", "b", "c", "d", "e", "g", "h", "i"]);
+    let ids = |locks: Vec<oxid::state::models::Lock>| -> Vec<String> {
+        locks.into_iter().map(|l| l.lock_id).collect()
+    };
+    // Another holder's lock on one address, A's on the rest: refused, nothing written.
+    let other = ids(b.acquire_locks(&ws, &all[..1], "B", 600).await.unwrap());
+    let rest = ids(b.acquire_locks(&ws, &all[1..], "A", 600).await.unwrap());
     not_locked(
         b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
             .await
             .unwrap_err(),
     );
-    b.release_locks(&[other[0].lock_id.clone()]).await.unwrap();
-    let all = s(&["a", "b", "c", "d", "e", "g", "h", "i"]);
-    let ids = |locks: Vec<oxid::state::models::Lock>| -> Vec<String> {
-        locks.into_iter().map(|l| l.lock_id).collect()
-    };
+    b.release_locks(&other).await.unwrap();
+    b.release_locks(&rest).await.unwrap();
     // Locks on some of the addresses only: refused, none of them written.
     let some = ids(b.acquire_locks(&ws, &all[..7], "A", 600).await.unwrap());
     not_locked(
@@ -1755,8 +1757,10 @@ fn provider_addresses_normalize() {
         r#"provider["a/b"]"#,
         r#"h"]x/a/b"#,
         "a/b\tc",
-        "h:/a/b",
-        "h:x/a/b",
+        "../a/b",
+        ".h/a/b",
+        "-x/aws",
+        "a/_b",
         "a/thing\u{e9}",
     ] {
         assert_eq!(provider_fqn(bad), None, "{bad}");
@@ -1775,7 +1779,71 @@ fn provider_addresses_normalize() {
 
 #[tokio::test]
 async fn sqlite_replace_provider() {
-    check_replace_provider(&sqlite().await, "ws").await;
+    let b = sqlite().await;
+    check_replace_provider(&b, "ws").await;
+    check_replace_provider_short_rows(&b).await;
+}
+
+/// A short row (`hashicorp/aws`, no host) is the provider on either default registry, so a
+/// FROM on registry.terraform.io or registry.opentofu.org moves it; a row with a host moves
+/// only with a FROM on that host.
+async fn check_replace_provider_short_rows(b: &dyn StateBackend) {
+    let stored = [
+        ("s1", "hashicorp/aws"),
+        ("s2", "HashiCorp/AWS.west"),
+        ("tf", "registry.terraform.io/hashicorp/aws"),
+        ("tofu", r#"provider["registry.opentofu.org/hashicorp/aws"]"#),
+        ("other", "example.com/hashicorp/aws"),
+    ];
+    let to = "example.com/acme/aws";
+    for (ws_name, from, moved) in [
+        (
+            "tofu-host",
+            "Registry.OpenTofu.org/HashiCorp/AWS",
+            ["s1", "s2", "tofu"],
+        ),
+        (
+            "tf-host",
+            "registry.terraform.io/hashicorp/aws",
+            ["s1", "s2", "tf"],
+        ),
+        ("short", "hashicorp/aws", ["s1", "s2", "tf"]),
+    ] {
+        let ws = b.create_workspace(ws_name).await.unwrap();
+        for (address, provider) in stored {
+            let mut r = ResourceState::new(&ws, "t", address, address);
+            r.provider_source = provider.into();
+            b.upsert_resource(&r).await.unwrap();
+        }
+        let changed = b.replace_provider(&ws, from, to, None, None).await.unwrap();
+        let mut want = s(&moved);
+        want.sort();
+        assert_eq!(changed, want, "{ws_name}");
+        let s2 = b.get_resource(&ws, "s2").await.unwrap().unwrap();
+        assert_eq!(s2.provider_source, "example.com/acme/aws.west", "{ws_name}");
+        let other = b.get_resource(&ws, "other").await.unwrap().unwrap();
+        assert_eq!(other.provider_source, "example.com/hashicorp/aws");
+        // A short row already names both default hosts: moving it between them as a short row
+        // changes nothing.
+        let ws2 = b
+            .create_workspace(&format!("{ws_name}-noop"))
+            .await
+            .unwrap();
+        let mut r = ResourceState::new(&ws2, "t", "s", "s");
+        r.provider_source = "hashicorp/aws".into();
+        b.upsert_resource(&r).await.unwrap();
+        let none = b
+            .replace_provider(
+                &ws2,
+                "registry.opentofu.org/hashicorp/aws",
+                "hashicorp/aws",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(none.is_empty(), "{ws_name}");
+    }
 }
 
 /// `migrate(dry_run)` on a database at migration `from` (`create_v2_sqlite`'s rows) lists its
@@ -1793,6 +1861,10 @@ async fn check_migrate(b: &dyn StateBackend, version: impl AsyncFn() -> i64, fro
     let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
     assert_eq!(a.version, 7);
     b.initialize().await.unwrap();
+    // A write on the migrated schema.
+    let mut next = a.clone();
+    next.attributes_json = r#"{"id":"y"}"#.into();
+    assert_eq!(b.upsert_resource_checked(&next, Some(7)).await.unwrap(), 8);
 }
 
 #[tokio::test]
@@ -3083,7 +3155,9 @@ mod pg {
     #[tokio::test]
     async fn pg_replace_provider() {
         let t = pg_or_skip!();
-        check_replace_provider(&t.backend().await, "ws").await;
+        let b = t.backend().await;
+        check_replace_provider(&b, "ws").await;
+        check_replace_provider_short_rows(&b).await;
         t.drop().await;
     }
 

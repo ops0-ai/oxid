@@ -86,30 +86,35 @@ pub fn provider_instance(stored: &str) -> String {
 /// The registry host a short provider source (`hashicorp/aws`) names, as `state export` writes it.
 pub const DEFAULT_PROVIDER_HOST: &str = "registry.terraform.io";
 
+/// OpenTofu's registry: a short provider source names it as much as [`DEFAULT_PROVIDER_HOST`].
+pub const OPENTOFU_PROVIDER_HOST: &str = "registry.opentofu.org";
+
 /// A provider source (`aws`, `hashicorp/aws` or `<host>/hashicorp/aws`, no alias) as
 /// `host/namespace/type`, lowercase, short forms on [`DEFAULT_PROVIDER_HOST`] (a bare type in
-/// the `hashicorp` namespace); `None` when it is not one. Namespace and type are letters,
-/// digits, `-` and `_`; a host is a hostname, with an optional port.
+/// the `hashicorp` namespace); `None` when it is not one. Namespace and type are checked as
+/// `RegistryClient::parse_source` checks them, a host as the provider manager does, so every
+/// address accepted here is one later commands install from.
 pub fn provider_fqn(source: &str) -> Option<String> {
-    let name = |s: &&str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let parse = crate::provider::registry::RegistryClient::parse_source;
+    let host = |h: &str| {
+        h.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !h.contains("..")
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
     };
-    let host = |h: &&str| {
-        let (name, port) = h.split_once(':').unwrap_or((h, "0"));
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-            && !port.is_empty()
-            && port.chars().all(|c| c.is_ascii_digit())
-    };
-    let parts: Vec<&str> = source.split('/').collect();
-    let fqn = match parts.as_slice() {
-        [t] if name(t) => format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{t}"),
-        [ns, t] if name(ns) && name(t) => format!("{DEFAULT_PROVIDER_HOST}/{ns}/{t}"),
-        [h, ns, t] if host(h) && name(ns) && name(t) => source.to_string(),
+    let fqn = match source.split('/').collect::<Vec<_>>()[..] {
+        [t] => {
+            parse(&format!("hashicorp/{t}")).ok()?;
+            format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{t}")
+        }
+        [_, _] => {
+            parse(source).ok()?;
+            format!("{DEFAULT_PROVIDER_HOST}/{source}")
+        }
+        [h, _, _] if host(h) => {
+            parse(source).ok()?;
+            source.to_string()
+        }
         _ => return None,
     };
     Some(fqn.to_ascii_lowercase())
@@ -142,9 +147,12 @@ pub fn replace_provider_history(old: &str, new: &str) -> String {
 /// `<host>/hashicorp/aws[.alias]`, `provider["<host>/hashicorp/aws"][.alias]`, or a child
 /// module's `module.x.provider["…"][.alias]`) rewritten to `to` (a [`provider_fqn`]) when its
 /// provider is `from` (also one), with its alias and its form kept; a short form whose new
-/// host is not the default one is written as `<host>/<ns>/<type>[.alias]`. `None` when it uses
-/// another provider, when `from` is `to`, or when it is empty (the engine then takes the
-/// provider from the configuration: nothing stored to replace).
+/// host is not the default one is written as `<host>/<ns>/<type>[.alias]`. A short form names
+/// no host, so it matches `from` on [`DEFAULT_PROVIDER_HOST`] or [`OPENTOFU_PROVIDER_HOST`]
+/// alike (either is what the user means by it); a row with a host matches that host only.
+/// `None` when it uses another provider, when `from` is `to`, when nothing would change, or
+/// when it is empty (the engine then takes the provider from the configuration: nothing
+/// stored to replace).
 pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
     let p = stored.trim();
     let (prefix, inner) = match p.find("provider[\"") {
@@ -153,7 +161,14 @@ pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
     };
     let instance = provider_instance(inner);
     let (source, alias) = crate::provider::manager::split_instance(&instance);
-    if from == to || provider_fqn(source)? != from {
+    let fqn = provider_fqn(source)?;
+    let short_row = source.matches('/').count() < 2;
+    fn on<'a>(host: &str, a: &'a str) -> Option<&'a str> {
+        a.strip_prefix(host)?.strip_prefix('/')
+    }
+    let matches = fqn == from
+        || (short_row && on(OPENTOFU_PROVIDER_HOST, from) == on(DEFAULT_PROVIDER_HOST, &fqn));
+    if from == to || !matches {
         return None;
     }
     let alias = alias.map(|a| format!(".{a}")).unwrap_or_default();
@@ -167,7 +182,7 @@ pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
         (false, 0 | 1, Some(short)) => format!("{short}{alias}"),
         _ => format!("{to}{alias}"),
     };
-    Some(new)
+    (new != p).then_some(new)
 }
 
 /// The address of a Terraform state instance as the configuration expands it: `type.name`,
