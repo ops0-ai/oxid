@@ -456,7 +456,7 @@ fn test_json_ui_saved_plan_reports_only_changes() {
 }
 
 #[test]
-fn test_cli_config_problems_are_not_fatal_and_network_mirror_is_refused() {
+fn test_cli_config_problems_are_not_fatal_and_network_mirror_is_used() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(d.join("main.tf"), FAKE).unwrap();
@@ -471,11 +471,9 @@ fn test_cli_config_problems_are_not_fatal_and_network_mirror_is_refused() {
     assert!(out.contains("not a valid provider source string"), "{out}");
     let o = oxid(d, &["init"], &env);
     assert!(!o.status.success());
-    assert!(
-        text(&o).contains("installs it from a network_mirror, which oxid does not support yet"),
-        "{}",
-        text(&o)
-    );
+    // The mirror is asked (and is unreachable here), not refused.
+    assert!(text(&o).contains("mirror.example.com"), "{}", text(&o));
+    assert!(!text(&o).contains("does not support yet"), "{}", text(&o));
 }
 
 /// The project's own `terraform.d/plugins` is used only when named: a cloned repository
