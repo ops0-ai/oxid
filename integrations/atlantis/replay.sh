@@ -89,7 +89,7 @@ HCL
 
 # stage <plan|apply> <checkout> <pull>: the workflow's steps for one stage; its exit status.
 stage() {
-  local st=$1 dir=$2 pull=$3 kind a b
+  local st=$1 dir=$2 pull=$3 kind a b v
   (
     cd "$dir"
     export WORKSPACE=default DIR=. REPO_REL_DIR=. PROJECT_NAME="" PULL_NUM=$pull
@@ -99,10 +99,11 @@ stage() {
     while IFS=$'\t' read -r s kind a b; do
       [ "$s" = "$st" ] || continue
       if [ "$kind" = env ]; then
-        export "$a=$(sh -c "$b")"
+        v=$(sh -c "$b" < /dev/null) || exit $?  # a failing env step fails the stage, as in Atlantis
+        export "$a=$v"
       else
         echo "  \$ $a" >&2
-        sh -c "$a" || exit $?
+        sh -c "$a" < /dev/null || exit $?
       fi
     done <<< "$STEPS"
   )

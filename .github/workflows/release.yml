@@ -307,10 +307,10 @@ jobs:
         id: tags
         run: |
           tags="$IMAGE:$GITHUB_REF_NAME"
-          case "$GITHUB_REF_NAME" in
-            *-*) ;; # a release candidate gets its own tag only
-            *) tags="$tags,$IMAGE:latest" ;;
-          esac
+          # :latest only for the highest stable tag: never an rc, never a patch on an older line.
+          git fetch --quiet --tags
+          highest=$(git tag -l 'v*' | grep -v -- - | sort -V | tail -1)
+          [ "$GITHUB_REF_NAME" = "$highest" ] && tags="$tags,$IMAGE:latest"
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/login-action@v4
@@ -345,6 +345,8 @@ jobs:
           subject-name: ghcr.io/ops0-ai/oxid
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+          # The storage record needs artifact-metadata: write; the attestation does not.
+          create-storage-record: false
 
   # Signatures, provenance and an SBOM per tarball (design 0007, section 9.2). The 12 assets
   # above are not touched: each target adds <tarball>.sigstore.json and <artifact>.cdx.json.
@@ -398,7 +400,7 @@ jobs:
           subject-path: artifacts/${{ matrix.artifact }}.tar.gz
 
       - name: Attest the SBOM
-        uses: actions/attest-sbom@v4
+        uses: actions/attest@v4
         with:
           subject-path: artifacts/${{ matrix.artifact }}.tar.gz
           sbom-path: artifacts/${{ matrix.artifact }}.cdx.json

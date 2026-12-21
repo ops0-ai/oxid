@@ -61,6 +61,7 @@ PLANNED = (SAME, DIFF)
 
 # Section 1 of design 0007; hard gates for stable (section 17, decision 10).
 MAX_REFUSED, MIN_TARGET_PLANS, MIN_SAME_GAIN = 5, 20, 10
+BASELINE_MIN_SAME = 57  # the 0.9.0 run of 2026-12-21
 
 def exits(s):
     t, o = s.split("/")
@@ -95,6 +96,10 @@ def gate(cases_path, base_path, res_path):
         if set(got) != names:
             fail.append(f"{label} does not cover the case list: missing {sorted(names - set(got))[:5]}, "
                         f"extra {sorted(set(got) - names)[:5]}")
+    # 0.9.1 only fixes 0.9.0 bugs: a baseline below 0.9.0's 57 same plans is a flaky run
+    # (a registry or network failure), and it would make the thresholds below easier.
+    if sum(1 for b in base.values() if b == SAME) < BASELINE_MIN_SAME:
+        fail.append(f"baseline has fewer than {BASELINE_MIN_SAME} same plans: rerun it")
     if fail:
         print("\n".join("FAIL " + f for f in fail)); return 1
     count = lambda d, *bs: sum(1 for b in d.values() if b in bs)
@@ -260,17 +265,17 @@ def selftest():
         with open(p, "w", newline="") as f:
             w = csv.DictWriter(f, fields, extrasaction="ignore"); w.writeheader(); w.writerows(rows)
         return p
-    names = [f"c{i:02d}" for i in range(40)]
+    names = [f"c{i:02d}" for i in range(100)]
     cases = write("cases.csv", [{"case": c, "target": "1" if i < 23 else ""} for i, c in enumerate(names)],
                   ["case", "target"])
-    # baseline: the 23 targets refused, 5 same plan, the rest failing in both
-    b = {c: REFUSED if i < 23 else SAME if i < 28 else FAILED for i, c in enumerate(names)}
+    # baseline: the 23 targets refused, 60 same plan, the rest failing in both
+    b = {c: REFUSED if i < 23 else SAME if i < 83 else FAILED for i, c in enumerate(names)}
     good = dict(b)
     for i, c in enumerate(names):
-        good[c] = SAME if i < 15 or 23 <= i < 28 else DIFF if i < 21 else good[c]  # 21 plan, 15+5 same
-    def run(res):
+        good[c] = SAME if i < 15 or 23 <= i < 83 else DIFF if i < 21 else good[c]  # 21 plan, 15+60 same
+    def run(res, base=None):
         out = os.path.join(tmp, "out.txt")
-        bp = write("base.csv", [{"case": c, "bucket": v} for c, v in b.items()], ["case", "bucket"])
+        bp = write("base.csv", [{"case": c, "bucket": v} for c, v in (base or b).items()], ["case", "bucket"])
         rp = write("res.csv", [{"case": c, "bucket": v} for c, v in res.items()], ["case", "bucket"])
         old, sys.stdout = sys.stdout, open(out, "w")
         try:
@@ -279,13 +284,15 @@ def selftest():
             sys.stdout.close(); sys.stdout = old
     assert run(good) == 0, "a release that meets every threshold passes"
     assert run({**good, "c23": DIFF}) == 1, "a baseline match that stops matching fails"
-    assert run({**good, "c30": CRASH}) == 1, "a crash fails"
+    assert run({**good, "c90": CRASH}) == 1, "a crash fails"
     few = {**good, **{c: REFUSED for c in names[15:21]}}
     assert run(few) == 1, "too few targets planning (and too many refused) fails"
-    assert run({c: v for c, v in good.items() if c != "c39"}) == 1, "a partial run cannot be gated"
+    assert run({c: v for c, v in good.items() if c != "c99"}) == 1, "a partial run cannot be gated"
     assert run({**good, **{c: SAME for c in names[15:17]}}) == 0
     assert run({**good, **{c: DIFF for c in names[10:15]}}) == 0, "a same-plan gain of exactly 10 passes"
     assert run({**good, **{c: DIFF for c in names[9:15]}}) == 1, "a same-plan gain below 10 fails"
+    flaky = {**b, **{c: FAILED for c in names[23:27]}}  # 56 same plans
+    assert run({**good, **{c: SAME for c in names[15:21]}}, flaky) == 1, "a flaky baseline cannot be gated"
     d = os.path.join(tmp, "ex"); os.mkdir(d)
     open(os.path.join(d, "variables.tf"), "w").write(
         'variable "name" {}\nvariable "n" {\n  type = number\n}\n'
@@ -322,7 +329,10 @@ case "${1:-}" in
     corpus_py selftest; exit $? ;;
 esac
 
-# ─── one case (run by xargs, in its own process) ────────────────────────────
+# ─── one case, in two phases (each run by xargs, in its own process) ────────
+# init: every case, one at a time (provider caches are not safe for concurrent installs, and
+# the stub's answers, from every case's scan, are complete before any plan starts).
+# plan: CORPUS_JOBS cases at a time.
 
 # run <dir> <log> <cmd...>: exit status of cmd in dir (124 for a timeout), output to log.
 run() {
@@ -334,21 +344,20 @@ run() {
 same() {
   if diff -u "$1" "$2" > "$3"; then echo match; else echo "DIFF ($(grep -c '^[-+][^-+]' "$3") lines)"; fi
 }
-# Provider caches are not safe for concurrent installs: one case's inits at a time.
-lock() { until mkdir "$ROOT/init.lock" 2> /dev/null; do sleep 1; done; }
-unlock() { rmdir "$ROOT/init.lock"; }
 if command -v timeout > /dev/null; then TMO=(timeout "${CORPUS_TIMEOUT:-1200}")
 else TMO=(perl -e 'alarm shift; exec @ARGV or exit 127' "${CORPUS_TIMEOUT:-1200}"); fi
 src_dir() { echo "$SRC/$(echo "$1" | tr / _)@$2"; }
 clone_tree() { cp -cR "$1" "$2" 2> /dev/null || cp -R "$1" "$2"; }
 
-run_case() {
-  local c=$1 module version example w t o t_init o_init t_val o_val t_plan o_plan t_show=- o_show=-
-  local modules text=- json=- flags="" err
+case_dirs() {
   IFS=, read -r _ module version example _ < <(grep "^$c," "$CASES_FILE")
-  w="$ROOT/$c"; mkdir -p "$w"
+  w="$ROOT/$c"; t="$w/tofu/$example"; o="$w/oxid/$example"
+}
+
+init_case() {
+  local c=$1 module version example w t o t_init o_init modules
+  case_dirs; mkdir -p "$w"
   clone_tree "$(src_dir "$module" "$version")" "$w/tofu"; clone_tree "$(src_dir "$module" "$version")" "$w/oxid"
-  t="$w/tofu/$example"; o="$w/oxid/$example"
   # No raw.csv: the summary counts the case as not finished, which fails the gate.
   [ -d "$t" ] || { echo "[$c] no directory $example in $module $version" >&2; return; }
   for d in "$t" "$o"; do
@@ -358,15 +367,26 @@ run_case() {
   mkdir -p "$o/.oxid"; ln -s "$CACHE" "$o/.oxid/providers"
   echo "[$c] $w" >&2
 
-  lock
+  # A failed init is retried once: module and provider downloads cross the network, and a
+  # flaky baseline would make the gate easier.
   t_init=$(run "$t" "$w/tofu.init.log" "${TOFU[@]}" init -input=false -no-color)
+  [ "$t_init" = 0 ] || t_init=$(run "$t" "$w/tofu.init.log" "${TOFU[@]}" init -input=false -no-color)
   [ -f "$t/.terraform.lock.hcl" ] && cp "$t/.terraform.lock.hcl" "$o/"
   o_init=$(run "$o" "$w/oxid.init.log" "$OXID_BIN" init)
-  unlock
+  [ "$o_init" = 0 ] || o_init=$(run "$o" "$w/oxid.init.log" "$OXID_BIN" init)
   corpus_py scan "$w/tofu" >> "$ROOT/scan.txt"
   manifest "$t/.terraform/modules/modules.json" > "$w/tofu.modules.json"
   manifest "$o/.terraform/modules/modules.json" > "$w/oxid.modules.json"
   modules=$(same "$w/tofu.modules.json" "$w/oxid.modules.json" "$w/modules.diff")
+  echo "$t_init $o_init $modules" > "$w/init.txt"
+}
+
+plan_case() {
+  local c=$1 module version example w t o t_init o_init t_val o_val t_plan o_plan t_show=- o_show=-
+  local modules text=- json=- flags="" err
+  case_dirs
+  [ -f "$w/init.txt" ] || return  # init_case gave up: no raw.csv
+  read -r t_init o_init modules < "$w/init.txt"
 
   # Past init only the local stub answers: any other request goes to a closed proxy port.
   export HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost
@@ -398,9 +418,10 @@ run_case() {
     > "$w/raw.csv"
 }
 
-if [ "${1:-}" = __case ]; then
+if [ "${1:-}" = __init ] || [ "${1:-}" = __plan ]; then
   TOFU=(env "TF_CLI_CONFIG_FILE=$ROOT/tofu.tfrc" "TF_PLUGIN_CACHE_DIR=$TOFU_PLUGINS" "$TOFU_BIN")
-  run_case "$2"; exit 0
+  if [ "$1" = __init ]; then init_case "$2"; else plan_case "$2"; fi
+  exit 0
 fi
 
 # ─── setup ──────────────────────────────────────────────────────────────────
@@ -414,6 +435,9 @@ SRC=${CORPUS_SRC:-$HOME/.cache/oxid-e2e/corpus-src}
 JOBS=${CORPUS_JOBS:-2}
 [ -x "$OXID_BIN" ] || { echo "oxid binary not found: $OXID_BIN" >&2; exit 2; }
 command -v "$TOFU_BIN" > /dev/null || { echo "tofu not found: $TOFU_BIN" >&2; exit 2; }
+for tool in jq git curl python3 perl; do
+  command -v "$tool" > /dev/null || { echo "corpus.sh needs $tool" >&2; exit 2; }
+done
 if [ $# -gt 0 ]; then CASES="$*"; else CASES=$(tail -n +2 "$CASES_FILE" | cut -d, -f1); fi
 for c in $CASES; do grep -q "^$c," "$CASES_FILE" || { echo "no case $c" >&2; exit 2; }; done
 mkdir -p "$CACHE" "$TOFU_PLUGINS" "$SRC"
@@ -667,7 +691,9 @@ export AWS_ENDPOINT_URL="http://127.0.0.1:$STUB_PORT"
 
 export ROOT CASES_FILE OXID_BIN TOFU_BIN TOFU_PLUGINS CACHE SRC CORPUS_TIMEOUT
 # shellcheck disable=SC2086  # one case per word
-printf '%s\n' $CASES | xargs -P "$JOBS" -n 1 "$SELF" __case
+printf '%s\n' $CASES | xargs -n 1 "$SELF" __init
+# shellcheck disable=SC2086
+printf '%s\n' $CASES | xargs -P "$JOBS" -n 1 "$SELF" __plan
 
 echo "case,init,validate,plan,show,modules,text,json,flags,oxid_error" > "$ROOT/raw.csv"
 for c in $CASES; do
