@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.9.1 (unreleased)
+
+### Fixed
+
+- **A one-character regex class followed by another class** (`^[^x]+[a]$`, `[r][a]`) is read as two classes in `regex`, `regexall` and `replace`. It used to escape the second `[` and give wrong values with no error.
+- **A module `version` with a `v` prefix** (`"v0.24.1"`) selects 0.24.1, as OpenTofu does. A constraint part that is not a number is refused, so `"v2.0.0"` can no longer install a floating registry tag such as `0` without an error. A provider `version` with a `v` prefix is refused, as OpenTofu refuses it.
+- **`lifecycle` bools written as strings** (`create_before_destroy = "true"`, `"1"`, `"false"`, `"0"`) are converted as OpenTofu converts them, not refused.
+- **A null sensitive attribute inside a block** is no longer shown as `(sensitive value)` in a plan, and plan JSON marks sensitive parts at their paths (`"authentication_mode": [{"passwords": true}]`, `"triggers": {"s": true}`), not their whole top-level attribute.
+- **Flush heredocs (`<<-`) with `~` strip markers** dedent as OpenTofu's do: after the markers trim their lines, and inside `%{ if }` and `%{ for }` too, in `.tf` files, `.tfvars` files and `-var` values. Some used to lose or keep indentation that OpenTofu does not.
+- **A string template with an unknown part is known not to be null**, so `"projects/${x.id}" == null` is `false` at plan time and a `count` that tests it plans.
+- **Output changes are padded to every output's name**, a null or unchanged one's too, as OpenTofu pads them.
+- **A local module source `../`** is written as `./..` in `.terraform/modules/modules.json`, as OpenTofu writes it.
+- **Plan JSON writes provider addresses in lower case** (`registry.terraform.io/azure/azapi` for `Azure/azapi`), in `provider_name` and the configuration's `full_name`.
+- **A directory with no configuration files** says so and names `.tf` files, not only `.yaml` ones.
+- **`-json` on a command that has none** (`oxid state show -json x`) fails with OpenTofu's `flag provided but not defined: -json`, not an internal flag name.
+- **An s3 backend with `role_arn` or `assume_role`** is refused by `oxid init` and `oxid sync` before any AWS call. Both were ignored, so the bucket was read with your own credentials. Import such state with `tofu state pull > state.tfstate` and `oxid import tfstate state.tfstate`.
+
 ## v0.9.0 (2026-12-21)
 
 Run provenance and OpenTelemetry export, from 0.9.0-rc.1 and rc.2 (below; read "Upgrading from 0.8.0" there first: the state schema moves to version 10).
