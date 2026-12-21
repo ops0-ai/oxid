@@ -881,8 +881,8 @@ fn untimed(o: &Output) -> String {
     let err = stderr(o);
     let lines: Vec<&str> = err
         .lines()
-        .map(|l| match l.split_once("Z  ") {
-            Some((ts, rest)) if ts.starts_with("20") && !ts.contains(' ') => rest,
+        .map(|l| match l.split_once(' ') {
+            Some((ts, rest)) if ts.starts_with("20") && ts.ends_with('Z') => rest.trim_start(),
             _ => l,
         })
         .collect();
@@ -960,10 +960,16 @@ fn test_tf_log_json_lines_carry_hclog_keys() {
 fn test_tf_log_path_is_owner_only_appends_and_leaves_stderr_alone() {
     use std::os::unix::fs::PermissionsExt;
     let _serial = serial();
-    let dir = workspace(1, "");
+    // A sensitive value, which the log must never hold (design 0006, 10.4).
+    let secret = "SECRET-5d1e0b7a";
+    let config = format!(
+        "variable \"s\" {{\n  sensitive = true\n  default = \"{secret}\"\n}}\n\
+         resource \"terraform_data\" \"s\" {{\n  input = var.s\n}}\n"
+    );
+    let dir = workspace(1, &config);
     let log = dir.path().join("tf.log");
     let log_arg = log.to_str().unwrap();
-    let (baseline, _) = apply(workspace(1, "").path(), &[TODAYS_WARNING]);
+    let (baseline, _) = apply(workspace(1, &config).path(), &[TODAYS_WARNING]);
     succeeded(&baseline);
 
     // TF_LOG_PATH alone does nothing.
@@ -977,7 +983,7 @@ fn test_tf_log_path_is_owner_only_appends_and_leaves_stderr_alone() {
         &["destroy", "--auto-approve"],
         &[
             TODAYS_WARNING,
-            ("TF_LOG", "DEBUG"),
+            ("TF_LOG", "TRACE"),
             ("TF_LOG_PATH", log_arg),
         ],
     );
@@ -985,8 +991,10 @@ fn test_tf_log_path_is_owner_only_appends_and_leaves_stderr_alone() {
     assert_eq!(untimed(&o), untimed(&baseline));
     let first = std::fs::read_to_string(&log).unwrap();
     assert!(first.contains("Node completed"), "{first}");
+    assert!(!first.contains(secret), "{first}");
     assert!(first.contains("OXID_RUN_CONTEXT ignored"), "{first}");
-    for needle in ["run.started", "run_span", "run_audit"] {
+    // The text format names a span `oxid{oxid.command=…}`: none of the spans or audit events.
+    for needle in ["run.started", "oxid.command", "invocation_id", "run_audit"] {
         assert!(!first.contains(needle), "{needle} in {first}");
     }
     let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
@@ -1001,6 +1009,7 @@ fn test_tf_log_path_is_owner_only_appends_and_leaves_stderr_alone() {
     let both = std::fs::read_to_string(&log).unwrap();
     let added = both.strip_prefix(first.as_str()).expect("appended");
     assert!(!added.is_empty());
+    assert!(!added.contains(secret), "{added}");
     for line in added.lines() {
         let line: serde_json::Value = serde_json::from_str(line).unwrap();
         assert!(line.get("@message").is_some(), "{line}");
