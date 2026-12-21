@@ -89,6 +89,10 @@ fn usage_errors_exit_1_and_unknown_flags_are_refused() {
     usage_error(oxid(d, &["plan", "-refresh=maybe"]), "invalid value");
     usage_error(oxid(d, &["nosuchcommand"]), "unrecognized subcommand");
     usage_error(oxid(d, &["import", "terraform_data.a"]), "<ID>");
+    // OpenTofu 1.11.5's words for `-json` on a command without it, not an internal flag name.
+    let o = oxid(d, &["state", "show", "-json", "terraform_data.a"]);
+    usage_error(o, "flag provided but not defined: -json");
+    assert!(!text(&oxid(d, &["state", "show", "-json", "x"])).contains("ui-json"));
     usage_error(
         oxid_env(d, &["version"], &[("TF_CLI_ARGS", "-foo")]),
         "flag provided but not defined: -foo",
@@ -303,6 +307,18 @@ fn destroy_removes_root_outputs() {
     let state: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(state["outputs"], serde_json::json!({}), "{state}");
     assert!(!outputs(d).contains("\"o\""));
+}
+
+/// A directory without configuration says so, naming `.tf` files (OpenTofu: "No
+/// configuration files"), not only the YAML form.
+#[test]
+fn empty_directory_says_it_has_no_configuration_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = oxid(dir.path(), &["plan"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let t = text(&o);
+    assert!(t.contains("No configuration files in ."), "{t}");
+    assert!(t.contains(".tf"), "{t}");
 }
 
 /// Output changes are padded to every output's name, a null or unchanged one's too, as

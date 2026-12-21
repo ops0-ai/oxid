@@ -610,13 +610,26 @@ fn tf_style_args(
     }
     let mut known = std::collections::HashSet::new();
     long_names(command, &mut known);
+    let has_long = |c: &clap::Command, name: &str| {
+        c.get_arguments().any(|a| {
+            a.get_long() == Some(name) || a.get_all_aliases().is_some_and(|v| v.contains(&name))
+        })
+    };
     let mut after_dashes = false;
+    // The (sub)command the words so far name, for `-json`.
+    let mut current = command;
     args.into_iter()
         .enumerate()
         .map(|(i, a)| {
             after_dashes |= a == "--";
             let s = a.to_string_lossy();
             let Some(name) = s.strip_prefix('-').filter(|r| !r.starts_with('-')) else {
+                if let Some(sub) = (i > 0 && !after_dashes)
+                    .then(|| current.find_subcommand(s.as_ref()))
+                    .flatten()
+                {
+                    current = sub;
+                }
                 return Ok(a);
             };
             let name = name.split('=').next().unwrap_or_default();
@@ -624,7 +637,9 @@ fn tf_style_args(
                 _ if i == 0 || after_dashes || name.chars().count() <= 1 => Ok(a),
                 // Terraform's `-json` (the streaming UI on plan, apply and destroy) and oxid's
                 // `--json` (`plan --json`: the plan document) differ.
-                _ if s == "-json" => Ok("--ui-json".into()),
+                _ if s == "-json" && has_long(current, "ui-json") => Ok("--ui-json".into()),
+                _ if s == "-json" && has_long(current, "json") => Ok("--json".into()),
+                _ if s == "-json" => Err("flag provided but not defined: -json".to_string()),
                 _ if known.contains(name) => Ok(format!("-{s}").into()),
                 _ => Err(format!("flag provided but not defined: -{name}")),
             }
