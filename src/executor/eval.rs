@@ -1671,7 +1671,8 @@ fn eval_template(parts: &[TemplatePart], ctx: &EvalContext) -> Result<Value> {
         }
     }
     Ok(match acc.unknown {
-        true => Value::unknown(Type::String),
+        // hclsyntax refines it: a template is never null.
+        true => Value::Unknown(Type::String, crate::cty::Refinement::NotNull),
         false => Value::string(&acc.out),
     }
     .mark(acc.marks))

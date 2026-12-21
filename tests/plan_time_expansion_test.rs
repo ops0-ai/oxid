@@ -472,6 +472,36 @@ resource "null_resource" "c" {
     );
 }
 
+/// A string template with an unknown part is never null (hclsyntax refines it), so comparing
+/// it with null is known: OpenTofu 1.11.5 plans `b[0]` and shows `is_null = false`.
+#[test]
+fn test_unknown_template_is_known_not_null() {
+    let dir = project(&[(
+        "main.tf",
+        r#"
+resource "terraform_data" "a" {}
+locals { t = "projects/${terraform_data.a.id}" }
+output "is_null" { value = local.t == null }
+output "not_null" { value = null != local.t }
+output "same" { value = local.t == "projects/x" }
+resource "terraform_data" "b" {
+  count = local.t == null ? 0 : 1
+}
+"#,
+    )]);
+    let out = ok(oxid(dir.path(), &["plan"]));
+    assert_eq!(
+        planned(&out),
+        [
+            "terraform_data.a will be created",
+            "terraform_data.b[0] will be created"
+        ]
+    );
+    assert!(out.contains("+ is_null  = false"), "{out}");
+    assert!(out.contains("+ not_null = true"), "{out}");
+    assert!(out.contains("+ same     = (known after apply)"), "{out}");
+}
+
 /// `depends_on` on a module call waits for everything OpenTofu's close node of that call
 /// waits for: its instances, and what its arguments, `count`, `for_each` and `depends_on`
 /// read, even with no instances (QA N1, avm-res-storage-storageaccount). `tofu plan` on this

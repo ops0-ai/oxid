@@ -28,13 +28,25 @@ impl Marks {
     }
 }
 
-/// What is known about an unknown value (cty's refinements). None is kept yet: a refinement a
-/// provider sends is dropped, which only leaves the value less known than in OpenTofu.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What is known about an unknown value (cty's refinements). Only "not null" is kept, which a
+/// string template with an unknown part gives; a refinement a provider sends is dropped, which
+/// only leaves the value less known than in OpenTofu.
+#[derive(Clone, Debug, Default)]
 pub enum Refinement {
     #[default]
     None,
+    NotNull,
 }
+
+/// Refinements never make values differ: an unknown is as unknown with or without them (a
+/// plan compares values without them, as they come and go with conversions).
+impl PartialEq for Refinement {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Refinement {}
 
 /// A cty value. Collections are built only by the constructors, which check their elements'
 /// types, so every value has one type ([`Value::ty`]); sets are in cty's order without
@@ -503,6 +515,10 @@ fn equal(a: &Value, b: &Value) -> Option<bool> {
             } else {
                 (b, &ta, &tb)
             };
+            let unknown = if a.is_known() { b } else { a };
+            if known.is_null() && matches!(unknown, Value::Unknown(_, Refinement::NotNull)) {
+                return Some(false);
+            }
             // A null equals a null of any type, so a known null waits for the unknown.
             return match known.is_null() || unknown_ty.has_dynamic() || known_ty == unknown_ty {
                 true => None,
