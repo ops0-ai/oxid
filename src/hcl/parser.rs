@@ -443,6 +443,17 @@ fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<Require
     if source.is_empty() {
         source = format!("hashicorp/{}", name);
     }
+    // OpenTofu refuses a `v` prefix on provider versions (modules allow it).
+    let v_prefixed = |c: &str| {
+        let c = c.trim_start_matches(|ch: char| "~><=! ".contains(ch));
+        c.starts_with('v')
+    };
+    if let Some(v) = version.as_deref().filter(|v| v.split(',').any(v_prefixed)) {
+        bail!(
+            "required_providers.{name}: invalid version constraint \"{v}\": a \"v\" prefix \
+             should not be used when specifying versions"
+        );
+    }
 
     Ok(RequiredProvider {
         source,

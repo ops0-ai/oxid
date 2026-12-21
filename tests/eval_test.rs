@@ -123,6 +123,20 @@ resource "a_b" "y" {
     load(src).unwrap();
 }
 
+/// A provider version with a `v` prefix is refused, as `tofu validate` refuses it (module
+/// versions take one).
+#[test]
+fn test_provider_version_with_v_prefix_is_refused() {
+    for v in ["v3.2.0", ">= 3.0, < v4"] {
+        let src = format!(
+            "terraform {{\n  required_providers {{\n    null = {{ source = \"hashicorp/null\", version = \"{v}\" }}\n  }}\n}}\n"
+        );
+        assert!(err_of(parse(&src)).contains("a \"v\" prefix should not be used"));
+    }
+    parse("terraform {\n  required_providers {\n    null = { version = \">= 3.0\" }\n  }\n}\n")
+        .unwrap();
+}
+
 /// Bools written as strings convert as cty converts them: OpenTofu 1.11.5 plans "true" and
 /// "0", and refuses "yes" and "TRUE" ("Unsuitable value: a bool is required").
 #[test]
