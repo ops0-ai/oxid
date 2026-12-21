@@ -1,10 +1,13 @@
 use anyhow::{bail, Context, Result};
 
+use crate::config::loader::ConfigMode;
 use crate::config::types::BackendConfig;
+use crate::state::tofu_encryption::{self, Target};
 
 /// Fetch Terraform state JSON from a remote backend: `None` when it holds no state yet (a new
 /// configuration), an error when it cannot be read.
 pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String>> {
+    refuse_non_literal(backend)?;
     match backend {
         BackendConfig::S3 {
             role_arn: Some(role),
@@ -49,16 +52,128 @@ pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String
     }
 }
 
-/// Terraform state JSON made ready to import or read: today only checked
-/// ([`check_importable_tfstate`]). `config_path`: the configuration whose `encryption` block
-/// applies (`init`, `sync`, `import tfstate`); `None` for `terraform_remote_state`.
+/// Refuse a backend whose settings this read uses are expressions (L-11): the parser keeps an
+/// expression as its source text, so reading would look in the wrong place.
+fn refuse_non_literal(backend: &BackendConfig) -> Result<()> {
+    // The settings a read uses, as parsed (an expression's source text); `dynamodb_table` and
+    // the rest are not used to read.
+    let (kind, non_literal, used) = match backend {
+        BackendConfig::S3 {
+            bucket,
+            key,
+            region,
+            endpoint,
+            profile,
+            role_arn,
+            non_literal,
+            ..
+        } => (
+            "s3",
+            non_literal,
+            vec![
+                ("bucket", Some(bucket)),
+                ("key", Some(key)),
+                ("region", region.as_ref()),
+                ("endpoint", endpoint.as_ref()),
+                ("profile", profile.as_ref()),
+                ("role_arn", role_arn.as_ref()),
+                ("assume_role", role_arn.as_ref()),
+            ],
+        ),
+        BackendConfig::Local { path, non_literal } => {
+            ("local", non_literal, vec![("path", path.as_ref())])
+        }
+        BackendConfig::Unsupported { .. } => return Ok(()),
+    };
+    let value = |arg: &str| used.iter().find(|(a, _)| *a == arg).and_then(|(_, v)| *v);
+    match non_literal.iter().find_map(|a| Some((a, value(a)?))) {
+        Some((arg, expr)) => bail!(
+            "backend \"{kind}\": `{arg}` reads `{expr}`; oxid does not evaluate backend settings. \
+             Import the state yourself: `tofu state pull | oxid import tfstate -`"
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Terraform state JSON made ready to import or read: OpenTofu-encrypted state decrypted with
+/// the configuration's `encryption` block merged with `TF_ENCRYPTION` (design 0007 section
+/// 5.9), then checked ([`check_importable_tfstate`]). State in plain text is returned as it is,
+/// whatever the encryption configuration says. `config_path`: the configuration being imported
+/// into (`init`, `sync`, `import tfstate`), whose `state` target decrypts; `None` for
+/// `terraform_remote_state` without its address, read with `TF_ENCRYPTION`'s
+/// `remote_state_data_sources { default }` only (see [`prepare_remote_tfstate`]).
 pub fn prepare_tfstate(
     state_json: String,
     config_path: Option<&std::path::Path>,
 ) -> Result<String> {
-    let _ = config_path;
-    check_importable_tfstate(&state_json)?;
-    Ok(state_json)
+    match config_path {
+        Some(path) => prepare(state_json, Some(path), Target::State),
+        None => prepare(state_json, None, Target::RemoteState(None)),
+    }
+}
+
+/// The state a `terraform_remote_state` data source read, made ready as [`prepare_tfstate`]
+/// does: decrypted with the `remote_state_data_sources` target of the root configuration at
+/// `root` (merged with `TF_ENCRYPTION`) for the instance at `address`
+/// (`data.terraform_remote_state.foo[4]`, `module.m[1].data.terraform_remote_state.bar`).
+pub fn prepare_remote_tfstate(
+    state_json: String,
+    root: &std::path::Path,
+    address: &str,
+) -> Result<String> {
+    // OpenTofu's key: `foo[4]`, `m[1].bar`.
+    let key = address.replacen("data.terraform_remote_state.", "", 1);
+    let key = key.strip_prefix("module.").unwrap_or(&key);
+    prepare(state_json, Some(root), Target::RemoteState(Some(key)))
+}
+
+fn prepare(
+    state_json: String,
+    config_path: Option<&std::path::Path>,
+    target: Target,
+) -> Result<String> {
+    if !tofu_encryption::is_encrypted(&state_json) {
+        check_importable_tfstate(&state_json)?;
+        return Ok(state_json);
+    }
+    // Read only now: plain state never needs the configuration's encryption or variables.
+    let workspace = match config_path {
+        Some(path) if crate::config::loader::detect_mode(path) == ConfigMode::Hcl => Some(
+            crate::hcl::parse_directory(path)
+                .context("reading the configuration's encryption block")?,
+        ),
+        _ => None,
+    };
+    let configured = (workspace.as_ref())
+        .and_then(|w| w.terraform_settings.as_ref())
+        .and_then(|t| t.encryption.clone());
+    let Some(cfg) = tofu_encryption::merge(configured, tofu_encryption::from_env()?) else {
+        bail!(
+            "The state is encrypted (OpenTofu state encryption), and no encryption is \
+             configured to read it: no `encryption` block and no TF_ENCRYPTION.\n\
+             Configure it as for tofu, or export the state decrypted (tofu state pull > \
+             plain.tfstate) and import that: oxid import tfstate plain.tfstate"
+        );
+    };
+    let vars = std::cell::OnceCell::new();
+    let lookup = |name: &str| -> Result<Option<String>> {
+        let Some(w) = &workspace else {
+            return Ok(None);
+        };
+        if vars.get().is_none() {
+            let _ = vars.set(crate::executor::eval::build_variable_defaults(w)?);
+        }
+        Ok(
+            match vars.get().and_then(|v| v.get(name)).map(|v| v.unmarked()) {
+                Some(crate::cty::Value::String(s)) => Some(s.to_string()),
+                Some(crate::cty::Value::Null(_)) | None => None,
+                Some(_) => bail!("`passphrase`: var.{name} is not a string"),
+            },
+        )
+    };
+    let plain = tofu_encryption::decrypt(&state_json, &cfg, target, &lookup)?;
+    check_importable_tfstate(&plain)?;
+    Ok(plain)
 }
 
 /// Refuse state that oxid cannot read: OpenTofu's encrypted state parses as JSON but holds

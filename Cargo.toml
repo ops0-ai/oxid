@@ -94,6 +94,11 @@ aws-config = { version = "1", features = ["behavior-version-latest"], optional =
 pgp = { version = "0.21.1", default-features = false }
 base64 = "0.22"
 
+# Decrypting OpenTofu-encrypted state (src/state/tofu_encryption.rs): RustCrypto, aes-gcm
+# already in Cargo.lock through pgp.
+aes-gcm = "0.10.3"
+pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
+
 # Built-in functions (src/executor/functions.rs). All but bcrypt were already in Cargo.lock as
 # dependencies of pgp, rsa and serde_yaml.
 md-5 = "0.10"

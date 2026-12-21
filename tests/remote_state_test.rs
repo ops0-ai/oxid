@@ -101,3 +101,34 @@ async fn test_remote_state_refuses_missing_state_and_bad_config() {
         "{e}"
     );
 }
+
+/// L-11: a backend setting given as an expression is refused before anything is fetched (the
+/// parser keeps its source text, which would name the wrong bucket or file).
+#[tokio::test]
+async fn test_fetch_refuses_non_literal_backend_settings() {
+    use oxid::config::types::BackendConfig;
+    use oxid::state::remote::fetch_remote_state;
+    let s3 = BackendConfig::S3 {
+        bucket: "local.b".into(),
+        key: "k".into(),
+        region: None,
+        dynamodb_table: Some("var.t".into()),
+        role_arn: Some("var.role".into()),
+        endpoint: None,
+        profile: None,
+        non_literal: vec!["dynamodb_table".into(), "bucket".into()],
+    };
+    // `dynamodb_table` is not used to read; `bucket` is, and is refused before the role is.
+    let e = fetch_remote_state(&s3).await.unwrap_err().to_string();
+    assert_eq!(
+        e,
+        "backend \"s3\": `bucket` reads `local.b`; oxid does not evaluate backend settings. \
+         Import the state yourself: `tofu state pull | oxid import tfstate -`"
+    );
+    let local = BackendConfig::Local {
+        path: Some("var.p".into()),
+        non_literal: vec!["path".into()],
+    };
+    let e = fetch_remote_state(&local).await.unwrap_err().to_string();
+    assert!(e.contains("backend \"local\": `path` reads `var.p`"), "{e}");
+}
