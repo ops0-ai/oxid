@@ -1,0 +1,27 @@
+# Atlantis server-side repo config that runs oxid instead of terraform (design 0007, 9.3).
+# Pass it with --repo-config (ATLANTIS_REPO_CONFIG), and give the server OXID_DATABASE_URL:
+# oxid's state must be in PostgreSQL, since the checkout (and any .oxid/ in it) is deleted
+# after merge and plan and apply may run in different pods.
+#
+# replay.sh runs exactly these steps, in Atlantis's order and environment; keep them in this
+# shape (one `run:` or `env:` step per item) so it can read them.
+repos:
+  - id: /.*/
+    workflow: oxid
+
+workflows:
+  oxid:
+    plan:
+      steps:
+        - env:
+            name: OXID_WORKSPACE
+            command: 'echo "$WORKSPACE"'
+        - run: oxid init -input=false
+        - run: oxid plan -input=false -out "$PLANFILE"
+        - run: oxid show --json "$PLANFILE" > "$SHOWFILE"
+    apply:
+      steps:
+        - env:
+            name: OXID_WORKSPACE
+            command: 'echo "$WORKSPACE"'
+        - run: oxid apply -input=false "$PLANFILE"
