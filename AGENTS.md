@@ -18,7 +18,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 OXID_TEST_PG_URL=postgres://... cargo test --all-features   # Postgres backend tests
 tests/e2e/provider_matrix.sh                                 # real providers, end to end
-bench/run.sh 1000 oxid terraform tofu                        # speed against Terraform and OpenTofu
+bench/run.sh 1000 oxid                                      # oxid-only speed regression check
 ```
 
 Postgres tests locally: start a throwaway server, e.g.
