@@ -47,7 +47,7 @@ pub fn mask(state: &mut serde_json::Value, marks: &[String], with: &serde_json::
 
 /// [`mask`] for a plan's states, which share marks: nothing is masked where the path names
 /// no element of a list or object that is there (a block another state has more of), or
-/// meets a value not yet known, since nothing shows there.
+/// meets a value not yet known or null, since nothing shows there.
 pub fn mask_leaves(state: &mut serde_json::Value, marks: &[String], with: &serde_json::Value) {
     mask_paths(state, marks, with, true)
 }
@@ -91,7 +91,10 @@ fn mask_paths(
                     None => return false,
                 }
             }
-            *v = with.clone();
+            // A null shows nothing, as OpenTofu leaves a block's unset sensitive attribute out.
+            if !(leaves && v.is_null()) {
+                *v = with.clone();
+            }
             true
         });
         if !found {

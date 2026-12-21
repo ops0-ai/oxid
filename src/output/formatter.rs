@@ -1402,19 +1402,54 @@ pub fn print_plan_json(plan: &PlanSummary) {
     );
 }
 
-/// [`build_sensitive_values`] of `state` with `c`'s marks set: a marked part marks its whole
-/// top-level attribute here. `false` for no state.
+/// [`build_sensitive_values`] of `state` with `c`'s marks set at their paths, as OpenTofu
+/// marks a block's sensitive attribute (`"authentication_mode": [{"passwords": true}]`, null
+/// or not). A path that `state` does not have marks its whole top-level attribute; one that
+/// meets a value with no parts (unknown, or a dynamic value) marks that value. `false` for no
+/// state.
 fn marked_sensitive_values(
     state: Option<&serde_json::Value>,
     c: &PlannedChange,
 ) -> serde_json::Value {
-    if state.is_none() {
-        return serde_json::json!(false);
+    use serde_json::Value as Json;
+    /// Sets `true` in `m` (the marks of `v`) at `steps`; false when `v` has no such part.
+    fn mark_at(v: &Json, m: &mut Json, steps: &[Json]) -> bool {
+        let Some((s, rest)) = steps.split_first() else {
+            *m = Json::Bool(true);
+            return true;
+        };
+        if crate::cty::json::is_wrapped(v) || is_unknown(v) {
+            *m = Json::Bool(true);
+            return true;
+        }
+        match (s, v, m) {
+            (Json::String(k), Json::Object(o), Json::Object(n)) => match o.get(k) {
+                Some(x) => mark_at(x, n.entry(k.clone()).or_insert(Json::Bool(false)), rest),
+                None => false,
+            },
+            (Json::Number(i), Json::Array(a), Json::Array(n)) => {
+                let i = i.as_u64().map_or(usize::MAX, |i| i as usize);
+                match (a.get(i), n.get_mut(i)) {
+                    (Some(x), Some(y)) => mark_at(x, y, rest),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
-    let mut marks = build_sensitive_values(state);
+    let Some(state) = state else {
+        return serde_json::json!(false);
+    };
+    let mut marks = build_sensitive_values(Some(state));
     for k in &c.sensitive_attrs {
-        let (top, _) = crate::cty::path::path_steps(k);
-        marks[top] = serde_json::json!(true);
+        let (top, steps) = crate::cty::path::path_steps(k);
+        let precise = match (state.get(top), steps, marks.get_mut(top)) {
+            (Some(v), Some(steps), Some(m)) => mark_at(v, m, &steps),
+            _ => false,
+        };
+        if !precise {
+            marks[top] = Json::Bool(true);
+        }
     }
     marks
 }
@@ -1726,6 +1761,46 @@ mod tests {
 
       + timeouts {}"#
         );
+    }
+
+    /// A block's sensitive attribute is marked at its path in plan JSON and, when null, not
+    /// shown masked, as OpenTofu 1.11.5 plans `aws_memorydb_user` with
+    /// `authentication_mode { type = "iam" }`: `"authentication_mode": [{"passwords": true}]`
+    /// and no `passwords` line.
+    #[test]
+    fn null_sensitive_block_attribute_is_marked_at_its_path_and_not_shown() {
+        let planned = serde_json::json!({
+            "user_name": "u", "secret": "s", "tags": {"a": "x", "b": "y"},
+            "authentication_mode": [{"type": "iam", "passwords": null}],
+        });
+        let mut change: PlannedChange =
+            serde_json::from_value(serde_json::json!({"address": "a.b", "action": "Create",
+                "resource_type": "a", "provider_source": "", "requires_replace": [],
+                "planned_private": []}))
+            .unwrap();
+        change.sensitive_attrs = vec![
+            r#"authentication_mode[0]["passwords"]"#.into(),
+            "secret".into(),
+            r#"tags["b"]"#.into(),
+            // Not in this state (a block the prior state has more of): its attribute whole.
+            r#"gone[3]["x"]"#.into(),
+        ];
+        assert_eq!(
+            marked_sensitive_values(Some(&planned), &change),
+            serde_json::json!({
+                "authentication_mode": [{"passwords": true}],
+                "secret": true,
+                "tags": {"b": true},
+                "gone": true,
+            })
+        );
+        let mut shown = planned.clone();
+        crate::cty::path::mask_leaves(
+            &mut shown,
+            &change.sensitive_attrs[..1],
+            &serde_json::json!(MASKED),
+        );
+        assert_eq!(shown, planned);
     }
 
     /// OpenTofu's order of resource instances: the root first, shorter module paths

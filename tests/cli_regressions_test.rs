@@ -1467,7 +1467,12 @@ resource "null_resource" "n" {{ triggers = {{ s = var.s }} }}
             .clone()
     };
     assert_eq!(planned("random_password.p")["result"], true, "{stdout}");
-    assert_eq!(planned("null_resource.n")["triggers"], true, "{stdout}");
+    // At its path, as OpenTofu 1.11.5 writes it.
+    assert_eq!(
+        planned("null_resource.n")["triggers"],
+        serde_json::json!({"s": true}),
+        "{stdout}"
+    );
 }
 
 /// A removed resource stored without marks (as `import tfstate` of Terraform 1.5 state saves
