@@ -29,17 +29,59 @@ type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
 
 /// Install the tracing subscriber. Exits 1 if `--log-file` cannot be opened.
 pub fn init(cli: &Options) {
-    // Each layer filters for itself: the spans and audit events stay off the console.
-    let console_filter = if cli.verbose {
-        EnvFilter::new("debug,run_span=off,run_audit=off")
-    } else {
-        EnvFilter::new("warn,run_span=off,run_audit=off")
-    };
+    use tracing_subscriber::fmt;
+    // Design 0007, 5.10: TF_LOG raises oxid's own targets, TF_LOG_PROVIDER provider stderr.
+    let tf_log = tf_log_level("TF_LOG");
+    let provider = tf_log_level("TF_LOG_PROVIDER").map_or("warn", |(level, _)| level);
+    let tf_log_path = tf_log
+        .and(std::env::var_os("TF_LOG_PATH"))
+        .filter(|path| !path.is_empty());
 
-    let console_layer = tracing_subscriber::fmt::layer()
+    // Each layer filters for itself: the spans and audit events stay off the console.
+    let text = fmt::layer()
         .with_target(false)
         .with_ansi(!cli.no_color)
         .with_writer(std::io::stderr);
+    let (console_layer, console_filter): (BoxedLayer, EnvFilter) = match (tf_log, &tf_log_path) {
+        _ if cli.verbose => (
+            text.boxed(),
+            EnvFilter::new("debug,run_span=off,run_audit=off"),
+        ),
+        (Some((level, true)), None) => (
+            fmt::layer()
+                .event_format(Hclog)
+                .with_writer(std::io::stderr)
+                .boxed(),
+            scoped_filter(level, provider),
+        ),
+        (tf_log, None) => (
+            text.boxed(),
+            scoped_filter(tf_log.map_or("warn", |(level, _)| level), provider),
+        ),
+        // With TF_LOG_PATH, stderr stays as it is without TF_LOG.
+        (_, Some(_)) => (
+            text.boxed(),
+            EnvFilter::new("warn,run_span=off,run_audit=off"),
+        ),
+    };
+
+    let mut tf_log_file = None;
+    if let (Some((level, json)), Some(path)) = (tf_log, tf_log_path) {
+        // Unlike `--log-file`, a file that cannot be opened never fails the run.
+        match private_fs::open_append(std::path::Path::new(&path)) {
+            Ok(f) => {
+                let writer = std::sync::Mutex::new(f);
+                let layer = match json {
+                    true => fmt::layer().event_format(Hclog).with_writer(writer).boxed(),
+                    false => fmt::layer().with_ansi(false).with_writer(writer).boxed(),
+                };
+                tf_log_file = Some((layer, scoped_filter(level, provider)));
+            }
+            Err(e) => warn(&format!(
+                "TF_LOG_PATH {path:?} cannot be opened ({e}): no log is written to it"
+            )),
+        }
+    }
 
     let mut file = None;
     if let Some(ref log_path) = cli.log_file {
@@ -84,11 +126,108 @@ pub fn init(cli: &Options) {
 
     let exporting = !otel_layers.is_empty();
     let mut layers = vec![local(console_layer, console_filter, exporting)];
+    if let Some((layer, filter)) = tf_log_file {
+        layers.push(local(layer, filter, exporting));
+    }
     if let Some((file_layer, file_filter)) = file {
         layers.push(local(file_layer, file_filter, exporting));
     }
     layers.extend(otel_layers);
     tracing_subscriber::registry().with(layers).init();
+}
+
+/// The level `var` (`TF_LOG` or `TF_LOG_PROVIDER`) asks for, and whether it asks for JSON
+/// lines; `None` when it is unset, empty or `OFF`. Never below `warn`: oxid's own warnings go
+/// through these targets, and users see them today.
+fn tf_log_level(var: &str) -> Option<(&'static str, bool)> {
+    let value = std::env::var(var).ok().filter(|v| !v.is_empty())?;
+    match value.to_ascii_uppercase().as_str() {
+        "OFF" => None,
+        "WARN" | "ERROR" => Some(("warn", false)),
+        "INFO" => Some(("info", false)),
+        "DEBUG" => Some(("debug", false)),
+        "TRACE" => Some(("trace", false)),
+        "JSON" => Some(("trace", true)),
+        _ => {
+            warn(&format!(
+                "{var}={value:?} is not a log level (TRACE, DEBUG, INFO, WARN, ERROR, OFF or JSON): TRACE is used"
+            ));
+            Some(("trace", false))
+        }
+    }
+}
+
+/// Never global, so dependencies' internals (h2, hyper, sqlx) do not flood the output. The
+/// targets are disjoint: `EnvFilter` matches by prefix, and `run_span` does not start `oxid`.
+fn scoped_filter(oxid: &str, provider: &str) -> EnvFilter {
+    EnvFilter::new(format!(
+        "warn,oxid={oxid},provider_stderr={provider},run_span=off,run_audit=off"
+    ))
+}
+
+/// `TF_LOG=JSON` lines, with OpenTofu's hclog keys and the event's own fields flattened.
+struct Hclog;
+
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for Hclog
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let meta = event.metadata();
+        let mut fields = HclogFields(serde_json::Map::new());
+        event.record(&mut fields);
+        let mut line = fields.0;
+        let message = line.remove("message").unwrap_or_default();
+        let target = meta.target().replace("::", ".");
+        let module = match target == "oxid" || target.starts_with("oxid.") {
+            true => target,
+            false => format!("oxid.{target}"),
+        };
+        // The hclog keys win over an event field of the same name.
+        line.insert(
+            "@level".into(),
+            meta.level().as_str().to_ascii_lowercase().into(),
+        );
+        line.insert("@message".into(), message);
+        line.insert("@module".into(), module.into());
+        line.insert(
+            "@timestamp".into(),
+            chrono::Local::now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+                .into(),
+        );
+        writeln!(writer, "{}", serde_json::Value::Object(line))
+    }
+}
+
+struct HclogFields(serde_json::Map<String, serde_json::Value>);
+
+impl tracing::field::Visit for HclogFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let value = format!("{value:?}");
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().into(), value.into());
+    }
 }
 
 /// A console or `--log-file` layer. While exporting, events from the exporter's own threads

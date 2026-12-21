@@ -870,3 +870,229 @@ fn test_otel_zero_queue_size_is_one_warning_and_the_default() {
     );
     assert!(!collector.logs().is_empty());
 }
+
+// ─── TF_LOG (design 0007, 5.10; design 0006, 10.5.8) ─────────────────────────
+
+/// `OXID_RUN_CONTEXT` that is not an object: one of today's warnings, through `tracing`.
+const TODAYS_WARNING: (&str, &str) = ("OXID_RUN_CONTEXT", "not json");
+
+/// stderr without the timestamps that start `tracing`'s lines.
+fn untimed(o: &Output) -> String {
+    let err = stderr(o);
+    let lines: Vec<&str> = err
+        .lines()
+        .map(|l| match l.split_once("Z  ") {
+            Some((ts, rest)) if ts.starts_with("20") && !ts.contains(' ') => rest,
+            _ => l,
+        })
+        .collect();
+    lines.join("\n")
+}
+
+#[test]
+fn test_tf_log_levels_select_what_is_shown() {
+    let _serial = serial();
+    let run = |env: &[(&str, &str)]| {
+        let (o, _) = apply(workspace(1, "").path(), env);
+        succeeded(&o);
+        untimed(&o)
+    };
+    let info = run(&[("TF_LOG", "INFO")]);
+    assert!(info.contains("Detected HCL mode"), "{info}");
+    assert!(!info.contains("Node completed"), "{info}");
+    for level in ["debug", "TRACE"] {
+        let err = run(&[("TF_LOG", level)]);
+        assert!(err.contains("Node completed"), "{level}: {err}");
+        assert!(!err.contains("warning:"), "{level}: {err}");
+    }
+    let bogus = run(&[("TF_LOG", "LOUD")]);
+    assert!(bogus.contains("Node completed"), "{bogus}");
+    assert_eq!(bogus.matches("warning:").count(), 1, "{bogus}");
+    assert!(bogus.contains("TF_LOG=\"LOUD\""), "{bogus}");
+
+    // A level below warn never hides today's warnings: stderr is as without TF_LOG.
+    let today = run(&[TODAYS_WARNING]);
+    assert!(today.contains("OXID_RUN_CONTEXT ignored"), "{today}");
+    for level in ["WARN", "error", "OFF", ""] {
+        assert_eq!(run(&[TODAYS_WARNING, ("TF_LOG", level)]), today, "{level}");
+    }
+}
+
+#[test]
+fn test_tf_log_json_lines_carry_hclog_keys() {
+    let _serial = serial();
+    let (o, _) = apply(
+        workspace(1, "").path(),
+        &[("TF_LOG", "json"), TODAYS_WARNING],
+    );
+    succeeded(&o);
+    let lines: Vec<serde_json::Value> = stderr(&o)
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for line in &lines {
+        for key in ["@level", "@message", "@module", "@timestamp"] {
+            assert!(line.get(key).is_some(), "{key} in {line}");
+        }
+        let module = line["@module"].as_str().unwrap();
+        assert!(module == "oxid" || module.starts_with("oxid."), "{line}");
+        let ts = line["@timestamp"].as_str().unwrap();
+        chrono::DateTime::parse_from_rfc3339(ts).unwrap();
+        // Microseconds: `…:SS.ffffff±HH:MM`.
+        let fraction = ts.split('.').nth(1).unwrap_or_default();
+        assert_eq!(fraction.find(['+', '-', 'Z']), Some(6), "{ts}");
+    }
+    let node = lines
+        .iter()
+        .find(|l| l["@message"] == "Node completed")
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(node["@level"], "debug");
+    assert!(node.get("address").is_some(), "{node}");
+    assert!(lines
+        .iter()
+        .any(|l| l["@level"] == "warn"
+            && l["@message"].as_str().unwrap().contains("OXID_RUN_CONTEXT")));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_tf_log_path_is_owner_only_appends_and_leaves_stderr_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let dir = workspace(1, "");
+    let log = dir.path().join("tf.log");
+    let log_arg = log.to_str().unwrap();
+    let (baseline, _) = apply(workspace(1, "").path(), &[TODAYS_WARNING]);
+    succeeded(&baseline);
+
+    // TF_LOG_PATH alone does nothing.
+    let (o, _) = apply(dir.path(), &[TODAYS_WARNING, ("TF_LOG_PATH", log_arg)]);
+    succeeded(&o);
+    assert_eq!(untimed(&o), untimed(&baseline));
+    assert!(!log.exists());
+
+    let (o, _) = oxid(
+        dir.path(),
+        &["destroy", "--auto-approve"],
+        &[
+            TODAYS_WARNING,
+            ("TF_LOG", "DEBUG"),
+            ("TF_LOG_PATH", log_arg),
+        ],
+    );
+    succeeded(&o);
+    assert_eq!(untimed(&o), untimed(&baseline));
+    let first = std::fs::read_to_string(&log).unwrap();
+    assert!(first.contains("Node completed"), "{first}");
+    assert!(first.contains("OXID_RUN_CONTEXT ignored"), "{first}");
+    for needle in ["run.started", "run_span", "run_audit"] {
+        assert!(!first.contains(needle), "{needle} in {first}");
+    }
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let (o, _) = apply(
+        dir.path(),
+        &[TODAYS_WARNING, ("TF_LOG", "JSON"), ("TF_LOG_PATH", log_arg)],
+    );
+    succeeded(&o);
+    assert_eq!(untimed(&o), untimed(&baseline));
+    let both = std::fs::read_to_string(&log).unwrap();
+    let added = both.strip_prefix(first.as_str()).expect("appended");
+    assert!(!added.is_empty());
+    for line in added.lines() {
+        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(line.get("@message").is_some(), "{line}");
+    }
+
+    // A file that cannot be opened is one warning, and the run goes on.
+    let missing = dir.path().join("missing").join("tf.log");
+    let (o, _) = apply(
+        dir.path(),
+        &[
+            ("TF_LOG", "DEBUG"),
+            ("TF_LOG_PATH", missing.to_str().unwrap()),
+        ],
+    );
+    succeeded(&o);
+    assert_eq!(warnings(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("TF_LOG_PATH"), "{}", stderr(&o));
+    assert!(!missing.exists());
+}
+
+/// A stub provider writes `CANARY` to stderr at debug level, then fails to start: `TF_LOG`
+/// alone never shows it (design 0007, 5.10).
+#[cfg(unix)]
+#[test]
+fn test_tf_log_keeps_provider_stderr_quiet_without_tf_log_provider() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let dev = d.join("dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    let bin = dev.join("terraform-provider-stub");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho '{{\"@level\":\"debug\",\"@message\":\"json {CANARY}\"}}' >&2\n\
+             echo 'plain {CANARY}' >&2\nsleep 1\nexit 1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rc = d.join("cli.tfrc");
+    std::fs::write(
+        &rc,
+        format!(
+            "provider_installation {{\n  dev_overrides {{\n    \"example.com/acme/stub\" = \"{}\"\n  }}\n}}\n",
+            dev.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("main.tf"),
+        "terraform {\n  required_providers {\n    stub = { source = \"example.com/acme/stub\" }\n  }\n}\nprovider \"stub\" {}\nresource \"stub_thing\" \"a\" {}\n",
+    )
+    .unwrap();
+    let rc = rc.to_str().unwrap();
+    succeeded(&oxid(d, &["init"], &[("TF_CLI_CONFIG_FILE", rc)]).0);
+    let log = d.join("tf.log");
+    let plan = |args: &[&str], env: &[(&str, &str)]| {
+        let mut env = env.to_vec();
+        env.push(("TF_CLI_CONFIG_FILE", rc));
+        let mut all = args.to_vec();
+        all.push("plan");
+        let (o, _) = oxid(d, &all, &env);
+        assert!(!o.status.success());
+        stderr(&o)
+    };
+
+    for level in ["DEBUG", "TRACE", "JSON"] {
+        let err = plan(&[], &[("TF_LOG", level)]);
+        assert!(!err.contains(CANARY), "{level}: {err}");
+    }
+    let err = plan(
+        &[],
+        &[("TF_LOG", "TRACE"), ("TF_LOG_PATH", log.to_str().unwrap())],
+    );
+    assert!(!err.contains(CANARY), "{err}");
+    let file = std::fs::read_to_string(&log).unwrap();
+    assert!(file.contains("Starting provider"), "{file}");
+    assert!(!file.contains(CANARY), "{file}");
+
+    // The controls: TF_LOG_PROVIDER shows it, and so does --verbose, as today.
+    for (args, env) in [
+        (vec![], vec![("TF_LOG_PROVIDER", "DEBUG")]),
+        (
+            vec![],
+            vec![("TF_LOG", "DEBUG"), ("TF_LOG_PROVIDER", "trace")],
+        ),
+        (vec!["--verbose"], vec![("TF_LOG", "DEBUG")]),
+    ] {
+        let err = plan(&args, &env);
+        assert!(err.contains(&format!("json {CANARY}")), "{env:?}: {err}");
+        assert!(err.contains(&format!("plain {CANARY}")), "{env:?}: {err}");
+    }
+}
