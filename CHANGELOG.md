@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased (0.9.0-rc.2)
+## v0.9.0-rc.2 (2026-12-21, pre-release)
 
 ### Fixed
 
 - **A saved plan refused as stale by the engine's checks now prints only the refusal**, not the plan first (which could look as if it applied): when a resource it only reads changed, a file read by a function changed, or the configuration now expands other instances. The same holds for `apply -auto-approve`: its plan is now shown once it is known not to be stale.
 - **An apply refused by the engine's staleness checks now records its message**: `runs.error_message` held NULL for these `plan_stale` refusals, while every other refusal stored its message.
+- `docs/state-and-safety.md` now says what OpenTofu also does: a value a provider computes from a sensitive input (`terraform_data.output`, `random_pet.id` with a sensitive `prefix`) is not marked unless the provider's schema calls that attribute sensitive, so it shows in `state show`, `oxid query` and history.
+- `oxid --help` no longer has an em dash in the `init` line.
+
+### Added
+
+- `examples/agents/`: a cloud-free demo of two agents changing one SQLite state at the same time, a conflicting change refused naming the holder, a stale saved plan refused, and `oxid query` showing which agent did what.
+- `integrations/`: a Claude Code skill, an `AGENTS.md` for Codex and a GitHub Action example (pinned version, sha256-checked, plan only unless approved).
+- CONTRIBUTING, SECURITY and CODE_OF_CONDUCT, issue and pull request templates, and `docs/ARCHITECTURE.md`.
+- The README is rewritten for AI agents, with every snippet run on 0.8.0 and 0.9.0-rc.1. The old speed comparison page (`docs/benchmarks.md`) is removed.
 
 ## v0.9.0-rc.1 (2026-12-20, pre-release)
 
