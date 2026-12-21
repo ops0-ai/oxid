@@ -1,0 +1,15 @@
+# Shell for each pane of demo.gif. PANE is agent-a, agent-b or audit.
+unsetopt monitor
+setopt interactivecomments
+case $PANE in
+  agent-a) PROMPT='%B%F{cyan}agent-a%f%b $ '; export OXID_AGENT_ID=agent-a ;;
+  agent-b) PROMPT='%B%F{magenta}agent-b%f%b $ '; export OXID_AGENT_ID=agent-b ;;
+  *) PROMPT='%B%F{green}$%f%b ' ;;
+esac
+# Show only the lines that tell the story; the full output is unchanged otherwise.
+oxid() {
+  if [ "$1" = query ]; then command oxid "$@" 2>/dev/null; return; fi
+  command oxid "$@" 2>&1 |
+    grep --line-buffered -E 'Creating\.\.\.|Replacing\.\.\.|complete after|Apply complete|Error' |
+    sed -l -E 's/ \[[0-9]+\/[0-9]+\]//; s/ \[id=[^]]*\]//; s/ Total time: .*//; s/ pid=[0-9]+//; s/ host=[0-9a-f]+//; s/ since [^ ]+\. .*/./; s/(Error.*)/'$'\e''[1;31m\1'$'\e''[0m/'
+}

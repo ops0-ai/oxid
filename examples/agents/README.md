@@ -5,11 +5,12 @@ cloud account: it uses `hashicorp/random`, `hashicorp/time` and the built-in `te
 It takes about 17 seconds once the providers are cached. It exits non-zero if any expectation
 fails, so CI can run it.
 
-![The four steps below, run for real with oxid 0.9.0-rc.2](demo.gif)
+![agent-a and agent-b apply at the same time; agent-b is refused on the key agent-a holds; oxid query lists every run](demo.gif)
 
-The recording is `demo.tape` (record it again with `vhs examples/agents/demo.tape` from the
-repository root, after one run of `demo.sh` has cached the providers). It runs the same steps, with
-output filtered to the key lines and the lock holder's pid and host id masked.
+The GIF is a shorter version of steps 1, 2 and 4, recorded from real runs of oxid 0.9.0-rc.2 by
+[`gif/demo.tape`](gif) (`vhs examples/agents/gif/demo.tape` from the repository root, with vhs and
+tmux installed, after one run of `demo.sh` has cached the providers). Its panes show only the
+progress and result lines, without ids, timings and the lock holder's pid and host id.
 
 What it shows, step by step:
 
