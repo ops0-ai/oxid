@@ -129,7 +129,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize project — download providers, create state database
+    /// Initialize project: download providers, create state database
     Init {
         /// Select the newest provider and module versions allowed by the configuration, ignoring
         /// the versions recorded in .terraform.lock.hcl and modules.lock.json, and fetch git
