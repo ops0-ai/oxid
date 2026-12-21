@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[macro_use]
+mod stdout;
+
 pub mod config;
 pub mod cty;
 pub mod dag;

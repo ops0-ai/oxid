@@ -7386,10 +7386,14 @@ async fn refuse_changing_reads(
              applied. Re-run apply once that run is done."
         );
     }
-    anyhow::bail!(
-        "{dep} (read by this apply) is being changed by another run. Re-run apply once that \
-         run is done."
-    )
+    // Nothing applied yet: a refusal, recorded as one (`lock_held`).
+    Err(crate::state::error::Refused::error(
+        "lock_held",
+        format!(
+            "{dep} (read by this apply) is being changed by another run. Re-run apply once \
+             that run is done."
+        ),
+    ))
 }
 
 /// The managed resources whose values `idx` passes on: itself if it is one, else (a data

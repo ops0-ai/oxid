@@ -10,7 +10,7 @@ command -v "$OXID" >/dev/null || { echo "oxid not found: install it or set OXID=
 OXID=$(command -v "$OXID")
 case $OXID in /*) ;; *) OXID=$PWD/$OXID ;; esac # the script changes directory
 case $("$OXID" --version | head -n 1) in
-  "oxid v0."[0-8].* | "oxid 0."[0-8].*) echo "this demo needs oxid 0.9.0-rc.1 or later (run provenance): $("$OXID" --version | head -n 1)" >&2; exit 1 ;;
+  "oxid v0."[0-8].* | "oxid 0."[0-8].*) echo "this demo needs oxid 0.9.0 or later (run provenance): $("$OXID" --version | head -n 1)" >&2; exit 1 ;;
 esac
 CACHE=${OXID_DEMO_CACHE:-$HERE/.cache} # providers, kept between runs
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/oxid-agents.XXXXXX") || exit 1

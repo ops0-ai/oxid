@@ -5665,6 +5665,13 @@ resource "null_resource" "b" {{}}
         state_addresses(dir.path()),
         ["null_resource.a", "null_resource.b"]
     );
+    let run = query(
+        dir.path(),
+        "SELECT status, error_code FROM runs WHERE operation = 'destroy'",
+    );
+    assert_eq!(run.len(), 1, "{run:?}");
+    assert_eq!(run[0]["status"], "refused", "{run:?}");
+    assert_eq!(run[0]["error_code"], "plan_stale", "{run:?}");
 }
 
 /// `-refresh=false` destroys from stored state without reading anything: the object deleted
@@ -6245,6 +6252,88 @@ output "a_id" {{
         &["plan", "-destroy", "-target=null_resource.a"],
     ));
     assert!(out.contains("and those that depend on them"), "{out}");
+}
+
+/// An apply whose stdout is closed (`oxid apply | head -1`) still finishes and records its run.
+#[test]
+fn apply_with_closed_stdout_finishes_its_run() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\nresource \"null_resource\" \"b\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "apply", "-auto-approve"])
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert!(child.wait().unwrap().success());
+    let runs = query(dir.path(), "SELECT status FROM runs");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "succeeded");
+    assert_eq!(
+        state_addresses(dir.path()),
+        ["null_resource.a", "null_resource.b"]
+    );
+}
+
+/// Before a command takes locks, a closed stdout still ends it quietly with status 141.
+#[test]
+fn closed_stdout_before_any_run_exits_141() {
+    let dir = project(&format!("{NULL_ONLY}\n"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .arg("version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(141),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// A destroy refused by a held lock is recorded as a `refused` run, as an apply is.
+#[test]
+fn refused_destroy_is_recorded() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    db.execute(
+        "INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, \
+         lock_id, operation, expires_at) SELECT 'null_resource.a', id, '2026-01-01T00:00:00Z', \
+         'them@elsewhere pid=1 host=other id=x', 'l1', 'apply', '2999-01-01T00:00:00Z' \
+         FROM workspaces",
+        [],
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["destroy", "-auto-approve"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let runs = query(
+        dir.path(),
+        "SELECT status, error_code FROM runs WHERE operation = 'destroy'",
+    );
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "refused");
+    assert_eq!(runs[0]["error_code"], "lock_held");
+    assert_eq!(state_addresses(dir.path()), ["null_resource.a"]);
 }
 
 /// An apply refused by a held lock prints only the refusal (no plan), and is recorded as a

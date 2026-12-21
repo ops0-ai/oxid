@@ -863,6 +863,12 @@ resource "null_resource" "r" {{
         "{out}"
     );
     assert!(!out.contains("null_resource.r: Creating"), "{out}");
+    let run = query(
+        dir.path(),
+        "SELECT status, error_code FROM runs WHERE status IN ('refused', 'failed')",
+    );
+    assert_eq!(run[0]["status"], "refused", "{run:?}");
+    assert_eq!(run[0]["error_code"], "lock_held", "{run:?}");
     ok(other.wait_with_output().unwrap());
     // Once that run is done, the change applies.
     let out = ok(oxid_env(

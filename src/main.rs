@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 /// SIGPIPE stays ignored (Rust's default): with it fatal, a write to a provider's unix socket
 /// after the provider closed it killed oxid on Linux mid-run. A closed stdout (`oxid graph |
-/// head`) instead exits quietly with the status a SIGPIPE death gives.
+/// head`) instead exits quietly with the status a SIGPIPE death gives, unless a run has
+/// started (`stdout::run_started`): that finishes, its output dropped.
 fn quiet_broken_stdout() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -26,6 +27,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use tracing::Instrument;
+
+#[macro_use]
+mod stdout;
 
 mod config;
 mod cty;
@@ -1624,6 +1628,7 @@ async fn begin_run(
     resources_planned: i32,
     provenance: &state::models::RunProvenance,
 ) -> Result<Run> {
+    stdout::run_started();
     let started = std::time::Instant::now();
     let id = backend
         .start_run(workspace_id, operation, resources_planned, provenance)
@@ -2599,8 +2604,14 @@ async fn cmd_apply(
                 // recorded with its message, as `record_refusal` records one.
                 let (status, code, message, e) = match refusal(&e) {
                     Some(r) => {
-                        let e =
-                            state::error::Refused::error(r.code, format!("{} {replan}", r.message));
+                        // A read held by another run is not a stale plan: no advice to plan again.
+                        let e = match r.code {
+                            "lock_held" => state::error::Refused::error(r.code, r.message.clone()),
+                            _ => state::error::Refused::error(
+                                r.code,
+                                format!("{} {replan}", r.message),
+                            ),
+                        };
                         let message = Some(format!("{e:#}"));
                         (state::models::run_status::REFUSED, r.code, message, e)
                     }
@@ -3043,6 +3054,7 @@ async fn acquire_run_locks(
     if addresses.is_empty() {
         return Ok(Vec::new());
     }
+    stdout::run_started();
     reap_dead_runs(backend, workspace_id).await?;
     let started = std::time::Instant::now();
     let mut delay = std::time::Duration::from_secs(1);
@@ -3490,7 +3502,9 @@ async fn cmd_destroy(
 
     let ws = selected_workspace(cli, &*backend).await?;
     reap_dead_runs(&*backend, &ws.id).await?;
-    check_pending(cli, &*backend, &ws.id, None, true).await?;
+    if let Err(e) = check_pending(cli, &*backend, &ws.id, None, true).await {
+        return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
+    }
 
     // What this destroy removes, and the versions it is based on (re-checked under the locks)
     let mut rows = backend
@@ -3508,7 +3522,9 @@ async fn cmd_destroy(
         output::json_ui::destroy_nothing();
         if targets.is_empty() {
             let clear = backend.clear_outputs(&ws.id, "");
-            with_workspace_lock(cli, &*backend, &ws.id, clear).await?;
+            if let Err(e) = with_workspace_lock(cli, &*backend, &ws.id, clear).await {
+                return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
+            }
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
         } else {
             println!(
@@ -3637,7 +3653,11 @@ async fn cmd_destroy(
             return Err(e);
         }
     }
-    let locks = acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await?;
+    let locks = match acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await
+    {
+        Ok(locks) => locks,
+        Err(e) => return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await),
+    };
     let destroyed = hold_run_locks(&*backend, &locks, async {
         let mut rows = backend
             .list_resources(&ws.id, &ResourceFilter::default())
@@ -3651,7 +3671,11 @@ async fn cmd_destroy(
                 .iter()
                 .any(|a| planned_versions.get(a) != current.get(a))
         {
-            bail!("State changed after this destroy plan was made (another run?). Re-run destroy.");
+            let e = state::error::Refused::error(
+                "plan_stale",
+                "State changed after this destroy plan was made (another run?). Re-run destroy.",
+            );
+            return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
         }
         let run = begin_run(
             &*backend,
