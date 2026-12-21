@@ -4954,8 +4954,8 @@ pub(crate) fn go_regex(pattern: &str) -> Result<regex::Regex> {
                     out.push('^');
                     i += 1;
                 }
-                // A `]` first in the class is a literal.
-                class_start = i + 1;
+                // A `]` first in the class is a literal; any later `]` closes it.
+                class_start = i;
                 if c.get(i) == Some(&']') {
                     out.push_str("\\]");
                     i += 1;

@@ -297,6 +297,22 @@ fn test_log_matches_opentofu_built_for_the_same_cpu() {
     assert_eq!(eval("tostring(log(1524, 2))"), json!(want[1]));
 }
 
+/// A one-character class (`[a]`, `[^x]`) closes at its `]`, so a class after it is a class
+/// too (0.9.0 escaped the second `[`). Values from OpenTofu 1.11.5.
+#[test]
+fn test_regex_one_character_class_closes_before_the_next_class() {
+    let ctx = EvalContext::plan_only(HashMap::new());
+    let eval = |src: &str| eval_expression(&parse_expression_str(src).unwrap(), &ctx).unwrap();
+    assert_eq!(
+        eval(
+            r#"[length(regexall("^[^x]+[a]$", "ra")), length(regexall("[r][a]", "ra")),
+                length(regexall("^[^%]+[^ %.]$", "role_assignment")),
+                length(regexall("[]a][b]", "]b")), replace("a]b", "/[]][b]/", "X")]"#
+        ),
+        json!([1, 1, 1, 1, "aX"])
+    );
+}
+
 #[test]
 fn test_numbers_keep_their_precision_through_functions() {
     // `pow` gives a 53-bit number; a function passing it on keeps those bits, so arithmetic on
