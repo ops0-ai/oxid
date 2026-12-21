@@ -935,8 +935,6 @@ fn test_tf_log_json_lines_carry_hclog_keys() {
         for key in ["@level", "@message", "@module", "@timestamp"] {
             assert!(line.get(key).is_some(), "{key} in {line}");
         }
-        let module = line["@module"].as_str().unwrap();
-        assert!(module == "oxid" || module.starts_with("oxid."), "{line}");
         let ts = line["@timestamp"].as_str().unwrap();
         chrono::DateTime::parse_from_rfc3339(ts).unwrap();
         // Microseconds: `…:SS.ffffff±HH:MM`.
@@ -948,6 +946,7 @@ fn test_tf_log_json_lines_carry_hclog_keys() {
         .find(|l| l["@message"] == "Node completed")
         .unwrap_or_else(|| panic!("{lines:#?}"));
     assert_eq!(node["@level"], "debug");
+    assert_eq!(node["@module"], "oxid.dag.walker");
     assert!(node.get("address").is_some(), "{node}");
     assert!(lines
         .iter()
@@ -999,6 +998,24 @@ fn test_tf_log_path_is_owner_only_appends_and_leaves_stderr_alone() {
     }
     let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+
+    // A saved plan, the value given by `-var` and by `TF_VAR_`: still none of it.
+    let (secret_var, secret_env) = ("SECRET-0c9e4f21", "SECRET-a83b6d07");
+    let var_arg = format!("s={secret_var}");
+    let (o, _) = oxid(
+        dir.path(),
+        &["plan", "-out", "tfplan", "-var", &var_arg],
+        &[
+            ("TF_VAR_s", secret_env),
+            ("TF_LOG", "TRACE"),
+            ("TF_LOG_PATH", log_arg),
+        ],
+    );
+    succeeded(&o);
+    let first = std::fs::read_to_string(&log).unwrap();
+    for s in [secret, secret_var, secret_env] {
+        assert!(!first.contains(s), "{s} in {first}");
+    }
 
     let (o, _) = apply(
         dir.path(),

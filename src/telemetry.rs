@@ -159,9 +159,11 @@ fn tf_log_level(var: &str) -> Option<(&'static str, bool)> {
 
 /// Never global, so dependencies' internals (h2, hyper, sqlx) do not flood the output. The
 /// targets are disjoint: `EnvFilter` matches by prefix, and `run_span` does not start `oxid`.
+/// `oxid::executor::terraform` relays a terraform child's raw output, as provider stderr is.
 fn scoped_filter(oxid: &str, provider: &str) -> EnvFilter {
     EnvFilter::new(format!(
-        "warn,oxid={oxid},provider_stderr={provider},run_span=off,run_audit=off"
+        "warn,oxid={oxid},oxid::executor::terraform={provider},provider_stderr={provider},\
+         run_span=off,run_audit=off"
     ))
 }
 
