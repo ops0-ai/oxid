@@ -413,7 +413,7 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     // only feeds a provider's User-Agent.
                     "provider_meta" => settings.provider_meta = true,
                     "encryption" if settings.encryption.is_some() => {
-                        bail!("terraform: only one encryption block is allowed")
+                        bail!("Duplicate encryption configuration: only one encryption block is allowed")
                     }
                     "encryption" => {
                         settings.encryption = Some(
@@ -443,6 +443,7 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
 /// decrypted.
 fn parse_encryption_block(block: &hcl::Block) -> Result<EncryptionConfig> {
     let mut enc = EncryptionConfig::default();
+    let mut seen_remote = false;
     let once = |slot: &mut Option<EncryptionTarget>, b: &hcl::Block| {
         if slot.is_some() {
             bail!("only one `{}` block is allowed", b.identifier());
@@ -474,7 +475,11 @@ fn parse_encryption_block(block: &hcl::Block) -> Result<EncryptionConfig> {
             }
             "state" => once(&mut enc.state, b)?,
             "plan" => once(&mut enc.plan, b)?,
+            "remote_state_data_sources" if seen_remote => {
+                bail!("Duplicate remote_state_data_sources block")
+            }
             "remote_state_data_sources" => {
+                seen_remote = true;
                 for inner in b.body().iter() {
                     match inner {
                         hcl::Structure::Block(d) if d.identifier() == "default" => {
@@ -524,8 +529,16 @@ fn parse_encryption_target(block: &hcl::Block, enforced: bool) -> Result<Encrypt
     for structure in block.body().iter() {
         match structure {
             hcl::Structure::Attribute(a) => match a.key() {
-                "method" => target.method = Some(hcl_expr_to_expression(a.expr())?),
-                "enforced" if enforced => target.enforced = literal_bool(a.expr(), "enforced")?,
+                // tf.json may write the reference as a plain string, as OpenTofu reads it.
+                "method" => {
+                    target.method = Some(match a.expr() {
+                        hcl::Expression::String(s) => parse_expression_str(s)?,
+                        e => hcl_expr_to_expression(e)?,
+                    })
+                }
+                "enforced" if enforced => {
+                    target.enforced = constant_bool(a.expr(), "encryption", "enforced")?
+                }
                 other => bail!(
                     "Unsupported argument: An argument named \"{other}\" is not expected here."
                 ),
@@ -572,6 +585,8 @@ fn is_literal(e: &Expression) -> bool {
         Expression::Template(parts) => {
             literal &= parts.iter().all(|p| matches!(p, TemplatePart::Literal(_)))
         }
+        // `-1`: its operand decides.
+        Expression::UnaryOp { .. } => {}
         _ => literal = false,
     });
     literal
@@ -829,8 +844,9 @@ fn parse_resource_body(
                         .find(|a| kind == "ephemeral" && a.key() != "enabled")
                     {
                         bail!(
-                            "Invalid lifecycle argument: The argument \"{}\" cannot be used in \
-                             ephemeral resources.",
+                            "Invalid lifecycle configuration for ephemeral resource: The \
+                             lifecycle argument \"{}\" cannot be used in ephemeral resources. \
+                             This is meant to be used strictly in \"resource\" blocks.",
                             a.key()
                         );
                     }
@@ -1466,11 +1482,12 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
             }
             hcl::Structure::Block(inner) => match inner.identifier() {
                 // OpenTofu 1.11: `enabled` is the only argument.
-                "lifecycle" if std::mem::replace(&mut seen_lifecycle, true) => bail!(
+                "lifecycle" if seen_lifecycle => bail!(
                     "module \"{name}\": Duplicate lifecycle block: This module call already has \
                      a lifecycle block."
                 ),
                 "lifecycle" => {
+                    seen_lifecycle = true;
                     for s in inner.body().iter() {
                         match s {
                             hcl::Structure::Attribute(a) if a.key() == "enabled" => {
@@ -1614,10 +1631,11 @@ fn parse_removed_block(block: &hcl::Block, at: &At) -> Result<RemovedBlock> {
         }
     }
     let from: String = from.context("removed: `from` is required")?;
-    if from.starts_with("module.") && !provisioners.is_empty() {
+    let module = crate::config::address::ModuleInstance::parse(&from).is_ok_and(|m| !m.is_root());
+    if module && !provisioners.is_empty() {
         bail!(
-            "Invalid \"removed.provisioner\" block: provisioners in a \"removed\" block can \
-             only target resources, not `{from}`."
+            "Invalid \"removed\" block: provisioners in a \"removed\" block can only target \
+             resources. Found one block that is targeting a module: `{from}`."
         );
     }
     Ok(RemovedBlock {
@@ -1653,16 +1671,17 @@ fn parse_check_block(block: &hcl::Block, at: &At) -> Result<CheckBlock> {
                     (b.body().attributes()).find(|a| ["count", "for_each"].contains(&a.key()))
                 {
                     bail!(
-                        "{what}: Invalid \"{}\" argument: \"{}\" is not supported within nested \
-                         data blocks.",
+                        "{what}: Invalid \"{}\" attribute: \"{}\" is not supported within \
+                         nested data blocks.",
                         a.key(),
                         a.key()
                     );
                 }
                 if b.body().blocks().any(|i| i.identifier() == "lifecycle") {
                     bail!(
-                        "{what}: Unsupported block type: Nested data blocks do not support \
-                         \"lifecycle\" blocks."
+                        "{what}: Invalid lifecycle block: Nested data blocks do not support \
+                         \"lifecycle\" blocks, as the lifecycle is managed by the containing \
+                         block."
                     );
                 }
                 let (t, n) = (t.as_str().to_string(), n.as_str().to_string());

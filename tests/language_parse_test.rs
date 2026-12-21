@@ -749,8 +749,8 @@ fn unbuilt_constructs_parse_and_are_refused_before_a_plan() {
         .unwrap();
 }
 
-/// Through the CLI: `plan`, `apply` and `destroy` stop before the engine, so nothing runs (no
-/// provisioner side effect) and nothing is applied or deleted.
+/// Through the CLI: `plan`, `apply` and `destroy` refuse when the configuration is loaded,
+/// before they open state or call the engine (no refusal comes from anywhere later).
 #[test]
 fn unbuilt_constructs_stop_plan_apply_and_destroy() {
     for (what, src) in UNBUILT {
@@ -815,6 +815,44 @@ fn review_refusals_and_merges() {
         let e = err_of(hcl(src));
         assert!(e.contains(want), "{src}\n{e}");
     }
+
+    // A resource in a module may be removed with its destroy-time provisioners.
+    let ws = hcl(
+        "removed {\n  from = module.m.terraform_data.a\n  provisioner \"local-exec\" {\n    when    = destroy\n    command = \"x\"\n  }\n}\n",
+    )
+    .unwrap();
+    assert_eq!(ws.removed[0].provisioners.len(), 1);
+    // `enforced` is a constant expression, as OpenTofu reads it.
+    let ws =
+        hcl("terraform {\n  encryption {\n    plan {\n      enforced = !false\n    }\n  }\n}\n")
+            .unwrap();
+    assert!(
+        ws.terraform_settings
+            .unwrap()
+            .encryption
+            .unwrap()
+            .plan
+            .unwrap()
+            .enforced
+    );
+    // tf.json may write a method reference as a plain string.
+    let ws =
+        json(r#"{"terraform": {"encryption": {"state": {"method": "method.unencrypted.u"}}}}"#)
+            .unwrap();
+    let state = ws
+        .terraform_settings
+        .unwrap()
+        .encryption
+        .unwrap()
+        .state
+        .unwrap();
+    assert_eq!(state.method, Some(reference("method.unencrypted.u")));
+    // A negative number is a literal backend argument.
+    let ws = hcl("terraform {\n  backend \"s3\" {\n    max_retries = -1\n  }\n}\n").unwrap();
+    let Some(BackendConfig::S3 { non_literal, .. }) = ws.terraform_settings.unwrap().backend else {
+        panic!("not s3");
+    };
+    assert!(non_literal.is_empty(), "{non_literal:?}");
 
     // Several terraform blocks in one file merge: an enforced encryption is not lost.
     let enforced = "terraform {\n  encryption {\n    method \"unencrypted\" \"u\" {}\n    state {\n      method   = method.unencrypted.u\n      enforced = true\n    }\n  }\n}\n";

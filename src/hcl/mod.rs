@@ -52,28 +52,22 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
     Ok(workspace)
 }
 
-/// `encryption` with `enforced = true` asks that nothing be written unencrypted, and oxid's
-/// database is not encrypted by it. Until the commands that write refuse it (design 0007,
-/// section 5.9), it is refused for every command that reads the root configuration.
+/// `encryption` with `enforced = true` (only `state` and `plan` take it) asks that nothing be
+/// written unencrypted, and oxid's database is not encrypted by it. Until the commands that
+/// write refuse it (design 0007, section 5.9), every command that reads the root configuration
+/// refuses it. (`import tfstate <path>`, `sync --state-file` and `state rm` / `mv` read no
+/// configuration, so this does not reach them.)
 fn refuse_enforced_encryption(workspace: &WorkspaceConfig) -> Result<()> {
     let Some(enc) = (workspace.terraform_settings.as_ref()).and_then(|t| t.encryption.as_ref())
     else {
         return Ok(());
     };
-    let mut targets: Vec<(String, &crate::config::types::EncryptionTarget)> = Vec::new();
-    targets.extend(enc.state.iter().map(|t| ("state".to_string(), t)));
-    targets.extend(enc.plan.iter().map(|t| ("plan".to_string(), t)));
-    targets.extend(
-        (enc.remote_state_default.iter())
-            .map(|t| ("remote_state_data_sources.default".to_string(), t)),
-    );
-    targets.extend((enc.remote_state_data_sources.iter()).map(|(a, t)| {
-        (
-            format!("remote_state_data_sources.remote_state_data_source \"{a}\""),
-            t,
-        )
-    }));
-    if let Some((name, _)) = targets.iter().find(|(_, t)| t.enforced) {
+    let enforced =
+        |t: &Option<crate::config::types::EncryptionTarget>| t.as_ref().is_some_and(|t| t.enforced);
+    if let Some(name) = [("state", &enc.state), ("plan", &enc.plan)]
+        .into_iter()
+        .find_map(|(n, t)| enforced(t).then_some(n))
+    {
         anyhow::bail!(
             "terraform.encryption.{name}: `enforced = true` is not supported yet: oxid keeps \
              state and plans in its own database and files, which this block does not encrypt"
