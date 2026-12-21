@@ -7,12 +7,17 @@ body:
       value: |
         Thanks for reporting a bug. Please fill out the details below.
 
+        **Redact secrets before you paste anything.** Configurations, plans, logs and state can
+        hold passwords, keys, tokens and account IDs. Replace them with placeholders.
+
+        Found a security problem? Don't open an issue: follow [SECURITY.md](https://github.com/ops0-ai/oxid/blob/main/SECURITY.md).
+
   - type: input
     id: version
     attributes:
       label: Oxid Version
-      description: Output of `oxid --version`
-      placeholder: "oxid 0.1.0"
+      description: First line of `oxid version`
+      placeholder: "oxid v0.8.0"
     validations:
       required: true
 
@@ -28,7 +33,7 @@ body:
     id: reproduce
     attributes:
       label: Steps to Reproduce
-      description: Minimal steps to reproduce the issue
+      description: Minimal steps to reproduce the issue, with the exact commands you ran
       value: |
         1.
         2.
@@ -39,16 +44,38 @@ body:
   - type: textarea
     id: config
     attributes:
-      label: Config (if relevant)
-      description: The .tf or .yaml config that triggers the issue
+      label: Minimal configuration
+      description: |
+        The smallest .tf (or .tf.json / .yaml) that triggers the issue. Providers that need no
+        cloud account (random, null, local, time) make a bug much quicker to reproduce.
       render: hcl
+
+  - type: textarea
+    id: providers
+    attributes:
+      label: Provider versions
+      description: Output of `oxid providers`, or the provider versions from `.terraform.lock.hcl`
+      render: shell
 
   - type: textarea
     id: logs
     attributes:
       label: Error Output
-      description: Paste the relevant error output
+      description: |
+        The relevant output. If you can, run the failing command again with `-v`
+        (for example `oxid -v plan`) and paste that.
       render: shell
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: State backend
+      options:
+        - SQLite (default)
+        - PostgreSQL
+        - Not sure
+    validations:
+      required: true
 
   - type: dropdown
     id: os
@@ -62,3 +89,9 @@ body:
         - Other
     validations:
       required: true
+
+  - type: textarea
+    id: opentofu
+    attributes:
+      label: Terraform or OpenTofu behavior (optional)
+      description: If the same configuration works differently with `terraform` or `tofu`, say which version and what it does.

@@ -7,11 +7,14 @@ body:
       value: |
         Thanks for suggesting a feature. Please describe what you'd like.
 
+        Large changes start with a design doc in `docs/design/` once the problem is agreed; see
+        [CONTRIBUTING.md](https://github.com/ops0-ai/oxid/blob/main/CONTRIBUTING.md#design-docs).
+
   - type: textarea
     id: problem
     attributes:
       label: Problem
-      description: What problem does this solve? What's the use case?
+      description: What problem does this solve? What's the use case? Who runs into it (a person, a CI job, an AI agent)?
     validations:
       required: true
 
@@ -19,9 +22,15 @@ body:
     id: solution
     attributes:
       label: Proposed Solution
-      description: How should this work? What would the user experience look like?
+      description: How should this work? What would the user experience look like (commands, flags, output)?
     validations:
       required: true
+
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Terraform or OpenTofu equivalent
+      description: Does Terraform or OpenTofu already do this? If so, how, so oxid can match it.
 
   - type: textarea
     id: alternatives
@@ -36,12 +45,21 @@ body:
       options:
         - CLI / Commands
         - HCL Parsing
+        - Modules
         - Provider Protocol (gRPC)
         - State Management
         - DAG / Parallelism
         - Plan / Apply Output
+        - Agents / Automation
         - YAML Config
         - Documentation
         - Other
     validations:
       required: true
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to work on this myself

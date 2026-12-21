@@ -1,0 +1,12 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://oxid.sh/docs
+    about: Installation, commands, state and the limits of Terraform compatibility.
+  - name: Security vulnerability
+    url: https://github.com/ops0-ai/oxid/security/advisories/new
+    about: Report security problems privately, never in a public issue.
+  # Uncomment once GitHub Discussions is enabled for the repository:
+  # - name: Questions and ideas
+  #   url: https://github.com/ops0-ai/oxid/discussions
+  #   about: Ask a question or share how you use oxid.
