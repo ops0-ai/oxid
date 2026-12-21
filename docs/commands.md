@@ -91,6 +91,9 @@ oxid query "SELECT address, action, captured_at FROM resource_history ORDER BY c
 
 #### Run provenance: who and what ran it
 
+New in 0.9.0-rc.1 (release candidate). In stable 0.8.0, a run row says who ran it only in
+`holder` (the process) and `agent_id` (`OXID_AGENT_ID`).
+
 Every run row records who or what started it, which machine it ran on, and which cloud
 identities its providers were configured with: `apply`, `destroy`, `sync`, `import tfstate`,
 `import ADDRESS ID` (operation `import resource`), `state rm`, refused runs, and `plan -out`
@@ -227,7 +230,7 @@ resource ID, action and provider; the `apply.summary` event carries the counts a
 {"timestamp":"2026-12-13T19:26:46.730552Z","level":"INFO","fields":{"message":"Apply complete","event":"apply.summary","added":0,"changed":1,"destroyed":0,"failed":0,"skipped":0,"elapsed_secs":0},"target":"oxid::executor::engine"}
 ```
 
-Lines logged inside a run also carry `span` and `spans` (the root span `oxid`, and the phase and
+New in 0.9.0-rc.1: lines logged inside a run also carry `span` and `spans` (the root span `oxid`, and the phase and
 resource spans below it, with their attributes). Two audit events mark each run row:
 `run.started` (target `run_audit`: `run_id`, `operation` and the provenance fields of the root
 span) when it is written, and `run.completed` (`run_id`, `operation`, `status`, `error_code`,
@@ -236,6 +239,8 @@ is logged even when the row could not be updated. Keys are only added: nothing i
 removed.
 
 #### OpenTelemetry (experimental)
+
+New in 0.9.0-rc.1 (release candidate).
 
 oxid exports traces and the two audit events over OTLP (http/protobuf), with OpenTofu's switches:
 
@@ -333,7 +338,7 @@ oxid show tfplan                       # show a saved plan (sensitive values mas
 oxid apply                             # apply changes (exit 1 if you decline)
 oxid apply tfplan                      # apply exactly the saved plan, without a prompt (same -var/-var-file)
 oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy takes -json too)
-oxid apply --reason "rotate keys"      # record why with the run (any command; OXID_REASON too)
+oxid apply --reason "rotate keys"      # record why with the run (0.9.0-rc.1; any command; OXID_REASON too)
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
