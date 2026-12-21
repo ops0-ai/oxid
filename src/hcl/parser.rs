@@ -301,8 +301,12 @@ pub(crate) fn parse_hcl_body(
                 let ctx = || format!("{}: in {} block", file_str, block_label(&block));
                 match ident.as_str() {
                     "terraform" => {
-                        workspace.terraform_settings =
-                            Some(parse_terraform_block(&block).with_context(ctx)?);
+                        let settings = parse_terraform_block(&block).with_context(ctx)?;
+                        crate::hcl::merge_terraform_settings(
+                            &mut workspace.terraform_settings,
+                            Some(settings),
+                        )
+                        .with_context(ctx)?;
                     }
                     "provider" => {
                         if let Some(provider) =
@@ -443,7 +447,9 @@ fn parse_encryption_block(block: &hcl::Block) -> Result<EncryptionConfig> {
         if slot.is_some() {
             bail!("only one `{}` block is allowed", b.identifier());
         }
-        *slot = Some(parse_encryption_target(b).with_context(|| b.identifier().to_string())?);
+        let enforced = matches!(b.identifier(), "state" | "plan");
+        *slot =
+            Some(parse_encryption_target(b, enforced).with_context(|| b.identifier().to_string())?);
         Ok(())
     };
     for structure in block.body().iter() {
@@ -478,9 +484,12 @@ fn parse_encryption_block(block: &hcl::Block) -> Result<EncryptionConfig> {
                             if d.identifier() == "remote_state_data_source" =>
                         {
                             let [address] = d.labels() else {
-                                bail!("a `remote_state_data_source` block needs one label, its address");
+                                bail!(
+                                    "a `remote_state_data_source` block needs one label, its \
+                                     address"
+                                );
                             };
-                            let target = parse_encryption_target(d).with_context(|| {
+                            let target = parse_encryption_target(d, false).with_context(|| {
                                 format!("remote_state_data_source \"{}\"", address.as_str())
                             })?;
                             enc.remote_state_data_sources
@@ -505,7 +514,8 @@ fn parse_encryption_block(block: &hcl::Block) -> Result<EncryptionConfig> {
 }
 
 /// A `state`, `plan`, `default` or `remote_state_data_source` block, or a `fallback` in one.
-fn parse_encryption_target(block: &hcl::Block) -> Result<EncryptionTarget> {
+/// `enforced`: whether `enforced` may be set (`state` and `plan` only, as in OpenTofu).
+fn parse_encryption_target(block: &hcl::Block, enforced: bool) -> Result<EncryptionTarget> {
     let mut target = EncryptionTarget {
         method: None,
         enforced: false,
@@ -515,14 +525,16 @@ fn parse_encryption_target(block: &hcl::Block) -> Result<EncryptionTarget> {
         match structure {
             hcl::Structure::Attribute(a) => match a.key() {
                 "method" => target.method = Some(hcl_expr_to_expression(a.expr())?),
-                "enforced" => target.enforced = literal_bool(a.expr(), "enforced")?,
-                other => bail!("unknown argument `{other}`"),
+                "enforced" if enforced => target.enforced = literal_bool(a.expr(), "enforced")?,
+                other => bail!(
+                    "Unsupported argument: An argument named \"{other}\" is not expected here."
+                ),
             },
             hcl::Structure::Block(b) if b.identifier() == "fallback" => {
                 if target.fallback.is_some() {
                     bail!("only one `fallback` block is allowed");
                 }
-                let fallback = parse_encryption_target(b).context("fallback")?;
+                let fallback = parse_encryption_target(b, false).context("fallback")?;
                 target.fallback = Some(Box::new(fallback));
             }
             hcl::Structure::Block(b) => bail!("unexpected `{}` block", b.identifier()),
@@ -735,8 +747,11 @@ fn parse_resource_block(block: &hcl::Block, at: &At) -> Result<Option<ResourceCo
         .iter()
         .map(|l| l.as_str().to_string())
         .collect();
-    if labels.len() < 2 {
-        return Ok(None);
+    if labels.len() != 2 {
+        bail!(
+            "a `{}` block needs two labels, its type and its name",
+            block.identifier()
+        );
     }
 
     parse_resource_body(block, labels[0].clone(), labels[1].clone(), at)
@@ -807,6 +822,16 @@ fn parse_resource_body(
                     if block.identifier() == "data" && destroy {
                         bail!(
                             "Unsupported argument: An argument named \"destroy\" is not expected here (in a data block's lifecycle)."
+                        );
+                    }
+                    // An ephemeral resource's lifecycle takes conditions and `enabled` only.
+                    if let Some(a) = (inner_block.body().attributes())
+                        .find(|a| kind == "ephemeral" && a.key() != "enabled")
+                    {
+                        bail!(
+                            "Invalid lifecycle argument: The argument \"{}\" cannot be used in \
+                             ephemeral resources.",
+                            a.key()
                         );
                     }
                     lifecycle = parse_lifecycle_block(inner_block)?
@@ -926,7 +951,10 @@ fn parse_provisioner_block(
                     "{what}: Reserved block type name in provisioner block: The block type name \
                      \"lifecycle\" is reserved for use by OpenTofu in a future version."
                 ),
-                _ => add_nested_block(&mut config, inner, block.body()).context(what.clone())?,
+                other => bail!(
+                    "{what}: Unsupported block type: Blocks of type \"{other}\" are not \
+                     expected here."
+                ),
             },
         }
     }
@@ -1570,6 +1598,7 @@ fn parse_removed_block(block: &hcl::Block, at: &At) -> Result<RemovedBlock> {
             hcl::Structure::Block(inner) if inner.identifier() == "provisioner" => {
                 let location = at.provisioner(provisioners.len());
                 let p = parse_provisioner_block(inner, location)?;
+
                 if p.when != ProvisionerWhen::Destroy {
                     bail!(
                         "Invalid \"removed.provisioner\" block: \"removed\" blocks can only \
@@ -1584,8 +1613,15 @@ fn parse_removed_block(block: &hcl::Block, at: &At) -> Result<RemovedBlock> {
             }
         }
     }
+    let from: String = from.context("removed: `from` is required")?;
+    if from.starts_with("module.") && !provisioners.is_empty() {
+        bail!(
+            "Invalid \"removed.provisioner\" block: provisioners in a \"removed\" block can \
+             only target resources, not `{from}`."
+        );
+    }
     Ok(RemovedBlock {
-        from: from.context("removed: `from` is required")?,
+        from,
         destroy,
         provisioners,
     })
@@ -1612,6 +1648,23 @@ fn parse_check_block(block: &hcl::Block, at: &At) -> Result<CheckBlock> {
                 let [t, n] = b.labels() else {
                     bail!("{what}: a data block needs two labels, its type and its name");
                 };
+                // As OpenTofu: one instance, no lifecycle.
+                if let Some(a) =
+                    (b.body().attributes()).find(|a| ["count", "for_each"].contains(&a.key()))
+                {
+                    bail!(
+                        "{what}: Invalid \"{}\" argument: \"{}\" is not supported within nested \
+                         data blocks.",
+                        a.key(),
+                        a.key()
+                    );
+                }
+                if b.body().blocks().any(|i| i.identifier() == "lifecycle") {
+                    bail!(
+                        "{what}: Unsupported block type: Nested data blocks do not support \
+                         \"lifecycle\" blocks."
+                    );
+                }
                 let (t, n) = (t.as_str().to_string(), n.as_str().to_string());
                 data = parse_resource_body(b, t, n, &at.nested()).context(what.clone())?;
             }
@@ -1674,6 +1727,14 @@ fn parse_import_block(block: &hcl::Block, at: &At) -> Result<ImportBlock> {
                 to = Some(match attr.expr() {
                     hcl::Expression::String(s) if at.file.ends_with(".json") => {
                         parse_expression_str(s).context("import.to")?
+                    }
+                    hcl::Expression::String(_) | hcl::Expression::TemplateExpr(_)
+                        if !at.file.ends_with(".json") =>
+                    {
+                        bail!(
+                            "import: Invalid import address expression: `to` must be a resource \
+                         address, written without quotes."
+                        )
                     }
                     _ => expr()?,
                 })
@@ -2363,6 +2424,10 @@ fn deprecation(expr: &hcl::Expression, kind: &str, name: &str) -> Result<String>
     let e = hcl_expr_to_expression(expr).with_context(what)?;
     check_constant(&e).with_context(what)?;
     match eval_expression(&e, &EvalContext::plan_only(HashMap::new())).with_context(what)? {
+        serde_json::Value::String(s) if s.is_empty() => bail!(
+            "{}: Invalid `deprecated` value: the message must not be empty",
+            what()
+        ),
         serde_json::Value::String(s) => Ok(s),
         v @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => Ok(v.to_string()),
         _ => bail!("{}: Unsuitable value type: a string is required", what()),

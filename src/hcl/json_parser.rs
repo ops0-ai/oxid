@@ -384,6 +384,9 @@ fn convert_nested_blocks(
         }
         // A labeled block, {"local-exec": {...}}, or a list of them to keep their order:
         // [{"local-exec": {...}}, {"remote-exec": {...}}].
+        // shortcut: serde_json sorts object keys, so several types in one object
+        // ({"remote-exec": .., "local-exec": ..}) run in name order, not source order; enable
+        // serde_json's preserve_order if a configuration relies on that form.
         "provisioner" => match value {
             JsonValue::Array(items) => items
                 .iter()

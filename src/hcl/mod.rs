@@ -135,7 +135,8 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
         let content = std::fs::read_to_string(file)?;
         let (body, lines) = parser::hcl_body(&content, file)?;
         check_declarations(&mut declared, &body, &lines.blocks, file)?;
-        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?);
+        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?)
+            .with_context(|| file.display().to_string())?;
     }
 
     for file in &tf_json_files {
@@ -144,7 +145,8 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
         let body = json_parser::tf_json_body(&content, file)?;
         check_declarations(&mut declared, &body, &[], file)?;
         let lines = parser::Lines::default();
-        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?);
+        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?)
+            .with_context(|| file.display().to_string())?;
     }
 
     workspace.resolve_provider_sources();
@@ -209,12 +211,27 @@ fn check_declarations(
                 format!("A {t} ephemeral resource named \"{n}\" was already declared"),
                 "Resource names must be unique per type in each module.",
             )),
-            ("check", [n, ..]) => names.push((
-                format!("check.{n}"),
-                format!("Duplicate check \"{n}\" configuration"),
-                format!("A check block named \"{n}\" was already declared"),
-                "Check blocks must be unique within each module.",
-            )),
+            ("check", [n, ..]) => {
+                names.push((
+                    format!("check.{n}"),
+                    format!("Duplicate check \"{n}\" configuration"),
+                    format!("A check block named \"{n}\" was already declared"),
+                    "Check blocks must be unique within each module.",
+                ));
+                // A scoped data source shares the module's data source names.
+                for d in block.body().blocks().filter(|d| d.identifier() == "data") {
+                    if let [t, n, ..] = d.labels() {
+                        let (t, n) = (t.as_str(), n.as_str());
+                        names.push((
+                            format!("data.{t}.{n}"),
+                            format!("Duplicate data \"{t}\" configuration"),
+                            format!("A {t} data resource named \"{n}\" was already declared"),
+                            "Resource names must be unique per type in each module, including \
+                             within check blocks.",
+                        ));
+                    }
+                }
+            }
             ("variable", [n, ..]) => names.push((
                 format!("variable.{n}"),
                 "Duplicate variable declaration".into(),
@@ -473,7 +490,7 @@ fn env_var_values(workspace: &WorkspaceConfig) -> Result<HashMap<String, Express
 }
 
 /// Merge a partial workspace config into the main one.
-fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) {
+fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) -> Result<()> {
     main.providers.extend(partial.providers);
     main.resources.extend(partial.resources);
     main.data_sources.extend(partial.data_sources);
@@ -487,23 +504,39 @@ fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) {
     main.imports.extend(partial.imports);
     main.ephemerals.extend(partial.ephemerals);
 
-    if main.terraform_settings.is_none() {
-        main.terraform_settings = partial.terraform_settings;
-    } else if let Some(partial_tf) = partial.terraform_settings {
-        if let Some(ref mut main_tf) = main.terraform_settings {
-            main_tf
-                .required_providers
-                .extend(partial_tf.required_providers);
-            if main_tf.required_version.is_none() {
-                main_tf.required_version = partial_tf.required_version;
-            }
-            if main_tf.backend.is_none() {
-                main_tf.backend = partial_tf.backend;
-            }
-            main_tf.provider_meta |= partial_tf.provider_meta;
-            if main_tf.encryption.is_none() {
-                main_tf.encryption = partial_tf.encryption;
-            }
-        }
+    merge_terraform_settings(&mut main.terraform_settings, partial.terraform_settings)
+}
+
+/// `partial`, a `terraform` block, merged into `main`, the blocks of the module so far: one
+/// `encryption` block per module, as OpenTofu requires; the first backend otherwise.
+pub(crate) fn merge_terraform_settings(
+    main: &mut Option<crate::config::types::TerraformSettings>,
+    partial: Option<crate::config::types::TerraformSettings>,
+) -> Result<()> {
+    let Some(partial_tf) = partial else {
+        return Ok(());
+    };
+    let Some(main_tf) = main.as_mut() else {
+        *main = Some(partial_tf);
+        return Ok(());
+    };
+    main_tf
+        .required_providers
+        .extend(partial_tf.required_providers);
+    if main_tf.required_version.is_none() {
+        main_tf.required_version = partial_tf.required_version;
     }
+    if main_tf.backend.is_none() {
+        main_tf.backend = partial_tf.backend;
+    }
+    main_tf.provider_meta |= partial_tf.provider_meta;
+    match (&main_tf.encryption, partial_tf.encryption) {
+        (Some(_), Some(_)) => anyhow::bail!(
+            "Duplicate encryption configuration: An encryption block was already declared in \
+             this module; only one is allowed."
+        ),
+        (None, e) => main_tf.encryption = e,
+        _ => {}
+    }
+    Ok(())
 }

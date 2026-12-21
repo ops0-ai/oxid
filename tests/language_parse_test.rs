@@ -38,6 +38,25 @@ fn load(src: &str) -> anyhow::Result<WorkspaceConfig> {
     oxid::config::loader::load_workspace(dir.path())
 }
 
+/// `oxid` run in `dir`: whether it succeeded, and its output.
+fn oxid_cli(dir: &Path, args: &[&str]) -> (bool, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let t = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    (o.status.success(), t)
+}
+
 fn reference(s: &str) -> Expression {
     oxid::hcl::parser::parse_expression_str(s).unwrap()
 }
@@ -537,9 +556,11 @@ fn encryption_is_parsed() {
             .unwrap(),
     );
 
-    // Accepted by every command, with one warning.
+    // Loaded, with one warning that it does not apply to oxid's own files.
     let dir = dir_with(&[("main.tf", ENCRYPTION)]);
     oxid::config::loader::load_workspace(dir.path()).unwrap();
+    let t = oxid_cli(dir.path(), &["validate"]).1;
+    assert_eq!(t.matches("warning: terraform.encryption").count(), 1, "{t}");
     let enforced = ENCRYPTION.replace("enforced = false", "enforced = true");
     let ws = hcl(&enforced).unwrap();
     let enc = ws.terraform_settings.unwrap().encryption.unwrap();
@@ -650,6 +671,10 @@ fn opentofu_load_refusals() {
     ]);
     let e = err_of(oxid::config::loader::load_workspace(dir.path()));
     assert!(!e.contains("Root modules"), "{e}");
+    assert!(
+        e.contains("module.m: output \"o\": `ephemeral` is not supported yet"),
+        "{e}"
+    );
 }
 
 // ─── Lazy refusal: nothing the engine cannot run reaches a plan ─────────────
@@ -736,21 +761,8 @@ fn unbuilt_constructs_stop_plan_apply_and_destroy() {
             &["destroy", "--auto-approve"],
         ];
         for args in commands {
-            let o = Command::new(env!("CARGO_BIN_EXE_oxid"))
-                .current_dir(dir.path())
-                .args(["-c", ".", "-w", ".oxid"])
-                .args(args)
-                .env("NO_COLOR", "1")
-                .env_remove("OXID_DATABASE_URL")
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            let t = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            assert!(!o.status.success(), "{what} {args:?}:\n{t}");
+            let (ok, t) = oxid_cli(dir.path(), args);
+            assert!(!ok, "{what} {args:?}:\n{t}");
             assert!(t.contains("not supported yet"), "{what} {args:?}:\n{t}");
             assert!(!t.contains("Apply complete"), "{what} {args:?}:\n{t}");
             assert!(
@@ -758,5 +770,91 @@ fn unbuilt_constructs_stop_plan_apply_and_destroy() {
                 "{what} {args:?}: a provisioner ran"
             );
         }
+    }
+}
+
+/// Findings of the first cold review: what OpenTofu refuses, refused; nothing dropped.
+#[test]
+fn review_refusals_and_merges() {
+    for (src, want) in [
+        ("ephemeral \"random_password\" {}\n", "needs two labels"),
+        ("resource \"a_b\" {}\n", "needs two labels"),
+        (
+            "check \"c\" {\n  data \"a\" \"x\" {\n    count = 1\n  }\n  assert {\n    condition = var.x\n    error_message = \"m\"\n  }\n}\n",
+            "not supported within nested data blocks",
+        ),
+        (
+            "check \"c\" {\n  data \"a\" \"x\" {\n    lifecycle {}\n  }\n  assert {\n    condition = var.x\n    error_message = \"m\"\n  }\n}\n",
+            "Nested data blocks do not support",
+        ),
+        (
+            "ephemeral \"a_b\" \"p\" {\n  lifecycle {\n    create_before_destroy = true\n  }\n}\n",
+            "cannot be used in ephemeral resources",
+        ),
+        (
+            "import {\n  to = \"a_b.x\"\n  id = \"i\"\n}\n",
+            "Invalid import address expression",
+        ),
+        (
+            "resource \"a_b\" \"x\" {\n  provisioner \"local-exec\" {\n    foo {}\n  }\n}\n",
+            "Blocks of type \"foo\" are not expected here.",
+        ),
+        (
+            "removed {\n  from = module.m\n  provisioner \"local-exec\" {\n    when = destroy\n  }\n}\n",
+            "can only target resources",
+        ),
+        (
+            "terraform {\n  encryption {\n    state {\n      fallback {\n        enforced = true\n      }\n    }\n  }\n}\n",
+            "An argument named \"enforced\" is not expected here.",
+        ),
+        (
+            "variable \"v\" {\n  deprecated = \"\"\n}\n",
+            "must not be empty",
+        ),
+    ] {
+        let e = err_of(hcl(src));
+        assert!(e.contains(want), "{src}\n{e}");
+    }
+
+    // Several terraform blocks in one file merge: an enforced encryption is not lost.
+    let enforced = "terraform {\n  encryption {\n    method \"unencrypted\" \"u\" {}\n    state {\n      method   = method.unencrypted.u\n      enforced = true\n    }\n  }\n}\n";
+    let src = format!("{enforced}terraform {{\n  required_version = \">= 1.0\"\n}}\n");
+    let ws = hcl(&src).unwrap();
+    let tf = ws.terraform_settings.unwrap();
+    assert!(tf.encryption.is_some() && tf.required_version.is_some());
+    assert!(err_of(load(&src)).contains("not supported yet"));
+    // A second encryption block, in the same file or another, is OpenTofu's error.
+    let e = err_of(hcl(&format!("{enforced}{enforced}")));
+    assert!(e.contains("Duplicate encryption configuration"), "{e}");
+    let dir = dir_with(&[("a.tf", enforced), ("b.tf", enforced)]);
+    let e = err_of(oxid::hcl::parse_module_dir(dir.path()));
+    assert!(e.contains("Duplicate encryption configuration"), "{e}");
+
+    // A check's data source shares the module's data source names.
+    let dir = dir_with(&[(
+        "main.tf",
+        "data \"a\" \"x\" {}\ncheck \"c\" {\n  data \"a\" \"x\" {}\n  assert {\n    condition = var.x\n    error_message = \"m\"\n  }\n}\n",
+    )]);
+    let e = err_of(oxid::hcl::parse_module_dir(dir.path()));
+    assert!(e.contains("Duplicate data \"a\" configuration"), "{e}");
+
+    // tf.json's single-type list form keeps its order.
+    let ws = json(
+        r#"{"resource": {"a_b": {"x": {"provisioner": {"local-exec": [{"command": "1"}, {"command": "2"}]}}}}}"#,
+    )
+    .unwrap();
+    let cmds: Vec<&Expression> = (ws.resources[0].provisioners.iter())
+        .map(|p| &p.config["command"])
+        .collect();
+    assert_eq!(cmds, [&lit("1"), &lit("2")]);
+
+    // `enabled` on a data source and on a module call is refused at load like a resource's.
+    for root in [
+        "data \"terraform_remote_state\" \"s\" {\n  backend = \"local\"\n  lifecycle { enabled = false }\n}\n",
+        "module \"m\" {\n  source = \"./m\"\n  lifecycle { enabled = false }\n}\n",
+    ] {
+        let dir = dir_with(&[("main.tf", root), ("m/main.tf", "")]);
+        let e = err_of(oxid::config::loader::load_workspace(dir.path()));
+        assert!(e.contains("`lifecycle { enabled }` is not supported yet"), "{root}\n{e}");
     }
 }
