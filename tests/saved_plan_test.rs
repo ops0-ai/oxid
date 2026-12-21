@@ -218,6 +218,102 @@ async fn saved_plans_apply_once_and_only_while_current_postgres() {
         .unwrap();
 }
 
+/// A saved plan refused because a resource it only reads changed since (checked in the engine)
+/// prints only the refusal, not the plan. Returns the project, whose run history then holds the
+/// refusal.
+fn stale_read_refusal_prints_only_the_refusal(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = project();
+    let d = dir.path();
+    let run = |args: &[&str]| oxid_env(d, args, env);
+    ok(run(&["init"]));
+    ok(run(&["apply", "-auto-approve", "-target=random_id.r"]));
+    // Creates only `a`, reading `r`, which another run then replaces.
+    let plan = ok(run(&["plan", "-out=p"]));
+    assert!(plan.contains("Plan: 1 to add"), "{plan}");
+    ok(run(&["state", "rm", "random_id.r"]));
+    ok(run(&["apply", "-auto-approve", "-target=random_id.r"]));
+
+    let refused = fails(
+        run(&["apply", "p"]),
+        "random_id.r (read by null_resource.a) changed in state after this plan was made",
+    );
+    assert!(
+        !refused.contains("Plan:") && !refused.contains("will be created"),
+        "{refused}"
+    );
+    dir
+}
+
+/// The refused runs' `(error_code, error_message)`: the stale-read refusal, with its message.
+#[track_caller]
+fn assert_refusal_recorded(rows: &[(String, Option<String>)]) {
+    let [(code, Some(message))] = rows else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(code, "plan_stale");
+    assert!(
+        message.contains("random_id.r (read by null_resource.a) changed in state")
+            && message.contains("`oxid plan -out=p`, then `oxid apply p`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn stale_read_refusal_prints_and_records_only_the_refusal_sqlite() {
+    let dir = stale_read_refusal_prints_only_the_refusal(&[]);
+    let o = oxid_env(
+        dir.path(),
+        &[
+            "query",
+            "SELECT error_code, error_message FROM runs WHERE status = 'refused'",
+            "-f",
+            "json",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&o.stdout).unwrap();
+    let rows: Vec<(String, Option<String>)> = rows
+        .iter()
+        .map(|r| {
+            let s = |k: &str| r[k].as_str().map(String::from);
+            (s("error_code").unwrap_or_default(), s("error_message"))
+        })
+        .collect();
+    assert_refusal_recorded(&rows);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_read_refusal_prints_and_records_only_the_refusal_postgres() {
+    let Some(url) = common::pg_url() else {
+        return;
+    };
+    let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+    let (u, s) = (url.clone(), schema.clone());
+    tokio::task::spawn_blocking(move || {
+        stale_read_refusal_prints_only_the_refusal(&[
+            ("OXID_DATABASE_URL", u.as_str()),
+            ("OXID_DATABASE_SCHEMA", s.as_str()),
+        ])
+    })
+    .await
+    .unwrap();
+    // Read directly: `oxid query` on PostgreSQL needs a query role this test does not set up.
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT error_code, error_message FROM {schema}.runs WHERE status = 'refused'"
+    ))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refusal_recorded(&rows);
+}
+
 /// A modified or truncated plan file is refused by `apply` and `show`. The hash is integrity,
 /// not authenticity: a body edited and re-hashed passes it, and the apply-time provider plan
 /// (checked against the saved one) refuses the change instead, before it is made.

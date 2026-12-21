@@ -169,6 +169,7 @@ async fn plan_is_identical_at_any_parallelism() {
             &ws_id,
             &to_apply,
             Some(&apply_run),
+            || {},
         )
         .await
         .unwrap();
@@ -330,7 +331,14 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
         .await
         .unwrap();
     engine
-        .apply(&workspace(), Arc::clone(&backend), &ws_id, &to_apply, None)
+        .apply(
+            &workspace(),
+            Arc::clone(&backend),
+            &ws_id,
+            &to_apply,
+            None,
+            || {},
+        )
         .await
         .unwrap();
 

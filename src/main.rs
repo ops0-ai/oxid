@@ -1561,7 +1561,7 @@ async fn existing_tfstate(
 async fn record_import(backend: &dyn StateBackend, ws_id: &str, imported: usize) -> Result<()> {
     let n = imported as i32;
     let run = begin_run(backend, ws_id, "import", n, &run_provenance(None)).await?;
-    finish_run(backend, &run, "succeeded", n, 0, None).await
+    finish_run(backend, &run, "succeeded", n, 0, None, None).await
 }
 
 /// The saved plan an apply applies, for its run row.
@@ -1656,6 +1656,8 @@ async fn finish_run(
     resources_succeeded: i32,
     resources_failed: i32,
     error_code: Option<&str>,
+    // Recorded only for a refusal, as `record_refusal` does
+    error_message: Option<&str>,
 ) -> Result<()> {
     let written = backend
         .complete_run(
@@ -1664,6 +1666,7 @@ async fn finish_run(
             resources_succeeded,
             resources_failed,
             error_code,
+            error_message,
         )
         .await;
     telemetry::audit_run_completed(
@@ -2562,10 +2565,6 @@ async fn cmd_apply(
             );
             return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
         }
-        if auto_approve {
-            show_plan();
-        }
-
         output::json_ui::set_applying(&plan);
         let run = begin_run(
             &*backend,
@@ -2584,30 +2583,46 @@ async fn cmd_apply(
                 &ws.id,
                 &plan,
                 Some(run_id),
+                // Without a prompt the plan is shown only once it is known not to be stale,
+                // so a refused apply prints only the refusal.
+                || {
+                    if auto_approve {
+                        show_plan()
+                    }
+                },
             )
             .await
         {
             Ok(summary) => summary,
             Err(e) => {
-                // Refused by the engine's own staleness checks before it changed anything.
-                let refused = refusal(&e).map(|r| (r.code, r.message.clone()));
-                let (status, code) = match &refused {
-                    Some((code, _)) => (state::models::run_status::REFUSED, *code),
-                    None => ("failed", "apply_failed"),
-                };
-                let _ = finish_run(&*backend, &run, status, 0, 0, Some(code)).await;
-                return Err(match refused {
-                    Some((code, message)) => {
-                        state::error::Refused::error(code, format!("{message} {replan}"))
+                // Refused by the engine's own staleness checks before it changed anything:
+                // recorded with its message, as `record_refusal` records one.
+                let (status, code, message, e) = match refusal(&e) {
+                    Some(r) => {
+                        let e =
+                            state::error::Refused::error(r.code, format!("{} {replan}", r.message));
+                        let message = Some(format!("{e:#}"));
+                        (state::models::run_status::REFUSED, r.code, message, e)
                     }
-                    None => e,
-                });
+                    None => ("failed", "apply_failed", None, e),
+                };
+                let _ = finish_run(
+                    &*backend,
+                    &run,
+                    status,
+                    0,
+                    0,
+                    Some(code),
+                    message.as_deref(),
+                )
+                .await;
+                return Err(e);
             }
         };
         if let Some(e) = state_write_failed(cli, &ws, run_id, &summary) {
             let failed = summary.failed as i32;
             let code = Some("state_write_failed");
-            let _ = finish_run(&*backend, &run, "failed", 0, failed, code).await;
+            let _ = finish_run(&*backend, &run, "failed", 0, failed, code, None).await;
             return Err(e);
         }
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -2640,6 +2655,7 @@ async fn cmd_apply(
             total_succeeded,
             summary.failed as i32,
             (status == "failed").then_some("apply_failed"),
+            None,
         )
         .await?;
         // Outputs (and dropping those no longer configured) still under the locks, from the
@@ -3417,7 +3433,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
             Err(_) => ("failed", 0),
         };
         let failed = i32::from(synced.is_err());
-        let completed = finish_run(&*backend, &run, status, succeeded, failed, None).await;
+        let completed = finish_run(&*backend, &run, status, succeeded, failed, None, None).await;
         let result = synced?;
         completed?;
         Ok(result)
@@ -3659,7 +3675,7 @@ async fn cmd_destroy(
         if let Some(e) = state_write_failed(cli, &ws, run_id, &summary) {
             let failed = summary.failed as i32;
             let code = Some("state_write_failed");
-            let _ = finish_run(&*backend, &run, "failed", 0, failed, code).await;
+            let _ = finish_run(&*backend, &run, "failed", 0, failed, code, None).await;
             return Err(e);
         }
         let status = if summary.failed == 0 && summary.skipped == 0 {
@@ -3674,6 +3690,7 @@ async fn cmd_destroy(
             summary.destroyed as i32,
             summary.failed as i32,
             (status == "failed").then_some("apply_failed"),
+            None,
         )
         .await?;
         // As OpenTofu, a whole destroy leaves no root outputs in state.
@@ -4092,10 +4109,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     }
                 };
                 let finished = match &committed {
-                    Ok(_) => finish_run(&*backend, &run, "succeeded", n, 0, None).await,
+                    Ok(_) => finish_run(&*backend, &run, "succeeded", n, 0, None, None).await,
                     Err(_) => {
                         let code = Some("state_write_failed");
-                        finish_run(&*backend, &run, "failed", 0, n, code).await
+                        finish_run(&*backend, &run, "failed", 0, n, code, None).await
                     }
                 };
                 committed?;
@@ -4760,10 +4777,10 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                     }
                 };
                 let finished = match &saved {
-                    Ok(_) => finish_run(&*backend, &run, "succeeded", 1, 0, None).await,
+                    Ok(_) => finish_run(&*backend, &run, "succeeded", 1, 0, None, None).await,
                     Err(_) => {
                         let code = Some("state_write_failed");
-                        finish_run(&*backend, &run, "failed", 0, 1, code).await
+                        finish_run(&*backend, &run, "failed", 0, 1, code, None).await
                     }
                 };
                 saved?;

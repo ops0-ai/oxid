@@ -1783,11 +1783,12 @@ impl StateBackend for PostgresBackend {
         resources_succeeded: i32,
         resources_failed: i32,
         error_code: Option<&str>,
+        error_message: Option<&str>,
     ) -> Result<()> {
         let now = Self::now_dt();
         sqlx::query(
             "UPDATE runs SET completed_at = $2, status = $3, resources_succeeded = $4, resources_failed = $5,
-                error_code = $6
+                error_code = $6, error_message = $7
              WHERE id = $1",
         )
         .bind(run_id)
@@ -1796,6 +1797,7 @@ impl StateBackend for PostgresBackend {
         .bind(resources_succeeded)
         .bind(resources_failed)
         .bind(error_code)
+        .bind(error_message)
         .execute(&self.pool)
         .await?;
         Ok(())

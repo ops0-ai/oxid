@@ -282,7 +282,8 @@ pub trait StateBackend: Send + Sync {
         provenance: &RunProvenance,
     ) -> Result<String>;
 
-    /// Complete an execution run; `error_code` says why a failed run stopped.
+    /// Complete an execution run; `error_code` says why a failed (or refused) run stopped, and
+    /// `error_message` how.
     async fn complete_run(
         &self,
         run_id: &str,
@@ -290,6 +291,7 @@ pub trait StateBackend: Send + Sync {
         resources_succeeded: i32,
         resources_failed: i32,
         error_code: Option<&str>,
+        error_message: Option<&str>,
     ) -> Result<()>;
 
     /// Record a run refused before it changed anything, already completed with status

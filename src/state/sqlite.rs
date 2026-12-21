@@ -898,14 +898,23 @@ impl StateBackend for SqliteBackend {
         resources_succeeded: i32,
         resources_failed: i32,
         error_code: Option<&str>,
+        error_message: Option<&str>,
     ) -> Result<()> {
         let now = Self::now();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE runs SET completed_at = ?2, status = ?3, resources_succeeded = ?4, resources_failed = ?5,
-                error_code = ?6
+                error_code = ?6, error_message = ?7
              WHERE id = ?1",
-            params![run_id, now, status, resources_succeeded, resources_failed, error_code],
+            params![
+                run_id,
+                now,
+                status,
+                resources_succeeded,
+                resources_failed,
+                error_code,
+                error_message
+            ],
         )?;
         Ok(())
     }

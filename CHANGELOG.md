@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (0.9.0-rc.2)
+
+### Fixed
+
+- **A saved plan refused as stale by the engine's checks now prints only the refusal**, not the plan first (which could look as if it applied): when a resource it only reads changed, a file read by a function changed, or the configuration now expands other instances. The same holds for `apply -auto-approve`: its plan is now shown once it is known not to be stale.
+- **An apply refused by the engine's staleness checks now records its message**: `runs.error_message` held NULL for these `plan_stale` refusals, while every other refusal stored its message.
+
 ## v0.9.0-rc.1 (2026-12-20, pre-release)
 
 ### Upgrading from 0.8.0
