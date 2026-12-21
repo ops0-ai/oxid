@@ -655,20 +655,13 @@ fn test_tofu_files_loaded_and_override_tf() {
 
 // ─── Unsupported settings are errors, not silently ignored ───────────────────
 
-/// `terraform { encryption {} }` or `cloud {}` change where state lives: ignoring them planned
-/// every resource as a duplicate create. Each unsupported setting must fail and name itself.
+/// `terraform { cloud {} }` changes where state lives: ignoring it planned every resource as a
+/// duplicate create. Each unsupported setting must fail and name itself. (`encryption` and
+/// `ephemeral` are parsed since 0.10: tests/language_parse_test.rs.)
 #[test]
 fn test_unsupported_settings_are_errors() {
     use oxid::hcl::parser::parse_hcl;
     let cases = [
-        (
-            r#"terraform {
-  encryption {
-    key_provider "pbkdf2" "k" { passphrase = "correct-horse-battery-staple" }
-  }
-}"#,
-            "encryption",
-        ),
         (
             r#"terraform {
   cloud {
@@ -686,7 +679,6 @@ fn test_unsupported_settings_are_errors() {
 }"#,
             "verison",
         ),
-        (r#"variable "pw" { ephemeral = true }"#, "ephemeral"),
         (
             r#"variable "v" {
   validation {
@@ -696,7 +688,14 @@ fn test_unsupported_settings_are_errors() {
 }"#,
             "error_mesage",
         ),
-        (r#"output "o" { ephemeral = true }"#, "ephemeral"),
+        (
+            r#"terraform {
+  encryption {
+    bogus {}
+  }
+}"#,
+            "bogus",
+        ),
     ];
     for (src, name) in cases {
         let err = parse_hcl(src, Path::new("main.tf")).expect_err(src);
@@ -706,10 +705,7 @@ fn test_unsupported_settings_are_errors() {
 
     // The same in JSON syntax, plus an unknown top-level key.
     for (src, name) in [
-        (
-            r#"{"terraform":{"encryption":{"method":{}}}}"#,
-            "encryption",
-        ),
+        (r#"{"terraform":{"encryption":{"bogus":{}}}}"#, "bogus"),
         (r#"{"terraform":{"cloud":{"organization":"o"}}}"#, "cloud"),
         (r#"{"resorce":{}}"#, "resorce"),
     ] {

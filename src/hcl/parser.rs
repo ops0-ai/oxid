@@ -8,25 +8,80 @@ use crate::config::types::*;
 
 /// Parse a single HCL file into a partial WorkspaceConfig.
 pub fn parse_hcl(content: &str, file_path: &Path) -> Result<WorkspaceConfig> {
-    let (body, _) = hcl_body(content, file_path)?;
-    parse_hcl_body(body, file_path)
+    let (body, lines) = hcl_body(content, file_path)?;
+    parse_hcl_body(body, file_path, &lines)
 }
 
-/// Parse HCL source into a body, with the 1-based line of each top-level structure.
-pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Vec<usize>)> {
+/// Where the blocks of a file start (1-based lines; empty for JSON, which has none).
+#[derive(Debug, Default)]
+pub(crate) struct Lines {
+    /// The line of each top-level structure.
+    pub blocks: Vec<usize>,
+    /// The lines of the `provisioner` blocks directly inside each top-level block, in order.
+    pub provisioners: Vec<Vec<usize>>,
+}
+
+/// Parse HCL source into a body, with the lines its blocks start at.
+pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Lines)> {
     use hcl::edit::Span;
     let (mut body, content) = parse_repeated_keys::<hcl::edit::structure::Body>(content)
         .and_then(|(b, c)| Ok((exact_literals(b, |v, b| v.visit_body(b))?, c)))
         .with_context(|| format!("Failed to parse HCL in: {}", file_path.display()))?;
     hcl::edit::visit_mut::VisitMut::visit_body_mut(&mut FlushHeredocs, &mut body);
-    let lines = body
-        .iter()
-        .map(|s| {
-            s.span()
-                .map_or(0, |r| content[..r.start].matches('\n').count() + 1)
-        })
-        .collect();
+    let line = |s: &dyn Span| {
+        s.span()
+            .map_or(0, |r| content[..r.start].matches('\n').count() + 1)
+    };
+    let lines = Lines {
+        blocks: body.iter().map(|s| line(s)).collect(),
+        provisioners: (body.iter())
+            .map(|s| match s.as_block() {
+                Some(b) => (b.body.iter())
+                    .filter_map(|i| i.as_block())
+                    .filter(|i| i.ident.as_str() == "provisioner")
+                    .map(|i| line(i))
+                    .collect(),
+                None => Vec::new(),
+            })
+            .collect(),
+    };
     Ok((body.into(), lines))
+}
+
+/// Where a top-level block is: its file and line, and the lines of its provisioners.
+struct At<'a> {
+    file: &'a str,
+    line: usize,
+    provisioners: &'a [usize],
+}
+
+impl At<'_> {
+    fn location(&self) -> SourceLocation {
+        self.location_at(self.line)
+    }
+
+    fn location_at(&self, line: usize) -> SourceLocation {
+        SourceLocation {
+            file: self.file.to_string(),
+            line,
+            column: 0,
+            config_type: ConfigType::Hcl,
+        }
+    }
+
+    /// The `n`th provisioner block's location (the block's own line in JSON: none).
+    fn provisioner(&self, n: usize) -> SourceLocation {
+        self.location_at(self.provisioners.get(n).copied().unwrap_or(self.line))
+    }
+
+    /// The same file and line, for a block nested in this one (no provisioner lines).
+    fn nested(&self) -> At<'_> {
+        At {
+            file: self.file,
+            line: self.line,
+            provisioners: &[],
+        }
+    }
 }
 
 // ─── Flush heredocs ─────────────────────────────────────────────────────────
@@ -226,11 +281,20 @@ fn line_tokens(s: &str) -> Vec<&str> {
 ///
 /// This is the core block-iteration logic shared by both HCL and JSON parsers.
 /// The JSON parser builds an `hcl::Body` programmatically and feeds it here.
-pub(crate) fn parse_hcl_body(body: hcl::Body, file_path: &Path) -> Result<WorkspaceConfig> {
+pub(crate) fn parse_hcl_body(
+    body: hcl::Body,
+    file_path: &Path,
+    lines: &Lines,
+) -> Result<WorkspaceConfig> {
     let mut workspace = WorkspaceConfig::default();
     let file_str = file_path.to_string_lossy().to_string();
 
-    for structure in body.into_inner() {
+    for (i, structure) in body.into_inner().into_iter().enumerate() {
+        let at = At {
+            file: &file_str,
+            line: lines.blocks.get(i).copied().unwrap_or(0),
+            provisioners: lines.provisioners.get(i).map_or(&[], Vec::as_slice),
+        };
         match structure {
             hcl::Structure::Block(block) => {
                 let ident = block.identifier().to_string();
@@ -249,14 +313,19 @@ pub(crate) fn parse_hcl_body(body: hcl::Body, file_path: &Path) -> Result<Worksp
                     }
                     "resource" => {
                         if let Some(resource) =
-                            parse_resource_block(&block, &file_str).with_context(ctx)?
+                            parse_resource_block(&block, &at).with_context(ctx)?
                         {
                             workspace.resources.push(resource);
                         }
                     }
                     "data" => {
-                        if let Some(data) = parse_data_block(&block, &file_str).with_context(ctx)? {
+                        if let Some(data) = parse_resource_block(&block, &at).with_context(ctx)? {
                             workspace.data_sources.push(data);
+                        }
+                    }
+                    "ephemeral" => {
+                        if let Some(e) = parse_resource_block(&block, &at).with_context(ctx)? {
+                            workspace.ephemerals.push(e);
                         }
                     }
                     "variable" => {
@@ -283,10 +352,13 @@ pub(crate) fn parse_hcl_body(body: hcl::Body, file_path: &Path) -> Result<Worksp
                         .push(parse_moved_block(&block).with_context(ctx)?),
                     "removed" => workspace
                         .removed
-                        .push(parse_removed_block(&block).with_context(ctx)?),
-                    "import" | "check" => {
-                        bail!("{}: `{}` blocks are not supported yet", file_str, ident);
-                    }
+                        .push(parse_removed_block(&block, &at).with_context(ctx)?),
+                    "check" => workspace
+                        .checks
+                        .push(parse_check_block(&block, &at).with_context(ctx)?),
+                    "import" => workspace
+                        .imports
+                        .push(parse_import_block(&block, &at).with_context(ctx)?),
                     other => bail!("{}: unknown top-level block type `{}`", file_str, other),
                 }
             }
@@ -336,8 +408,16 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     // Accepted and not sent: providers get the all-null value, as before. It
                     // only feeds a provider's User-Agent.
                     "provider_meta" => settings.provider_meta = true,
-                    // `encryption` and `cloud` change where and how state is kept: ignoring them
-                    // would plan against the wrong (empty) state.
+                    "encryption" if settings.encryption.is_some() => {
+                        bail!("terraform: only one encryption block is allowed")
+                    }
+                    "encryption" => {
+                        settings.encryption = Some(
+                            parse_encryption_block(inner_block).context("terraform.encryption")?,
+                        )
+                    }
+                    // `cloud` changes where state is kept: ignoring it would plan against the
+                    // wrong (empty) state.
                     other => bail!("terraform.{other} blocks are not supported by oxid"),
                 }
             }
@@ -355,6 +435,136 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
     Ok(settings)
 }
 
+/// `terraform { encryption { ... } }`: kept as written, evaluated (if ever) where state is
+/// decrypted.
+fn parse_encryption_block(block: &hcl::Block) -> Result<EncryptionConfig> {
+    let mut enc = EncryptionConfig::default();
+    let once = |slot: &mut Option<EncryptionTarget>, b: &hcl::Block| {
+        if slot.is_some() {
+            bail!("only one `{}` block is allowed", b.identifier());
+        }
+        *slot = Some(parse_encryption_target(b).with_context(|| b.identifier().to_string())?);
+        Ok(())
+    };
+    for structure in block.body().iter() {
+        let b = match structure {
+            hcl::Structure::Block(b) => b,
+            hcl::Structure::Attribute(a) => bail!("unknown argument `{}`", a.key()),
+        };
+        match b.identifier() {
+            kind @ ("key_provider" | "method") => {
+                let [t, n] = b.labels() else {
+                    bail!("a `{kind}` block needs two labels, its type and its name");
+                };
+                let parsed = EncryptionBlock {
+                    kind: t.as_str().to_string(),
+                    name: n.as_str().to_string(),
+                    config: parse_body_map(b).with_context(|| format!("{kind}.{}", t.as_str()))?,
+                };
+                match kind {
+                    "key_provider" => enc.key_providers.push(parsed),
+                    _ => enc.methods.push(parsed),
+                }
+            }
+            "state" => once(&mut enc.state, b)?,
+            "plan" => once(&mut enc.plan, b)?,
+            "remote_state_data_sources" => {
+                for inner in b.body().iter() {
+                    match inner {
+                        hcl::Structure::Block(d) if d.identifier() == "default" => {
+                            once(&mut enc.remote_state_default, d)?
+                        }
+                        hcl::Structure::Block(d)
+                            if d.identifier() == "remote_state_data_source" =>
+                        {
+                            let [address] = d.labels() else {
+                                bail!("a `remote_state_data_source` block needs one label, its address");
+                            };
+                            let target = parse_encryption_target(d).with_context(|| {
+                                format!("remote_state_data_source \"{}\"", address.as_str())
+                            })?;
+                            enc.remote_state_data_sources
+                                .push((address.as_str().to_string(), target));
+                        }
+                        hcl::Structure::Block(d) => {
+                            bail!(
+                                "remote_state_data_sources: unexpected `{}` block",
+                                d.identifier()
+                            )
+                        }
+                        hcl::Structure::Attribute(a) => {
+                            bail!("remote_state_data_sources: unknown argument `{}`", a.key())
+                        }
+                    }
+                }
+            }
+            other => bail!("unexpected `{other}` block"),
+        }
+    }
+    Ok(enc)
+}
+
+/// A `state`, `plan`, `default` or `remote_state_data_source` block, or a `fallback` in one.
+fn parse_encryption_target(block: &hcl::Block) -> Result<EncryptionTarget> {
+    let mut target = EncryptionTarget {
+        method: None,
+        enforced: false,
+        fallback: None,
+    };
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(a) => match a.key() {
+                "method" => target.method = Some(hcl_expr_to_expression(a.expr())?),
+                "enforced" => target.enforced = literal_bool(a.expr(), "enforced")?,
+                other => bail!("unknown argument `{other}`"),
+            },
+            hcl::Structure::Block(b) if b.identifier() == "fallback" => {
+                if target.fallback.is_some() {
+                    bail!("only one `fallback` block is allowed");
+                }
+                let fallback = parse_encryption_target(b).context("fallback")?;
+                target.fallback = Some(Box::new(fallback));
+            }
+            hcl::Structure::Block(b) => bail!("unexpected `{}` block", b.identifier()),
+        }
+    }
+    Ok(target)
+}
+
+/// A block's arguments and nested blocks as an argument map (nested blocks as maps, as in a
+/// resource).
+fn parse_body_map(block: &hcl::Block) -> Result<HashMap<String, Expression>> {
+    let mut config = HashMap::new();
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) => {
+                let expr = hcl_expr_to_expression(&attr.expr)
+                    .with_context(|| format!("in argument `{}`", attr.key))?;
+                config.insert(attr.key.to_string(), expr);
+            }
+            hcl::Structure::Block(inner) => add_nested_block(&mut config, inner, block.body())?,
+        }
+    }
+    Ok(config)
+}
+
+/// Whether `e` is a constant written out: no reference, call or interpolation anywhere.
+fn is_literal(e: &Expression) -> bool {
+    let mut literal = true;
+    e.walk(&mut |x| match x {
+        Expression::Literal(v) => {
+            let mut keys = Vec::new();
+            crate::config::loader::template_keys(v, &mut keys);
+            literal &= keys.is_empty();
+        }
+        Expression::Template(parts) => {
+            literal &= parts.iter().all(|p| matches!(p, TemplatePart::Literal(_)))
+        }
+        _ => literal = false,
+    });
+    literal
+}
+
 fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
     let backend_type = block
         .labels()
@@ -363,6 +573,9 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
         .unwrap_or_default();
 
     let mut attrs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // The arguments written as expressions (`bucket = var.b`): their text is not their value.
+    let mut non_literal = Vec::new();
+    let literal = |e: &hcl::Expression| hcl_expr_to_expression(e).is_ok_and(|e| is_literal(&e));
     for structure in block.body().iter() {
         match structure {
             // The s3 backend's `assume_role = { role_arn = ... }` (OpenTofu 1.6+): kept as
@@ -372,14 +585,22 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
                     hcl::Expression::Object(o) => o
                         .iter()
                         .find(|(k, _)| k.to_string().trim_matches('"') == "role_arn")
-                        .map(|(_, v)| expr_to_string(v)),
+                        .map(|(_, v)| (expr_to_string(v), literal(v))),
                     _ => None,
                 };
-                let arn = arn.unwrap_or_else(|| "(assume_role)".to_string());
+                let (arn, is_literal) = arn.unwrap_or_else(|| ("(assume_role)".to_string(), true));
+                if !is_literal && !attrs.contains_key("role_arn") {
+                    non_literal.push("role_arn".to_string());
+                }
                 attrs.entry("role_arn".to_string()).or_insert(arn);
             }
             hcl::Structure::Attribute(attr) => {
-                attrs.insert(attr.key.to_string(), expr_to_string(&attr.expr));
+                let key = attr.key.to_string();
+                non_literal.retain(|k| *k != key);
+                if !literal(&attr.expr) {
+                    non_literal.push(key.clone());
+                }
+                attrs.insert(key, expr_to_string(&attr.expr));
             }
             // The block form, which OpenTofu refuses, is refused for import too.
             hcl::Structure::Block(b) if b.identifier() == "assume_role" => {
@@ -404,11 +625,11 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
             role_arn: attrs.remove("role_arn"),
             endpoint: attrs.remove("endpoint"),
             profile: attrs.remove("profile"),
-            non_literal: Vec::new(),
+            non_literal,
         },
         "local" => BackendConfig::Local {
             path: attrs.remove("path"),
-            non_literal: Vec::new(),
+            non_literal,
         },
         _ => BackendConfig::Unsupported { backend_type },
     }
@@ -507,7 +728,8 @@ fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<Provide
     }))
 }
 
-fn parse_resource_block(block: &hcl::Block, file: &str) -> Result<Option<ResourceConfig>> {
+/// A `resource`, `data` or `ephemeral` block.
+fn parse_resource_block(block: &hcl::Block, at: &At) -> Result<Option<ResourceConfig>> {
     let labels: Vec<String> = block
         .labels()
         .iter()
@@ -517,28 +739,16 @@ fn parse_resource_block(block: &hcl::Block, file: &str) -> Result<Option<Resourc
         return Ok(None);
     }
 
-    parse_resource_body(block, labels[0].clone(), labels[1].clone(), file)
-}
-
-fn parse_data_block(block: &hcl::Block, file: &str) -> Result<Option<ResourceConfig>> {
-    let labels: Vec<String> = block
-        .labels()
-        .iter()
-        .map(|l| l.as_str().to_string())
-        .collect();
-    if labels.len() < 2 {
-        return Ok(None);
-    }
-
-    parse_resource_body(block, labels[0].clone(), labels[1].clone(), file)
+    parse_resource_body(block, labels[0].clone(), labels[1].clone(), at)
 }
 
 fn parse_resource_body(
     block: &hcl::Block,
     resource_type: String,
     name: String,
-    file: &str,
+    at: &At,
 ) -> Result<Option<ResourceConfig>> {
+    let kind = block.identifier();
     let mut provider_ref = None;
     let mut count = None;
     let mut for_each = None;
@@ -547,6 +757,19 @@ fn parse_resource_body(
     let mut seen_lifecycle = false;
     let mut attributes = HashMap::new();
     let mut block_paths = HashSet::new();
+    let mut provisioners = Vec::new();
+    let mut connection = None;
+    // Only a managed resource takes provisioners and a connection, as in OpenTofu.
+    let meta_block = |ident: &str| match kind {
+        "ephemeral" => anyhow::anyhow!(
+            "Invalid configuration block for ephemeral resource: The block type \"{ident}\" \
+             cannot be used in ephemeral resources. This is meant to be used strictly in \
+             \"resource\" blocks."
+        ),
+        _ => anyhow::anyhow!(
+            "Unsupported block type: Blocks of type \"{ident}\" are not expected here."
+        ),
+    };
 
     for structure in block.body().iter() {
         match structure {
@@ -563,8 +786,10 @@ fn parse_resource_body(
                     "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
                     // tf.json can deliver these as attributes rather than blocks
                     "dynamic" => bail!("`dynamic` must be a block"),
-                    "provisioner" => bail!("provisioner blocks are not supported yet"),
-                    "connection" => bail!("connection blocks are not supported yet"),
+                    "provisioner" | "connection" => bail!(
+                        "Unsupported argument: An argument named \"{key}\" is not expected \
+                         here. Did you mean to define a block of type \"{key}\"?"
+                    ),
                     _ => {
                         attributes.insert(key.to_string(), expr()?);
                     }
@@ -586,8 +811,17 @@ fn parse_resource_body(
                     }
                     lifecycle = parse_lifecycle_block(inner_block)?
                 }
-                "provisioner" => bail!("provisioner blocks are not supported yet"),
-                "connection" => bail!("connection blocks are not supported yet"),
+                ident @ ("provisioner" | "connection") if kind != "resource" => {
+                    return Err(meta_block(ident))
+                }
+                "provisioner" => {
+                    let location = at.provisioner(provisioners.len());
+                    provisioners.push(parse_provisioner_block(inner_block, location)?)
+                }
+                "connection" if connection.is_some() => bail!(
+                    "Duplicate connection block: This resource already has a connection block."
+                ),
+                "connection" => connection = Some(parse_body_map(inner_block)?),
                 "dynamic"
                     if inner_block.labels().first().is_some_and(|l| {
                         ["lifecycle", "provisioner", "connection"].contains(&l.as_str())
@@ -613,15 +847,97 @@ fn parse_resource_body(
         lifecycle,
         attributes,
         block_paths,
-        provisioners: Vec::new(),
-        connection: None,
-        source_location: Some(SourceLocation {
-            file: file.to_string(),
-            line: 0,
-            column: 0,
-            config_type: ConfigType::Hcl,
-        }),
+        provisioners,
+        connection,
+        source_location: Some(at.location()),
     }))
+}
+
+/// A `provisioner "type" { ... }` block. Types OpenTofu removed or never had are refused here,
+/// as OpenTofu refuses them at init; the others are kept, refused only by a plan that would
+/// run one oxid cannot.
+fn parse_provisioner_block(
+    block: &hcl::Block,
+    location: SourceLocation,
+) -> Result<ProvisionerConfig> {
+    let provisioner_type = match block.labels() {
+        [t] => t.as_str().to_string(),
+        _ => bail!("a provisioner block needs one label, its type"),
+    };
+    match provisioner_type.as_str() {
+        "local-exec" | "remote-exec" | "file" => {}
+        t @ ("chef" | "habitat" | "puppet" | "salt-masterless") => bail!(
+            "The \"{t}\" provisioner has been removed: The \"{t}\" provisioner is deprecated \
+             and has been removed from OpenTofu."
+        ),
+        t => bail!(
+            "Missing required provisioner plugin: This configuration requires provisioner \
+             plugin \"{t}\", which isn't available (oxid has local-exec, remote-exec and file)."
+        ),
+    }
+    let what = format!("provisioner \"{provisioner_type}\"");
+    // `when = destroy`; quoted keywords are OpenTofu 0.11's form, still accepted (and the only
+    // form in tf.json).
+    let keyword = |e: &hcl::Expression| match e {
+        hcl::Expression::Variable(v) => Some(v.to_string()),
+        hcl::Expression::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    let mut when = ProvisionerWhen::Create;
+    let mut on_failure = OnFailure::Fail;
+    let mut config = HashMap::new();
+    let mut connection = None;
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) => match attr.key() {
+                "when" => {
+                    when = match keyword(attr.expr()).as_deref() {
+                        Some("create") => ProvisionerWhen::Create,
+                        Some("destroy") => ProvisionerWhen::Destroy,
+                        _ => bail!(
+                            "{what}: Invalid \"when\" keyword: The \"when\" argument requires one \
+                             of the following keywords: create or destroy."
+                        ),
+                    }
+                }
+                "on_failure" => {
+                    on_failure = match keyword(attr.expr()).as_deref() {
+                        Some("fail") => OnFailure::Fail,
+                        Some("continue") => OnFailure::Continue,
+                        _ => bail!(
+                            "{what}: Invalid \"on_failure\" keyword: The \"on_failure\" argument \
+                             requires one of the following keywords: continue or fail."
+                        ),
+                    }
+                }
+                key => {
+                    let expr = hcl_expr_to_expression(attr.expr())
+                        .with_context(|| format!("{what}: in argument `{key}`"))?;
+                    config.insert(key.to_string(), expr);
+                }
+            },
+            hcl::Structure::Block(inner) => match inner.identifier() {
+                "connection" if connection.is_some() => bail!(
+                    "{what}: Duplicate connection block: This provisioner already has a \
+                     connection block."
+                ),
+                "connection" => connection = Some(parse_body_map(inner).context(what.clone())?),
+                "lifecycle" => bail!(
+                    "{what}: Reserved block type name in provisioner block: The block type name \
+                     \"lifecycle\" is reserved for use by OpenTofu in a future version."
+                ),
+                _ => add_nested_block(&mut config, inner, block.body()).context(what.clone())?,
+            },
+        }
+    }
+    Ok(ProvisionerConfig {
+        provisioner_type,
+        config,
+        when,
+        on_failure,
+        connection,
+        location: Some(location),
+    })
 }
 
 /// Record the dotted path of `block` and of the blocks nested in it; a `dynamic "x"` block
@@ -760,13 +1076,22 @@ fn parse_lifecycle_block(block: &hcl::Block) -> Result<LifecycleConfig> {
                 let key: &str = &attr.key;
                 match key {
                     "create_before_destroy" => {
-                        lc.create_before_destroy = literal_bool(&attr.expr, key)?
+                        lc.create_before_destroy =
+                            literal_bool(&attr.expr, &format!("lifecycle.{key}"))?
                     }
-                    "prevent_destroy" => lc.prevent_destroy = literal_bool(&attr.expr, key)?,
-                    "destroy" => lc.skip_destroy = !literal_bool(&attr.expr, key)?,
+                    "prevent_destroy" => {
+                        lc.prevent_destroy = literal_bool(&attr.expr, &format!("lifecycle.{key}"))?
+                    }
+                    "destroy" => {
+                        lc.skip_destroy = !literal_bool(&attr.expr, &format!("lifecycle.{key}"))?
+                    }
                     "ignore_changes" => lc.ignore_changes = parse_ignore_changes(&attr.expr)?,
                     "replace_triggered_by" => {
                         lc.replace_triggered_by = parse_replace_triggered_by(&attr.expr)?
+                    }
+                    "enabled" => {
+                        lc.enabled =
+                            Some(hcl_expr_to_expression(&attr.expr).context("lifecycle.enabled")?)
                     }
                     other => bail!("unknown lifecycle argument `{}`", other),
                 }
@@ -826,17 +1151,14 @@ fn parse_replace_triggered_by(expr: &hcl::Expression) -> Result<Vec<Expression>>
         .collect()
 }
 
-fn literal_bool(expr: &hcl::Expression, key: &str) -> Result<bool> {
+/// The argument `what` (`lifecycle.destroy`), a literal bool.
+fn literal_bool(expr: &hcl::Expression, what: &str) -> Result<bool> {
     match expr {
         hcl::Expression::Bool(b) => Ok(*b),
         // cty's string-to-bool conversion, as OpenTofu applies it.
         hcl::Expression::String(s) if s == "true" || s == "1" => Ok(true),
         hcl::Expression::String(s) if s == "false" || s == "0" => Ok(false),
-        other => bail!(
-            "lifecycle.{} must be a literal true or false, got `{}`",
-            key,
-            other
-        ),
+        other => bail!("{what} must be a literal true or false, got `{other}`"),
     }
 }
 
@@ -907,6 +1229,8 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
     let mut sensitive = false;
     let mut validation = Vec::new();
     let mut nullable = true;
+    let mut ephemeral = false;
+    let mut deprecated = None;
 
     for structure in block.body().iter() {
         match structure {
@@ -916,7 +1240,8 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                     "type" => var_type = Some(expr_to_string(&attr.expr)),
                     "default" => default = Some(hcl_expr_to_expression(&attr.expr)?),
                     "description" => description = Some(expr_to_string(&attr.expr)),
-                    "sensitive" => sensitive = constant_bool(&attr.expr, &name)?,
+                    "sensitive" => sensitive = constant_bool(&attr.expr, &name, key)?,
+                    "ephemeral" => ephemeral = constant_bool(&attr.expr, &name, key)?,
                     "nullable" => match attr.expr {
                         hcl::Expression::Bool(b) => nullable = b,
                         ref other => bail!(
@@ -926,7 +1251,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
                         ),
                     },
                     // Only a warning when the variable is set, in OpenTofu.
-                    "deprecated" => {}
+                    "deprecated" => deprecated = Some(deprecation(&attr.expr, "variable", &name)?),
                     other => bail!("variable \"{name}\": `{other}` is not supported by oxid"),
                 }
             }
@@ -971,8 +1296,8 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
         validation,
         nullable,
         from_input: false,
-        ephemeral: false,
-        deprecated: None,
+        ephemeral,
+        deprecated,
     }))
 }
 
@@ -992,6 +1317,8 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
     let mut sensitive = false;
     let mut depends_on = Vec::new();
     let mut preconditions = Vec::new();
+    let mut ephemeral = false;
+    let mut deprecated = None;
 
     for structure in block.body().iter() {
         match structure {
@@ -1000,10 +1327,11 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
                 match key {
                     "value" => value = hcl_expr_to_expression(&attr.expr)?,
                     "description" => description = Some(expr_to_string(&attr.expr)),
-                    "sensitive" => sensitive = constant_bool(&attr.expr, &name)?,
+                    "sensitive" => sensitive = constant_bool(&attr.expr, &name, key)?,
+                    "ephemeral" => ephemeral = constant_bool(&attr.expr, &name, key)?,
                     "depends_on" => depends_on = expr_to_string_list(&attr.expr)?,
                     // Only a warning for callers of a module, in OpenTofu.
-                    "deprecated" => {}
+                    "deprecated" => deprecated = Some(deprecation(&attr.expr, "output", &name)?),
                     other => bail!("output \"{name}\": `{other}` is not supported by oxid"),
                 }
             }
@@ -1024,8 +1352,8 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
         sensitive,
         depends_on,
         preconditions,
-        ephemeral: false,
-        deprecated: None,
+        ephemeral,
+        deprecated,
     }))
 }
 
@@ -1047,6 +1375,8 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
     let mut depends_on = Vec::new();
     let mut variables = HashMap::new();
     let mut providers = HashMap::new();
+    let mut enabled = None;
+    let mut seen_lifecycle = false;
     // OpenTofu 1.8+ evaluates variables and locals here ("early evaluation"); oxid does not.
     let literal = |key: &str, expr: &hcl::Expression| match expr {
         hcl::Expression::String(s) => Ok(s.clone()),
@@ -1107,10 +1437,33 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
                 }
             }
             hcl::Structure::Block(inner) => match inner.identifier() {
-                "lifecycle" => bail!(
-                    "module \"{name}\": lifecycle blocks in module calls (OpenTofu 1.11's \
-                     `enabled`) are not supported"
+                // OpenTofu 1.11: `enabled` is the only argument.
+                "lifecycle" if std::mem::replace(&mut seen_lifecycle, true) => bail!(
+                    "module \"{name}\": Duplicate lifecycle block: This module call already has \
+                     a lifecycle block."
                 ),
+                "lifecycle" => {
+                    for s in inner.body().iter() {
+                        match s {
+                            hcl::Structure::Attribute(a) if a.key() == "enabled" => {
+                                enabled =
+                                    Some(hcl_expr_to_expression(a.expr()).with_context(|| {
+                                        format!("module \"{name}\": lifecycle.enabled")
+                                    })?)
+                            }
+                            hcl::Structure::Attribute(a) => bail!(
+                                "module \"{name}\": Unsupported argument: An argument named \
+                                 \"{}\" is not expected here.",
+                                a.key()
+                            ),
+                            hcl::Structure::Block(b) => bail!(
+                                "module \"{name}\": Unsupported block type: Blocks of type \
+                                 \"{}\" are not expected here.",
+                                b.identifier()
+                            ),
+                        }
+                    }
+                }
                 "_" => bail!("module \"{name}\": the `_` escape block is not supported"),
                 other => bail!("module \"{name}\": unexpected `{other}` block"),
             },
@@ -1129,7 +1482,7 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
         outputs: Vec::new(),
         dir: std::path::PathBuf::new(),
         child: None,
-        enabled: None,
+        enabled,
     }))
 }
 
@@ -1176,12 +1529,13 @@ fn parse_moved_block(block: &hcl::Block) -> Result<MovedBlock> {
     })
 }
 
-fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
+fn parse_removed_block(block: &hcl::Block, at: &At) -> Result<RemovedBlock> {
     if !block.labels().is_empty() {
         bail!("removed blocks take no labels");
     }
     let (mut from, mut destroy) = (None, None);
     let mut seen_lifecycle = false;
+    let mut provisioners = Vec::new();
     for structure in block.body().iter() {
         match structure {
             hcl::Structure::Attribute(attr) if attr.key() == "from" => {
@@ -1202,7 +1556,7 @@ fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
                 for s in inner.body().iter() {
                     match s {
                         hcl::Structure::Attribute(a) if a.key() == "destroy" => {
-                            destroy = Some(literal_bool(a.expr(), "destroy")?)
+                            destroy = Some(literal_bool(a.expr(), "lifecycle.destroy")?)
                         }
                         hcl::Structure::Attribute(a) => {
                             bail!("removed: unknown lifecycle argument `{}`", a.key())
@@ -1213,6 +1567,18 @@ fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
                     }
                 }
             }
+            hcl::Structure::Block(inner) if inner.identifier() == "provisioner" => {
+                let location = at.provisioner(provisioners.len());
+                let p = parse_provisioner_block(inner, location)?;
+                if p.when != ProvisionerWhen::Destroy {
+                    bail!(
+                        "Invalid \"removed.provisioner\" block: \"removed\" blocks can only \
+                         contain destroy provisioners. \"removed.provisioner.when = destroy\" \
+                         expected"
+                    );
+                }
+                provisioners.push(p);
+            }
             hcl::Structure::Block(inner) => {
                 bail!("removed: `{}` blocks are not supported", inner.identifier())
             }
@@ -1221,7 +1587,112 @@ fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
     Ok(RemovedBlock {
         from: from.context("removed: `from` is required")?,
         destroy,
-        provisioners: Vec::new(),
+        provisioners,
+    })
+}
+
+/// `check "name" { data ... assert { ... } }`: at most one scoped data source, at least one
+/// assertion, each with an `error_message`, as OpenTofu requires.
+fn parse_check_block(block: &hcl::Block, at: &At) -> Result<CheckBlock> {
+    let name = match block.labels() {
+        [n] => n.as_str().to_string(),
+        _ => bail!("a check block needs one label, its name"),
+    };
+    let what = format!("check \"{name}\"");
+    let (mut data, mut asserts) = (None, Vec::new());
+    for structure in block.body().iter() {
+        match structure {
+            hcl::Structure::Block(b) if b.identifier() == "data" => {
+                if data.is_some() {
+                    bail!(
+                        "{what}: Multiple data resource blocks: This check block already has a \
+                         data resource defined."
+                    );
+                }
+                let [t, n] = b.labels() else {
+                    bail!("{what}: a data block needs two labels, its type and its name");
+                };
+                let (t, n) = (t.as_str().to_string(), n.as_str().to_string());
+                data = parse_resource_body(b, t, n, &at.nested()).context(what.clone())?;
+            }
+            hcl::Structure::Block(b) if b.identifier() == "assert" => {
+                if !b.body().attributes().any(|a| a.key() == "error_message") {
+                    bail!(
+                        "{what}: Missing required argument: The argument \"error_message\" is \
+                         required, but no definition was found."
+                    );
+                }
+                asserts.push(parse_condition_block(b).context(what.clone())?);
+            }
+            hcl::Structure::Block(b) => bail!(
+                "{what}: Unsupported block type: Blocks of type \"{}\" are not expected here.",
+                b.identifier()
+            ),
+            hcl::Structure::Attribute(a) => bail!(
+                "{what}: Unsupported argument: An argument named \"{}\" is not expected here.",
+                a.key()
+            ),
+        }
+    }
+    if asserts.is_empty() {
+        bail!("{what}: Zero assert blocks: Check blocks must have at least one assert block.");
+    }
+    Ok(CheckBlock {
+        name,
+        data,
+        asserts,
+        location: Some(at.location()),
+    })
+}
+
+/// `import { to, id, for_each, provider }`. `to` is an address expression (a string in
+/// tf.json); OpenTofu 1.11 has no `identity`.
+fn parse_import_block(block: &hcl::Block, at: &At) -> Result<ImportBlock> {
+    if !block.labels().is_empty() {
+        bail!("import blocks take no labels");
+    }
+    let missing = |arg: &str| {
+        anyhow::anyhow!(
+            "import: Missing required argument: The argument \"{arg}\" is required, but no \
+             definition was found."
+        )
+    };
+    let (mut to, mut id, mut for_each, mut provider) = (None, None, None, None);
+    for structure in block.body().iter() {
+        let attr = match structure {
+            hcl::Structure::Attribute(a) => a,
+            hcl::Structure::Block(b) => bail!(
+                "import: Unsupported block type: Blocks of type \"{}\" are not expected here.",
+                b.identifier()
+            ),
+        };
+        let expr = || {
+            hcl_expr_to_expression(attr.expr()).with_context(|| format!("import.{}", attr.key()))
+        };
+        match attr.key() {
+            "to" => {
+                to = Some(match attr.expr() {
+                    hcl::Expression::String(s) if at.file.ends_with(".json") => {
+                        parse_expression_str(s).context("import.to")?
+                    }
+                    _ => expr()?,
+                })
+            }
+            "id" => id = Some(expr()?),
+            "for_each" => for_each = Some(expr()?),
+            "provider" => provider = Some(expr_to_string(attr.expr())),
+            other => bail!(
+                "import: Unsupported argument: An argument named \"{other}\" is not expected \
+                 here."
+            ),
+        }
+    }
+    Ok(ImportBlock {
+        to: to.ok_or_else(|| missing("to"))?,
+        id: id.ok_or_else(|| missing("id"))?,
+        for_each,
+        provider,
+        location: Some(at.location()),
     })
 }
 
@@ -1867,19 +2338,34 @@ pub(crate) fn check_constant(e: &Expression) -> Result<()> {
     nested.iter().try_for_each(check_constant)
 }
 
-/// `sensitive = ...`: as in OpenTofu, an expression without references or function calls
-/// (`"true"`, `!false`, `1 == 1`), converted to bool the cty way.
-fn constant_bool(expr: &hcl::Expression, block: &str) -> Result<bool> {
+/// `sensitive = ...` (or `ephemeral`, the argument `arg`): as in OpenTofu, an expression
+/// without references or function calls (`"true"`, `!false`, `1 == 1`), converted to bool the
+/// cty way.
+fn constant_bool(expr: &hcl::Expression, block: &str, arg: &str) -> Result<bool> {
     use crate::executor::engine::{eval_expression, EvalContext};
     let e = hcl_expr_to_expression(expr)?;
-    check_constant(&e).with_context(|| format!("\"{block}\": `sensitive`"))?;
+    check_constant(&e).with_context(|| format!("\"{block}\": `{arg}`"))?;
     let v = eval_expression(&e, &EvalContext::plan_only(HashMap::new()))
-        .with_context(|| format!("\"{block}\": `sensitive`"))?;
+        .with_context(|| format!("\"{block}\": `{arg}`"))?;
     match v {
         serde_json::Value::Bool(b) => Ok(b),
         serde_json::Value::String(s) if s == "true" || s == "1" => Ok(true),
         serde_json::Value::String(s) if s == "false" || s == "0" => Ok(false),
-        _ => bail!("\"{block}\": `sensitive`: Unsuitable value type: a bool is required"),
+        _ => bail!("\"{block}\": `{arg}`: Unsuitable value type: a bool is required"),
+    }
+}
+
+/// `deprecated = "message"` of a variable or output: a constant string (a number or bool
+/// converts, as cty converts it).
+fn deprecation(expr: &hcl::Expression, kind: &str, name: &str) -> Result<String> {
+    use crate::executor::engine::{eval_expression, EvalContext};
+    let what = || format!("{kind} \"{name}\": `deprecated`");
+    let e = hcl_expr_to_expression(expr).with_context(what)?;
+    check_constant(&e).with_context(what)?;
+    match eval_expression(&e, &EvalContext::plan_only(HashMap::new())).with_context(what)? {
+        serde_json::Value::String(s) => Ok(s),
+        v @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => Ok(v.to_string()),
+        _ => bail!("{}: Unsuitable value type: a string is required", what()),
     }
 }
 

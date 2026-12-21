@@ -52,6 +52,7 @@ pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
     refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
     warn_provider_meta(&workspace);
+    warn_encryption(&workspace);
     Ok(workspace)
 }
 
@@ -160,6 +161,21 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
             );
         }
     }
+    if let Some(o) = (workspace.outputs.iter()).find(|o| o.ephemeral && module_path.is_empty()) {
+        anyhow::bail!(
+            "output \"{}\": Invalid output configuration: Root modules are not allowed to have \
+             outputs defined as ephemeral",
+            o.name
+        );
+    }
+    if !module_path.is_empty() && !workspace.imports.is_empty() {
+        anyhow::bail!(
+            "{at}Invalid import configuration: An import block was detected in \"{module_path}\". \
+             Import blocks are only allowed in the root module."
+        );
+    }
+    refuse_enabled_with_repetition(workspace, &at)?;
+    refuse_unbuilt(workspace, &at)?;
     for m in &workspace.modules {
         if let Some(child) = &m.child {
             let addr = match module_path {
@@ -170,6 +186,148 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
         }
     }
     Ok(())
+}
+
+/// `lifecycle { enabled }` beside `count` or `for_each`, refused with OpenTofu's words.
+fn refuse_enabled_with_repetition(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
+    let blocks = [
+        ("resource", "resources", &workspace.resources),
+        ("data", "data sources", &workspace.data_sources),
+        ("ephemeral", "ephemeral resources", &workspace.ephemerals),
+    ];
+    let mut objects: Vec<(String, &str, bool, bool, bool)> = blocks
+        .iter()
+        .flat_map(|(kind, noun, list)| {
+            list.iter().map(move |r| {
+                (
+                    format!("{kind} \"{}\" \"{}\"", r.resource_type, r.name),
+                    *noun,
+                    r.lifecycle.enabled.is_some(),
+                    r.count.is_some(),
+                    r.for_each.is_some(),
+                )
+            })
+        })
+        .collect();
+    objects.extend(workspace.modules.iter().map(|m| {
+        (
+            format!("module \"{}\"", m.name),
+            "module instances",
+            m.enabled.is_some(),
+            m.count.is_some(),
+            m.for_each.is_some(),
+        )
+    }));
+    for (what, noun, enabled, count, for_each) in objects {
+        let verb = match noun {
+            "module instances" => "should",
+            _ => "may",
+        };
+        let (first, second) = match (enabled, count, for_each) {
+            (true, true, _) => ("count", "enabled"),
+            (true, _, true) => ("enabled", "for_each"),
+            _ => continue,
+        };
+        anyhow::bail!(
+            "{at}{what}: Invalid combination of \"{first}\" and \"{second}\": The \"{first}\" and \
+             \"{second}\" meta-arguments are mutually-exclusive. Only one {verb} be used to be \
+             explicit about the number of {noun} to be created."
+        );
+    }
+    Ok(())
+}
+
+/// What oxid parses but does not run yet, refused before any command starts, so that no plan
+/// or apply runs without it (design 0007, section 3: the refusal moves to the plan once the
+/// track that builds each construct fills `refuse_unsupported` in the engine, and that track
+/// deletes its line here).
+fn refuse_unbuilt(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
+    let resource = |r: &crate::config::types::ResourceConfig, kind: &str| {
+        format!("{at}{kind} \"{}\" \"{}\"", r.resource_type, r.name)
+    };
+    // Track C1 (provisioners, section 4.2).
+    if let Some(r) = workspace
+        .resources
+        .iter()
+        .find(|r| !r.provisioners.is_empty())
+    {
+        anyhow::bail!(
+            "{}: provisioner blocks are not supported yet (provisioner \"{}\")",
+            resource(r, "resource"),
+            r.provisioners[0].provisioner_type
+        );
+    }
+    if let Some(r) = workspace
+        .removed
+        .iter()
+        .find(|r| !r.provisioners.is_empty())
+    {
+        anyhow::bail!(
+            "{at}removed {{ from = {} }}: provisioner blocks are not supported yet",
+            r.from
+        );
+    }
+    // Tracks B and C1 (ephemeral values, section 4.1).
+    if let Some(v) = workspace.variables.iter().find(|v| v.ephemeral) {
+        anyhow::bail!(
+            "{at}variable \"{}\": `ephemeral` is not supported yet",
+            v.name
+        );
+    }
+    if let Some(o) = workspace.outputs.iter().find(|o| o.ephemeral) {
+        anyhow::bail!(
+            "{at}output \"{}\": `ephemeral` is not supported yet",
+            o.name
+        );
+    }
+    // Track B (`enabled`, section 4.5).
+    let enabled = [
+        ("resource", &workspace.resources),
+        ("data", &workspace.data_sources),
+        ("ephemeral", &workspace.ephemerals),
+    ]
+    .into_iter()
+    .find_map(|(kind, list)| {
+        (list.iter())
+            .find(|r| r.lifecycle.enabled.is_some())
+            .map(|r| resource(r, kind))
+    })
+    .or_else(|| {
+        (workspace.modules.iter())
+            .find(|m| m.enabled.is_some())
+            .map(|m| format!("{at}module \"{}\"", m.name))
+    });
+    if let Some(what) = enabled {
+        anyhow::bail!("{what}: `lifecycle {{ enabled }}` is not supported yet");
+    }
+    // Tracks B and C2 (sections 4.3 and 4.4).
+    if let Some(c) = workspace.checks.first() {
+        anyhow::bail!(
+            "{at}check \"{}\": `check` blocks are not supported yet",
+            c.name
+        );
+    }
+    if !workspace.imports.is_empty() {
+        anyhow::bail!("{at}`import` blocks are not supported yet");
+    }
+    // Track B (ephemeral resources, section 4.10).
+    if let Some(e) = workspace.ephemerals.first() {
+        anyhow::bail!(
+            "{}: `ephemeral` resource blocks are not supported yet",
+            resource(e, "ephemeral")
+        );
+    }
+    Ok(())
+}
+
+/// `encryption` describes OpenTofu's files, not oxid's: say so once.
+fn warn_encryption(workspace: &WorkspaceConfig) {
+    if (workspace.terraform_settings.as_ref()).is_some_and(|t| t.encryption.is_some()) {
+        eprintln!(
+            "warning: terraform.encryption describes how OpenTofu encrypts its state and plan \
+             files; it does not encrypt oxid's state database or plan files"
+        );
+    }
 }
 
 /// The map keys in `v` (not inside nested expressions, which `walk` reaches) that are templates.

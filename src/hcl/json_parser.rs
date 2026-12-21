@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value as JsonValue;
 
-use super::parser::parse_hcl_body;
+use super::parser::{parse_hcl_body, Lines};
 use crate::config::types::WorkspaceConfig;
 
 /// Known block types and their expected label counts, matching Terraform's configFileSchema.
@@ -18,13 +18,20 @@ const BLOCK_SCHEMA: &[(&str, usize)] = &[
     ("locals", 0),
     ("moved", 0),
     ("removed", 0),
+    ("check", 1),
+    ("import", 0),
+    ("ephemeral", 2),
 ];
 
 /// Parse a `.tf.json` file into a WorkspaceConfig.
 ///
 /// Converts JSON → hcl::Body → reuses the existing parse_hcl_body() logic.
 pub fn parse_tf_json(content: &str, file_path: &Path) -> Result<WorkspaceConfig> {
-    parse_hcl_body(tf_json_body(content, file_path)?, file_path)
+    parse_hcl_body(
+        tf_json_body(content, file_path)?,
+        file_path,
+        &Lines::default(),
+    )
 }
 
 /// A `.tf.json` file as the hcl::Body that `parse_hcl_body` reads.
@@ -65,12 +72,6 @@ fn json_to_body(root: &serde_json::Map<String, JsonValue>, file_path: &Path) -> 
                     body_builder = body_builder.add_block(block);
                 }
             }
-        } else if matches!(key.as_str(), "import" | "check") {
-            anyhow::bail!(
-                "{}: `{}` blocks are not supported yet",
-                file_path.display(),
-                key
-            );
         } else {
             anyhow::bail!(
                 "{}: unknown top-level block type `{}`",
@@ -228,12 +229,13 @@ fn build_single_block(
         } else {
             // A nested block is an object here, so `dynamic` inside one cannot be told from a
             // map key without the schema: refuse it rather than send it as an argument.
-            if matches!(block_type, "resource" | "data" | "provider" | "content")
-                && !matches!(
-                    key.as_str(),
-                    "count" | "for_each" | "depends_on" | "provider"
-                )
-                && has_dynamic_block(val)
+            if matches!(
+                block_type,
+                "resource" | "data" | "ephemeral" | "provider" | "content"
+            ) && !matches!(
+                key.as_str(),
+                "count" | "for_each" | "depends_on" | "provider"
+            ) && has_dynamic_block(val)
             {
                 anyhow::bail!(
                     "{}: `{key}` holds a `dynamic` block (labels with `for_each`/`content`): \
@@ -243,7 +245,8 @@ fn build_single_block(
             }
             // A variable's default is a literal value in JSON, as in OpenTofu: no templates.
             let expr = match (block_type, key.as_str()) {
-                ("variable", "default") | ("variable" | "output", "sensitive") => {
+                ("variable", "default")
+                | ("variable" | "output", "sensitive" | "ephemeral" | "deprecated") => {
                     json_value_to_literal(val)
                 }
                 _ => json_value_to_expression(val),
@@ -292,14 +295,26 @@ fn has_dynamic_block(value: &JsonValue) -> bool {
 fn is_nested_block(parent_block_type: &str, key: &str, _value: &JsonValue) -> bool {
     // Known nested blocks by parent type
     let is_known_nested = match parent_block_type {
-        "resource" | "data" => {
+        "resource" | "data" | "ephemeral" => {
             matches!(key, "lifecycle" | "provisioner" | "connection" | "dynamic")
         }
         "provider" | "content" => key == "dynamic",
         "dynamic" => key == "content",
         "lifecycle" => matches!(key, "precondition" | "postcondition"),
-        "removed" => key == "lifecycle",
-        "terraform" => matches!(key, "backend" | "required_providers" | "cloud"),
+        "removed" => matches!(key, "lifecycle" | "provisioner"),
+        "provisioner" => key == "connection",
+        "module" => key == "lifecycle",
+        "check" => matches!(key, "data" | "assert"),
+        "terraform" => matches!(
+            key,
+            "backend" | "required_providers" | "cloud" | "encryption"
+        ),
+        "encryption" => matches!(
+            key,
+            "key_provider" | "method" | "state" | "plan" | "remote_state_data_sources"
+        ),
+        "remote_state_data_sources" => matches!(key, "default" | "remote_state_data_source"),
+        "state" | "plan" | "default" | "remote_state_data_source" | "fallback" => key == "fallback",
         "output" => key == "precondition",
         "variable" => key == "validation",
         _ => false,
@@ -353,6 +368,9 @@ fn convert_nested_blocks(
                 Ok(Vec::new())
             }
         }
+        // Blocks with labels: {"<type>": {"<name>": {...}}} and {"<address>": {...}}.
+        "key_provider" | "method" | "data" => convert_block(key, value, 2, file_path),
+        "remote_state_data_source" => convert_block(key, value, 1, file_path),
         // A labeled block: {"ingress": {"for_each": ..., "content": {...}}} (or a list of bodies)
         "dynamic" => {
             let obj = value
@@ -364,38 +382,16 @@ fn convert_nested_blocks(
             }
             Ok(blocks)
         }
-        "provisioner" => {
-            // provisioner is a labeled block: {"local-exec": {"command": "echo hello"}}
-            if let JsonValue::Object(obj) = value {
-                let mut blocks = Vec::new();
-                for (prov_type, config) in obj {
-                    if prov_type == "//" {
-                        continue;
-                    }
-                    match config {
-                        JsonValue::Array(arr) => {
-                            for item in arr {
-                                let block = build_single_block(
-                                    "provisioner",
-                                    &[prov_type],
-                                    item,
-                                    file_path,
-                                )?;
-                                blocks.push(block);
-                            }
-                        }
-                        _ => {
-                            let block =
-                                build_single_block("provisioner", &[prov_type], config, file_path)?;
-                            blocks.push(block);
-                        }
-                    }
-                }
-                Ok(blocks)
-            } else {
-                Ok(Vec::new())
-            }
-        }
+        // A labeled block, {"local-exec": {...}}, or a list of them to keep their order:
+        // [{"local-exec": {...}}, {"remote-exec": {...}}].
+        "provisioner" => match value {
+            JsonValue::Array(items) => items
+                .iter()
+                .map(|i| convert_nested_blocks(key, i, file_path))
+                .collect::<Result<Vec<_>>>()
+                .map(|blocks| blocks.concat()),
+            _ => convert_block(key, value, 1, file_path),
+        },
         // Generic nested block (lifecycle, connection, etc.), with its own nested blocks
         _ => match value {
             JsonValue::Array(arr) => {

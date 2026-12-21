@@ -55,9 +55,16 @@ fn load(src: &str) -> anyhow::Result<WorkspaceConfig> {
 
 #[test]
 fn unsupported_top_level_blocks_error() {
-    for block in ["import", "check"] {
-        let src = format!("{} {{\n}}\n", block);
-        let e = err_of(parse(&src));
+    // Parsed (design 0007, section 3), refused at load until the engine runs them.
+    for (block, src) in [
+        ("import", "import {\n  to = a_b.x\n  id = \"i\"\n}\n"),
+        (
+            "check",
+            "check \"c\" {\n  assert {\n    condition = true\n    error_message = \"m\"\n  }\n}\n",
+        ),
+    ] {
+        parse(src).unwrap();
+        let e = err_of(load(src));
         assert!(e.contains("not supported yet"), "{}: {}", block, e);
         assert!(e.contains(block), "{}", e);
     }
@@ -84,11 +91,12 @@ fn dynamic_blocks_and_provisioners_error() {
 }"#;
     load(src).unwrap();
 
-    let e = err_of(parse(
-        r#"resource "null_resource" "x" {
+    // Parsed (design 0007, section 3), refused at load until the engine runs them.
+    let src = r#"resource "null_resource" "x" {
   provisioner "local-exec" { command = "echo hi" }
-}"#,
-    ));
+}"#;
+    assert_eq!(parse(src).unwrap().resources[0].provisioners.len(), 1);
+    let e = err_of(load(src));
     assert!(
         e.contains("provisioner blocks are not supported yet"),
         "{}",

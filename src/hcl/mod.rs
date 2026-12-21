@@ -47,8 +47,39 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
         }
     }
     apply_tfvars(&mut workspace, &values);
+    refuse_enforced_encryption(&workspace)?;
 
     Ok(workspace)
+}
+
+/// `encryption` with `enforced = true` asks that nothing be written unencrypted, and oxid's
+/// database is not encrypted by it. Until the commands that write refuse it (design 0007,
+/// section 5.9), it is refused for every command that reads the root configuration.
+fn refuse_enforced_encryption(workspace: &WorkspaceConfig) -> Result<()> {
+    let Some(enc) = (workspace.terraform_settings.as_ref()).and_then(|t| t.encryption.as_ref())
+    else {
+        return Ok(());
+    };
+    let mut targets: Vec<(String, &crate::config::types::EncryptionTarget)> = Vec::new();
+    targets.extend(enc.state.iter().map(|t| ("state".to_string(), t)));
+    targets.extend(enc.plan.iter().map(|t| ("plan".to_string(), t)));
+    targets.extend(
+        (enc.remote_state_default.iter())
+            .map(|t| ("remote_state_data_sources.default".to_string(), t)),
+    );
+    targets.extend((enc.remote_state_data_sources.iter()).map(|(a, t)| {
+        (
+            format!("remote_state_data_sources.remote_state_data_source \"{a}\""),
+            t,
+        )
+    }));
+    if let Some((name, _)) = targets.iter().find(|(_, t)| t.enforced) {
+        anyhow::bail!(
+            "terraform.encryption.{name}: `enforced = true` is not supported yet: oxid keeps \
+             state and plans in its own database and files, which this block does not encrypt"
+        );
+    }
+    Ok(())
 }
 
 /// The configuration of one module directory (or single file), without variable values:
@@ -103,8 +134,8 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
         tracing::debug!("Parsing HCL file: {}", file.display());
         let content = std::fs::read_to_string(file)?;
         let (body, lines) = parser::hcl_body(&content, file)?;
-        check_declarations(&mut declared, &body, &lines, file)?;
-        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file)?);
+        check_declarations(&mut declared, &body, &lines.blocks, file)?;
+        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?);
     }
 
     for file in &tf_json_files {
@@ -112,7 +143,8 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
         let content = std::fs::read_to_string(file)?;
         let body = json_parser::tf_json_body(&content, file)?;
         check_declarations(&mut declared, &body, &[], file)?;
-        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file)?);
+        let lines = parser::Lines::default();
+        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?);
     }
 
     workspace.resolve_provider_sources();
@@ -170,6 +202,18 @@ fn check_declarations(
                 format!("Duplicate data \"{t}\" configuration"),
                 format!("A {t} data resource named \"{n}\" was already declared"),
                 "Resource names must be unique per type in each module.",
+            )),
+            ("ephemeral", [t, n, ..]) => names.push((
+                format!("ephemeral.{t}.{n}"),
+                format!("Duplicate ephemeral resource \"{t}\" configuration"),
+                format!("A {t} ephemeral resource named \"{n}\" was already declared"),
+                "Resource names must be unique per type in each module.",
+            )),
+            ("check", [n, ..]) => names.push((
+                format!("check.{n}"),
+                format!("Duplicate check \"{n}\" configuration"),
+                format!("A check block named \"{n}\" was already declared"),
+                "Check blocks must be unique within each module.",
             )),
             ("variable", [n, ..]) => names.push((
                 format!("variable.{n}"),
@@ -439,6 +483,9 @@ fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) {
     main.locals.extend(partial.locals);
     main.moved.extend(partial.moved);
     main.removed.extend(partial.removed);
+    main.checks.extend(partial.checks);
+    main.imports.extend(partial.imports);
+    main.ephemerals.extend(partial.ephemerals);
 
     if main.terraform_settings.is_none() {
         main.terraform_settings = partial.terraform_settings;
@@ -454,6 +501,9 @@ fn merge_workspace(main: &mut WorkspaceConfig, partial: WorkspaceConfig) {
                 main_tf.backend = partial_tf.backend;
             }
             main_tf.provider_meta |= partial_tf.provider_meta;
+            if main_tf.encryption.is_none() {
+                main_tf.encryption = partial_tf.encryption;
+            }
         }
     }
 }

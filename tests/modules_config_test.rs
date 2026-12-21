@@ -119,12 +119,24 @@ fn test_module_call_refusals_are_named() {
 }"#,
             "`version` must be a literal string",
         ),
+        // OpenTofu 1.11's `lifecycle { enabled }` is parsed; nothing else goes there.
+        (
+            r#"module "m" {
+  source = "./m"
+  lifecycle {
+    enabled               = false
+    create_before_destroy = true
+  }
+}"#,
+            "An argument named \"create_before_destroy\" is not expected here.",
+        ),
         (
             r#"module "m" {
   source = "./m"
   lifecycle { enabled = false }
+  lifecycle { enabled = true }
 }"#,
-            "lifecycle blocks in module calls",
+            "Duplicate lifecycle block",
         ),
         (
             r#"module "m" {
@@ -180,10 +192,17 @@ fn test_module_call_refusals_are_named() {
         assert!(e.contains(want), "{src}\n{e}");
         assert!(e.contains("\"m\""), "{src}\n{e}");
     }
+    // tf.json gives the `lifecycle` block as an object (OpenTofu 1.11's `enabled`).
+    let ws =
+        json(r#"{"module": {"m": {"source": "./m", "lifecycle": {"enabled": false}}}}"#).unwrap();
+    assert_eq!(
+        ws.modules[0].enabled,
+        Some(Expression::Literal(Value::Bool(false)))
+    );
     let e = err_of(json(
-        r#"{"module": {"m": {"source": "./m", "lifecycle": {"enabled": false}}}}"#,
+        r#"{"module": {"m": {"source": "./m", "lifecycle": {"enabled": false, "count": 1}}}}"#,
     ));
-    assert!(e.contains("`lifecycle` is reserved"), "{e}");
+    assert!(e.contains("An argument named \"count\""), "{e}");
 }
 
 #[test]
@@ -758,9 +777,14 @@ removed {
             "removed {\n  from = aws_x.a\n  lifecycle {\n    destroy = var.d\n  }\n}",
             "literal true or false",
         ),
+        // Destroy-time provisioners only, as OpenTofu.
         (
             "removed {\n  from = aws_x.a\n  provisioner \"local-exec\" {}\n}",
-            "`provisioner` blocks are not supported",
+            "\"removed\" blocks can only contain destroy provisioners",
+        ),
+        (
+            "removed {\n  from = aws_x.a\n  connection {}\n}",
+            "`connection` blocks are not supported",
         ),
     ] {
         let e = err_of(hcl(src));
