@@ -68,8 +68,8 @@ it never repeats for an address: three resources created together read 1, 2 and 
 replaced twice can read 12.
 
 **`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died; `completed_at`
-stays empty, since when it stopped is unknown) or `refused` (an apply or `state rm` refused before
-it changed anything, or an `import ADDRESS ID` refused before it saved, with `error_code`
+stays empty, since when it stopped is unknown) or `refused` (an apply, destroy or `state rm` refused
+before it changed anything, or an `import ADDRESS ID` refused before it saved, with `error_code`
 `lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or `pending_operations`). A failed
 apply or destroy has `error_code` `apply_failed`, or `state_write_failed` when saving state failed
 (as a failed `state rm` or `import ADDRESS ID` does). A `plan` row is written already

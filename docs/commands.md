@@ -562,7 +562,9 @@ operations it journaled.
 anything (a held lock, a busy database, a stale plan, a plan file made from something that
 changed, journaled operations at an address it creates) is recorded as a run with status
 `refused` and its `error_code` (`lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch`,
-`pending_operations`). Refused runs do not count as runs anywhere oxid asks whether a workspace has
+`pending_operations`). A `destroy` refused the same way (a held lock, a busy database, state
+changed since its plan) is recorded too, with `lock_held`, `state_busy` or `plan_stale`. Refused
+runs do not count as runs anywhere oxid asks whether a workspace has
 run (`init`'s import, the empty-workspace check, finding dead runs).
 
 Before a create or delete is sent to a provider, a `pending_ops` row records it; saving the result
