@@ -571,6 +571,18 @@ the run row exists (apply plans first: `main.rs:2207-2216` comes before `start_r
 against GCP looks at `protoPayload.requestMetadata.callerSuppliedUserAgent`. This is the only
 check in this design that needs a cloud (section 10.6).
 
+**Done, on 2026-12-20, with the v0.9.0-rc.1 release build** (`tests/e2e/live/run.sh`). AWS
+eu-central-1: the apply created 27 resources; `cloudtrail lookup-events` (600 events scanned)
+returned 119 events carrying that apply's `oxid-invocation/<id>`, each exactly once (for example
+`DescribeRouteTables`, `CreateSubnet`, `AssociateRouteTable`). Its `cloud_identities` held the
+region only, as section 5.1 says for plain access keys. GCP: the apply created 5 resources; all 11
+Admin Activity entries (`compute.subnetworks.insert`, `compute.firewalls.insert`,
+`compute.networks.insert`, `storage.buckets.create`) carried the tag exactly once, with the
+project and region recorded for both `google` and `google-beta`. Both runs re-planned with no
+changes and were destroyed, leaving nothing. An earlier run on main had tagged every Google call
+twice, because the Google provider also appends `GOOGLE_TERRAFORM_USERAGENT_EXTENSION`; oxid now
+tags only `TF_APPEND_USER_AGENT`. This used `lookup-events`, not CloudTrail Lake.
+
 ### 5.4 Child environment hygiene
 
 Set on `protocol.rs:455` (providers) only. YAML mode's `terraform` child (`terraform.rs:144`)
