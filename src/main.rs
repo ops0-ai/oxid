@@ -183,14 +183,17 @@ impl PlanModeArgs {
         targets.extend(read_address_files("target-file", &self.target_file)?);
         let mut excludes = self.exclude.clone();
         excludes.extend(read_address_files("exclude-file", &self.exclude_file)?);
-        Ok(PlanOptions {
+        let opts = PlanOptions {
             refresh,
             refresh_only: self.refresh_only,
             destroy,
             targets,
             excludes,
             replace: self.replace.clone(),
-        })
+        };
+        // Before the command touches anything, as when they were unknown flags.
+        opts.refuse_unbuilt()?;
+        Ok(opts)
     }
 }
 
@@ -3559,7 +3562,9 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     let state_json = if let Some(path) = state_file {
         // User provided a local file
         println!("  {} Reading state from: {}", "→".blue(), path);
-        std::fs::read_to_string(path).context(format!("Failed to read state file: {}", path))?
+        let json = std::fs::read_to_string(path)
+            .context(format!("Failed to read state file: {}", path))?;
+        state::remote::prepare_tfstate(json, Some(config_path))?
     } else {
         let (source, state_json) =
             existing_tfstate(config_path, configured_backend(config_path)?.as_ref())
@@ -3569,9 +3574,9 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
                      Use --state-file to specify a state file path.",
                 )?;
         println!("  {} Syncing from {}", "→".blue(), source);
+        // Prepared by `existing_tfstate`.
         state_json
     };
-    let state_json = state::remote::prepare_tfstate(state_json, Some(config_path))?;
 
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any.
     let result = with_workspace_lock(cli, &*backend, &ws.id, async {
@@ -4581,6 +4586,8 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                             .iter()
                             .any(|p| p.address == o.address && p.action == "replace-destroy");
                         if !journaled {
+                            let planned = op.planned_json.as_deref().unwrap_or_default();
+                            executor::journal::assert_no_ephemeral_bytes(planned)?;
                             backend.add_pending_op(&op).await?;
                         }
                     }
@@ -4799,8 +4806,12 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     match command {
         ImportCommands::Tfstate { path } => {
             let state_json = match path {
-                Some(file_path) => std::fs::read_to_string(file_path)
-                    .context(format!("Failed to read tfstate file: {}", file_path))?,
+                Some(file_path) => {
+                    let json = std::fs::read_to_string(file_path)
+                        .context(format!("Failed to read tfstate file: {}", file_path))?;
+                    state::remote::prepare_tfstate(json, Some(Path::new(&cli.config)))?
+                }
+                // Prepared by `existing_tfstate`.
                 None => {
                     let config_path = Path::new(&cli.config);
                     existing_tfstate(config_path, configured_backend(config_path)?.as_ref())
@@ -4812,8 +4823,6 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                         .1
                 }
             };
-            let state_json =
-                state::remote::prepare_tfstate(state_json, Some(Path::new(&cli.config)))?;
 
             let result = with_workspace_lock(cli, &*backend, &ws.id, async {
                 let result = backend.import_tfstate(&ws.id, &state_json).await?;
@@ -5816,15 +5825,7 @@ async fn cmd_blast_radius(
         let pm = Arc::new(provider_manager(&cli.working_dir));
         let engine = ResourceEngine::new(pm, cli.parallelism);
         let plan = engine
-            .plan(
-                &workspace,
-                &**b,
-                &ws.id,
-                &PlanOptions {
-                    refresh: true,
-                    ..Default::default()
-                },
-            )
+            .plan(&workspace, &**b, &ws.id, &PlanOptions::default())
             .await?;
         engine.shutdown().await?;
 

@@ -2908,7 +2908,8 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
                 "#a8c8d8",
             ),
             DagNode::Output { name, .. } => (format!("output.{}", dot_escape(name)), "#d8d8a8"),
-            // Not shown, nor its edges: it orders, as OpenTofu's resource node.
+            // Not shown, nor its edges: it orders, as OpenTofu's resource node. (No check node
+            // is built yet; track B decides how one shows.)
             DagNode::Barrier { .. } | DagNode::Check { .. } => continue,
         };
         dot.push_str(&format!(

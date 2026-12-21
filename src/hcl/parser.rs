@@ -614,6 +614,7 @@ fn parse_resource_body(
         attributes,
         block_paths,
         provisioners: Vec::new(),
+        connection: None,
         source_location: Some(SourceLocation {
             file: file.to_string(),
             line: 0,

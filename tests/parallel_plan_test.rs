@@ -12,14 +12,6 @@ use oxid::state::backend::StateBackend;
 use oxid::state::models::RunProvenance;
 use oxid::state::sqlite::SqliteBackend;
 
-/// A plan with refresh, as `oxid plan`.
-fn refreshing() -> PlanOptions {
-    PlanOptions {
-        refresh: true,
-        ..Default::default()
-    }
-}
-
 /// A run's provenance with only `holder` and `agent_id`, as runs were recorded before 0.9.
 fn prov(holder: &str, agent_id: Option<&str>) -> RunProvenance {
     RunProvenance {
@@ -162,7 +154,7 @@ async fn plan_is_identical_at_any_parallelism() {
     // Apply, then no-op plans (refresh on and off) and destroy plans must match too
     let engine = ResourceEngine::new(Arc::clone(&pm), 10);
     let to_apply = engine
-        .plan(&workspace(), &*backend, &ws_id, &refreshing())
+        .plan(&workspace(), &*backend, &ws_id, &PlanOptions::default())
         .await
         .unwrap();
     // A run's writes are fenced by this process's locks, as the CLI holds them.
@@ -283,7 +275,7 @@ async fn undeclared_alias_fails_the_plan() {
     .unwrap();
     ws.resolve_provider_sources();
     let err = ResourceEngine::new(pm, 10)
-        .plan(&ws, &backend, &ws_id, &refreshing())
+        .plan(&ws, &backend, &ws_id, &PlanOptions::default())
         .await
         .unwrap_err();
     assert!(
@@ -324,7 +316,7 @@ resource "random_pet" "after_bad" { prefix = random_pet.bad.id }
     ws.resolve_provider_sources();
     for parallelism in [1, 10] {
         let err = ResourceEngine::new(Arc::clone(&pm), parallelism)
-            .plan(&ws, &backend, &ws_id, &refreshing())
+            .plan(&ws, &backend, &ws_id, &PlanOptions::default())
             .await
             .unwrap_err();
         assert!(
@@ -344,7 +336,7 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
     let ws_id = backend.create_workspace("default").await.unwrap();
     let engine = ResourceEngine::new(Arc::clone(&pm), 10);
     let to_apply = engine
-        .plan(&workspace(), &*backend, &ws_id, &refreshing())
+        .plan(&workspace(), &*backend, &ws_id, &PlanOptions::default())
         .await
         .unwrap();
     engine

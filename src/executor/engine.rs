@@ -204,7 +204,8 @@ pub struct Importing {
 }
 
 /// How a plan is made: the positional arguments `plan` took, and the modes 0.10 adds.
-#[derive(Debug, Clone, Default)]
+/// The default is `oxid plan` with no flags (refresh on).
+#[derive(Debug, Clone)]
 pub struct PlanOptions {
     /// Read each object from its provider before planning (`-refresh`, default true).
     pub refresh: bool,
@@ -220,9 +221,23 @@ pub struct PlanOptions {
     pub replace: Vec<String>,
 }
 
+impl Default for PlanOptions {
+    fn default() -> Self {
+        Self {
+            refresh: true,
+            refresh_only: false,
+            destroy: false,
+            targets: Vec::new(),
+            excludes: Vec::new(),
+            replace: Vec::new(),
+        }
+    }
+}
+
 impl PlanOptions {
-    /// Refuse the modes not built yet, in the words used before they were flags.
-    fn refuse_unbuilt(&self) -> Result<()> {
+    /// Refuse the modes not built yet, in the words used before they were flags. Called
+    /// before a command starts and by `plan`; each mode's track removes its own line.
+    pub fn refuse_unbuilt(&self) -> Result<()> {
         let unbuilt = [
             ("-refresh-only", self.refresh_only),
             ("-exclude", !self.excludes.is_empty()),
@@ -7987,6 +8002,7 @@ fn add_orphans(
             attributes: HashMap::new(),
             block_paths: Default::default(),
             provisioners: vec![],
+            connection: None,
             source_location: None,
         };
         let state: serde_json::Value =
@@ -8103,11 +8119,10 @@ pub fn forgotten_addresses(
 
 /// `-exclude` is not built yet: refused in the words used before it was a flag.
 fn refuse_excludes(excludes: &[String]) -> Result<()> {
-    let options = PlanOptions {
-        excludes: excludes.to_vec(),
-        ..Default::default()
-    };
-    options.refuse_unbuilt()
+    if !excludes.is_empty() {
+        anyhow::bail!("flag provided but not defined: -exclude");
+    }
+    Ok(())
 }
 
 // ─── Unsupported constructs and destroy-time provisioners ──────────────────

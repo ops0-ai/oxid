@@ -337,6 +337,7 @@ mod tests {
                 attributes: HashMap::new(),
                 block_paths: Default::default(),
                 provisioners: vec![],
+                connection: None,
                 source_location: None,
             }],
             outputs: vec![OutputConfig {
@@ -425,6 +426,7 @@ mod tests {
                 attributes: HashMap::new(),
                 block_paths: Default::default(),
                 provisioners: vec![],
+                connection: None,
                 source_location: None,
             }],
             outputs: vec![OutputConfig {
@@ -461,6 +463,7 @@ mod tests {
                 attributes: HashMap::new(),
                 block_paths: Default::default(),
                 provisioners: vec![],
+                connection: None,
                 source_location: None,
             }],
             outputs: vec![OutputConfig {

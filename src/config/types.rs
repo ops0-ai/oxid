@@ -219,6 +219,8 @@ pub struct ResourceConfig {
     /// `a` and `a.b`), not as `a = { ... }`; an unknown key's error names which it is.
     pub block_paths: HashSet<String>,
     pub provisioners: Vec<ProvisionerConfig>,
+    /// The resource's `connection` block, which its provisioners inherit.
+    pub connection: Option<HashMap<String, Expression>>,
     pub source_location: Option<SourceLocation>,
 }
 
@@ -314,6 +316,7 @@ pub struct CheckBlock {
     /// The scoped data source (at most one).
     pub data: Option<ResourceConfig>,
     pub asserts: Vec<ValidationRule>,
+    pub location: Option<SourceLocation>,
 }
 
 /// `import { to, id, for_each, provider }`.
@@ -324,6 +327,7 @@ pub struct ImportBlock {
     pub for_each: Option<Expression>,
     /// `provider = aws.west`, as written.
     pub provider: Option<String>,
+    pub location: Option<SourceLocation>,
 }
 
 // ─── Variable & Output ──────────────────────────────────────────────────────
