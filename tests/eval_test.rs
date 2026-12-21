@@ -1194,6 +1194,16 @@ fn test_flush_heredocs_dedent_as_opentofu() {
     for (k, want) in want.as_object().unwrap() {
         assert_eq!(&v[k], want, "{k}");
     }
+    // `.tfvars` values and `-var` expressions are parsed the same way.
+    let e = oxid::hcl::parser::parse_expression_str(
+        "<<-EOT\n    head\n    %{~ if true ~}\n      in\n    %{~ endif ~}\n    tail\n  EOT\n",
+    )
+    .unwrap();
+    let ctx = EvalContext::plan_only(HashMap::new());
+    assert_eq!(
+        eval_expression(&e, &ctx).unwrap(),
+        json!("    head\n      in\n    tail\n")
+    );
 }
 
 #[test]

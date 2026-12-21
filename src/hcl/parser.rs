@@ -1518,7 +1518,8 @@ pub fn hcl_expr_to_expression(expr: &hcl::Expression) -> Result<Expression> {
 
 /// Parse HCL source into a body (`hcl::from_str`, with [`exact_literals`]).
 pub(crate) fn parse_body(content: &str) -> Result<hcl::Body> {
-    let (body, _) = parse_repeated_keys::<hcl::edit::structure::Body>(content)?;
+    let (mut body, _) = parse_repeated_keys::<hcl::edit::structure::Body>(content)?;
+    hcl::edit::visit_mut::VisitMut::visit_body_mut(&mut FlushHeredocs, &mut body);
     Ok(exact_literals(body, |v, b| v.visit_body(b))?.into())
 }
 
