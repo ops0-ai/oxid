@@ -45,7 +45,7 @@ says so for that run.
 ## Reading and secrets
 
 - Machine-readable: `oxid validate -json`; `oxid plan -json -out=oxid.tfplan` (one JSON
-  object per line, addresses and actions, no values); `oxid query -f json "SELECT ..."`
+  object per line, addresses and actions, no attribute values except resource ids); `oxid query -f json "SELECT ..."`
   (read-only; `oxid query --schema` lists tables). Name columns; avoid `attributes_json`.
 - Never run `oxid plan --json`, `oxid show --json`, `oxid state pull`, `state export`,
   `state show`, `history --json`, or `oxid output` with `-json`, `-raw` or a name,

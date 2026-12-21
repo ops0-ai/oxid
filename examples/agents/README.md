@@ -2,7 +2,7 @@
 
 `demo.sh` runs two agents against one oxid workspace with SQLite state, on your machine. It needs no
 cloud account: it uses `hashicorp/random`, `hashicorp/time` and the built-in `terraform_data`.
-It takes about 16 seconds once the providers are cached. It exits non-zero if any expectation
+It takes about 17 seconds once the providers are cached. It exits non-zero if any expectation
 fails, so CI can run it.
 
 What it shows, step by step:
@@ -67,7 +67,8 @@ KEEP=1 ./examples/agents/demo.sh                   # keep the work directory, wi
 The script copies `main.tf` into a new `mktemp -d` directory and runs everything there: the state
 database, the saved plan and the logs stay in that directory. Outside it, the script writes only the
 provider cache (`examples/agents/.cache/`) and, on the first run, `examples/agents/.terraform.lock.hcl`,
-which later runs reuse. Both are git-ignored. It unsets
+which later runs reuse. Both are git-ignored. The providers also leave small empty `plugin*`
+files in `$TMPDIR`. It unsets
 `OXID_DATABASE_URL`, so state is always SQLite.
 
 The commands each agent runs, in the work directory (`as AGENT` sets `OXID_AGENT_ID=AGENT`):
@@ -100,8 +101,9 @@ change.
 
 ## Expected output
 
-This is from a real run of `demo.sh` with the oxid v0.9.0-rc.1 release binary on macOS (arm64),
-run with `USER=demo`. The machine's host name and host id are replaced here with `<host>` and
+This is from a real run of `demo.sh` with oxid built from main (0.9.0-rc.2, unreleased) on macOS
+(arm64), run with `USER=demo`. The v0.9.0-rc.1 release also prints the saved plan's
+`Plan: 1 to add` line before the stale-plan refusal. The machine's host name and host id are replaced here with `<host>` and
 `<host-id>`. The ids, timestamps, user, host name and pid will differ on your machine.
 
 ```text

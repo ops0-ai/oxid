@@ -9,8 +9,6 @@ Use GitHub's private advisory flow: on the repository's **Security** tab, choose
 ([direct link](https://github.com/ops0-ai/oxid/security/advisories/new)). Only the maintainers
 can read the report.
 
-> Maintainers: the button appears only once private vulnerability reporting is enabled in the
-> repository's security settings.
 
 Include what you can of:
 

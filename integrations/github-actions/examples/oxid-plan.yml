@@ -37,7 +37,8 @@ jobs:
         env:
           # State must outlive the runner: use PostgreSQL. Give plans their own database login,
           # separate from the apply job's, so it can be revoked alone (and, from 0.9, runs.db_user
-          # tells them apart). Anyone who can push a branch to this repository can read this secret.
+          # tells them apart). It needs write access: init may migrate the schema, and from 0.9
+          # plan -out writes a run row. Anyone who can push a branch to this repository can read this secret.
           OXID_DATABASE_URL: ${{ secrets.OXID_PLAN_DATABASE_URL }}
 
       - name: Remove the saved plan (it holds secrets)

@@ -1,7 +1,7 @@
 # oxid
 
 **Infrastructure as code for AI agents.** Every change is locked per resource, attributed to the
-agent that made it (and, from 0.9.0-rc.1, the person or CI job), and queryable in SQL.
+agent that made it (`OXID_AGENT_ID`; from 0.9.0-rc.1 also detected, plus the person or CI job), and queryable in SQL.
 
 [![CI](https://github.com/ops0-ai/oxid/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ops0-ai/oxid/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ops0-ai/oxid?style=flat-square&color=blue)](https://github.com/ops0-ai/oxid/releases)
@@ -288,7 +288,7 @@ oxid apply     # apply them
 [examples/agents](examples/agents) runs two agents against one SQLite workspace: changes to
 different resources at the same time, a conflicting change refused with the holder's name, a stale
 saved plan refused, and an `oxid query` of who did what. It needs oxid 0.9.0-rc.1 and no cloud
-account, takes about 16 seconds once the providers are cached, and exits non-zero if any
+account, takes about 17 seconds once the providers are cached, and exits non-zero if any
 expectation fails. Run it from a clone of this repository, with 0.9.0-rc.1 installed:
 
 ```bash

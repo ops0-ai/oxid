@@ -19,8 +19,8 @@ if a rule blocks the task, stop and say which rule and why.
   on 0.8.x leave out `--reason` (0.8 refuses an unknown flag with exit 1).
 - Pick an agent id once per session, such as `claude-code`, and put
   `OXID_AGENT_ID=<id>` in front of **every** oxid command. Shell variables do not
-  persist between your commands, so repeat it each time (skip it only if `env` shows
-  `OXID_AGENT_ID` already set, for example by the project settings). It is recorded on every lock
+  persist between your commands, so repeat it each time (skip it only if `printenv OXID_AGENT_ID` shows
+  it already set, for example by the project settings). It is recorded on every lock
   and run (`runs.agent_id`, 0.8 and later) and named when you hold a lock another run
   needs. It is attribution, not authentication: never put a token or key in it.
 - **[0.9]** Add `--reason "<short why, in the user's words>"` to every command that
@@ -95,7 +95,7 @@ If the human wants changes, edit the configuration and start again at step 1: a 
 - `oxid plan -json -input=false -out=oxid.tfplan` streams one JSON object per line
   (OpenTofu's machine-readable UI): `planned_change` lines give `change.resource.addr`
   and `change.action`, and `change_summary` gives the counts. It carries addresses and actions,
-  not attribute values. Still show the human the readable plan (`oxid show -no-color
+  not attribute values (except resource ids on its refresh lines). Still show the human the readable plan (`oxid show -no-color
   oxid.tfplan`) before asking for approval.
 - `oxid query -f json "SELECT ..."` for state questions (section 6).
 - **Never** run `oxid plan --json` (two dashes), `oxid show --json`, `oxid state pull`,

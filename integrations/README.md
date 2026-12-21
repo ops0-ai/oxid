@@ -7,9 +7,15 @@ Steps marked 0.9 need oxid 0.9.0-rc.1 or later; the rest work with 0.8.0.
 
 Copy the directory into a project as `.claude/skills/oxid/` (or `~/.claude/skills/oxid/`
 for all your projects). Claude Code loads it when a task involves oxid; `/oxid` loads it by
-hand. It sets no `allowed-tools`, so every oxid command still goes through your normal
-permission prompts. To record the agent without a prefix on every command, set
-`OXID_AGENT_ID` in the project's `.claude/settings.json` under `env`.
+hand. It sets no `allowed-tools`: it grants no permissions, and your permission mode decides
+whether an oxid command asks first. In the default mode it asks; in `auto` mode a classifier
+decides, `bypassPermissions` does not ask, and answering "Yes, and don't ask again" saves a rule
+that stops the question. A broad `Bash(oxid *)` allow rule also covers `oxid apply`. For hard
+blocks that hold in every mode, add deny rules such as `Bash(oxid apply *)`,
+`Bash(oxid destroy *)` and `Bash(oxid state unlock *)` to `permissions.deny`. To record the
+agent without a prefix on every command, set `OXID_AGENT_ID` in the project's
+`.claude/settings.json` under `env`; teammates get it once they trust the folder, and
+`.claude/settings.local.json` overrides it.
 
 It makes the agent plan to a file, show the plan, apply only that file after an explicit
 yes, set `OXID_AGENT_ID` and (0.9) `--reason` on every command, wait or report on a held
