@@ -308,8 +308,8 @@ jobs:
         run: |
           tags="$IMAGE:$GITHUB_REF_NAME"
           # :latest only for the highest stable tag: never an rc, never a patch on an older line.
-          git fetch --quiet --tags
-          highest=$(git tag -l 'v*' | grep -v -- - | sort -V | tail -1)
+          highest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' |
+            { grep -v -- - || true; } | sort -V | tail -1)
           [ "$GITHUB_REF_NAME" = "$highest" ] && tags="$tags,$IMAGE:latest"
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
 

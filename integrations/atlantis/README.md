@@ -40,8 +40,9 @@ OXID_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/db integrations/atlantis/re
 ```
 
 It reads the steps from `repos.yaml` and runs them with `sh -c` and the variables Atlantis sets
-(`WORKSPACE`, `PLANFILE`, `SHOWFILE`, `PULL_NUM` and others), each step in a new checkout that
-is deleted afterwards. It checks that a plan made in one checkout applies in another; that state
-survives the deleted checkout; that a plan made stale by another pull request's apply is
-refused and a new plan applies; and that the final plan has no changes. It uses its own schema
-and drops it if `psql` is on `PATH`. It does not run Atlantis itself.
+(`WORKSPACE`, `PLANFILE`, `SHOWFILE`, `PULL_NUM` and others), one checkout per pull request
+that is deleted after merge, as Atlantis does. It checks that state survives a merged pull
+request's deleted checkout; that a plan made stale by another pull request's apply is refused
+and a new plan applies; and that the final plan has no changes. It uses its own schema and drops
+it if `psql` is on `PATH`. It does not run Atlantis itself, and it does not cover plan and apply
+in different pods.

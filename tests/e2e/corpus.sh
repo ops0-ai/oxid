@@ -347,7 +347,7 @@ same() {
 if command -v timeout > /dev/null; then TMO=(timeout "${CORPUS_TIMEOUT:-1200}")
 else TMO=(perl -e 'alarm shift; exec @ARGV or exit 127' "${CORPUS_TIMEOUT:-1200}"); fi
 src_dir() { echo "$SRC/$(echo "$1" | tr / _)@$2"; }
-clone_tree() { cp -cR "$1" "$2" 2> /dev/null || cp -R "$1" "$2"; }
+clone_tree() { cp -cR "$1" "$2" 2> /dev/null || { rm -rf "$2"; cp -R "$1" "$2"; }; }
 
 case_dirs() {
   IFS=, read -r _ module version example _ < <(grep "^$c," "$CASES_FILE")
@@ -398,8 +398,9 @@ plan_case() {
     actions "$w/tofu.plan.log" > "$w/tofu.actions"; actions "$w/oxid.plan.log" > "$w/oxid.actions"
     text=$(same "$w/tofu.actions" "$w/oxid.actions" "$w/plan.diff")
     t_show=0; o_show=0
-    (cd "$t" && "${TOFU[@]}" show -json p) > "$w/tofu.plan.json" 2> "$w/tofu.show.log" || t_show=$?
-    (cd "$o" && "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2> "$w/oxid.show.log" || o_show=$?
+    (cd "$t" && "${TMO[@]}" "${TOFU[@]}" show -json p) > "$w/tofu.plan.json" 2> "$w/tofu.show.log" || t_show=$?
+    (cd "$o" && "${TMO[@]}" "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2> "$w/oxid.show.log" || o_show=$?
+    [ "$o_show" = 142 ] && o_show=124
     normalize "$w/tofu.plan.json" > "$w/tofu.norm.json"; normalize "$w/oxid.plan.json" > "$w/oxid.norm.json"
     json=$(same "$w/tofu.norm.json" "$w/oxid.norm.json" "$w/json.diff")
     [ "$t_show$o_show" = 00 ] || json="exit tofu $t_show oxid $o_show"
@@ -492,7 +493,7 @@ export ARM_RESOURCE_PROVIDER_REGISTRATIONS=none ARM_USE_CLI=false
 # ─── the AWS stub: the read calls the corpus's data sources and providers make ───
 STUB_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 python3 -I - "$STUB_PORT" "$ROOT/scan.txt" <<'EOF' > "$ROOT/stub.log" 2>&1 &
-import base64, hashlib, http.server, json, re, sys, urllib.parse
+import base64, fnmatch, hashlib, http.server, json, re, sys, urllib.parse
 ACCT = "123456789012"
 EC2NS = "http://ec2.amazonaws.com/doc/2016-11-15/"
 def scanned(kind):
@@ -621,8 +622,9 @@ class H(http.server.BaseHTTPRequestHandler):
             # One image for the `name` filter (wildcards filled in) and one per name_regex found
             # by scan; the provider applies name_regex itself. shortcut: a regex scan cannot
             # guess finds nothing, in both tools alike.
-            names = {query_param(q, "Filter", "name").replace("*", "20250101").replace("?", "x")
-                     or "oxid-corpus-image"} | set(scanned("ami"))
+            pattern = query_param(q, "Filter", "name")
+            names = {pattern.replace("*", "20250101").replace("?", "x") or "oxid-corpus-image"} | \
+                {n for n in scanned("ami") if not pattern or fnmatch.fnmatchcase(n, pattern)}
             arch = query_param(q, "Filter", "architecture") or "x86_64"
             return xml(ec2(a, "<imagesSet>" + items(
                 f"<imageId>ami-{hashlib.sha1(name.encode()).hexdigest()[:17]}</imageId><name>{name}</name>"
