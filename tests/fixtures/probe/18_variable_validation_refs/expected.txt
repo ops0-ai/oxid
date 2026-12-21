@@ -1,0 +1,5 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 1
+--- plan
+--- diagnostics
+Error: Invalid value for variable

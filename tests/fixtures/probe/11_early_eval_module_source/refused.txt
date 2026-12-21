@@ -1,0 +1,3 @@
+init
+module "m": `source` must be a literal string, got `local.src`
+OpenTofu's early evaluation, are not supported

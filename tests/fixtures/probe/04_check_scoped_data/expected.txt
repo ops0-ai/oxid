@@ -1,0 +1,29 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 2
+--- plan
+
+  # data.local_file.f will be read during apply
+  # (config will be reloaded to verify a check block)
+ <= data "local_file" "f" {
+      + content              = (known after apply)
+      + content_base64       = (known after apply)
+      + content_base64sha256 = (known after apply)
+      + content_base64sha512 = (known after apply)
+      + content_md5          = (known after apply)
+      + content_sha1         = (known after apply)
+      + content_sha256       = (known after apply)
+      + content_sha512       = (known after apply)
+      + filename             = "./nope.txt"
+      + id                   = (known after apply)
+    }
+
+  # terraform_data.a will be created
+  + resource "terraform_data" "a" {
+      + id     = (known after apply)
+      + input  = "x"
+      + output = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+--- diagnostics
+Warning: Read local file data source error

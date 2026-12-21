@@ -1,0 +1,7 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 2
+--- plan
+Changes to Outputs:
+  + o = "x"
+--- diagnostics
+Warning: Value derived from a deprecated source

@@ -1,0 +1,16 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 2
+--- plan
+
+  # random_id.r will be imported
+    resource "random_id" "r" {
+        b64_std     = "p+9hUg=="
+        b64_url     = "p-9hUg"
+        byte_length = 4
+        dec         = "2817483090"
+        hex         = "a7ef6152"
+        id          = "p-9hUg"
+    }
+
+Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.
+--- diagnostics

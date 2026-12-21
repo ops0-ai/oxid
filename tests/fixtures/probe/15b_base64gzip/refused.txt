@@ -1,0 +1,3 @@
+plan
+in output "b"
+base64gzip: oxid cannot reproduce Go's gzip output byte for byte

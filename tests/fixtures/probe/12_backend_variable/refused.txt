@@ -1,0 +1,3 @@
+init
+backend "local": `path` reads `var.p`; oxid does not evaluate backend settings
+tofu state pull | oxid import tfstate -

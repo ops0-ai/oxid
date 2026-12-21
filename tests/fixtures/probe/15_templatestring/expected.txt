@@ -1,0 +1,6 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 2
+--- plan
+Changes to Outputs:
+  + a = "hello w"
+--- diagnostics

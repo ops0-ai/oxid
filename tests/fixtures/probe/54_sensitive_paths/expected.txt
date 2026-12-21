@@ -1,0 +1,30 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 2
+--- plan
+
+  # terraform_data.a will be created
+  + resource "terraform_data" "a" {
+      + id     = (known after apply)
+      + input  = {
+          + k     = (sensitive value)
+          + l     = [
+              + (sensitive value),
+              + "x",
+            ]
+          + plain = "p"
+        }
+      + output = (known after apply)
+    }
+
+  # terraform_data.b["a"] will be created
+  + resource "terraform_data" "b" {
+      + id     = (known after apply)
+      + input  = (sensitive value)
+      + output = (known after apply)
+    }
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+Changes to Outputs:
+  + o = "p"
+--- diagnostics

@@ -1,0 +1,18 @@
+# OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
+exit 2
+--- plan
+Changes to Outputs:
+  + a = <<-EOT
+        x = 1
+        y = "s"
+    EOT
+  + b = {
+      + x = 1
+    }
+  + c = jsonencode(
+        [
+          + 1,
+          + "a",
+        ]
+    )
+--- diagnostics
