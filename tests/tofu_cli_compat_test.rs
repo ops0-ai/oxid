@@ -309,6 +309,38 @@ fn destroy_removes_root_outputs() {
     assert!(!outputs(d).contains("\"o\""));
 }
 
+/// An s3 backend that assumes a role (`role_arn`, or OpenTofu 1.6+'s `assume_role` block) is
+/// refused before any AWS call (the `assume_role = {}` argument and the block form): oxid would read the bucket with the caller's own credentials,
+/// maybe another account's state.
+#[test]
+fn s3_backend_role_assumption_is_refused_not_ignored() {
+    for role in [
+        "role_arn = \"arn:aws:iam::123456789012:role/state\"",
+        "assume_role {\n      role_arn = \"arn:aws:iam::123456789012:role/state\"\n    }",
+        // The form OpenTofu 1.11.5 accepts.
+        "assume_role = {\n      role_arn = \"arn:aws:iam::123456789012:role/state\"\n    }",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "terraform {{\n  backend \"s3\" {{\n    bucket = \"b\"\n    key    = \"k\"\n    \
+             region = \"eu-west-1\"\n    {role}\n  }}\n}}\n"
+        );
+        std::fs::write(dir.path().join("main.tf"), config).unwrap();
+        let o = oxid_env(
+            dir.path(),
+            &["init"],
+            &[("AWS_ACCESS_KEY_ID", "x"), ("AWS_SECRET_ACCESS_KEY", "x")],
+        );
+        let t = text(&o);
+        assert!(!o.status.success(), "{t}");
+        assert!(
+            t.contains("assumes the role arn:aws:iam::123456789012:role/state"),
+            "{t}"
+        );
+        assert!(t.contains("oxid import tfstate"), "{t}");
+    }
+}
+
 /// A directory without configuration says so, naming `.tf` files (OpenTofu: "No
 /// configuration files"), not only the YAML form.
 #[test]

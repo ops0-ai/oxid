@@ -364,8 +364,34 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
 
     let mut attrs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for structure in block.body().iter() {
-        if let hcl::Structure::Attribute(attr) = structure {
-            attrs.insert(attr.key.to_string(), expr_to_string(&attr.expr));
+        match structure {
+            // The s3 backend's `assume_role = { role_arn = ... }` (OpenTofu 1.6+): kept as
+            // `role_arn`, which state import refuses rather than ignores.
+            hcl::Structure::Attribute(attr) if attr.key.as_str() == "assume_role" => {
+                let arn = match &attr.expr {
+                    hcl::Expression::Object(o) => o
+                        .iter()
+                        .find(|(k, _)| k.to_string().trim_matches('"') == "role_arn")
+                        .map(|(_, v)| expr_to_string(v)),
+                    _ => None,
+                };
+                let arn = arn.unwrap_or_else(|| "(assume_role)".to_string());
+                attrs.entry("role_arn".to_string()).or_insert(arn);
+            }
+            hcl::Structure::Attribute(attr) => {
+                attrs.insert(attr.key.to_string(), expr_to_string(&attr.expr));
+            }
+            // The block form, which OpenTofu refuses, is refused for import too.
+            hcl::Structure::Block(b) if b.identifier() == "assume_role" => {
+                let arn = (b.body().attributes())
+                    .find(|a| a.key.as_str() == "role_arn")
+                    .map_or_else(
+                        || "(assume_role block)".to_string(),
+                        |a| expr_to_string(&a.expr),
+                    );
+                attrs.entry("role_arn".to_string()).or_insert(arn);
+            }
+            hcl::Structure::Block(_) => {}
         }
     }
 

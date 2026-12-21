@@ -7,6 +7,16 @@ use crate::config::types::BackendConfig;
 pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String>> {
     match backend {
         BackendConfig::S3 {
+            role_arn: Some(role),
+            ..
+        } => bail!(
+            "The s3 backend assumes the role {role} (role_arn or assume_role), which oxid does \
+             not do yet: read with your own credentials, the bucket could be another account's, \
+             so it is not read.\n\
+             Import the state yourself: tofu state pull > state.tfstate, then \
+             oxid import tfstate state.tfstate"
+        ),
+        BackendConfig::S3 {
             bucket,
             key,
             region,
