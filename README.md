@@ -7,8 +7,13 @@ agent that made it (`OXID_AGENT_ID`; from 0.9.0-rc.1 also detected, plus the per
 [![Release](https://img.shields.io/github/v/release/ops0-ai/oxid?style=flat-square&color=blue)](https://github.com/ops0-ai/oxid/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square)](LICENSE)
 
-Docs: [oxid.sh/docs](https://oxid.sh/docs) (the website still describes 0.7.1; this README and
-[docs/](docs) describe 0.8.0 and 0.9.0-rc.1)
+Docs: [oxid.sh/docs](https://oxid.sh/docs) (0.8.0; the 0.9.0 release candidate's docs are at
+[oxid.sh/docs/0.9.0-rc.2](https://oxid.sh/docs/0.9.0-rc.2))
+
+![Two AI agents share one oxid workspace: both apply at once to different resources, the second agent is refused on the same resource and told who holds it, a stale saved plan is refused, and oxid query shows who did what and why](examples/agents/demo.gif)
+
+*Real runs of oxid 0.9.0-rc.2 ([examples/agents/demo.tape](examples/agents/demo.tape)); output is
+filtered to the key lines, and the lock holder's pid and host id are masked.*
 
 oxid is an open-source (Apache-2.0) engine that runs Terraform and OpenTofu configurations with the
 same providers, from one binary, and keeps state in SQLite or PostgreSQL instead of a state file. It

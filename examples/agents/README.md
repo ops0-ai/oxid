@@ -5,6 +5,12 @@ cloud account: it uses `hashicorp/random`, `hashicorp/time` and the built-in `te
 It takes about 17 seconds once the providers are cached. It exits non-zero if any expectation
 fails, so CI can run it.
 
+![The four steps below, run for real with oxid 0.9.0-rc.2](demo.gif)
+
+The recording is `demo.tape` (record it again with `vhs examples/agents/demo.tape` from the
+repository root, after one run of `demo.sh` has cached the providers). It runs the same steps, with
+output filtered to the key lines and the lock holder's pid and host id masked.
+
 What it shows, step by step:
 
 1. **Two agents change different resources at the same time.** `agent-a` rotates the API token
