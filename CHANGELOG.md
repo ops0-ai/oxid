@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased (0.9.0)
+## v0.9.0-rc.1 (2026-12-20, pre-release)
 
-### Upgrading
+### Upgrading from 0.8.0
 
 - **The state schema moves to version 10** (new `runs` columns, all nullable). A database upgraded by 0.9 is refused by earlier oxid versions ("newer schema"), so upgrade every runner and CI job that shares it together; release candidates too.
 - **`--log-file` lines gain `span` and `spans` keys**, and two audit events per run (`run.started`, `run.completed`, target `run_audit`). Keys are only added: nothing is renamed or removed.
