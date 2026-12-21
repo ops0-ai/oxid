@@ -153,7 +153,6 @@ The two runs overlapped for 5.0s.
   [agent-b] Plan: 0 to add, 1 to change, 0 to destroy.
   [agent-b] terraform_data.cache: Update complete after 0s [1/1] [id=23de2f6f-5569-4cf8-8056-fbc36f6ec268]
   [agent-b] Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
-  [agent-a] Plan: 1 to add, 0 to change, 0 to destroy.
   [agent-a] Error: terraform_data.cache (read by terraform_data.app_config) changed in state after this plan was made (another run?). Plan again: run `oxid plan -target=terraform_data.app_config -out=app.plan`, then `oxid apply app.plan`, with the same -var, -var-file, -c and -w options as before. Pull first if your checkout may be older than the change that made this plan stale: a plan made from it would revert that change.
 agent-a plans again, from the state as it is now, and applies:
   [agent-a] Plan: 1 to add, 0 to change, 0 to destroy.
