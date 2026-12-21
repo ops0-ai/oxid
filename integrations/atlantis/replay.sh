@@ -131,7 +131,9 @@ check "pull 2: state survived pull 1's deleted checkout (an update, not a create
 apply_pod 2 hi || fail "pull 2: apply"
 check "pull 2: apply"
 if apply_pod 3 hey; then fail "pull 3: a plan made stale by pull 2's apply was applied"; fi
-check "pull 3: stale saved plan refused ($(grep -m1 -i -E 'error|stale|changed' "$ROOT/pr3.apply.log" | cut -c1-100))"
+grep -q 'changed in state after this plan was made' "$ROOT/pr3.apply.log" ||
+  fail "pull 3: apply failed, but not as a stale plan (log: $ROOT/pr3.apply.log)"
+check "pull 3: the plan made stale by pull 2's apply is refused"
 plan_pod 3 hey || fail "pull 3: re-plan"
 apply_pod 3 hey || fail "pull 3: apply after re-plan"
 check "pull 3: re-plan and apply"

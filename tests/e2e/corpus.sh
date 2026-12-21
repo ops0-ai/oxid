@@ -35,7 +35,7 @@ set -u
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 SELF="$REPO/tests/e2e/corpus.sh"
-CASES_FILE=${CORPUS_CASES:-$REPO/tests/e2e/corpus-cases.csv}
+CASES_FILE=$REPO/tests/e2e/corpus-cases.csv
 
 # One normalization for both harnesses: modules_compat.sh's functions, not a copy.
 eval "$(sed -n '/^actions() {/,/^}/p; /^normalize() {/,/^}/p; /^manifest() {/,/^}/p' \
@@ -247,7 +247,7 @@ def selftest():
         return {"case": case, "plan": plan, "text": text, "json": js, "flags": flags}
     expect = [
         (raw("a", "0/0"), SAME), (raw("b", "0/0", text="DIFF (3 lines)"), DIFF),
-        (raw("c", "0/0", js="exit tofu 0, oxid 1"), DIFF), (raw("d", "0/1"), REFUSED),
+        (raw("c", "0/0", js="exit tofu 0 oxid 1"), DIFF), (raw("d", "0/1"), REFUSED),
         (raw("e", "1/1", flags="r"), REFUSED_FIRST), (raw("f", "1/1", flags="rn"), REFUSED_BOTH),
         (raw("g", "1/1"), FAILED), (raw("h", "1/0"), OXID_ONLY), (raw("i", "0/124", flags="p"), CRASH),
     ]
@@ -349,6 +349,8 @@ run_case() {
   w="$ROOT/$c"; mkdir -p "$w"
   clone_tree "$(src_dir "$module" "$version")" "$w/tofu"; clone_tree "$(src_dir "$module" "$version")" "$w/oxid"
   t="$w/tofu/$example"; o="$w/oxid/$example"
+  # No raw.csv: the summary counts the case as not finished, which fails the gate.
+  [ -d "$t" ] || { echo "[$c] no directory $example in $module $version" >&2; return; }
   for d in "$t" "$o"; do
     for fx in "$d"/fixtures.*.tfvars; do [ -f "$fx" ] && cp "$fx" "$d/fixtures.auto.tfvars"; break; done
     corpus_py placeholders "$d" "$d/fixtures.auto.tfvars" > "$d/zz_corpus.auto.tfvars.json"
@@ -380,7 +382,7 @@ run_case() {
     (cd "$o" && "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2> "$w/oxid.show.log" || o_show=$?
     normalize "$w/tofu.plan.json" > "$w/tofu.norm.json"; normalize "$w/oxid.plan.json" > "$w/oxid.norm.json"
     json=$(same "$w/tofu.norm.json" "$w/oxid.norm.json" "$w/json.diff")
-    [ "$t_show$o_show" = 00 ] || json="exit tofu $t_show, oxid $o_show"
+    [ "$t_show$o_show" = 00 ] || json="exit tofu $t_show oxid $o_show"
   fi
 
   # r: oxid refused a construct; n: tofu says the configuration needs a newer version;
