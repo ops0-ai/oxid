@@ -259,11 +259,24 @@ impl RegistryClient {
         }
     }
 
-    /// A GET of the registry API at `url`, with the registry host's token (never sent over
-    /// plain http, nor anywhere but the API).
+    /// A GET of the registry API at `url`, with the registry host's token only when `url` is
+    /// on that very host and port (security requirement 4: an absolute `providers.v1` on
+    /// another host gets none), and never over plain http.
     fn api_get(&self, url: &str) -> reqwest::RequestBuilder {
         let req = self.http.get(url);
-        match url.starts_with("https://") || allow_local() {
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return req;
+        };
+        let secure = parsed.scheme() == "https" || allow_local();
+        let api_host = crate::svchost::host_port(&parsed);
+        if !api_host.eq_ignore_ascii_case(&self.host) {
+            tracing::debug!(
+                "Not sending the token of {} to the provider API on {api_host}",
+                self.host
+            );
+            return req;
+        }
+        match secure {
             true => crate::svchost::with_token(req, &self.host),
             false => req,
         }

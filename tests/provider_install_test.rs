@@ -427,6 +427,38 @@ fn test_private_registry_absolute_service_url() {
     assert_eq!(p.lock().providers[&reg.source()].version, "1.0.0");
 }
 
+/// An absolute `providers.v1` on another host gets no token (security requirement 4); the
+/// registry host's own discovery request does.
+#[test]
+fn test_private_registry_token_withheld_from_another_api_host() {
+    let (secret, public) = gpg::keypair();
+    let reg = Registry::start(true, &public, &secret);
+    // The same API, served from a second host the discovery document names.
+    let other = Server::start();
+    *other.routes.lock().unwrap() = reg.api.routes.lock().unwrap().clone();
+    reg.api.route(
+        "/.well-known/terraform.json",
+        format!(r#"{{"providers.v1":"{}"}}"#, other.url("/api/providers/")).as_bytes(),
+    );
+    let p = Project::new(&requires(&reg.source(), "1.0.0"));
+    p.cli_config(&format!(
+        "credentials \"{}\" {{\n  token = \"s3cret-token\"\n}}\n",
+        reg.api.host()
+    ));
+    p.init_ok();
+    let disco = reg.api.seen();
+    assert!(
+        disco
+            .iter()
+            .all(|s| s.auth.as_deref() == Some("Bearer s3cret-token")),
+        "{disco:?}"
+    );
+    let api = other.seen();
+    assert!(api.len() >= 2, "{api:?}");
+    assert!(api.iter().all(|s| s.auth.is_none()), "{api:?}");
+    assert_eq!(p.lock().providers[&reg.source()].version, "1.0.0");
+}
+
 /// Checksums signed by a key other than the registry's are refused, and nothing is locked.
 #[test]
 fn test_private_registry_bad_signature_is_refused() {
