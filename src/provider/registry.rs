@@ -7,7 +7,7 @@ use colored::Colorize;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::cache::{VerifiedProvider, OXID_FILE_PREFIX, VERIFIED_MARKER};
+use super::cache::{Target, VerifiedProvider, OXID_FILE_PREFIX};
 use super::lockfile::{provider_address, LockFile, LOCK_FILE_NAME};
 
 /// Only this exact env var (set to "1") skips GPG verification of provider checksums.
@@ -148,15 +148,27 @@ async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Debug builds only: the provider installer tests' local servers, over `http://`
+/// (`OXID_TEST_FAULT=allow-local:providers`). Release builds never allow them.
+pub(crate) fn allow_local() -> bool {
+    crate::executor::test_fault("allow-local", "providers")
+}
+
 /// The OpenTofu/Terraform provider registry client.
 /// Discovers and downloads provider binaries from registry.opentofu.org
 /// or registry.terraform.io.
 pub struct RegistryClient {
     http: reqwest::Client,
-    base_url: String,
+    /// The registry host (`host[:port]`): lock file addresses, and whose token is sent.
+    host: String,
+    /// An API base given explicitly (`<base>/v1/providers/`); `None`: the host's
+    /// `providers.v1` service, from service discovery.
+    base_url: Option<String>,
     lock_file: PathBuf,
     /// `oxid init -upgrade`: ignore the lock file's version pins (hashes still checked).
     upgrade: bool,
+    /// `oxid init -lockfile=readonly`.
+    readonly: bool,
 }
 
 impl Default for RegistryClient {
@@ -170,26 +182,94 @@ impl RegistryClient {
         Self::default()
     }
 
+    /// A client for the registry API at `<base_url>/v1/providers/`, without service discovery.
     pub fn with_base_url(base_url: &str) -> Self {
+        let base_url = base_url.trim_end_matches('/').to_string();
         Self {
             http: reqwest::Client::builder()
                 .connect_timeout(HTTP_CONNECT_TIMEOUT)
                 .read_timeout(HTTP_READ_TIMEOUT)
                 .build()
                 .expect("an HTTP client with timeouts only builds"),
-            base_url: base_url.trim_end_matches('/').to_string(),
+            host: base_url
+                .split_once("://")
+                .map_or(base_url.as_str(), |(_, rest)| rest)
+                .to_string(),
+            base_url: Some(base_url),
             lock_file: PathBuf::from(LOCK_FILE_NAME),
             upgrade: false,
+            readonly: false,
         }
     }
 
-    /// A client for another registry that shares this one's lock file and upgrade mode.
-    pub fn for_base_url(&self, base_url: &str) -> Self {
+    /// A client for the registry at `host` (found through its service discovery) that shares
+    /// this one's lock file and modes.
+    pub fn for_host(&self, host: &str) -> Self {
         Self {
+            http: self.http.clone(),
+            host: host.to_string(),
+            base_url: None,
             lock_file: self.lock_file.clone(),
             upgrade: self.upgrade,
-            ..Self::with_base_url(base_url)
+            readonly: self.readonly,
         }
+    }
+
+    /// `oxid init -lockfile=readonly`: no provider is added to the lock file or moved to
+    /// another version, and nothing else is saved into it.
+    pub fn with_readonly_lock(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self
+    }
+
+    /// The `providers.v1` API base, ending in `/`.
+    async fn api(&self) -> Result<String> {
+        match &self.base_url {
+            Some(base) => Ok(format!("{base}/v1/providers/")),
+            None => Ok(crate::svchost::discover(
+                &self.http,
+                &self.host,
+                "providers.v1",
+                allow_local(),
+            )
+            .await
+            .with_context(|| format!("discovering the provider registry at {}", self.host))?
+            .to_string()),
+        }
+    }
+
+    /// A GET of the registry API at `url`, with the registry host's token (never sent over
+    /// plain http, nor anywhere but the API).
+    fn api_get(&self, url: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(url);
+        match url.starts_with("https://") || allow_local() {
+            true => crate::svchost::with_token(req, &self.host),
+            false => req,
+        }
+    }
+
+    /// GET `url` (a network mirror's index or version document) with the token of its host;
+    /// `None` when it answers 404. Stalls fail as downloads do.
+    pub(crate) async fn get_mirror_doc(&self, url: &reqwest::Url) -> Result<Option<Vec<u8>>> {
+        let shown = crate::state::error::redact_url(url.as_str());
+        let req =
+            crate::svchost::with_token(self.http.get(url.clone()), &crate::svchost::host_port(url));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("Failed to query the provider mirror at {shown}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("The provider mirror at {shown} failed"))?;
+        read_body(resp)
+            .await
+            .map(Some)
+            .with_context(|| format!("Failed to read {shown}"))
     }
 
     /// Allow versions other than the locked ones (`oxid init -upgrade`).
@@ -207,21 +287,13 @@ impl RegistryClient {
     /// Whether `namespace` providers from this registry must be signed with the pinned
     /// [`HASHICORP_SIGNING_KEY`]: `hashicorp/*` from registry.terraform.io.
     pub fn pins_hashicorp_key(&self, namespace: &str) -> bool {
-        reqwest::Url::parse(&self.base_url)
-            .ok()
-            .and_then(|u| {
-                u.host_str()
-                    .map(|h| h.eq_ignore_ascii_case(HASHICORP_REGISTRY))
-            })
-            .unwrap_or(false)
+        self.host.eq_ignore_ascii_case(HASHICORP_REGISTRY)
             && namespace.eq_ignore_ascii_case("hashicorp")
     }
 
     /// Registry hostname used in lock file addresses (e.g. `registry.terraform.io`).
     pub fn host(&self) -> &str {
-        self.base_url
-            .split_once("://")
-            .map_or(self.base_url.as_str(), |(_, rest)| rest)
+        &self.host
     }
 
     /// Parse a provider source string like "hashicorp/aws" or "registry.terraform.io/hashicorp/aws".
@@ -267,13 +339,14 @@ impl RegistryClient {
         provider_type: &str,
     ) -> Result<Vec<(String, Vec<String>)>> {
         let url = format!(
-            "{}/v1/providers/{}/{}/versions",
-            self.base_url, namespace, provider_type
+            "{}{}/{}/versions",
+            self.api().await?,
+            namespace,
+            provider_type
         );
 
         let response = self
-            .http
-            .get(&url)
+            .api_get(&url)
             .send()
             .await
             .map_err(|e| e.without_url())
@@ -472,13 +545,17 @@ impl RegistryClient {
         let (os, arch) = detect_platform();
 
         let url = format!(
-            "{}/v1/providers/{}/{}/{}/download/{}/{}",
-            self.base_url, namespace, provider_type, version, os, arch
+            "{}{}/{}/{}/download/{}/{}",
+            self.api().await?,
+            namespace,
+            provider_type,
+            version,
+            os,
+            arch
         );
 
         let response = self
-            .http
-            .get(&url)
+            .api_get(&url)
             .send()
             .await
             .map_err(|e| e.without_url())
@@ -509,6 +586,14 @@ impl RegistryClient {
             .await
             .and_then(|b| Ok(serde_json::from_slice(&b)?))
             .with_context(|| format!("Failed to read the download response from {url}"))?;
+        // As OpenTofu: the URLs may be relative to the request's.
+        let base = reqwest::Url::parse(&url)?;
+        let resolve = |u: &str| -> Result<String> {
+            Ok(base
+                .join(u)
+                .with_context(|| format!("the registry gave an invalid URL {u:?}"))?
+                .to_string())
+        };
 
         Ok(ProviderSource {
             namespace: namespace.to_string(),
@@ -516,12 +601,12 @@ impl RegistryClient {
             version: version.to_string(),
             os: resp.os,
             arch: resp.arch,
-            download_url: resp.download_url,
+            download_url: resolve(&resp.download_url)?,
             shasum: resp.shasum,
             filename: resp.filename,
             protocols: resp.protocols,
-            shasums_url: resp.shasums_url,
-            shasums_signature_url: resp.shasums_signature_url,
+            shasums_url: resolve(&resp.shasums_url)?,
+            shasums_signature_url: resolve(&resp.shasums_signature_url)?,
             signing_keys: resp
                 .signing_keys
                 .gpg_public_keys
@@ -531,7 +616,8 @@ impl RegistryClient {
         })
     }
 
-    async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
+    /// GET `url` (a download: no credentials), failing on a stall or a non-2xx answer.
+    pub(crate) async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
         // Without the query: a mirror's download URL may be pre-signed.
         let shown = crate::state::error::redact_url(url);
         let resp = self
@@ -553,6 +639,16 @@ impl RegistryClient {
         &self,
         source: &ProviderSource,
         dest_dir: &Path,
+    ) -> Result<VerifiedProvider> {
+        self.download_provider_to(source, &Target::local(dest_dir))
+            .await
+    }
+
+    /// Download, verify and install a provider package into `target`.
+    pub async fn download_provider_to(
+        &self,
+        source: &ProviderSource,
+        target: &Target,
     ) -> Result<VerifiedProvider> {
         let label = format!(
             "{}/{} v{}",
@@ -653,37 +749,22 @@ impl RegistryClient {
         // Extract into a fresh sibling directory, then swap it in: another oxid process never
         // sees a half-written package, and no stale marker or binary survives (the package is
         // re-verified by hashing everything in its directory).
-        let parent = dest_dir
-            .parent()
-            .context("provider cache directory has no parent")?;
-        crate::private_fs::create_dir(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-        let staging = tempfile::Builder::new()
-            .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
-            .tempdir_in(parent)
-            .with_context(|| {
-                format!(
-                    "Failed to create a staging directory in {}",
-                    parent.display()
-                )
-            })?;
+        let staging = super::cache::staging(target)?;
         let staged_binary = extract_provider_archive(&zip_bytes, staging.path())?;
-        let marker = staging.path().join(VERIFIED_MARKER);
         let pinned = (official && !skip_signature).then_some(PINNED_KEY_MARKER);
         let marker_lines: Vec<&str> = own_hashes
             .iter()
             .map(String::as_str)
             .chain(pinned)
             .collect();
-        std::fs::write(&marker, format!("{}\n", marker_lines.join("\n")))
-            .with_context(|| format!("Failed to write {}", marker.display()))?;
-        if dest_dir.exists() {
-            std::fs::remove_dir_all(dest_dir)
-                .with_context(|| format!("Failed to clear {}", dest_dir.display()))?;
-        }
-        std::fs::rename(staging.path(), dest_dir)
-            .with_context(|| format!("Failed to install into {}", dest_dir.display()))?;
-        let binary_path = dest_dir.join(staged_binary.file_name().context("binary has no name")?);
+        super::cache::put_package(
+            staging,
+            target,
+            &own_hashes[1],
+            &format!("{}\n", marker_lines.join("\n")),
+        )?;
+        let binary_path =
+            (target.dir).join(staged_binary.file_name().context("binary has no name")?);
 
         // Lock every hash in the signed SHA256SUMS (all platforms), exactly as `terraform init`.
         // Unsigned SHA256SUMS must not vouch for other platforms: then lock only our own hashes.
@@ -692,24 +773,23 @@ impl RegistryClient {
             .filter(|_| !skip_signature)
             .map(|hash| format!("zh:{}", hash));
 
-        // Providers download concurrently: serialize the read-modify-write so no entry is lost.
-        let _guard = super::lockfile::UPDATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut lock = LockFile::load(&self.lock_file)?;
-        self.check_lock(&lock, &address, &source.version, &own_hashes)?;
-        lock.record(
-            &address,
-            &source.version,
-            all_platforms.chain(own_hashes.iter().cloned()),
-        );
-        lock.save(&self.lock_file)?;
+        // Providers download concurrently: the read-modify-write is serialized.
+        super::lockfile::update(&self.lock_file, self.readonly, |lock| {
+            self.check_lock(lock, &address, &source.version, &own_hashes)?;
+            lock.record(
+                &address,
+                &source.version,
+                all_platforms.chain(own_hashes.iter().cloned()),
+            );
+            Ok(())
+        })?;
 
         Ok(VerifiedProvider {
             binary: binary_path,
             h1: own_hashes[1].clone(),
             cached: false,
             local: false,
+            meta: target.meta.clone(),
         })
     }
 
@@ -951,8 +1031,7 @@ fn parse_detached_signature(signature: &[u8]) -> Result<pgp::composed::DetachedS
 pub fn verified_with_pinned_key(binary: &Path) -> bool {
     binary
         .parent()
-        .and_then(|d| std::fs::read_to_string(d.join(VERIFIED_MARKER)).ok())
-        .is_some_and(|m| m.lines().any(|l| l == PINNED_KEY_MARKER))
+        .is_some_and(|d| super::cache::marker_has(d, PINNED_KEY_MARKER))
 }
 
 /// Verify a detached OpenPGP signature (binary or armored) over `data` against any of the

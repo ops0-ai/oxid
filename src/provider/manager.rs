@@ -1,20 +1,16 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn, Instrument};
+use tracing::{debug, info, Instrument};
 
-use super::cache::{ProviderCache, VerifiedProvider, OXID_FILE_PREFIX};
+use super::cache::{ProviderCache, VerifiedProvider};
 use super::install::{Installation, Location, Source};
 use super::lockfile::provider_address;
 use super::protocol::{FunctionResult, FunctionSignature, ProviderConnection, ProviderSchema};
 use super::registry::RegistryClient;
-use super::ProtocolVersion;
-
-/// Bump when the on-disk schema cache layout changes.
-const SCHEMA_CACHE_FORMAT: u32 = 1;
 
 /// The provider instance a resource uses: `source` for the default configuration,
 /// `source.alias` for an aliased one (`hashicorp/aws.west`).
@@ -89,6 +85,8 @@ pub struct ProviderManager {
     cache_only: bool,
     /// `oxid init -upgrade`.
     upgrade: bool,
+    /// `oxid init -lockfile=readonly`.
+    readonly: bool,
     /// `oxid init -plugin-dir`: install from these directories only.
     plugin_dirs: Vec<PathBuf>,
     /// Where providers are installed from (CLI configuration), read once when first needed.
@@ -110,6 +108,7 @@ impl ProviderManager {
             opentofu_locked: Default::default(),
             cache_only: false,
             upgrade: false,
+            readonly: false,
             plugin_dirs: Vec::new(),
             installation: Default::default(),
         }
@@ -128,6 +127,7 @@ impl ProviderManager {
             opentofu_locked: Default::default(),
             cache_only: false,
             upgrade: false,
+            readonly: false,
             plugin_dirs: Vec::new(),
             installation: Default::default(),
         }
@@ -146,6 +146,31 @@ impl ProviderManager {
         self.cache = self.cache.with_upgrade(upgrade);
         self.registry = self.registry.with_upgrade(upgrade);
         self
+    }
+
+    /// `oxid init -lockfile=readonly`: refuse to add a provider to `.terraform.lock.hcl` or
+    /// change a locked version, and save nothing else into it.
+    pub fn with_readonly_lock(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self.registry = self.registry.with_readonly_lock(readonly);
+        self
+    }
+
+    /// The provider cache: `plugin_cache_dir` or `TF_PLUGIN_CACHE_DIR` when one names an
+    /// existing directory (shared with other working directories and with tofu), else the
+    /// working directory's own.
+    fn store(&self) -> Result<ProviderCache> {
+        Ok(match &self.installation()?.plugin_cache_dir {
+            Some(dir) if dir.is_dir() => self.cache.shared(dir.clone()),
+            Some(dir) => {
+                debug!(
+                    "Plugin cache directory {} does not exist; not using it",
+                    dir.display()
+                );
+                self.cache.clone()
+            }
+            None => self.cache.clone(),
+        })
     }
 
     /// `oxid init -plugin-dir`: install providers from these directories only (no registry).
@@ -282,6 +307,7 @@ impl ProviderManager {
                 h1: String::new(),
                 cached: true,
                 local: true,
+                meta: dir.clone(),
             };
             lock(&self.verified).insert(memo_key, dev.clone());
             return Ok(dev);
@@ -289,6 +315,7 @@ impl ProviderManager {
         let source = &*self.qualify(source);
         let (namespace, provider_type) = RegistryClient::parse_source(source)?;
         let key = format!("{}/{}", namespace, provider_type);
+        let store = self.store()?;
         // `host/ns/type` sources are fetched from, cached under and locked by that host
         // (e.g. registry.opentofu.org).
         let (host_registry, host_cache);
@@ -307,11 +334,11 @@ impl ProviderManager {
                     "invalid registry host in provider source '{}'",
                     source
                 );
-                host_registry = self.registry.for_base_url(&format!("https://{}", host));
-                host_cache = self.cache.for_host(&host);
+                host_registry = self.registry.for_host(&host);
+                host_cache = store.for_host(&host);
                 (&host_registry, &host_cache)
             }
-            _ => (&self.registry, &self.cache),
+            _ => (&self.registry, &store),
         };
 
         let install = Arc::clone(
@@ -325,7 +352,8 @@ impl ProviderManager {
         }
 
         // An official provider cached before oxid pinned HashiCorp's key was verified against
-        // the registry's own key: it is downloaded and verified again, once.
+        // the registry's own key: it is downloaded and verified again, once. (In a shared cache
+        // too, once per working directory: oxid's record of the check is kept there.)
         // With signature checks explicitly skipped nothing is pinned, so the cache is used as is.
         let needs_pin = registry.pins_hashicorp_key(&namespace)
             && std::env::var(crate::provider::registry::SKIP_SIGNATURE_ENV).as_deref() != Ok("1");
@@ -343,8 +371,11 @@ impl ProviderManager {
                 .context("provider cache lookup panicked")??;
                 anyhow::Ok(found.filter(|p| {
                     !needs_pin
-                        || crate::provider::registry::verified_with_pinned_key(&p.binary)
-                        || super::install::installed_locally(&p.binary)
+                        || super::cache::marker_has(
+                            &p.meta,
+                            crate::provider::registry::PINNED_KEY_MARKER,
+                        )
+                        || super::install::installed_locally(&p.meta)
                 }))
             }
         };
@@ -362,11 +393,19 @@ impl ProviderManager {
                 "{key}: the locked version is not installed and verified in the provider cache (run `oxid init`)"
             );
             let address = provider_address(registry.host(), &namespace, &provider_type);
+            let lock_file = self.cache.lock_file();
+            if self.readonly
+                && !super::lockfile::LockFile::load(lock_file)?
+                    .providers
+                    .contains_key(&address)
+            {
+                return Err(super::lockfile::readonly_changed());
+            }
             // Each method that handles it, with the packages a mirror has (scanning a
             // directory: off the async workers).
             let installation = Arc::clone(self.installation()?);
             let of = address.clone();
-            let sources: Vec<Source> = tokio::task::spawn_blocking(move || {
+            let mut sources: Vec<Source> = tokio::task::spawn_blocking(move || {
                 (installation.methods().iter())
                     .filter(|m| m.handles(&of))
                     .map(|m| {
@@ -375,6 +414,7 @@ impl ProviderManager {
                             Location::Mirror(mirror) => {
                                 Source::Local(mirror.path.clone(), mirror.packages(&of)?.to_vec())
                             }
+                            Location::Network(url) => Source::Network(url.clone(), Vec::new()),
                             Location::Unsupported(kind) => Source::Unsupported(kind),
                         })
                     })
@@ -387,11 +427,20 @@ impl ProviderManager {
                 _ => None,
             }) {
                 anyhow::bail!(
-                    "{address}: the CLI configuration installs it from a {kind}, which oxid does not support yet; use a filesystem_mirror or direct"
+                    "{address}: the CLI configuration installs it from a {kind}, which oxid does not support yet; use a filesystem_mirror, a network_mirror or direct"
                 );
             }
+            for s in &mut sources {
+                if let Source::Network(url, versions) = s {
+                    *versions = super::install::mirror_versions(registry, url, &address).await?;
+                }
+            }
             let direct = sources.iter().any(|s| matches!(s, Source::Direct));
-            let local = (sources.iter()).any(|s| matches!(s, Source::Local(_, p) if !p.is_empty()));
+            let local = (sources.iter()).any(|s| match s {
+                Source::Local(_, p) => !p.is_empty(),
+                Source::Network(_, v) => !v.is_empty(),
+                _ => false,
+            });
             info!(
                 event = "provider.resolve",
                 provider = %key,
@@ -408,8 +457,12 @@ impl ProviderManager {
                 // Every version any source has, as OpenTofu's MultiSource.
                 let mut versions: Vec<String> = Vec::new();
                 for s in &sources {
-                    if let Source::Local(_, packages) = s {
-                        versions.extend(packages.iter().map(|p| p.version.clone()));
+                    match s {
+                        Source::Local(_, packages) => {
+                            versions.extend(packages.iter().map(|p| p.version.clone()))
+                        }
+                        Source::Network(_, listed) => versions.extend(listed.iter().cloned()),
+                        _ => {}
                     }
                 }
                 if direct {
@@ -426,6 +479,7 @@ impl ProviderManager {
                     let searched: Vec<String> = (sources.iter())
                         .map(|s| match s {
                             Source::Local(path, _) => format!("  - {}", path.display()),
+                            Source::Network(url, _) => format!("  - {url}"),
                             _ => format!("  - {}", registry.host()),
                         })
                         .collect();
@@ -436,7 +490,7 @@ impl ProviderManager {
                 }
                 versions.sort();
                 versions.dedup();
-                let locked = super::lockfile::LockFile::load(self.cache.lock_file())?
+                let locked = super::lockfile::LockFile::load(lock_file)?
                     .providers
                     .get(&address)
                     .map(|p| p.version.clone())
@@ -454,6 +508,11 @@ impl ProviderManager {
                 cached
             } else {
                 // The first source with a package for this platform, in order.
+                enum Pick<'a> {
+                    Registry,
+                    Local(super::install::Package),
+                    Network(&'a reqwest::Url),
+                }
                 let platform = super::install::current_platform();
                 let mut chosen = None;
                 for s in &sources {
@@ -464,45 +523,82 @@ impl ProviderManager {
                                 .as_ref()
                                 .is_none_or(|v| v.contains(&version)) =>
                         {
-                            chosen = Some(None);
+                            chosen = Some(Pick::Registry);
                             break;
                         }
                         Source::Local(_, packages) => {
                             let found = (packages.iter())
                                 .find(|p| p.version == version && p.platform == platform);
                             if let Some(p) = found {
-                                chosen = Some(Some(p.clone()));
+                                chosen = Some(Pick::Local(p.clone()));
                                 break;
                             }
+                        }
+                        Source::Network(url, versions) if versions.contains(&version) => {
+                            chosen = Some(Pick::Network(url));
+                            break;
                         }
                         _ => {}
                     }
                 }
-                let dest_dir = cache.version_dir(&namespace, &provider_type, &version);
+                let target = cache.target(&namespace, &provider_type, &version);
+                let not_available = || {
+                    anyhow::anyhow!("provider {address} {version} is not available for {platform}")
+                };
                 match chosen {
-                    None => anyhow::bail!(
-                        "provider {address} {version} is not available for {platform}"
-                    ),
-                    Some(Some(package)) => {
+                    None => return Err(not_available()),
+                    Some(Pick::Local(package)) => {
                         info!(
                             event = "provider.install.local",
                             provider = %key,
                             version = %version,
                             "Installing provider from a local directory"
                         );
-                        let (lock_file, upgrade) =
-                            (self.cache.lock_file().to_path_buf(), self.upgrade);
+                        let (lock_file, upgrade, readonly) =
+                            (lock_file.to_path_buf(), self.upgrade, self.readonly);
                         let (address, v) = (address.clone(), version.clone());
                         tokio::task::spawn_blocking(move || {
-                            super::install::install_package(
-                                &package, &address, &v, &dest_dir, &lock_file, upgrade,
+                            let lock = super::install::LockUse {
+                                file: &lock_file,
+                                upgrade,
+                                readonly,
+                            };
+                            super::install::install_package(&package, &address, &v, &target, &lock)
+                        })
+                        .await
+                        .context("provider install panicked")?
+                        .with_context(|| format!("Error while installing {key} v{}", version))?
+                    }
+                    Some(Pick::Network(url)) => {
+                        info!(
+                            event = "provider.install.mirror",
+                            provider = %key,
+                            version = %version,
+                            "Installing provider from a network mirror"
+                        );
+                        let (archive, listed) =
+                            super::install::mirror_archive(registry, url, &address, &version)
+                                .await?
+                                .ok_or_else(not_available)?;
+                        let bytes = registry.fetch(archive.as_str(), "provider archive").await?;
+                        let (lock_file, upgrade, readonly) =
+                            (lock_file.to_path_buf(), self.upgrade, self.readonly);
+                        let (address, v) = (address.clone(), version.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let lock = super::install::LockUse {
+                                file: &lock_file,
+                                upgrade,
+                                readonly,
+                            };
+                            super::install::install_mirrored(
+                                &bytes, &listed, &address, &v, &target, &lock,
                             )
                         })
                         .await
                         .context("provider install panicked")?
                         .with_context(|| format!("Error while installing {key} v{}", version))?
                     }
-                    Some(None) => {
+                    Some(Pick::Registry) => {
                         info!(
                             event = "provider.download",
                             provider = %key,
@@ -513,7 +609,7 @@ impl ProviderManager {
                             .get_download_info(&namespace, &provider_type, &version)
                             .await?;
                         let downloaded = registry
-                            .download_provider(&download_info, &dest_dir)
+                            .download_provider_to(&download_info, &target)
                             .await?;
                         info!(
                             event = "provider.download.complete",
@@ -634,7 +730,7 @@ impl ProviderManager {
             None => {
                 // Reading and decoding megabytes of protobuf: keep it off the async workers
                 let provider = provider.clone();
-                tokio::task::spawn_blocking(move || load_schema_cache(&provider, protocol))
+                tokio::task::spawn_blocking(move || super::cache::load_schema(&provider, protocol))
                     .await
                     .ok()
                     .flatten()
@@ -646,7 +742,7 @@ impl ProviderManager {
             _ => {
                 let fetched = Arc::new(conn.fetch_schema().await?);
                 if fetched.schema_optional() {
-                    store_schema_cache(provider, &fetched);
+                    super::cache::store_schema(provider, &fetched);
                 }
                 fetched
             }
@@ -1022,97 +1118,6 @@ impl ProviderManager {
     }
 }
 
-// ─── On-disk schema cache ────────────────────────────────────────────────────
-
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// `<version dir>/.oxid-schema-p<protocol>`: a header line naming the cache format, the
-/// protocol and the package's `h1:` hash as just computed from the files on disk, then the
-/// GetProviderSchema response as protobuf.
-fn schema_cache_path(binary: &Path, protocol: ProtocolVersion) -> Option<PathBuf> {
-    Some(
-        binary
-            .parent()?
-            .join(format!("{}-schema-p{}", OXID_FILE_PREFIX, protocol)),
-    )
-}
-
-fn schema_cache_header(provider: &VerifiedProvider, protocol: ProtocolVersion) -> String {
-    // The proto definitions decide which fields survive decode/encode: a cache written by a
-    // build with other protos must not be read as complete.
-    use sha2::Digest;
-    let protos = sha2::Sha256::new()
-        .chain_update(include_bytes!("../../proto/tfplugin5.proto"))
-        .chain_update(include_bytes!("../../proto/tfplugin6.proto"))
-        .finalize();
-    format!(
-        "oxid-schema-cache {} {} {} p{} {}\n",
-        SCHEMA_CACHE_FORMAT,
-        env!("CARGO_PKG_VERSION"),
-        hex::encode(&protos[..8]),
-        protocol,
-        provider.h1
-    )
-}
-
-/// Any problem (missing, stale, corrupt) is a miss.
-fn load_schema_cache(
-    provider: &VerifiedProvider,
-    protocol: ProtocolVersion,
-) -> Option<ProviderSchema> {
-    // A `dev_overrides` build: not ours to write into, and it changes between runs.
-    if provider.h1.is_empty() {
-        return None;
-    }
-    let header = schema_cache_header(provider, protocol);
-    let path = schema_cache_path(&provider.binary, protocol)?;
-    let bytes = std::fs::read(&path).ok()?;
-    let Some(payload) = bytes.strip_prefix(header.as_bytes()) else {
-        debug!("Schema cache {} is stale, ignoring", path.display());
-        return None;
-    };
-    match ProviderSchema::decode(protocol, payload) {
-        Ok(schema) => {
-            debug!("Loaded provider schema from {}", path.display());
-            Some(schema)
-        }
-        Err(e) => {
-            debug!(
-                "Schema cache {} is unreadable ({:#}), ignoring",
-                path.display(),
-                e
-            );
-            None
-        }
-    }
-}
-
-/// Best effort: a failed write only costs the next run a GetProviderSchema call.
-fn store_schema_cache(provider: &VerifiedProvider, schema: &ProviderSchema) {
-    if provider.h1.is_empty() {
-        return;
-    }
-    let protocol = schema.protocol();
-    let header = schema_cache_header(provider, protocol);
-    let Some(path) = schema_cache_path(&provider.binary, protocol) else {
-        return;
-    };
-    let write = || -> Result<()> {
-        use std::io::Write;
-        let dir = path.parent().context("no parent dir")?;
-        // Written to a temp file and renamed, so readers never see a partial cache. The
-        // prefix keeps it out of the package hash.
-        let mut tmp = tempfile::Builder::new()
-            .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
-            .tempfile_in(dir)?;
-        tmp.write_all(header.as_bytes())?;
-        tmp.write_all(&schema.encode())?;
-        tmp.persist(&path)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        warn!("Failed to write schema cache {}: {:#}", path.display(), e);
-    }
 }

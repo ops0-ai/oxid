@@ -1,0 +1,824 @@
+//! Provider installation from private registries (service discovery, tokens), network
+//! mirrors and a shared plugin cache, and `-lockfile=readonly` (design 0007, sections 5.6 to
+//! 5.8). Against local HTTP servers, with the debug-only
+//! `OXID_TEST_FAULT=allow-local:providers`; the tests that use `tofu` and the public
+//! registries run only where `tofu` is installed.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+use oxid::provider::lockfile::LockFile;
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/// One request a test server saw: its path, and its Authorization header.
+#[derive(Clone, Debug)]
+struct Seen {
+    path: String,
+    auth: Option<String>,
+}
+
+type Routes = Arc<Mutex<HashMap<String, (u16, Vec<u8>)>>>;
+
+/// A plain HTTP server on 127.0.0.1 answering from its routes (404 otherwise) and recording
+/// every request. With `require` set, every request without that bearer token gets a 401.
+struct Server {
+    port: u16,
+    routes: Routes,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    require: Arc<Mutex<Option<String>>>,
+}
+
+impl Server {
+    fn start() -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Server {
+            port,
+            routes: Default::default(),
+            seen: Default::default(),
+            require: Default::default(),
+        };
+        let (routes, seen, require) = (
+            server.routes.clone(),
+            server.seen.clone(),
+            server.require.clone(),
+        );
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { continue };
+                let (routes, seen, require) = (routes.clone(), seen.clone(), require.clone());
+                std::thread::spawn(move || {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    let path = text.split(' ').nth(1).unwrap_or("").to_string();
+                    let auth = text
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l["authorization:".len()..].trim().to_string());
+                    seen.lock().unwrap().push(Seen {
+                        path: path.clone(),
+                        auth: auth.clone(),
+                    });
+                    let key = path.split('?').next().unwrap_or("").to_string();
+                    let wanted = require.lock().unwrap().clone();
+                    let (status, body) = match wanted {
+                        Some(t) if auth.as_deref() != Some(&format!("Bearer {t}")) => {
+                            (401, b"unauthorized".to_vec())
+                        }
+                        _ => routes
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or((404, b"not found".to_vec())),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes());
+                    let _ = sock.write_all(&body);
+                });
+            }
+        });
+        server
+    }
+
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.host())
+    }
+
+    fn route(&self, path: &str, body: &[u8]) {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), (200, body.to_vec()));
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        self.seen().iter().filter(|s| s.path == path).count()
+    }
+}
+
+fn platform() -> (String, String) {
+    oxid::provider::registry::detect_platform()
+}
+
+fn platform_dir() -> String {
+    let (os, arch) = platform();
+    format!("{os}_{arch}")
+}
+
+/// A provider package for `ty` `version` of this platform: a zip with its "binary".
+fn package(ty: &str, version: &str) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        zip.start_file(
+            format!("terraform-provider-{ty}_v{version}"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(format!("#!/bin/sh\n# {ty} {version}\n").as_bytes())
+            .unwrap();
+        zip.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+fn h1(zip: &[u8]) -> String {
+    oxid::provider::registry::h1_hash(zip).unwrap()
+}
+
+mod gpg {
+    use pgp::composed::{
+        ArmorOptions, DetachedSignature, KeyType, SecretKeyParamsBuilder, SignedPublicKey,
+        SignedSecretKey,
+    };
+    use pgp::crypto::hash::HashAlgorithm;
+    use pgp::ser::Serialize;
+    use pgp::types::Password;
+
+    pub fn keypair() -> (SignedSecretKey, String) {
+        let mut params = SecretKeyParamsBuilder::default();
+        params
+            .key_type(KeyType::Ed25519Legacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Test <t@example.com>".into());
+        let secret = params
+            .build()
+            .unwrap()
+            .generate(rand::thread_rng())
+            .unwrap();
+        let public = SignedPublicKey::from(secret.clone())
+            .to_armored_string(ArmorOptions::default())
+            .unwrap();
+        (secret, public)
+    }
+
+    pub fn sign(key: &SignedSecretKey, data: &[u8]) -> Vec<u8> {
+        DetachedSignature::sign_binary_data(
+            rand::thread_rng(),
+            &key.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            data,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+    }
+}
+
+/// A test project: a working directory with an isolated HOME and its own CLI configuration.
+struct Project {
+    dir: tempfile::TempDir,
+    env: Vec<(String, String)>,
+}
+
+impl Project {
+    fn new(main_tf: &str) -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.tf"), main_tf).unwrap();
+        Project {
+            dir,
+            env: Vec::new(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn rc(&self) -> PathBuf {
+        self.path().join("cli.tfrc")
+    }
+
+    /// Write the CLI configuration (`TF_CLI_CONFIG_FILE`).
+    fn cli_config(&self, text: &str) {
+        std::fs::write(self.rc(), text).unwrap();
+    }
+
+    fn env(mut self, k: &str, v: &str) -> Self {
+        self.env.push((k.to_string(), v.to_string()));
+        self
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+        cmd.current_dir(self.path())
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("HOME", self.path())
+            .env("TF_CLI_CONFIG_FILE", self.rc())
+            .env("OXID_TEST_FAULT", "allow-local:providers")
+            .env_remove("TF_PLUGIN_CACHE_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("OXID_DATABASE_URL")
+            .stdin(Stdio::null());
+        for (k, _) in std::env::vars() {
+            if k.starts_with("TF_TOKEN_") {
+                cmd.env_remove(k);
+            }
+        }
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn init(&self) -> Output {
+        self.command(&["init"]).output().unwrap()
+    }
+
+    #[track_caller]
+    fn init_ok(&self) -> String {
+        let o = self.init();
+        let t = text(&o);
+        assert!(o.status.success(), "oxid init failed:\n{t}");
+        t
+    }
+
+    #[track_caller]
+    fn init_err(&self) -> String {
+        let o = self.init();
+        let t = text(&o);
+        assert!(!o.status.success(), "oxid init succeeded:\n{t}");
+        t
+    }
+
+    fn lock(&self) -> LockFile {
+        LockFile::load(&self.path().join(".terraform.lock.hcl")).unwrap()
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn requires(source: &str, version: &str) -> String {
+    format!(
+        "terraform {{\n  required_providers {{\n    null = {{ source = \"{source}\", version = \"{version}\" }}\n  }}\n}}\n"
+    )
+}
+
+/// Every file below `dir`, relative.
+fn files(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else {
+                out.push(p.strip_prefix(base).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+// ─── Private registries (5.7) ────────────────────────────────────────────────
+
+/// A private registry serving `acme/null` 1.0.0 with `providers_v1` (relative or absolute),
+/// its archive and checksums on a second server (`files`). `signer` signs the checksums;
+/// the registry hands out `published` as its key.
+struct Registry {
+    api: Server,
+    files: Server,
+    zip: Vec<u8>,
+}
+
+impl Registry {
+    fn start(absolute: bool, published: &str, signer: &pgp::composed::SignedSecretKey) -> Self {
+        let (api, files) = (Server::start(), Server::start());
+        let providers_v1 = match absolute {
+            true => api.url("/api/providers/"),
+            false => "/v1/providers/".to_string(),
+        };
+        let base = match absolute {
+            true => "/api/providers",
+            false => "/v1/providers",
+        };
+        api.route(
+            "/.well-known/terraform.json",
+            format!(r#"{{"providers.v1":"{providers_v1}"}}"#).as_bytes(),
+        );
+        let (os, arch) = platform();
+        api.route(
+            &format!("{base}/acme/null/versions"),
+            format!(
+                r#"{{"versions":[{{"version":"1.0.0","protocols":["5.0"],"platforms":[{{"os":"{os}","arch":"{arch}"}}]}}]}}"#
+            )
+            .as_bytes(),
+        );
+        let zip = package("null", "1.0.0");
+        let name = format!("terraform-provider-null_1.0.0_{os}_{arch}.zip");
+        let sums = format!("{}  {name}\n", sha256(&zip));
+        files.route(&format!("/dl/{name}"), &zip);
+        files.route("/dl/SHA256SUMS", sums.as_bytes());
+        files.route("/dl/SHA256SUMS.sig", &gpg::sign(signer, sums.as_bytes()));
+        let body = serde_json::json!({
+            "os": os,
+            "arch": arch,
+            "filename": name,
+            "download_url": files.url(&format!("/dl/{name}")),
+            "shasum": sha256(&zip),
+            "protocols": ["5.0"],
+            "shasums_url": files.url("/dl/SHA256SUMS"),
+            "shasums_signature_url": files.url("/dl/SHA256SUMS.sig"),
+            "signing_keys": {"gpg_public_keys": [{"ascii_armor": published}]},
+        });
+        api.route(
+            &format!("{base}/acme/null/1.0.0/download/{os}/{arch}"),
+            body.to_string().as_bytes(),
+        );
+        Registry { api, files, zip }
+    }
+
+    fn source(&self) -> String {
+        format!("{}/acme/null", self.api.host())
+    }
+}
+
+fn sha256(b: &[u8]) -> String {
+    oxid::provider::registry::sha256_hex(b)
+}
+
+/// Discovery with a relative `providers.v1`, a token the registry requires (from a
+/// `credentials` block), sent to the registry's API only: never to the download host.
+#[test]
+fn test_private_registry_with_token() {
+    let (secret, public) = gpg::keypair();
+    let reg = Registry::start(false, &public, &secret);
+    *reg.api.require.lock().unwrap() = Some("s3cret-token".into());
+    let p = Project::new(&requires(&reg.source(), "1.0.0"));
+
+    // Without the token the registry refuses.
+    let out = p.init_err();
+    assert!(out.contains("401"), "{out}");
+
+    p.cli_config(&format!(
+        "credentials \"{}\" {{\n  token = \"s3cret-token\"\n}}\n",
+        reg.api.host()
+    ));
+    let out = p.init_ok();
+    assert!(!out.contains("s3cret"), "{out}");
+    let seen = reg.api.seen();
+    assert!(seen.iter().any(|s| s.path == "/.well-known/terraform.json"));
+    assert!(
+        seen.iter()
+            .rev()
+            .take(3)
+            .all(|s| s.auth.as_deref() == Some("Bearer s3cret-token")),
+        "{seen:?}"
+    );
+    let downloads = reg.files.seen();
+    assert_eq!(downloads.len(), 3, "{downloads:?}");
+    assert!(downloads.iter().all(|s| s.auth.is_none()), "{downloads:?}");
+
+    let lock = p.lock();
+    let entry = &lock.providers[&reg.source()];
+    assert_eq!(entry.version, "1.0.0");
+    assert!(entry.hashes.contains(&format!("zh:{}", sha256(&reg.zip))));
+    assert!(entry.hashes.contains(&h1(&reg.zip)));
+    assert!(
+        !std::fs::read_to_string(p.path().join(".terraform.lock.hcl"))
+            .unwrap()
+            .contains("s3cret")
+    );
+}
+
+/// An absolute `providers.v1` URL works the same.
+#[test]
+fn test_private_registry_absolute_service_url() {
+    let (secret, public) = gpg::keypair();
+    let reg = Registry::start(true, &public, &secret);
+    let p = Project::new(&requires(&reg.source(), "~> 1.0"));
+    p.init_ok();
+    assert!(reg.api.hits("/api/providers/acme/null/versions") == 1);
+    assert_eq!(p.lock().providers[&reg.source()].version, "1.0.0");
+}
+
+/// Checksums signed by a key other than the registry's are refused, and nothing is locked.
+#[test]
+fn test_private_registry_bad_signature_is_refused() {
+    let (_, public) = gpg::keypair();
+    let (other, _) = gpg::keypair();
+    let reg = Registry::start(false, &public, &other);
+    let p = Project::new(&requires(&reg.source(), "1.0.0"));
+    let out = p.init_err();
+    assert!(out.contains("bad SHA256SUMS signature"), "{out}");
+    assert!(p.lock().providers.is_empty());
+}
+
+/// A registry host without `providers.v1` is reported as such.
+#[test]
+fn test_registry_without_provider_service() {
+    let api = Server::start();
+    api.route(
+        "/.well-known/terraform.json",
+        br#"{"modules.v1":"/v1/modules/"}"#,
+    );
+    let p = Project::new(&requires(&format!("{}/acme/null", api.host()), "1.0.0"));
+    let out = p.init_err();
+    assert!(
+        out.contains("does not offer the providers.v1 service"),
+        "{out}"
+    );
+}
+
+// ─── Network mirrors (5.8) ───────────────────────────────────────────────────
+
+/// A network mirror at `/m/` serving `example.com/acme/null` 1.0.0 and 1.1.0, listing
+/// `hashes` for 1.1.0's archive (its real `h1:` when `None`).
+fn mirror(hashes: Option<Vec<String>>) -> (Server, Vec<u8>) {
+    let m = Server::start();
+    m.route(
+        "/m/example.com/acme/null/index.json",
+        br#"{"versions":{"1.0.0":{},"1.1.0":{}}}"#,
+    );
+    let zip = package("null", "1.1.0");
+    let hashes = hashes.unwrap_or_else(|| vec![h1(&zip)]);
+    let doc = serde_json::json!({"archives": {
+        platform_dir(): {"url": "../../../../dl/null-1.1.0.zip", "hashes": hashes},
+        "plan9_amd64": {"url": "https://elsewhere.example/x.zip"},
+    }});
+    m.route(
+        "/m/example.com/acme/null/1.1.0.json",
+        doc.to_string().as_bytes(),
+    );
+    m.route("/dl/null-1.1.0.zip", &zip);
+    (m, zip)
+}
+
+fn mirror_config(m: &Server, extra: &str) -> String {
+    format!(
+        "provider_installation {{\n  network_mirror {{\n    url = \"{}\"\n{extra}  }}\n}}\n",
+        m.url("/m")
+    )
+}
+
+/// Index, version document (an archive URL relative to it), download and verification
+/// against the mirror's hashes; the lock file records them.
+#[test]
+fn test_network_mirror_installs_and_locks() {
+    let (m, zip) = mirror(None);
+    let p = Project::new(&requires("example.com/acme/null", "~> 1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    let out = p.init_ok();
+    assert!(out.contains("Incomplete lock file information"), "{out}");
+    let lock = p.lock();
+    let entry = &lock.providers["example.com/acme/null"];
+    assert_eq!(entry.version, "1.1.0");
+    assert_eq!(entry.hashes, vec![h1(&zip)]);
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 1);
+    // Installed: a second init uses the cache.
+    let out = p.init_ok();
+    assert!(out.contains("Using cached provider"), "{out}");
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 1);
+}
+
+/// An archive that matches none of the hashes the mirror lists, or none of the lock file's,
+/// is refused.
+#[test]
+fn test_network_mirror_wrong_hash_is_refused() {
+    let (m, _) = mirror(Some(vec![format!("h1:{}", "A".repeat(43) + "=")]));
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    let out = p.init_err();
+    assert!(
+        out.contains("doesn't match any of the checksums the mirror lists"),
+        "{out}"
+    );
+    assert!(p.lock().providers.is_empty());
+
+    let (m, _) = mirror(None);
+    p.cli_config(&mirror_config(&m, ""));
+    std::fs::write(
+        p.path().join(".terraform.lock.hcl"),
+        "provider \"example.com/acme/null\" {\n  version = \"1.1.0\"\n  hashes = [\"h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"]\n}\n",
+    )
+    .unwrap();
+    let out = p.init_err();
+    assert!(
+        out.contains("doesn't match any of the checksums previously recorded"),
+        "{out}"
+    );
+}
+
+/// `include` and `exclude` decide which providers the mirror serves.
+#[test]
+fn test_network_mirror_include_exclude() {
+    let (m, _) = mirror(None);
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(
+        &m,
+        "    exclude = [\"example.com/acme/null\"]\n",
+    ));
+    let out = p.init_err();
+    assert!(
+        out.contains("was not found in any of the search locations"),
+        "{out}"
+    );
+    assert!(m.seen().is_empty(), "{:?}", m.seen());
+
+    p.cli_config(&mirror_config(
+        &m,
+        "    include = [\"example.com/acme/*\"]\n",
+    ));
+    p.init_ok();
+    assert_eq!(p.lock().providers["example.com/acme/null"].version, "1.1.0");
+}
+
+/// A mirror URL that is not https is refused (outside the debug-only test fault).
+#[test]
+fn test_network_mirror_must_be_https() {
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"))
+        .env("OXID_TEST_FAULT", "none:none");
+    p.cli_config(
+        "provider_installation {\n  network_mirror {\n    url = \"http://127.0.0.1:9/m/\"\n  }\n}\n",
+    );
+    let out = p.init_err();
+    assert!(out.contains("must use the https: scheme"), "{out}");
+}
+
+// ─── Shared plugin cache (5.8) ───────────────────────────────────────────────
+
+/// Two working directories share one cache in OpenTofu's layout: one download, nothing of
+/// oxid's in the package directory, oxid's records in each `.oxid/providers-meta/`.
+#[test]
+fn test_shared_cache_between_working_directories() {
+    let (m, _) = mirror(None);
+    let cache = tempfile::tempdir().unwrap();
+    let main = requires("example.com/acme/null", "1.1.0");
+    let a = Project::new(&main).env("TF_PLUGIN_CACHE_DIR", cache.path().to_str().unwrap());
+    a.cli_config(&mirror_config(&m, ""));
+    a.init_ok();
+    let pkg = format!("example.com/acme/null/1.1.0/{}", platform_dir());
+    assert_eq!(
+        files(cache.path()),
+        vec![format!("{pkg}/terraform-provider-null_v1.1.0")]
+    );
+    assert!(a
+        .path()
+        .join(".oxid/providers-meta")
+        .join(&pkg)
+        .join(".oxid-verified")
+        .is_file());
+    assert!(!a.path().join(".oxid/providers/example.com").exists());
+
+    // The second directory has the lock file (as a committed one): no download. The cache
+    // is named in its CLI configuration this time.
+    let b = Project::new(&main);
+    std::fs::copy(
+        a.path().join(".terraform.lock.hcl"),
+        b.path().join(".terraform.lock.hcl"),
+    )
+    .unwrap();
+    b.cli_config(&format!(
+        "plugin_cache_dir = \"{}\"\n{}",
+        cache.path().display(),
+        mirror_config(&m, "")
+    ));
+    let out = b.init_ok();
+    assert!(out.contains("Using cached provider"), "{out}");
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 1);
+    assert_eq!(files(cache.path()).len(), 1);
+
+    // A package changed in the cache is not used, and not replaced either.
+    std::fs::write(
+        cache
+            .path()
+            .join(&pkg)
+            .join("terraform-provider-null_v1.1.0"),
+        "evil",
+    )
+    .unwrap();
+    let out = b.init_err();
+    assert!(out.contains("holds another package"), "{out}");
+}
+
+/// Two `oxid init` at once on one empty cache: both succeed, one package, no leftovers.
+#[test]
+fn test_shared_cache_concurrent_inits() {
+    let (m, _) = mirror(None);
+    let cache = tempfile::tempdir().unwrap();
+    let main = requires("example.com/acme/null", "1.1.0");
+    let projects: Vec<Project> = (0..2)
+        .map(|_| {
+            let p = Project::new(&main).env("TF_PLUGIN_CACHE_DIR", cache.path().to_str().unwrap());
+            p.cli_config(&mirror_config(&m, ""));
+            p
+        })
+        .collect();
+    let children: Vec<_> = projects
+        .iter()
+        .map(|p| {
+            p.command(&["init"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for c in children {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    let pkg = format!("example.com/acme/null/1.1.0/{}", platform_dir());
+    assert_eq!(
+        files(cache.path()),
+        vec![format!("{pkg}/terraform-provider-null_v1.1.0")]
+    );
+    let entries: Vec<_> = std::fs::read_dir(cache.path().join("example.com/acme/null/1.1.0"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+}
+
+/// `tofu` on this machine, with the public registries reachable; `None` skips the test.
+fn tofu() -> Option<PathBuf> {
+    let found = std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|d| Path::new(d).join("tofu"))
+        .find(|p| p.is_file());
+    if found.is_none() {
+        eprintln!("skipped: tofu is not installed");
+    }
+    found
+}
+
+fn tofu_init(tofu: &Path, dir: &Path, cache: &Path) -> String {
+    let o = Command::new(tofu)
+        .args(["init", "-no-color", "-input=false"])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("TF_CLI_CONFIG_FILE", dir.join("cli.tfrc"))
+        .env("TF_PLUGIN_CACHE_DIR", cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let t = text(&o);
+    assert!(o.status.success(), "tofu init failed:\n{t}");
+    t
+}
+
+/// A cache `tofu init` filled is used by oxid (no download), and one oxid filled is used by
+/// `tofu init`, which still verifies it against the lock file.
+#[test]
+fn test_shared_cache_with_tofu() {
+    let Some(tofu) = tofu() else { return };
+    let cache = tempfile::tempdir().unwrap();
+    let main = requires("registry.opentofu.org/hashicorp/null", "3.2.4");
+
+    // tofu fills the cache; oxid uses it.
+    let t = Project::new(&main);
+    t.cli_config("");
+    tofu_init(&tofu, t.path(), cache.path());
+    let o = Project::new(&main).env("TF_PLUGIN_CACHE_DIR", cache.path().to_str().unwrap());
+    std::fs::copy(
+        t.path().join(".terraform.lock.hcl"),
+        o.path().join(".terraform.lock.hcl"),
+    )
+    .unwrap();
+    let before = files(cache.path());
+    let out = o.init_ok();
+    assert!(out.contains("Using cached provider"), "{out}");
+    assert_eq!(files(cache.path()), before);
+
+    // oxid fills another cache; tofu uses it and verifies it.
+    let cache = tempfile::tempdir().unwrap();
+    let o = Project::new(&main).env("TF_PLUGIN_CACHE_DIR", cache.path().to_str().unwrap());
+    o.init_ok();
+    let t = Project::new(&main);
+    std::fs::copy(
+        o.path().join(".terraform.lock.hcl"),
+        t.path().join(".terraform.lock.hcl"),
+    )
+    .unwrap();
+    t.cli_config("");
+    let out = tofu_init(&tofu, t.path(), cache.path());
+    assert!(out.contains("from the shared cache directory"), "{out}");
+}
+
+// ─── -lockfile=readonly (5.6) ────────────────────────────────────────────────
+
+/// In-process tests read the CLI configuration: none of this machine's.
+fn isolate() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::env::set_var("TF_CLI_CONFIG_FILE", "/nonexistent/oxid-test.tfrc");
+        std::env::remove_var("TF_PLUGIN_CACHE_DIR");
+    });
+}
+
+/// A filesystem mirror with `example.com/acme/null` 1.0.0 and 1.1.0 (packed).
+fn fs_mirror(dir: &Path) -> PathBuf {
+    let m = dir.join("mirror/example.com/acme/null");
+    std::fs::create_dir_all(&m).unwrap();
+    for v in ["1.0.0", "1.1.0"] {
+        std::fs::write(
+            m.join(format!(
+                "terraform-provider-null_{v}_{}.zip",
+                platform_dir()
+            )),
+            package("null", v),
+        )
+        .unwrap();
+    }
+    dir.join("mirror")
+}
+
+fn readonly_manager(dir: &Path, upgrade: bool) -> oxid::provider::manager::ProviderManager {
+    oxid::provider::manager::ProviderManager::new(dir.join(".oxid/providers"))
+        .with_lock_file(dir.join(".terraform.lock.hcl"))
+        .with_plugin_dirs(vec![dir.join("mirror")])
+        .with_upgrade(upgrade)
+        .with_readonly_lock(true)
+}
+
+/// Readonly: a provider missing from the lock file, or a new version, is refused; an
+/// up-to-date lock file is used as it is and never rewritten.
+#[tokio::test]
+async fn test_readonly_lock_file() {
+    isolate();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs_mirror(d);
+    let lock_path = d.join(".terraform.lock.hcl");
+
+    let e = readonly_manager(d, false)
+        .ensure_provider("example.com/acme/null", "1.0.0")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("Provider dependency changes detected"),
+        "{e:#}"
+    );
+    assert!(!lock_path.exists());
+
+    // Locked at 1.0.0 with its hash, written by hand: used, and the file is not rewritten.
+    let locked = format!(
+        "provider \"example.com/acme/null\" {{\n  version = \"1.0.0\"\n  hashes = [\"{}\"]\n}}\n",
+        h1(&package("null", "1.0.0"))
+    );
+    std::fs::write(&lock_path, &locked).unwrap();
+    let p = readonly_manager(d, false)
+        .ensure_provider("example.com/acme/null", "~> 1.0")
+        .await
+        .unwrap();
+    assert!(p.binary.is_file());
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), locked);
+
+    // -upgrade would move it to 1.1.0: refused.
+    let e = readonly_manager(d, true)
+        .ensure_provider("example.com/acme/null", "~> 1.0")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("Provider dependency changes detected"),
+        "{e:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), locked);
+
+    // A locked version without hashes: installed and checked, the new hash not saved.
+    let bare = "provider \"example.com/acme/null\" {\n  version = \"1.0.0\"\n  hashes = []\n}\n";
+    std::fs::write(&lock_path, bare).unwrap();
+    std::fs::remove_dir_all(d.join(".oxid")).unwrap();
+    readonly_manager(d, false)
+        .ensure_provider("example.com/acme/null", "1.0.0")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), bare);
+}

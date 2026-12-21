@@ -1,6 +1,7 @@
 //! Where providers are installed from, as OpenTofu decides it: `oxid init -plugin-dir`, the
-//! `provider_installation` block of the CLI configuration (`filesystem_mirror`, `direct`,
-//! `dev_overrides`), or else the implicit local directories plus the registry.
+//! `provider_installation` block of the CLI configuration (`filesystem_mirror`,
+//! `network_mirror`, `direct`, `dev_overrides`), or else the implicit local directories plus
+//! the registry; and the shared plugin cache (`plugin_cache_dir`, `TF_PLUGIN_CACHE_DIR`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,10 +9,10 @@ use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 
-use super::cache::{VerifiedProvider, OXID_FILE_PREFIX, VERIFIED_MARKER};
+use super::cache::{Target, VerifiedProvider, OXID_FILE_PREFIX};
 use super::lockfile::{LockFile, LOCK_FILE_NAME};
 use super::registry::{detect_platform, extract_provider_archive, h1_hash, package_h1, sha256_hex};
-use crate::config::module_install::{cli_config_files, parse_cli_config_hcl, quoted_key};
+use crate::svchost::{cli_config_files, parse_cli_config_hcl, quoted_key};
 
 /// Marker line of a package installed from a local directory (see [`VERIFIED_MARKER`]): the
 /// lock file's `h1:` hash is its only check, as in OpenTofu.
@@ -91,7 +92,9 @@ pub enum Location {
     /// The provider's own registry.
     Direct,
     Mirror(Mirror),
-    /// `network_mirror` or `oci_mirror`: refused when a provider would be installed from it.
+    /// A `network_mirror`'s base URL (https, ending in `/`).
+    Network(reqwest::Url),
+    /// `oci_mirror`: refused when a provider would be installed from it.
     Unsupported(&'static str),
 }
 
@@ -115,6 +118,8 @@ pub enum Source {
     Direct,
     /// A mirror's path and its packages of the provider.
     Local(PathBuf, Vec<Package>),
+    /// A network mirror's URL and its versions of the provider.
+    Network(reqwest::Url, Vec<String>),
     Unsupported(&'static str),
 }
 
@@ -127,6 +132,9 @@ pub struct Mirror {
 
 /// Packages by provider address (`host/namespace/type`, lowercase).
 type Packages = BTreeMap<String, Vec<Package>>;
+
+/// A file's `provider_installation` blocks, each its methods in order.
+type Blocks = Vec<Vec<(String, RawMethod)>>;
 
 #[derive(Debug, Clone)]
 pub struct Package {
@@ -178,6 +186,9 @@ pub struct Installation {
     implicit: bool,
     /// `dev_overrides`: provider source as written, and its directory.
     pub dev_overrides: Vec<(String, PathBuf)>,
+    /// The shared plugin cache: `TF_PLUGIN_CACHE_DIR`, else the CLI configuration's
+    /// `plugin_cache_dir` (the last file that sets it).
+    pub plugin_cache_dir: Option<PathBuf>,
 }
 
 impl Installation {
@@ -187,10 +198,14 @@ impl Installation {
         // As OpenTofu: a problem is reported and what could be read is used.
         let mut problems = Vec::new();
         let mut blocks = Vec::new();
+        let mut cache_dir = None;
         for file in cli_config_files() {
             match std::fs::read_to_string(&file) {
                 Ok(text) => match parse_blocks(&file, &text) {
-                    Ok(b) => blocks.extend(b),
+                    Ok((b, dir)) => {
+                        blocks.extend(b);
+                        cache_dir = dir.or(cache_dir);
+                    }
                     Err(e) => problems.push(format!("Error parsing {}: {e:#}", file.display())),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -200,7 +215,14 @@ impl Installation {
         if blocks.len() > 1 {
             problems.push("No more than one provider_installation block may be specified".into());
         }
-        let mut out = Installation::default();
+        let mut out = Installation {
+            plugin_cache_dir: std::env::var("TF_PLUGIN_CACHE_DIR")
+                .ok()
+                .filter(|d| !d.is_empty())
+                .or(cache_dir)
+                .map(PathBuf::from),
+            ..Default::default()
+        };
         let mut methods = Vec::new();
         let first = (!blocks.is_empty()).then(|| blocks.swap_remove(0));
         out.implicit = first.is_none() && plugin_dirs.is_empty();
@@ -303,7 +325,7 @@ fn method(
             _ => bail!("Invalid filesystem_mirror block: \"path\" argument is required."),
         },
         "network_mirror" => match raw.path {
-            Some(u) if !u.is_empty() => Location::Unsupported("network_mirror"),
+            Some(u) if !u.is_empty() => Location::Network(mirror_url(&u)?),
             _ => bail!("Invalid network_mirror block: \"url\" argument is required."),
         },
         "oci_mirror" => Location::Unsupported("oci_mirror"),
@@ -339,6 +361,54 @@ fn method(
         include: patterns(&raw.include, "inclusion")?,
         exclude: patterns(&raw.exclude, "exclusion")?,
     }))
+}
+
+/// A `network_mirror` URL: https (http only for the debug-only local test servers), ending in
+/// `/` as the protocol's paths are relative to it.
+fn mirror_url(u: &str) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(u)
+        .with_context(|| format!("Invalid network_mirror block: invalid URL {u:?}"))?;
+    let ok = url.scheme() == "https" || (url.scheme() == "http" && super::registry::allow_local());
+    if !ok || url.cannot_be_a_base() {
+        bail!("Invalid network_mirror block: the URL {u:?} must use the https: scheme");
+    }
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Ok(url)
+}
+
+/// Go's `os.ExpandEnv`, as OpenTofu expands `plugin_cache_dir`: `$NAME` and `${NAME}` become
+/// the variable's value (empty when unset); a `$` before no name stays, and a bad `${` is
+/// dropped, as Go does.
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        // The name, and how many characters after the `$` it takes.
+        let (name, eat) = match after.strip_prefix('{') {
+            Some(b) => match b.find('}') {
+                Some(end) => (&b[..end], end + 2),
+                None => ("", 1),
+            },
+            None => {
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                (&after[..end], end)
+            }
+        };
+        match eat {
+            0 => out.push('$'),
+            _ if !name.is_empty() => out.push_str(&std::env::var(name).unwrap_or_default()),
+            _ => {}
+        }
+        rest = &after[eat..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The project's own plugin directory, which OpenTofu also searches implicitly. Deliberately
@@ -423,12 +493,24 @@ struct RawMethod {
     overrides: Vec<(String, String)>,
 }
 
-/// The `provider_installation` blocks of one CLI configuration file, each its methods in order.
-fn parse_blocks(file: &Path, text: &str) -> Result<Vec<Vec<(String, RawMethod)>>> {
+/// The `provider_installation` blocks of one CLI configuration file, each its methods in
+/// order, and its `plugin_cache_dir` (expanded as OpenTofu expands it).
+fn parse_blocks(file: &Path, text: &str) -> Result<(Blocks, Option<String>)> {
+    let expand = |d: Option<&str>| d.filter(|d| !d.is_empty()).map(expand_env);
     if file.to_string_lossy().ends_with(".json") {
-        return parse_json_blocks(text);
+        let dir = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|v| v.get("plugin_cache_dir")?.as_str().map(str::to_string));
+        return Ok((parse_json_blocks(text)?, expand(dir.as_deref())));
     }
     let body = parse_cli_config_hcl(text)?;
+    let dir = body
+        .attributes()
+        .filter(|a| a.key() == "plugin_cache_dir")
+        .find_map(|a| match a.expr() {
+            hcl::Expression::String(s) => Some(s.clone()),
+            _ => None,
+        });
     let mut blocks = Vec::new();
     for block in body
         .blocks()
@@ -483,7 +565,7 @@ fn parse_blocks(file: &Path, text: &str) -> Result<Vec<Vec<(String, RawMethod)>>
         }
         blocks.push(methods);
     }
-    Ok(blocks)
+    Ok((blocks, expand(dir.as_deref())))
 }
 
 /// A JSON CLI configuration file's `provider_installation` (an object, or a list of them),
@@ -740,60 +822,96 @@ pub fn current_platform() -> String {
 
 // ─── Installing a local package ──────────────────────────────────────────────
 
-/// Whether the cached package of `binary` was installed from a local directory (its lock
-/// file hash, not HashiCorp's key, vouches for it).
-pub fn installed_locally(binary: &Path) -> bool {
-    binary
-        .parent()
-        .and_then(|d| std::fs::read_to_string(d.join(VERIFIED_MARKER)).ok())
-        .is_some_and(|m| m.lines().any(|l| l == LOCAL_MARKER))
+/// Whether the package whose oxid files are in `meta` was installed from a local directory or
+/// a network mirror (its lock file hash, not HashiCorp's key, vouches for it).
+pub fn installed_locally(meta: &Path) -> bool {
+    super::cache::marker_has(meta, LOCAL_MARKER)
 }
 
-/// Install `pkg` (version `version` of `address`) into the cache directory `dest_dir`, as
-/// OpenTofu installs from a local directory: checked against the lock file's hashes for this
-/// version (a zip against its `zh:` or `h1:` hashes, an unpacked directory against its `h1:`
-/// ones, when there are any), and locked by its `h1:` hash alone. No signature is checked: a
-/// local directory is trusted as the place the user chose.
+/// How an install may use the lock file.
+pub struct LockUse<'a> {
+    pub file: &'a Path,
+    /// `oxid init -upgrade`.
+    pub upgrade: bool,
+    /// `oxid init -lockfile=readonly`.
+    pub readonly: bool,
+}
+
+/// Install `pkg` (version `version` of `address`) into `target`, as OpenTofu installs from a
+/// local directory: checked against the lock file's hashes for this version (a zip against
+/// its `zh:` or `h1:` hashes, an unpacked directory against its `h1:` ones, when there are
+/// any), and locked by its `h1:` hash alone. No signature is checked: a local directory is
+/// trusted as the place the user chose.
 pub fn install_package(
     pkg: &Package,
     address: &str,
     version: &str,
-    dest_dir: &Path,
-    lock_file: &Path,
-    upgrade: bool,
+    target: &Target,
+    lock: &LockUse,
 ) -> Result<VerifiedProvider> {
-    let parent = dest_dir
-        .parent()
-        .context("provider cache directory has no parent")?;
-    crate::private_fs::create_dir(parent)
-        .with_context(|| format!("Failed to create {}", parent.display()))?;
-    let staging = tempfile::Builder::new()
-        .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
-        .tempdir_in(parent)
-        .with_context(|| {
-            format!(
-                "Failed to create a staging directory in {}",
-                parent.display()
-            )
-        })?;
-
-    let (h1, own) = match &pkg.location {
+    let staging = super::cache::staging(target)?;
+    let own = match &pkg.location {
         PackageLocation::Zip(zip) => {
             let bytes =
                 std::fs::read(zip).with_context(|| format!("Failed to read {}", zip.display()))?;
-            let h1 = h1_hash(&bytes)?;
-            let own = vec![format!("zh:{}", sha256_hex(&bytes)), h1.clone()];
-            extract_provider_archive(&bytes, staging.path())
-                .with_context(|| format!("Failed to extract {}", zip.display()))?;
-            (h1, own)
+            unpack_zip(&bytes, staging.path())
+                .with_context(|| format!("Failed to extract {}", zip.display()))?
         }
         PackageLocation::Dir(dir) => {
             copy_package(dir, staging.path())?;
             // The copy is hashed: what runs is what was checked.
-            let h1 = package_h1(staging.path())?;
-            (h1.clone(), vec![h1])
+            vec![package_h1(staging.path())?]
         }
     };
+    finish(staging, &own, &[], address, version, target, lock)
+}
+
+/// Install the archive `bytes` a network mirror served (version `version` of `address`) into
+/// `target`. Mirror packages are unsigned, in OpenTofu too: the archive must match one of the
+/// hashes the mirror lists for it (when it lists any) and the lock file's, and the lock file
+/// records the mirror's hashes beside the package's `h1:`.
+pub fn install_mirrored(
+    bytes: &[u8],
+    listed: &[String],
+    address: &str,
+    version: &str,
+    target: &Target,
+    lock: &LockUse,
+) -> Result<VerifiedProvider> {
+    let staging = super::cache::staging(target)?;
+    let own = unpack_zip(bytes, staging.path())?;
+    if !listed.is_empty() && !own.iter().any(|h| listed.contains(h)) {
+        bail!(
+            "the archive the mirror served for {address} {version} doesn't match any of the checksums the mirror lists for it"
+        );
+    }
+    finish(staging, &own, listed, address, version, target, lock)
+}
+
+/// The `zh:` and `h1:` hashes of the provider zip `bytes`, unpacked into `dir`.
+fn unpack_zip(bytes: &[u8], dir: &Path) -> Result<Vec<String>> {
+    let h1 = h1_hash(bytes)?;
+    extract_provider_archive(bytes, dir)?;
+    Ok(vec![format!("zh:{}", sha256_hex(bytes)), h1])
+}
+
+/// Check the package unpacked in `staging` (its hashes `own`: an `h1:`, and a `zh:` for a zip)
+/// against the lock file, move it into `target` and lock it by its `h1:` and `extra` hashes.
+fn finish(
+    staging: tempfile::TempDir,
+    own: &[String],
+    extra: &[String],
+    address: &str,
+    version: &str,
+    target: &Target,
+    lock: &LockUse,
+) -> Result<VerifiedProvider> {
+    let h1 = (own.iter())
+        .find(|h| h.starts_with("h1:"))
+        .context("a package has an h1: hash")?
+        .clone();
+    let zip = own.iter().any(|h| h.starts_with("zh:"));
+    let upgrade = lock.upgrade;
     let check = |lock: &LockFile| -> Result<()> {
         let Some(locked) = lock.providers.get(address) else {
             return Ok(());
@@ -809,9 +927,9 @@ pub fn install_package(
             };
         }
         // As OpenTofu: an unpacked package is checked only against hashes of its kind.
-        let comparable = match pkg.location {
-            PackageLocation::Zip(_) => !locked.hashes.is_empty(),
-            PackageLocation::Dir(_) => locked.hashes.iter().any(|h| !h.starts_with("zh:")),
+        let comparable = match zip {
+            true => !locked.hashes.is_empty(),
+            false => locked.hashes.iter().any(|h| !h.starts_with("zh:")),
         };
         if comparable && !own.iter().any(|h| locked.hashes.contains(h)) {
             bail!(
@@ -820,7 +938,7 @@ pub fn install_package(
         }
         Ok(())
     };
-    check(&LockFile::load(lock_file)?)?;
+    check(&LockFile::load(lock.file)?)?;
 
     // The first by name, as OpenTofu picks it.
     let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(staging.path())?
@@ -833,31 +951,91 @@ pub fn install_package(
         .into_iter()
         .next()
         .context("provider binary not found in the package")?;
-    std::fs::write(
-        staging.path().join(VERIFIED_MARKER),
-        format!("{h1}\n{LOCAL_MARKER}\n"),
-    )
-    .context("Failed to write the install record")?;
-    if dest_dir.exists() {
-        std::fs::remove_dir_all(dest_dir)
-            .with_context(|| format!("Failed to clear {}", dest_dir.display()))?;
-    }
-    std::fs::rename(staging.path(), dest_dir)
-        .with_context(|| format!("Failed to install into {}", dest_dir.display()))?;
+    super::cache::put_package(staging, target, &h1, &format!("{h1}\n{LOCAL_MARKER}\n"))?;
 
-    let _guard = super::lockfile::UPDATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut lock = LockFile::load(lock_file)?;
-    check(&lock)?;
-    lock.record(address, version, [h1.clone()]);
-    lock.save(lock_file)?;
+    super::lockfile::update(lock.file, lock.readonly, |l| {
+        check(l)?;
+        l.record(address, version, extra.iter().cloned().chain([h1.clone()]));
+        Ok(())
+    })?;
     Ok(VerifiedProvider {
-        binary: dest_dir.join(binary_name),
+        binary: target.dir.join(binary_name),
         h1,
         cached: false,
         local: true,
+        meta: target.meta.clone(),
     })
+}
+
+// ─── Network mirror ──────────────────────────────────────────────────────────
+
+/// The versions the network mirror at `base` has of `address` (`host/namespace/type`), from
+/// its `index.json`; none when it answers 404.
+pub async fn mirror_versions(
+    registry: &super::registry::RegistryClient,
+    base: &reqwest::Url,
+    address: &str,
+) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Index {
+        versions: BTreeMap<String, serde_json::Value>,
+    }
+    let url = base.join(&format!("{address}/index.json"))?;
+    let Some(body) = registry.get_mirror_doc(&url).await? else {
+        return Ok(Vec::new());
+    };
+    let index: Index = serde_json::from_slice(&body).with_context(|| {
+        format!("the provider mirror at {base} answered an invalid index for {address}")
+    })?;
+    // Versions become cache directory names.
+    Ok(index
+        .versions
+        .into_keys()
+        .filter(|v| is_version(v))
+        .collect())
+}
+
+/// The archive URL of `version` of `address` for this platform at the network mirror at
+/// `base`, and the hashes the mirror lists for it (`<version>.json`); `None` when it has none
+/// for this platform.
+pub async fn mirror_archive(
+    registry: &super::registry::RegistryClient,
+    base: &reqwest::Url,
+    address: &str,
+    version: &str,
+) -> Result<Option<(reqwest::Url, Vec<String>)>> {
+    #[derive(serde::Deserialize)]
+    struct Archive {
+        url: String,
+        #[serde(default)]
+        hashes: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Version {
+        archives: BTreeMap<String, Archive>,
+    }
+    let url = base.join(&format!("{address}/{version}.json"))?;
+    let invalid = || {
+        format!(
+            "the provider mirror at {base} answered an invalid document for {address} {version}"
+        )
+    };
+    let Some(body) = registry.get_mirror_doc(&url).await? else {
+        return Ok(None);
+    };
+    let mut doc: Version = serde_json::from_slice(&body).with_context(invalid)?;
+    let Some(archive) = doc.archives.remove(&current_platform()) else {
+        return Ok(None);
+    };
+    let archive_url = url.join(&archive.url).with_context(invalid)?;
+    let https = archive_url.scheme() == "https"
+        || (archive_url.scheme() == "http" && super::registry::allow_local());
+    if !https {
+        bail!(
+            "the provider mirror at {base} offers {address} {version} at a URL that is not https"
+        );
+    }
+    Ok(Some((archive_url, archive.hashes)))
 }
 
 /// Copy an unpacked package's files (following symlinks) into `to`. A package holds files
@@ -980,11 +1158,14 @@ mod tests {
 
     #[test]
     fn test_hcl_dev_overrides_read_quoted_names() {
-        let blocks = parse_blocks(
+        let (blocks, cache_dir) = parse_blocks(
             Path::new("x.tfrc"),
-            "provider_installation {\n  dev_overrides {\n    \"hashicorp/null\" = \"/tmp/null\"\n  }\n  direct {}\n}\n",
+            "plugin_cache_dir = \"$HOME/c\"\nprovider_installation {\n  dev_overrides {\n    \"hashicorp/null\" = \"/tmp/null\"\n  }\n  direct {}\n}\n",
         )
         .unwrap();
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(cache_dir, Some(format!("{home}/c")));
+        assert_eq!(expand_env("${HOME}/a$/b${"), format!("{home}/a$/b"));
         assert_eq!(
             blocks[0][0].1.overrides,
             [("hashicorp/null".to_string(), "/tmp/null".to_string())]

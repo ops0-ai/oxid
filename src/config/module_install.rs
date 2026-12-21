@@ -414,8 +414,6 @@ struct Installer {
     http: reqwest::Client,
     upgrade: bool,
     allow_local: bool,
-    /// Registry host to its `modules.v1` URL.
-    services: tokio::sync::Mutex<HashMap<String, reqwest::Url>>,
 }
 
 /// A fetched package, before it is moved into place.
@@ -448,7 +446,6 @@ impl Installer {
             http,
             upgrade,
             allow_local,
-            services: Default::default(),
         })
     }
 
@@ -768,33 +765,9 @@ impl Installer {
 
     /// The `modules.v1` service of a registry host, from its `/.well-known/terraform.json`.
     async fn modules_service(&self, host: &str) -> Result<reqwest::Url> {
-        let mut services = self.services.lock().await;
-        if let Some(u) = services.get(host) {
-            return Ok(u.clone());
-        }
-        let scheme = if self.allow_local { "http" } else { "https" };
-        let disco = reqwest::Url::parse(&format!("{scheme}://{host}/.well-known/terraform.json"))
-            .with_context(|| format!("invalid registry host {host:?}"))?;
-        let resp = self
-            .send(self.http.get(disco.clone()), &disco, true)
+        crate::svchost::discover(&self.http, host, "modules.v1", self.allow_local)
             .await
-            .with_context(|| format!("discovering the module registry at {host}"))?;
-        let doc: serde_json::Value =
-            serde_json::from_slice(&read_capped(resp, MAX_API_RESPONSE).await?)
-                .with_context(|| format!("{host} answered invalid service discovery"))?;
-        let rel = doc
-            .get("modules.v1")
-            .and_then(|v| v.as_str())
-            .with_context(|| format!("{host} does not offer a module registry (modules.v1)"))?;
-        let mut url = disco.join(rel)?;
-        if url.scheme() != "https" && !self.allow_local {
-            bail!("{host}'s module registry is not served over https");
-        }
-        if !url.path().ends_with('/') {
-            url.set_path(&format!("{}/", url.path()));
-        }
-        services.insert(host.to_string(), url.clone());
-        Ok(url)
+            .with_context(|| format!("discovering the module registry at {host}"))
     }
 
     /// Send a request with the credentials for its host: a registry API call (`registry`)
@@ -806,9 +779,9 @@ impl Installer {
         registry: bool,
     ) -> Result<reqwest::Response> {
         let secure = url.scheme() == "https" || self.allow_local;
-        let host = host_port(url);
+        let host = crate::svchost::host_port(url);
         let req = match (registry, secure) {
-            (true, true) => match registry_token(&host) {
+            (true, true) => match crate::svchost::registry_token(&host) {
                 Some(token) => req.bearer_auth(token),
                 None => req,
             },
@@ -829,15 +802,6 @@ impl Installer {
             bail!("{} answered HTTP {status}", redact(url.as_str()));
         }
         Ok(resp)
-    }
-}
-
-/// `host[:port]` of `url`, as credentials are keyed.
-fn host_port(url: &reqwest::Url) -> String {
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    match url.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host,
     }
 }
 
@@ -873,153 +837,13 @@ async fn read_capped(mut resp: reqwest::Response, cap: u64) -> Result<Vec<u8>> {
 
 // ─── Credentials ─────────────────────────────────────────────────────────────
 
-/// The registry token for `host`, as OpenTofu finds it: `TF_TOKEN_<host>` (dots as `_`,
-/// hyphens as `__`), then `credentials "<host>" { token = … }` in the CLI configuration and
-/// its directory's `*.tfrc` / `*.tfrc.json` files (`credentials.tfrc.json` among them).
-fn registry_token(host: &str) -> Option<String> {
-    for (name, value) in std::env::vars_os() {
-        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
-            continue;
-        };
-        if let Some(h) = name.strip_prefix("TF_TOKEN_") {
-            if token_env_host(h).eq_ignore_ascii_case(host) && !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    // Later files override earlier ones, as OpenTofu merges them.
-    cli_config_files()
-        .into_iter()
-        .rev()
-        .find_map(|f| credentials_in(&f, host))
-}
-
-/// The host a `TF_TOKEN_` variable names: `__` is `-`, `_` is `.`.
-pub fn token_env_host(name: &str) -> String {
-    name.replace("__", "\u{0}")
-        .replace('_', ".")
-        .replace('\u{0}', "-")
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
-/// The CLI configuration file, then the configuration directory's `*.tfrc` and `*.tfrc.json`
-/// (`credentials.tfrc.json` among them), which OpenTofu skips when `TF_CLI_CONFIG_FILE` or
-/// `TERRAFORM_CONFIG` names the file.
-pub(crate) fn cli_config_files() -> Vec<PathBuf> {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let mut files = Vec::new();
-    let xdg = env("XDG_CONFIG_HOME");
-    if let Some(f) = env("TF_CLI_CONFIG_FILE").or_else(|| env("TERRAFORM_CONFIG")) {
-        return vec![f];
-    }
-    if let Some(home) = home() {
-        let (new, legacy) = (home.join(".tofurc"), home.join(".terraformrc"));
-        files.push(match &xdg {
-            Some(x) if !new.exists() && !legacy.exists() => x.join("opentofu").join("tofurc"),
-            _ if !new.exists() && legacy.exists() => legacy,
-            _ => new,
-        });
-    }
-    let dir = home()
-        .map(|h| h.join(".terraform.d"))
-        .map(|d| match (&xdg, d.exists()) {
-            (Some(x), false) => x.join("opentofu"),
-            _ => d,
-        });
-    if let Some(Ok(entries)) = dir.map(std::fs::read_dir) {
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".tfrc") || n.ends_with(".tfrc.json"))
-            })
-            .collect();
-        found.sort();
-        files.extend(found);
-    }
-    files
-}
-
-/// The token of a `credentials "<host>"` block in an HCL or JSON CLI configuration file.
-fn credentials_in(file: &Path, host: &str) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let matches = |h: &str| h.eq_ignore_ascii_case(host);
-    if file.to_string_lossy().ends_with(".json") {
-        let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let creds = doc.get("credentials")?.as_object()?;
-        return creds
-            .iter()
-            .find(|(h, _)| matches(h))
-            .and_then(|(_, v)| v.get("token")?.as_str().map(str::to_string));
-    }
-    let body = parse_cli_config_hcl(&text).ok()?;
-    body.blocks()
-        .filter(|b| b.identifier() == "credentials" && b.labels().len() == 1)
-        .find(|b| matches(b.labels()[0].as_str()))
-        .and_then(|b| {
-            b.body()
-                .attributes()
-                .find(|a| a.key() == "token")
-                .and_then(|a| match a.expr() {
-                    hcl::Expression::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-        })
-}
-
-/// Prefix of the identifier [`parse_cli_config_hcl`] gives a quoted attribute name.
-pub(crate) const QUOTED_KEY_PREFIX: &str = "__oxid_quoted_";
-
-/// Parse a CLI configuration file in HCL syntax. It is HCL 1, which also allows a quoted
-/// attribute name (`"hashicorp/null" = "/path"` in `dev_overrides`): such a name at the start
-/// of a line is read as an identifier, [`QUOTED_KEY_PREFIX`] and the name's bytes in hex
-/// (see [`quoted_key`]).
-pub(crate) fn parse_cli_config_hcl(text: &str) -> Result<hcl::Body> {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let quoted = trimmed
-            .strip_prefix('"')
-            .and_then(|rest| rest.split_once('"'))
-            .filter(|(name, after)| !name.contains('\\') && after.trim_start().starts_with('='));
-        match quoted {
-            Some((name, after)) => {
-                out.push_str(&line[..line.len() - trimmed.len()]);
-                out.push_str(QUOTED_KEY_PREFIX);
-                out.push_str(&hex::encode(name));
-                out.push_str(after);
-            }
-            None => out.push_str(line),
-        }
-    }
-    hcl::from_str(&out).map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-/// The attribute name `key` of a body [`parse_cli_config_hcl`] parsed, unquoted.
-pub(crate) fn quoted_key(key: &str) -> String {
-    key.strip_prefix(QUOTED_KEY_PREFIX)
-        .and_then(|h| hex::decode(h).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_else(|| key.to_string())
-}
-
 /// The `login` and `password` of `~/.netrc` (or `$NETRC`) for `host` (with its port, as
 /// go-getter matches), else of its `default` entry.
 fn netrc_login(host: &str) -> Option<(String, String)> {
     let path = std::env::var_os("NETRC")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".netrc")))?;
+        .or_else(|| crate::svchost::home().map(|h| h.join(".netrc")))?;
     parse_netrc(&std::fs::read_to_string(path).ok()?, host)
 }
 
@@ -1555,15 +1379,6 @@ mod tests {
         assert_eq!(select_version(&versions, "6.9", None).unwrap(), "6.9.0");
         assert_eq!(select_version(&versions, "= 6.9", None).unwrap(), "6.9.0");
         assert!(version_ok(Some("6.9.0"), Some("6.9")));
-    }
-
-    #[test]
-    fn test_token_env_names() {
-        assert_eq!(token_env_host("app_terraform_io"), "app.terraform.io");
-        assert_eq!(
-            token_env_host("my__registry_example_com"),
-            "my-registry.example.com"
-        );
     }
 
     #[test]

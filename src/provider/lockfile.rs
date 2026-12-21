@@ -180,6 +180,55 @@ impl LockFile {
     }
 }
 
+/// Read-modify-write the lock file at `path` under [`UPDATE`], `change` editing its entries.
+/// `readonly` (`oxid init -lockfile=readonly`): a change that adds or removes a provider or
+/// moves its version is refused, as OpenTofu refuses it, and any other change (new hashes) is
+/// not saved, with OpenTofu's warning.
+pub fn update(
+    path: &Path,
+    readonly: bool,
+    change: impl FnOnce(&mut LockFile) -> Result<()>,
+) -> Result<()> {
+    let _guard = UPDATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = LockFile::load(path)?;
+    let mut lock = before.clone();
+    change(&mut lock)?;
+    if !readonly {
+        return lock.save(path);
+    }
+    let versions = |l: &LockFile| -> Vec<(String, String)> {
+        (l.providers.iter())
+            .map(|(a, p)| (a.clone(), p.version.clone()))
+            .collect()
+    };
+    if versions(&lock) != versions(&before) {
+        return Err(readonly_changed());
+    }
+    if lock != before && !READONLY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        use colored::Colorize;
+        eprintln!(
+            "\n{} Provider lock file not updated\n\nChanges to the provider selections were \
+             detected, but not saved in the {LOCK_FILE_NAME} file. To record these selections, \
+             run \"oxid init\" without the \"-lockfile=readonly\" flag.\n",
+            "Warning:".yellow().bold()
+        );
+    }
+    Ok(())
+}
+
+static READONLY_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// OpenTofu's error for `-lockfile=readonly` when the providers or their versions would change.
+pub fn readonly_changed() -> anyhow::Error {
+    anyhow::anyhow!(
+        "Provider dependency changes detected: Changes to the required provider dependencies \
+         were detected, but the lock file is read-only. To use and record these requirements, \
+         run \"oxid init\" without the \"-lockfile=readonly\" flag."
+    )
+}
+
 /// The error for a configuration that needs a version other than the locked one (`wanted` is a
 /// version or a description of the constraint), as `terraform init` reports it.
 pub fn upgrade_required(address: &str, locked: &str, wanted: &str) -> anyhow::Error {
