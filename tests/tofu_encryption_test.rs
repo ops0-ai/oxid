@@ -112,12 +112,13 @@ state {{
     );
     let plain = decrypt_with("sha512.tfstate", &body).unwrap();
     assert_eq!(json(&plain), json(&read("sha512.plain.json")));
-    // Without the fallback, `next` alone says why it failed.
+    // An unknown block is refused, not ignored.
     let e = decrypt_with("sha512.tfstate", &body.replace("fallback", "x_fallback")).unwrap_err();
     assert!(
         e.to_string().contains("unexpected block `x_fallback`"),
         "{e}"
     );
+    // Without the fallback to `main`, `next` says why it failed.
     let only_next = body.replace(
         "method = method.unencrypted.migrate\n    fallback { method = method.aes_gcm.main }",
         "method = method.unencrypted.migrate",
@@ -181,6 +182,22 @@ fn the_passphrase_is_a_literal_or_a_root_variable() {
             "{expr}: {e}"
         );
     }
+    // `"${var.pass}"` is `var.pass`, in HCL and in JSON (OpenTofu's JSON strings are templates).
+    let cfg = parse(&enc("\"${var.pass}\"")).unwrap();
+    assert!(decrypt(&read("sha512.tfstate"), &cfg, Target::State, &vars).is_ok());
+    let cfg = parse(
+        r#"{"key_provider": {"pbkdf2": {"main": {"passphrase": "${var.pass}"}}},
+"method": {"aes_gcm": {"main": {"keys": "key_provider.pbkdf2.main"}}},
+"state": {"method": "method.aes_gcm.main"}}"#,
+    )
+    .unwrap();
+    assert!(decrypt(&read("sha512.tfstate"), &cfg, Target::State, &vars).is_ok());
+    let e = decrypt_with("sha512.tfstate", &enc("\"\"")).unwrap_err();
+    assert!(format!("{e:#}").contains("no passphrase provided"), "{e:#}");
+    // A syntax error does not quote the text, which holds the passphrase.
+    let e =
+        parse("key_provider \"pbkdf2\" \"main\" { passphrase = \"hunter2-secret-pass").unwrap_err();
+    assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
 }
 
 #[test]
@@ -196,6 +213,12 @@ fn tf_encryption_merges_over_the_configuration_as_tofu_does() {
     let plain = decrypt(&read("sha512.tfstate"), &cfg, Target::State, &no_vars).unwrap();
     assert_eq!(json(&plain), json(&read("sha512.plain.json")));
     assert!(decrypt(&read("sha512.tfstate"), &block, Target::State, &no_vars).is_err());
+    // The block's `encrypted_metadata_alias` stays (OpenTofu merges only the body).
+    let block = parse(&enc(&format!("\"{P512}\""))).unwrap();
+    let env =
+        parse("key_provider \"pbkdf2\" \"main\" { encrypted_metadata_alias = \"other\" }").unwrap();
+    let cfg = merge(Some(block), Some(env)).unwrap();
+    assert!(decrypt(&read("sha512.tfstate"), &cfg, Target::State, &no_vars).is_ok());
     // TF_ENCRYPTION alone, in JSON, as OpenTofu also reads it.
     let env = format!(
         r#"{{"key_provider": {{"pbkdf2": {{"main": {{"passphrase": "{P512}"}}}}}},
@@ -386,9 +409,13 @@ fn cli_cases(db: Db) {
     ));
     assert!(p.addresses().contains("terraform_data.a"));
     let p = Project::new(VARIABLE, db);
+    // (TF_ENCRYPTION in JSON here.)
+    let json_by_var = r#"{"key_provider": {"pbkdf2": {"main": {"passphrase": "${var.pass}"}}},
+"method": {"aes_gcm": {"main": {"keys": "key_provider.pbkdf2.main"}}},
+"state": {"method": "method.aes_gcm.main"}}"#;
     ok(p.run(
         &IMPORT,
-        &[("TF_ENCRYPTION", &by_var), ("TF_VAR_pass", P512)],
+        &[("TF_ENCRYPTION", json_by_var), ("TF_VAR_pass", P512)],
     ));
     assert!(p.addresses().contains("terraform_data.a"));
     // A local is refused, naming the argument and the workaround.

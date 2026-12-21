@@ -77,7 +77,10 @@ pub fn parse(text: &str) -> Result<EncryptionConfig> {
             let json: serde_json::Value = serde_json::from_str(text).context("invalid JSON")?;
             json_body("", &json)?
         }
-        false => crate::hcl::parser::parse_body(text)?,
+        // The parser's error quotes the line, which may hold a passphrase.
+        false => crate::hcl::parser::parse_body(text).map_err(|_| {
+            anyhow!("invalid HCL (the text is not shown: it may hold a passphrase)")
+        })?,
     };
     parse_body(&body)
 }
@@ -108,9 +111,18 @@ fn json_body(parent: &str, json: &serde_json::Value) -> Result<hcl::Body> {
                     body = body.add_block(block);
                 }
             }
+            // A string holding an interpolation is a template, as in OpenTofu's JSON (and
+            // `json_parser.rs`): `"${var.pass}"` is `var.pass`.
             None => {
-                let v: hcl::Value = serde_json::from_value(value.clone())?;
-                body = body.add_attribute((key.as_str(), hcl::Expression::from(v)));
+                let expr = match value {
+                    serde_json::Value::String(s) if s.contains("${") || s.contains("%{") => {
+                        hcl::Expression::TemplateExpr(Box::new(hcl::expr::TemplateExpr::Heredoc(
+                            hcl::expr::Heredoc::new(hcl::Identifier::unchecked("EOT"), s.clone()),
+                        )))
+                    }
+                    v => hcl::Expression::from(serde_json::from_value::<hcl::Value>(v.clone())?),
+                };
+                body = body.add_attribute((key.as_str(), expr));
             }
         }
     }
@@ -257,12 +269,16 @@ pub fn merge(
         (Some(b), Some(o)) => (b, o),
     };
     fn blocks(into: &mut Vec<EncryptionBlock>, from: Vec<EncryptionBlock>) {
-        for o in from {
+        for mut o in from {
             match into
                 .iter_mut()
                 .find(|b| b.kind == o.kind && b.name == o.name)
             {
-                Some(b) => b.config.extend(o.config),
+                Some(b) => {
+                    // OpenTofu merges only the body; the alias is a field it keeps from the base.
+                    o.config.remove("encrypted_metadata_alias");
+                    b.config.extend(o.config)
+                }
                 None => into.push(o),
             }
         }
@@ -491,17 +507,19 @@ fn pbkdf2(
 /// `passphrase`: a literal, or a root variable (`var.NAME`). OpenTofu evaluates any static
 /// expression here; oxid does not, and says how to pass the passphrase instead.
 fn passphrase(expr: Option<&Expression>, vars: VarLookup) -> Result<String> {
-    match expr {
-        None => bail!("no passphrase provided"),
-        Some(Expression::Literal(Value::String(s))) => Ok(s.clone()),
+    let pass = match expr {
+        None => None,
+        Some(Expression::Literal(Value::String(s))) => Some(s.clone()),
         Some(Expression::Reference(p)) if p.len() == 2 && p[0] == "var" => {
-            vars(&p[1])?.with_context(|| format!("`passphrase`: var.{} has no value", p[1]))
+            Some(vars(&p[1])?.with_context(|| format!("`passphrase`: var.{} has no value", p[1]))?)
         }
         Some(_) => bail!(
             "`passphrase`: oxid evaluates only a literal or a root variable (var.NAME) here. \
              Pass it as a variable (-var, TF_VAR_name), or set the key provider in {ENV}"
         ),
-    }
+    };
+    pass.filter(|p| !p.is_empty())
+        .context("no passphrase provided")
 }
 
 fn b64(s: &str) -> Result<Vec<u8>> {
