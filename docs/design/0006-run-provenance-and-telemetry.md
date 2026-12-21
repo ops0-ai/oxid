@@ -683,8 +683,8 @@ is left unchanged: OpenTofu's own authenticated OTEL export needs those headers.
   a new root starts. `BAGGAGE` is not read; OpenTofu does not read it either.
 - **Not for every command.** OTEL is never initialized for `oxid watch`: its events relay
   Terraform's own output (`main.rs:4726-5000`).
-- **Stability.** Span names and attributes are documented as experimental, as both upstream
-  tools document theirs.
+- **Stability.** Span names and attributes were documented as experimental in the 0.9.0 release
+  candidates, as both upstream tools document theirs. From 0.9.0 they are stable: only added to.
 
 ### 7.2 Spans
 

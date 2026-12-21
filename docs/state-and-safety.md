@@ -83,7 +83,7 @@ ORDER BY h.captured_at DESC;
 
 ### Retention and tamper evidence
 
-The run provenance columns and the user-agent tag described here are new in 0.9.0-rc.1.
+The run provenance columns and the user-agent tag described here are new in 0.9.0.
 
 Runs are kept forever. To keep less, delete old rows yourself; their history rows keep their
 `run_id` and lose the actor it led to:

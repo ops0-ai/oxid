@@ -1,7 +1,7 @@
 # Using oxid from an agent
 
 The commands, output and exit codes an AI agent or CI job can rely on. Everything here works in
-oxid 0.8.0 unless it says 0.9.0-rc.1.
+oxid 0.8.0 unless it says 0.9.0.
 
 ```bash
 export OXID_AGENT_ID=my-agent            # on every lock and run row (0.8)
@@ -9,7 +9,7 @@ oxid plan --detailed-exitcode            # 0 no changes, 1 error, 2 changes
 oxid plan --json                         # Terraform's JSON plan format
 oxid apply -json -auto-approve           # streaming JSON lines, as tofu apply -json
 oxid apply --auto-approve -input=false -lock-timeout=5m
-oxid apply --auto-approve --reason "rotate the api token"   # 0.9.0-rc.1: stored in runs.reason
+oxid apply --auto-approve --reason "rotate the api token"   # 0.9.0: stored in runs.reason
 oxid output --json
 oxid validate -json                      # in the format of tofu validate -json
 oxid query --format json "SELECT address, resource_type FROM resources"
@@ -51,9 +51,9 @@ oxid drift                               # exit 2 when real infrastructure drift
   `oxid apply tfplan` applies exactly that plan, or refuses if the state, configuration, variable
   values, lock file, workspace or oxid version changed since.
 
-## Who ran it (0.9.0-rc.1)
+## Who ran it (0.9.0)
 
-From 0.9.0-rc.1, every run row also records who or what started it: `initiator_kind` (`agent`,
+From 0.9.0, every run row also records who or what started it: `initiator_kind` (`agent`,
 `ci`, `human` or `unknown`), the agent (from `OXID_AGENT_ID` or `AI_AGENT`, or detected from the
 variables Claude Code, Gemini CLI, Cursor and Codex set), the CI system and run URL, the OS user and
 host, the reason, and the saved plan it applied. See

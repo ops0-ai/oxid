@@ -2,7 +2,7 @@
 
 This project uses oxid to plan and apply Terraform and OpenTofu configurations. State is
 in `.oxid/oxid.db` (SQLite) or PostgreSQL (`OXID_DATABASE_URL`). A human approves every
-change. Steps marked [0.9] need oxid 0.9.0-rc.1 or later (`oxid version`); on 0.8 leave
+change. Steps marked [0.9] need oxid 0.9.0 or later (`oxid version`); on 0.8 leave
 out `--reason`.
 
 ## Every command

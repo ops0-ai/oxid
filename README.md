@@ -52,9 +52,9 @@ On an existing project, `oxid init` imports your Terraform state; then `oxid pla
 
 ## Status
 
-Pre-1.0. The stable release is 0.8.0. The 0.9.0 release candidate adds run provenance (the agent,
-person or CI job, the reason, the machine) and a tag for finding a run's calls in CloudTrail and
-GCP audit logs. Agent names are attribution, not authentication.
+Pre-1.0. The stable release is 0.9.0. Every run records who started it (the agent, person or CI
+job, the reason, the machine), tags its calls so you can find them in CloudTrail and GCP audit logs,
+and can export traces and run audit events over OpenTelemetry. Agent names are attribution, not authentication.
 
 Not supported yet: provisioners and ephemeral values, among others. Run `oxid plan` on your
 configuration first; see [compatibility](docs/compatibility.md). macOS and Linux.

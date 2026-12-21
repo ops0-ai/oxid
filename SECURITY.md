@@ -27,8 +27,8 @@ advisory unless you ask us not to.
 
 | Version | Supported |
 |---|---|
-| 0.9 release candidates | Yes, fixes land in the next release candidate |
-| 0.8.x (current stable) | Yes |
+| 0.9.x (current stable) | Yes |
+| 0.8.x | Yes, until 0.10.0 |
 | 0.7.x and older | No, please upgrade |
 
 ## Scope

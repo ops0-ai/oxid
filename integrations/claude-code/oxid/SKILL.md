@@ -3,7 +3,7 @@ name: oxid
 description: Run oxid (infrastructure as code for Terraform and OpenTofu configurations) safely as an agent. Use whenever you validate, plan, apply, destroy, import or change state with the oxid CLI, or answer questions about oxid state, runs, locks or history.
 when_to_use: The user asks to plan or apply infrastructure with oxid, a .tf project has a .oxid/ directory, or a question is about who changed a resource, what is locked, or why a run failed.
 license: Apache-2.0
-compatibility: oxid 0.8.0 or later. --reason, OXID_REASON and the provenance columns of runs need 0.9.0-rc.1 or later.
+compatibility: oxid 0.8.0 or later. --reason, OXID_REASON and the provenance columns of runs need 0.9.0 or later.
 ---
 
 # oxid for agents
@@ -15,7 +15,7 @@ if a rule blocks the task, stop and say which rule and why.
 
 ## 0. Before the first command
 
-- Run `oxid version`. Note the version. Steps marked **[0.9]** need 0.9.0-rc.1 or later;
+- Run `oxid version`. Note the version. Steps marked **[0.9]** need 0.9.0 or later;
   on 0.8.x leave out `--reason` (0.8 refuses an unknown flag with exit 1).
 - Pick an agent id once per session, such as `claude-code`, and put
   `OXID_AGENT_ID=<id>` in front of **every** oxid command. Shell variables do not

@@ -35,7 +35,7 @@ approval, locks the resources that change, then walks the graph.
 | State | `src/state/backend.rs` (`StateBackend`), `src/state/sqlite.rs`, `src/state/postgres.rs`, `src/state/migration.rs` | The storage trait and its two backends. Schema changes are additive, versioned migrations. |
 | Query | `src/state/query.rs`, `query_with_columns` in `sqlite.rs` and `postgres.rs` | `oxid query`: read-only SQL over redacted data. |
 | Output | `src/output/formatter.rs`, `src/output/json_ui.rs` | The human plan output and the `-json` machine-readable UI. |
-| Provenance | `src/provenance.rs`, `src/telemetry.rs` | Who or what started a run (design 0006) and the experimental OpenTelemetry export. |
+| Provenance | `src/provenance.rs`, `src/telemetry.rs` | Who or what started a run (design 0006) and the OpenTelemetry export. |
 
 ## Where to start
 

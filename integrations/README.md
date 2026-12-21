@@ -1,7 +1,7 @@
 # Integrations
 
 Ways to run oxid from coding agents and CI with a human in charge of every change.
-Steps marked 0.9 need oxid 0.9.0-rc.1 or later; the rest work with 0.8.0.
+Steps marked 0.9 need oxid 0.9.0 or later; the rest work with 0.8.0.
 
 ## Claude Code skill: `claude-code/oxid/`
 

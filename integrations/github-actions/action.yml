@@ -7,7 +7,7 @@ author: ops0-ai
 inputs:
   version:
     description: >-
-      oxid release to install, such as 0.8.0 or 0.9.0-rc.1. Required: pin it,
+      oxid release to install, such as 0.9.0 or 0.9.0-rc.2. Required: pin it,
       there is no "latest".
     required: true
   sha256:
@@ -42,7 +42,7 @@ inputs:
   reason:
     description: >-
       Why this run is made, recorded as OXID_REASON in runs.reason. Needs oxid
-      0.9.0-rc.1 or later; older releases ignore it.
+      0.9.0 or later; older releases ignore it.
     required: false
     default: ""
 
@@ -76,7 +76,7 @@ runs:
         set -euo pipefail
         version="v${OXID_INSTALL_VERSION#v}"
         if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
-          echo "::error::version must look like 0.8.0 or 0.9.0-rc.1"
+          echo "::error::version must look like 0.9.0 or 0.9.0-rc.2"
           exit 1
         fi
         case "$RUNNER_OS_NAME" in

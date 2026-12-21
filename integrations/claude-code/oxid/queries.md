@@ -2,7 +2,7 @@
 
 Run each as `OXID_AGENT_ID=<id> oxid query -no-color -f json "<SQL>"`. Only `SELECT` and
 `WITH` are accepted. `oxid query --schema` lists the tables and columns of the version
-you run. Columns marked **[0.9]** exist from 0.9.0-rc.1.
+you run. Columns marked **[0.9]** exist from 0.9.0.
 
 Who and what are recorded here is attribution, not authentication: anyone who can start
 oxid can set `OXID_AGENT_ID`, `--reason` and the other provenance inputs.

@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.9.0 (2026-12-21)
+
+Run provenance and OpenTelemetry export, from 0.9.0-rc.1 and rc.2 (below; read "Upgrading from 0.8.0" there first: the state schema moves to version 10).
+
+### Changed
+
+- **OpenTelemetry export is stable**: span names, attributes and log keys are only added to from now on, never renamed or removed.
+
+### Fixed
+
+- **A closed stdout no longer stops a run** (`oxid apply -auto-approve | head`): it used to exit mid-apply, leaving the run marked `running` and its locks held until the next command reclaimed them. Once a command starts taking state locks, output to a closed stdout is dropped and the run finishes. Before that, the command still exits quietly (status 141).
+- **A refused destroy is recorded** as a `refused` run (`lock_held`, `plan_stale`, `state_busy`), as a refused apply already was.
+- **An apply refused because a resource it reads is being changed by another run is recorded as `refused`** (`lock_held`), not `failed`: nothing was changed. One that stops for this partway through is still `failed`.
+
 ## v0.9.0-rc.2 (2026-12-21, pre-release)
 
 ### Fixed

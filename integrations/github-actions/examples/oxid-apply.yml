@@ -41,7 +41,7 @@ jobs:
         with:
           version: ${{ env.OXID_VERSION }}
           working-directory: infra
-          reason: "plan for ${{ github.sha }}" # recorded from oxid 0.9.0-rc.1
+          reason: "plan for ${{ github.sha }}" # recorded from oxid 0.9.0
         env:
           OXID_DATABASE_URL: ${{ secrets.OXID_PLAN_DATABASE_URL }}
       # The saved plan holds secrets, so it is not uploaded. The apply job plans
@@ -70,7 +70,7 @@ jobs:
         with:
           version: ${{ env.OXID_VERSION }}
           working-directory: infra
-          reason: "apply ${{ github.sha }}, approved in run ${{ github.run_id }}" # recorded from oxid 0.9.0-rc.1
+          reason: "apply ${{ github.sha }}, approved in run ${{ github.run_id }}" # recorded from oxid 0.9.0
         env:
           OXID_DATABASE_URL: ${{ secrets.OXID_DATABASE_URL }}
       - name: Apply the reviewed plan

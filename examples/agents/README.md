@@ -52,11 +52,11 @@ does not test PostgreSQL.
 
 ## Prerequisites
 
-- oxid **0.9.0-rc.1 or later**. Run provenance (`reason`, `agent`, `hostname` in `runs`) is new in
+- oxid **0.9.0 or later**. Run provenance (`reason`, `agent`, `hostname` in `runs`) is new in
   0.9.
 
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | OXID_VERSION=v0.9.0-rc.1 bash
+  curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
   ```
 
 - `bash`, `awk` and network access to registry.terraform.io. The first run downloads the two
@@ -108,9 +108,8 @@ change.
 
 ## Expected output
 
-This is from a real run of `demo.sh` with oxid built from main (0.9.0-rc.2, unreleased) on macOS
-(arm64), run with `USER=demo`. The v0.9.0-rc.1 release also prints the saved plan's
-`Plan: 1 to add` line before the stale-plan refusal. The machine's host name and host id are replaced here with `<host>` and
+This is from a real run of `demo.sh` with oxid 0.9.0-rc.2 on macOS (arm64), run with
+`USER=demo`. The machine's host name and host id are replaced here with `<host>` and
 `<host-id>`. The ids, timestamps, user, host name and pid will differ on your machine.
 
 ```text
