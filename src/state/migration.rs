@@ -192,9 +192,27 @@ pub fn ensure_not_newer(found: i64) -> Result<()> {
 }
 
 /// Apply pending SQLite migrations in one IMMEDIATE transaction (serializes
-/// concurrent processes migrating the same file) and return their versions; `dry_run` rolls
-/// the transaction back before any is applied.
+/// concurrent processes migrating the same file) and return their versions; `dry_run` only
+/// reads them, in a read transaction (a read-only file will do).
 pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> {
+    if dry_run {
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |r| r.get(0),
+        )?;
+        let current: i64 = match exists {
+            true => tx.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )?,
+            false => 0,
+        };
+        ensure_not_newer(current)?;
+        return Ok(pending_versions(SQLITE_MIGRATIONS, current));
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -209,9 +227,6 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
     )?;
     ensure_not_newer(current)?;
     let pending = pending_versions(SQLITE_MIGRATIONS, current);
-    if dry_run {
-        return Ok(pending); // the transaction rolls back when dropped
-    }
 
     for (version, stmts) in SQLITE_MIGRATIONS.iter().filter(|(v, _)| *v > current) {
         for sql in *stmts {

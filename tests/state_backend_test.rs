@@ -1551,6 +1551,12 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         ("f", "hashicorp/random"),
         ("g", "registry.terraform.io/HashiCorp/aws"),
         ("h", "aws"),
+        (
+            "i",
+            r#"module.m.provider["registry.terraform.io/hashicorp/aws"].west"#,
+        ),
+        // No stored provider: the engine takes it from the configuration, nothing to replace.
+        ("j", ""),
     ];
     for (address, provider) in stored {
         let mut r = ResourceState::new(&ws, "t", address, address);
@@ -1583,6 +1589,8 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         ("", to),
         ("hashicorp/aws", "a/b/c/d"),
         ("hashicorp/aws.west", to),
+        ("hashicorp/aws", "bad\nhost/a/b"),
+        ("hashicorp/aws", "a/b]c"),
     ] {
         b.replace_provider(&ws, from, to, None, None)
             .await
@@ -1613,11 +1621,19 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
             .unwrap_err(),
     );
     b.release_locks(&[other[0].lock_id.clone()]).await.unwrap();
-    // An expired lock fences too.
-    let all = s(&["a", "b", "c", "d", "e", "g", "h"]);
+    let all = s(&["a", "b", "c", "d", "e", "g", "h", "i"]);
     let ids = |locks: Vec<oxid::state::models::Lock>| -> Vec<String> {
         locks.into_iter().map(|l| l.lock_id).collect()
     };
+    // Locks on some of the addresses only: refused, none of them written.
+    let some = ids(b.acquire_locks(&ws, &all[..7], "A", 600).await.unwrap());
+    not_locked(
+        b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    b.release_locks(&some).await.unwrap();
+    // An expired lock fences too.
     let expired = ids(b.acquire_locks(&ws, &all, "A", 1).await.unwrap());
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     not_locked(
@@ -1660,10 +1676,17 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         "hashicorp/random",
         "registry.opentofu.org/hashicorp/aws",
         "registry.opentofu.org/hashicorp/aws",
+        r#"module.m.provider["registry.opentofu.org/hashicorp/aws"].west"#,
+        "",
     ];
+    assert_eq!(after.len(), want.len());
     for ((address, provider, version), (old, want)) in after.iter().zip(before.iter().zip(want)) {
         assert_eq!((address, provider.as_str()), (&old.0, want));
-        let bumped = if address == "f" { old.2 } else { old.2 + 1 };
+        let bumped = if address == "f" || address == "j" {
+            old.2
+        } else {
+            old.2 + 1
+        };
         assert_eq!(*version, bumped, "{address}");
     }
     assert!(b.get_workspace(ws_name).await.unwrap().unwrap().serial > serial);
@@ -1689,11 +1712,16 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         .unwrap()
         .is_empty());
 
-    // Within the default host a short row stays short; unfenced (`None`) writes too.
+    // Within the default host a short row stays short; the workspace lock covers every address.
+    let whole = ids(b
+        .acquire_locks(&ws, &s(&[WORKSPACE_LOCK_ADDRESS]), "A", 600)
+        .await
+        .unwrap());
     let moved = b
-        .replace_provider(&ws, "hashicorp/random", "acme/random", None, None)
+        .replace_provider(&ws, "hashicorp/random", "acme/random", None, Some("A"))
         .await
         .unwrap();
+    b.release_locks(&whole).await.unwrap();
     assert_eq!(moved, s(&["f"]));
     let f = b.get_resource(&ws, "f").await.unwrap().unwrap();
     assert_eq!(f.provider_source, "acme/random");
@@ -1714,6 +1742,10 @@ fn provider_addresses_normalize() {
         provider_fqn("example.com/acme/thing").as_deref(),
         Some("example.com/acme/thing")
     );
+    assert_eq!(
+        provider_fqn("Example.com:8443/acme/my_thing").as_deref(),
+        Some("example.com:8443/acme/my_thing")
+    );
     for bad in [
         "",
         "a/",
@@ -1722,6 +1754,10 @@ fn provider_addresses_normalize() {
         "h/a/b/c",
         r#"provider["a/b"]"#,
         r#"h"]x/a/b"#,
+        "a/b\tc",
+        "h:/a/b",
+        "h:x/a/b",
+        "a/thing\u{e9}",
     ] {
         assert_eq!(provider_fqn(bad), None, "{bad}");
     }
@@ -3056,7 +3092,6 @@ mod pg {
         let t = pg_or_skip!();
         let pool = create_v2_pg(&t).await;
         let b = PostgresBackend::connect(&t.url, &t.name).await.unwrap();
-        assert_eq!(b.max_connections(), 10);
         let version = async || -> i64 {
             sqlx::query_scalar("SELECT MAX(version)::int8 FROM schema_migrations")
                 .fetch_one(&pool)

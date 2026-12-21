@@ -87,20 +87,29 @@ pub fn provider_instance(stored: &str) -> String {
 pub const DEFAULT_PROVIDER_HOST: &str = "registry.terraform.io";
 
 /// A provider source (`aws`, `hashicorp/aws` or `<host>/hashicorp/aws`, no alias) as
-/// `host/namespace/type`, lowercase, short forms on [`DEFAULT_PROVIDER_HOST`]; `None` when it
-/// is not one.
+/// `host/namespace/type`, lowercase, short forms on [`DEFAULT_PROVIDER_HOST`] (a bare type in
+/// the `hashicorp` namespace); `None` when it is not one. Namespace and type are letters,
+/// digits, `-` and `_`; a host is a hostname, with an optional port.
 pub fn provider_fqn(source: &str) -> Option<String> {
+    let name = |s: &&str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let host = |h: &&str| {
+        let (name, port) = h.split_once(':').unwrap_or((h, "0"));
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+    };
     let parts: Vec<&str> = source.split('/').collect();
-    let ok = |s: &&str| !s.is_empty() && !s.contains(['.', '[', '"', ' ']);
     let fqn = match parts.as_slice() {
-        [t] if ok(t) => format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{t}"),
-        [ns, t] if ok(ns) && ok(t) => format!("{DEFAULT_PROVIDER_HOST}/{ns}/{t}"),
-        // A host has dots, never what would break `provider["…"]`.
-        [host, ns, t]
-            if !host.is_empty() && !host.contains(['[', ']', '"', ' ']) && ok(ns) && ok(t) =>
-        {
-            source.to_string()
-        }
+        [t] if name(t) => format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{t}"),
+        [ns, t] if name(ns) && name(t) => format!("{DEFAULT_PROVIDER_HOST}/{ns}/{t}"),
+        [h, ns, t] if host(h) && name(ns) && name(t) => source.to_string(),
         _ => return None,
     };
     Some(fqn.to_ascii_lowercase())
@@ -116,6 +125,14 @@ pub fn provider_pair(from: &str, to: &str) -> anyhow::Result<(String, String)> {
     Ok((fqn(from)?, fqn(to)?))
 }
 
+/// Why `replace_provider` wrote nothing: a row changed or went away while it ran.
+pub fn replace_provider_raced(address: &str) -> String {
+    format!(
+        "{address} changed while its provider was being replaced; nothing was written, run it \
+         again"
+    )
+}
+
 /// The history attributes of a `replace-provider` row.
 pub fn replace_provider_history(old: &str, new: &str) -> String {
     serde_json::json!({"from": old, "to": new}).to_string()
@@ -126,7 +143,8 @@ pub fn replace_provider_history(old: &str, new: &str) -> String {
 /// module's `module.x.provider["…"][.alias]`) rewritten to `to` (a [`provider_fqn`]) when its
 /// provider is `from` (also one), with its alias and its form kept; a short form whose new
 /// host is not the default one is written as `<host>/<ns>/<type>[.alias]`. `None` when it uses
-/// another provider, or already is `to`.
+/// another provider, when `from` is `to`, or when it is empty (the engine then takes the
+/// provider from the configuration: nothing stored to replace).
 pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
     let p = stored.trim();
     let (prefix, inner) = match p.find("provider[\"") {
@@ -149,7 +167,7 @@ pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
         (false, 0 | 1, Some(short)) => format!("{short}{alias}"),
         _ => format!("{to}{alias}"),
     };
-    (new != p).then_some(new)
+    Some(new)
 }
 
 /// The address of a Terraform state instance as the configuration expands it: `type.name`,
@@ -707,8 +725,8 @@ fn tfstate_provider(stored: &str) -> Option<String> {
     }
     let (source, alias) = crate::provider::manager::split_instance(&instance);
     let source = match source.matches('/').count() {
-        0 => format!("registry.terraform.io/hashicorp/{source}"),
-        1 => format!("registry.terraform.io/{source}"),
+        0 => format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{source}"),
+        1 => format!("{DEFAULT_PROVIDER_HOST}/{source}"),
         _ => source.to_string(),
     };
     Some(match alias {

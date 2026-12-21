@@ -771,11 +771,14 @@ impl StateBackend for SqliteBackend {
             return Ok(vec![]);
         }
         for (address, old, new) in &changes {
-            tx.execute(
+            let n = tx.execute(
                 "UPDATE resources SET provider_source = ?1, version = version + 1, updated_at = ?2
-                 WHERE workspace_id = ?3 AND address = ?4",
-                params![new, SqliteBackend::now(), workspace_id, address],
+                 WHERE workspace_id = ?3 AND address = ?4 AND provider_source = ?5",
+                params![new, SqliteBackend::now(), workspace_id, address, old],
             )?;
+            if n != 1 {
+                anyhow::bail!("{}", replace_provider_raced(address));
+            }
             let history = replace_provider_history(old, new);
             insert_history(
                 &tx,

@@ -1043,6 +1043,28 @@ impl StateBackend for PostgresBackend {
                 .await;
         }
 
+        if dry_run {
+            // Reads only: a role without CREATE can dry-run too.
+            let exists: bool =
+                sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
+                    .fetch_one(&self.pool)
+                    .await?;
+            let current: i64 = match exists {
+                true => {
+                    sqlx::query_scalar(
+                        "SELECT COALESCE(MAX(version), 0)::BIGINT FROM schema_migrations",
+                    )
+                    .fetch_one(&self.pool)
+                    .await?
+                }
+                false => 0,
+            };
+            migration::ensure_not_newer(current)?;
+            return Ok(migration::pending_versions(
+                postgres_schema::PG_MIGRATIONS,
+                current,
+            ));
+        }
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent migrators (key is arbitrary but fixed).
         sqlx::query("SELECT pg_advisory_xact_lock(7364913829101)")
@@ -1062,10 +1084,6 @@ impl StateBackend for PostgresBackend {
                 .await?;
         migration::ensure_not_newer(current)?;
         let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, current);
-        if dry_run {
-            return Ok(pending); // the transaction rolls back when dropped
-        }
-
         for (version, stmts) in postgres_schema::PG_MIGRATIONS
             .iter()
             .filter(|(v, _)| *v > current)
@@ -1690,19 +1708,20 @@ impl StateBackend for PostgresBackend {
     ) -> Result<Vec<String>> {
         let (from, to) = provider_pair(from, to)?;
         let mut tx = self.pool.begin().await?;
-        // No row locks: the fence keeps every fenced writer off the rows that change, and
-        // locking the whole workspace could deadlock with a run's batch.
+        // No row locks: the fence keeps every fenced writer off the rows that change, locking
+        // the whole workspace could deadlock with a run's batch, and each update checks the
+        // value read (an unfenced write in between fails the whole replacement).
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT address, provider_source FROM resources WHERE workspace_id = $1
-             ORDER BY address",
+            "SELECT address, provider_source FROM resources WHERE workspace_id = $1",
         )
         .bind(workspace_id)
         .fetch_all(&mut *tx)
         .await?;
-        let changes: Vec<(String, String, String)> = rows
+        let mut changes: Vec<(String, String, String)> = rows
             .into_iter()
             .filter_map(|(a, old)| replaced_provider(&old, &from, &to).map(|new| (a, old, new)))
             .collect();
+        changes.sort(); // by address, bytewise as SQLite, whatever the database's collation
         check_fence(
             &mut tx,
             fence,
@@ -1713,16 +1732,21 @@ impl StateBackend for PostgresBackend {
             return Ok(vec![]);
         }
         for (address, old, new) in &changes {
-            sqlx::query(
+            let n = sqlx::query(
                 "UPDATE resources SET provider_source = $1, version = version + 1, updated_at = $2
-                 WHERE workspace_id = $3 AND address = $4",
+                 WHERE workspace_id = $3 AND address = $4 AND provider_source = $5",
             )
             .bind(new)
             .bind(Self::now_dt())
             .bind(workspace_id)
             .bind(address)
+            .bind(old)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if n != 1 {
+                anyhow::bail!("{}", replace_provider_raced(address));
+            }
             let history = replace_provider_history(old, new);
             insert_history(
                 &mut tx,
