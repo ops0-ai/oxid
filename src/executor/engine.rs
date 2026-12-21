@@ -183,6 +183,83 @@ pub struct PlannedChange {
     /// shows under the change's header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_reason: Option<String>,
+    /// An `import` block adopts the object at this address (no state row yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importing: Option<Importing>,
+    /// A refresh-only plan's refreshed object (action `NoOp`): apply writes it to state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refreshed: bool,
+    /// With `refreshed`: the provider says the object is gone; apply removes its row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refreshed_gone: bool,
+    /// The paths that held an ephemeral value (write-only paths once the sink check passed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ephemeral_paths: Vec<String>,
+}
+
+/// What an `import` block imports: the provider's id of the object.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Importing {
+    pub id: String,
+}
+
+/// How a plan is made: the positional arguments `plan` took, and the modes 0.10 adds.
+#[derive(Debug, Clone, Default)]
+pub struct PlanOptions {
+    /// Read each object from its provider before planning (`-refresh`, default true).
+    pub refresh: bool,
+    /// `-refresh-only`: refresh, plan no infrastructure change.
+    pub refresh_only: bool,
+    /// `-destroy`.
+    pub destroy: bool,
+    /// `-target`: these and what they depend on (a destroy: what depends on them).
+    pub targets: Vec<String>,
+    /// `-exclude`: everything but these and what depends on them.
+    pub excludes: Vec<String>,
+    /// `-replace`: replace these instances even if nothing else would.
+    pub replace: Vec<String>,
+}
+
+impl PlanOptions {
+    /// Refuse the modes not built yet, in the words used before they were flags.
+    fn refuse_unbuilt(&self) -> Result<()> {
+        let unbuilt = [
+            ("-refresh-only", self.refresh_only),
+            ("-exclude", !self.excludes.is_empty()),
+            ("-replace", !self.replace.is_empty()),
+        ];
+        match unbuilt.iter().find(|(_, given)| *given) {
+            Some((flag, _)) => anyhow::bail!("flag provided but not defined: {flag}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A `check` block's result: after plan and after apply.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CheckResult {
+    /// `check.name`, with its module path (`module.a.check.name`).
+    pub address: String,
+    pub status: CheckStatus,
+    /// The failed assertions' error messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+/// A warning collected while planning, printed once after the plan (OpenTofu's summary and
+/// detail), such as a deprecated variable or output.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Warning {
+    pub summary: String,
+    pub detail: String,
 }
 
 /// A planned output change.
@@ -206,7 +283,7 @@ pub struct PlannedOutput {
 }
 
 /// Summary of a plan operation.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PlanSummary {
     pub changes: Vec<PlannedChange>,
     pub outputs: Vec<PlannedOutput>,
@@ -238,6 +315,25 @@ pub struct PlanSummary {
     /// (design 0005): apply expands from them, also when `-target` left them out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expansion_values: Vec<PlannedChange>,
+    /// Changes that import an object (`importing`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub imports: usize,
+    /// Reads of `check` blocks' scoped data sources, deferred to apply.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub check_reads: usize,
+    /// Made with `-refresh-only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_only: bool,
+    /// The `check` blocks' results at plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckResult>,
+    /// Deprecation warnings, deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deprecations: Vec<Warning>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl PlanSummary {
@@ -249,9 +345,12 @@ impl PlanSummary {
             .count()
     }
 
-    /// Whether applying this plan changes anything (resources or addresses in state).
+    /// Whether applying this plan changes anything (resources or addresses in state, imports,
+    /// check reads, refreshed objects).
     pub fn has_changes(&self) -> bool {
         self.creates + self.updates + self.deletes + self.replaces + self.forgets + self.moves() > 0
+            || self.imports + self.check_reads > 0
+            || self.changes.iter().any(|c| c.refreshed)
     }
 }
 
@@ -436,7 +535,7 @@ impl ResourceEngine {
         out
     }
 
-    /// Plan all resources in the workspace.
+    /// Plan all resources in the workspace, as `opts` says.
     /// When `refresh` is true, reads each resource from the cloud provider (detects drift, slower).
     /// When `refresh` is false, uses cached state from the database (fast).
     /// When `targets` is non-empty, only plan those resources and their transitive dependencies.
@@ -450,8 +549,8 @@ impl ResourceEngine {
         level = "info",
         skip_all,
         fields(
-            oxid.plan.mode = if destroy { "destroy" } else { "normal" },
-            oxid.plan.refresh = refresh,
+            oxid.plan.mode = if opts.destroy { "destroy" } else { "normal" },
+            oxid.plan.refresh = opts.refresh,
         )
     )]
     pub async fn plan(
@@ -459,10 +558,10 @@ impl ResourceEngine {
         workspace: &WorkspaceConfig,
         backend: &dyn StateBackend,
         workspace_id: &str,
-        refresh: bool,
-        targets: &[String],
-        destroy: bool,
+        opts: &PlanOptions,
     ) -> Result<PlanSummary> {
+        opts.refuse_unbuilt()?;
+        let (refresh, targets, destroy) = (opts.refresh, opts.targets.as_slice(), opts.destroy);
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
 
@@ -1074,6 +1173,11 @@ impl ResourceEngine {
                 .map(|r| lock(r).clone())
                 .unwrap_or_default(),
             expansion_values,
+            imports: 0,
+            check_reads: 0,
+            refresh_only: opts.refresh_only,
+            checks: Vec::new(),
+            deprecations: Vec::new(),
         };
         // A resource planned again from the row a move brought it must expand as before,
         // or apply (which expands from that plan) would not expand what this plan holds.
@@ -1112,6 +1216,7 @@ impl ResourceEngine {
                 );
             }
         }
+        refuse_unsupported(&summary, &graph, workspace)?;
         Ok(summary)
     }
 
@@ -1765,6 +1870,7 @@ impl ResourceEngine {
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
             Arc::default(),
+            Arc::default(),
         );
 
         let run_writer = writer.clone();
@@ -1791,6 +1897,7 @@ impl ResourceEngine {
             Arc::clone(&first_nodes),
             Arc::clone(&approved),
             Arc::clone(&stored_states),
+            Arc::default(),
         );
         // Registered by each replacement for its old-object node.
         let deposed_objects: Arc<std::sync::Mutex<HashMap<String, Deposed>>> = Arc::default();
@@ -1801,6 +1908,7 @@ impl ResourceEngine {
             Arc::clone(&deposed_nodes),
             Arc::clone(&deposed_objects),
             Arc::clone(&destroyed_old),
+            Arc::default(),
         );
         let deposed_list = Arc::clone(&deposed_objects);
         let deposed_of = Arc::clone(&deposed_nodes);
@@ -2243,6 +2351,7 @@ impl ResourceEngine {
                                         prior,
                                         prior_private,
                                         &config_json,
+                                        None,
                                     )
                                     .await
                                     .with_context(|| {
@@ -2437,6 +2546,7 @@ impl ResourceEngine {
                                     private: prior_private.to_vec(),
                                     config: config_json.clone(),
                                     marks: marks.clone(),
+                                    prov: None,
                                 },
                             );
                         }
@@ -2515,7 +2625,7 @@ impl ResourceEngine {
                         // Outputs are evaluated after all resources
                         Ok(None)
                     }
-                    DagNode::Barrier { .. } => Ok(None),
+                    DagNode::Barrier { .. } | DagNode::Check { .. } => Ok(None),
                 }
             })
         });
@@ -2774,6 +2884,7 @@ impl ResourceEngine {
             stored_states,
             Arc::clone(&to_destroy),
             Arc::new(moves),
+            Arc::default(),
         ));
 
         // Progress is shown only for what is destroyed.
@@ -3244,6 +3355,8 @@ struct Deposed {
     private: Vec<u8>,
     config: serde_json::Value,
     marks: Vec<String>,
+    /// Its destroy-time provisioners.
+    prov: Option<DestroyProvisioners>,
 }
 
 /// How progress lines name an old object (Terraform: `<address> (deposed object <key>)`).
@@ -3360,6 +3473,8 @@ fn deposed_executor(
     of: Arc<HashMap<NodeIndex, String>>,
     deposed: Arc<std::sync::Mutex<HashMap<String, Deposed>>>,
     destroyed: Arc<std::sync::Mutex<HashSet<String>>>,
+    // Destroy-time provisioners by address (see `destroy_provisioners`)
+    _prov: Arc<HashMap<String, DestroyProvisioners>>,
 ) -> NodeExecutor {
     Box::new(move |idx, _| {
         let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
@@ -3379,6 +3494,7 @@ fn deposed_executor(
                 &d.old,
                 &d.private,
                 &d.config,
+                d.prov.as_ref(),
             )
             .await?;
             lock(&destroyed).insert(address.clone());
@@ -3534,10 +3650,13 @@ fn destroy_first_executor(
     of: Arc<HashMap<NodeIndex, String>>,
     approved: Arc<HashMap<String, PlannedChange>>,
     stored: Arc<HashMap<String, StoredInstance>>,
+    // Destroy-time provisioners by address (see `destroy_provisioners`)
+    prov: Arc<HashMap<String, DestroyProvisioners>>,
 ) -> NodeExecutor {
     Box::new(move |idx, node| {
         let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
         let (approved, stored) = (Arc::clone(&approved), Arc::clone(&stored));
+        let prov = Arc::clone(&prov);
         Box::pin(async move {
             let DagNode::Resource {
                 resource_type,
@@ -3568,6 +3687,7 @@ fn destroy_first_executor(
                 prior,
                 &c.prior_private,
                 &serde_json::Value::Null,
+                prov.get(&address),
             )
             .await
             .with_context(|| format!("{address}: destroying old object failed"))?;
@@ -4289,6 +4409,10 @@ fn orphan_change(
         forget_prior: false,
         save_skip_destroy: None,
         action_reason: None,
+        importing: None,
+        refreshed: false,
+        refreshed_gone: false,
+        ephemeral_paths: Vec::new(),
     }
 }
 
@@ -4700,7 +4824,7 @@ impl NodeScopes {
             DagNode::DataSource { config, index, .. } => {
                 ctx.with_node_instance(config, true, index.as_ref())
             }
-            DagNode::Output { .. } | DagNode::Barrier { .. } => ctx,
+            DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => ctx,
         }
     }
 }
@@ -5189,6 +5313,10 @@ impl NodePlanner {
                         .filter(|s| s.skip_destroy != lc.skip_destroy)
                         .map(|_| lc.skip_destroy),
                     action_reason: action_reason.map(String::from),
+                    importing: None,
+                    refreshed: false,
+                    refreshed_gone: false,
+                    ephemeral_paths: Vec::new(),
                 }))
             }
             DagNode::DataSource {
@@ -5227,6 +5355,10 @@ impl NodePlanner {
                     forget_prior: false,
                     save_skip_destroy: None,
                     action_reason: None,
+                    importing: None,
+                    refreshed: false,
+                    refreshed_gone: false,
+                    ephemeral_paths: Vec::new(),
                 };
 
                 // --refresh=false: skip data source cloud reads, use cached state
@@ -5369,7 +5501,7 @@ impl NodePlanner {
                     configured_marks,
                 )))
             }
-            DagNode::Output { .. } | DagNode::Barrier { .. } => Ok(None),
+            DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => Ok(None),
         }
     }
 }
@@ -7409,7 +7541,7 @@ fn collect_read_resources(
             }
         }
         // Orders only: passes no value on.
-        DagNode::Output { .. } | DagNode::Barrier { .. } => {}
+        DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => {}
     }
 }
 
@@ -7479,6 +7611,8 @@ fn destroy_executor(
     to_destroy: Arc<std::collections::HashSet<String>>,
     // Implied moves (address -> stored row address): the row a delete removes
     moves: Arc<HashMap<String, String>>,
+    // Destroy-time provisioners by address (see `destroy_provisioners`)
+    _prov: Arc<HashMap<String, DestroyProvisioners>>,
 ) -> NodeExecutor {
     Box::new(move |_idx: NodeIndex, node: DagNode| {
         let pm = Arc::clone(&pm);
@@ -7874,6 +8008,7 @@ fn add_orphans(
             provider_source: stored_provider_instance(row, provider_map),
             config,
             index: None,
+            unsupported: Vec::new(),
         });
         nodes.push((idx, id_of(&state), held_by(&state)));
     }
@@ -7935,8 +8070,10 @@ pub fn managed_addresses(
 pub fn destroy_addresses(
     workspace: &WorkspaceConfig,
     targets: &[String],
+    excludes: &[String],
     rows: &[crate::state::models::ResourceState],
 ) -> Result<Vec<String>> {
+    refuse_excludes(excludes)?;
     let graph = state_graph(workspace, rows, true)?.graph;
     let forget = forgotten_rows(workspace, &graph, rows)?;
     let mut out = destroy_addresses_in(&graph, targets, &managed_addresses(rows));
@@ -7949,8 +8086,10 @@ pub fn destroy_addresses(
 pub fn forgotten_addresses(
     workspace: &WorkspaceConfig,
     targets: &[String],
+    excludes: &[String],
     rows: &[crate::state::models::ResourceState],
 ) -> Result<Vec<String>> {
+    refuse_excludes(excludes)?;
     let graph = state_graph(workspace, rows, true)?.graph;
     let forget = forgotten_rows(workspace, &graph, rows)?;
     let selected = destroy_addresses_in(&graph, targets, &managed_addresses(rows));
@@ -7960,6 +8099,61 @@ pub fn forgotten_addresses(
         .collect();
     out.sort();
     Ok(out)
+}
+
+/// `-exclude` is not built yet: refused in the words used before it was a flag.
+fn refuse_excludes(excludes: &[String]) -> Result<()> {
+    let options = PlanOptions {
+        excludes: excludes.to_vec(),
+        ..Default::default()
+    };
+    options.refuse_unbuilt()
+}
+
+// ─── Unsupported constructs and destroy-time provisioners ──────────────────
+
+/// A deleted instance's `when = destroy` provisioners, with what their evaluation may read
+/// (`self` comes from the stored object): the instance key and its module.
+#[derive(Debug, Clone)]
+pub struct DestroyProvisioners {
+    pub provisioners: Vec<crate::config::types::ProvisionerConfig>,
+    /// `count.index` or `each.key`; `None` without one.
+    pub key: Option<ResourceIndex>,
+    /// The module instance path (`""` at the root).
+    pub module_path: String,
+    /// The module's directory (`path.module`).
+    pub module_dir: std::path::PathBuf,
+}
+
+/// The destroy-time provisioners of the instance at `address`, from its resource block in
+/// its module, or else the `removed` block naming it. None today: nothing parses provisioners.
+pub fn destroy_provisioners(
+    workspace: &WorkspaceConfig,
+    address: &str,
+) -> Option<DestroyProvisioners> {
+    let _ = (workspace, address);
+    None
+}
+
+/// Refuse a plan that would run what oxid cannot (an unsupported provisioner on a create,
+/// replace or delete), before it is returned or saved. Nothing is refused yet.
+pub fn refuse_unsupported(
+    plan: &PlanSummary,
+    graph: &resource_graph::ResourceGraph,
+    workspace: &WorkspaceConfig,
+) -> Result<()> {
+    let _ = (plan, graph, workspace);
+    Ok(())
+}
+
+/// As [`refuse_unsupported`], for the destroy command's selected addresses (it does not
+/// plan).
+pub fn refuse_unsupported_destroy(
+    workspace: &WorkspaceConfig,
+    to_destroy: &[String],
+) -> Result<()> {
+    let _ = (workspace, to_destroy);
+    Ok(())
 }
 
 /// [`destroy_addresses`] in the destroy graph `graph`.
@@ -8400,6 +8594,8 @@ async fn destroy_instance(
     prior: &serde_json::Value,
     prior_private: &[u8],
     config_json: &serde_json::Value,
+    // Its destroy-time provisioners, run before the delete (none yet)
+    _prov: Option<&DestroyProvisioners>,
 ) -> Result<()> {
     let destroy_plan = pm
         .plan_resource(

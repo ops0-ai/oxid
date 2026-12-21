@@ -3,6 +3,8 @@
 #[macro_use]
 mod stdout;
 
+pub mod agent;
+pub mod cli_json;
 pub mod config;
 pub mod cty;
 pub mod dag;
@@ -14,3 +16,4 @@ pub mod private_fs;
 pub mod provenance;
 pub mod provider;
 pub mod state;
+pub mod svchost;

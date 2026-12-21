@@ -276,7 +276,7 @@ pub async fn read(type_name: &str, config: &Value) -> Result<(Value, Vec<String>
             "Unable to find remote state: No stored state was found for the given workspace in the given backend."
         );
     };
-    crate::state::remote::check_importable_tfstate(&state)?;
+    let state = crate::state::remote::prepare_tfstate(state, None)?;
     let state: Value =
         serde_json::from_str(&state).context("the remote state is not valid JSON")?;
     let mut marks = Vec::new();
@@ -412,6 +412,7 @@ async fn fetch_state(
                 role_arn: None,
                 endpoint,
                 profile: text("profile")?,
+                non_literal: Vec::new(),
             };
             crate::state::remote::fetch_remote_state(&backend).await
         }

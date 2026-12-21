@@ -716,11 +716,13 @@ removed {
             [
                 RemovedBlock {
                     from: "module.old.aws_x.y".into(),
-                    destroy: Some(false)
+                    destroy: Some(false),
+                    provisioners: vec![],
                 },
                 RemovedBlock {
                     from: "aws_x.z".into(),
-                    destroy: None
+                    destroy: None,
+                    provisioners: vec![],
                 },
             ]
         );

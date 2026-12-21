@@ -33,7 +33,7 @@ pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String
             )
             .await
         }
-        BackendConfig::Local { path } => bail!(
+        BackendConfig::Local { path, .. } => bail!(
             "The local backend has no remote state; import its file: oxid import tfstate {}",
             path.as_deref().unwrap_or("terraform.tfstate")
         ),
@@ -47,6 +47,18 @@ pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String
             );
         }
     }
+}
+
+/// Terraform state JSON made ready to import or read: today only checked
+/// ([`check_importable_tfstate`]). `config_path`: the configuration whose `encryption` block
+/// applies (`init`, `sync`, `import tfstate`); `None` for `terraform_remote_state`.
+pub fn prepare_tfstate(
+    state_json: String,
+    config_path: Option<&std::path::Path>,
+) -> Result<String> {
+    let _ = config_path;
+    check_importable_tfstate(&state_json)?;
+    Ok(state_json)
 }
 
 /// Refuse state that oxid cannot read: OpenTofu's encrypted state parses as JSON but holds

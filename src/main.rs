@@ -31,6 +31,8 @@ use tracing::Instrument;
 #[macro_use]
 mod stdout;
 
+mod agent;
+mod cli_json;
 mod config;
 mod cty;
 mod dag;
@@ -42,11 +44,12 @@ mod private_fs;
 mod provenance;
 mod provider;
 mod state;
+mod svchost;
 mod telemetry;
 
 use config::loader;
 use config::types::StateBackendConfig;
-use executor::engine::ResourceEngine;
+use executor::engine::{PlanOptions, ResourceEngine};
 use provider::manager::ProviderManager;
 use state::backend::StateBackend;
 use state::models::{ResourceFilter, ResourceState};
@@ -114,6 +117,23 @@ struct Cli {
     #[arg(long, global = true)]
     concise: bool,
 
+    /// Accepted for compatibility, no effect (oxid prints each warning once)
+    #[arg(long, global = true, hide = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    consolidate_warnings: Option<bool>,
+
+    /// Accepted for compatibility, no effect
+    #[arg(long, global = true, hide = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    consolidate_errors: Option<bool>,
+
+    /// Which deprecation warnings of modules to show: `module:all`, `module:local` or
+    /// `module:none` (no effect yet)
+    #[arg(long, global = true, hide = true, value_name = "LEVEL", value_parser = ["module:all", "module:local", "module:none"])]
+    deprecation: Option<String>,
+
+    /// Accepted for compatibility, no effect: oxid never prints secrets on request
+    #[arg(long, global = true, hide = true)]
+    show_sensitive: bool,
+
     /// Plan or apply an empty workspace even though the configuration has Terraform state
     /// (a backend or a state file) that was never imported
     #[arg(long, global = true)]
@@ -129,6 +149,72 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+/// The plan modes of design 0007 (`-replace`, `-refresh-only`, `-exclude` and the address
+/// files) on plan, apply and destroy: hidden until each is built.
+#[derive(clap::Args)]
+struct PlanModeArgs {
+    /// Replace this instance even if nothing else would (repeatable)
+    #[arg(long, hide = true, value_name = "ADDRESS")]
+    replace: Vec<String>,
+
+    /// Only refresh state and root outputs; change no infrastructure
+    #[arg(long, hide = true)]
+    refresh_only: bool,
+
+    /// Leave out this address and what depends on it (repeatable)
+    #[arg(long, hide = true, value_name = "ADDRESS")]
+    exclude: Vec<String>,
+
+    /// Read `-exclude` addresses from this file, one per line (repeatable)
+    #[arg(long, hide = true, value_name = "FILE")]
+    exclude_file: Vec<std::path::PathBuf>,
+
+    /// Read `-target` addresses from this file, one per line (repeatable)
+    #[arg(long, hide = true, value_name = "FILE")]
+    target_file: Vec<std::path::PathBuf>,
+}
+
+impl PlanModeArgs {
+    /// The plan's options: these flags with `-target`, `-refresh` and `-destroy`.
+    fn options(&self, target: &[String], refresh: bool, destroy: bool) -> Result<PlanOptions> {
+        let mut targets = target.to_vec();
+        targets.extend(read_address_files("target-file", &self.target_file)?);
+        let mut excludes = self.exclude.clone();
+        excludes.extend(read_address_files("exclude-file", &self.exclude_file)?);
+        Ok(PlanOptions {
+            refresh,
+            refresh_only: self.refresh_only,
+            destroy,
+            targets,
+            excludes,
+            replace: self.replace.clone(),
+        })
+    }
+}
+
+/// Refuse the plan modes not built where nothing plans (a saved plan, the destroy command), in
+/// the words used before they were flags; `-exclude` too when `excludes`.
+fn refuse_unbuilt_modes(opts: &PlanOptions, excludes: bool) -> Result<()> {
+    let unbuilt = [
+        ("-refresh-only", opts.refresh_only),
+        ("-exclude", excludes && !opts.excludes.is_empty()),
+        ("-replace", !opts.replace.is_empty()),
+    ];
+    match unbuilt.iter().find(|(_, given)| *given) {
+        Some((flag, _)) => bail!("flag provided but not defined: {flag}"),
+        None => Ok(()),
+    }
+}
+
+/// The addresses of `-target-file` or `-exclude-file` files. Not built yet: refused in the
+/// words used before they were flags.
+fn read_address_files(flag: &str, files: &[std::path::PathBuf]) -> Result<Vec<String>> {
+    if !files.is_empty() {
+        bail!("flag provided but not defined: -{flag}");
+    }
+    Ok(Vec::new())
 }
 
 #[derive(Subcommand)]
@@ -202,6 +288,9 @@ enum Commands {
         /// Exit status 0: no changes, 1: error, 2: changes (resources or outputs)
         #[arg(long)]
         detailed_exitcode: bool,
+
+        #[command(flatten)]
+        mode: PlanModeArgs,
     },
 
     /// Show a saved plan file (from `oxid plan -out=<file>`)
@@ -236,6 +325,9 @@ enum Commands {
         /// applied as saved)
         #[arg(long, value_name = "BOOL", default_value = "true", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         refresh: bool,
+
+        #[command(flatten)]
+        mode: PlanModeArgs,
     },
 
     /// Destroy infrastructure in reverse dependency order
@@ -260,6 +352,9 @@ enum Commands {
         /// `-auto-approve`)
         #[arg(long, alias = "ui-json")]
         json: bool,
+
+        #[command(flatten)]
+        mode: PlanModeArgs,
     },
 
     /// Sync state from Terraform remote backend (S3) or local tfstate
@@ -350,6 +445,10 @@ enum Commands {
         /// Print the result as JSON, in the format of `tofu validate -json`
         #[arg(long, alias = "ui-json")]
         json: bool,
+
+        /// Accepted for compatibility, no effect (oxid has no `test`)
+        #[arg(long, hide = true)]
+        no_tests: bool,
     },
 
     /// Show the oxid version, the platform and the provider versions in .terraform.lock.hcl
@@ -807,7 +906,13 @@ async fn main() -> Result<()> {
                 destroy,
                 ref out_file,
                 detailed_exitcode,
-            } => match cmd_plan(&cli, target, json, refresh, destroy, out_file.as_deref()).await {
+                ref mode,
+            } => match async {
+                let opts = mode.options(target, refresh, destroy)?;
+                cmd_plan(&cli, &opts, json, out_file.as_deref()).await
+            }
+            .await
+            {
                 Ok(true) if detailed_exitcode => {
                     use std::io::Write;
                     match std::io::stdout().flush() {
@@ -827,14 +932,22 @@ async fn main() -> Result<()> {
                 auto_approve,
                 json: _,
                 refresh,
-            } => cmd_apply(&cli, target, auto_approve, plan_file.as_deref(), refresh).await,
+                ref mode,
+            } => match mode.options(target, refresh, false) {
+                Ok(opts) => cmd_apply(&cli, &opts, auto_approve, plan_file.as_deref()).await,
+                Err(e) => Err(e),
+            },
             Commands::Destroy {
                 ref target,
                 auto_approve,
                 refresh,
                 suppress_forget_errors,
                 json: _,
-            } => cmd_destroy(&cli, target, auto_approve, refresh, suppress_forget_errors).await,
+                ref mode,
+            } => match mode.options(target, refresh, true) {
+                Ok(opts) => cmd_destroy(&cli, &opts, auto_approve, suppress_forget_errors).await,
+                Err(e) => Err(e),
+            },
             Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
             Commands::State { ref command } => cmd_state(&cli, command).await,
             Commands::Import {
@@ -866,7 +979,7 @@ async fn main() -> Result<()> {
                 json,
                 raw,
             } => cmd_output(&cli, name.as_deref(), json, raw).await,
-            Commands::Validate { json } => cmd_validate(&cli, json),
+            Commands::Validate { json, .. } => cmd_validate(&cli, json),
             Commands::Version { json } => cmd_version(json),
             Commands::BlastRadius {
                 ref resource,
@@ -1530,7 +1643,7 @@ fn local_tfstate_path(
     backend: Option<&config::types::BackendConfig>,
 ) -> std::path::PathBuf {
     match backend {
-        Some(config::types::BackendConfig::Local { path: Some(p) }) => dir.join(p),
+        Some(config::types::BackendConfig::Local { path: Some(p), .. }) => dir.join(p),
         _ => dir.join("terraform.tfstate"),
     }
 }
@@ -1569,10 +1682,13 @@ async fn existing_tfstate(
                 .map(|json| (source, json))
         }
     };
-    if let Some((source, json)) = &found {
-        state::remote::check_importable_tfstate(json).with_context(|| source.clone())?;
-    }
-    Ok(found)
+    found
+        .map(|(source, json)| {
+            let json = state::remote::prepare_tfstate(json, Some(config_path))
+                .with_context(|| source.clone())?;
+            Ok((source, json))
+        })
+        .transpose()
 }
 
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
@@ -1875,12 +1991,11 @@ fn shell_word(s: &str) -> String {
 
 async fn cmd_plan(
     cli: &Cli,
-    targets: &[String],
+    opts: &PlanOptions,
     json: bool,
-    refresh: bool,
-    destroy: bool,
     out_file: Option<&str>,
 ) -> Result<bool> {
+    let (targets, destroy) = (opts.targets.as_slice(), opts.destroy);
     let workspace = load_selected_workspace(cli)?;
     // Hashed with the configuration just loaded: an edit during the plan must not be bound to it.
     let digests = out_file.map(|_| digests(cli, &workspace)).transpose()?;
@@ -1913,9 +2028,7 @@ async fn cmd_plan(
     let engine =
         ResourceEngine::new(pm, cli.parallelism).mask_unchanged(json || out_file.is_some());
 
-    let plan = engine
-        .plan(&workspace, &*backend, &ws.id, refresh, targets, destroy)
-        .await?;
+    let plan = engine.plan(&workspace, &*backend, &ws.id, opts).await?;
     engine.shutdown().await?;
 
     // Save plan to file if -out is specified: owner-only (it holds sensitive values)
@@ -1954,6 +2067,7 @@ async fn cmd_plan(
             sha256: String::new(),
         };
         let body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
+        executor::journal::assert_no_ephemeral_bytes(&body)?;
         let file = PlanFile {
             format: PLAN_FILE_FORMAT.to_string(),
             sha256: sha256_hex(body.as_bytes()),
@@ -1978,6 +2092,8 @@ async fn cmd_plan(
         output::formatter::print_plan_json(&plan);
     } else if output::json_ui::enabled() {
         output::json_ui::plan(&plan, false);
+        output::json_ui::refresh_only_drift(&plan);
+        output::json_ui::check_results(&plan.checks);
     } else {
         output::formatter::print_resource_plan(&plan, targets);
     }
@@ -2389,11 +2505,11 @@ fn cmd_show(plan_file: &str, json: bool) -> Result<()> {
 
 async fn cmd_apply(
     cli: &Cli,
-    targets: &[String],
+    opts: &PlanOptions,
     auto_approve: bool,
     plan_file: Option<&str>,
-    refresh: bool,
 ) -> Result<()> {
+    let targets = opts.targets.as_slice();
     tracing::info!(
         event = "command.apply",
         config = %cli.config,
@@ -2404,6 +2520,10 @@ async fn cmd_apply(
     );
     if plan_file.is_some() && !targets.is_empty() {
         bail!("-target cannot be used with a saved plan: plan with -target and -out instead.");
+    }
+    // A saved plan is applied without planning, so nothing else would refuse these yet.
+    if plan_file.is_some() {
+        refuse_unbuilt_modes(opts, true)?;
     }
     // A saved plan was approved when it was saved, as in Terraform.
     let auto_approve = auto_approve || plan_file.is_some();
@@ -2449,9 +2569,7 @@ async fn cmd_apply(
             }
         }
         _ => (
-            engine
-                .plan(&workspace, &*backend, &ws.id, refresh, targets, false)
-                .await?,
+            engine.plan(&workspace, &*backend, &ws.id, opts).await?,
             targets.to_vec(),
             None,
         ),
@@ -2462,7 +2580,11 @@ async fn cmd_apply(
     // known not to be stale, so a refused apply prints only the refusal.
     let show_plan = || {
         match output::json_ui::enabled() {
-            true => output::json_ui::plan(&plan, plan_file.is_some()),
+            true => {
+                output::json_ui::plan(&plan, plan_file.is_some());
+                output::json_ui::refresh_only_drift(&plan);
+                output::json_ui::check_results(&plan.checks);
+            }
             false => output::formatter::print_resource_plan(&plan, &[]),
         }
         warn_targeting(&workspace, &targets, &plan);
@@ -3394,10 +3516,13 @@ async fn store_outputs(
         println!("{:<width$} = {}", output.name, display, width = name_width);
 
         let value_str = serde_json::to_string(&value)?;
-        if let Err(e) = backend
-            .set_output(workspace_id, "", &output.name, &value_str, sensitive, fence)
-            .await
-        {
+        let stored = async {
+            executor::journal::assert_no_ephemeral_bytes(&value_str)?;
+            backend
+                .set_output(workspace_id, "", &output.name, &value_str, sensitive, fence)
+                .await
+        };
+        if let Err(e) = stored.await {
             unstored.push(format!("output \"{}\": {e:#}", output.name));
         }
     }
@@ -3446,7 +3571,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
         println!("  {} Syncing from {}", "→".blue(), source);
         state_json
     };
-    state::remote::check_importable_tfstate(&state_json)?;
+    let state_json = state::remote::prepare_tfstate(state_json, Some(config_path))?;
 
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any.
     let result = with_workspace_lock(cli, &*backend, &ws.id, async {
@@ -3487,11 +3612,13 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
 
 async fn cmd_destroy(
     cli: &Cli,
-    targets: &[String],
+    opts: &PlanOptions,
     auto_approve: bool,
-    refresh: bool,
     suppress_forget_errors: bool,
 ) -> Result<()> {
+    let (targets, refresh) = (opts.targets.as_slice(), opts.refresh);
+    // `-exclude` is refused by `destroy_addresses` until it is built.
+    refuse_unbuilt_modes(opts, false)?;
     tracing::info!(
         event = "command.destroy",
         auto_approve = auto_approve,
@@ -3527,10 +3654,15 @@ async fn cmd_destroy(
         .await?;
     // At the addresses plan gives them (`x` <-> `x[0]` when `count` was added or removed)
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
-    let to_destroy = executor::engine::destroy_addresses(&workspace, targets, &rows)?;
+    let excludes = &opts.excludes;
+    let to_destroy = executor::engine::destroy_addresses(&workspace, targets, excludes, &rows)?;
+    // What oxid cannot run (a `remote-exec` destroy-time provisioner): refused before anything.
+    if let Err(e) = executor::engine::refuse_unsupported_destroy(&workspace, &to_destroy) {
+        return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
+    }
     // `removed` blocks without `destroy = true`, `lifecycle { destroy = false }`: only removed
     // from state.
-    let forgotten = executor::engine::forgotten_addresses(&workspace, targets, &rows)?;
+    let forgotten = executor::engine::forgotten_addresses(&workspace, targets, excludes, &rows)?;
     if to_destroy.is_empty() && forgotten.is_empty() {
         // As OpenTofu: an empty plan, and nothing destroyed.
         output::json_ui::destroy_plan(&[], &[], &[]);
@@ -3678,7 +3810,7 @@ async fn cmd_destroy(
             .list_resources(&ws.id, &ResourceFilter::default())
             .await?;
         executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
-        let now = executor::engine::destroy_addresses(&workspace, targets, &rows)?;
+        let now = executor::engine::destroy_addresses(&workspace, targets, excludes, &rows)?;
         let current: std::collections::HashMap<String, i64> =
             rows.into_iter().map(|r| (r.address, r.version)).collect();
         if now != to_destroy
@@ -4394,6 +4526,12 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                     }
                     let state = serde_json::from_str(&row.attributes_json)?;
                     let attrs = executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
+                    executor::journal::assert_no_ephemeral_bytes(&row.attributes_json)?;
+                    executor::journal::assert_no_ephemeral_bytes(&attrs)?;
+                    if let Some(op) = &old_op {
+                        let planned = op.planned_json.as_deref().unwrap_or_default();
+                        executor::journal::assert_no_ephemeral_bytes(planned)?;
+                    }
                     backend
                         .commit_change(
                             &state::models::ChangeCommit {
@@ -4674,7 +4812,8 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                         .1
                 }
             };
-            state::remote::check_importable_tfstate(&state_json)?;
+            let state_json =
+                state::remote::prepare_tfstate(state_json, Some(Path::new(&cli.config)))?;
 
             let result = with_workspace_lock(cli, &*backend, &ws.id, async {
                 let result = backend.import_tfstate(&ws.id, &state_json).await?;
@@ -5677,7 +5816,15 @@ async fn cmd_blast_radius(
         let pm = Arc::new(provider_manager(&cli.working_dir));
         let engine = ResourceEngine::new(pm, cli.parallelism);
         let plan = engine
-            .plan(&workspace, &**b, &ws.id, true, &[], false)
+            .plan(
+                &workspace,
+                &**b,
+                &ws.id,
+                &PlanOptions {
+                    refresh: true,
+                    ..Default::default()
+                },
+            )
             .await?;
         engine.shutdown().await?;
 
@@ -5864,7 +6011,8 @@ async fn cmd_blast_radius(
                     format!("data.{}", resource_type)
                 }
                 dag::resource_graph::DagNode::Output { .. }
-                | dag::resource_graph::DagNode::Barrier { .. } => "output".to_string(),
+                | dag::resource_graph::DagNode::Barrier { .. }
+                | dag::resource_graph::DagNode::Check { .. } => "output".to_string(),
             };
             *type_counts.entry(type_name).or_insert(0) += 1;
         }
@@ -5913,7 +6061,8 @@ async fn cmd_blast_radius(
                     dag::resource_graph::DagNode::Resource { .. } => "~".yellow(),
                     dag::resource_graph::DagNode::DataSource { .. } => "~".blue(),
                     dag::resource_graph::DagNode::Output { .. }
-                    | dag::resource_graph::DagNode::Barrier { .. } => "~".dimmed(),
+                    | dag::resource_graph::DagNode::Barrier { .. }
+                    | dag::resource_graph::DagNode::Check { .. } => "~".dimmed(),
                 };
                 let kind = match &graph[*idx] {
                     dag::resource_graph::DagNode::Output { .. } => " (output)".dimmed(),

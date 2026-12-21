@@ -118,7 +118,7 @@ impl DagWalker {
                 walked(idx)
                     && !matches!(
                         graph[*idx],
-                        DagNode::Output { .. } | DagNode::Barrier { .. }
+                        DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. }
                     )
             })
             .filter(|idx| {
@@ -224,7 +224,7 @@ impl DagWalker {
                     let succeeded = result.status == NodeStatus::Succeeded;
                     let is_output = matches!(
                         graph[node_idx],
-                        DagNode::Output { .. } | DagNode::Barrier { .. }
+                        DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. }
                     );
 
                     // Calculate elapsed time for this node
@@ -351,7 +351,9 @@ impl DagWalker {
                             let skip_address = graph[skip_idx].address().to_string();
                             let skip_is_output = matches!(
                                 graph[skip_idx],
-                                DagNode::Output { .. } | DagNode::Barrier { .. }
+                                DagNode::Output { .. }
+                                    | DagNode::Barrier { .. }
+                                    | DagNode::Check { .. }
                             );
                             let reason = match &result.status {
                                 NodeStatus::Skipped(why) => why.clone(),
@@ -416,7 +418,10 @@ fn spawn_node(
 ) {
     let node = graph[idx].clone();
     let address = node.address().to_string();
-    let is_output = matches!(node, DagNode::Output { .. } | DagNode::Barrier { .. });
+    let is_output = matches!(
+        node,
+        DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. }
+    );
     let is_data = matches!(node, DagNode::DataSource { .. });
     // A fan-out barrier (edges out of other kinds than `Ordering`) stands for direct edges.
     let fan = node.is_barrier()

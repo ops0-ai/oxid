@@ -284,6 +284,14 @@ async fn save_queued(
     }
 }
 
+/// Fail when `text` (state, a plan file, an output) holds an ephemeral value this run noted,
+/// as shown or JSON-escaped: the backstop of the sink checks. No values are noted yet, so it
+/// finds nothing.
+pub fn assert_no_ephemeral_bytes(text: &str) -> Result<()> {
+    let _ = text;
+    Ok(())
+}
+
 /// Saves a run's provider operations (see the module docs). Cheap to clone.
 #[derive(Clone)]
 pub struct StateWriter {
@@ -375,7 +383,51 @@ impl StateWriter {
         history_attributes: Option<&str>,
         then_destroy: Option<&serde_json::Value>,
     ) -> Result<Option<i64>> {
-        let open = self.ops().get(address).cloned();
+        self.commit_row(
+            address,
+            write,
+            history_action,
+            history_attributes,
+            then_destroy,
+            false,
+        )
+        .await
+    }
+
+    /// As [`StateWriter::commit`] without `then_destroy`, but the address's open journal row
+    /// (and this writer's record of it) is left as it is: the second write of a create whose
+    /// first commit opened a create_before_destroy's `replace-destroy` op.
+    pub async fn commit_keep_open(
+        &self,
+        address: &str,
+        write: RowWrite<'_>,
+        history_action: &str,
+        history_attributes: Option<&str>,
+    ) -> Result<Option<i64>> {
+        self.commit_row(
+            address,
+            write,
+            history_action,
+            history_attributes,
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn commit_row(
+        &self,
+        address: &str,
+        write: RowWrite<'_>,
+        history_action: &str,
+        history_attributes: Option<&str>,
+        then_destroy: Option<&serde_json::Value>,
+        keep_open: bool,
+    ) -> Result<Option<i64>> {
+        let open = match keep_open {
+            true => None,
+            false => self.ops().get(address).cloned(),
+        };
         let next = then_destroy.map(|old| self.pending_op(address, "replace-destroy", Some(old)));
         let change = ChangeCommit {
             workspace_id: &self.ws_id,
@@ -407,6 +459,7 @@ impl StateWriter {
                 let mut ops = self.ops();
                 match next {
                     Some(op) => ops.insert(address.to_string(), (op.id, op.action)),
+                    None if keep_open => None,
                     None => ops.remove(address),
                 };
                 Ok(v)

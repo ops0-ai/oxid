@@ -3587,6 +3587,10 @@ async fn upgraded_states_are_saved_only_when_safe() {
         forget_prior: false,
         save_skip_destroy: None,
         action_reason: None,
+        importing: None,
+        refreshed: false,
+        refreshed_gone: false,
+        ephemeral_paths: Vec::new(),
     };
     let plan = PlanSummary {
         changes: vec![change("t.a"), change("t.b"), change("t.c")],
@@ -3603,6 +3607,11 @@ async fn upgraded_states_are_saved_only_when_safe() {
         targeted: false,
         files_read: Default::default(),
         expansion_values: Vec::new(),
+        imports: 0,
+        check_reads: 0,
+        refresh_only: false,
+        checks: Vec::new(),
+        deprecations: Vec::new(),
     };
     let planned: std::collections::HashMap<String, i64> = [("t.a", 1), ("t.b", 1), ("t.c", 1)]
         .map(|(a, v)| (a.to_string(), v))

@@ -47,6 +47,8 @@ pub enum StateError {
 pub struct Refused {
     pub code: &'static str,
     pub message: String,
+    /// Structured facts about the refusal (the addresses, the construct), for `--json`.
+    pub details: Option<serde_json::Value>,
 }
 
 impl Refused {
@@ -55,6 +57,21 @@ impl Refused {
         Refused {
             code,
             message: message.into(),
+            details: None,
+        }
+        .into()
+    }
+
+    /// A refusal with `details`, as an error.
+    pub fn with_details(
+        code: &'static str,
+        message: impl Into<String>,
+        details: serde_json::Value,
+    ) -> anyhow::Error {
+        Refused {
+            code,
+            message: message.into(),
+            details: Some(details),
         }
         .into()
     }

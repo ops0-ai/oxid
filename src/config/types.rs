@@ -78,6 +78,12 @@ pub struct WorkspaceConfig {
     pub moved: Vec<MovedBlock>,
     pub removed: Vec<RemovedBlock>,
     pub terraform_settings: Option<TerraformSettings>,
+    /// `check` blocks.
+    pub checks: Vec<CheckBlock>,
+    /// `import` blocks (root module only).
+    pub imports: Vec<ImportBlock>,
+    /// `ephemeral "type" "name"` blocks: refused when a plan expands one to an instance.
+    pub ephemerals: Vec<ResourceConfig>,
     /// The configuration directory (`-c`), the value of `path.root` and, in the root module,
     /// of `path.module` (a child's is its `ModuleRef::dir`); the same in every module.
     /// Empty when not loaded from a directory (`.` is used).
@@ -112,6 +118,40 @@ pub struct TerraformSettings {
     pub backend: Option<BackendConfig>,
     /// A `provider_meta` block was given; it is not sent to providers (a warning says so).
     pub provider_meta: bool,
+    /// OpenTofu's `encryption` block: how OpenTofu's state and plan files are encrypted.
+    pub encryption: Option<EncryptionConfig>,
+}
+
+/// `terraform { encryption { ... } }`, as OpenTofu reads it. It describes OpenTofu's files;
+/// oxid uses it to decrypt imported state and to honour `enforced`.
+#[derive(Debug, Clone, Default)]
+pub struct EncryptionConfig {
+    /// `key_provider "<type>" "<name>" { ... }`.
+    pub key_providers: Vec<EncryptionBlock>,
+    /// `method "<type>" "<name>" { ... }`.
+    pub methods: Vec<EncryptionBlock>,
+    pub state: Option<EncryptionTarget>,
+    pub plan: Option<EncryptionTarget>,
+    /// `remote_state_data_sources { default { ... } }`.
+    pub remote_state_default: Option<EncryptionTarget>,
+    /// `remote_state_data_sources { remote_state_data_source "<address>" { ... } }`.
+    pub remote_state_data_sources: Vec<(String, EncryptionTarget)>,
+}
+
+/// A labelled `key_provider` or `method` block.
+#[derive(Debug, Clone)]
+pub struct EncryptionBlock {
+    pub kind: String,
+    pub name: String,
+    pub config: HashMap<String, Expression>,
+}
+
+/// `state`, `plan` or a remote state data source's block: `method`, `enforced`, `fallback`.
+#[derive(Debug, Clone)]
+pub struct EncryptionTarget {
+    pub method: Option<Expression>,
+    pub enforced: bool,
+    pub fallback: Option<Box<EncryptionTarget>>,
 }
 
 /// Terraform backend configuration parsed from `terraform { backend "..." { ... } }`.
@@ -125,10 +165,14 @@ pub enum BackendConfig {
         role_arn: Option<String>,
         endpoint: Option<String>,
         profile: Option<String>,
+        /// The arguments given as expressions, not literals: oxid does not evaluate them.
+        non_literal: Vec<String>,
     },
     /// `backend "local"`: the state file, relative to the configuration directory.
     Local {
         path: Option<String>,
+        /// As `S3::non_literal`.
+        non_literal: Vec<String>,
     },
     Unsupported {
         backend_type: String,
@@ -190,20 +234,35 @@ pub struct LifecycleConfig {
     pub replace_triggered_by: Vec<Expression>,
     pub preconditions: Vec<ValidationRule>,
     pub postconditions: Vec<ValidationRule>,
+    /// `enabled` (OpenTofu 1.11): one instance without a key when true, none when false.
+    pub enabled: Option<Expression>,
 }
 
-#[derive(Debug, Clone)]
+/// A `provisioner` block, in source order.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProvisionerConfig {
     pub provisioner_type: String,
     pub config: HashMap<String, Expression>,
     pub when: ProvisionerWhen,
+    pub on_failure: OnFailure,
+    /// The provisioner's own `connection` block (the resource's is not merged in).
+    pub connection: Option<HashMap<String, Expression>>,
+    pub location: Option<SourceLocation>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProvisionerWhen {
     #[default]
     Create,
     Destroy,
+}
+
+/// A provisioner's `on_failure`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnFailure {
+    #[default]
+    Fail,
+    Continue,
 }
 
 // ─── Module Reference ───────────────────────────────────────────────────────
@@ -227,6 +286,8 @@ pub struct ModuleRef {
     pub dir: std::path::PathBuf,
     /// The child configuration, set when the tree is loaded.
     pub child: Option<Box<WorkspaceConfig>>,
+    /// `lifecycle { enabled }` of the call.
+    pub enabled: Option<Expression>,
 }
 
 /// `moved { from = ..., to = ... }`: addresses as written, relative to the declaring module.
@@ -242,6 +303,27 @@ pub struct MovedBlock {
 pub struct RemovedBlock {
     pub from: String,
     pub destroy: Option<bool>,
+    /// Its `provisioner` blocks (`when = destroy` only).
+    pub provisioners: Vec<ProvisionerConfig>,
+}
+
+/// `check "name" { data ... assert { ... } }`.
+#[derive(Debug, Clone)]
+pub struct CheckBlock {
+    pub name: String,
+    /// The scoped data source (at most one).
+    pub data: Option<ResourceConfig>,
+    pub asserts: Vec<ValidationRule>,
+}
+
+/// `import { to, id, for_each, provider }`.
+#[derive(Debug, Clone)]
+pub struct ImportBlock {
+    pub to: Expression,
+    pub id: Expression,
+    pub for_each: Option<Expression>,
+    /// `provider = aws.west`, as written.
+    pub provider: Option<String>,
 }
 
 // ─── Variable & Output ──────────────────────────────────────────────────────
@@ -260,6 +342,10 @@ pub struct VariableConfig {
     pub from_input: bool,
     /// The `default` the configuration declares, kept when input overrides `default`.
     pub config_default: Option<Expression>,
+    /// `ephemeral = true`: its value is never stored.
+    pub ephemeral: bool,
+    /// `deprecated = "message"`.
+    pub deprecated: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +364,10 @@ pub struct OutputConfig {
     pub depends_on: Vec<String>,
     /// `precondition` blocks: checked when the output is planned (or at apply if unknown).
     pub preconditions: Vec<ValidationRule>,
+    /// `ephemeral = true` (child modules only).
+    pub ephemeral: bool,
+    /// `deprecated = "message"`.
+    pub deprecated: Option<String>,
 }
 
 // ─── Expression (the core value type) ───────────────────────────────────────
@@ -575,7 +665,7 @@ pub enum UnaryOp {
 
 // ─── Source Location ────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceLocation {
     pub file: String,
     pub line: usize,

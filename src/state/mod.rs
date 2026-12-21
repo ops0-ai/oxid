@@ -12,3 +12,4 @@ pub mod remote;
 pub mod schema;
 pub mod sqlite;
 pub mod store;
+pub mod tofu_encryption;

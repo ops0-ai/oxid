@@ -7,13 +7,15 @@ use anyhow::{bail, Result};
 
 use super::{set, Number, Path, Step, Type};
 
-/// Marks a value carries (cty's value marks). Only sensitivity exists.
+/// Marks a value carries (cty's value marks): sensitivity and ephemerality.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Marks(u8);
 
 impl Marks {
     pub const NONE: Marks = Marks(0);
     pub const SENSITIVE: Marks = Marks(1);
+    /// An ephemeral value (OpenTofu 1.11): never stored. Not set by anything yet.
+    pub const EPHEMERAL: Marks = Marks(2);
 
     pub fn is_empty(self) -> bool {
         self.0 == 0

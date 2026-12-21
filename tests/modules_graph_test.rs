@@ -74,7 +74,7 @@ fn provider_of(g: &BuiltGraph, address: &str) -> String {
         | DagNode::DataSource {
             provider_source, ..
         } => provider_source.clone(),
-        DagNode::Output { .. } | DagNode::Barrier { .. } => panic!("not a resource"),
+        _ => panic!("not a resource"),
     }
 }
 

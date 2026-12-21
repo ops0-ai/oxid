@@ -6,7 +6,10 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use crate::config::types::{Expression, ModuleRef, ResourceConfig, ResourceIndex, WorkspaceConfig};
+use crate::config::types::{
+    CheckBlock, Expression, ModuleRef, ProvisionerWhen, ResourceConfig, ResourceIndex,
+    SourceLocation, WorkspaceConfig,
+};
 use crate::cty::{Type, Value};
 use crate::executor::engine::{EvalContext, EvalScope};
 use crate::executor::eval::{eval, mask_error};
@@ -25,6 +28,9 @@ pub enum DagNode {
         provider_source: String,
         config: ResourceConfig,
         index: Option<ResourceIndex>,
+        /// What it carries that oxid cannot run, refused only by a plan that would run it
+        /// (`refuse_unsupported`).
+        unsupported: Vec<Unsupported>,
     },
     DataSource {
         address: String,
@@ -50,6 +56,23 @@ pub enum DagNode {
         address: String,
         module: String,
     },
+    /// A `check` block (`check.name`, `module.a.check.name`): a leaf after everything its
+    /// asserts read. Nothing builds one yet.
+    Check {
+        address: String,
+        module: String,
+        check: CheckBlock,
+    },
+}
+
+/// A construct an instance carries that oxid cannot execute (a `remote-exec` provisioner).
+#[derive(Debug, Clone)]
+pub struct Unsupported {
+    /// What it is, as written: `provisioner "remote-exec"`.
+    pub what: String,
+    /// When it would run.
+    pub when: ProvisionerWhen,
+    pub location: Option<SourceLocation>,
 }
 
 impl DagNode {
@@ -58,7 +81,7 @@ impl DagNode {
             DagNode::Resource { address, .. } => address,
             DagNode::DataSource { address, .. } => address,
             DagNode::Output { name, .. } => name,
-            DagNode::Barrier { address, .. } => address,
+            DagNode::Barrier { address, .. } | DagNode::Check { address, .. } => address,
         }
     }
 
@@ -67,7 +90,7 @@ impl DagNode {
             DagNode::Resource { base_address, .. } => base_address,
             DagNode::DataSource { base_address, .. } => base_address,
             DagNode::Output { name, .. } => name,
-            DagNode::Barrier { address, .. } => address,
+            DagNode::Barrier { address, .. } | DagNode::Check { address, .. } => address,
         }
     }
 
@@ -75,7 +98,7 @@ impl DagNode {
         match self {
             DagNode::Resource { index, .. } => index.as_ref(),
             DagNode::DataSource { index, .. } => index.as_ref(),
-            DagNode::Output { .. } | DagNode::Barrier { .. } => None,
+            DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => None,
         }
     }
 
@@ -84,7 +107,7 @@ impl DagNode {
         match self {
             DagNode::Resource { module, .. } | DagNode::DataSource { module, .. } => module,
             DagNode::Output { module_path, .. } => module_path,
-            DagNode::Barrier { module, .. } => module,
+            DagNode::Barrier { module, .. } | DagNode::Check { module, .. } => module,
         }
     }
 
@@ -499,6 +522,7 @@ impl<'w> Builder<'w> {
                     provider_source,
                     config,
                     index,
+                    unsupported: Vec::new(),
                 },
                 true => DagNode::DataSource {
                     address: address.clone(),
@@ -1603,7 +1627,9 @@ impl<'g> WaitsIndex<'g> {
                     name,
                     ..
                 } => (module, true, resource_type, name),
-                DagNode::Output { .. } | DagNode::Barrier { .. } => continue,
+                DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => {
+                    continue
+                }
             };
             let key = (
                 config_path(module),
@@ -2883,7 +2909,7 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
             ),
             DagNode::Output { name, .. } => (format!("output.{}", dot_escape(name)), "#d8d8a8"),
             // Not shown, nor its edges: it orders, as OpenTofu's resource node.
-            DagNode::Barrier { .. } => continue,
+            DagNode::Barrier { .. } | DagNode::Check { .. } => continue,
         };
         dot.push_str(&format!(
             "  n{} [label=\"{}\", fillcolor=\"{}\"];\n",

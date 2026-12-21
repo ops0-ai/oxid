@@ -78,6 +78,44 @@ async fn sqlite_writer_batches_and_isolates_a_failed_write() {
     check_writer(Arc::new(b)).await;
 }
 
+/// `commit_keep_open` saves the row but leaves the old object's `replace-destroy` op that
+/// the first commit opened; the next plain commit clears it.
+#[tokio::test]
+async fn test_commit_keep_open_leaves_the_open_op() {
+    let b = SqliteBackend::open_memory().unwrap();
+    b.initialize().await.unwrap();
+    let b: Arc<dyn StateBackend> = Arc::new(b);
+    let ws = b.create_workspace("ws").await.unwrap();
+    let writer = StateWriter::new(Arc::clone(&b), &ws, None);
+    let row = ResourceState::new(&ws, "t", "n", "t.n");
+    let old = serde_json::json!({"id": "old"});
+    let v = writer
+        .commit(
+            "t.n",
+            RowWrite::Upsert(&row, None),
+            "create",
+            None,
+            Some(&old),
+        )
+        .await
+        .unwrap();
+    let ops = |b: Arc<dyn StateBackend>, ws: String| async move {
+        let ops = b.list_pending_ops(&ws, "me").await.unwrap();
+        ops.into_iter().map(|o| o.action).collect::<Vec<_>>()
+    };
+    assert_eq!(ops(Arc::clone(&b), ws.clone()).await, ["replace-destroy"]);
+    let v = writer
+        .commit_keep_open("t.n", RowWrite::Upsert(&row, v), "create", None)
+        .await
+        .unwrap();
+    assert_eq!(ops(Arc::clone(&b), ws.clone()).await, ["replace-destroy"]);
+    writer
+        .commit("t.n", RowWrite::Upsert(&row, v), "update", None, None)
+        .await
+        .unwrap();
+    assert!(ops(Arc::clone(&b), ws.clone()).await.is_empty());
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn pg_writer_batches_and_isolates_a_failed_write() {

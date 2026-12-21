@@ -1666,6 +1666,10 @@ mod tests {
             forget_prior: false,
             save_skip_destroy: None,
             action_reason: None,
+            importing: None,
+            refreshed: false,
+            refreshed_gone: false,
+            ephemeral_paths: Vec::new(),
         };
         let state = |v: i64| {
             Some(serde_json::json!({"name": "p", "value_wo": null, "value_wo_version": v}))

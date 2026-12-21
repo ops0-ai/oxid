@@ -350,6 +350,8 @@ mod tests {
                 sensitive: false,
                 depends_on: vec![],
                 preconditions: vec![],
+                ephemeral: false,
+                deprecated: None,
             }],
             ..Default::default()
         }
@@ -436,6 +438,8 @@ mod tests {
                 sensitive: false,
                 depends_on: vec![],
                 preconditions: vec![],
+                ephemeral: false,
+                deprecated: None,
             }],
             ..Default::default()
         };
@@ -466,6 +470,8 @@ mod tests {
                 sensitive: false,
                 depends_on: vec![],
                 preconditions: vec![],
+                ephemeral: false,
+                deprecated: None,
             }],
             ..Default::default()
         };

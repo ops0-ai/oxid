@@ -404,9 +404,11 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
             role_arn: attrs.remove("role_arn"),
             endpoint: attrs.remove("endpoint"),
             profile: attrs.remove("profile"),
+            non_literal: Vec::new(),
         },
         "local" => BackendConfig::Local {
             path: attrs.remove("path"),
+            non_literal: Vec::new(),
         },
         _ => BackendConfig::Unsupported { backend_type },
     }
@@ -968,6 +970,8 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
         validation,
         nullable,
         from_input: false,
+        ephemeral: false,
+        deprecated: None,
     }))
 }
 
@@ -1019,6 +1023,8 @@ fn parse_output_block(block: &hcl::Block) -> Result<Option<OutputConfig>> {
         sensitive,
         depends_on,
         preconditions,
+        ephemeral: false,
+        deprecated: None,
     }))
 }
 
@@ -1122,6 +1128,7 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
         outputs: Vec::new(),
         dir: std::path::PathBuf::new(),
         child: None,
+        enabled: None,
     }))
 }
 
@@ -1213,6 +1220,7 @@ fn parse_removed_block(block: &hcl::Block) -> Result<RemovedBlock> {
     Ok(RemovedBlock {
         from: from.context("removed: `from` is required")?,
         destroy,
+        provisioners: Vec::new(),
     })
 }
 

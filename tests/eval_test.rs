@@ -447,7 +447,7 @@ resource "null_resource" "x" {
         "null_resource.x[\"a\"]",
     )];
     assert_eq!(
-        oxid::executor::engine::destroy_addresses(&ws, &[], &in_state).unwrap(),
+        oxid::executor::engine::destroy_addresses(&ws, &[], &[], &in_state).unwrap(),
         vec!["null_resource.x[\"a\"]".to_string()]
     );
 }

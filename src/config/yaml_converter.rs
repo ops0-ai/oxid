@@ -20,6 +20,8 @@ pub fn yaml_to_workspace(yaml: &YamlConfig) -> Result<WorkspaceConfig> {
             nullable: true,
             from_input: false,
             config_default: Some(yaml_value_to_expression(value)),
+            ephemeral: false,
+            deprecated: None,
         });
     }
 
@@ -42,6 +44,7 @@ pub fn yaml_to_workspace(yaml: &YamlConfig) -> Result<WorkspaceConfig> {
             outputs: module.outputs.clone(),
             dir: Default::default(),
             child: None,
+            enabled: None,
         });
     }
 

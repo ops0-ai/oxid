@@ -693,6 +693,48 @@ pub fn refresh_complete(address: &str, refreshed: Option<&Json>, masked: &[Strin
     }
 }
 
+// ─── Provisioners, imports, checks, refresh-only (design 0007; filled by track D) ─
+
+/// `provision_start`: `provisioner` (`local-exec`) starts on `address`.
+pub fn provision_start(address: &str, provisioner: &str) {
+    let _ = (address, provisioner);
+}
+
+/// `provision_progress`: one line of the provisioner's output (already masked or suppressed).
+pub fn provision_progress(address: &str, provisioner: &str, output: &str) {
+    let _ = (address, provisioner, output);
+}
+
+/// `provision_complete`.
+pub fn provision_complete(address: &str, provisioner: &str) {
+    let _ = (address, provisioner);
+}
+
+/// `provision_errored`.
+pub fn provision_errored(address: &str, provisioner: &str) {
+    let _ = (address, provisioner);
+}
+
+/// An `import` block's object is being written to state at apply (`id`: the provider's id).
+pub fn import_start(address: &str, id: &str) {
+    let _ = (address, id);
+}
+
+/// The imported object at `address` was saved.
+pub fn import_complete(address: &str, id: &str) {
+    let _ = (address, id);
+}
+
+/// The `check` blocks' results, after the plan or the apply.
+pub fn check_results(checks: &[crate::executor::engine::CheckResult]) {
+    let _ = checks;
+}
+
+/// A refresh-only plan's drift (its `refreshed` changes); nothing for any other plan.
+pub fn refresh_only_drift(plan: &PlanSummary) {
+    let _ = plan;
+}
+
 /// Seconds since the epoch, rounded as OpenTofu rounds hook times.
 fn now_rounded() -> u64 {
     let d = SystemTime::now()
