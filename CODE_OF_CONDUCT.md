@@ -59,8 +59,9 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-[CONTACT EMAIL].
+reported to the community leaders responsible for enforcement through
+[GitHub's private reporting form](https://github.com/ops0-ai/oxid/security/advisories/new),
+which only the maintainers can read.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the
