@@ -123,6 +123,35 @@ resource "a_b" "y" {
     load(src).unwrap();
 }
 
+/// Bools written as strings convert as cty converts them: OpenTofu 1.11.5 plans "true" and
+/// "0", and refuses "yes" and "TRUE" ("Unsuitable value: a bool is required").
+#[test]
+fn test_lifecycle_string_bools_convert_as_opentofu() {
+    let ws = parse(
+        r#"resource "a_b" "x" {
+  lifecycle {
+    create_before_destroy = "true"
+    prevent_destroy       = "0"
+  }
+}
+resource "a_b" "y" {
+  lifecycle {
+    create_before_destroy = "1"
+    prevent_destroy       = "false"
+  }
+}"#,
+    )
+    .unwrap();
+    let (x, y) = (&ws.resources[0].lifecycle, &ws.resources[1].lifecycle);
+    assert!(x.create_before_destroy && !x.prevent_destroy);
+    assert!(y.create_before_destroy && !y.prevent_destroy);
+    for bad in [r#""yes""#, r#""TRUE""#] {
+        let src =
+            format!("resource \"a_b\" \"x\" {{\n  lifecycle {{ prevent_destroy = {bad} }}\n}}");
+        assert!(err_of(parse(&src)).contains("must be a literal true or false"));
+    }
+}
+
 // ─── Functions and operators ───────────────────────────────────────────────
 
 #[test]

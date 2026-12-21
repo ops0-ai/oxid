@@ -595,6 +595,9 @@ fn parse_replace_triggered_by(expr: &hcl::Expression) -> Result<Vec<Expression>>
 fn literal_bool(expr: &hcl::Expression, key: &str) -> Result<bool> {
     match expr {
         hcl::Expression::Bool(b) => Ok(*b),
+        // cty's string-to-bool conversion, as OpenTofu applies it.
+        hcl::Expression::String(s) if s == "true" || s == "1" => Ok(true),
+        hcl::Expression::String(s) if s == "false" || s == "0" => Ok(false),
         other => bail!(
             "lifecycle.{} must be a literal true or false, got `{}`",
             key,
