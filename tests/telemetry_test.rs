@@ -668,10 +668,11 @@ fn test_otel_hostile_collectors_never_change_the_run() {
         }
         // Not followed, so the headers cannot go to another host.
         assert_eq!(elsewhere.connections.load(Ordering::SeqCst), 0);
-        // The body is never read: the client hangs up after the status line.
+        // The body is never read: the client hangs up after the status line. Socket buffers
+        // take a few MB on Linux before any read, so allow for them, far below the 1 GB body.
         let written = collector.body_bytes_written.load(Ordering::SeqCst);
         assert!(
-            written < 1 << 20,
+            written < 64 << 20,
             "{written} bytes of the body were written"
         );
     }
