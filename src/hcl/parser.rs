@@ -15,9 +15,10 @@ pub fn parse_hcl(content: &str, file_path: &Path) -> Result<WorkspaceConfig> {
 /// Parse HCL source into a body, with the 1-based line of each top-level structure.
 pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Vec<usize>)> {
     use hcl::edit::Span;
-    let (body, content) = parse_repeated_keys::<hcl::edit::structure::Body>(content)
+    let (mut body, content) = parse_repeated_keys::<hcl::edit::structure::Body>(content)
         .and_then(|(b, c)| Ok((exact_literals(b, |v, b| v.visit_body(b))?, c)))
         .with_context(|| format!("Failed to parse HCL in: {}", file_path.display()))?;
+    hcl::edit::visit_mut::VisitMut::visit_body_mut(&mut FlushHeredocs, &mut body);
     let lines = body
         .iter()
         .map(|s| {
@@ -26,6 +27,199 @@ pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Ve
         })
         .collect();
     Ok((body.into(), lines))
+}
+
+// ─── Flush heredocs ─────────────────────────────────────────────────────────
+
+/// Dedents every flush heredoc (`<<-`) as hclsyntax does, which hcl-edit does differently:
+/// hclsyntax removes the indent after the `~` strip markers have trimmed the lines next to
+/// them (a line a marker empties counts as unindented, and a line after a marker that took
+/// its newline does not start a line), and from the lines inside directives too.
+struct FlushHeredocs;
+
+impl hcl::edit::visit_mut::VisitMut for FlushHeredocs {
+    fn visit_heredoc_template_mut(&mut self, node: &mut hcl::edit::template::HeredocTemplate) {
+        hcl::edit::visit_mut::visit_heredoc_template_mut(self, node);
+        if let Some(n) = node.indent() {
+            flush_heredoc(&mut node.template, n);
+        }
+    }
+}
+
+/// `template` as hclsyntax's flush heredoc gives it, from hcl-edit's, which removed `indent`
+/// from the lines starting its top-level literals.
+// shortcut: hcl-edit's dedent is undone with spaces, so where markers keep the indent a tab
+// in it shows as a space and a line of only the indent as empty; read the heredoc's source
+// text instead if that shows up.
+fn flush_heredoc(template: &mut hcl::edit::template::Template, indent: usize) {
+    use hcl::edit::template::{Directive, Element, Template};
+
+    /// hclsyntax's tokens of `t` in order: a literal line after strip markers, or `None` for
+    /// an interpolation or directive marker. `strip`: the enclosing markers next to `t`.
+    fn tokens(t: &Template, strip: (bool, bool), out: &mut Vec<Option<String>>) {
+        let strips = |e: &Element| match e {
+            Element::Literal(_) => (false, false),
+            Element::Interpolation(i) => (i.strip.strip_start(), i.strip.strip_end()),
+            Element::Directive(d) => match &**d {
+                Directive::If(d) => (
+                    d.if_expr.strip.strip_start(),
+                    d.endif_expr.strip.strip_end(),
+                ),
+                Directive::For(d) => (
+                    d.for_expr.strip.strip_start(),
+                    d.endfor_expr.strip.strip_end(),
+                ),
+            },
+        };
+        let elements: Vec<&Element> = t.iter().collect();
+        for (i, e) in elements.iter().enumerate() {
+            match e {
+                Element::Literal(lit) => {
+                    let before = i.checked_sub(1).map_or(strip.0, |p| strips(elements[p]).1);
+                    let after = elements.get(i + 1).map_or(strip.1, |n| strips(n).0);
+                    let lines = line_tokens(lit);
+                    let last = lines.len() - 1;
+                    for (j, line) in lines.into_iter().enumerate() {
+                        let line = if j == 0 && before {
+                            line.trim_start()
+                        } else {
+                            line
+                        };
+                        let line = if j == last && after {
+                            line.trim_end()
+                        } else {
+                            line
+                        };
+                        out.push(Some(line.to_string()));
+                    }
+                }
+                Element::Interpolation(_) => out.push(None),
+                Element::Directive(d) => match &**d {
+                    Directive::If(d) => {
+                        out.push(None);
+                        let then_end = match &d.else_expr {
+                            Some(e) => e.strip.strip_start(),
+                            None => d.endif_expr.strip.strip_start(),
+                        };
+                        let then_strip = (d.if_expr.strip.strip_end(), then_end);
+                        tokens(&d.if_expr.template, then_strip, out);
+                        if let Some(e) = &d.else_expr {
+                            out.push(None);
+                            let end = d.endif_expr.strip.strip_start();
+                            tokens(&e.template, (e.strip.strip_end(), end), out);
+                        }
+                        out.push(None);
+                    }
+                    Directive::For(d) => {
+                        out.push(None);
+                        let body_strip = (
+                            d.for_expr.strip.strip_end(),
+                            d.endfor_expr.strip.strip_start(),
+                        );
+                        tokens(&d.for_expr.template, body_strip, out);
+                        out.push(None);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Removes `least` characters from the tokens `starts` (by position, counted in `at`).
+    fn dedent(t: &mut Template, least: usize, starts: &HashSet<usize>, at: &mut usize) {
+        for e in t.iter_mut() {
+            match e {
+                Element::Literal(lit) => {
+                    let text: String = line_tokens(lit)
+                        .into_iter()
+                        .map(|line| {
+                            let line = match starts.contains(at) {
+                                true => line.chars().skip(least).collect(),
+                                false => line.to_string(),
+                            };
+                            *at += 1;
+                            line
+                        })
+                        .collect();
+                    *lit.as_mut() = text;
+                }
+                Element::Interpolation(_) => *at += 1,
+                Element::Directive(d) => match &mut **d {
+                    Directive::If(d) => {
+                        *at += 1;
+                        dedent(&mut d.if_expr.template, least, starts, at);
+                        if let Some(e) = &mut d.else_expr {
+                            *at += 1;
+                            dedent(&mut e.template, least, starts, at);
+                        }
+                        *at += 1;
+                    }
+                    Directive::For(d) => {
+                        *at += 1;
+                        dedent(&mut d.for_expr.template, least, starts, at);
+                        *at += 1;
+                    }
+                },
+            }
+        }
+    }
+
+    // Undo hcl-edit's dedent (`Template::dedent`): the same lines get the indent back, a line
+    // it emptied before an interpolation or directive too (that was its indent).
+    let mut skip_first = false;
+    for i in 0..template.len() {
+        let next_is_literal = matches!(template.get(i + 1), None | Some(Element::Literal(_)));
+        let Some(Element::Literal(lit)) = template.get_mut(i) else {
+            skip_first = true;
+            continue;
+        };
+        let pieces: Vec<&str> = lit.split('\n').collect();
+        let last = pieces.len() - 1;
+        let text = (pieces.iter().enumerate())
+            .map(|(j, line)| {
+                let keep = j == 0 && skip_first;
+                match !keep && (!line.is_empty() || (j == last && !next_is_literal)) {
+                    true => format!("{}{line}", " ".repeat(indent)),
+                    false => line.to_string(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        skip_first = !text.ends_with('\n');
+        *lit.as_mut() = text;
+    }
+
+    // hclsyntax's flushHeredocTemplateParts: the least indent of the tokens starting a line
+    // (an interpolation or directive there has none; a blank line does not count).
+    let mut toks = Vec::new();
+    tokens(template, (false, false), &mut toks);
+    let (mut least, mut starts, mut newline) = (usize::MAX, HashSet::new(), true);
+    for (i, tok) in toks.iter().enumerate() {
+        if std::mem::take(&mut newline) {
+            match tok {
+                Some(v) if v.trim_start().is_empty() && v.ends_with('\n') => {}
+                Some(v) => {
+                    least = least.min(v.chars().count() - v.trim_start().chars().count());
+                    starts.insert(i);
+                }
+                None => least = 0,
+            }
+        }
+        newline = tok.as_ref().is_some_and(|v| v.ends_with('\n'));
+    }
+    // Removed from those lines before the markers trim (none trims a line's start: what
+    // precedes a line start is a newline).
+    if least != usize::MAX {
+        dedent(template, least, &starts, &mut 0);
+    }
+}
+
+/// A literal's lines as hclsyntax's heredoc scanner makes them tokens, each with its newline;
+/// an empty literal is one empty token.
+fn line_tokens(s: &str) -> Vec<&str> {
+    match s.is_empty() {
+        true => vec![""],
+        false => s.split_inclusive('\n').collect(),
+    }
 }
 
 /// Parse an hcl::Body into a partial WorkspaceConfig.

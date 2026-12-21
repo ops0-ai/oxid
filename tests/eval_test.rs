@@ -1118,6 +1118,70 @@ fn template_escapes_and_heredocs() {
     assert_eq!(v["o"], json!({"k": "p\"v"}));
 }
 
+/// Flush heredocs (`<<-`) dedent as hclsyntax does: after `~` strip markers have trimmed the
+/// lines next to them, and inside directives too. Values from OpenTofu 1.11.5.
+#[test]
+fn test_flush_heredocs_dedent_as_opentofu() {
+    let ws = parse(concat!(
+        "resource \"a_b\" \"x\" {\n",
+        "  a = <<-EOT\n",
+        "    %{~ for v in [\"a\"] ~}\n",
+        "    ${v}\n",
+        "    %{~ endfor ~}\n",
+        "    tail\n",
+        "  EOT\n",
+        "  b = <<-EOT\n",
+        "    head\n",
+        "    %{ if true }\n",
+        "      in\n",
+        "    %{ endif }\n",
+        "    tail\n",
+        "  EOT\n",
+        "  c = <<-EOT\n",
+        "    head\n",
+        "    %{~ if true ~}\n",
+        "      in\n",
+        "    %{~ endif ~}\n",
+        "    tail\n",
+        "  EOT\n",
+        "  d = <<-EOT\n",
+        "      x\n",
+        "\n",
+        "    y\n",
+        "\tz\n",
+        "  EOT\n",
+        "  e = <<-EOT\n",
+        "    %{ for v in [\"p\", \"q\"] ~}\n",
+        "      ${v}\n",
+        "    %{ endfor ~}\n",
+        "    end\n",
+        "  EOT\n",
+        "  f = <<-EOT\n",
+        "    a ${\"b\"} c\n",
+        "      d\n",
+        "  EOT\n",
+        "  g = <<-EOT\n",
+        "      ${\"x\"}\n",
+        "    y\n",
+        "  EOT\n",
+        "}\n"
+    ))
+    .unwrap();
+    let v = eval_attrs(&ws, &[]).unwrap();
+    let want = json!({
+        "a": "    a\n    tail\n",
+        "b": "head\n\n  in\n\ntail\n",
+        "c": "    head\n      in\n    tail\n",
+        "d": "     x\n\n   y\nz\n",
+        "e": "      p\n      q\n    end\n",
+        "f": "a b c\n  d\n",
+        "g": "  x\ny\n",
+    });
+    for (k, want) in want.as_object().unwrap() {
+        assert_eq!(&v[k], want, "{k}");
+    }
+}
+
 #[test]
 fn try_and_can_do_not_hide_configuration_mistakes() {
     for (expr, needle) in [
