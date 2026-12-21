@@ -1530,6 +1530,277 @@ async fn sqlite_commit_fence() {
     check_commit_fence(&a, &b, "ws").await;
 }
 
+/// `replace_provider`: every stored form of the provider moves, aliases kept, a short row on a
+/// new host written in the long form; other providers, a held lock and an expired one change
+/// nothing.
+async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
+    use oxid::state::models::{action, operation, provider_instance};
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    let stored = [
+        ("a", "hashicorp/aws"),
+        ("b", "hashicorp/aws.west"),
+        ("c", r#"provider["registry.terraform.io/hashicorp/aws"]"#),
+        (
+            "d",
+            r#"provider["registry.terraform.io/hashicorp/aws"].east"#,
+        ),
+        (
+            "e",
+            r#"module.m.provider["registry.terraform.io/hashicorp/aws"]"#,
+        ),
+        ("f", "hashicorp/random"),
+        ("g", "registry.terraform.io/HashiCorp/aws"),
+        ("h", "aws"),
+    ];
+    for (address, provider) in stored {
+        let mut r = ResourceState::new(&ws, "t", address, address);
+        r.provider_source = provider.into();
+        b.upsert_resource(&r).await.unwrap();
+    }
+    let rows = async || -> Vec<(String, String, i64)> {
+        let mut rows: Vec<_> = b
+            .list_resources(&ws, &Default::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.address, r.provider_source, r.version))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let before = rows().await;
+    let serial = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
+    let to = "registry.opentofu.org/hashicorp/aws";
+    let not_locked = |e: anyhow::Error| {
+        assert!(
+            matches!(state_err(&e), StateError::NotLocked { .. }),
+            "{e:#}"
+        )
+    };
+
+    // Not a provider address: refused.
+    for (from, to) in [
+        ("", to),
+        ("hashicorp/aws", "a/b/c/d"),
+        ("hashicorp/aws.west", to),
+    ] {
+        b.replace_provider(&ws, from, to, None, None)
+            .await
+            .unwrap_err();
+    }
+    // No match, or the same provider: nothing changes.
+    let none = b
+        .replace_provider(&ws, "hashicorp/google", to, None, None)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    let same = b
+        .replace_provider(
+            &ws,
+            "hashicorp/aws",
+            "registry.terraform.io/hashicorp/aws",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(same.is_empty());
+    // Another holder's lock, or none: refused, nothing written.
+    let other = b.acquire_locks(&ws, &s(&["a"]), "B", 600).await.unwrap();
+    not_locked(
+        b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    b.release_locks(&[other[0].lock_id.clone()]).await.unwrap();
+    // An expired lock fences too.
+    let all = s(&["a", "b", "c", "d", "e", "g", "h"]);
+    let ids = |locks: Vec<oxid::state::models::Lock>| -> Vec<String> {
+        locks.into_iter().map(|l| l.lock_id).collect()
+    };
+    let expired = ids(b.acquire_locks(&ws, &all, "A", 1).await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    not_locked(
+        b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
+            .await
+            .unwrap_err(),
+    );
+    b.release_locks(&expired).await.unwrap();
+    assert_eq!(rows().await, before);
+    assert_eq!(
+        b.get_workspace(ws_name).await.unwrap().unwrap().serial,
+        serial
+    );
+
+    // Under its locks: every form of hashicorp/aws moves, in one write.
+    let locks = ids(b.acquire_locks(&ws, &all, "A", 600).await.unwrap());
+    let run = b
+        .start_run(&ws, operation::STATE_REPLACE_PROVIDER, 7, &prov("A", None))
+        .await
+        .unwrap();
+    let changed = b
+        .replace_provider(
+            &ws,
+            "registry.terraform.io/hashicorp/aws",
+            to,
+            Some(&run),
+            Some("A"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, all);
+    b.release_locks(&locks).await.unwrap();
+    let after = rows().await;
+    let want = [
+        "registry.opentofu.org/hashicorp/aws",
+        "registry.opentofu.org/hashicorp/aws.west",
+        r#"provider["registry.opentofu.org/hashicorp/aws"]"#,
+        r#"provider["registry.opentofu.org/hashicorp/aws"].east"#,
+        r#"module.m.provider["registry.opentofu.org/hashicorp/aws"]"#,
+        "hashicorp/random",
+        "registry.opentofu.org/hashicorp/aws",
+        "registry.opentofu.org/hashicorp/aws",
+    ];
+    for ((address, provider, version), (old, want)) in after.iter().zip(before.iter().zip(want)) {
+        assert_eq!((address, provider.as_str()), (&old.0, want));
+        let bumped = if address == "f" { old.2 } else { old.2 + 1 };
+        assert_eq!(*version, bumped, "{address}");
+    }
+    assert!(b.get_workspace(ws_name).await.unwrap().unwrap().serial > serial);
+    // A long-form row reads back as its provider instance, alias kept.
+    assert_eq!(
+        oxid::provider::manager::split_instance(&provider_instance(&after[1].1)),
+        ("registry.opentofu.org/hashicorp/aws", Some("west"))
+    );
+    // One history row per resource, with the run and the old and new value.
+    let history = b.get_resource_history(&ws, "b", 10).await.unwrap();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0].action, action::REPLACE_PROVIDER);
+    assert_eq!(history[0].run_id.as_deref(), Some(run.as_str()));
+    let attrs: serde_json::Value =
+        serde_json::from_str(history[0].attributes_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        attrs,
+        json!({"from": "hashicorp/aws.west", "to": "registry.opentofu.org/hashicorp/aws.west"})
+    );
+    assert!(b
+        .get_resource_history(&ws, "f", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Within the default host a short row stays short; unfenced (`None`) writes too.
+    let moved = b
+        .replace_provider(&ws, "hashicorp/random", "acme/random", None, None)
+        .await
+        .unwrap();
+    assert_eq!(moved, s(&["f"]));
+    let f = b.get_resource(&ws, "f").await.unwrap().unwrap();
+    assert_eq!(f.provider_source, "acme/random");
+}
+
+#[test]
+fn provider_addresses_normalize() {
+    use oxid::state::models::{provider_fqn, replaced_provider};
+    assert_eq!(
+        provider_fqn("aws").as_deref(),
+        Some("registry.terraform.io/hashicorp/aws")
+    );
+    assert_eq!(
+        provider_fqn("Acme/Thing").as_deref(),
+        Some("registry.terraform.io/acme/thing")
+    );
+    assert_eq!(
+        provider_fqn("example.com/acme/thing").as_deref(),
+        Some("example.com/acme/thing")
+    );
+    for bad in [
+        "",
+        "a/",
+        "/a",
+        "a/b.c",
+        "h/a/b/c",
+        r#"provider["a/b"]"#,
+        r#"h"]x/a/b"#,
+    ] {
+        assert_eq!(provider_fqn(bad), None, "{bad}");
+    }
+    let (from, to) = (
+        "registry.terraform.io/hashicorp/aws",
+        "example.com/acme/aws",
+    );
+    assert_eq!(replaced_provider("", from, to), None);
+    assert_eq!(replaced_provider("hashicorp/awscc", from, to), None);
+    assert_eq!(
+        replaced_provider(" hashicorp/aws.x ", from, to).as_deref(),
+        Some("example.com/acme/aws.x")
+    );
+}
+
+#[tokio::test]
+async fn sqlite_replace_provider() {
+    check_replace_provider(&sqlite().await, "ws").await;
+}
+
+/// `migrate(dry_run)` on a database at migration `from` (`create_v2_sqlite`'s rows) lists its
+/// pending versions and changes nothing; then `migrate` applies them, and a command works on
+/// the result.
+async fn check_migrate(b: &dyn StateBackend, version: impl AsyncFn() -> i64, from: i64) {
+    let pending: Vec<i64> = (from + 1..=oxid::state::migration::LATEST_VERSION).collect();
+    assert_eq!(b.migrate(true).await.unwrap(), pending);
+    assert_eq!(b.migrate(true).await.unwrap(), pending);
+    assert_eq!(version().await, from);
+    assert_eq!(b.migrate(false).await.unwrap(), pending);
+    assert_eq!(version().await, oxid::state::migration::LATEST_VERSION);
+    assert!(b.migrate(true).await.unwrap().is_empty());
+    assert!(b.migrate(false).await.unwrap().is_empty());
+    let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
+    assert_eq!(a.version, 7);
+    b.initialize().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_migrate() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    create_v2_sqlite(&path);
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    let version = async || -> i64 {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    check_migrate(&b, version, 2).await;
+
+    // A new database: every version pending, and a dry run creates nothing.
+    let path = dir.path().join("new.db");
+    let fresh = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    let all: Vec<i64> = (1..=oxid::state::migration::LATEST_VERSION).collect();
+    assert_eq!(fresh.migrate(true).await.unwrap(), all);
+    let tables: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tables, 0);
+    assert_eq!(fresh.migrate(false).await.unwrap(), all);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn pg_pool_max_values() {
+    use oxid::state::postgres::pool_max;
+    assert_eq!(pool_max(None).unwrap(), 10);
+    assert_eq!(pool_max(Some("")).unwrap(), 10);
+    assert_eq!(pool_max(Some(" 1 ")).unwrap(), 1);
+    assert_eq!(pool_max(Some("100")).unwrap(), 100);
+    for bad in ["0", "101", "-1", "ten", "2.5"] {
+        let e = pool_max(Some(bad)).unwrap_err();
+        assert!(format!("{e}").contains("OXID_PG_POOL_MAX"), "{e}");
+    }
+}
+
 async fn sqlite() -> SqliteBackend {
     let b = SqliteBackend::open_memory().unwrap();
     b.initialize().await.unwrap();
@@ -2393,10 +2664,8 @@ mod pg {
         t.drop().await;
     }
 
-    #[tokio::test]
-    async fn pg_upgrades_v2_to_v3() {
-        let t = pg_or_skip!();
-        // Schema at migration 2, written the way v0.5 before migration 3 did.
+    /// Schema at migration 2, written the way v0.5 before migration 3 did.
+    async fn create_v2_pg(t: &TestSchema) -> sqlx::PgPool {
         drop(PostgresBackend::connect(&t.url, &t.name).await.unwrap());
         let pool = t.raw().await;
         sqlx::query(
@@ -2428,7 +2697,13 @@ mod pg {
         .execute(&pool)
         .await
         .unwrap();
+        pool
+    }
 
+    #[tokio::test]
+    async fn pg_upgrades_v2_to_v3() {
+        let t = pg_or_skip!();
+        let pool = create_v2_pg(&t).await;
         let b = t.backend().await;
         t.backend().await; // second initialize is a no-op
         let ws = b.get_workspace("default").await.unwrap().unwrap();
@@ -2766,6 +3041,47 @@ mod pg {
     async fn pg_commit_batch() {
         let t = pg_or_skip!();
         check_commit_batch(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_replace_provider() {
+        let t = pg_or_skip!();
+        check_replace_provider(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_migrate() {
+        let t = pg_or_skip!();
+        let pool = create_v2_pg(&t).await;
+        let b = PostgresBackend::connect(&t.url, &t.name).await.unwrap();
+        assert_eq!(b.max_connections(), 10);
+        let version = async || -> i64 {
+            sqlx::query_scalar("SELECT MAX(version)::int8 FROM schema_migrations")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        check_migrate(&b, version, 2).await;
+        pool.close().await;
+        // A new schema: every version pending, and a dry run creates no table.
+        let fresh = TestSchema::new().unwrap();
+        let b = PostgresBackend::connect(&fresh.url, &fresh.name)
+            .await
+            .unwrap();
+        let all: Vec<i64> = (1..=oxid::state::migration::LATEST_VERSION).collect();
+        assert_eq!(b.migrate(true).await.unwrap(), all);
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::int8 FROM information_schema.tables WHERE table_schema = $1",
+        )
+        .bind(&fresh.name)
+        .fetch_one(&fresh.raw().await)
+        .await
+        .unwrap();
+        assert_eq!(tables, 0);
+        assert_eq!(b.migrate(false).await.unwrap(), all);
+        fresh.drop().await;
         t.drop().await;
     }
 

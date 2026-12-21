@@ -295,8 +295,9 @@ impl PostgresBackend {
             eprintln!("{}", warning.red().bold());
         }
         let verified = matches!(options.get_ssl_mode(), PgSslMode::VerifyFull);
+        let max = pool_max(std::env::var(POOL_MAX_ENV).ok().as_deref())?;
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(max)
             .after_connect(move |conn, _| {
                 let settings = settings.clone();
                 Box::pin(async move {
@@ -351,6 +352,11 @@ impl PostgresBackend {
     pub fn with_query_timeout(mut self, timeout: &str) -> Self {
         self.query_timeout = timeout.to_string();
         self
+    }
+
+    /// The pool's connection limit (`OXID_PG_POOL_MAX`).
+    pub fn max_connections(&self) -> u32 {
+        self.pool.options().get_max_connections()
     }
 
     /// The role `oxid query` runs as.
@@ -795,6 +801,23 @@ fn check_query_functions(sql: &str) -> Result<()> {
 /// `5000` ms); 30s by default.
 pub const QUERY_TIMEOUT_ENV: &str = "OXID_QUERY_TIMEOUT";
 
+/// The most connections one process opens to PostgreSQL (1 to 100, default 10).
+pub const POOL_MAX_ENV: &str = "OXID_PG_POOL_MAX";
+
+/// The pool size an `OXID_PG_POOL_MAX` value gives (unset or empty: 10); refused outside 1 to
+/// 100.
+pub fn pool_max(value: Option<&str>) -> Result<u32> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(10);
+    };
+    match value.parse::<u32>() {
+        Ok(n @ 1..=100) => Ok(n),
+        _ => {
+            anyhow::bail!("Invalid {POOL_MAX_ENV} {value:?}: expected a whole number from 1 to 100")
+        }
+    }
+}
+
 // ─── Encryption helpers ─────────────────────────────────────────────────────
 
 /// Environment variable holding the passphrase sensitive outputs are encrypted with.
@@ -989,7 +1012,7 @@ fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -
 impl StateBackend for PostgresBackend {
     // ─── Initialization ─────────────────────────────────────────────────────
 
-    async fn initialize(&self) -> Result<()> {
+    async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>> {
         // A TEXT-typed attributes_json is a pre-release schema that never shipped.
         // Refuse instead of dropping it: state must never be destroyed implicitly.
         let row = sqlx::query(
@@ -1014,9 +1037,11 @@ impl StateBackend for PostgresBackend {
         // `public` rather than whichever oxid schema initializes first. Wherever it is, it
         // stays there (other applications may use it); calls are qualified with its schema
         // (see `pgcrypto()`). May lack permission: only sensitive outputs need it.
-        let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
-            .execute(&self.pool)
-            .await;
+        if !dry_run {
+            let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
+                .execute(&self.pool)
+                .await;
+        }
 
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent migrators (key is arbitrary but fixed).
@@ -1036,6 +1061,10 @@ impl StateBackend for PostgresBackend {
                 .fetch_one(&mut *tx)
                 .await?;
         migration::ensure_not_newer(current)?;
+        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, current);
+        if dry_run {
+            return Ok(pending); // the transaction rolls back when dropped
+        }
 
         for (version, stmts) in postgres_schema::PG_MIGRATIONS
             .iter()
@@ -1076,7 +1105,7 @@ impl StateBackend for PostgresBackend {
                 .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(pending)
     }
 
     // ─── Workspace Operations ───────────────────────────────────────────────
@@ -1649,6 +1678,65 @@ impl StateBackend for PostgresBackend {
         };
         tx.commit().await.context(CommitUnknown)?;
         Ok(out)
+    }
+
+    async fn replace_provider(
+        &self,
+        workspace_id: &str,
+        from: &str,
+        to: &str,
+        run_id: Option<&str>,
+        fence: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let (from, to) = provider_pair(from, to)?;
+        let mut tx = self.pool.begin().await?;
+        // No row locks: the fence keeps every fenced writer off the rows that change, and
+        // locking the whole workspace could deadlock with a run's batch.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT address, provider_source FROM resources WHERE workspace_id = $1
+             ORDER BY address",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let changes: Vec<(String, String, String)> = rows
+            .into_iter()
+            .filter_map(|(a, old)| replaced_provider(&old, &from, &to).map(|new| (a, old, new)))
+            .collect();
+        check_fence(
+            &mut tx,
+            fence,
+            changes.iter().map(|(a, ..)| (workspace_id, a.as_str())),
+        )
+        .await?;
+        if changes.is_empty() {
+            return Ok(vec![]);
+        }
+        for (address, old, new) in &changes {
+            sqlx::query(
+                "UPDATE resources SET provider_source = $1, version = version + 1, updated_at = $2
+                 WHERE workspace_id = $3 AND address = $4",
+            )
+            .bind(new)
+            .bind(Self::now_dt())
+            .bind(workspace_id)
+            .bind(address)
+            .execute(&mut *tx)
+            .await?;
+            let history = replace_provider_history(old, new);
+            insert_history(
+                &mut tx,
+                workspace_id,
+                address,
+                action::REPLACE_PROVIDER,
+                Some(&history),
+                run_id,
+            )
+            .await?;
+        }
+        bump_serial(&mut *tx, workspace_id).await?;
+        tx.commit().await.context(CommitUnknown)?;
+        Ok(changes.into_iter().map(|(a, ..)| a).collect())
     }
 
     // ─── Outputs ────────────────────────────────────────────────────────────

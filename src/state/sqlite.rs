@@ -135,9 +135,9 @@ impl SqliteBackend {
 impl StateBackend for SqliteBackend {
     // ─── Initialization ─────────────────────────────────────────────────────
 
-    async fn initialize(&self) -> Result<()> {
+    async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>> {
         let mut conn = self.conn.lock().unwrap();
-        migration::migrate_sqlite(&mut conn)
+        migration::migrate_sqlite(&mut conn, dry_run)
     }
 
     // ─── Workspace Operations ───────────────────────────────────────────────
@@ -737,6 +737,58 @@ impl StateBackend for SqliteBackend {
         }
         tx.commit().context(CommitUnknown)?;
         Ok(out)
+    }
+
+    async fn replace_provider(
+        &self,
+        workspace_id: &str,
+        from: &str,
+        to: &str,
+        run_id: Option<&str>,
+        fence: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let (from, to) = provider_pair(from, to)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changes: Vec<(String, String, String)> = tx
+            .prepare(
+                "SELECT address, provider_source FROM resources WHERE workspace_id = ?1
+                 ORDER BY address",
+            )?
+            .query_map(params![workspace_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(a, old)| replaced_provider(&old, &from, &to).map(|new| (a, old, new)))
+            .collect();
+        check_fence(
+            &tx,
+            fence,
+            changes.iter().map(|(a, ..)| (workspace_id, a.as_str())),
+        )?;
+        if changes.is_empty() {
+            return Ok(vec![]);
+        }
+        for (address, old, new) in &changes {
+            tx.execute(
+                "UPDATE resources SET provider_source = ?1, version = version + 1, updated_at = ?2
+                 WHERE workspace_id = ?3 AND address = ?4",
+                params![new, SqliteBackend::now(), workspace_id, address],
+            )?;
+            let history = replace_provider_history(old, new);
+            insert_history(
+                &tx,
+                workspace_id,
+                address,
+                action::REPLACE_PROVIDER,
+                Some(&history),
+                run_id,
+            )?;
+        }
+        bump_serial(&tx, workspace_id)?;
+        tx.commit().context(CommitUnknown)?;
+        Ok(changes.into_iter().map(|(a, ..)| a).collect())
     }
 
     // ─── Outputs ────────────────────────────────────────────────────────────

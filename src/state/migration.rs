@@ -192,8 +192,9 @@ pub fn ensure_not_newer(found: i64) -> Result<()> {
 }
 
 /// Apply pending SQLite migrations in one IMMEDIATE transaction (serializes
-/// concurrent processes migrating the same file).
-pub fn migrate_sqlite(conn: &mut Connection) -> Result<()> {
+/// concurrent processes migrating the same file) and return their versions; `dry_run` rolls
+/// the transaction back before any is applied.
+pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -207,6 +208,10 @@ pub fn migrate_sqlite(conn: &mut Connection) -> Result<()> {
         |r| r.get(0),
     )?;
     ensure_not_newer(current)?;
+    let pending = pending_versions(SQLITE_MIGRATIONS, current);
+    if dry_run {
+        return Ok(pending); // the transaction rolls back when dropped
+    }
 
     for (version, stmts) in SQLITE_MIGRATIONS.iter().filter(|(v, _)| *v > current) {
         for sql in *stmts {
@@ -222,5 +227,14 @@ pub fn migrate_sqlite(conn: &mut Connection) -> Result<()> {
         )?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(pending)
+}
+
+/// The versions of `migrations` a database at `current` has still to apply, in order.
+pub fn pending_versions(migrations: &[(i64, &[&str])], current: i64) -> Vec<i64> {
+    migrations
+        .iter()
+        .map(|(v, _)| *v)
+        .filter(|v| *v > current)
+        .collect()
 }

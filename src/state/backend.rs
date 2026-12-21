@@ -15,7 +15,15 @@ pub trait StateBackend: Send + Sync {
     // ─── Initialization ─────────────────────────────────────────────────────
 
     /// Initialize the backend (create tables, run migrations).
-    async fn initialize(&self) -> Result<()>;
+    async fn initialize(&self) -> Result<()> {
+        self.migrate(false).await.map(drop)
+    }
+
+    /// Apply the pending schema migrations in one transaction, under the lock that serializes
+    /// migrators, and return their versions in order (empty when the schema is current).
+    /// `dry_run` returns the same versions and changes nothing. Refuses a database written by a
+    /// newer oxid (`StateError::SchemaTooNew`).
+    async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>>;
 
     // ─── Workspace Operations ───────────────────────────────────────────────
 
@@ -225,6 +233,23 @@ pub trait StateBackend: Send + Sync {
         writes: &[BatchWrite<'_>],
         fence: Option<&str>,
     ) -> Result<Vec<Option<i64>>>;
+
+    /// `state replace-provider`: in one transaction, every row of the workspace whose provider
+    /// is `from` (`[<host>/]<namespace>/<type>`, compared as `models::provider_fqn`) gets `to`
+    /// instead, its alias and stored form kept (`models::replaced_provider`), its version
+    /// bumped, and a history row (`replace-provider`, `{"from": old, "to": new}`) with
+    /// `run_id`. Returns the changed addresses, sorted (none: nothing written). Fails on a
+    /// `from` or `to` that is not a provider source. With `fence`, every changed address is
+    /// first checked as `commit_change`'s, else fails with `StateError::NotLocked` and writes
+    /// nothing.
+    async fn replace_provider(
+        &self,
+        workspace_id: &str,
+        from: &str,
+        to: &str,
+        run_id: Option<&str>,
+        fence: Option<&str>,
+    ) -> Result<Vec<String>>;
 
     // ─── Outputs ────────────────────────────────────────────────────────────
 

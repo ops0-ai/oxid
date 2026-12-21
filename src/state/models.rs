@@ -83,6 +83,75 @@ pub fn provider_instance(stored: &str) -> String {
     }
 }
 
+/// The registry host a short provider source (`hashicorp/aws`) names, as `state export` writes it.
+pub const DEFAULT_PROVIDER_HOST: &str = "registry.terraform.io";
+
+/// A provider source (`aws`, `hashicorp/aws` or `<host>/hashicorp/aws`, no alias) as
+/// `host/namespace/type`, lowercase, short forms on [`DEFAULT_PROVIDER_HOST`]; `None` when it
+/// is not one.
+pub fn provider_fqn(source: &str) -> Option<String> {
+    let parts: Vec<&str> = source.split('/').collect();
+    let ok = |s: &&str| !s.is_empty() && !s.contains(['.', '[', '"', ' ']);
+    let fqn = match parts.as_slice() {
+        [t] if ok(t) => format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{t}"),
+        [ns, t] if ok(ns) && ok(t) => format!("{DEFAULT_PROVIDER_HOST}/{ns}/{t}"),
+        // A host has dots, never what would break `provider["…"]`.
+        [host, ns, t]
+            if !host.is_empty() && !host.contains(['[', ']', '"', ' ']) && ok(ns) && ok(t) =>
+        {
+            source.to_string()
+        }
+        _ => return None,
+    };
+    Some(fqn.to_ascii_lowercase())
+}
+
+/// `replace_provider`'s `from` and `to` as [`provider_fqn`]s, or an error naming the bad one.
+pub fn provider_pair(from: &str, to: &str) -> anyhow::Result<(String, String)> {
+    let fqn = |s: &str| {
+        provider_fqn(s.trim()).ok_or_else(|| {
+            anyhow::anyhow!("Invalid provider address {s:?}: expected [<host>/]<namespace>/<type>")
+        })
+    };
+    Ok((fqn(from)?, fqn(to)?))
+}
+
+/// The history attributes of a `replace-provider` row.
+pub fn replace_provider_history(old: &str, new: &str) -> String {
+    serde_json::json!({"from": old, "to": new}).to_string()
+}
+
+/// A stored provider (any form `provider_source` holds: `hashicorp/aws[.alias]`,
+/// `<host>/hashicorp/aws[.alias]`, `provider["<host>/hashicorp/aws"][.alias]`, or a child
+/// module's `module.x.provider["…"][.alias]`) rewritten to `to` (a [`provider_fqn`]) when its
+/// provider is `from` (also one), with its alias and its form kept; a short form whose new
+/// host is not the default one is written as `<host>/<ns>/<type>[.alias]`. `None` when it uses
+/// another provider, or already is `to`.
+pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
+    let p = stored.trim();
+    let (prefix, inner) = match p.find("provider[\"") {
+        Some(at) if at == 0 || p.starts_with("module.") => p.split_at(at),
+        _ => ("", p),
+    };
+    let instance = provider_instance(inner);
+    let (source, alias) = crate::provider::manager::split_instance(&instance);
+    if from == to || provider_fqn(source)? != from {
+        return None;
+    }
+    let alias = alias.map(|a| format!(".{a}")).unwrap_or_default();
+    let short = to.strip_prefix(&format!("{DEFAULT_PROVIDER_HOST}/"));
+    let new = match (
+        inner.starts_with("provider[\""),
+        source.matches('/').count(),
+        short,
+    ) {
+        (true, ..) => format!("{prefix}provider[\"{to}\"]{alias}"),
+        (false, 0 | 1, Some(short)) => format!("{short}{alias}"),
+        _ => format!("{to}{alias}"),
+    };
+    (new != p).then_some(new)
+}
+
 /// The address of a Terraform state instance as the configuration expands it: `type.name`,
 /// `type.name[0]` (count) or `type.name["key"]` (for_each), with `data.` for data sources.
 pub fn tfstate_address(
@@ -352,6 +421,22 @@ pub mod action {
     pub const READ: &str = "read";
     pub const NOOP: &str = "no-op";
     pub const IMPORT: &str = "import";
+    /// A refresh-only apply saved the object as read (0.10 on).
+    pub const REFRESH: &str = "refresh";
+    pub const TAINT: &str = "taint";
+    pub const UNTAINT: &str = "untaint";
+    /// `state replace-provider`: `attributes_json` is `{"from": old, "to": new}`, the stored
+    /// `provider_source` before and after.
+    pub const REPLACE_PROVIDER: &str = "replace-provider";
+}
+
+/// `runs.operation` words of 0.10's commands (older ones are written where they run).
+/// `state migrate` writes no run.
+pub mod operation {
+    pub const REFRESH: &str = "refresh";
+    pub const TAINT: &str = "taint";
+    pub const UNTAINT: &str = "untaint";
+    pub const STATE_REPLACE_PROVIDER: &str = "state replace-provider";
 }
 
 /// The operation of a `plan -out` run (`record_plan_run`): recorded already completed, and not
