@@ -47,17 +47,25 @@ my-agent | apply     | succeeded
 ```
 
 On an existing project, `oxid init` imports your Terraform state; then `oxid plan` and
-`oxid apply` as usual. Also: `brew install ops0-ai/tap/oxid`, or binaries on the
-[releases page](https://github.com/ops0-ai/oxid/releases).
+`oxid apply` as usual. Also: `brew install ops0-ai/tap/oxid`, the container image
+`ghcr.io/ops0-ai/oxid`, or binaries on the [releases page](https://github.com/ops0-ai/oxid/releases)
+(signed: see [verifying a release](docs/verifying-a-release.md)).
 
 ## Status
 
-Pre-1.0. The stable release is 0.9.0. Every run records who started it (the agent, person or CI
-job, the reason, the machine), tags its calls so you can find them in CloudTrail and GCP audit logs,
-and can export traces and run audit events over OpenTelemetry. Agent names are attribution, not authentication.
+Pre-1.0. The stable release is 0.10.0. It runs `local-exec` provisioners, ephemeral variables,
+`check` and `import` blocks, as OpenTofu 1.11 does, and adds `-replace`, `-refresh-only`,
+`-exclude`, private registries, network mirrors and `--json` with stable error codes. Every run
+records who started it (the agent, person or CI job, the reason, the machine), tags its calls so
+you can find them in CloudTrail and GCP audit logs, and can export traces and run audit events
+over OpenTelemetry. Agent names are attribution, not authentication.
 
-Not supported yet: provisioners and ephemeral values, among others. Run `oxid plan` on your
-configuration first; see [compatibility](docs/compatibility.md). macOS and Linux.
+Provisioners run the commands your configuration names, for agents too: apply only
+configurations you trust ([state and safety](docs/state-and-safety.md#provisioners-run-what-the-configuration-names)).
+
+Not supported yet: `remote-exec` and `file` provisioners, ephemeral resources, override files and
+the `cloud` block, among others. Run `oxid plan` on your configuration first; see
+[compatibility](docs/compatibility.md). macOS and Linux.
 
 ## Learn more
 
@@ -65,7 +73,7 @@ configuration first; see [compatibility](docs/compatibility.md). macOS and Linux
 - [Using oxid from an agent](docs/agents.md), and the [two-agent demo](examples/agents)
 - [How it works](docs/how-it-works.md)
 - [State, guardrails and crash safety](docs/state-and-safety.md), [PostgreSQL for teams](docs/postgresql.md)
-- [Claude Code skill and GitHub Action](integrations)
+- [Claude Code skill, GitHub Action and Atlantis](integrations)
 - [CHANGELOG](CHANGELOG.md)
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · Apache-2.0
