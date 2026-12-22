@@ -40,15 +40,15 @@ pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String
             "The local backend has no remote state; import its file: oxid import tfstate {}",
             path.as_deref().unwrap_or("terraform.tfstate")
         ),
-        BackendConfig::Unsupported { backend_type } => {
-            bail!(
-                "Backend type '{}' is not yet supported for remote state import.\n\
-                 Supported backends: s3, local\n\
-                 Workaround: export the state (terraform state pull > terraform.tfstate) and \
-                 run 'oxid import tfstate terraform.tfstate'",
-                backend_type
-            );
-        }
+        BackendConfig::Unsupported { backend_type } => Err(crate::state::error::Refused::error(
+            "unsupported",
+            format!(
+                "Backend type '{backend_type}' is not yet supported for remote state import.\n\
+                     Supported backends: s3, local\n\
+                     Workaround: export the state (terraform state pull > terraform.tfstate) and \
+                     run 'oxid import tfstate terraform.tfstate'"
+            ),
+        )),
     }
 }
 

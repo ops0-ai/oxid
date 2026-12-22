@@ -422,7 +422,12 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                     }
                     // `cloud` changes where state is kept: ignoring it would plan against the
                     // wrong (empty) state.
-                    other => bail!("terraform.{other} blocks are not supported by oxid"),
+                    other => {
+                        return Err(crate::state::error::Refused::error(
+                            "unsupported",
+                            format!("terraform.{other} blocks are not supported by oxid"),
+                        ))
+                    }
                 }
             }
             hcl::Structure::Attribute(attr) => match attr.key.as_str() {
