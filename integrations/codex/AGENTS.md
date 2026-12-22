@@ -32,6 +32,9 @@ an invalid config under `validate -json` and refused applies; 2 changes, only wi
 Never apply without an approved plan file; never add `-auto-approve` unless the human
 says so for that run.
 
+Since 0.10, apply runs `local-exec` provisioners (commands from the configuration run on this
+machine). If a planned resource has one, show its command when asking for approval.
+
 ## Refusals
 
 - Lock held (`Error acquiring the state lock ... locked by <holder>`): retry once with

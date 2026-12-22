@@ -56,3 +56,18 @@ Things to know:
 - Variables go in `TF_VAR_*`. Put `-var`, `-var-file`, `-c` or `-w` in `TF_CLI_ARGS`
   (every command), not `TF_CLI_ARGS_plan`: the apply must get the same values as the
   plan, or it is refused as stale.
+
+## Atlantis: `atlantis/`
+
+From 0.10.0. A server-side `repos.yaml` with an `oxid` workflow (`init`, `plan -out`,
+`show --json`, `apply` of the saved plan), a Dockerfile that adds oxid from
+`ghcr.io/ops0-ai/oxid` to the Atlantis image, and the script that replays Atlantis's steps
+against PostgreSQL as a release check. PostgreSQL is required. See
+[`atlantis/README.md`](atlantis/README.md).
+
+## Terragrunt
+
+Not supported yet; planned for 0.11. Terragrunt reads `oxid -version` as a Terraform version
+and stops ("older than the minimum version Terragrunt supports"), and its `remote_state` block
+passes `init -backend-config=...`, which oxid refuses when the configuration has a backend
+block, so that environments do not share or import the wrong state.

@@ -25,6 +25,11 @@ The image sets `ATLANTIS_DEFAULT_TF_DISTRIBUTION=opentofu` and `ATLANTIS_DEFAULT
 Atlantis refuses to start without a Terraform or OpenTofu binary, even though the `oxid`
 workflow never runs one, so it downloads OpenTofu once at startup.
 
+**Provisioners run on apply.** From 0.10.0, `oxid apply` runs a configuration's `local-exec`
+provisioners on the Atlantis server, with its environment (`OXID_DATABASE_URL` and cloud
+credentials included). `oxid plan` runs none. Require approval before `atlantis apply`, as for
+any pull request whose configuration you have not reviewed.
+
 ## Saved plans are checked more strictly than Terraform's
 
 `oxid apply $PLANFILE` refuses the plan if any resource it changes was changed in state after
@@ -46,3 +51,10 @@ request's deleted checkout; that a plan made stale by another pull request's app
 and a new plan applies; and that the final plan has no changes. It uses its own schema and drops
 it if `psql` is on `PATH`. It does not run Atlantis itself, and it does not cover plan and apply
 in different pods.
+
+## Terragrunt
+
+Terragrunt is not supported yet (planned for 0.11): it reads `oxid -version` as a Terraform
+version and stops, and its `remote_state` block passes `init -backend-config=...`, which oxid
+refuses when the configuration has a backend block. Run the `oxid` workflow on plain
+configurations.

@@ -57,6 +57,10 @@ Never apply without a saved plan that a human approved in this conversation. The
 exception: the human tells you, in this conversation, to run `apply -auto-approve` for
 that run.
 
+Since 0.10, apply runs `local-exec` provisioners: commands written in the configuration run on
+this machine. If the plan shows a resource with a provisioner, say so and show its command
+when you ask the human to approve. Never apply a configuration you did not get from the human.
+
 Apply can take minutes. Run it with your Bash tool's longest timeout (600000 ms) or in
 the background and wait for it: a command killed by a tool timeout is interrupted
 mid-apply, which can leave operations for a human to resolve.
