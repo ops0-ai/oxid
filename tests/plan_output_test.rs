@@ -207,6 +207,22 @@ fn test_replace_by_request_matches_tofu() {
     );
 }
 
+/// A delete because `enabled` became false gives OpenTofu's reason line.
+#[test]
+fn test_delete_because_enabled_false_reason() {
+    let mut a = change("terraform_data.a", "Delete", TERRAFORM);
+    a.prior_state =
+        Some(json!({"id": "x", "input": null, "output": null, "triggers_replace": null}));
+    a.action_reason = Some("delete_because_enabled_false".into());
+    let mut plan = summary(vec![a]);
+    plan.deletes = 1;
+    let shown = text(&plan);
+    assert!(
+        shown.contains("  # terraform_data.a will be destroyed\n  # (because enabled is false)\n"),
+        "{shown}"
+    );
+}
+
 // ─── -refresh-only ──────────────────────────────────────────────────────────
 
 /// `local_file.b` deleted outside, `local_file.a` and `terraform_data.c` unchanged, as the

@@ -54,22 +54,12 @@ fn load(src: &str) -> anyhow::Result<WorkspaceConfig> {
 // ─── Parser: unsupported constructs are errors ─────────────────────────────
 
 #[test]
-fn unsupported_top_level_blocks_error() {
-    // Parsed (design 0007, section 3), refused at load until the engine runs them.
-    for (block, src) in [
-        ("import", "import {\n  to = a_b.x\n  id = \"i\"\n}\n"),
-        (
-            "check",
-            "check \"c\" {\n  assert {\n    condition = true\n    error_message = \"m\"\n  }\n}\n",
-        ),
-    ] {
-        parse(src).unwrap();
-        let e = err_of(load(src));
-        assert!(e.contains("not supported yet"), "{}: {}", block, e);
-        assert!(e.contains(block), "{}", e);
-    }
-    // Parsed and loaded (T6 runs them).
+fn top_level_blocks_load_and_unknown_ones_error() {
+    // Parsed and loaded: import blocks and check blocks run since design 0007 (4.3, 4.4), as
+    // `moved` and `removed` do (T6).
     for src in [
+        "import {\n  to = a_b.x\n  id = \"i\"\n}\nresource \"a_b\" \"x\" {}\n",
+        "variable \"v\" { default = 1 }\ncheck \"c\" {\n  assert {\n    condition = var.v == 1\n    error_message = \"m\"\n  }\n}\n",
         "moved {\n  from = a_b.x\n  to = a_b.y\n}\n",
         "removed {\n  from = a_b.x\n}\n",
     ] {
@@ -82,7 +72,7 @@ fn unsupported_top_level_blocks_error() {
 
 #[test]
 fn dynamic_blocks_and_provisioners_error() {
-    // `dynamic` blocks load and evaluate since T4 (modules_eval_test.rs); provisioners do not.
+    // `dynamic` blocks load and evaluate since T4 (modules_eval_test.rs).
     let src = r#"resource "aws_sg" "x" {
   dynamic "ingress" {
     for_each = [1]

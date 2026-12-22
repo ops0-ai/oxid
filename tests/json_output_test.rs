@@ -842,8 +842,12 @@ fn json_documents(db: &Db) {
         "internal",
     );
 
-    // Refused before the command runs: `refresh` (not built yet) and `-state`.
-    failure(keep(oxid(&["refresh", "--json"])), "unsupported");
+    // `refresh`: nothing drifted, so nothing refreshed or removed.
+    let doc = success(keep(oxid(&["refresh", "--json"])));
+    assert_eq!(doc["refreshed"], json!([]), "{doc}");
+    assert_eq!(doc["removed"], json!([]), "{doc}");
+
+    // Refused before the command runs: `-state`.
     let e = failure(
         keep(oxid(&["state", "list", "--json", "-state=x"])),
         "usage",

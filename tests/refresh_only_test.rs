@@ -113,11 +113,20 @@ both!(
     apply_saves_state_postgres
 );
 
-/// `oxid refresh` is `apply -refresh-only -auto-approve`.
+/// `oxid refresh` is `apply -refresh-only -auto-approve`; `--json` names what it removed.
 #[test]
 fn refresh_command() {
     let p = drifted(&Db::Sqlite);
-    ok(p.run(&["refresh"]));
+    let o = p.run(&["refresh", "--json"]);
+    assert!(o.status.success(), "{}", support::text(&o));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", support::text(&o)));
+    assert_eq!(
+        doc["removed"],
+        serde_json::json!(["local_file.b"]),
+        "{doc:#}"
+    );
+    assert_eq!(doc["refreshed"], serde_json::json!([]), "{doc:#}");
     assert_eq!(p.addresses(), ["local_file.a", "terraform_data.c"]);
 }
 
@@ -154,3 +163,30 @@ fn refused_combinations() {
         assert!(t.contains(error), "{args:?}: {t}");
     }
 }
+
+/// An output reading an object found gone is stored null, as OpenTofu stores an output it
+/// cannot know: the refresh-only apply succeeds.
+fn output_of_gone_object(db: &Db) {
+    let p = Project::new(
+        db,
+        &format!("{CONFIG}output \"b\" {{ value = local_file.b.content }}\n"),
+    );
+    p.apply();
+    std::fs::remove_file(p.path().join("b.txt")).unwrap();
+    let t = ok(p.run(&["apply", "-refresh-only", "-auto-approve"]));
+    assert!(t.contains("Apply complete!"), "{t}");
+    assert_eq!(p.addresses(), ["local_file.a", "terraform_data.c"]);
+    assert_eq!(
+        p.query("SELECT output_value FROM resource_outputs WHERE output_name = 'b'"),
+        ["null"]
+    );
+    assert_eq!(
+        p.query("SELECT output_value FROM resource_outputs WHERE output_name = 'c'"),
+        ["\"c\""]
+    );
+}
+both!(
+    output_of_gone_object,
+    output_of_gone_object_sqlite,
+    output_of_gone_object_postgres
+);

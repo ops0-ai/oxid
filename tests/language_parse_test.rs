@@ -672,13 +672,12 @@ fn opentofu_load_refusals() {
     oxid::config::loader::load_workspace(dir.path()).unwrap();
 }
 
-// ─── Lazy refusal: nothing the engine cannot run reaches a plan ─────────────
+// ─── Once refused at load, now run ───────────────────────────────────────────
 
-/// Each construct parsed but not run yet (design 0007, section 3), in a configuration that is
-/// otherwise valid, refused when the configuration is loaded, before any command can plan.
-/// (Provisioners and ephemeral values are refused or run by the engine: tests/provisioner_test.rs
-/// and tests/ephemeral_test.rs.)
-const UNBUILT: &[(&str, &str)] = &[
+/// Constructs refused at load until the engine ran them (design 0007, section 3): `check` and
+/// root `import` blocks, in an otherwise valid configuration. Both run now (4.3, 4.4).
+/// (Provisioners and ephemeral values: tests/provisioner_test.rs and tests/ephemeral_test.rs.)
+const ONCE_UNBUILT: &[(&str, &str)] = &[
     (
         "check",
         "resource \"terraform_data\" \"a\" {}\ncheck \"c\" {\n  assert {\n    condition     = terraform_data.a.id != \"\"\n    error_message = \"m\"\n  }\n}\n",
@@ -690,50 +689,43 @@ const UNBUILT: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn unbuilt_constructs_parse_and_are_refused_before_a_plan() {
-    for (what, src) in UNBUILT {
+fn once_unbuilt_constructs_parse_and_load() {
+    for (what, src) in ONCE_UNBUILT {
         hcl(src).unwrap_or_else(|e| panic!("{what}: {e:#}"));
-        let e = err_of(load(src));
-        assert!(e.contains("not supported yet"), "{what}: {e}");
+        load(src).unwrap_or_else(|e| panic!("{what}: {e:#}"));
     }
-    // A child module's construct too.
+    // A child module's check too.
     let dir = dir_with(&[
         ("main.tf", "module \"m\" {\n  source = \"./m\"\n}\n"),
-        ("m/main.tf", UNBUILT[0].1),
+        ("m/main.tf", ONCE_UNBUILT[0].1),
     ]);
-    let e = err_of(oxid::config::loader::load_workspace(dir.path()));
-    assert!(
-        e.contains("module.m: ") && e.contains("not supported yet"),
-        "{e}"
-    );
-    // Without the construct the same configuration loads, so the refusal is the construct's.
-    load("resource \"terraform_data\" \"a\" {}\n").unwrap();
+    oxid::config::loader::load_workspace(dir.path()).unwrap();
     // A `connection` without provisioners does nothing, as in OpenTofu: accepted.
     load("resource \"terraform_data\" \"a\" {\n  connection {\n    host = \"h\"\n  }\n}\n")
         .unwrap();
 }
 
-/// Through the CLI: `plan`, `apply` and `destroy` refuse when the configuration is loaded,
-/// before they open state or call the engine (no refusal comes from anywhere later).
+/// Through the CLI: `plan`, `apply` and `destroy` run them. The import block adopts `x` (and
+/// once it is in state is ignored); the check passes after apply.
 #[test]
-fn unbuilt_constructs_stop_plan_apply_and_destroy() {
-    for (what, src) in UNBUILT {
+fn once_unbuilt_constructs_plan_apply_and_destroy() {
+    for (what, src) in ONCE_UNBUILT {
         let dir = dir_with(&[("main.tf", src)]);
-        let commands: [&[&str]; 3] = [
-            &["plan"],
-            &["apply", "--auto-approve"],
-            &["destroy", "--auto-approve"],
-        ];
-        for args in commands {
-            let (ok, t) = oxid_cli(dir.path(), args);
-            assert!(!ok, "{what} {args:?}:\n{t}");
-            assert!(t.contains("not supported yet"), "{what} {args:?}:\n{t}");
-            assert!(!t.contains("Apply complete"), "{what} {args:?}:\n{t}");
-            assert!(
-                !dir.path().join("ran").exists(),
-                "{what} {args:?}: a provisioner ran"
-            );
-        }
+        let (ok, t) = oxid_cli(dir.path(), &["init"]);
+        assert!(ok, "{what} init:\n{t}");
+        let (ok, t) = oxid_cli(dir.path(), &["plan"]);
+        assert!(ok, "{what} plan:\n{t}");
+        let (ok, t) = oxid_cli(dir.path(), &["apply", "--auto-approve"]);
+        assert!(ok, "{what} apply:\n{t}");
+        let want = match *what {
+            "import" => "1 imported, 0 added",
+            _ => "1 added",
+        };
+        assert!(t.contains(want), "{what} apply:\n{t}");
+        assert!(!t.contains("Check block assertion"), "{what} apply:\n{t}");
+        let (ok, t) = oxid_cli(dir.path(), &["destroy", "--auto-approve"]);
+        assert!(ok, "{what} destroy:\n{t}");
+        assert!(t.contains("1 destroyed"), "{what} destroy:\n{t}");
     }
 }
 

@@ -59,7 +59,7 @@ impl Db {
     }
 
     /// Every byte the state holds: the SQLite files (with `-wal`), or every table of the schema
-    /// as text (`runs`, `outputs` and `resource_history` included).
+    /// as text (`runs`, `resource_outputs` and `resource_history` included).
     fn dump(&self, dir: &Path) -> Vec<u8> {
         match self {
             Db::Sqlite => {
@@ -83,7 +83,7 @@ impl Db {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-                for t in ["runs", "outputs", "resource_history"] {
+                for t in ["runs", "resource_outputs", "resource_history"] {
                     assert!(tables.iter().any(|n| n == t), "no {t} in {tables:?}");
                 }
                 let mut all = Vec::new();
@@ -410,7 +410,6 @@ fn canaries(db: &Db) {
     clean("the exported telemetry", &bodies);
 }
 both!(
-    #[ignore = "0.10: needs A, B, C1, C2, D, E1 and H"]
     canaries,
     test_ephemeral_canaries_reach_nothing_sqlite,
     test_ephemeral_canaries_reach_nothing_postgres
@@ -464,7 +463,6 @@ fn echoed_config(db: &Db) {
     clean("the exported telemetry", &bodies);
 }
 both!(
-    #[ignore = "0.10: needs C1"]
     echoed_config,
     test_echoed_config_is_masked_sqlite,
     test_echoed_config_is_masked_postgres

@@ -131,7 +131,8 @@ fn exclude(db: &Db) {
 }
 both!(exclude, exclude_sqlite, exclude_postgres);
 
-/// A destroy keeps the excluded and what they depend on: excluding `b` keeps `a` too.
+/// A destroy keeps the excluded and what they depend on: excluding `b` keeps `a` too, in
+/// `plan -destroy` and the destroy command.
 fn destroy_exclude(db: &Db) {
     let p = Project::new(db, ABC);
     p.apply();
@@ -149,6 +150,16 @@ fn destroy_exclude(db: &Db) {
         .count();
     assert_eq!(deleted, 2, "{json:#}");
     assert_eq!(p.addresses().len(), 3);
+
+    // The destroy command keeps the same: `b` and what it depends on, `a`.
+    let t = ok(p.run(&["destroy", "-exclude=terraform_data.b", "-auto-approve"]));
+    assert!(t.contains("Resource targeting is in effect"), "{t}");
+    assert_eq!(p.addresses(), ["terraform_data.a", "terraform_data.b"]);
+    let history = p.history();
+    assert!(
+        history.contains(&"terraform_data.c delete".to_string()),
+        "{history:?}"
+    );
 }
 both!(
     destroy_exclude,

@@ -3019,7 +3019,7 @@ output "p" {{
         &[("TF_VAR_v", "6")],
     ));
 
-    // The same in .tf.json, where top-level blocks oxid cannot run are refused.
+    // The same in .tf.json, where a check block is read too.
     let json = tempfile::tempdir().unwrap();
     std::fs::write(
         json.path().join("main.tf.json"),
@@ -3038,8 +3038,15 @@ output "p" {{
         r#"{"check": {"c": {"assert": [{"condition": "${true}", "error_message": "x"}]}}}"#,
     )
     .unwrap();
+    // An assertion that refers to nothing is OpenTofu's error.
     let t = text(&oxid(json.path(), &["validate"]));
-    assert!(t.contains("`check` blocks are not supported yet"), "{t}");
+    assert!(t.contains("Invalid assert expression"), "{t}");
+    std::fs::write(
+        json.path().join("check.tf.json"),
+        r#"{"check": {"c": {"assert": [{"condition": "${var.v > 0}", "error_message": "x"}]}}}"#,
+    )
+    .unwrap();
+    ok(oxid(json.path(), &["validate"]));
 }
 
 /// `required_version` names Terraform/OpenTofu versions; oxid warns when it excludes the

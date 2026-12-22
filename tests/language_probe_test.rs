@@ -251,41 +251,29 @@ macro_rules! probes {
 
 probes! {
     // Section 4.10: refused at plan, by the expansion, naming the instance.
-    #[ignore = "0.10: needs A and B"]
     probe_01_ephemeral_resource => "01_ephemeral_resource";
     // Zero instances: nothing is refused, and the plan matches tofu.
-    #[ignore = "0.10: needs A and B"]
     probe_01b_ephemeral_resource_count_zero => "01b_ephemeral_resource_count_zero";
-    #[ignore = "0.10: needs A and B"]
     probe_02_ephemeral_variable => "02_ephemeral_variable";
     // Section 4.1's sink check: an ephemeral value in a resource argument.
-    #[ignore = "0.10: needs A, B and C1"]
     probe_02b_ephemeral_variable_in_resource => "02b_ephemeral_variable_in_resource";
-    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_03_check_assert => "03_check_assert";
-    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_04_check_scoped_data => "04_check_scoped_data";
-    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_05_import => "05_import";
-    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_06_import_for_each => "06_import_for_each";
-    #[ignore = "0.10: needs A"]
     probe_07_local_exec => "07_local_exec";
     // L-09 is a stretch item (section 11.3) with no track of its own.
     #[ignore = "0.10 stretch (design 0007 section 11.3): provider for_each, no track"]
     probe_08_provider_for_each => "08_provider_for_each";
-    #[ignore = "0.10: needs A and B"]
     probe_09_enabled_resource => "09_enabled_resource";
-    #[ignore = "0.10: needs A and B"]
     probe_10_enabled_module => "10_enabled_module";
     // L-10 is a stretch item: until it lands, early evaluation stays refused at init.
     probe_11_early_eval_module_source => "11_early_eval_module_source";
-    // Section 4.9: init would read the backend, and refuses its non-literal `path`.
-    #[ignore = "0.10: needs A and E1"]
+    // Section 4.9: the backend's non-literal `path` names no file oxid can read. init only warns
+    // (a new project may have no state); plan refuses (tests/state_commands_test.rs).
     probe_12_backend_variable => "12_backend_variable";
     // Section 3.2: override files stay refused at load.
     probe_13_override_file => "13_override_file";
-    #[ignore = "0.10: needs B"]
     probe_14_terraform_functions => "14_terraform_functions";
     probe_15_templatestring => "15_templatestring";
     // L-18 is later: base64gzip stays refused.
@@ -295,28 +283,18 @@ probes! {
     // problem:", and oxid does not.
     #[ignore = "0.10: no track owns printing the plan before a failed postcondition"]
     probe_16_self_postcondition => "16_self_postcondition";
-    #[ignore = "0.10: needs B and C1"]
     probe_17_terraform_applying => "17_terraform_applying";
     probe_18_variable_validation_refs => "18_variable_validation_refs";
     probe_19_deprecated_variable_unset => "19_deprecated_variable_unset";
-    #[ignore = "0.10: needs A"]
     probe_26_removed_provisioner => "26_removed_provisioner";
-    #[ignore = "0.10: needs C2 and E1"]
     probe_27_exclude => "27_exclude";
-    #[ignore = "0.10: needs A and B"]
     probe_31_ephemeral_output => "31_ephemeral_output";
-    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_37_import_into_module => "37_import_into_module";
-    #[ignore = "0.10: needs A, B and E1"]
     probe_49_deprecated_output => "49_deprecated_output";
-    #[ignore = "0.10: needs D"]
     probe_54_sensitive_paths => "54_sensitive_paths";
-    #[ignore = "0.10: needs A and B"]
     probe_71_enabled_reference => "71_enabled_reference";
-    #[ignore = "0.10: needs A, B and E1"]
     probe_72_deprecated_variable_set => "72_deprecated_variable_set";
     // A failing assertion in .tf.json: tofu's warning.
-    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_73_check_tf_json => "73_check_tf_json";
 }
 

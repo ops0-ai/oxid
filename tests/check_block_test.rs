@@ -52,7 +52,12 @@ fn plan_and_apply(db: &Db) {
     assert_eq!(status("unknown"), "unknown");
 
     let t = p.apply();
-    assert!(t.contains("Warning: Check block assertion failed"), "{t}");
+    // Once: the apply's result, not also the plan's.
+    assert_eq!(
+        t.matches("Warning: Check block assertion failed").count(),
+        1,
+        "{t}"
+    );
     assert!(t.contains("one is not two"), "{t}");
     // Known after apply: `t.output` is "x".
     assert!(!t.contains("t is not x"), "{t}");
@@ -253,3 +258,55 @@ check "scoped" {{
     assert!(t.contains("Reference to scoped resource"), "{t}");
 }
 both!(scoped_data, scoped_data_sqlite, scoped_data_postgres);
+
+/// An apply whose only change is a check's scoped read succeeds and runs the check again (as
+/// `tofu apply`): the read is planned, so the apply is not "No changes.".
+fn check_read_only_apply(db: &Db) {
+    let config = format!(
+        r#"{LOCAL}
+check "scoped" {{
+  data "local_file" "f" {{ filename = "${{path.module}}/f.txt" }}
+  assert {{
+    condition     = data.local_file.f.content == "hi"
+    error_message = "content is not hi"
+  }}
+}}
+"#
+    );
+    let p = Project::new(db, &config);
+    p.write_file("f.txt", "hi");
+    let t = p.apply();
+    assert!(!t.contains("content is not hi"), "{t}");
+    p.write_file("f.txt", "bye");
+    let t = p.apply();
+    assert_eq!(
+        t.matches("Warning: Check block assertion failed").count(),
+        1,
+        "{t}"
+    );
+    assert!(t.contains("content is not hi"), "{t}");
+    assert!(t.contains("Apply complete!"), "{t}");
+    assert!(p.addresses().is_empty(), "{:?}", p.addresses());
+}
+both!(
+    check_read_only_apply,
+    check_read_only_apply_sqlite,
+    check_read_only_apply_postgres
+);
+
+/// `init` installs the provider of a check's scoped data source that nothing else names.
+#[test]
+fn init_installs_scoped_data_provider() {
+    let p = Project::new(
+        &Db::Sqlite,
+        "check \"c\" {\n  data \"local_file\" \"f\" { filename = \"${path.module}/f.txt\" }\n  assert {\n    condition     = data.local_file.f.content == \"hi\"\n    error_message = \"no\"\n  }\n}\n",
+    );
+    let lock = std::fs::read_to_string(p.path().join(".terraform.lock.hcl")).unwrap();
+    assert!(
+        lock.contains("registry.terraform.io/hashicorp/local"),
+        "{lock}"
+    );
+    p.write_file("f.txt", "hi");
+    let (t, code) = p.plan_code(&[]);
+    assert_eq!(code, 2, "{t}");
+}
