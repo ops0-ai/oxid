@@ -175,7 +175,7 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
         );
     }
     refuse_enabled_with_repetition(workspace, &at)?;
-    refuse_unbuilt(workspace, &at)?;
+    refuse_constant_asserts(workspace, &at)?;
     for m in &workspace.modules {
         if let Some(child) = &m.child {
             let addr = match module_path {
@@ -237,20 +237,27 @@ fn refuse_enabled_with_repetition(workspace: &WorkspaceConfig, at: &str) -> Resu
     Ok(())
 }
 
-/// What oxid parses but does not run yet, refused before any command starts, so that no plan
-/// or apply runs without it (design 0007, section 3: the refusal moves to the plan once the
-/// track that builds each construct fills `refuse_unsupported` in the engine, and that track
-/// deletes its line here).
-fn refuse_unbuilt(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
-    // Tracks B and C2 (sections 4.3 and 4.4).
-    if let Some(c) = workspace.checks.first() {
-        anyhow::bail!(
-            "{at}check \"{}\": `check` blocks are not supported yet",
-            c.name
-        );
-    }
-    if !workspace.imports.is_empty() {
-        anyhow::bail!("{at}`import` blocks are not supported yet");
+/// A `check` block's assertion that refers to nothing, refused as OpenTofu refuses it: it
+/// would always give the same result.
+fn refuse_constant_asserts(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
+    for c in &workspace.checks {
+        for a in &c.asserts {
+            let mut refers = false;
+            a.condition.walk(&mut |e| match e {
+                Expression::Reference(_) => refers = true,
+                // A template the parser kept as text may hold references.
+                Expression::Literal(Value::String(s)) if s.contains("${") => refers = true,
+                _ => {}
+            });
+            if !refers {
+                anyhow::bail!(
+                    "{at}check \"{}\": Invalid assert expression: The condition expression must \
+                     refer to at least one object from elsewhere in the configuration, or else \
+                     its result would not be checking anything.",
+                    c.name
+                );
+            }
+        }
     }
     Ok(())
 }
