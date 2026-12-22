@@ -1728,8 +1728,8 @@ pub fn print_check_results(checks: &[CheckResult]) {
 
 /// [`build_sensitive_values`] of `state` with `c`'s marks set at their paths, as OpenTofu
 /// marks a block's sensitive attribute (`"authentication_mode": [{"passwords": true}]`, null
-/// or not). A path that `state` does not have marks its whole top-level attribute; one that
-/// meets a value with no parts (unknown, or a dynamic value) marks that value. `false` for no
+/// or not), inside dynamic values too (L-20). A path that `state` does not have marks its
+/// whole top-level attribute; one that meets an unknown value marks that value. `false` for no
 /// state.
 fn marked_sensitive_values(
     state: Option<&serde_json::Value>,

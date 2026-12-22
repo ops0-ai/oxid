@@ -37,6 +37,8 @@ struct Ui {
     reported: Mutex<std::collections::HashSet<String>>,
     /// Objects `import` blocks wrote to state during this apply.
     imported: std::sync::atomic::AtomicUsize,
+    /// The warnings of the latest `check` results ([`check_results`]).
+    checks: Mutex<Vec<(String, String)>>,
 }
 
 /// An object's id attribute and value (`("id", "i-123")`).
@@ -88,6 +90,7 @@ pub fn start_to(out: std::fs::File) -> Result<()> {
         masks: Default::default(),
         reported: Default::default(),
         imported: Default::default(),
+        checks: Default::default(),
     };
     if UI.set(ui).is_err() {
         bail!("the JSON UI is already on");
@@ -320,7 +323,8 @@ pub fn flush_warnings() {
         return;
     };
     let warnings = std::mem::take(&mut *lock(&ui.warnings));
-    for (summary, detail) in warnings {
+    let checks = std::mem::take(&mut *lock(&ui.checks));
+    for (summary, detail) in warnings.into_iter().chain(checks) {
         diagnostic("warning", &summary, &detail, None);
     }
     let errors = std::mem::take(&mut *lock(&ui.errors));
@@ -805,12 +809,13 @@ pub fn import_complete(address: &str, id: &str) {
 }
 
 /// The `check` blocks' results, after the plan or the apply: OpenTofu's warnings, reported
-/// with the other diagnostics ([`flush_warnings`]).
+/// with the other diagnostics ([`flush_warnings`]). Results given again replace those not
+/// reported yet: an apply reports only the checks after it, as OpenTofu does, not the plan's.
 // shortcut: no `range` or `snippet` (a `CheckResult` has no source location); add them once
 // it carries the assertion's.
 pub fn check_results(checks: &[crate::executor::engine::CheckResult]) {
-    for (summary, detail) in crate::output::formatter::check_warnings(checks) {
-        warn_later(&summary, &detail);
+    if let Some(ui) = UI.get() {
+        *lock(&ui.checks) = crate::output::formatter::check_warnings(checks);
     }
 }
 

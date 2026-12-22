@@ -376,8 +376,11 @@ fn test_check_blocks_match_tofu() {
     );
     assert_same_json("checks", &tofu["checks"], &json["checks"]);
     // The scoped data source's read result is in the prior state, as tofu lists it.
-    let prior = &json["prior_state"]["values"]["root_module"]["resources"];
-    assert_eq!(prior[0]["address"], "data.local_file.f", "{json:#}");
+    assert_same_json(
+        "prior_state",
+        &tofu["prior_state"],
+        &json["prior_state"]["values"],
+    );
 
     // Each warning's summary and message, as `tofu plan` prints them.
     let warnings = formatter::check_warnings(&plan.checks);
@@ -735,6 +738,20 @@ fn test_json_ui_matches_tofu() {
         w
     };
     assert_eq!(warnings(&tofu), warnings(&ours));
+    // An apply reports the checks after it, not the plan's it showed first (as tofu does).
+    let ours = ui_messages(|| {
+        json_ui::check_results(&check_plan().checks);
+        json_ui::check_results(&check_plan().checks[2..3]);
+        json_ui::apply_summary(None);
+    });
+    let summaries: Vec<&Json> = (ours.iter())
+        .filter(|m| m["type"] == "diagnostic")
+        .map(|m| &m["diagnostic"]["detail"])
+        .collect();
+    assert_eq!(
+        summaries,
+        [&json!("one is not two"), &json!("two is not three")]
+    );
 
     let ours = ui_messages(|| {
         let sh = |c: &str| vec!["/bin/sh".to_string(), "-c".into(), c.into()];
