@@ -233,6 +233,21 @@ fn terraform_applying_is_an_ephemeral_bool_of_the_phase() {
         parse("resource \"terraform_data\" \"a\" {\n  count = terraform.applying ? 1 : 0\n}\n");
     let g = graph(&ws).unwrap();
     assert!(!g.nodes.keys().any(|a| a.starts_with("terraform_data.a")));
+    // Until the engine checks ephemeral sinks (track C1), a plan refuses it where it would be
+    // stored: a resource argument (also through a local) or a root output.
+    for src in [
+        "resource \"terraform_data\" \"a\" {\n  input = terraform.applying\n}\n",
+        "locals {\n  l = !terraform.applying\n}\nresource \"terraform_data\" \"a\" {\n  input = local.l\n}\n",
+        "output \"o\" {\n  value = terraform.applying\n}\n",
+    ] {
+        let e = format!("{:#}", graph(&parse(src)).err().expect("refused"));
+        assert!(e.contains("`terraform.applying` (an ephemeral value)"), "{src}\n{e}");
+        assert!(e.contains("not supported yet"), "{e}");
+        // `validate` and `graph` take it.
+        let ws = parse(src);
+        let vars = build_variable_defaults(&ws).unwrap();
+        build_graph(&ws, &build_provider_map(&ws), &vars, Expansion::State(&[]), false).unwrap();
+    }
 }
 
 // ─── Ephemeral resources (4.10) ────────────────────────────────────────────

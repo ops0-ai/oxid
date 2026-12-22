@@ -480,6 +480,9 @@ impl<'w> Builder<'w> {
             self.expand_resource(id, d, true)?;
         }
         refuse_scoped_references(ws, &self.insts[id].ctx.scope.module)?;
+        if matches!(self.expansion, Expansion::Data(_)) && !self.destroy {
+            refuse_unchecked_ephemeral(ws, &self.insts[id].ctx.scope.module)?;
+        }
         super::validation::check_destroy_references(ws, &self.insts[id].ctx.scope.module)?;
         for d in ws.checks.iter().filter_map(|c| c.data.as_ref()) {
             self.expand_resource(id, d, true)?;
@@ -2140,6 +2143,60 @@ fn import_address(to: &Expression, ctx: &EvalContext) -> Result<String> {
         true => Ok(out),
         false => Err(invalid()),
     }
+}
+
+/// Refuses, at plan, a resource or data source argument or a root output that reads
+/// `terraform.applying` (directly or through locals): the one ephemeral value a plan can
+/// make without an ephemeral variable (refused at load) and with something in it, which
+/// nothing checks before it is stored yet. (An ephemeral resource read through a false
+/// conditional is allowed, as in OpenTofu; with no instance it holds nothing.)
+// shortcut: a static stand-in for the sink check of design 0007 section 4.1 (track C1's
+// `check_ephemeral`, which allows write-only attributes and `ephemeralasnull`); C1 removes
+// this once that check is built.
+fn refuse_unchecked_ephemeral(ws: &WorkspaceConfig, module: &str) -> Result<()> {
+    fn reads(e: &Expression, ws: &WorkspaceConfig, seen: &mut HashSet<String>) -> bool {
+        let mut found = false;
+        e.walk(&mut |x| {
+            let Expression::Reference(p) = x else {
+                return;
+            };
+            let second = p.get(1).map(String::as_str);
+            found |= match p[0].as_str() {
+                "terraform" => second == Some("applying"),
+                "local" => second.is_some_and(|n| {
+                    seen.insert(n.to_string())
+                        && ws.locals.get(n).is_some_and(|l| reads(l, ws, seen))
+                }),
+                _ => false,
+            };
+        });
+        found
+    }
+    let objects =
+        (ws.resources.iter().map(|r| (r, ""))).chain(ws.data_sources.iter().map(|d| (d, "data.")));
+    let mut sinks: Vec<(String, &Expression)> = Vec::new();
+    for (r, mode) in objects {
+        let at = absolute(module, &format!("{mode}{}.{}", r.resource_type, r.name)).into_owned();
+        sinks.extend(r.attributes.values().map(|e| (at.clone(), e)));
+    }
+    if module.is_empty() {
+        sinks.extend(
+            ws.outputs
+                .iter()
+                .map(|o| (format!("output.{}", o.name), &o.value)),
+        );
+    }
+    for (at, e) in sinks {
+        if reads(e, ws, &mut HashSet::new()) {
+            bail!(
+                "{at}: `terraform.applying` (an ephemeral value) in a resource argument or an \
+                 output is not supported yet: OpenTofu allows it only \
+                 in write-only attributes, provider and provisioner configuration, locals, \
+                 `count` and ephemeral variables and outputs"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// OpenTofu's refusal of a reference to a data source a `check` block scopes from anywhere

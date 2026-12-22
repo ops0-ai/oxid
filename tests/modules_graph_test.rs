@@ -1626,7 +1626,7 @@ fn destroy_provisioners_reference_only_self_count_index_and_each_key() {
     // What tofu allows: `self`, `each.key`, `path`, `terraform.workspace`, functions and
     // `for` variables; and anything in a create-time provisioner.
     let ws = parsed(&wrap(
-        "command = \"${self.id} ${each.key} ${path.module} ${terraform.workspace} ${upper(\"x\")} ${join(\",\", [for s in [\"a\"] : s])}\"",
+        "command = \"${self.id} ${each.key} ${path.module} ${terraform.workspace} ${terraform.applying} ${upper(\"x\")} ${join(\",\", [for s in [\"a\"] : s])}\"",
         "",
     ));
     build(&ws, Expansion::Data(&HashMap::new())).unwrap();

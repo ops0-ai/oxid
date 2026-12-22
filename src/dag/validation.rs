@@ -65,7 +65,7 @@ const DESTROY_REFERENCE: &str = "Invalid reference from destroy provisioner: Des
 
 /// Refuses, in `workspace` and the modules it calls, a destroy-time provisioner (of a
 /// resource or a `removed` block), or a connection block it uses, that references anything
-/// but `self`, `count.index`, `each.key`, `path.*` and `terraform.workspace` (OpenTofu's
+/// but `self`, `count.index`, `each.key`, `path.*` and `terraform.*` (OpenTofu's
 /// "Invalid reference from destroy provisioner"): its evaluation context has nothing else.
 pub fn refuse_destroy_references(workspace: &WorkspaceConfig) -> anyhow::Result<()> {
     let mut stack = vec![(workspace, String::new())];
@@ -149,7 +149,7 @@ fn check_destroy_expression(e: &Expression) -> Result<(), &'static str> {
             "self" | "path" => true,
             "count" => second == Some("index"),
             "each" => second == Some("key"),
-            "terraform" => second == Some("workspace"),
+            "terraform" => true,
             head => bound.contains(head) || head == crate::executor::eval::SPLAT_ITEM,
         }
     };
