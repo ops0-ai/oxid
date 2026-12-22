@@ -196,7 +196,10 @@ fn run(db: &Db, dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &s
     let mut child = cmd.spawn().unwrap();
     if let Some(input) = stdin {
         let mut pipe = child.stdin.take().unwrap();
-        pipe.write_all(input.as_bytes()).unwrap();
+        // A command refused before it reads stdin closes the pipe first.
+        if let Err(e) = pipe.write_all(input.as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
     }
     child.wait_with_output().unwrap()
 }
@@ -299,8 +302,20 @@ fn taint_and_untaint(db: &Db) {
         "{o}"
     );
     ok(oxid(db, d, &["apply", "-auto-approve"]));
+    let updated = || {
+        let sql = "SELECT updated_at::text AS u FROM resources";
+        let sql = match db {
+            Db::Sqlite => "SELECT updated_at AS u FROM resources",
+            #[cfg(feature = "postgres")]
+            Db::Pg { .. } => sql,
+        };
+        db.rows(d, sql)[0]["u"].as_str().unwrap().to_string()
+    };
+    let applied_at = updated();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
 
     let out = ok(oxid(db, d, &["taint", "terraform_data.a"]));
+    assert_ne!(updated(), applied_at, "taint did not set updated_at");
     assert!(
         out.contains("Resource instance terraform_data.a has been marked as tainted."),
         "{out}"
@@ -387,6 +402,63 @@ both!(
     taint_is_locked_and_fenced,
     taint_is_locked_and_fenced_sqlite,
     taint_is_locked_and_fenced_postgres
+);
+
+/// A refused taint or untaint (no such instance, not tainted, a data source, an operation a
+/// dead run left unfinished there) writes no run and no history row; `-allow-missing`
+/// succeeds; replace-provider refuses an unfinished operation too.
+fn taint_refusals_write_nothing(db: &Db) {
+    let dir = project(CONFIG);
+    let d = dir.path();
+    ok(oxid(db, d, &["init"]));
+    ok(oxid(db, d, &["apply", "-auto-approve"]));
+    let runs_now = || db.rows(d, "SELECT id FROM runs").len();
+    let before = runs_now();
+    fails(
+        oxid(db, d, &["taint", "terraform_data.zz"]),
+        "No such resource",
+    );
+    fails(oxid(db, d, &["untaint", "terraform_data.a"]), "not tainted");
+    fails(oxid(db, d, &["untaint", "data.x.y"]), "cannot be untainted");
+    let o = ok(oxid(
+        db,
+        d,
+        &["taint", "-allow-missing", "terraform_data.zz"],
+    ));
+    assert!(o.contains("because -allow-missing was set"), "{o}");
+    assert_eq!(runs_now(), before);
+    assert_eq!(history(db, d, "terraform_data.a"), ["create"]);
+
+    ok(oxid(db, d, &["taint", "terraform_data.a"]));
+    db.exec(
+        d,
+        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, created_at) \
+         SELECT 'p1', id, NULL, 'terraform_data.a', 'update', '2026-01-01T00:00:00Z' \
+         FROM workspaces",
+    );
+    let refused = "Operations were started but never saved at terraform_data.a";
+    fails(oxid(db, d, &["untaint", "terraform_data.a"]), refused);
+    assert_eq!(status(db, d, "terraform_data.a"), "tainted");
+    assert_eq!(history(db, d, "terraform_data.a"), ["create", "taint"]);
+    let r = runs(db, d, "untaint");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "refused");
+    assert_eq!(r[0]["error_code"], "pending_operations");
+    let args = [
+        "state",
+        "replace-provider",
+        "-auto-approve",
+        "terraform.io/builtin/terraform",
+        "example.com/x/terraform",
+    ];
+    fails(oxid(db, d, &args), refused);
+    let r = runs(db, d, "state replace-provider");
+    assert_eq!(r[0]["error_code"], "pending_operations", "{r:?}");
+}
+both!(
+    taint_refusals_write_nothing,
+    taint_refusals_write_nothing_sqlite,
+    taint_refusals_write_nothing_postgres
 );
 
 // ─── state replace-provider ──────────────────────────────────────────────────
@@ -703,12 +775,17 @@ resource "terraform_data" "a" {}
     .to_string();
     std::fs::write(d.join("terraform.tfstate"), &state).unwrap();
     let advice = "oxid does not evaluate backend settings";
-    let o = fails(oxid(db, d, &["init"]), advice);
+    // init succeeds (a fresh project may have no state), with nothing imported.
+    let o = ok(oxid(db, d, &["init"]));
+    assert!(o.contains(advice), "{o}");
     assert!(
         o.contains("`tofu state pull | oxid import tfstate -`"),
         "{o}"
     );
-    fails(oxid(db, d, &["plan"]), advice);
+    assert!(o.contains("--allow-empty-state"), "{o}");
+    let o = fails(oxid(db, d, &["plan"]), advice);
+    assert!(o.contains("--allow-empty-state"), "{o}");
+    ok(oxid(db, d, &["plan", "--allow-empty-state"]));
     fails(oxid(db, d, &["import", "tfstate"]), advice);
     assert!(providers(db, d).is_empty());
     // Imported by hand, it plans.

@@ -239,6 +239,7 @@ fn read_address_files(files: &[std::path::PathBuf]) -> Result<Vec<String>> {
         let text = std::fs::read_to_string(file)
             .map_err(|e| anyhow::anyhow!("open {}: {e}", file.display()))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let before = out.len();
         for (n, line) in text.lines().enumerate() {
             let address = strip_comment(line).trim();
             if !address.is_empty() {
@@ -250,6 +251,10 @@ fn read_address_files(files: &[std::path::PathBuf]) -> Result<Vec<String>> {
                     n + 1
                 );
             }
+        }
+        // An empty -target-file would otherwise select everything (a whole destroy).
+        if out.len() == before {
+            bail!("{} names no address", file.display());
         }
     }
     Ok(out)
@@ -984,6 +989,16 @@ async fn main() -> Result<()> {
             mode,
             ..
         } => mode.options(target, *refresh, *destroy),
+        // `cmd_apply` refuses the other plan options with a saved plan; this one it cannot tell
+        // from `-target`.
+        Commands::Apply {
+            plan_file: Some(_),
+            mode,
+            ..
+        } if !mode.target_file.is_empty() => Err(anyhow::anyhow!(
+            "-target-file cannot be used with a saved plan: plan with -target-file and -out \
+             instead."
+        )),
         Commands::Apply {
             target,
             refresh,
@@ -1723,10 +1738,21 @@ async fn cmd_init(
     let fresh = backend.count_resources(&ws.id).await? == 0
         && backend.list_runs(&ws.id, 1).await?.is_empty();
 
-    if fresh {
+    let backend_config = match fresh {
+        true => configured_backend(config_path)?,
+        false => None,
+    };
+    // A state file oxid cannot find (`path = var.p`): init still succeeds, with nothing
+    // imported; plan and apply refuse the empty workspace until it is imported.
+    if let (true, Err(e)) = (fresh, refuse_non_literal_path(backend_config.as_ref())) {
+        eprintln!(
+            "{} {e:#}\n  Nothing was imported. If that state is empty, plan and apply with \
+             --allow-empty-state.",
+            "warning:".yellow().bold()
+        );
+    } else if fresh {
         // Importing nothing from state that exists would plan every resource as new: any
         // failure to read it fails init.
-        let backend_config = configured_backend(config_path)?;
         if let Some((source, state_json)) =
             existing_tfstate(config_path, backend_config.as_ref()).await?
         {
@@ -1895,9 +1921,19 @@ fn root_settings(cli: &Cli) -> Result<Option<config::types::TerraformSettings>> 
     if loader::detect_mode(path) != loader::ConfigMode::Hcl || !loader::has_config(path) {
         return Ok(None);
     }
-    let parsed = crate::hcl::parse_module_dir(path)
-        .context("Failed to read the configuration's terraform block (its encryption)")?;
-    Ok(parsed.terraform_settings)
+    // These commands read no other part of the configuration: one that does not parse must not
+    // block them (`state rm` is how a broken state is mended).
+    match crate::hcl::parse_module_dir(path) {
+        Ok(parsed) => Ok(parsed.terraform_settings),
+        Err(e) => {
+            eprintln!(
+                "{} the configuration could not be read, so its encryption settings are not \
+                 checked: {e:#}",
+                "warning:".yellow().bold()
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Design 0007, 5.9: `encryption { state { enforced = true } }` (`target` "state") or `plan {
@@ -3068,7 +3104,10 @@ async fn cmd_apply(
         .changes
         .iter()
         .filter(|c| {
+            // A refreshed or imported object is a `NoOp` that writes its row.
             c.moved_from.is_some()
+                || c.refreshed
+                || c.importing.is_some()
                 || !matches!(
                     c.action,
                     executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
@@ -3198,11 +3237,13 @@ async fn cmd_apply(
             .filter(|r| {
                 plan.changes.iter().any(|c| {
                     c.address == r.address
-                        && !matches!(
-                            c.action,
-                            executor::engine::ResourceAction::NoOp
-                                | executor::engine::ResourceAction::Read
-                        )
+                        && (c.refreshed
+                            || c.importing.is_some()
+                            || !matches!(
+                                c.action,
+                                executor::engine::ResourceAction::NoOp
+                                    | executor::engine::ResourceAction::Read
+                            ))
                 })
             })
             .count() as i32;
@@ -4995,12 +5036,17 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
         if now.as_ref().map(|r| (r.version, &r.status)) != Some((row.version, &row.status)) {
             bail!("{}", state_changed(address));
         }
+        // An operation a dead run left unfinished there: what the row holds is unknown.
+        if let Err(e) = refuse_pending_at(&*backend, &ws.id, address, &addresses).await {
+            return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+        }
         let mut new = row.clone();
         new.status = match taint {
             true => status::TAINTED,
             false => status::CREATED,
         }
         .to_string();
+        new.updated_at = chrono::Utc::now().to_rfc3339();
         let attributes: serde_json::Value = serde_json::from_str(&row.attributes_json)?;
         let history = executor::engine::history_attributes(&attributes, &row.sensitive_attrs)?;
         // From here every outcome finishes the run.
@@ -5138,6 +5184,10 @@ async fn replace_provider(
         Err(e) => return Err(record_refusal(backend, &ws.id, OPERATION, None, e).await),
     };
     let replaced = async {
+        // An operation a dead run left unfinished at one of them: what the row holds is unknown.
+        if let Err(e) = refuse_pending_at(backend, &ws.id, &addresses[0], &addresses).await {
+            return Err(record_refusal(backend, &ws.id, OPERATION, None, e).await);
+        }
         let n = addresses.len() as i32;
         let run = begin_run(backend, &ws.id, OPERATION, n, &run_provenance(None)).await?;
         if executor::test_fault("unlock-before-commit", OPERATION) {

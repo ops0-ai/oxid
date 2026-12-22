@@ -407,6 +407,27 @@ fn target_files_and_refused_option_combinations() {
     let o = oxid(d, &["plan", "-target-file=space.txt"]);
     assert!(text(&o).contains("on space.txt line 2"), "{}", text(&o));
     usage_error(oxid(d, &["plan", "-target-file=nope.txt"]), "open nope.txt");
+    // A file naming nothing is refused: it must never become a whole-workspace destroy.
+    ok(oxid(d, &["apply", "-auto-approve"]));
+    std::fs::write(d.join("empty.txt"), "").unwrap();
+    std::fs::write(d.join("comments.txt"), "# only\n# comments\n").unwrap();
+    for file in ["empty.txt", "comments.txt"] {
+        let flag = format!("-target-file={file}");
+        for args in [
+            &["plan", "-destroy", flag.as_str()][..],
+            &["destroy", "-auto-approve", flag.as_str()],
+        ] {
+            usage_error(oxid(d, args), &format!("{file} names no address"));
+        }
+    }
+    assert_eq!(
+        stdout(&ok(oxid(d, &["state", "list"]))),
+        "terraform_data.a\n"
+    );
+    usage_error(
+        oxid(d, &["apply", "-target-file=t.txt", "p.bin"]),
+        "-target-file cannot be used with a saved plan",
+    );
 
     let exclusive = "The target and exclude planning options are mutually-exclusive";
     usage_error(oxid(d, &["plan", "-target=a.b", "-exclude=a.b"]), exclusive);
