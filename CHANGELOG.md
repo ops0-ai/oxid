@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.10.0-rc.1 (2026-12-22, pre-release)
+## v0.10.0-rc.2 (2026-12-22, pre-release)
 
 OpenTofu parity. Configurations written for OpenTofu 1.11 that oxid refused now plan and apply:
 `local-exec` provisioners, ephemeral variables, `check` and `import` blocks, `lifecycle {
