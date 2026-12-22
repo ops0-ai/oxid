@@ -81,6 +81,31 @@ state {{ method = method.aes_gcm.main }}
 }
 
 #[test]
+fn an_absurd_iteration_count_is_refused() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut state = json(&read("sha512.tfstate"));
+    let raw = state["meta"]["key_provider.pbkdf2.main"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut meta = json(std::str::from_utf8(&b64.decode(raw).unwrap()).unwrap());
+    meta["iterations"] = 4_000_000_000u64.into();
+    state["meta"]["key_provider.pbkdf2.main"] = b64.encode(meta.to_string()).into();
+    let e = decrypt(
+        &state.to_string(),
+        &parse(&enc(&format!("\"{P512}\""))).unwrap(),
+        Target::State,
+        &no_vars,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("invalid number of iterations"),
+        "{e:#}"
+    );
+}
+
+#[test]
 fn a_wrong_passphrase_is_refused() {
     let e = decrypt_with("sha512.tfstate", &enc("\"not-the-right-passphrase\""))
         .unwrap_err()
@@ -469,7 +494,6 @@ fn cli_imports_and_reads_encrypted_state_sqlite() {
 /// The configuration's own `encryption` block, its passphrase from `-var`, and TF_ENCRYPTION
 /// replacing that passphrase (as tofu does, generate.sh).
 #[test]
-#[ignore = "needs track A: the parser accepts `terraform { encryption }` into TerraformSettings"]
 fn cli_imports_with_the_configuration_block() {
     let block = format!(
         "{VARIABLE}terraform {{\n  encryption {{\n{}  }}\n}}\n",

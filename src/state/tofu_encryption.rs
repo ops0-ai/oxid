@@ -491,7 +491,12 @@ fn pbkdf2(
     if salt.is_empty() || m.iterations == 0 || m.hash_function.is_empty() || m.key_length == 0 {
         bail!("the state's metadata for {meta_key} is incomplete");
     }
-    let rounds = u32::try_from(m.iterations).context("invalid number of iterations")?;
+    // The count comes from the (possibly untrusted) state: cap it so a crafted file cannot hang a
+    // run. 100x OpenTofu's default of 600000.
+    let rounds = u32::try_from(m.iterations)
+        .ok()
+        .filter(|n| *n <= 60_000_000)
+        .context("invalid number of iterations")?;
     let mut key = vec![
         0u8;
         usize::try_from(m.key_length)
