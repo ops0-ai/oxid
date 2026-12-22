@@ -40,7 +40,8 @@ pub struct ErrorDocument {
 }
 
 impl ErrorDocument {
-    /// The document of `e`: its code resolved as [`codes::resolve`] does.
+    /// The document of `e`: its code resolved as [`codes::resolve`] does. Not for `main`'s
+    /// `ExitStatus` (drift's exit 2), which is not a failure and has its payload printed.
     pub fn from_error(e: &anyhow::Error) -> Self {
         ErrorDocument {
             format_version: FORMAT_VERSION,
@@ -72,8 +73,8 @@ impl ErrorObject {
         let details = e
             .chain()
             .filter_map(|c| c.downcast_ref::<Refused>())
-            .last()
             .filter(|r| r.code == code)
+            .last()
             .and_then(|r| r.details.clone());
         ErrorObject {
             code,
@@ -101,10 +102,13 @@ pub struct StateListEntry {
 }
 
 /// `state show`: the instance as `show -json` writes one, its values masked as `state show`
-/// masks them.
+/// masks them, and oxid's row status and times.
 #[derive(Debug, Serialize)]
 pub struct StateShow {
     pub resource: ResourceObject,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// A resource instance in OpenTofu's state JSON (`values.root_module.resources[]`).
@@ -118,7 +122,10 @@ pub struct ResourceObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
     pub provider_name: String,
+    /// A row with none recorded: 0, as plan JSON writes it.
     pub schema_version: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tainted: bool,
     pub values: serde_json::Value,
     pub sensitive_values: serde_json::Value,
 }
@@ -145,11 +152,9 @@ pub struct Moved {
 /// were released (0: there was none).
 #[derive(Debug, Serialize)]
 pub struct StateUnlock {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
-    pub released: u64,
+    pub released: usize,
 }
 
 /// `state replace-provider FROM TO`: the addresses whose provider changed (none: nothing
@@ -239,15 +244,22 @@ pub struct DriftEntry {
     /// `changed_outside` (`update`), `deleted_outside` (`delete`), `not_in_configuration`
     /// (`delete`) or `not_in_state` (`create`).
     pub reason: &'static str,
+    /// For `changed_outside`, each attribute that differs; otherwise empty.
+    pub attributes: Vec<DriftAttribute>,
 }
 
-/// The drift: for `changed_outside`, `before` and `after` hold only the attributes that
-/// differ, masked as the text output masks them; otherwise null.
 #[derive(Debug, Serialize)]
 pub struct DriftChange {
     pub actions: Vec<&'static str>,
-    pub before: serde_json::Value,
-    pub after: serde_json::Value,
+}
+
+/// One drifted attribute by its dotted path, with its values as the text output shows them
+/// (masked by `masked_at`, never rebuilt from the raw diff).
+#[derive(Debug, Serialize)]
+pub struct DriftAttribute {
+    pub path: String,
+    pub before: String,
+    pub after: String,
 }
 
 /// `import tfstate [PATH|-]`.
@@ -265,17 +277,20 @@ pub struct ImportResource {
     pub id: String,
 }
 
-/// `init`: each provider and how it was installed, and the Terraform state imported, if any.
+/// `init`: each provider and how it was installed, the Terraform state imported, if any, and
+/// the warnings the text output prints (the lock file, the git-ignore hint).
 #[derive(Debug, Serialize)]
 pub struct Init {
     pub providers: Vec<InitProvider>,
     pub imported_state: Option<InitImport>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct InitProvider {
     pub source: String,
-    /// `installed`, `cached` or `dev_override`.
+    /// `installed` (downloaded), `local` (from a local directory), `cached` or
+    /// `dev_override`.
     pub status: &'static str,
     pub path: String,
 }
@@ -298,6 +313,8 @@ pub struct Refresh {
 
 /// `show --json` with no plan file: the state in OpenTofu's `show -json` format, printed as it
 /// is (not in a [`Document`]). An empty state is `{"format_version": "1.0"}`, as tofu prints.
+/// Like `tofu show -json` and oxid's plan JSON, it holds sensitive values in plain text,
+/// marked in `sensitive_values`.
 #[derive(Debug, Serialize)]
 pub struct ShowState {
     /// `"1.0"`.

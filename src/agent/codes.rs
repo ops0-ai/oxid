@@ -4,7 +4,7 @@
 
 use crate::state::error::{Refused, StateError};
 
-/// A code, what to do next (`fix`, `retry`, `replan`, `ask_human`, `unknown`) and a hint.
+/// A code, what to do next (`none`, `fix`, `retry`, `replan`, `ask_human`, `unknown`) and a hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Code {
     pub code: &'static str,
@@ -127,7 +127,11 @@ pub const CODES: &[Code] = &[
         "unknown",
         "The run was interrupted; check what was saved.",
     ),
-    code("internal", "ask_human", "An internal error; report it."),
+    code(
+        "internal",
+        "ask_human",
+        "Not classified: read the message; if it is an oxid bug, report it.",
+    ),
     code(
         "lockfile_readonly",
         "fix",
