@@ -47,33 +47,8 @@ pub fn parse_directory(path: &Path) -> Result<WorkspaceConfig> {
         }
     }
     apply_tfvars(&mut workspace, &values);
-    refuse_enforced_encryption(&workspace)?;
 
     Ok(workspace)
-}
-
-/// `encryption` with `enforced = true` (only `state` and `plan` take it) asks that nothing be
-/// written unencrypted, and oxid's database is not encrypted by it. Until the commands that
-/// write refuse it (design 0007, section 5.9), every command that reads the root configuration
-/// refuses it. (`import tfstate <path>`, `sync --state-file` and `state rm` / `mv` read no
-/// configuration, so this does not reach them.)
-fn refuse_enforced_encryption(workspace: &WorkspaceConfig) -> Result<()> {
-    let Some(enc) = (workspace.terraform_settings.as_ref()).and_then(|t| t.encryption.as_ref())
-    else {
-        return Ok(());
-    };
-    let enforced =
-        |t: &Option<crate::config::types::EncryptionTarget>| t.as_ref().is_some_and(|t| t.enforced);
-    if let Some(name) = [("state", &enc.state), ("plan", &enc.plan)]
-        .into_iter()
-        .find_map(|(n, t)| enforced(t).then_some(n))
-    {
-        anyhow::bail!(
-            "terraform.encryption.{name}: `enforced = true` is not supported yet: oxid keeps \
-             state and plans in its own database and files, which this block does not encrypt"
-        );
-    }
-    Ok(())
 }
 
 /// The configuration of one module directory (or single file), without variable values:

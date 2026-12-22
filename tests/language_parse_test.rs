@@ -711,10 +711,6 @@ const UNBUILT: &[(&str, &str)] = &[
         "import",
         "resource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = \"x\"\n}\n",
     ),
-    (
-        "enforced encryption",
-        "terraform {\n  encryption {\n    method \"unencrypted\" \"u\" {}\n    state {\n      method   = method.unencrypted.u\n      enforced = true\n    }\n  }\n}\nresource \"terraform_data\" \"a\" {}\n",
-    ),
 ];
 
 #[test]
@@ -851,8 +847,8 @@ fn review_refusals_and_merges() {
     let src = format!("{enforced}terraform {{\n  required_version = \">= 1.0\"\n}}\n");
     let ws = hcl(&src).unwrap();
     let tf = ws.terraform_settings.unwrap();
-    assert!(tf.encryption.is_some() && tf.required_version.is_some());
-    assert!(err_of(load(&src)).contains("not supported yet"));
+    assert!(tf.required_version.is_some());
+    assert!(tf.encryption.unwrap().state.unwrap().enforced);
     // A second encryption block, in the same file or another, is OpenTofu's error.
     let e = err_of(hcl(&format!("{enforced}{enforced}")));
     assert!(e.contains("Duplicate encryption configuration"), "{e}");

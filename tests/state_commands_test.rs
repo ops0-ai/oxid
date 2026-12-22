@@ -716,7 +716,6 @@ fn enforced_state_encryption_refuses_writes() {
 /// The commands that load the configuration: apply, destroy, `plan -out` and init's import are
 /// refused; plan, validate and init without an import run.
 #[test]
-#[ignore = "needs track A's parse-time refusal of `enforced = true` (src/hcl/mod.rs) removed"]
 fn enforced_encryption_refuses_apply_plan_out_and_init_import() {
     let db = Db::Sqlite;
     let dir = project(ENFORCED);
