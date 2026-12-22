@@ -1,0 +1,888 @@
+//! Safe concurrency end to end (design 0008, section 21): the oxid binary, `terraform_data`
+//! (built in, no provider download), real git repositories in temp directories, one shared
+//! state per test on SQLite and, with `OXID_TEST_PG_URL`, in its own PostgreSQL schema. Deletes
+//! are made by removing resource blocks.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+// ─── Harness ───
+
+/// Where the state lives: a SQLite file in the test's state directory, or a PostgreSQL schema.
+enum Db {
+    Sqlite,
+    #[cfg(feature = "postgres")]
+    Pg {
+        url: String,
+        schema: String,
+    },
+}
+
+impl Db {
+    fn env(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Db::Sqlite => Vec::new(),
+            #[cfg(feature = "postgres")]
+            Db::Pg { url, schema } => vec![
+                ("OXID_DATABASE_URL", url.clone()),
+                ("OXID_DATABASE_SCHEMA", schema.clone()),
+            ],
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn pg() -> Option<Db> {
+        let url = common::pg_url()?;
+        let schema = format!("oxid_sc_{}", uuid::Uuid::new_v4().simple());
+        Some(Db::Pg { url, schema })
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Db::Pg { url, schema } = self {
+            let (url, schema) = (url.clone(), schema.clone());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                if let Ok(pool) = sqlx::PgPool::connect(&url).await {
+                    for s in [format!("{schema}_redacted"), schema] {
+                        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {s} CASCADE"))
+                            .execute(&pool)
+                            .await;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// A SQLite test and its PostgreSQL twin.
+macro_rules! both {
+    ($scenario:ident, $sqlite:ident, $postgres:ident) => {
+        #[test]
+        fn $sqlite() {
+            $scenario(&Db::Sqlite);
+        }
+
+        #[cfg(feature = "postgres")]
+        #[test]
+        fn $postgres() {
+            if let Some(db) = Db::pg() {
+                $scenario(&db);
+            }
+        }
+    };
+}
+
+/// A test's temp root: the repositories and the shared state directory live inside it, and git
+/// never looks above it.
+struct World {
+    root: tempfile::TempDir,
+    env: Vec<(&'static str, String)>,
+}
+
+impl World {
+    fn new(db: &Db) -> World {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("state")).unwrap();
+        World {
+            root,
+            env: db.env(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn state(&self) -> PathBuf {
+        self.path("state")
+    }
+
+    /// A new repository `name` with `main.tf` = `config`, committed.
+    fn repo(&self, name: &str, config: &str) -> PathBuf {
+        let dir = self.path(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        write(&dir, config);
+        commit(&dir, "base");
+        dir
+    }
+
+    /// A clone of `from` named `name` (`args` such as `--depth=1`).
+    fn clone(&self, from: &Path, name: &str, args: &[&str]) -> PathBuf {
+        let dir = self.path(name);
+        let url = format!("file://{}", from.display());
+        let mut all = vec!["clone", "-q"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&[url.as_str(), dir.to_str().unwrap()]);
+        git(self.root.path(), &all);
+        dir
+    }
+
+    fn cmd(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+        cmd.current_dir(dir)
+            .args(["-c", ".", "-w", self.state().to_str().unwrap()])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("GIT_CEILING_DIRECTORIES", self.root.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null());
+        for var in [
+            "OXID_DATABASE_URL",
+            "OXID_DATABASE_SCHEMA",
+            "OXID_WORKSPACE",
+            "TF_WORKSPACE",
+            "OXID_TEST_FAULT",
+            "OXID_TEST_BARRIER",
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITHUB_SHA",
+            "GITLAB_CI",
+            "CI_COMMIT_SHA",
+        ] {
+            cmd.env_remove(var);
+        }
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        self.cmd(dir, args).output().unwrap()
+    }
+
+    fn apply(&self, dir: &Path, extra: &[&str]) -> Output {
+        self.run(dir, &[&["apply", "-auto-approve"], extra].concat())
+    }
+
+    /// Rows of `sql` as JSON objects: through `oxid query` on SQLite, directly on PostgreSQL
+    /// (where `oxid query` needs its own role).
+    fn query(&self, dir: &Path, sql: &str) -> Vec<serde_json::Value> {
+        #[cfg(feature = "postgres")]
+        if let Some((_, schema)) = self.env.iter().find(|(k, _)| *k == "OXID_DATABASE_SCHEMA") {
+            let url = self.env[0].1.clone();
+            let sql = format!("SELECT to_jsonb(t) FROM ({sql}) AS t");
+            let schema = schema.clone();
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    use sqlx::Connection;
+                    let mut c = sqlx::PgConnection::connect(&url).await.unwrap();
+                    sqlx::query(&format!("SET search_path TO {schema}"))
+                        .execute(&mut c)
+                        .await
+                        .unwrap();
+                    sqlx::query_scalar(&sql).fetch_all(&mut c).await.unwrap()
+                });
+        }
+        let o = self.run(dir, &["query", sql, "-f", "json"]);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success(), "query failed:\n{}", text(&o));
+        match out.find('[') {
+            Some(start) => serde_json::from_str(out[start..].trim()).unwrap(),
+            None => Vec::new(),
+        }
+    }
+
+    fn addresses(&self, dir: &Path) -> Vec<String> {
+        (self
+            .query(dir, "SELECT address FROM resources ORDER BY address")
+            .iter())
+        .map(|r| r["address"].as_str().unwrap().to_string())
+        .collect()
+    }
+
+    /// The error code of the newest refused run.
+    fn refused_code(&self, dir: &Path) -> String {
+        let rows = self.query(
+            dir,
+            "SELECT error_code FROM runs WHERE status = 'refused' ORDER BY started_at DESC LIMIT 1",
+        );
+        rows.first()
+            .and_then(|r| r["error_code"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?} failed:\n{}", text(&o));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn write(dir: &Path, config: &str) {
+    std::fs::write(dir.join("main.tf"), config).unwrap();
+}
+
+fn commit(dir: &Path, message: &str) -> String {
+    git(dir, &["add", "-A", "."]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A boolean column as either backend reads it (SQLite 0/1, PostgreSQL false/true).
+fn truthy(v: &serde_json::Value) -> bool {
+    v == &serde_json::json!(true) || v == &serde_json::json!(1)
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[track_caller]
+fn ok(o: Output) -> String {
+    let t = text(&o);
+    assert!(o.status.success(), "command failed:\n{t}");
+    t
+}
+
+#[track_caller]
+fn fails(o: Output) -> String {
+    let t = text(&o);
+    assert!(!o.status.success(), "command succeeded:\n{t}");
+    t
+}
+
+/// `terraform_data` blocks: (name, input).
+fn config(resources: &[(&str, &str)]) -> String {
+    resources
+        .iter()
+        .map(|(name, input)| {
+            format!("resource \"terraform_data\" \"{name}\" {{\n  input = \"{input}\"\n}}\n")
+        })
+        .collect()
+}
+
+/// `.oxid/` and plan files stay out of the repositories, as users ignore them.
+fn ignore_state(dir: &Path) {
+    std::fs::write(dir.join(".gitignore"), "*.tfplan\n").unwrap();
+}
+
+/// The base repository with `resources`, initialized and applied from main.
+fn base(w: &World, resources: &[(&str, &str)]) -> PathBuf {
+    let main = w.repo("main", &config(resources));
+    ignore_state(&main);
+    commit(&main, "ignore");
+    ok(w.run(&main, &["init"]));
+    ok(w.apply(&main, &[]));
+    main
+}
+
+/// A clone of main, initialized (the same shared state).
+fn checkout(w: &World, main: &Path, name: &str, args: &[&str]) -> PathBuf {
+    let dir = w.clone(main, name, args);
+    ok(w.run(&dir, &["init"]));
+    dir
+}
+
+/// Run `oxid apply` in each of `dirs` at once, all planning before any takes its locks.
+fn concurrent_applies(w: &World, dirs: &[(&Path, Vec<&str>)]) -> Vec<Output> {
+    let barrier = w.path("barrier");
+    let children: Vec<_> = dirs
+        .iter()
+        .map(|(dir, extra)| {
+            let args = [
+                &["apply", "-auto-approve", "-lock-timeout=120s"],
+                &extra[..],
+            ]
+            .concat();
+            w.cmd(dir, &args)
+                .env("OXID_TEST_BARRIER", &barrier)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let ready = || {
+        std::fs::read_dir(w.root.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("barrier.ready.")
+            })
+            .count()
+    };
+    let started = std::time::Instant::now();
+    while ready() < dirs.len() && started.elapsed().as_secs() < 120 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::write(&barrier, "").unwrap();
+    let outputs = children
+        .into_iter()
+        .map(|c| c.wait_with_output().unwrap())
+        .collect();
+    let _ = std::fs::remove_file(&barrier);
+    for e in std::fs::read_dir(w.root.path()).unwrap().flatten() {
+        if e.file_name()
+            .to_string_lossy()
+            .starts_with("barrier.ready.")
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    outputs
+}
+
+// ─── Scenarios ───
+
+/// Scenario 1: Two branches from one base each add a resource and apply concurrently: both succeed. B,
+/// without A's commit, is refused (A's resource kept); B merges A and applies: nothing deleted.
+fn branches_add_resources_concurrently(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("base", "0")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    // Each in a file of its own, so B's merge of A has no conflict.
+    std::fs::write(a.join("a.tf"), config(&[("from_a", "a")])).unwrap();
+    let a_commit = commit(&a, "add a");
+    std::fs::write(b.join("b.tf"), config(&[("from_b", "b")])).unwrap();
+    commit(&b, "add b");
+
+    for o in concurrent_applies(&w, &[(&a, vec![]), (&b, vec![])]) {
+        ok(o);
+    }
+    let all = [
+        "terraform_data.base",
+        "terraform_data.from_a",
+        "terraform_data.from_b",
+    ];
+    assert_eq!(w.addresses(&main), all);
+    let row = w.query(
+        &main,
+        "SELECT config_commit, config_dirty, config_run_id FROM resources WHERE address = 'terraform_data.from_a'",
+    );
+    assert_eq!(row[0]["config_commit"], a_commit.as_str());
+    assert!(!truthy(&row[0]["config_dirty"]));
+    assert!(row[0]["config_run_id"].is_string());
+
+    // B plans again without A's commit: it would delete from_a.
+    let t = fails(w.run(&b, &["plan"]));
+    assert!(t.contains("terraform_data.from_a (delete)"), "{t}");
+    assert_eq!(w.refused_code(&b), "stale_config");
+    let t = fails(w.apply(&b, &[]));
+    assert!(t.contains("does not contain"), "{t}");
+    assert_eq!(w.refused_code(&b), "stale_config");
+    assert_eq!(w.addresses(&main), all);
+
+    // B merges A: nothing to delete, nothing refused.
+    git(
+        &b,
+        &[
+            "pull",
+            "-q",
+            "--no-rebase",
+            "--no-edit",
+            a.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let t = ok(w.apply(&b, &[]));
+    assert!(t.contains("0 destroyed") || t.contains("No changes"), "{t}");
+    assert_eq!(w.addresses(&main), all);
+}
+both!(
+    branches_add_resources_concurrently,
+    branches_add_resources_concurrently_sqlite,
+    branches_add_resources_concurrently_postgres
+);
+
+/// Scenario 2: A changes an attribute; B (older) would revert it: refused.
+fn stale_update_refused(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "v1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&a, &config(&[("r", "v2")]));
+    commit(&a, "v2");
+    ok(w.apply(&a, &[]));
+    write(&b, &config(&[("r", "v3")]));
+    commit(&b, "v3");
+    let t = fails(w.apply(&b, &[]));
+    assert!(
+        t.contains("terraform_data.r (replace)") || t.contains("terraform_data.r (update)"),
+        "{t}"
+    );
+    assert_eq!(w.refused_code(&b), "stale_config");
+    let input = w.query(&main, "SELECT attributes_json FROM resources");
+    assert!(input[0]["attributes_json"]["input"]
+        .to_string()
+        .contains("v2"));
+}
+both!(
+    stale_update_refused,
+    stale_update_refused_sqlite,
+    stale_update_refused_postgres
+);
+
+/// Scenario 3: B saves a plan; A applies a change to the same resource; B's saved plan is refused under
+/// the lock as `stale_config` (not `plan_stale`).
+fn saved_plan_race_refused_under_lock(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "v1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&b, &config(&[("r", "b")]));
+    commit(&b, "b");
+    ok(w.run(&b, &["plan", "-out=b.tfplan"]));
+    write(&a, &config(&[("r", "a")]));
+    commit(&a, "a");
+    ok(w.apply(&a, &[]));
+    let t = fails(w.run(&b, &["apply", "b.tfplan"]));
+    assert!(t.contains("terraform_data.r"), "{t}");
+    assert_eq!(w.refused_code(&b), "stale_config");
+}
+both!(
+    saved_plan_race_refused_under_lock,
+    saved_plan_race_refused_under_lock_sqlite,
+    saved_plan_race_refused_under_lock_postgres
+);
+
+/// Scenario 4: The pin: a commit without it is refused; advance mode moves it; a `-target` apply does
+/// not; unpin restores the default; `workspace show -json` and `oxid query` show it.
+fn workspace_pin(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let first = git(&main, &["rev-parse", "HEAD"]);
+    // A side branch the main line does not contain.
+    git(&main, &["checkout", "-q", "-b", "side"]);
+    write(&main, &config(&[("r", "1"), ("side", "s")]));
+    let side = commit(&main, "side");
+    git(&main, &["checkout", "-q", "main"]);
+    write(&main, &config(&[("r", "1")]));
+
+    ok(w.run(&main, &["workspace", "pin", &side]));
+    let t = fails(w.apply(&main, &[]));
+    assert!(t.contains("does not contain the pinned commit"), "{t}");
+    assert_eq!(w.refused_code(&main), "pin_not_satisfied");
+    let shown = ok(w.run(&main, &["workspace", "show", "-json"]));
+    assert!(shown.contains(&side), "{shown}");
+
+    // Advance from the main line's commit.
+    ok(w.run(&main, &["workspace", "pin", "HEAD", "-advance"]));
+    write(&main, &config(&[("r", "2"), ("t", "x")]));
+    let second = commit(&main, "second");
+    ok(w.apply(&main, &["-target=terraform_data.t"]));
+    let pin =
+        |w: &World| w.query(&main, "SELECT pin_commit, pin_advance FROM workspaces")[0].clone();
+    assert_eq!(
+        pin(&w)["pin_commit"],
+        first.as_str(),
+        "a -target apply does not advance"
+    );
+    ok(w.apply(&main, &[]));
+    assert_eq!(pin(&w)["pin_commit"], second.as_str());
+    assert!(truthy(&pin(&w)["pin_advance"]));
+    // Uncommitted changes are refused while pinned.
+    write(&main, &config(&[("r", "3"), ("t", "x")]));
+    fails(w.apply(&main, &[]));
+    assert_eq!(w.refused_code(&main), "pin_not_satisfied");
+
+    ok(w.run(&main, &["workspace", "unpin"]));
+    assert!(pin(&w)["pin_commit"].is_null());
+    ok(w.apply(&main, &[]));
+    let runs = w.query(
+        &main,
+        "SELECT operation FROM runs WHERE operation LIKE 'workspace %' ORDER BY started_at",
+    );
+    assert_eq!(runs.len(), 3, "{runs:?}");
+}
+both!(workspace_pin, workspace_pin_sqlite, workspace_pin_postgres);
+
+/// Scenario 5a: Outside a repository nothing is recorded and nothing refused.
+fn no_git_records_nothing(db: &Db) {
+    let w = World::new(db);
+    let dir = w.path("plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, &config(&[("a", "1"), ("b", "1")]));
+    ok(w.run(&dir, &["init"]));
+    ok(w.apply(&dir, &[]));
+    write(&dir, &config(&[("a", "2")]));
+    ok(w.apply(&dir, &[]));
+    let rows = w.query(&dir, "SELECT config_commit, config_hash FROM resources");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["config_commit"].is_null());
+    assert!(rows[0]["config_hash"].is_string());
+}
+both!(
+    no_git_records_nothing,
+    no_git_records_nothing_sqlite,
+    no_git_records_nothing_postgres
+);
+
+/// Scenario 5b: A depth-1 clone: the parent commit's writes are contained; an older writer's update is
+/// warned and keeps its writer, its delete is refused until the history is fetched.
+fn shallow_clone(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("old", "1"), ("new", "1")]);
+    let c1 = git(&main, &["rev-parse", "HEAD"]);
+    write(&main, &config(&[("old", "1"), ("new", "2")]));
+    commit(&main, "c2");
+    ok(w.apply(&main, &[]));
+    // c3: changes both, so `new` (written by c2, the parent) and `old` (written by c1).
+    write(&main, &config(&[("old", "2"), ("new", "3")]));
+    commit(&main, "c3");
+    let shallow = checkout(&w, &main, "shallow", &["--depth=1"]);
+    let t = ok(w.apply(&shallow, &[]));
+    assert!(t.contains("cannot be checked"), "{t}");
+    let old = w.query(
+        &main,
+        "SELECT config_commit FROM resources WHERE address = 'terraform_data.old'",
+    );
+    assert_eq!(
+        old[0]["config_commit"],
+        c1.as_str(),
+        "the unchecked update keeps its writer"
+    );
+
+    // c4 removes `old`: a delete over a writer the clone cannot check.
+    write(&main, &config(&[("new", "3")]));
+    commit(&main, "c4");
+    git(&shallow, &["fetch", "-q", "--depth=1", "origin", "main"]);
+    git(&shallow, &["reset", "-q", "--hard", "FETCH_HEAD"]);
+    fails(w.apply(&shallow, &[]));
+    assert_eq!(w.refused_code(&shallow), "stale_config");
+    git(&shallow, &["fetch", "-q", "--unshallow"]);
+    ok(w.apply(&shallow, &[]));
+    assert_eq!(w.addresses(&main), ["terraform_data.new"]);
+}
+both!(shallow_clone, shallow_clone_sqlite, shallow_clone_postgres);
+
+/// Scenario 6: Eight concurrent applies of disjoint resources: all succeed, no lost rows, eight runs and
+/// eight history rows, each joined to its run.
+fn eight_concurrent_applies(db: &Db) {
+    let w = World::new(db);
+    let names: Vec<String> = (0..8).map(|i| format!("r{i}")).collect();
+    let resources: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "x")).collect();
+    // An empty base applied first, so the workspace exists; then all eight in one commit.
+    let main = base(&w, &[]);
+    write(&main, &config(&resources));
+    commit(&main, "eight");
+    let targets: Vec<String> = names
+        .iter()
+        .map(|n| format!("-target=terraform_data.{n}"))
+        .collect();
+    let jobs: Vec<(&Path, Vec<&str>)> = targets
+        .iter()
+        .map(|t| (main.as_path(), vec![t.as_str()]))
+        .collect();
+    for o in concurrent_applies(&w, &jobs) {
+        ok(o);
+    }
+    assert_eq!(w.addresses(&main).len(), 8);
+    let runs = w.query(
+        &main,
+        "SELECT COUNT(*) AS n FROM runs WHERE operation = 'apply' AND status = 'succeeded' AND resources_succeeded = 1",
+    );
+    assert_eq!(runs[0]["n"], 8);
+    let joined = w.query(
+        &main,
+        "SELECT COUNT(DISTINCT h.run_id) AS n FROM resource_history h JOIN runs r ON r.id = h.run_id \
+         JOIN resources x ON x.address = h.address AND x.config_run_id = r.id WHERE h.action = 'create'",
+    );
+    assert_eq!(joined[0]["n"], 8);
+}
+both!(
+    eight_concurrent_applies,
+    eight_concurrent_applies_sqlite,
+    eight_concurrent_applies_postgres
+);
+
+/// Scenario 7: `-allow-stale` applies what was refused, recorded in the run; 9. the address deleted that
+/// way is then not re-created by an older branch.
+fn allow_stale_then_recreate(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("keep", "1"), ("gone", "1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    // A rewrites `gone`; B (older, without A) removes it.
+    write(&a, &config(&[("keep", "1"), ("gone", "2")]));
+    commit(&a, "a");
+    ok(w.apply(&a, &[]));
+    write(&b, &config(&[("keep", "1")]));
+    commit(&b, "b");
+    fails(w.apply(&b, &[]));
+    let t = ok(w.apply(&b, &["-allow-stale"]));
+    assert!(t.contains("-allow-stale"), "{t}");
+    assert_eq!(w.addresses(&main), ["terraform_data.keep"]);
+    let run = w.query(
+        &main,
+        "SELECT allow_stale, provenance_json FROM runs WHERE operation = 'apply' ORDER BY started_at DESC LIMIT 1",
+    );
+    assert!(truthy(&run[0]["allow_stale"]));
+    assert_eq!(
+        run[0]["provenance_json"]["stale_overridden"],
+        serde_json::json!(["terraform_data.gone"])
+    );
+    // A, which never saw B's delete, would re-create `gone`: refused.
+    let t = fails(w.apply(&a, &[]));
+    assert!(t.contains("terraform_data.gone (re-create)"), "{t}");
+    assert_eq!(w.refused_code(&a), "stale_config");
+}
+both!(
+    allow_stale_then_recreate,
+    allow_stale_then_recreate_sqlite,
+    allow_stale_then_recreate_postgres
+);
+
+/// Scenario 8: A branch applied, squash-merged and deleted: the main line's next change is allowed.
+fn squash_merge_is_contained(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let feat = checkout(&w, &main, "feat", &[]);
+    write(&feat, &config(&[("r", "1"), ("x", "f")]));
+    commit(&feat, "feature");
+    ok(w.apply(&feat, &[]));
+    git(&main, &["fetch", "-q", feat.to_str().unwrap(), "main:feat"]);
+    git(&main, &["merge", "-q", "--squash", "feat"]);
+    commit(&main, "squash");
+    git(&main, &["branch", "-q", "-D", "feat"]);
+    // A fresh clone has no object of the branch's commit.
+    let fresh = checkout(&w, &main, "fresh", &[]);
+    write(&fresh, &config(&[("r", "1"), ("x", "g")]));
+    commit(&fresh, "change x");
+    ok(w.apply(&fresh, &[]));
+}
+both!(
+    squash_merge_is_contained,
+    squash_merge_is_contained_sqlite,
+    squash_merge_is_contained_postgres
+);
+
+/// Scenario 10: A writer with uncommitted changes: another checkout at the same commit is refused, its
+/// own checkout is not.
+fn dirty_writer(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&a, &config(&[("r", "1"), ("wip", "1")]));
+    ok(w.apply(&a, &[]));
+    let dirty = w.query(
+        &main,
+        "SELECT config_dirty FROM resources WHERE address = 'terraform_data.wip'",
+    );
+    assert!(truthy(&dirty[0]["config_dirty"]));
+    fails(w.apply(&b, &[]));
+    assert_eq!(w.refused_code(&b), "stale_config");
+    write(&a, &config(&[("r", "1"), ("wip", "2")]));
+    ok(w.apply(&a, &[]));
+}
+both!(dirty_writer, dirty_writer_sqlite, dirty_writer_postgres);
+
+/// Scenario 11: A renames a resource with a `moved` block; B (older) would delete the new address.
+fn moved_rows_take_the_revision(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("old", "1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    let moved = format!(
+        "{}moved {{\n  from = terraform_data.old\n  to   = terraform_data.new\n}}\n",
+        config(&[("new", "1")])
+    );
+    write(&a, &moved);
+    commit(&a, "rename");
+    ok(w.apply(&a, &[]));
+    write(&b, &config(&[("old", "1"), ("other", "1")]));
+    commit(&b, "b");
+    let t = fails(w.apply(&b, &[]));
+    assert!(t.contains("terraform_data.new (delete)"), "{t}");
+    assert_eq!(w.addresses(&main), ["terraform_data.new"]);
+}
+both!(
+    moved_rows_take_the_revision,
+    moved_rows_take_the_revision_sqlite,
+    moved_rows_take_the_revision_postgres
+);
+
+/// The upgrade with the released binary itself, when `OXID_TEST_RELEASE_0_10_0` names it (the
+/// suite downloads nothing): state 0.10.0 wrote upgrades and keeps working, and 0.10.0 then
+/// refuses it as newer.
+fn release_0_10_0_round_trip(db: &Db) {
+    let Ok(release) = std::env::var("OXID_TEST_RELEASE_0_10_0") else {
+        eprintln!("skipped: OXID_TEST_RELEASE_0_10_0 unset");
+        return;
+    };
+    let w = World::new(db);
+    let dir = w.path("upgrade");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, &config(&[("kept", "0.10")]));
+    let old = |args: &[&str]| {
+        let cmd = w.cmd(&dir, args);
+        let mut real = Command::new(&release);
+        real.current_dir(&dir).args(cmd.get_args());
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => real.env(k, v),
+                None => real.env_remove(k),
+            };
+        }
+        real.stdin(Stdio::null()).output().unwrap()
+    };
+    ok(old(&["init"]));
+    ok(old(&["apply", "-auto-approve"]));
+    let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    write(&dir, &config(&[("kept", "0.11"), ("added", "0.11")]));
+    ok(w.apply(&dir, &[]));
+    assert_eq!(w.addresses(&dir).len(), 2);
+    let t = fails(old(&["plan"]));
+    assert!(t.contains("newer") || t.contains("schema"), "{t}");
+}
+#[test]
+#[ignore = "needs OXID_TEST_RELEASE_0_10_0, the released binary"]
+fn release_0_10_0_round_trip_sqlite() {
+    release_0_10_0_round_trip(&Db::Sqlite);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "needs OXID_TEST_RELEASE_0_10_0, the released binary"]
+fn release_0_10_0_round_trip_postgres() {
+    if let Some(db) = Db::pg() {
+        release_0_10_0_round_trip(&db);
+    }
+}
+
+/// Scenario 5c: a copy without `.git` (a tarball in CI) over rows written from a checkout: its
+/// update and delete are refused, its creates are not, and nothing loses its writer.
+fn no_git_over_recorded_rows(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("a", "1"), ("b", "1")]);
+    let plain = w.path("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    write(&plain, &config(&[("a", "2")]));
+    ok(w.run(&plain, &["init"]));
+    let t = fails(w.apply(&plain, &[]));
+    assert!(
+        t.contains("terraform_data.a (") && t.contains("terraform_data.b (delete)"),
+        "{t}"
+    );
+    assert_eq!(w.refused_code(&plain), "stale_config");
+    write(&plain, &config(&[("a", "1"), ("b", "1"), ("c", "1")]));
+    ok(w.apply(&plain, &[]));
+    let rows = w.query(
+        &main,
+        "SELECT address, config_commit FROM resources ORDER BY address",
+    );
+    assert!(rows[0]["config_commit"].is_string() && rows[1]["config_commit"].is_string());
+    assert!(rows[2]["config_commit"].is_null(), "{rows:?}");
+}
+both!(
+    no_git_over_recorded_rows,
+    no_git_over_recorded_rows_sqlite,
+    no_git_over_recorded_rows_postgres
+);
+
+/// Scenario 9: A removes a resource and applies; B (older) still declares it: refused.
+fn recreate_refused(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("keep", "1"), ("gone", "1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&a, &config(&[("keep", "1")]));
+    commit(&a, "remove gone");
+    ok(w.apply(&a, &[]));
+    write(&b, &config(&[("keep", "1"), ("gone", "1"), ("other", "1")]));
+    commit(&b, "other");
+    let t = fails(w.apply(&b, &[]));
+    assert!(t.contains("terraform_data.gone (re-create)"), "{t}");
+    assert_eq!(w.addresses(&main), ["terraform_data.keep"]);
+}
+both!(
+    recreate_refused,
+    recreate_refused_sqlite,
+    recreate_refused_postgres
+);
+
+/// A resource with `lifecycle { destroy = false }` that B (older) does not declare would be
+/// forgotten: refused like a delete.
+fn inferred_forget_refused(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("keep", "1")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    std::fs::write(
+        a.join("kept.tf"),
+        "resource \"terraform_data\" \"kept\" {\n  input = \"a\"\n  lifecycle {\n    destroy = false\n  }\n}\n",
+    )
+    .unwrap();
+    commit(&a, "kept");
+    ok(w.apply(&a, &[]));
+    write(&b, &config(&[("keep", "2")]));
+    commit(&b, "b");
+    let t = fails(w.apply(&b, &[]));
+    assert!(t.contains("terraform_data.kept (forget)"), "{t}");
+    assert_eq!(w.addresses(&main).len(), 2);
+}
+both!(
+    inferred_forget_refused,
+    inferred_forget_refused_sqlite,
+    inferred_forget_refused_postgres
+);
+
+/// The upgrade: a SQLite database written by the released 0.10.0 binary opens, migrates to 11,
+/// plans no changes and applies.
+#[test]
+fn database_from_0_10_0_upgrades() {
+    let w = World::new(&Db::Sqlite);
+    let dir = w.path("upgrade");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upgrade/oxid-0.10.0.db");
+    std::fs::copy(fixture, w.state().join("oxid.db")).unwrap();
+    std::fs::write(
+        dir.join("main.tf"),
+        "resource \"terraform_data\" \"kept\" {\n  input = \"from-0.10\"\n}\n\noutput \"kept\" {\n  value = terraform_data.kept.output\n}\n",
+    )
+    .unwrap();
+    let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let version = w.query(&dir, "SELECT MAX(version) AS v FROM schema_migrations");
+    assert_eq!(version[0]["v"], 11);
+    std::fs::write(
+        dir.join("main.tf"),
+        "resource \"terraform_data\" \"kept\" {\n  input = \"from-0.11\"\n}\n",
+    )
+    .unwrap();
+    ok(w.apply(&dir, &[]));
+    let rows = w.query(&dir, "SELECT attributes_json, config_hash FROM resources");
+    assert!(rows[0]["attributes_json"]["input"]
+        .to_string()
+        .contains("from-0.11"));
+    assert!(rows[0]["config_hash"].is_string());
+}
