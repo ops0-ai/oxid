@@ -1309,25 +1309,60 @@ fn after_unknown(v: Option<&serde_json::Value>) -> serde_json::Value {
 /// A resource instance in plan JSON's `planned_values` or `prior_state` (`values: None`: a
 /// forgotten one, which OpenTofu lists without values).
 fn resource_json(c: &PlannedChange, values: Option<&serde_json::Value>) -> serde_json::Value {
-    let (_, mode, resource_type, name) = address_parts(&c.address);
-    let mut entry = serde_json::json!({
-        "address": c.address,
-        "mode": mode,
-        "type": resource_type,
-        "name": name,
-        "provider_name": normalize_provider_name(&c.provider_source),
-        "schema_version": 0,
-        "sensitive_values": marked_sensitive_values(values, c),
-    });
-    if let Some(ref idx) = c.index {
-        entry["index"] = idx.clone();
+    let object = resource_object(
+        &c.address,
+        &c.provider_source,
+        c.index.clone(),
+        0,
+        false,
+        values,
+        &c.sensitive_attrs,
+    );
+    serde_json::to_value(object).unwrap_or_default()
+}
+
+/// A resource instance as OpenTofu's plan and state JSON write one, from its oxid `values`
+/// (with type wrappers) and the sensitive `marks` of its attributes: the one builder of
+/// [`ResourceObject`]s.
+pub fn resource_object(
+    address: &str,
+    provider_source: &str,
+    index: Option<serde_json::Value>,
+    schema_version: i64,
+    tainted: bool,
+    values: Option<&serde_json::Value>,
+    marks: &[String],
+) -> crate::cli_json::ResourceObject {
+    let (_, mode, resource_type, name) = address_parts(address);
+    crate::cli_json::ResourceObject {
+        address: address.to_string(),
+        mode: mode.to_string(),
+        resource_type,
+        name,
+        index,
+        provider_name: normalize_provider_name(provider_source),
+        schema_version,
+        tainted,
+        sensitive_values: sensitive_values_of(values, marks),
+        // None known yet: no `values`, as OpenTofu writes it.
+        values: values
+            .map(|v| omit_unknowns(&plain(v)))
+            .filter(|v| v.as_object().is_none_or(|m| !m.is_empty())),
     }
-    // None known yet: no `values`, as OpenTofu writes it.
-    let values = values.map(|v| omit_unknowns(&plain(v)));
-    if let Some(v) = values.filter(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
-        entry["values"] = v;
-    }
-    entry
+}
+
+/// The `root_module` of state JSON (`show -json` without a plan): the resources, in the order
+/// given, nested by module instance as plan JSON's `prior_state` nests them.
+pub fn state_root_module(resources: Vec<crate::cli_json::ResourceObject>) -> serde_json::Value {
+    module_tree(
+        resources
+            .into_iter()
+            .map(|r| {
+                let module = address_parts(&r.address).0;
+                (module, serde_json::to_value(r).unwrap_or_default())
+            })
+            .collect(),
+    )
 }
 
 /// Resource objects (with the module address of each, in the order given) nested by module
@@ -1746,6 +1781,11 @@ fn marked_sensitive_values(
     state: Option<&serde_json::Value>,
     c: &PlannedChange,
 ) -> serde_json::Value {
+    sensitive_values_of(state, &c.sensitive_attrs)
+}
+
+/// [`marked_sensitive_values`] by the marks alone.
+fn sensitive_values_of(state: Option<&serde_json::Value>, paths: &[String]) -> serde_json::Value {
     use serde_json::Value as Json;
     /// Sets `true` in `m` (the marks of `v`) at `steps`; false when `v` has no such part.
     fn mark_at(v: &Json, m: &mut Json, steps: &[Json]) -> bool {
@@ -1780,7 +1820,7 @@ fn marked_sensitive_values(
         return serde_json::json!(false);
     };
     let mut marks = build_sensitive_values(Some(state));
-    for k in &c.sensitive_attrs {
+    for k in paths {
         let (top, steps) = crate::cty::path::path_steps(k);
         let precise = match (state.get(top), steps, marks.get_mut(top)) {
             (Some(v), Some(steps), Some(m)) => mark_at(v, m, &steps),

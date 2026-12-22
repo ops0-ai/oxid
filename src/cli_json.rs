@@ -4,6 +4,8 @@
 //! its `result`.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use serde::Serialize;
 
@@ -29,6 +31,33 @@ impl<T: Serialize> Document<T> {
             payload,
         }
     }
+}
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static PAYLOAD: Mutex<Option<String>> = Mutex::new(None);
+
+/// This run prints a [`Document`] (`main`, for a command given `--json`).
+pub fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Whether this run prints a [`Document`].
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// The command's result, kept for `main` to print once the command has ended (nothing unless
+/// [`enable`]d): a later one replaces it.
+pub fn emit<T: Serialize>(payload: T) {
+    if ENABLED.load(Ordering::Relaxed) {
+        let doc = serde_json::to_string(&Document::new(payload)).expect("payloads serialize");
+        *PAYLOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc);
+    }
+}
+
+/// The document [`emit`] kept, as JSON text.
+pub fn take() -> Option<String> {
+    PAYLOAD.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// What a command of section 5.12 prints on stdout when it fails with `--json`, alone.
@@ -78,7 +107,8 @@ impl ErrorObject {
             .and_then(|r| r.details.clone());
         ErrorObject {
             code,
-            message: format!("{e:#}"),
+            // Every secret the run noted masked, as oxid's payloads always are.
+            message: crate::executor::eval::mask_run_secrets(&format!("{e:#}")),
             hint: entry.hint,
             next: entry.next,
             details,
@@ -111,7 +141,9 @@ pub struct StateShow {
     pub updated_at: String,
 }
 
-/// A resource instance in OpenTofu's state JSON (`values.root_module.resources[]`).
+/// A resource instance in OpenTofu's state JSON (`values.root_module.resources[]`), as plan
+/// JSON's `planned_values` and `prior_state` write one too (`output::formatter::resource_object`
+/// builds every one).
 #[derive(Debug, Serialize)]
 pub struct ResourceObject {
     pub address: String,
@@ -126,7 +158,9 @@ pub struct ResourceObject {
     pub schema_version: i64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tainted: bool,
-    pub values: serde_json::Value,
+    /// None: none known (a planned object), or an empty object, as OpenTofu leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<serde_json::Value>,
     pub sensitive_values: serde_json::Value,
 }
 
@@ -173,11 +207,13 @@ pub struct StateMigrate {
     pub versions: Vec<i64>,
 }
 
-/// `taint` (`tainted: true`) and `untaint` (`false`): the instance and its status now.
+/// `taint` and `untaint`: the instance, whether it is tainted now (null: not in state, with
+/// `-allow-missing`), and whether the command changed it (not when already tainted).
 #[derive(Debug, Serialize)]
 pub struct Taint {
     pub address: String,
-    pub tainted: bool,
+    pub tainted: Option<bool>,
+    pub changed: bool,
 }
 
 /// `workspace list`: every workspace by name, the selected one, and the environment variable
@@ -281,14 +317,14 @@ pub struct ImportResource {
     pub id: String,
 }
 
-/// `init`: each provider and how it was installed, the Terraform state imported, if any, and
-/// the warnings the text output prints (the lock file, the git-ignore hint). Module
-/// installation lines are progress, for stderr.
+/// `init`: each provider and how it was installed, and the Terraform state imported, if any.
+/// Module installation and warnings (the lock file, the git-ignore hint) go to stderr, as all
+/// of a `--json` command's text does. A provider that failed fails init, each error in the
+/// error document's `details.failed`.
 #[derive(Debug, Serialize)]
 pub struct Init {
     pub providers: Vec<InitProvider>,
     pub imported_state: Option<InitImport>,
-    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -308,8 +344,8 @@ pub struct InitImport {
     pub skipped: usize,
 }
 
-/// `refresh`: the instances whose state was updated, and those the providers reported gone
-/// (removed from state).
+/// `refresh`: the instances whose state the refresh wrote, and those the providers reported
+/// gone (removed from state).
 #[derive(Debug, Serialize)]
 pub struct Refresh {
     pub refreshed: Vec<String>,
@@ -318,8 +354,8 @@ pub struct Refresh {
 
 /// `show --json` with no plan file: the state in OpenTofu's `show -json` format, printed as it
 /// is (not in a [`Document`]). An empty state is `{"format_version": "1.0"}`, as tofu prints.
-/// Like `tofu show -json` and oxid's plan JSON, it holds sensitive values in plain text,
-/// marked in `sensitive_values`.
+/// An OpenTofu format, so like `tofu show -json` and plan JSON it holds sensitive values in
+/// plain text, marked in `sensitive_values`; oxid's own payloads above always mask them.
 #[derive(Debug, Serialize)]
 pub struct ShowState {
     /// `"1.0"`.

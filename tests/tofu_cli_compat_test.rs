@@ -89,10 +89,11 @@ fn usage_errors_exit_1_and_unknown_flags_are_refused() {
     usage_error(oxid(d, &["plan", "-refresh=maybe"]), "invalid value");
     usage_error(oxid(d, &["nosuchcommand"]), "unrecognized subcommand");
     usage_error(oxid(d, &["import", "terraform_data.a"]), "<ID>");
-    // OpenTofu 1.11.5's words for `-json` on a command without it, not an internal flag name.
-    let o = oxid(d, &["state", "show", "-json", "terraform_data.a"]);
+    // OpenTofu 1.11.5's words for `-json` on a command without it (`graph`; `state show` has
+    // it since 0.10), not an internal flag name.
+    let o = oxid(d, &["graph", "-json"]);
     usage_error(o, "flag provided but not defined: -json");
-    assert!(!text(&oxid(d, &["state", "show", "-json", "x"])).contains("ui-json"));
+    assert!(!text(&oxid(d, &["graph", "-json"])).contains("ui-json"));
     usage_error(
         oxid_env(d, &["version"], &[("TF_CLI_ARGS", "-foo")]),
         "flag provided but not defined: -foo",

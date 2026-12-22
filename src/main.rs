@@ -319,6 +319,11 @@ enum Commands {
         /// .terraform.lock.hcl, and install what it records
         #[arg(long, value_name = "MODE", value_parser = ["readonly"])]
         lockfile: Option<String>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show execution plan (resource-level create/update/delete)
@@ -356,10 +361,11 @@ enum Commands {
         mode: PlanModeArgs,
     },
 
-    /// Show a saved plan file (from `oxid plan -out=<file>`)
+    /// Show a saved plan file (from `oxid plan -out=<file>`), or with `-json` and no file the
+    /// state, as `tofu show -json`
     Show {
         /// Path to saved plan file
-        plan_file: String,
+        plan_file: Option<String>,
 
         /// Output as JSON (machine-parseable)
         #[arg(long, alias = "ui-json")]
@@ -427,6 +433,11 @@ enum Commands {
         /// Refresh only specific resource address(es) and what they depend on
         #[arg(short, long)]
         target: Vec<String>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Mark a resource instance as tainted, so the next plan replaces it
@@ -437,6 +448,11 @@ enum Commands {
         /// Succeed, with a warning, when the instance is not in state
         #[arg(long)]
         allow_missing: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Remove the tainted mark of a resource instance
@@ -447,6 +463,11 @@ enum Commands {
         /// Succeed, with a warning, when the instance is not in state
         #[arg(long)]
         allow_missing: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Sync state from Terraform remote backend (S3) or local tfstate
@@ -474,6 +495,11 @@ enum Commands {
 
         /// Provider resource ID
         id: Option<String>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run a SQL query against the state database
@@ -507,7 +533,12 @@ enum Commands {
     },
 
     /// List providers and their versions
-    Providers,
+    Providers {
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Detect drift between state and real infrastructure
     ///
@@ -516,6 +547,11 @@ enum Commands {
         /// Skip provider refresh (only compare config vs state addresses)
         #[arg(long)]
         no_refresh: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show output values from state
@@ -599,18 +635,33 @@ enum StateCommands {
         /// comma-separated filters must all match
         #[arg(long)]
         filter: Option<String>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show details for a specific resource
     Show {
         /// Resource address (e.g. aws_instance.web)
         address: String,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Remove a resource, or every resource in a module instance, from state without destroying it
     Rm {
         /// Resource address, or module instance (`module.a`, `module.a[0]`), to remove
         address: String,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Move a resource, or every resource in a module instance, to a new address in state
@@ -619,6 +670,11 @@ enum StateCommands {
         source: String,
         /// Destination resource address, or module instance
         destination: String,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Release a lock left behind by a crashed run (use `__workspace__` for the workspace lock),
@@ -631,6 +687,11 @@ enum StateCommands {
         /// Release all the locks of this run (an id from `runs`)
         #[arg(long)]
         run: Option<String>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Save the objects a failed run could not, from its `.oxid/errored-<run_id>.json`
@@ -669,6 +730,11 @@ enum StateCommands {
         /// Skip the confirmation prompt
         #[arg(long)]
         auto_approve: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Apply the state database's pending schema migrations and print each version (every
@@ -678,6 +744,11 @@ enum StateCommands {
         /// database still creates an empty OXID_DATABASE_SCHEMA that does not exist yet
         #[arg(long)]
         dry_run: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -699,6 +770,11 @@ enum ImportCommands {
         /// Path to .tfstate file, or `-` to read it from standard input (`tofu state pull |
         /// oxid import tfstate -`); omit to auto-detect the backend from .tf files
         path: Option<String>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 
     /// Import a single resource by provider ID
@@ -707,17 +783,32 @@ enum ImportCommands {
         address: String,
         /// Provider resource ID
         id: String,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum WorkspaceCommands {
     /// List all workspaces
-    List,
+    List {
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a new workspace
     New {
         /// Workspace name
         name: String,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
     /// Select a workspace
     Select {
@@ -727,9 +818,19 @@ enum WorkspaceCommands {
         /// Create the workspace if it does not exist
         #[arg(long, value_name = "BOOL", default_value = "false", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         or_create: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
     /// Print the name of the selected workspace
-    Show,
+    Show {
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete a workspace
     Delete {
         /// Workspace name
@@ -738,6 +839,11 @@ enum WorkspaceCommands {
         /// Delete it even if it still tracks resources (they are forgotten, not destroyed)
         #[arg(long)]
         force: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -962,20 +1068,39 @@ async fn main() -> Result<()> {
     if let Some(v) = (args[1..=flags].iter_mut()).find(|a| *a == "-version" || *a == "--version") {
         *v = "version".into();
     }
+    let given = args.clone();
     let args = with_env_args(&command, args)
         .and_then(|args| tf_style_args(&command, args))
         .unwrap_or_else(|e| {
+            report_usage_error(&command, &given, &e);
             eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
             telemetry::exit(1)
         });
-    let matches = command
-        .try_get_matches_from(args)
-        .unwrap_or_else(|e| usage_error(e));
-    let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
-        .unwrap_or_else(|e| usage_error(e));
+    // A usage error (not `--help`) as `-json` asks for it too, then clap's text.
+    let usage = |e: clap::Error| -> ! {
+        if e.use_stderr() {
+            let message = e.render().to_string();
+            report_usage_error(
+                &command,
+                &given,
+                message.trim_start_matches("error: ").trim(),
+            );
+        }
+        usage_error(e)
+    };
+    let matches = match command.clone().try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(e) => usage(e),
+    };
+    let mut cli =
+        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| usage(e));
     if let Some(dir) = &cli.chdir {
         if let Err(e) = std::env::set_current_dir(dir) {
-            eprintln!("Error handling -chdir option: chdir {}: {e}", dir.display());
+            let message = format!("Error handling -chdir option: chdir {}: {e}", dir.display());
+            if json_document(&cli.command) {
+                print_error_document(&state::error::Refused::error("usage", message.clone()));
+            }
+            eprintln!("{message}");
             telemetry::exit(1);
         }
     }
@@ -1011,7 +1136,7 @@ async fn main() -> Result<()> {
             mode,
             ..
         } => mode.options(target, *refresh, true),
-        Commands::Refresh { target } => {
+        Commands::Refresh { target, .. } => {
             let opts = PlanOptions {
                 refresh_only: true,
                 targets: target.clone(),
@@ -1027,6 +1152,9 @@ async fn main() -> Result<()> {
         _ => Ok(PlanOptions::default()),
     }
     .unwrap_or_else(|e| {
+        if json_document(&cli.command) {
+            print_error_document(&e);
+        }
         eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
         telemetry::exit(1)
     });
@@ -1076,6 +1204,20 @@ async fn main() -> Result<()> {
         m = sub;
     }
     let root = telemetry::root_span(&captured.provenance, &command.join(" "));
+    // `--json` of design 0007, 5.12: stdout gets one document, everything else goes to stderr.
+    let document = json_document(&cli.command);
+    if document {
+        cli_json::enable();
+    }
+    let text_to_stderr = match document.then(StdoutToStderr::new).transpose() {
+        Ok(guard) => guard,
+        Err(e) => {
+            print_error_document(&e);
+            telemetry::shutdown();
+            return Err(e);
+        }
+    };
+    // A panic prints no document (design 0004's panic hook comes with the 0.11 envelope).
     let result = async {
         let result = match cli.command {
             Commands::Init {
@@ -1113,7 +1255,14 @@ async fn main() -> Result<()> {
             Commands::Show {
                 ref plan_file,
                 json,
-            } => cmd_show(plan_file, json),
+            } => match plan_file {
+                Some(plan_file) => cmd_show(plan_file, json),
+                None if json => cmd_show_state(&cli).await,
+                None => Err(anyhow::anyhow!(
+                    "oxid show needs a plan file (from `oxid plan -out=FILE`); `oxid show -json` \
+                     prints the state"
+                )),
+            },
             Commands::Apply {
                 ref plan_file,
                 auto_approve,
@@ -1128,10 +1277,12 @@ async fn main() -> Result<()> {
             Commands::Taint {
                 ref address,
                 allow_missing,
+                ..
             } => cmd_taint(&cli, address, true, allow_missing).await,
             Commands::Untaint {
                 ref address,
                 allow_missing,
+                ..
             } => cmd_taint(&cli, address, false, allow_missing).await,
             Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
             Commands::State { ref command } => cmd_state(&cli, command).await,
@@ -1139,11 +1290,12 @@ async fn main() -> Result<()> {
                 ref command,
                 ref address,
                 ref id,
+                json,
             } => match (command, address, id) {
                 (Some(command), _, _) => cmd_import(&cli, command).await,
                 (None, Some(address), Some(id)) => {
                     let (address, id) = (address.clone(), id.clone());
-                    cmd_import(&cli, &ImportCommands::Resource { address, id }).await
+                    cmd_import(&cli, &ImportCommands::Resource { address, id, json }).await
                 }
                 _ => unreachable!("clap requires a subcommand or ADDRESS and ID"),
             },
@@ -1157,8 +1309,8 @@ async fn main() -> Result<()> {
             },
             Commands::Workspace { ref command } => cmd_workspace(&cli, command).await,
             Commands::Graph { ref graph_type } => cmd_graph(&cli, graph_type).await,
-            Commands::Providers => cmd_providers(&cli).await,
-            Commands::Drift { no_refresh } => cmd_drift(&cli, !no_refresh).await,
+            Commands::Providers { .. } => cmd_providers(&cli).await,
+            Commands::Drift { no_refresh, .. } => cmd_drift(&cli, !no_refresh).await,
             Commands::Output {
                 ref name,
                 json,
@@ -1190,6 +1342,19 @@ async fn main() -> Result<()> {
     }
     .instrument(root)
     .await;
+    drop(text_to_stderr);
+    if document {
+        // Drift's exit status 2 is a result: its payload, not an error.
+        let printed = match &result {
+            Err(e) if e.downcast_ref::<ExitStatus>().is_none() => {
+                serde_json::to_string(&cli_json::ErrorDocument::from_error(e)).ok()
+            }
+            _ => cli_json::take(),
+        };
+        if let Some(doc) = printed {
+            println!("{doc}");
+        }
+    }
     // The root span has ended: flushed with everything else.
     if let Some(ExitStatus(code)) = result.as_ref().err().and_then(|e| e.downcast_ref()) {
         telemetry::exit(*code);
@@ -1231,6 +1396,167 @@ impl std::fmt::Display for ExitStatus {
 }
 
 impl std::error::Error for ExitStatus {}
+
+/// Whether the command was given design 0007's `--json` (5.12): its result, or its error, is
+/// then one document on stdout. Not the `--json` that `plan`, `show`, `apply`, `destroy`,
+/// `output`, `validate`, `version` and `history` had before, which keeps its own output.
+fn json_document(command: &Commands) -> bool {
+    match command {
+        Commands::Init { json, .. }
+        | Commands::Refresh { json, .. }
+        | Commands::Taint { json, .. }
+        | Commands::Untaint { json, .. }
+        | Commands::Providers { json }
+        | Commands::Drift { json, .. } => *json,
+        Commands::Import { command, json, .. } => {
+            *json
+                || matches!(
+                    command,
+                    Some(
+                        ImportCommands::Tfstate { json: true, .. }
+                            | ImportCommands::Resource { json: true, .. }
+                    )
+                )
+        }
+        Commands::State {
+            command:
+                StateCommands::List { json, .. }
+                | StateCommands::Show { json, .. }
+                | StateCommands::Rm { json, .. }
+                | StateCommands::Mv { json, .. }
+                | StateCommands::Unlock { json, .. }
+                | StateCommands::ReplaceProvider { json, .. }
+                | StateCommands::Migrate { json, .. },
+        } => *json,
+        Commands::Workspace {
+            command:
+                WorkspaceCommands::List { json }
+                | WorkspaceCommands::Show { json }
+                | WorkspaceCommands::New { json, .. }
+                | WorkspaceCommands::Select { json, .. }
+                | WorkspaceCommands::Delete { json, .. },
+        } => *json,
+        _ => false,
+    }
+}
+
+/// `e` as the error document, on stdout.
+fn print_error_document(e: &anyhow::Error) {
+    if let Ok(doc) = serde_json::to_string(&cli_json::ErrorDocument::from_error(e)) {
+        println!("{doc}");
+    }
+}
+
+/// A command line refused before it was parsed (`-state`, an unknown flag), with code `usage`,
+/// as `-json` reports an error when the command line asks for it: a diagnostic in the UI
+/// stream of `plan -json`, `apply -json` and `destroy -json`, or the error document of a
+/// command with 5.12's `--json`. Otherwise nothing: the caller prints the error.
+fn report_usage_error(command: &clap::Command, args: &[std::ffi::OsString], message: &str) {
+    const STREAMS: [&str; 3] = ["plan", "apply", "destroy"];
+    // `--json` that keeps its own output (`plan --json` is the plan document).
+    const OWN_JSON: [&str; 8] = [
+        "plan", "show", "apply", "destroy", "output", "validate", "version", "history",
+    ];
+    // shortcut: the words as typed, not those TF_CLI_ARGS adds (the expansion is what failed,
+    // or ran before the refusal); read the expanded words if `-json` there needs it.
+    let mut current = command;
+    let mut path = Vec::new();
+    let (mut ui_json, mut json) = (false, false);
+    for word in args.iter().skip(1).map(|a| a.to_string_lossy()) {
+        if word == "--" {
+            break;
+        }
+        match word.as_ref() {
+            "-json" | "-json=true" | "--ui-json" => ui_json = true,
+            "--json" | "--json=true" => json = true,
+            w => {
+                if let Some(sub) = current.find_subcommand(w) {
+                    current = sub;
+                    path.push(sub.get_name().to_string());
+                }
+            }
+        }
+    }
+    let Some(top) = path.first().map(String::as_str) else {
+        return;
+    };
+    let e = state::error::Refused::error("usage", message);
+    if STREAMS.contains(&top) && (ui_json || (json && top != "plan")) {
+        if output::json_ui::start().is_ok() {
+            output::json_ui::error(&e);
+        }
+    } else if (ui_json || json)
+        && !OWN_JSON.contains(&top)
+        && current
+            .get_arguments()
+            .any(|a| a.get_long() == Some("json"))
+    {
+        print_error_document(&e);
+    }
+}
+
+/// `oxid show -json` without a plan file: the selected workspace's state in OpenTofu's
+/// `show -json` format (an OpenTofu format: sensitive values as tofu shows them, marked).
+async fn cmd_show_state(cli: &Cli) -> Result<()> {
+    let backend = open_backend(&cli.working_dir).await?;
+    backend.initialize().await?;
+    let ws = selected_workspace(cli, &*backend).await?;
+    let mut rows = backend
+        .list_resources(&ws.id, &ResourceFilter::default())
+        .await?;
+    rows.sort_by_cached_key(|r| output::formatter::tofu_order(&r.address));
+    let mut resources = Vec::new();
+    // Each provider's schema loaded once (it can be large), not once per resource.
+    let mut schemas = std::collections::HashMap::new();
+    for r in &rows {
+        let source = row_provider_source(r);
+        if !schemas.contains_key(&source) {
+            schemas.insert(source.clone(), row_schemas(cli, r).await);
+        }
+        let marks = marks_by_schemas(r, schemas[&source].as_ref());
+        let values: serde_json::Value = serde_json::from_str(&r.attributes_json)
+            .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
+        resources.push(output::formatter::resource_object(
+            &r.address,
+            &row_provider_instance(&r.provider_source),
+            instance_key(&r.address),
+            r.schema_version.unwrap_or(0).into(),
+            r.status == state::models::status::TAINTED,
+            Some(&values),
+            &marks,
+        ));
+    }
+    let mut outputs = std::collections::BTreeMap::new();
+    for o in backend.list_outputs(&ws.id, Some("")).await? {
+        if let Some(e) = o.decrypt_error {
+            bail!("{e}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&o.output_value)
+            .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
+        let entry = serde_json::json!({
+            "sensitive": o.sensitive,
+            "type": state::models::cty_type(&value),
+            "value": value,
+        });
+        outputs.insert(o.output_name, entry);
+    }
+    let values = cli_json::StateValues {
+        outputs,
+        root_module: output::formatter::state_root_module(resources),
+    };
+    let doc = cli_json::ShowState::new(Some(values));
+    println!("{}", serde_json::to_string(&doc)?);
+    Ok(())
+}
+
+/// The instance key of `address` as state JSON writes `index`: a number or a string.
+fn instance_key(address: &str) -> Option<serde_json::Value> {
+    use config::address::{Address, Key};
+    match Address::parse(address).ok()?.key? {
+        Key::Int(n) => Some(n.into()),
+        Key::Str(s) => Some(s.into()),
+    }
+}
 
 fn resolve_backend_config() -> StateBackendConfig {
     if let Ok(url) = std::env::var("OXID_DATABASE_URL") {
@@ -1620,6 +1946,7 @@ async fn cmd_init(
 
     // Load config and download providers if config exists
     let mode = loader::detect_mode(config_path);
+    let mut installed_providers = Vec::new();
     if mode != loader::ConfigMode::Yaml || config_path.exists() {
         match loader::load_workspace(config_path) {
             Ok(workspace) => {
@@ -1646,7 +1973,8 @@ async fn cmd_init(
 
                 let providers_to_download = configured_providers(&workspace);
 
-                let mut failed: Vec<String> = Vec::new();
+                // Each provider that failed, with its error.
+                let mut failed: Vec<(String, String)> = Vec::new();
                 // Installed or re-verified concurrently; reported in a stable order.
                 let installs = futures::future::join_all(providers_to_download.values().map(
                     |(source, version_constraint)| {
@@ -1658,6 +1986,19 @@ async fn cmd_init(
                 ))
                 .await;
                 for (source, installed) in installs {
+                    if let Ok(p) = &installed {
+                        let status = match () {
+                            _ if p.h1.is_empty() => "dev_override",
+                            _ if p.cached => "cached",
+                            _ if p.local => "local",
+                            _ => "installed",
+                        };
+                        installed_providers.push(cli_json::InitProvider {
+                            source: source.clone(),
+                            status,
+                            path: p.binary.display().to_string(),
+                        });
+                    }
                     match installed {
                         // A `dev_overrides` build: used as it is, never installed or locked.
                         Ok(p) if p.h1.is_empty() => {
@@ -1691,7 +2032,7 @@ async fn cmd_init(
                         }
                         Err(e) => {
                             println!("  {} {} — {:#}", "✗".red().bold(), source.bold(), e);
-                            failed.push(source.clone());
+                            failed.push((source.clone(), format!("{e:#}")));
                         }
                     }
                 }
@@ -1715,11 +2056,23 @@ async fn cmd_init(
                 warn_incomplete_lock(&pm, &local)?;
                 // A provider that failed verification must fail init, so CI notices.
                 if !failed.is_empty() {
-                    bail!(
-                        "{} provider(s) could not be installed: {}",
-                        failed.len(),
-                        failed.join(", ")
-                    );
+                    let names: Vec<&str> = failed.iter().map(|(s, _)| s.as_str()).collect();
+                    let failures: Vec<serde_json::Value> = (failed.iter())
+                        .map(
+                            |(source, error)| serde_json::json!({"source": source, "error": error}),
+                        )
+                        .collect();
+                    // Each provider's error in `details` for `--json` (the code stays
+                    // `internal`: an install failure has none of its own).
+                    return Err(state::error::Refused::with_details(
+                        "internal",
+                        format!(
+                            "{} provider(s) could not be installed: {}",
+                            failed.len(),
+                            names.join(", ")
+                        ),
+                        serde_json::json!({ "failed": failures }),
+                    ));
                 }
             }
             // A broken configuration fails init; no configuration yet is fine.
@@ -1729,6 +2082,7 @@ async fn cmd_init(
     }
 
     // Auto-import existing Terraform state if present
+    let mut imported_state = None;
     let ws = backend
         .get_workspace(DEFAULT_WORKSPACE)
         .await?
@@ -1783,6 +2137,11 @@ async fn cmd_init(
                     result.skipped
                 );
             }
+            imported_state = Some(cli_json::InitImport {
+                source: source.to_string(),
+                imported: result.imported,
+                skipped: result.skipped,
+            });
         } else if backend_config.is_some() {
             // The backend holds no state yet: a new configuration, safe to plan.
             record_import(&*backend, &ws.id, 0).await?;
@@ -1791,6 +2150,10 @@ async fn cmd_init(
 
     output::formatter::print_success("Project initialized successfully.");
     hint_gitignore(working_dir);
+    cli_json::emit(cli_json::Init {
+        providers: installed_providers,
+        imported_state,
+    });
     Ok(())
 }
 
@@ -2071,7 +2434,7 @@ async fn finish_run(
     resources_succeeded: i32,
     resources_failed: i32,
     error_code: Option<&str>,
-    // Recorded only for a refusal, as `record_refusal` does
+    // A refusal's, as `record_refusal` records it, or a failed apply's errors (masked)
     error_message: Option<&str>,
 ) -> Result<()> {
     let written = backend
@@ -2373,7 +2736,16 @@ async fn cmd_plan(
     let engine =
         ResourceEngine::new(pm, cli.parallelism).mask_unchanged(json || out_file.is_some());
 
-    let plan = engine.plan(&workspace, &*backend, &ws.id, opts).await?;
+    // A refusal of the plan (a lazy `unsupported`, design 0007 3, 6.6) is a refused run.
+    // Only a refusal: a plan wrote no run row for any other error (a busy database included).
+    let plan = match engine.plan(&workspace, &*backend, &ws.id, opts).await {
+        Ok(plan) => plan,
+        Err(e) if refusal(&e).is_some() => {
+            let operation = state::models::PLAN_OPERATION;
+            return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+        }
+        Err(e) => return Err(e),
+    };
     engine.shutdown().await?;
 
     // Save plan to file if -out is specified: owner-only (it holds sensitive values)
@@ -3000,11 +3372,11 @@ async fn cmd_apply(
                 }
             }
         }
-        _ => (
-            engine.plan(&workspace, &*backend, &ws.id, opts).await?,
-            opts.clone(),
-            None,
-        ),
+        // A refusal of the plan (a lazy `unsupported`, design 0007 3, 6.6) is a refused run.
+        _ => match engine.plan(&workspace, &*backend, &ws.id, opts).await {
+            Ok(plan) => (plan, opts.clone(), None),
+            Err(e) => return Err(record_refusal(&*backend, &ws.id, operation, None, e).await),
+        },
     };
     if plan_opts.refresh_only {
         operation = state::models::operation::REFRESH;
@@ -3089,7 +3461,9 @@ async fn cmd_apply(
             )
             .await?;
         }
-
+        if plan_opts.refresh_only {
+            emit_refreshed(&plan);
+        }
         return Ok(());
     }
 
@@ -3201,7 +3575,10 @@ async fn cmd_apply(
                         let message = Some(format!("{e:#}"));
                         (state::models::run_status::REFUSED, r.code, message, e)
                     }
-                    None => ("failed", "apply_failed", None, e),
+                    None => {
+                        let message = run_error_message(&format!("{e:#}"));
+                        ("failed", "apply_failed", Some(message), e)
+                    }
                 };
                 let _ = finish_run(
                     &*backend,
@@ -3254,7 +3631,7 @@ async fn cmd_apply(
             total_succeeded,
             summary.failed as i32,
             (status == "failed").then_some("apply_failed"),
-            None,
+            failure_message(&summary.results).as_deref(),
         )
         .await?;
         // Outputs (and dropping those no longer configured) still under the locks, from the
@@ -3303,7 +3680,41 @@ async fn cmd_apply(
         }
         anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
     }
+    if plan_opts.refresh_only {
+        emit_refreshed(&plan);
+    }
     Ok(())
+}
+
+/// A failed run's `runs.error_message`: the errors as shown, every secret this run noted
+/// (sensitive and ephemeral values) masked once more.
+fn run_error_message(text: &str) -> String {
+    executor::eval::mask_run_secrets(text)
+}
+
+/// The `runs.error_message` of an apply or a destroy whose instances failed: each one's
+/// error, masked (none failed: none).
+fn failure_message(results: &[dag::walker::NodeResult]) -> Option<String> {
+    let failures: Vec<String> = (results.iter())
+        .filter_map(|r| match &r.status {
+            dag::walker::NodeStatus::Failed(e) => Some(format!("{}: {e}", r.address)),
+            _ => None,
+        })
+        .collect();
+    (!failures.is_empty()).then(|| run_error_message(&failures.join("\n")))
+}
+
+/// `refresh --json`'s payload: what the refresh-only plan wrote (only `refresh` enables it).
+/// shortcut: never reached while `refresh` is refused (`-refresh-only` unbuilt), so untested;
+/// test it end to end when track C2's refresh-only lands.
+fn emit_refreshed(plan: &executor::engine::PlanSummary) {
+    let (gone, refreshed): (Vec<_>, Vec<_>) = (plan.changes.iter())
+        .filter(|c| c.refreshed)
+        .partition(|c| c.refreshed_gone);
+    cli_json::emit(cli_json::Refresh {
+        refreshed: refreshed.iter().map(|c| c.address.clone()).collect(),
+        removed: gone.iter().map(|c| c.address.clone()).collect(),
+    });
 }
 
 /// ` in workspace "<name>"` for prompts, unless it is the default workspace (as in OpenTofu).
@@ -4338,7 +4749,7 @@ async fn cmd_destroy(
             summary.destroyed as i32,
             summary.failed as i32,
             (status == "failed").then_some("apply_failed"),
-            None,
+            failure_message(&summary.results).as_deref(),
         )
         .await?;
         // As OpenTofu, a whole destroy leaves no root outputs in state.
@@ -4398,19 +4809,39 @@ fn row_provider_instance(provider_source: &str) -> String {
 /// provider only, never a download, as `state export` loads it; without it no schema marks
 /// are added and marks end before any list position.
 async fn shown_marks(cli: &Cli, r: &ResourceState) -> Vec<String> {
-    let instance = row_provider_instance(&r.provider_source);
-    let source = provider::manager::split_instance(&instance).0.to_string();
+    let schemas = row_schemas(cli, r).await;
+    marks_by_schemas(r, schemas.as_ref())
+}
+
+/// The locked, cached schema of `r`'s provider, as [`shown_marks`] loads it (none: no
+/// provider, or not installed and locked).
+async fn row_schemas(
+    cli: &Cli,
+    r: &ResourceState,
+) -> Option<Arc<provider::protocol::ProviderSchema>> {
+    let source = row_provider_source(r);
     let pm = provider_manager(&cli.working_dir).cache_only();
-    let schemas = match source.is_empty() {
+    match source.is_empty() {
         false => locked_schema(&pm, &source).await.ok(),
         true => None,
-    };
-    let schema = schemas
-        .as_ref()
-        .and_then(|s| match r.resource_mode.as_str() {
-            "data" => s.data_source(&r.resource_type),
-            _ => s.resource(&r.resource_type),
-        });
+    }
+}
+
+/// The provider source (no alias) of `r`.
+fn row_provider_source(r: &ResourceState) -> String {
+    let instance = row_provider_instance(&r.provider_source);
+    provider::manager::split_instance(&instance).0.to_string()
+}
+
+/// [`shown_marks`] with `r`'s provider schemas already loaded.
+fn marks_by_schemas(
+    r: &ResourceState,
+    schemas: Option<&Arc<provider::protocol::ProviderSchema>>,
+) -> Vec<String> {
+    let schema = schemas.and_then(|s| match r.resource_mode.as_str() {
+        "data" => s.data_source(&r.resource_type),
+        _ => s.resource(&r.resource_type),
+    });
     let mut marks = r.sensitive_attrs.clone();
     if let Some(ref schema) = schema {
         marks.extend(executor::engine::schema_sensitive_keys(schema));
@@ -4667,7 +5098,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         refuse_enforced(root_settings(cli)?.as_ref(), "state", command)?;
     }
     // Before `initialize`, which would apply the migrations it is to list or apply.
-    if let StateCommands::Migrate { dry_run } = command {
+    if let StateCommands::Migrate { dry_run, .. } = command {
         return cmd_state_migrate(cli, *dry_run).await;
     }
     let backend = open_backend(&cli.working_dir).await?;
@@ -4676,7 +5107,9 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     let ws = selected_workspace(cli, &*backend).await?;
 
     match command {
-        StateCommands::List { addresses, filter } => {
+        StateCommands::List {
+            addresses, filter, ..
+        } => {
             let resource_filter = if let Some(f) = filter {
                 // "aws_vpc" (a type), or "type=aws_vpc,status=created"
                 let mut rf = ResourceFilter::default();
@@ -4704,14 +5137,22 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 a.strip_prefix(prefix)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
             };
+            let mut listed = Vec::new();
             for r in &resources {
                 if addresses.is_empty() || addresses.iter().any(|p| within(&r.address, p)) {
                     println!("{}", r.address);
+                    listed.push(cli_json::StateListEntry {
+                        address: r.address.clone(),
+                        resource_type: r.resource_type.clone(),
+                        status: r.status.clone(),
+                        module_path: r.module_path.clone(),
+                    });
                 }
             }
+            cli_json::emit(cli_json::StateList { resources: listed });
         }
 
-        StateCommands::Show { address } => {
+        StateCommands::Show { address, .. } => {
             let mut resource = backend
                 .get_resource(&ws.id, address)
                 .await?
@@ -4719,9 +5160,12 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             resource.sensitive_attrs = shown_marks(cli, &resource).await;
             report_crashes(cli, &*backend, &ws.id).await?;
             output::formatter::print_resource_detail(&resource);
+            if cli_json::enabled() {
+                cli_json::emit(state_show_payload(cli, &resource)?);
+            }
         }
 
-        StateCommands::Rm { address } => {
+        StateCommands::Rm { address, .. } => {
             let planned = state_rows_at(&*backend, &ws.id, address).await?;
             if planned.is_empty() {
                 return Err(not_found(&*backend, &ws.id, address).await);
@@ -4787,11 +5231,13 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 "Removed {} from state (infrastructure unchanged).",
                 addresses.join(", ")
             ));
+            cli_json::emit(cli_json::StateRm { removed: addresses });
         }
 
         StateCommands::Mv {
             source,
             destination,
+            ..
         } => {
             let planned = state_moves(&*backend, &ws.id, source, destination).await?;
             let addresses: Vec<String> = planned
@@ -4823,10 +5269,18 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             for m in &planned {
                 output::formatter::print_success(&format!("Moved {} → {}", m.from, m.to));
             }
+            cli_json::emit(cli_json::StateMv {
+                moved: (planned.iter())
+                    .map(|m| cli_json::Moved {
+                        from: m.from.clone(),
+                        to: m.to.clone(),
+                    })
+                    .collect(),
+            });
         }
 
-        StateCommands::Unlock { address, run } => {
-            match (address, run) {
+        StateCommands::Unlock { address, run, .. } => {
+            let released = match (address, run) {
                 (_, Some(run)) => {
                     let found = backend
                         .list_runs(&ws.id, 10_000)
@@ -4841,16 +5295,24 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     output::formatter::print_success(&format!(
                         "Released {released} lock(s) of run {run}."
                     ));
+                    released
                 }
                 (Some(address), None) => {
                     if backend.force_unlock(address, &ws.id).await? {
                         output::formatter::print_success(&format!("Released lock on {}", address));
+                        1
                     } else {
                         println!("No lock on {}; nothing to release.", address);
+                        0
                     }
                 }
                 (None, None) => unreachable!("clap requires an address or --run"),
-            }
+            };
+            cli_json::emit(cli_json::StateUnlock {
+                address: address.clone(),
+                run: run.clone(),
+                released,
+            });
         }
 
         StateCommands::Recover { file } => recover_unsaved(cli, &*backend, file).await?,
@@ -4956,6 +5418,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             from,
             to,
             auto_approve,
+            ..
         } => replace_provider(cli, &*backend, &ws, from, to, *auto_approve).await?,
 
         StateCommands::Migrate { .. } => unreachable!("handled before the backend is initialized"),
@@ -4992,6 +5455,7 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
                  this is not an error because -allow-missing was set.\n",
                 "Warning:".yellow().bold()
             );
+            emit_taint(address, None, false);
             return Ok(());
         }
         if backend.count_resources(&ws.id).await? == 0 {
@@ -5022,6 +5486,7 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
     // Already tainted: nothing to write, as nothing changes.
     if taint && tainted {
         println!("{done}");
+        emit_taint(address, Some(true), false);
         return Ok(());
     }
 
@@ -5083,7 +5548,52 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
     release_run_locks(&*backend, &locks).await;
     written?;
     println!("{done}");
+    emit_taint(address, Some(taint), true);
     Ok(())
+}
+
+/// `taint --json`'s and `untaint --json`'s payload.
+fn emit_taint(address: &str, tainted: Option<bool>, changed: bool) {
+    cli_json::emit(cli_json::Taint {
+        address: address.to_string(),
+        tainted,
+        changed,
+    });
+}
+
+/// `state show --json`'s payload: the row as state JSON writes it, its values masked by its
+/// marks and wherever a sensitive variable's value shows, as `drift` and history mask them
+/// (never the text output's internal marker). Without a configuration to evaluate, by the
+/// marks alone.
+fn state_show_payload(cli: &Cli, r: &ResourceState) -> Result<cli_json::StateShow> {
+    let values: serde_json::Value = serde_json::from_str(&r.attributes_json)
+        .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
+    let mut resource = output::formatter::resource_object(
+        &r.address,
+        &row_provider_instance(&r.provider_source),
+        instance_key(&r.address),
+        r.schema_version.unwrap_or(0).into(),
+        r.status == state::models::status::TAINTED,
+        Some(&values),
+        &r.sensitive_attrs,
+    );
+    let secrets = load_selected_workspace(cli)
+        .and_then(|workspace| {
+            let vars = executor::engine::build_variable_defaults(&workspace)?;
+            Ok(executor::engine::sensitive_values(&workspace, &vars))
+        })
+        .unwrap_or_default();
+    let secrets = executor::engine::Secrets::new(&secrets)?;
+    let mut plain = values;
+    crate::cty::json::strip_wrappers(&mut plain);
+    let masked = executor::engine::history_masked(&plain, &r.sensitive_attrs, &secrets);
+    resource.values = Some(masked).filter(|v| v.as_object().is_none_or(|m| !m.is_empty()));
+    Ok(cli_json::StateShow {
+        resource,
+        status: r.status.clone(),
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+    })
 }
 
 /// `oxid state migrate [--dry-run]`: apply (or list) the pending schema migrations, under the
@@ -5107,6 +5617,10 @@ async fn cmd_state_migrate(cli: &Cli, dry_run: bool) -> Result<()> {
                 .await?
         }
     };
+    cli_json::emit(cli_json::StateMigrate {
+        dry_run,
+        versions: versions.clone(),
+    });
     if versions.is_empty() {
         println!("The state database is up to date: no migration to apply.");
         return Ok(());
@@ -5149,8 +5663,16 @@ async fn replace_provider(
         .filter(|r| replaced_provider(&r.provider_source, &from_fqn, &to_fqn).is_some())
         .map(|r| r.address.clone())
         .collect();
+    let emit = |replaced: Vec<String>| {
+        cli_json::emit(cli_json::StateReplaceProvider {
+            from: from_fqn.clone(),
+            to: to_fqn.clone(),
+            replaced,
+        })
+    };
     if addresses.is_empty() {
         println!("No matching resources found.");
+        emit(Vec::new());
         return Ok(());
     }
     println!(
@@ -5226,6 +5748,7 @@ async fn replace_provider(
         "  The configuration's required_providers must name {to_fqn} for these resources (oxid \
          changes neither it nor .terraform.lock.hcl): run `oxid init` after changing it."
     );
+    emit(changed);
     Ok(())
 }
 
@@ -5277,9 +5800,12 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
             match (o.resource(ws_id)?, current) {
                 (Some(row), cur) => {
                     let attrs = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
-                    if cur.is_some_and(|c| attrs(&c.attributes_json) == attrs(&row.attributes_json))
-                    {
-                        // Already saved (recovered before, or imported).
+                    // Already saved (recovered before, or imported): the same object, and the
+                    // same status (an object recovered untainted over its tainted row is not).
+                    if cur.is_some_and(|c| {
+                        c.status == row.status
+                            && attrs(&c.attributes_json) == attrs(&row.attributes_json)
+                    }) {
                         continue;
                     }
                     // Only over the row the failed write was checked against (none: an empty
@@ -5577,7 +6103,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     refuse_enforced(root_settings(cli)?.as_ref(), "state", "oxid import")?;
     // Read before anything else: a pipe's writer may be waiting.
     let stdin_state = match command {
-        ImportCommands::Tfstate { path: Some(p) } if p == "-" => Some(read_stdin_tfstate()?),
+        ImportCommands::Tfstate { path: Some(p), .. } if p == "-" => Some(read_stdin_tfstate()?),
         _ => None,
     };
     let backend = open_backend(&cli.working_dir).await?;
@@ -5586,7 +6112,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     let ws = selected_workspace(cli, &*backend).await?;
 
     match command {
-        ImportCommands::Tfstate { path } => {
+        ImportCommands::Tfstate { path, .. } => {
             let state_json = match (path, stdin_state) {
                 (_, Some(json)) => {
                     state::remote::prepare_tfstate(json, Some(Path::new(&cli.config)))?
@@ -5636,9 +6162,14 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 }
             }
             println!();
+            cli_json::emit(cli_json::ImportTfstate {
+                imported: result.imported,
+                skipped: result.skipped,
+                warnings: result.warnings,
+            });
         }
 
-        ImportCommands::Resource { address, id } => {
+        ImportCommands::Resource { address, id, .. } => {
             let workspace = load_selected_workspace(cli)?;
             let rows = backend
                 .list_resources(&ws.id, &ResourceFilter::default())
@@ -5763,6 +6294,10 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             saved?;
 
             output::formatter::print_success(&format!("Imported {} (id: {}).", address, id));
+            cli_json::emit(cli_json::ImportResource {
+                address: address.clone(),
+                id: id.clone(),
+            });
         }
     }
 
@@ -5794,18 +6329,33 @@ async fn cmd_query_schema(cli: &Cli, format: &str) -> Result<()> {
 }
 
 async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
-    if let WorkspaceCommands::Show = command {
-        println!("{}", selected_workspace_name(cli)?);
+    if let WorkspaceCommands::Show { .. } = command {
+        let workspace = selected_workspace_name(cli)?;
+        println!("{workspace}");
+        cli_json::emit(cli_json::WorkspaceShow { workspace });
         return Ok(());
     }
+    let changed = |workspace: &str, created: bool, selected: bool, deleted: bool| {
+        cli_json::emit(cli_json::WorkspaceChange {
+            workspace: workspace.to_string(),
+            created,
+            selected,
+            deleted,
+        })
+    };
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
     match command {
-        WorkspaceCommands::List => {
+        WorkspaceCommands::List { .. } => {
             let selected = selected_workspace_name(cli)?;
             let overridden = workspace_override()?;
             let workspaces = backend.list_workspaces().await?;
+            cli_json::emit(cli_json::WorkspaceList {
+                workspaces: workspaces.iter().map(|w| w.name.clone()).collect(),
+                selected: selected.clone(),
+                overridden_by: overridden.as_ref().map(|(var, _)| var.to_string()),
+            });
             if workspaces.is_empty() {
                 println!("{}", "No workspaces.".dimmed());
                 return Ok(());
@@ -5827,7 +6377,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             }
         }
 
-        WorkspaceCommands::New { name } => {
+        WorkspaceCommands::New { name, .. } => {
             check_workspace_name(name)?;
             if let Some((var, current)) = workspace_override()? {
                 if current != *name {
@@ -5847,9 +6397,12 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             output::formatter::print_success(&format!(
                 "Created and switched to workspace \"{name}\"!"
             ));
+            changed(name, true, true, false);
         }
 
-        WorkspaceCommands::Select { name, or_create } => {
+        WorkspaceCommands::Select {
+            name, or_create, ..
+        } => {
             check_workspace_name(name)?;
             if let Some((var, _)) = workspace_override()? {
                 bail!(
@@ -5873,10 +6426,11 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                 true => format!("Created and switched to workspace \"{name}\"!"),
                 false => format!("Switched to workspace '{name}'."),
             });
+            changed(name, created, true, false);
         }
-        WorkspaceCommands::Show => unreachable!("handled above"),
+        WorkspaceCommands::Show { .. } => unreachable!("handled above"),
 
-        WorkspaceCommands::Delete { name, force } => {
+        WorkspaceCommands::Delete { name, force, .. } => {
             if name == DEFAULT_WORKSPACE {
                 bail!("Cannot delete the default workspace.");
             }
@@ -5906,6 +6460,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             release_run_locks(&*backend, &locks).await;
             deleted?;
             output::formatter::print_success(&format!("Deleted workspace '{}'.", name));
+            changed(name, false, false, true);
         }
     }
 
@@ -6964,6 +7519,7 @@ async fn cmd_providers(cli: &Cli) -> Result<()> {
     let providers = configured_providers(&workspace);
     if providers.is_empty() {
         println!("{}", "No providers required by the configuration.".dimmed());
+        cli_json::emit(cli_json::Providers { providers: vec![] });
         return Ok(());
     }
     let pm = provider_manager(&cli.working_dir);
@@ -6972,8 +7528,14 @@ async fn cmd_providers(cli: &Cli) -> Result<()> {
     println!("{}", "Providers required by configuration".bold().cyan());
     println!("{}", "─".repeat(50));
     let mut unlocked = false;
+    let mut entries = Vec::new();
     for (source, constraint) in providers.values() {
         let address = pm.instance_key(source)?;
+        entries.push(cli_json::ProviderEntry {
+            address: address.clone(),
+            constraint: constraint.clone(),
+            locked_version: lock.providers.get(&address).map(|l| l.version.to_string()),
+        });
         let constraint = constraint.as_deref().unwrap_or("any version");
         match lock.providers.get(&address) {
             Some(locked) => println!(
@@ -7001,6 +7563,7 @@ async fn cmd_providers(cli: &Cli) -> Result<()> {
             "Run 'oxid init' to install the missing providers.".dimmed()
         );
     }
+    cli_json::emit(cli_json::Providers { providers: entries });
     Ok(())
 }
 
@@ -7012,9 +7575,9 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
     let ws = selected_workspace(cli, &*backend).await?;
 
     // Collect attribute-level drift: (address, vec of (attr_name, stored_val, cloud_val))
-    type AttrDrift = (String, String, String);
     let mut attribute_drifts: Vec<(String, Vec<AttrDrift>)> = Vec::new();
     let mut deleted_resources: Vec<String> = Vec::new();
+    let mut refresh_failed: Vec<String> = Vec::new();
 
     // Refresh from cloud to detect attribute-level drift
     if refresh {
@@ -7162,6 +7725,7 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
                         error = %e,
                         "Failed to refresh resource"
                     );
+                    refresh_failed.push(resource.address.clone());
                 }
             }
         }
@@ -7217,6 +7781,13 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
 
     let has_drift =
         !drifts.is_empty() || !attribute_drifts.is_empty() || !deleted_resources.is_empty();
+    emit_drift(
+        &resources,
+        &drifts,
+        &deleted_resources,
+        &attribute_drifts,
+        refresh_failed,
+    );
 
     if !has_drift {
         output::formatter::print_success("No drift detected. Infrastructure is in sync.");
@@ -7279,6 +7850,78 @@ async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A drifted attribute as `drift` shows it: (path, stored value, cloud value), masked.
+type AttrDrift = (String, String, String);
+
+/// `drift --json`'s payload, in OpenTofu's order of instances: the text output's findings,
+/// its attribute values as it shows them (already masked).
+fn emit_drift(
+    rows: &[ResourceState],
+    drifts: &[(String, String, String)],
+    deleted: &[String],
+    attributes: &[(String, Vec<AttrDrift>)],
+    mut refresh_failed: Vec<String>,
+) {
+    let entry = |address: &str, action, reason, attributes| {
+        let (mode, resource_type, name) = match config::address::Address::parse(address) {
+            Ok(a) => (a.mode, a.type_, a.name),
+            Err(_) => (
+                config::address::Mode::Managed,
+                address.to_string(),
+                String::new(),
+            ),
+        };
+        let provider_name = (rows.iter().find(|r| r.address == address)).map(|r| {
+            let instance = row_provider_instance(&r.provider_source);
+            executor::engine::provider_fqn(provider::manager::split_instance(&instance).0)
+        });
+        cli_json::DriftEntry {
+            address: address.to_string(),
+            mode: match mode {
+                config::address::Mode::Data => "data",
+                config::address::Mode::Managed => "managed",
+            }
+            .to_string(),
+            resource_type,
+            name,
+            index: instance_key(address),
+            provider_name,
+            change: cli_json::DriftChange {
+                actions: vec![action],
+            },
+            reason,
+            attributes,
+        }
+    };
+    let mut entries: Vec<cli_json::DriftEntry> = Vec::new();
+    for (icon, address, _) in drifts {
+        entries.push(match icon.as_str() {
+            "+" => entry(address, "create", "not_in_state", vec![]),
+            _ => entry(address, "delete", "not_in_configuration", vec![]),
+        });
+    }
+    for address in deleted {
+        entries.push(entry(address, "delete", "deleted_outside", vec![]));
+    }
+    for (address, changes) in attributes {
+        let changed = (changes.iter())
+            .map(|(path, before, after)| cli_json::DriftAttribute {
+                path: path.clone(),
+                before: before.clone(),
+                after: after.clone(),
+            })
+            .collect();
+        entries.push(entry(address, "update", "changed_outside", changed));
+    }
+    entries.sort_by_cached_key(|e| output::formatter::tofu_order(&e.address));
+    refresh_failed.sort_by_cached_key(|a| output::formatter::tofu_order(a));
+    cli_json::emit(cli_json::Drift {
+        has_drift: !entries.is_empty(),
+        resource_drift: entries,
+        refresh_failed,
+    });
 }
 
 /// Compare two JSON objects and return a list of (attr_name, stored_display, cloud_display) for diffs.

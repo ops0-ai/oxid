@@ -189,6 +189,10 @@ pub fn resolve(e: &anyhow::Error) -> &'static str {
             return "interrupted";
         }
     }
+    // As `apply` records it on the run.
+    if crate::state::sqlite::is_busy(e) {
+        return "state_busy";
+    }
     "internal"
 }
 

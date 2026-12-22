@@ -328,9 +328,16 @@ pub fn flush_warnings() {
         diagnostic("warning", &summary, &detail, None);
     }
     let errors = std::mem::take(&mut *lock(&ui.errors));
+    // A failed instance of an apply or a destroy (`fail_later`): its run's code.
     for (address, error) in errors {
         let (summary, detail) = split_error(&error);
-        diagnostic("error", &summary, &detail, Some(&address));
+        coded_diagnostic(
+            "error",
+            &summary,
+            &detail,
+            Some(&address),
+            Some("apply_failed"),
+        );
     }
 }
 
@@ -355,6 +362,17 @@ pub fn failures(results: &[crate::dag::walker::NodeResult]) {
 
 /// A diagnostic message (`severity`: `error` or `warning`).
 pub fn diagnostic(severity: &str, summary: &str, detail: &str, address: Option<&str>) {
+    coded_diagnostic(severity, summary, detail, address, None)
+}
+
+/// A diagnostic with oxid's stable error `code` (design 0007, 5.12) beside OpenTofu's keys.
+fn coded_diagnostic(
+    severity: &str,
+    summary: &str,
+    detail: &str,
+    address: Option<&str>,
+    code: Option<&str>,
+) {
     #[derive(Serialize)]
     struct Diagnostic<'a> {
         severity: &'a str,
@@ -362,6 +380,8 @@ pub fn diagnostic(severity: &str, summary: &str, detail: &str, address: Option<&
         detail: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         address: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'a str>,
     }
     let (level, word) = match severity {
         "warning" => ("warn", "Warning"),
@@ -378,15 +398,17 @@ pub fn diagnostic(severity: &str, summary: &str, detail: &str, address: Option<&
                 summary,
                 detail,
                 address,
+                code,
             }),
         )],
     );
 }
 
-/// An error as a diagnostic (see [`split_error`]).
+/// An error as a diagnostic (see [`split_error`]), with its code.
 pub fn error(e: &anyhow::Error) {
     let (summary, detail) = split_error(&format!("{e:#}"));
-    diagnostic("error", &summary, &detail, None);
+    let code = crate::agent::codes::resolve(e);
+    coded_diagnostic("error", &summary, &detail, None, Some(code));
 }
 
 /// A diagnostic's summary and detail from an error's text: a provider's own diagnostic

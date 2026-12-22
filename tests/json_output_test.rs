@@ -1,10 +1,18 @@
 //! The `--json` payloads and the error document of design 0007 section 5.12: their exact
-//! JSON, pinned against hand-built values, and the code table they draw on.
+//! JSON, pinned against hand-built values, and the code table they draw on; then each command
+//! end to end (one document on stdout, success and failure; the codes; no sensitive value),
+//! on SQLite and, with `OXID_TEST_PG_URL`, on PostgreSQL. Offline: `terraform_data` only.
+
+#[cfg(feature = "postgres")]
+mod common;
 
 use oxid::agent::codes::{self, CODES};
 use oxid::cli_json::*;
 use oxid::state::error::{Refused, StateError};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 
 fn doc<T: serde::Serialize>(payload: T) -> String {
     serde_json::to_string(&Document::new(payload)).unwrap()
@@ -170,7 +178,7 @@ fn test_state_payloads() {
                 provider_name: "registry.opentofu.org/hashicorp/aws".into(),
                 schema_version: 1,
                 tainted: true,
-                values: json!({"id": "vpc-1", "password": "(sensitive value)"}),
+                values: Some(json!({"id": "vpc-1", "password": "(sensitive value)"})),
                 sensitive_values: json!({"password": true}),
             },
             status: "tainted".into(),
@@ -179,7 +187,7 @@ fn test_state_payloads() {
         }),
         r#"{"format_version":"1","resource":{"address":"aws_vpc.main[\"a\"]","mode":"managed","type":"aws_vpc","name":"main","index":"a","provider_name":"registry.opentofu.org/hashicorp/aws","schema_version":1,"tainted":true,"values":{"id":"vpc-1","password":"(sensitive value)"},"sensitive_values":{"password":true}},"status":"tainted","created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z"}"#
     );
-    // Not tainted: no `tainted` key, as OpenTofu writes a resource.
+    // Not tainted, no key, no values: none of those keys, as OpenTofu writes a resource.
     let untainted = serde_json::to_value(ResourceObject {
         address: "a.b".into(),
         mode: "managed".into(),
@@ -189,11 +197,13 @@ fn test_state_payloads() {
         provider_name: "p".into(),
         schema_version: 0,
         tainted: false,
-        values: json!({}),
+        values: None,
         sensitive_values: json!({}),
     })
     .unwrap();
-    assert!(untainted.get("tainted").is_none() && untainted.get("index").is_none());
+    for key in ["tainted", "index", "values"] {
+        assert!(untainted.get(key).is_none(), "{key}: {untainted}");
+    }
     assert_eq!(
         doc(StateRm {
             removed: vec!["a.b".into(), "a.c".into()]
@@ -247,9 +257,18 @@ fn test_taint_and_workspace_payloads() {
     assert_eq!(
         doc(Taint {
             address: "a.b".into(),
-            tainted: true
+            tainted: Some(true),
+            changed: true,
         }),
-        r#"{"format_version":"1","address":"a.b","tainted":true}"#
+        r#"{"format_version":"1","address":"a.b","tainted":true,"changed":true}"#
+    );
+    assert_eq!(
+        doc(Taint {
+            address: "a.b".into(),
+            tainted: None,
+            changed: false,
+        }),
+        r#"{"format_version":"1","address":"a.b","tainted":null,"changed":false}"#
     );
     assert_eq!(
         doc(WorkspaceList {
@@ -358,17 +377,15 @@ fn test_providers_drift_import_init_refresh_payloads() {
                 imported: 3,
                 skipped: 0,
             }),
-            warnings: vec!["w".into()],
         }),
-        r#"{"format_version":"1","providers":[{"source":"hashicorp/aws","status":"cached","path":"/p/aws"}],"imported_state":{"source":"terraform.tfstate","imported":3,"skipped":0},"warnings":["w"]}"#
+        r#"{"format_version":"1","providers":[{"source":"hashicorp/aws","status":"cached","path":"/p/aws"}],"imported_state":{"source":"terraform.tfstate","imported":3,"skipped":0}}"#
     );
     assert_eq!(
         doc(Init {
             providers: vec![],
             imported_state: None,
-            warnings: vec![],
         }),
-        r#"{"format_version":"1","providers":[],"imported_state":null,"warnings":[]}"#
+        r#"{"format_version":"1","providers":[],"imported_state":null}"#
     );
     assert_eq!(
         doc(Refresh {
@@ -419,3 +436,672 @@ fn test_show_state_has_tofus_shape() {
         r#"{"format_version":"1.0","terraform_version":"1.11.5","values":{"outputs":{"o":"#
     ));
 }
+
+// ─── End to end ──────────────────────────────────────────────────────────────
+
+/// Where the state lives: the test's SQLite file, or its own PostgreSQL schema (dropped when
+/// the test ends).
+enum Db {
+    Sqlite,
+    #[cfg(feature = "postgres")]
+    Pg {
+        url: String,
+        schema: String,
+    },
+}
+
+impl Db {
+    fn env(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Db::Sqlite => Vec::new(),
+            #[cfg(feature = "postgres")]
+            Db::Pg { url, schema } => vec![
+                ("OXID_DATABASE_URL", url.clone()),
+                ("OXID_DATABASE_SCHEMA", schema.clone()),
+            ],
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Db::Pg { url, schema } = self {
+            let (url, schema) = (url.clone(), schema.clone());
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    // Never a panic here: this may run while a failed test unwinds.
+                    if let Ok(pool) = sqlx::PgPool::connect(&url).await {
+                        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                            .execute(&pool)
+                            .await;
+                    }
+                });
+        }
+    }
+}
+
+/// A SQLite test, and its PostgreSQL twin in a schema of its own.
+macro_rules! both {
+    ($scenario:ident, $sqlite:ident, $postgres:ident) => {
+        #[test]
+        fn $sqlite() {
+            $scenario(&Db::Sqlite);
+        }
+
+        #[cfg(feature = "postgres")]
+        #[test]
+        fn $postgres() {
+            let Some(url) = common::pg_url() else {
+                return;
+            };
+            let schema = format!("oxid_t_{}", uuid::Uuid::new_v4().simple());
+            $scenario(&Db::Pg { url, schema });
+        }
+    };
+}
+
+/// `oxid` in `dir` on `db`, with `stdin` (none: closed).
+fn run(db: &Db, dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+    cmd.current_dir(dir)
+        .args(["-c", ".", "-w", ".oxid"])
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env_remove("OXID_DATABASE_URL")
+        .env_remove("OXID_DATABASE_SCHEMA")
+        .env_remove("OXID_TEST_FAULT")
+        .env_remove("TF_CLI_ARGS")
+        .env_remove("TF_WORKSPACE")
+        .env_remove("OXID_WORKSPACE")
+        .envs(db.env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(match stdin {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        });
+    let mut child = cmd.spawn().unwrap();
+    if let Some(input) = stdin {
+        let mut pipe = child.stdin.take().unwrap();
+        if let Err(e) = pipe.write_all(input.as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// What a command printed, for failure messages.
+fn shown(o: &Output) -> String {
+    format!(
+        "status {}\nstdout:\n{}\nstderr:\n{}",
+        o.status,
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// The one JSON document on stdout (exactly one line), and the exit code.
+#[track_caller]
+fn document(o: &Output) -> (Value, i32) {
+    let out = String::from_utf8(o.stdout.clone()).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 1, "not one document:\n{}", shown(o));
+    let doc: Value =
+        serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("not JSON ({e}):\n{}", shown(o)));
+    // Never the text output's internal mask marker.
+    assert!(!out.contains("\\u0001"), "{out}");
+    (doc, o.status.code().unwrap_or(-1))
+}
+
+/// A successful command's document, its `format_version` checked.
+#[track_caller]
+fn success(o: Output) -> Value {
+    let (doc, code) = document(&o);
+    assert_eq!(code, 0, "{}", shown(&o));
+    assert_eq!(doc["format_version"], "1", "{doc}");
+    assert!(doc.get("error").is_none(), "{doc}");
+    doc
+}
+
+/// A failed command's error document: exit 1 and `code`.
+#[track_caller]
+fn failure(o: Output, code: &str) -> Value {
+    let (doc, status) = document(&o);
+    assert_eq!(status, 1, "{}", shown(&o));
+    assert_eq!(doc["format_version"], "1", "{doc}");
+    let error = &doc["error"];
+    assert_eq!(error["code"], code, "{doc}");
+    for key in ["message", "hint", "next"] {
+        assert!(error[key].is_string(), "{key}: {doc}");
+    }
+    assert!(error.get("details").is_some(), "{doc}");
+    doc
+}
+
+fn project(config: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.tf"), config).unwrap();
+    dir
+}
+
+#[track_caller]
+fn ok(o: Output) {
+    assert!(o.status.success(), "{}", shown(&o));
+}
+
+const SECRET: &str = "hunter2-very-secret";
+
+fn config() -> String {
+    format!(
+        r#"
+variable "pw" {{
+  type      = string
+  sensitive = true
+  default   = "{SECRET}"
+}}
+resource "terraform_data" "a" {{
+  input = var.pw
+}}
+resource "terraform_data" "b" {{
+  count = 2
+  input = "x${{count.index}}"
+}}
+output "o" {{
+  value = "v"
+}}
+"#
+    )
+}
+
+/// Every command of 5.12 with `--json`: one document on stdout, success and failure; no
+/// sensitive value in any of oxid's own payloads.
+fn json_documents(db: &Db) {
+    let dir = project(&config());
+    let d = dir.path();
+    let oxid = |args: &[&str]| run(db, d, args, None);
+    let mut outputs = Vec::new();
+    let mut keep = |o: Output| {
+        outputs.push(String::from_utf8_lossy(&o.stdout).into_owned());
+        o
+    };
+
+    let init = success(keep(oxid(&["init", "--json"])));
+    assert_eq!(init["providers"], json!([]), "{init}");
+    assert_eq!(init["imported_state"], Value::Null, "{init}");
+    ok(oxid(&["apply", "-auto-approve"]));
+
+    // `-json`, as OpenTofu spells it, too.
+    let list = success(keep(oxid(&["state", "list", "-json"])));
+    let listed: Vec<&str> = (list["resources"].as_array().unwrap().iter())
+        .map(|r| r["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "terraform_data.a",
+            "terraform_data.b[0]",
+            "terraform_data.b[1]"
+        ]
+    );
+    assert_eq!(list["resources"][0]["status"], "created");
+    assert_eq!(list["resources"][0]["module_path"], "");
+
+    let show = success(keep(oxid(&["state", "show", "--json", "terraform_data.a"])));
+    let r = &show["resource"];
+    assert_eq!(r["address"], "terraform_data.a");
+    assert_eq!(r["type"], "terraform_data");
+    assert_eq!(r["provider_name"], "terraform.io/builtin/terraform");
+    // Masked by its mark (`input`) and by the variable's value (`output` holds it too).
+    assert_eq!(r["values"]["input"], "(sensitive value)", "{show}");
+    assert_eq!(r["values"]["output"], "(sensitive value)", "{show}");
+    assert_eq!(r["sensitive_values"]["input"], true, "{show}");
+    assert_eq!(show["status"], "created");
+    let indexed = success(keep(oxid(&[
+        "state",
+        "show",
+        "--json",
+        "terraform_data.b[1]",
+    ])));
+    assert_eq!(indexed["resource"]["index"], 1, "{indexed}");
+    let e = failure(
+        keep(oxid(&["state", "show", "--json", "terraform_data.zz"])),
+        "internal",
+    );
+    assert!(
+        (e["error"]["message"].as_str().unwrap()).contains("not found in state"),
+        "{e}"
+    );
+
+    let t = success(keep(oxid(&["taint", "--json", "terraform_data.b[1]"])));
+    assert_eq!(
+        t,
+        json!({"format_version": "1", "address": "terraform_data.b[1]", "tainted": true, "changed": true})
+    );
+    let t = success(keep(oxid(&["taint", "--json", "terraform_data.b[1]"])));
+    assert_eq!(
+        (&t["tainted"], &t["changed"]),
+        (&json!(true), &json!(false))
+    );
+    let tainted = success(keep(oxid(&[
+        "state",
+        "show",
+        "--json",
+        "terraform_data.b[1]",
+    ])));
+    assert_eq!(tainted["resource"]["tainted"], true, "{tainted}");
+    let t = success(keep(oxid(&["untaint", "--json", "terraform_data.b[1]"])));
+    assert_eq!(
+        (&t["tainted"], &t["changed"]),
+        (&json!(false), &json!(true))
+    );
+    failure(
+        keep(oxid(&["untaint", "--json", "terraform_data.b[1]"])),
+        "internal",
+    );
+    let t = success(keep(oxid(&[
+        "untaint",
+        "--json",
+        "-allow-missing",
+        "terraform_data.zz",
+    ])));
+    assert_eq!(
+        (&t["tainted"], &t["changed"]),
+        (&Value::Null, &json!(false))
+    );
+
+    let ws = success(keep(oxid(&["workspace", "list", "--json"])));
+    assert_eq!(
+        ws,
+        json!({"format_version": "1", "workspaces": ["default"], "selected": "default", "overridden_by": null})
+    );
+    let ws = success(keep(oxid(&["workspace", "show", "--json"])));
+    assert_eq!(ws["workspace"], "default");
+    let ws = success(keep(oxid(&["workspace", "new", "--json", "dev"])));
+    assert_eq!(
+        (&ws["workspace"], &ws["created"], &ws["selected"]),
+        (&json!("dev"), &json!(true), &json!(true))
+    );
+    failure(
+        keep(oxid(&["workspace", "new", "--json", "dev"])),
+        "internal",
+    );
+    let ws = success(keep(oxid(&["workspace", "select", "--json", "default"])));
+    assert_eq!(
+        (&ws["created"], &ws["selected"]),
+        (&json!(false), &json!(true))
+    );
+    let ws = success(keep(oxid(&["workspace", "delete", "--json", "dev"])));
+    assert_eq!(ws["deleted"], true);
+    failure(
+        keep(oxid(&["workspace", "delete", "--json", "default"])),
+        "internal",
+    );
+
+    let p = success(keep(oxid(&["providers", "--json"])));
+    assert!(p["providers"].is_array(), "{p}");
+
+    let drift = success(keep(oxid(&["drift", "--json", "--no-refresh"])));
+    assert_eq!(drift["has_drift"], false, "{drift}");
+
+    let mv = success(keep(oxid(&[
+        "state",
+        "mv",
+        "--json",
+        "terraform_data.b[1]",
+        "terraform_data.c",
+    ])));
+    assert_eq!(
+        mv["moved"],
+        json!([{"from": "terraform_data.b[1]", "to": "terraform_data.c"}])
+    );
+    let rm = success(keep(oxid(&["state", "rm", "--json", "terraform_data.c"])));
+    assert_eq!(rm["removed"], json!(["terraform_data.c"]));
+    failure(
+        keep(oxid(&["state", "rm", "--json", "terraform_data.c"])),
+        "internal",
+    );
+
+    // Drift's exit status 2 with its payload: b[1] is configured but no longer in state.
+    let o = keep(oxid(&["drift", "--json", "--no-refresh"]));
+    let (drift, code) = document(&o);
+    assert_eq!(code, 2, "{}", shown(&o));
+    assert_eq!(drift["has_drift"], true, "{drift}");
+    assert_eq!(
+        drift["resource_drift"],
+        json!([{
+            "address": "terraform_data.b[1]", "mode": "managed", "type": "terraform_data",
+            "name": "b", "index": 1, "provider_name": null,
+            "change": {"actions": ["create"]}, "reason": "not_in_state", "attributes": []
+        }]),
+        "{drift}"
+    );
+
+    let u = success(keep(oxid(&[
+        "state",
+        "unlock",
+        "--json",
+        "terraform_data.a",
+    ])));
+    assert_eq!(
+        u,
+        json!({"format_version": "1", "address": "terraform_data.a", "run": null, "released": 0})
+    );
+    let m = success(keep(oxid(&["state", "migrate", "--json", "--dry-run"])));
+    assert_eq!((&m["dry_run"], &m["versions"]), (&json!(true), &json!([])));
+    let rp = success(keep(oxid(&[
+        "state",
+        "replace-provider",
+        "--json",
+        "-auto-approve",
+        "hashicorp/nothing",
+        "hashicorp/other",
+    ])));
+    assert_eq!(rp["replaced"], json!([]), "{rp}");
+    assert_eq!(
+        rp["from"], "registry.terraform.io/hashicorp/nothing",
+        "{rp}"
+    );
+
+    let state = json!({
+        "version": 4, "terraform_version": "1.11.5", "serial": 1, "lineage": "l",
+        "outputs": {},
+        "resources": [{
+            "mode": "managed", "type": "terraform_data", "name": "imported",
+            "provider": "provider[\"terraform.io/builtin/terraform\"]",
+            "instances": [{"schema_version": 0, "attributes": {"id": "i1"}, "sensitive_attributes": []}]
+        }]
+    })
+    .to_string();
+    let i = run(db, d, &["import", "tfstate", "--json", "-"], Some(&state));
+    let i = success(keep(i));
+    assert_eq!(
+        (&i["imported"], &i["skipped"]),
+        (&json!(1), &json!(0)),
+        "{i}"
+    );
+    let e = failure(
+        keep(oxid(&["import", "--json", "terraform_data.nowhere", "x"])),
+        "internal",
+    );
+    assert!(
+        (e["error"]["message"].as_str().unwrap()).contains("is not in the configuration"),
+        "{e}"
+    );
+    failure(
+        keep(oxid(&[
+            "import",
+            "resource",
+            "--json",
+            "terraform_data.nowhere",
+            "x",
+        ])),
+        "internal",
+    );
+
+    // Refused before the command runs: `refresh` (not built yet) and `-state`.
+    failure(keep(oxid(&["refresh", "--json"])), "unsupported");
+    let e = failure(
+        keep(oxid(&["state", "list", "--json", "-state=x"])),
+        "usage",
+    );
+    assert_eq!(e["error"]["next"], "fix", "{e}");
+
+    for out in &outputs {
+        assert!(
+            !out.contains(SECRET),
+            "a sensitive value in a payload: {out}"
+        );
+    }
+
+    // `show -json` without a plan file: OpenTofu's state format (sensitive values as tofu
+    // shows them, marked).
+    let o = oxid(&["show", "-json"]);
+    let (shown_state, code) = document(&o);
+    assert_eq!(code, 0, "{}", shown(&o));
+    assert_eq!(shown_state["format_version"], "1.0");
+    assert_eq!(shown_state["terraform_version"], "1.11.5");
+    let resources = shown_state["values"]["root_module"]["resources"]
+        .as_array()
+        .unwrap();
+    let addresses: Vec<&str> = (resources.iter())
+        .map(|r| r["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        addresses,
+        [
+            "terraform_data.a",
+            "terraform_data.b[0]",
+            "terraform_data.imported"
+        ]
+    );
+    assert_eq!(resources[0]["sensitive_values"], json!({"input": true}));
+    assert_eq!(resources[1]["index"], 0);
+    assert_eq!(
+        shown_state["values"]["outputs"]["o"],
+        json!({"sensitive": false, "type": "string", "value": "v"})
+    );
+    // A missing plan file keeps today's failure: no document.
+    let o = oxid(&["show", "--json", "nowhere.tfplan"]);
+    assert!(!o.status.success() && o.stdout.is_empty(), "{}", shown(&o));
+}
+both!(
+    json_documents,
+    json_documents_sqlite,
+    json_documents_postgres
+);
+
+/// An empty state: `show -json` prints tofu's `{"format_version":"1.0"}`.
+#[test]
+fn show_json_of_an_empty_state() {
+    let dir = project("");
+    ok(run(&Db::Sqlite, dir.path(), &["init"], None));
+    let o = run(&Db::Sqlite, dir.path(), &["show", "-json"], None);
+    let (doc, code) = document(&o);
+    assert_eq!(code, 0, "{}", shown(&o));
+    assert_eq!(doc, json!({"format_version": "1.0"}));
+}
+
+/// The commands that had `--json` before keep their own output: a failure prints no error
+/// document on stdout.
+#[test]
+fn existing_json_outputs_print_no_error_document() {
+    let dir = project("resource \"terraform_data\" \"a\" {\n  input = var.missing\n}\n");
+    let d = dir.path();
+    let db = Db::Sqlite;
+    ok(run(&db, d, &["init"], None));
+    for args in [
+        &["plan", "--json"][..],
+        &["output", "--json", "nope"],
+        &["history", "--json", "terraform_data.a"],
+        &["show", "--json", "nowhere.tfplan"],
+    ] {
+        let o = run(&db, d, args, None);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            !out.contains("\"error\":{\"code\""),
+            "{args:?} printed an error document:\n{}",
+            shown(&o)
+        );
+    }
+    // `validate -json` stays `tofu validate -json`'s document.
+    let o = run(&db, d, &["validate", "-json"], None);
+    let doc: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(doc["valid"], false, "{doc}");
+    assert!(doc.get("error").is_none(), "{doc}");
+}
+
+/// In the `-json` UI stream an error diagnostic carries its code beside OpenTofu's keys:
+/// `usage` for `-state`, refused before parsing.
+#[test]
+fn ui_stream_diagnostics_carry_the_code() {
+    let dir = project("resource \"terraform_data\" \"a\" {}\n");
+    let d = dir.path();
+    let db = Db::Sqlite;
+    let o = run(&db, d, &["plan", "-json", "-state=x"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", shown(&o));
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let diagnostic = (lines.iter())
+        .find(|l| l["type"] == "diagnostic")
+        .unwrap_or_else(|| panic!("no diagnostic:\n{}", shown(&o)));
+    assert_eq!(diagnostic["diagnostic"]["code"], "usage", "{diagnostic}");
+    assert_eq!(
+        diagnostic["diagnostic"]["severity"], "error",
+        "{diagnostic}"
+    );
+    // Without -json, the text error as before, and nothing on stdout.
+    let o = run(&db, d, &["plan", "-state=x"], None);
+    assert!(o.stdout.is_empty(), "{}", shown(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("`-state` is not supported"),
+        "{}",
+        shown(&o)
+    );
+}
+
+/// `init --json` that cannot install a provider fails with each provider's error in
+/// `details.failed`.
+#[test]
+fn init_failure_names_each_provider() {
+    let dir = project(
+        "terraform {\n  required_providers {\n    x = {\n      source = \"example.invalid/acme/x\"\n    }\n  }\n}\n",
+    );
+    let o = run(&Db::Sqlite, dir.path(), &["init", "--json"], None);
+    let doc = failure(o, "internal");
+    let failed = doc["error"]["details"]["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{doc}");
+    assert_eq!(failed[0]["source"], "example.invalid/acme/x", "{doc}");
+    assert!(
+        failed[0]["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{doc}"
+    );
+}
+
+/// `show -json` without a plan file prints what `tofu show -json` prints for the same state
+/// (exported with `state export`), sensitive values included as tofu shows them. Skipped
+/// when tofu is not on PATH.
+#[test]
+fn show_json_matches_tofu_show_json() {
+    if Command::new("tofu").arg("version").output().is_err() {
+        eprintln!("skipped: tofu not on PATH");
+        return;
+    }
+    let config = r#"
+variable "pw" {
+  type      = string
+  sensitive = true
+  default   = "pw-value"
+}
+resource "terraform_data" "a" {
+  input = var.pw
+}
+resource "terraform_data" "b" {
+  count = 2
+  input = { k = "v${count.index}" }
+}
+output "o" {
+  value = "v"
+}
+output "s" {
+  value     = var.pw
+  sensitive = true
+}
+"#;
+    let dir = project(config);
+    let d = dir.path();
+    let db = Db::Sqlite;
+    ok(run(&db, d, &["init"], None));
+    ok(run(&db, d, &["apply", "-auto-approve"], None));
+    let o = run(&db, d, &["show", "-json"], None);
+    let (oxid_doc, code) = document(&o);
+    assert_eq!(code, 0, "{}", shown(&o));
+
+    let tofu_dir = tempfile::tempdir().unwrap();
+    let t = tofu_dir.path();
+    std::fs::write(t.join("main.tf"), config).unwrap();
+    let exported = run(&db, d, &["state", "export"], None);
+    assert!(exported.status.success(), "{}", shown(&exported));
+    std::fs::write(t.join("terraform.tfstate"), &exported.stdout).unwrap();
+    let tofu = |args: &[&str]| {
+        Command::new("tofu")
+            .current_dir(t)
+            .args(args)
+            .env("TF_IN_AUTOMATION", "1")
+            .env_remove("TF_CLI_ARGS")
+            .output()
+            .unwrap()
+    };
+    let init = tofu(&["init", "-input=false"]);
+    assert!(init.status.success(), "{}", shown(&init));
+    let shown_by_tofu = tofu(&["show", "-json"]);
+    assert!(shown_by_tofu.status.success(), "{}", shown(&shown_by_tofu));
+    let tofu_doc: Value = serde_json::from_slice(&shown_by_tofu.stdout).unwrap();
+    assert_eq!(oxid_doc["format_version"], tofu_doc["format_version"]);
+    assert_eq!(
+        oxid_doc["values"], tofu_doc["values"],
+        "oxid:\n{oxid_doc:#}\ntofu:\n{tofu_doc:#}"
+    );
+}
+
+/// A command line clap refuses (a missing argument) under `--json`: the error document, code
+/// `usage`.
+#[test]
+fn clap_usage_errors_under_json_print_the_document() {
+    let dir = project("");
+    let d = dir.path();
+    let db = Db::Sqlite;
+    let e = failure(run(&db, d, &["state", "rm", "--json"], None), "usage");
+    assert!(
+        (e["error"]["message"].as_str().unwrap()).contains("required"),
+        "{e}"
+    );
+    // `--help` stays help.
+    let o = run(&db, d, &["state", "rm", "--json", "--help"], None);
+    assert!(o.status.success(), "{}", shown(&o));
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("\"error\""));
+}
+
+/// The remaining paths of the 5.12 commands: `workspace select -or-create`, `state unlock
+/// --run` of no such run, `state migrate` (nothing pending).
+fn more_json_paths(db: &Db) {
+    let dir = project("resource \"terraform_data\" \"a\" {}\n");
+    let d = dir.path();
+    ok(run(db, d, &["init"], None));
+    let ws = success(run(
+        db,
+        d,
+        &["workspace", "select", "--json", "-or-create", "fresh"],
+        None,
+    ));
+    assert_eq!(
+        (&ws["workspace"], &ws["created"], &ws["selected"]),
+        (&json!("fresh"), &json!(true), &json!(true)),
+        "{ws}"
+    );
+    let e = failure(
+        run(
+            db,
+            d,
+            &["state", "unlock", "--json", "--run", "no-such-run"],
+            None,
+        ),
+        "internal",
+    );
+    assert!(
+        (e["error"]["message"].as_str().unwrap()).contains("No run no-such-run"),
+        "{e}"
+    );
+    let m = success(run(db, d, &["state", "migrate", "--json"], None));
+    assert_eq!((&m["dry_run"], &m["versions"]), (&json!(false), &json!([])));
+}
+both!(
+    more_json_paths,
+    more_json_paths_sqlite,
+    more_json_paths_postgres
+);
