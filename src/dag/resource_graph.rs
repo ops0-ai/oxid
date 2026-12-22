@@ -3001,7 +3001,11 @@ fn collect_references_from_value(val: &crate::config::types::Value, refs: &mut V
             }
         }
         Value::Map(entries) => {
-            for (_, v) in entries {
+            for (k, v) in entries {
+                // A key expression (`(data.x.y.id) = ...`) is kept as `${...}` text.
+                if k.contains("${") {
+                    collect_references_from_value(&Value::String(k.clone()), refs);
+                }
                 collect_references_from_value(v, refs);
             }
         }

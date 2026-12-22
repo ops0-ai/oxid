@@ -1146,9 +1146,12 @@ impl ResourceEngine {
             // even when no longer declared so: making it plain is not decided by a plan. To
             // store it plain, remove the output, apply, and add it back.
             o.sensitive |= was_sensitive;
+            // A deprecated null output is new, not a no-op: no stored output is deprecated.
+            let deprecated =
+                (workspace.outputs.iter()).any(|c| c.name == o.name && c.deprecated.is_some());
             o.action = match (&value, o.value.as_ref().is_some_and(|v| v.is_null())) {
-                (None, true) => ResourceAction::NoOp,
-                (None, false) => ResourceAction::Create,
+                (None, true) if !deprecated => ResourceAction::NoOp,
+                (None, _) => ResourceAction::Create,
                 (Some(_), true) => ResourceAction::Delete,
                 (v, false) if v == &o.value && was_sensitive == o.sensitive => ResourceAction::NoOp,
                 _ => ResourceAction::Update,
@@ -1213,9 +1216,15 @@ impl ResourceEngine {
             .iter()
             .filter(|v| !(v.ephemeral && v.from_input))
         {
-            let value = match var_defaults.get(&var.name) {
-                Some(v) => super::eval::to_json(v)?,
-                None => serde_json::Value::Null,
+            // A value given (`.tfvars`, `-var`, `TF_VAR_*`) as it was given, not converted to
+            // the variable's type: OpenTofu's plan keeps the raw input values.
+            let given = (var.default.as_ref())
+                .filter(|_| var.from_input)
+                .and_then(|e| eval_expression(e, &EvalContext::plan_only(HashMap::new())).ok());
+            let value = match (given, var_defaults.get(&var.name)) {
+                (Some(v), _) => v,
+                (None, Some(v)) => super::eval::to_json(v)?,
+                (None, None) => serde_json::Value::Null,
             };
             variables.insert(var.name.clone(), serde_json::json!({"value": value}));
         }
@@ -5829,9 +5838,13 @@ impl NodePlanner {
                         format!("Will be read during apply ({why})").dimmed(),
                     );
                     // Read at apply: unknown, but for what its configuration gives, which keeps
-                    // its marks (OpenTofu's `PlannedDataResourceObject`).
+                    // its marks (OpenTofu's `PlannedUnknownObject`).
                     let base = super::eval::type_key(address);
-                    let planned = planned_data_object(self.scope().unplanned(&base), &configured);
+                    let planned = planned_data_object(
+                        self.scope().unplanned(&base),
+                        &configured,
+                        schema.as_deref(),
+                    );
                     // Shown as that object, every attribute of the schema, as OpenTofu does.
                     let shown = super::eval::to_json(&planned)
                         .ok()
@@ -5875,8 +5888,11 @@ impl NodePlanner {
                         crate::output::json_ui::apply_done(address, Ok(None));
                         warn_check_read(address, &e);
                         let base = super::eval::type_key(address);
-                        let planned =
-                            planned_data_object(self.scope().unplanned(&base), &configured);
+                        let planned = planned_data_object(
+                            self.scope().unplanned(&base),
+                            &configured,
+                            schema.as_deref(),
+                        );
                         let shown = super::eval::to_json(&planned)
                             .ok()
                             .filter(|p| p.is_object())
@@ -6396,36 +6412,6 @@ fn build_plan_configuration(
     var_defaults: &HashMap<String, Value>,
     shapes: &BlockShapes,
 ) -> serde_json::Value {
-    // --- Provider configs ---
-    let mut provider_config = serde_json::Map::new();
-    for provider in &workspace.providers {
-        let full_name = provider_fqn(&provider.source);
-        let blocks = provider.block_paths.clone().unwrap_or_default();
-        let mut expressions = serde_json::Map::new();
-        for (key, expr) in &provider.config {
-            let e = argument_config_json(expr, key, &blocks, None);
-            if !e.is_null() {
-                expressions.insert(key.clone(), e);
-            }
-        }
-        let key = if let Some(ref alias) = provider.alias {
-            format!("{}.{}", provider.name, alias)
-        } else {
-            provider.name.clone()
-        };
-        let mut entry = serde_json::json!({ "name": provider.name, "full_name": full_name });
-        if let Some(ref alias) = provider.alias {
-            entry["alias"] = serde_json::json!(alias);
-        }
-        if let Some(v) = json_version_constraint(workspace, &provider_fqn(&provider.source)) {
-            entry["version_constraint"] = serde_json::json!(v);
-        }
-        if !expressions.is_empty() {
-            entry["expressions"] = serde_json::Value::Object(expressions);
-        }
-        provider_config.insert(key, entry);
-    }
-
     // --- Variables ---
     let mut variables = serde_json::Map::new();
     for var in &workspace.variables {
@@ -6465,34 +6451,28 @@ fn build_plan_configuration(
         if var.sensitive {
             var_obj.insert("sensitive".into(), serde_json::json!(true));
         }
+        if var.ephemeral {
+            var_obj.insert("ephemeral".into(), serde_json::json!(true));
+        }
+        if let Some(ref d) = var.deprecated {
+            var_obj.insert("deprecated".into(), serde_json::json!(d));
+        }
         variables.insert(var.name.clone(), serde_json::Value::Object(var_obj));
     }
 
-    // Every provider the root names (`required_providers`, `provider` blocks, aliased too) has
-    // a default configuration there, keyed by its type, which children take, as OpenTofu
-    // writes them.
-    let mut defaults: HashMap<String, String> = HashMap::new();
-    let required = (workspace.terraform_settings.iter())
-        .flat_map(|t| t.required_providers.values().map(|r| r.source.clone()));
-    for source in required.chain(workspace.providers.iter().map(|p| p.source.clone())) {
-        let fqn = provider_fqn(&source);
-        let name = fqn.rsplit('/').next().unwrap_or(&fqn).to_string();
-        provider_config.entry(name.clone()).or_insert_with(|| {
-            let mut entry = serde_json::json!({ "name": name, "full_name": fqn });
-            if let Some(v) = json_version_constraint(workspace, &fqn) {
-                entry["version_constraint"] = serde_json::json!(v);
-            }
-            entry
-        });
-        defaults.entry(fqn).or_insert(name);
-    }
-    for p in workspace.providers.iter().filter(|p| p.alias.is_none()) {
-        defaults.insert(provider_fqn(&p.source), p.name.clone());
-    }
-    let mut root = module_configuration(workspace, "", &defaults, &mut provider_config, shapes);
+    let mut configs = ProviderConfigs::new();
+    provider_configs(workspace, "", None, &mut configs);
+    let mut root = module_configuration(workspace, "", shapes);
+    normalize_provider_keys(&mut root, &configs);
     if !variables.is_empty() {
         root.insert("variables".into(), serde_json::Value::Object(variables));
     }
+    // An entry that takes its configuration from a caller is not listed: resources name the
+    // caller's.
+    let provider_config: serde_json::Map<String, serde_json::Value> = (configs.into_iter())
+        .filter(|(_, (_, parent))| parent.is_empty())
+        .map(|(k, (entry, _))| (k, entry))
+        .collect();
     let mut out = serde_json::json!({ "root_module": root });
     if !provider_config.is_empty() {
         out["provider_config"] = serde_json::Value::Object(provider_config);
@@ -6500,53 +6480,208 @@ fn build_plan_configuration(
     out
 }
 
+/// Provider configurations of plan JSON's `configuration`, by key (`aws`, `module.a:aws.west`):
+/// each entry with the key of the caller's configuration it takes, if any (else empty).
+type ProviderConfigs = BTreeMap<String, (serde_json::Value, String)>;
+
+/// `provider` in module `addr`, as OpenTofu keys provider configurations (`opaqueProviderKey`).
+fn provider_key(provider: &str, addr: &str) -> String {
+    match addr {
+        "" => provider.to_string(),
+        _ => format!("{addr}:{provider}"),
+    }
+}
+
+/// OpenTofu's `findSourceProviderKey`: from `start` up the callers while the configuration is
+/// of the provider `fqn`, the last one found (empty if none).
+fn source_provider_key(start: &str, fqn: &str, m: &ProviderConfigs) -> String {
+    let (mut found, mut key) = (String::new(), start.to_string());
+    while let Some((_, parent)) = m.get(&key).filter(|(e, _)| e["full_name"] == fqn) {
+        found = key;
+        key = parent.clone();
+    }
+    found
+}
+
+/// OpenTofu's `marshalProviderConfigs` for the module `ws` at `path` (its caller at `parent`):
+/// its `provider` blocks, its `required_providers` (with their aliases) and the providers its
+/// resources imply, then what each module call passes (`providers = {...}`) and the called
+/// modules' own. A child's entry for a provider its caller has records the caller's key.
+fn provider_configs(
+    ws: &WorkspaceConfig,
+    path: &str,
+    parent: Option<&str>,
+    m: &mut ProviderConfigs,
+) {
+    let local_sources = build_provider_map(ws);
+    let fqn_of = |local: &str| {
+        provider_fqn(
+            &(local_sources.get(local).cloned())
+                .unwrap_or_else(|| resource_graph::default_source(local)),
+        )
+    };
+    let entry = |name: &str, fqn: &str| {
+        let mut e = serde_json::json!({ "name": name, "full_name": fqn });
+        if !path.is_empty() {
+            e["module_address"] = serde_json::json!(path);
+        }
+        e
+    };
+    // `ProviderRequirementsShallow`: the providers this module names, by registry address.
+    let mut reqs: Vec<String> = Vec::new();
+    let required = ws
+        .terraform_settings
+        .iter()
+        .flat_map(|t| &t.required_providers);
+    let implied = (ws
+        .resources
+        .iter()
+        .chain(&ws.data_sources)
+        .chain(&ws.ephemerals))
+    .map(|r| {
+        let local = (r.provider_ref.as_deref())
+            .unwrap_or_else(|| r.resource_type.split('_').next().unwrap_or("aws"));
+        fqn_of(local.split('.').next().unwrap_or(local))
+    });
+    let fqns = (required.clone().map(|(_, r)| provider_fqn(&r.source)))
+        .chain(implied)
+        .chain(ws.providers.iter().map(|p| fqn_of(&p.name)));
+    for fqn in fqns {
+        if !reqs.contains(&fqn) {
+            reqs.push(fqn);
+        }
+    }
+
+    for provider in &ws.providers {
+        let fqn = fqn_of(&provider.name);
+        let blocks = provider.block_paths.clone().unwrap_or_default();
+        let mut expressions = serde_json::Map::new();
+        for (key, expr) in &provider.config {
+            let e = argument_config_json(expr, key, &blocks, None);
+            if !e.is_null() {
+                expressions.insert(key.clone(), e);
+            }
+        }
+        let local = match provider.alias {
+            Some(ref alias) => format!("{}.{}", provider.name, alias),
+            None => provider.name.clone(),
+        };
+        let mut e = entry(&provider.name, &fqn);
+        if let Some(ref alias) = provider.alias {
+            e["alias"] = serde_json::json!(alias);
+        }
+        if let Some(v) = json_version_constraint(ws, &fqn) {
+            e["version_constraint"] = serde_json::json!(v);
+        }
+        if !expressions.is_empty() {
+            e["expressions"] = serde_json::Value::Object(expressions);
+        }
+        m.insert(provider_key(&local, path), (e, String::new()));
+    }
+
+    for (name, req) in required {
+        let fqn = provider_fqn(&req.source);
+        let mut e = entry(name, &fqn);
+        if let Some(v) = json_version_constraint(ws, &fqn) {
+            e["version_constraint"] = serde_json::json!(v);
+        }
+        for alias in &req.configuration_aliases {
+            let key = provider_key(alias, path);
+            m.entry(key).or_insert_with(|| (e.clone(), String::new()));
+        }
+        let key = provider_key(name, path);
+        if m.contains_key(&key) {
+            continue;
+        }
+        let from = (parent.map(|p| source_provider_key(&provider_key(name, p), &fqn, m)))
+            .unwrap_or_default();
+        m.insert(key, (e, from));
+    }
+
+    // Only a default configuration is implied, so its name is the provider's type.
+    for fqn in &reqs {
+        let name = fqn.rsplit('/').next().unwrap_or(fqn);
+        let key = provider_key(name, path);
+        if m.contains_key(&key) {
+            continue;
+        }
+        let from = (parent.map(|p| source_provider_key(&provider_key(name, p), fqn, m)))
+            .unwrap_or_default();
+        m.insert(key, (entry(name, fqn), from));
+    }
+
+    for call in &ws.modules {
+        let Some(child) = call.child.as_deref() else {
+            continue;
+        };
+        let child_path = provider_call_path(path, &call.name);
+        let child_sources = build_provider_map(child);
+        let mut passed: Vec<_> = call.providers.iter().collect();
+        passed.sort();
+        for (in_child, in_parent) in passed {
+            let local = in_child.split('.').next().unwrap_or(in_child);
+            let fqn = provider_fqn(
+                &(child_sources.get(local).cloned())
+                    .unwrap_or_else(|| resource_graph::default_source(local)),
+            );
+            let mut e = serde_json::json!({ "name": in_child, "full_name": fqn });
+            e["module_address"] = serde_json::json!(child_path);
+            let from = source_provider_key(&provider_key(in_parent, path), &fqn, m);
+            m.insert(provider_key(in_child, &child_path), (e, from));
+        }
+        provider_configs(child, &child_path, Some(path), m);
+    }
+}
+
+/// `module.<name>` called from the module at `path`.
+fn provider_call_path(path: &str, name: &str) -> String {
+    match path {
+        "" => format!("module.{name}"),
+        p => format!("{p}.module.{name}"),
+    }
+}
+
+/// OpenTofu's `normalizeModuleProviderKeys`: a resource whose configuration comes from a
+/// caller names the caller's.
+fn normalize_provider_keys(
+    module: &mut serde_json::Map<String, serde_json::Value>,
+    m: &ProviderConfigs,
+) {
+    for r in (module.get_mut("resources").and_then(|r| r.as_array_mut()))
+        .into_iter()
+        .flatten()
+    {
+        let key = r["provider_config_key"].as_str().unwrap_or_default();
+        if let Some((_, parent)) = m.get(key).filter(|(_, p)| m.contains_key(p)) {
+            r["provider_config_key"] = serde_json::json!(parent);
+        }
+    }
+    for call in (module
+        .get_mut("module_calls")
+        .and_then(|c| c.as_object_mut()))
+    .into_iter()
+    .flat_map(|c| c.values_mut())
+    {
+        if let Some(child) = call.get_mut("module").and_then(|c| c.as_object_mut()) {
+            normalize_provider_keys(child, m);
+        }
+    }
+}
+
 /// The `resources` and `module_calls` of the module `ws` at the path `path` (no instance
 /// keys) in plan JSON's `configuration`, as `tofu show -json` writes them; a child's
-/// `variables` too (the root's are the caller's). A resource's `provider_config_key` is its
-/// caller's for the same provider (`inherited`, by registry address), else `<path>:<name>`,
-/// added to `provider_config` with its `module_address`.
+/// `variables` too (the root's are the caller's). A resource's `provider_config_key` is
+/// `<path>:<its provider configuration>`, until [`normalize_provider_keys`].
 fn module_configuration(
     ws: &WorkspaceConfig,
     path: &str,
-    inherited: &HashMap<String, String>,
-    provider_config: &mut serde_json::Map<String, serde_json::Value>,
     shapes: &BlockShapes,
 ) -> serde_json::Map<String, serde_json::Value> {
     let local_sources = build_provider_map(ws);
-    let mut keys = inherited.clone();
-    let mut provider_key = |r: &crate::config::types::ResourceConfig| {
-        let local = r
-            .provider_ref
-            .as_deref()
+    let resource_key = |r: &crate::config::types::ResourceConfig| {
+        let local = (r.provider_ref.as_deref())
             .unwrap_or_else(|| r.resource_type.split('_').next().unwrap_or("aws"));
-        let source = local_sources
-            .get(local)
-            .cloned()
-            .unwrap_or_else(|| resource_graph::default_source(local));
-        let fqn = provider_fqn(&source);
-        if let Some(k) = keys.get(&fqn).filter(|_| !local.contains('.')) {
-            return k.clone();
-        }
-        // The root's are keyed by their local names (`aws`, `aws.west`), its implied ones too.
-        let key = match path {
-            "" => local.to_string(),
-            _ => format!("{path}:{local}"),
-        };
-        let mut entry = serde_json::json!({
-            "name": local.split('.').next().unwrap_or(local),
-            "full_name": fqn,
-        });
-        if !path.is_empty() {
-            entry["module_address"] = serde_json::json!(path);
-        }
-        if let Some(v) = json_version_constraint(ws, &fqn) {
-            entry["version_constraint"] = serde_json::json!(v);
-        }
-        provider_config.entry(key.clone()).or_insert(entry);
-        if !local.contains('.') {
-            keys.insert(fqn, key.clone());
-        }
-        key
+        provider_key(local, path)
     };
     let mut resources = Vec::new();
     for (resource, data) in
@@ -6572,7 +6707,7 @@ fn module_configuration(
             "mode": mode,
             "type": resource.resource_type,
             "name": resource.name,
-            "provider_config_key": provider_key(resource),
+            "provider_config_key": resource_key(resource),
             "schema_version": 0
         });
         if !expressions.is_empty() {
@@ -6610,6 +6745,12 @@ fn module_configuration(
         if o.sensitive {
             entry["sensitive"] = serde_json::json!(true);
         }
+        if o.ephemeral {
+            entry["ephemeral"] = serde_json::json!(true);
+        }
+        if let Some(ref d) = o.deprecated {
+            entry["deprecated"] = serde_json::json!(d);
+        }
         if let Some(ref d) = o.description {
             entry["description"] = serde_json::json!(d);
         }
@@ -6640,12 +6781,8 @@ fn module_configuration(
             call["depends_on"] = serde_json::json!(m.depends_on);
         }
         if let Some(child) = m.child.as_deref() {
-            let child_path = match path {
-                "" => format!("module.{}", m.name),
-                p => format!("{p}.module.{}", m.name),
-            };
-            let mut module =
-                module_configuration(child, &child_path, &keys, provider_config, shapes);
+            let child_path = provider_call_path(path, &m.name);
+            let mut module = module_configuration(child, &child_path, shapes);
             let mut variables = serde_json::Map::new();
             for v in &child.variables {
                 let mut entry = serde_json::Map::new();
@@ -6673,6 +6810,12 @@ fn module_configuration(
                 }
                 if v.sensitive {
                     entry.insert("sensitive".into(), serde_json::json!(true));
+                }
+                if v.ephemeral {
+                    entry.insert("ephemeral".into(), serde_json::json!(true));
+                }
+                if let Some(ref d) = v.deprecated {
+                    entry.insert("deprecated".into(), serde_json::json!(d));
                 }
                 variables.insert(v.name.clone(), serde_json::Value::Object(entry));
             }
@@ -6770,6 +6913,15 @@ fn argument_config_json(
 fn expr_to_config_json(expr: &crate::config::types::Expression) -> serde_json::Value {
     let mut refs = Vec::new();
     config_references(expr, &mut Vec::new(), &mut refs);
+    // Then the provider functions it calls (OpenTofu's `ReferencesInExpr`).
+    expr.walk(&mut |e| match e {
+        crate::config::types::Expression::FunctionCall { name, .. }
+            if name.starts_with("provider::") =>
+        {
+            refs.push(name.clone())
+        }
+        _ => {}
+    });
     if !refs.is_empty() {
         return serde_json::json!({ "references": refs });
     }
@@ -6931,6 +7083,8 @@ fn reference_traversals(parts: &[String], bound: &mut Vec<String>, out: &mut Vec
         // The object named: the subject, and an address it adds after the traversals.
         let named = match parts[0].as_str() {
             "data" => 3,
+            // `self.a.b`: the subject is `self` (OpenTofu's `addrs.Self`).
+            "self" => 1,
             _ => 2,
         }
         .min(parts.len());
@@ -7204,27 +7358,138 @@ fn marked_parts(
 }
 
 /// A data source's object before it is read: `unplanned` (each attribute unknown, marked as
-/// its schema marks it) with each attribute its configuration sets (not null) taken from
-/// `configured`, converted to the attribute's type where it converts, with its marks.
-fn planned_data_object(unplanned: Value, configured: &Value) -> Value {
+/// its schema marks it) with what `configured` sets, converted to the attribute's type where it
+/// converts, with its marks. What the configuration leaves out stays unknown only for a computed
+/// attribute of `schema` (OpenTofu's `PlannedUnknownObject`: ProposedNew against an unknown
+/// prior); see [`planned_attr`].
+fn planned_data_object(
+    unplanned: Value,
+    configured: &Value,
+    schema: Option<&serde_json::Value>,
+) -> Value {
     let (Value::Object(attrs), marks) = unplanned.clone().unmark() else {
         return unplanned;
     };
+    let block = schema.and_then(|s| s.get("block"));
     let attrs = attrs
         .iter()
         .map(|(k, u)| {
-            let v = match configured.get_attr(k) {
-                Ok(c) if !c.is_null() => {
-                    let (inner, own) = u.clone().unmark();
-                    let c = crate::cty::convert(&c, &inner.ty()).unwrap_or(c);
-                    c.mark(own)
-                }
-                _ => u.clone(),
-            };
-            (k.clone(), v)
+            let (inner, own) = u.clone().unmark();
+            let v = planned_attr(block, k, &inner.ty(), configured, true).unwrap_or(inner);
+            (k.clone(), v.mark(own))
         })
         .collect();
     Value::object(attrs).mark(marks)
+}
+
+/// ProposedNew for the attribute or block `name` (of type `ty`) of the schema `block`, whose
+/// configured object is `configured`, against a prior that is unknown (`unknown_prior`) or null.
+/// A computed attribute the configuration leaves null takes the prior (`None` for unknown); any
+/// other attribute is the configuration's, null if unset; an absent list, set or map block is
+/// empty and an absent single block null. Elements of a list or single block are planned against
+/// the same prior; those of a set or map block as configured, computed attributes null
+/// (OpenTofu correlates them with prior elements, and an unknown prior has none). `None` also
+/// when the schema does not know `name`.
+fn planned_attr(
+    block: Option<&serde_json::Value>,
+    name: &str,
+    ty: &crate::cty::Type,
+    configured: &Value,
+    unknown_prior: bool,
+) -> Option<Value> {
+    use crate::cty::Type;
+    use serde_json::Value as J;
+    let find = |key: &str, field: &str| {
+        (block.and_then(|b| b.get(key)).and_then(J::as_array))
+            .and_then(|items| items.iter().find(|i| i.get(field) == Some(&J::from(name))))
+    };
+    let config = configured.get_attr(name).ok().filter(|c| !c.is_null());
+    if let Some(bt) = find("block_types", "type_name") {
+        let nesting = bt.get("nesting").and_then(J::as_i64).unwrap_or_default();
+        let Some(c) = config else {
+            return match (nesting, ty) {
+                (2, Type::List(e)) => Value::list((**e).clone(), vec![]).ok(),
+                (3, Type::Set(e)) => Value::set((**e).clone(), vec![]).ok(),
+                (4, Type::Map(e)) => Value::map((**e).clone(), BTreeMap::new()).ok(),
+                (1, ty) => Some(Value::null(ty.clone())),
+                // shortcut: an absent group block (nesting 5) stays unknown; OpenTofu plans
+                // its empty object's attributes. Upgrade when a data source with one shows up.
+                _ => None,
+            };
+        };
+        let nested = bt.get("block");
+        let (c, marks) = c.unmark();
+        // One block: every attribute of its type planned, against a prior unknown or null.
+        let object = |ety: &Type, e: &Value, unknown_prior: bool| {
+            let (e, m) = e.clone().unmark();
+            let Type::Object(o) = ety else {
+                return crate::cty::convert(&e, ety).unwrap_or(e).mark(m);
+            };
+            // A null or unknown element takes the prior (OpenTofu's `proposedNew`).
+            if !e.is_known() || (e.is_null() && unknown_prior) {
+                return Value::unknown(ety.clone()).mark(m);
+            }
+            if e.is_null() {
+                return Value::null(ety.clone()).mark(m);
+            }
+            let attrs = (o.attrs.iter()).map(|(k, aty)| {
+                let v = planned_attr(nested, k, aty, &e, unknown_prior)
+                    .unwrap_or_else(|| Value::unknown(aty.clone()));
+                (k.clone(), v)
+            });
+            Value::object(attrs.collect()).mark(m)
+        };
+        // A list or set block written once is a bare object in a configuration: one element.
+        let items: Option<Vec<Value>> = match &c {
+            Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+                Some(items.to_vec())
+            }
+            Value::Object(_) => Some(vec![c.clone()]),
+            _ => None,
+        };
+        let planned = match (nesting, ty, items) {
+            (2, Type::List(e), Some(items)) => {
+                let items = items.iter().map(|x| object(e, x, unknown_prior));
+                Value::list((**e).clone(), items.collect()).ok()
+            }
+            (3, Type::Set(e), Some(items)) => {
+                let items = items.iter().map(|x| object(e, x, false));
+                Value::set((**e).clone(), items.collect()).ok()
+            }
+            (4, Type::Map(e), _) => match &c {
+                Value::Map(_, items) | Value::Object(items) => {
+                    let items = items.iter().map(|(k, x)| (k.clone(), object(e, x, false)));
+                    Value::map((**e).clone(), items.collect()).ok()
+                }
+                _ => None,
+            },
+            // A `dynamic` block (or `.tf.json` list) gives a single block as a tuple of one,
+            // or none.
+            (1 | 5, ty @ Type::Object(_), Some(items)) if items.len() <= 1 => Some(
+                (items.first())
+                    .map_or_else(|| Value::null(ty.clone()), |x| object(ty, x, unknown_prior)),
+            ),
+            _ => None,
+        };
+        return Some(
+            planned
+                .unwrap_or_else(|| crate::cty::convert(&c, ty).unwrap_or(c))
+                .mark(marks),
+        );
+    }
+    let attr = find("attributes", "name");
+    match config {
+        // shortcut: a configured protocol 6 nested attribute (`nested_type`) is taken as
+        // configured; OpenTofu also makes its computed nested attributes left null unknown.
+        // Upgrade when a data source with one shows up in a plan diff.
+        Some(c) => Some(crate::cty::convert(&c, ty).unwrap_or(c)),
+        None => match attr? {
+            a if a.get("computed").and_then(J::as_bool) == Some(true) => {
+                (!unknown_prior).then(|| Value::null(ty.clone()))
+            }
+            _ => Some(Value::null(ty.clone())),
+        },
+    }
 }
 
 /// The marks of a planned or applied object besides its schema's: those its configuration

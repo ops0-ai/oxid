@@ -140,6 +140,11 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         .outputs
         .iter()
         .filter(|o| o.action != ResourceAction::NoOp)
+        // Null before and after (a deprecated null output is a create): nothing to show.
+        .filter(|o| {
+            let null = o.value_known && o.value.as_ref().is_none_or(|v| v.is_null());
+            !(o.action == ResourceAction::Create && null)
+        })
         .collect();
     outputs.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -1577,7 +1582,11 @@ pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
         if output.value_known {
             // A saved plan reads a null value back as none.
             planned["value"] = output.value.clone().unwrap_or_default();
-            if let Some(ref t) = output.value_type {
+            // A null output with no prior value is a no-op, and OpenTofu's plan keeps only the
+            // "before" of a no-op output: a null of type `dynamic`.
+            if output.action == ResourceAction::NoOp && planned["value"].is_null() {
+                planned["type"] = json!("dynamic");
+            } else if let Some(ref t) = output.value_type {
                 planned["type"] = t.clone();
             }
         }
