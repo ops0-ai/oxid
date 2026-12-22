@@ -1,6 +1,6 @@
 //! The stable error codes (design 0004 section 3.3, with design 0007 section 5.12's), what
 //! each tells a caller to do next, and how an error resolves to its code. Codes are API: one
-//! is never renamed or reused, only added. Not used yet (track E2 wires it).
+//! is never renamed or reused, only added. `cli_json::ErrorDocument` reads it.
 
 use crate::state::error::{Refused, StateError};
 

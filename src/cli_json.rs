@@ -1,7 +1,35 @@
 //! The `--json` payloads of the commands that gain it in 0.10 (design 0007 section 5.12), as
-//! typed structs in one place, and the error document they print on failure.
+//! typed structs in one place, and the error document they print on failure. A payload is
+//! printed inside a [`Document`]; design 0004's envelope can later carry the same payload as
+//! its `result`.
+
+use std::collections::BTreeMap;
 
 use serde::Serialize;
+
+use crate::agent::codes;
+use crate::state::error::Refused;
+
+/// The `format_version` of every document here except `show`'s, which is OpenTofu's.
+pub const FORMAT_VERSION: &str = "1";
+
+/// What a command of section 5.12 prints on stdout when it succeeds with `--json`:
+/// `{"format_version": "1", ...the payload's fields}`.
+#[derive(Debug, Serialize)]
+pub struct Document<T: Serialize> {
+    pub format_version: &'static str,
+    #[serde(flatten)]
+    pub payload: T,
+}
+
+impl<T: Serialize> Document<T> {
+    pub fn new(payload: T) -> Self {
+        Document {
+            format_version: FORMAT_VERSION,
+            payload,
+        }
+    }
+}
 
 /// What a command of section 5.12 prints on stdout when it fails with `--json`, alone.
 #[derive(Debug, Serialize)]
@@ -9,6 +37,16 @@ pub struct ErrorDocument {
     /// `"1"`.
     pub format_version: &'static str,
     pub error: ErrorObject,
+}
+
+impl ErrorDocument {
+    /// The document of `e`: its code resolved as [`codes::resolve`] does.
+    pub fn from_error(e: &anyhow::Error) -> Self {
+        ErrorDocument {
+            format_version: FORMAT_VERSION,
+            error: ErrorObject::from_error(e),
+        }
+    }
 }
 
 /// The error: its stable code (`agent::codes`), the message, and what to do.
@@ -19,4 +57,262 @@ pub struct ErrorObject {
     pub hint: &'static str,
     pub next: &'static str,
     pub details: Option<serde_json::Value>,
+}
+
+impl ErrorObject {
+    /// `e` with its code, that code's hint and next step, and the `details` of the refusal
+    /// that gave the code (none when the code came from elsewhere).
+    pub fn from_error(e: &anyhow::Error) -> Self {
+        let code = codes::resolve(e);
+        // A code missing from the table takes `internal`'s advice; a test keeps every raised
+        // code in the table.
+        let entry = codes::lookup(code)
+            .or_else(|| codes::lookup("internal"))
+            .expect("`internal` is in the table");
+        let details = e
+            .chain()
+            .filter_map(|c| c.downcast_ref::<Refused>())
+            .last()
+            .filter(|r| r.code == code)
+            .and_then(|r| r.details.clone());
+        ErrorObject {
+            code,
+            message: format!("{e:#}"),
+            hint: entry.hint,
+            next: entry.next,
+            details,
+        }
+    }
+}
+
+/// `state list`: the rows listed, in the order printed (design 0004 section 3.5).
+#[derive(Debug, Serialize)]
+pub struct StateList {
+    pub resources: Vec<StateListEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StateListEntry {
+    pub address: String,
+    pub resource_type: String,
+    pub status: String,
+    /// `""` for the root module.
+    pub module_path: String,
+}
+
+/// `state show`: the instance as `show -json` writes one, its values masked as `state show`
+/// masks them.
+#[derive(Debug, Serialize)]
+pub struct StateShow {
+    pub resource: ResourceObject,
+}
+
+/// A resource instance in OpenTofu's state JSON (`values.root_module.resources[]`).
+#[derive(Debug, Serialize)]
+pub struct ResourceObject {
+    pub address: String,
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub resource_type: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<serde_json::Value>,
+    pub provider_name: String,
+    pub schema_version: i64,
+    pub values: serde_json::Value,
+    pub sensitive_values: serde_json::Value,
+}
+
+/// `state rm`: the addresses removed from state.
+#[derive(Debug, Serialize)]
+pub struct StateRm {
+    pub removed: Vec<String>,
+}
+
+/// `state mv`: each address moved.
+#[derive(Debug, Serialize)]
+pub struct StateMv {
+    pub moved: Vec<Moved>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Moved {
+    pub from: String,
+    pub to: String,
+}
+
+/// `state unlock ADDRESS` or `state unlock --run ID`: what was named and how many locks
+/// were released (0: there was none).
+#[derive(Debug, Serialize)]
+pub struct StateUnlock {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    pub released: u64,
+}
+
+/// `state replace-provider FROM TO`: the addresses whose provider changed (none: nothing
+/// used FROM).
+#[derive(Debug, Serialize)]
+pub struct StateReplaceProvider {
+    pub from: String,
+    pub to: String,
+    pub replaced: Vec<String>,
+}
+
+/// `state migrate [--dry-run]`: the schema versions applied, or that would be.
+#[derive(Debug, Serialize)]
+pub struct StateMigrate {
+    pub dry_run: bool,
+    pub versions: Vec<i64>,
+}
+
+/// `taint` (`tainted: true`) and `untaint` (`false`): the instance and its status now.
+#[derive(Debug, Serialize)]
+pub struct Taint {
+    pub address: String,
+    pub tainted: bool,
+}
+
+/// `workspace list`: every workspace by name, the selected one, and the environment variable
+/// that overrides the selection, if one does.
+#[derive(Debug, Serialize)]
+pub struct WorkspaceList {
+    pub workspaces: Vec<String>,
+    pub selected: String,
+    pub overridden_by: Option<String>,
+}
+
+/// `workspace show`.
+#[derive(Debug, Serialize)]
+pub struct WorkspaceShow {
+    pub workspace: String,
+}
+
+/// `workspace new`, `select` and `delete`: the workspace, and what the command did to it.
+#[derive(Debug, Serialize)]
+pub struct WorkspaceChange {
+    pub workspace: String,
+    pub created: bool,
+    pub selected: bool,
+    pub deleted: bool,
+}
+
+/// `providers`: each provider the configuration requires.
+#[derive(Debug, Serialize)]
+pub struct Providers {
+    pub providers: Vec<ProviderEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProviderEntry {
+    /// The provider's address, as the lock file names it.
+    pub address: String,
+    /// None: any version.
+    pub constraint: Option<String>,
+    /// None: not installed (not in the lock file).
+    pub locked_version: Option<String>,
+}
+
+/// `drift`: whether anything drifted, and each drifted instance as plan JSON's
+/// `resource_drift` lists one. The exit code (2 on drift) is unchanged.
+#[derive(Debug, Serialize)]
+pub struct Drift {
+    pub has_drift: bool,
+    pub resource_drift: Vec<DriftEntry>,
+}
+
+/// One entry of `resource_drift`, with oxid's `reason`.
+#[derive(Debug, Serialize)]
+pub struct DriftEntry {
+    pub address: String,
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub resource_type: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<serde_json::Value>,
+    /// None for an instance that is only in the configuration.
+    pub provider_name: Option<String>,
+    pub change: DriftChange,
+    /// `changed_outside` (`update`), `deleted_outside` (`delete`), `not_in_configuration`
+    /// (`delete`) or `not_in_state` (`create`).
+    pub reason: &'static str,
+}
+
+/// The drift: for `changed_outside`, `before` and `after` hold only the attributes that
+/// differ, masked as the text output masks them; otherwise null.
+#[derive(Debug, Serialize)]
+pub struct DriftChange {
+    pub actions: Vec<&'static str>,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
+
+/// `import tfstate [PATH|-]`.
+#[derive(Debug, Serialize)]
+pub struct ImportTfstate {
+    pub imported: usize,
+    pub skipped: usize,
+    pub warnings: Vec<String>,
+}
+
+/// `import resource ADDRESS ID`.
+#[derive(Debug, Serialize)]
+pub struct ImportResource {
+    pub address: String,
+    pub id: String,
+}
+
+/// `init`: each provider and how it was installed, and the Terraform state imported, if any.
+#[derive(Debug, Serialize)]
+pub struct Init {
+    pub providers: Vec<InitProvider>,
+    pub imported_state: Option<InitImport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitProvider {
+    pub source: String,
+    /// `installed`, `cached` or `dev_override`.
+    pub status: &'static str,
+    pub path: String,
+}
+
+/// The Terraform state `init` found and imported into the new workspace.
+#[derive(Debug, Serialize)]
+pub struct InitImport {
+    pub source: String,
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+/// `refresh`: the instances whose state was updated, and those the providers reported gone
+/// (removed from state).
+#[derive(Debug, Serialize)]
+pub struct Refresh {
+    pub refreshed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// `show --json` with no plan file: the state in OpenTofu's `show -json` format, printed as it
+/// is (not in a [`Document`]). An empty state is `{"format_version": "1.0"}`, as tofu prints.
+#[derive(Debug, Serialize)]
+pub struct ShowState {
+    /// `"1.0"`.
+    pub format_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terraform_version: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<StateValues>,
+}
+
+/// `values`: the root outputs and the module tree, built by the code that writes plan
+/// JSON's `prior_state`.
+#[derive(Debug, Serialize)]
+pub struct StateValues {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, serde_json::Value>,
+    pub root_module: serde_json::Value,
 }
