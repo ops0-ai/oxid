@@ -44,6 +44,115 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
 - **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. A resource with `lifecycle { destroy = false }` (kept in state with each instance) is only forgotten, there and on destroy. Adding or removing `count` moves the resource instead of recreating it.
 - **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Integers past 64 bits reach providers exactly, as in OpenTofu.
 
+### Provisioners run what the configuration names
+
+From 0.10.0, oxid runs `local-exec` provisioners. Applying a configuration runs the programs its
+provisioners name, as the user running oxid, as `external` data sources and the provider
+binaries a configuration names already do. **Only apply configurations you trust.** Review a
+configuration from an untrusted source, or one an agent wrote, before it is applied.
+
+- **Agents run them too.** In 0.10, `local-exec` runs whoever starts oxid, an AI agent included:
+  an agent that can write a configuration and apply it can run any program through it. Give
+  agent setups their own review step (plan to a file, a human reads `oxid show`, then `oxid apply`
+  of that file). Guardrails that refuse provisioners and deletes without a human are planned for
+  0.11.
+- **The environment is oxid's.** A provisioner inherits oxid's environment, with the changes
+  providers get (no OpenTelemetry collector headers; `TF_APPEND_USER_AGENT` tagged), plus its
+  own `environment`. That includes oxid's database variables (`OXID_DATABASE_URL`,
+  `OXID_DATABASE_SCHEMA`, `OXID_STATE_ENCRYPTION_KEY`) and your cloud credentials. Removing them
+  would not fence a command that runs as the same user and can open `.oxid/oxid.db` itself; what
+  fences a nested `oxid` is the run's locks: a nested run that touches an address this run holds
+  is refused (`lock_held`).
+- **What it prints.** Output is printed as `<address> (local-exec): ...` and masked with the
+  run's secrets. When the provisioner's configuration holds a sensitive value, every line, the
+  `Executing:` line included, is replaced by "(output suppressed due to sensitive value in
+  config)"; with an ephemeral value, by "(output suppressed due to ephemeral value in config)".
+  `quiet = true` hides the command. Log events mark a provisioner's start and end without its
+  command or output, but a failure's error ("Error running command '...' ... Output: ...",
+  masked, and without the command or output when they are suppressed) is shown and reaches
+  `--log-file`, `TF_LOG_PATH` and OpenTelemetry as any apply error does.
+- **Crash safety.** A new object with create-time provisioners is saved `tainted` before they
+  run, so a crash or a kill before they finish leaves it tainted, and the next plan replaces it
+  and runs them again. A failure with `on_failure = fail` (the default) leaves it tainted too.
+- **Destroy-time provisioners** run before the delete while the resource block (or a `removed`
+  block naming it) is in the configuration. As in OpenTofu, none run for a tainted object or for
+  the old object of a `create_before_destroy` replacement, and none run once the block is gone.
+- **Waiting.** Apply waits until the command exits and every program holding its output open
+  has closed it, as OpenTofu does: a command that leaves a background process attached to its
+  output (`sleep 600 &`) keeps the apply waiting. Redirect a background process's output
+  (`nohup cmd >/dev/null 2>&1 &`). Ctrl-C kills the command's whole process group.
+- `remote-exec` and `file` provisioners are not supported yet: a plan that would run one is
+  refused before any change (code `unsupported`).
+
+### Ephemeral values
+
+From 0.10.0, `ephemeral = true` variables (and child module outputs) carry values that are used
+during a run and never stored: not in state, history, the outputs table, the journal, plan files,
+plan JSON, `show -json`, the errored-objects file, `--log-file`, `TF_LOG_PATH`, OpenTelemetry or
+`runs.error_message`. They can reach write-only attributes (`password_wo`), provider
+configuration and `local-exec`; anywhere they would be stored the plan fails with OpenTofu's
+error. A saved plan keeps only their names, so `apply tfplan` needs them set again.
+
+Two checks keep them out. Every value carries an ephemeral mark through every expression, and the
+sinks refuse a marked value before anything is sent to a provider. Behind that, every writer
+scans what it writes for the run's ephemeral strings (8 bytes or longer, as shown or JSON-escaped)
+and refuses to write a match. **The limit:** that scan knows only the values given to root
+ephemeral variables (`-var`, `-var-file`, `TF_VAR_*`), not their declared defaults, so a default
+or a value derived from one without containing it (`upper(var.secret)`, a hash of it) is caught
+by its mark alone. A provider that returns an ephemeral value in its new state
+fails the write: the object goes to the errored-objects file with the value replaced by
+`(ephemeral value removed)`, and `oxid state recover` will not save it (adopt the real object
+with `oxid import resource`).
+
+### Reading OpenTofu-encrypted state
+
+From 0.10.0, `oxid init`, `sync`, `import tfstate` (a path, or `-` for standard input) and
+`terraform_remote_state` read state that OpenTofu encrypted, decrypting it in memory:
+
+```hcl
+terraform {
+  encryption {
+    key_provider "pbkdf2" "main" {
+      passphrase = var.state_passphrase
+    }
+    method "aes_gcm" "main" {
+      keys = key_provider.pbkdf2.main
+    }
+    state {
+      method = method.aes_gcm.main
+    }
+  }
+}
+```
+
+- Key provider `pbkdf2` (sha256 or sha512, any key length AES accepts) with method `aes_gcm`
+  (with `aad`), plus `unencrypted` and `fallback` blocks for migrations, tried in OpenTofu's
+  order. Other key providers (`aws_kms`, `gcp_kms`, `openbao`, `external`) and `chain` are refused
+  by name; export the state decrypted with tofu (`tofu state pull > plain.tfstate`) and import
+  that.
+- The passphrase is a literal or a root variable (`var.NAME`, from `-var`, `-var-file`,
+  `TF_VAR_NAME` or its default). Other expressions (locals, functions) are refused naming the
+  argument: pass it as a variable, or in `TF_ENCRYPTION`.
+- `TF_ENCRYPTION` holds an `encryption` block in HCL or JSON, as OpenTofu reads it, merged with
+  the configuration's block as OpenTofu merges them, so CI can pass the passphrase without a
+  variable.
+- A wrong passphrase, or a state changed since it was encrypted, is refused; nothing is imported
+  as empty. Parse errors never quote the block's text, which may hold a passphrase.
+- `terraform_remote_state` reads an encrypted state only with `TF_ENCRYPTION`'s
+  `remote_state_data_sources { default { ... } }` and a literal passphrase there: the
+  configuration's `encryption` block, and `remote_state_data_source "name"` blocks, are not read
+  for it yet.
+
+**oxid does not encrypt its own state.** The `encryption` block describes OpenTofu's files, and
+oxid says so with a warning. Resource attributes in `.oxid/oxid.db` or PostgreSQL, and
+saved plan files, are not encrypted by it (on PostgreSQL, sensitive outputs are encrypted with
+`OXID_STATE_ENCRYPTION_KEY`, see [PostgreSQL](postgresql.md)). Because of that, `state {
+enforced = true }` refuses every command that writes state (`apply`, `destroy`, `refresh`,
+`import`, `sync`, `taint`, `untaint`, `state rm`, `state mv`, `state replace-provider`, `state
+recover`, and `init` when it imports), and `plan { enforced = true }` refuses `plan -out`, with
+code `encryption_enforced`; read-only commands, `plan` without `-out` and `init` without an
+import run. Encryption of oxid's own state is planned for 0.11.
+
 ### The state schema
 
 What `oxid query` reads, table by table. `oxid query --schema` lists the tables and columns of your
@@ -54,8 +163,8 @@ is answered with the real ones. On SQLite, `SELECT name FROM sqlite_master` list
 |---|---|---|
 | `workspaces` | workspace | `name`; `serial` goes up with every state change; `lineage` |
 | `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below); `skip_destroy` (`lifecycle { destroy = false }` when last applied) |
-| `resource_history` | change to a resource | `address`, `action` (`create`, `update`, `delete`, `replace`, `move`, `import`), `attributes_json` after the change (stored masked), `captured_at`, `run_id`; `stored_masked` is 1 for rows recorded as masked when written (NULL: written by an earlier version, redacted when queried) |
-| `runs` | `apply`, `destroy`, `sync`, `import` (`import tfstate`), `import resource`, `state rm` or `plan` (`plan -out`), including refused runs | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message`; who and what started it: `invocation_id`, `initiator_kind`, `actor`, `actor_source`, `os_user`, `hostname`, `agent`, `agent_session`, `ci_system`, `ci_run_url`, `vcs_commit`, `reason`, `plan_sha256`, `trace_id`, `oxid_version`, `db_user` (PostgreSQL), `provenance_json`, `cloud_identities` ([run provenance](commands.md#run-provenance-who-and-what-ran-it); NULL in rows written before 0.9) |
+| `resource_history` | change to a resource | `address`, `action` (`create`, `update`, `delete`, `replace`, `move`, `import`; from 0.10.0 `taint`, `untaint`, `refresh` and `replace-provider`, whose `attributes_json` is `{"from", "to"}`; a create with create-time provisioners also writes an `untaint` row when they succeed, as the object was saved tainted first), `attributes_json` after the change (stored masked), `captured_at`, `run_id`; `stored_masked` is 1 for rows recorded as masked when written (NULL: written by an earlier version, redacted when queried) |
+| `runs` | `apply`, `destroy`, `sync`, `import` (`import tfstate`), `import resource`, `state rm` or `plan` (`plan -out`, or a refused plan), and from 0.10.0 `refresh`, `taint`, `untaint` and `state replace-provider`, including refused runs | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message`; who and what started it: `invocation_id`, `initiator_kind`, `actor`, `actor_source`, `os_user`, `hostname`, `agent`, `agent_session`, `ci_system`, `ci_run_url`, `vcs_commit`, `reason`, `plan_sha256`, `trace_id`, `oxid_version`, `db_user` (PostgreSQL), `provenance_json`, `cloud_identities` ([run provenance](commands.md#run-provenance-who-and-what-ran-it); NULL in rows written before 0.9) |
 | `run_resources` | resource a run changed | `run_id`, `resource_address`, `action`, `status`, `error_message` |
 | `resource_locks` | lock held | `resource_address`, `locked_by`, `locked_at`, `expires_at` |
 | `pending_ops` | operation started but never saved (the crash journal) | `address`, `action`, `run_id`, `created_at` |
@@ -70,8 +179,10 @@ replaced twice can read 12.
 **`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died; `completed_at`
 stays empty, since when it stopped is unknown) or `refused` (an apply, destroy or `state rm` refused
 before it changed anything, or an `import ADDRESS ID` refused before it saved, with `error_code`
-`lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or `pending_operations`). A failed
-apply or destroy has `error_code` `apply_failed`, or `state_write_failed` when saving state failed
+`lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or `pending_operations`; a plan
+or destroy refused for what oxid cannot run yet, `unsupported`). A failed
+apply or destroy has `error_code` `apply_failed` (and, from 0.10.0, each failed instance's error
+in `error_message`, masked), or `state_write_failed` when saving state failed
 (as a failed `state rm` or `import ADDRESS ID` does). A `plan` row is written already
 `succeeded`. Which agent changed what is one join:
 

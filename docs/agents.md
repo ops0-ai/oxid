@@ -1,7 +1,7 @@
 # Using oxid from an agent
 
 The commands, output and exit codes an AI agent or CI job can rely on. Everything here works in
-oxid 0.8.0 unless it says 0.9.0.
+oxid 0.8.0 unless it says 0.9.0 or 0.10.0.
 
 ```bash
 export OXID_AGENT_ID=my-agent            # on every lock and run row (0.8)
@@ -15,6 +15,8 @@ oxid validate -json                      # in the format of tofu validate -json
 oxid query --format json "SELECT address, resource_type FROM resources"
 oxid query --schema                      # the tables and columns a query can read
 oxid drift                               # exit 2 when real infrastructure drifted
+oxid state list --json                   # 0.10.0: one JSON document, values masked
+oxid drift --json                        # 0.10.0: resource_drift, masked; still exit 2 on drift
 ```
 
 ## Exit codes
@@ -32,6 +34,21 @@ oxid drift                               # exit 2 when real infrastructure drift
 - `-input=false` never waits for input: an apply without `-auto-approve` fails at once.
 - `plan --json`, `show --json` and saved plan files contain secret values, as Terraform's do. Keep
   them out of chat transcripts and commits.
+- 0.10.0: `init`, `refresh`, `taint`, `untaint`, `import`, `state list|show|rm|mv|unlock|replace-provider|migrate`,
+  `workspace *`, `providers` and `drift` take `--json` and print one document whose values are
+  always masked. When they fail, the document is `{"format_version": "1", "error": {"code",
+  "message", "hint", "next", "details"}}`: act on `code` and `next` (`fix`, `retry`, `replan`,
+  `ask_human`, or `unknown`: read the message), never on the message text otherwise. An `unsupported` code means oxid cannot do this yet:
+  ask a human, do not work around it. See
+  [JSON output and error codes](commands.md#json-output-and-error-codes).
+
+## Provisioners (0.10.0)
+
+`local-exec` provisioners run on apply and destroy, whoever starts oxid: an agent that writes a
+configuration and applies it can run any program through it, with oxid's environment, database
+variables and cloud credentials included. Plan to a file and have a human review it before an
+agent applies it. Guardrails that refuse provisioners and deletes without a human are planned for
+0.11. See [state and safety](state-and-safety.md#provisioners-run-what-the-configuration-names).
 
 ## Locks and refusals
 

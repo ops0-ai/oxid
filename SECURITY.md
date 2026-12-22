@@ -54,7 +54,7 @@ against the registry's signature and the hashes in the lock file. A way to make 
 provider that fails those checks, or one other than the configuration asked for, is in scope. A
 provider you chose doing harm with the rights you gave it is not, nor is a provider loaded from
 a local directory you configured, which Oxid trusts as OpenTofu does (see
-[docs/commands.md](docs/commands.md#installing-providers-from-local-directories)).
+[docs/commands.md](docs/commands.md#local-directories)).
 
 **The `oxid query` sandbox.** `oxid query` should only read, and only redacted data. On SQLite it
 runs against an in-memory copy with secrets redacted and only reads allowed. On PostgreSQL it runs

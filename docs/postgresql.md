@@ -92,6 +92,34 @@ role set up by an earlier version can still read the tables: `oxid query` refuse
 `OXID_QUERY_ROLE_PASSWORD` again when you do: a re-run without it turns the role back to
 `NOLOGIN`.
 
+### Connections, poolers and migrations
+
+Each oxid process opens at most 10 connections to PostgreSQL in its pool (`oxid query` with
+`OXID_QUERY_DATABASE_URL` opens one more, as its own role). From 0.10.0,
+`OXID_PG_POOL_MAX` sets that limit, a whole number from 1 to 100 (unset or empty: 10; anything
+else is refused before connecting). Lower it when many runners share a server with a small
+`max_connections`, or when a pooler in front limits clients.
+
+Behind PgBouncer or RDS Proxy in transaction pooling mode:
+
+- PgBouncer needs 1.21 or later with `max_prepared_statements` set, since oxid uses prepared
+  statements; RDS Proxy pins a session that uses them.
+- `OXID_DATABASE_SCHEMA` must be `public` (or unset). A schema other than `public` is selected
+  with the startup parameter `options=-c search_path=...`, which PgBouncer refuses (or drops,
+  with `ignore_startup_parameters`), and oxid's queries name tables unqualified, so they would
+  read and write `public`. Use a separate database per oxid state instead. oxid cannot detect the
+  pooler, so it cannot check this for you.
+- The statement timeout and keepalives oxid sets after connecting are session settings, which
+  stay on whichever server connection ran them. Set `statement_timeout` on the role instead
+  (`ALTER ROLE ... SET statement_timeout = ...`). Locks are transaction-scoped advisory locks,
+  which transaction pooling keeps.
+
+Every command applies pending schema migrations on first use, under an advisory lock so that two
+runners never migrate at once. From 0.10.0, `oxid state migrate` does it explicitly and prints
+each version (`--dry-run` lists them and changes nothing, though connecting still creates an
+`OXID_DATABASE_SCHEMA` that does not exist yet). 0.10.0 itself adds no migration: the schema
+stays at version 10.
+
 ### Who wrote a run: `db_user`
 
 `runs.db_user` is filled by PostgreSQL itself, with `session_user`: the database login that wrote

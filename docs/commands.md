@@ -97,7 +97,10 @@ New in 0.9.0. In 0.8.0, a run row says who ran it only in
 Every run row records who or what started it, which machine it ran on, and which cloud
 identities its providers were configured with: `apply`, `destroy`, `sync`, `import tfstate`,
 `import ADDRESS ID` (operation `import resource`), `state rm`, refused runs, and `plan -out`
-(operation `plan`). `plan` without `-out` and the read-only commands record nothing. Say why with
+(operation `plan`); from 0.10.0 also `refresh` (and `apply -refresh-only`), `taint`, `untaint`
+and `state replace-provider`, and a plan refused for what oxid cannot run (operation `plan`,
+code `unsupported`). Any other `plan` without `-out` and the read-only commands record nothing.
+Say why with
 `--reason "rotate the keys"` (or `-reason`, or `OXID_REASON`).
 
 These fields are **attribution, not authentication**: anyone who can start oxid can set any
@@ -274,6 +277,26 @@ oxid apply -auto-approve
 - Span names, attributes and log keys are stable: later releases only add to them, and never
   rename or remove one.
 
+#### `TF_LOG`, `TF_LOG_PATH` and `TF_LOG_PROVIDER`
+
+New in 0.10.0. As in OpenTofu, with one difference:
+
+- `TF_LOG` sets the level of oxid's own logs: `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `OFF`,
+  or `JSON` (every level, as one JSON object per line with OpenTofu's `@level`, `@message`,
+  `@module` and `@timestamp` keys). It never goes below warnings, which oxid always prints. Any
+  other value is a warning, and `TRACE` is used.
+- `TF_LOG_PATH`, read only when `TF_LOG` is set, appends those lines to that file (created
+  owner-only, 0600) instead of stderr, which then shows warnings only (unless `--verbose`). A path that cannot be
+  opened is a warning; the run goes on.
+- `TF_LOG_PROVIDER` sets the level of what providers write to stderr (their warnings and
+  errors show always; their other lines are logged at debug, so `TF_LOG_PROVIDER=DEBUG` or
+  `TRACE` shows them). **The difference:**
+  `TF_LOG` alone does not raise it, so a CI job that sets `TF_LOG=DEBUG` for OpenTofu does not
+  start printing provider output, which oxid cannot mask. `--verbose` shows everything at debug.
+- Providers inherit all three, as before.
+
+`--log-file` is unchanged and independent of them.
+
 #### Terraform/OpenTofu Log Bridge
 
 Already using Terraform or OpenTofu? Pipe their JSON output through `oxid watch` to get structured logs without changing your workflow:
@@ -329,13 +352,19 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 oxid init                              # install modules and providers, create state, import existing state
 oxid init -upgrade                     # allow module and provider versions other than the pinned ones
 oxid init -plugin-dir=PATH             # install providers only from this local directory (repeatable)
+oxid init -lockfile=readonly           # install what .terraform.lock.hcl records; fail rather than change it
 oxid -chdir=infra plan                 # run in another directory (before the command, as tofu)
 oxid plan                              # preview changes
 oxid plan -json                        # stream OpenTofu's machine-readable UI (one JSON object per line)
 oxid plan --json                       # the plan as one JSON document (as oxid show --json)
 oxid plan --detailed-exitcode          # exit 0: no changes, 1: error, 2: changes
 oxid plan -out=tfplan                  # save the plan (holds secrets: the file is 0600)
+oxid plan -replace=ADDRESS             # replace this instance even if nothing else would (apply too)
+oxid plan -refresh-only                # only what changed outside oxid; apply -refresh-only saves it
+oxid plan -exclude=ADDRESS             # everything but this and what depends on it (apply, destroy too)
+oxid plan -target-file=FILE            # -target addresses from a file (-exclude-file too)
 oxid show tfplan                       # show a saved plan (sensitive values masked)
+oxid show -json                        # the state, as tofu show -json (holds secrets, as tofu's does)
 oxid apply                             # apply changes (exit 1 if you decline)
 oxid apply tfplan                      # apply exactly the saved plan, without a prompt (same -var/-var-file)
 oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy takes -json too)
@@ -343,6 +372,9 @@ oxid apply --reason "rotate keys"      # record why with the run (0.9.0; any com
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
+oxid refresh                           # save the real objects and root outputs to state (apply -refresh-only -auto-approve)
+oxid taint <address>                   # mark an instance tainted: the next plan replaces it (-allow-missing)
+oxid untaint <address>                 # remove the tainted mark
 oxid state list [ADDRESS...]           # managed resource addresses, one per line (as tofu)
 oxid state list --filter aws_vpc       # by type (or type=, status=, module=)
 oxid state show <address>              # show resource details
@@ -355,7 +387,10 @@ oxid state pending clear <address>     # forget a journaled create that never ha
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid state export [-out=FILE]          # write the state as a Terraform .tfstate (holds secrets)
 oxid state pull                        # the same, to stdout
+oxid state replace-provider FROM TO    # use another provider for every resource that uses FROM (-auto-approve; then name TO in required_providers)
+oxid state migrate [--dry-run]         # apply (or list) pending state schema migrations
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
+oxid import tfstate -                  # import from standard input: tofu state pull | oxid import tfstate -
 oxid import resource <address> <id>    # import one existing resource by its provider ID
 oxid import <address> <id>             # the same, as tofu import
 oxid query "SQL"                       # query state with SQL (--format table|json|csv; secrets redacted)
@@ -364,7 +399,7 @@ oxid blast-radius <resource>           # downstream impact analysis
 oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
 oxid history <resource>                # resource change audit trail
-oxid drift                             # detect drift (exit 2 when found)
+oxid drift                             # detect drift (exit 2 when found; never writes)
 oxid sync                              # sync from an S3 Terraform backend or a local .tfstate
 oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
@@ -378,7 +413,9 @@ oxid version [-json]                   # oxid version, OpenTofu version it follo
 ```
 
 `oxid drift` reads every resource from its provider and reports each attribute that differs from
-state, as `terraform plan -refresh-only` does. That includes computed attributes that changed as a
+state, and writes nothing; `oxid plan -refresh-only` shows drift as OpenTofu does, and
+`oxid refresh` saves it (see [plan modes](#plan-modes--replace--refresh-only--exclude)). That
+includes computed attributes that changed as a
 side effect of the same apply, such as an IAM policy's `attachment_count` going from 0 to 1 once its
 attachment was created. Terraform's ordinary `plan` lists such changes under "Objects have changed
 outside of Terraform" only when they matter to the plan. `oxid plan` doesn't list them at all, and
@@ -399,6 +436,13 @@ when the configuration has a backend block, which oxid reads alone (environments
 its own workspace with `oxid import tfstate` instead (from `tofu state pull`). On/off flags take
 `=true`/`=false` too (`-destroy=false`). Short flags stand alone (`-p 5`, not `-p5`).
 
+From 0.10.0, also accepted with no effect: `-consolidate-warnings`, `-consolidate-errors`,
+`-show-sensitive` (oxid never prints secrets on request) and `validate -no-tests` (oxid has no
+`test`). `-deprecation=module:all|local|none` chooses which deprecation warnings of module calls
+are shown (`module:local` shows them all for now); the root module's always are. `-state`,
+`-state-out` and `-backup` are refused: "oxid keeps state in its database (`-w`,
+`OXID_DATABASE_URL`); `-state` is not supported" (naming the flag given).
+
 `TF_CLI_ARGS` and `TF_CLI_ARGS_<command>` (`TF_CLI_ARGS_plan`, `TF_CLI_ARGS_state_list`) add
 shell-quoted arguments right after the command name, before those on the command line (a flag
 given twice takes the last value), and `TF_INPUT=false` (or `0`) is `-input=false`, as in OpenTofu.
@@ -416,13 +460,88 @@ and `https://` sources, recursively) into `.terraform/modules`, with the same
 `.oxid/modules.lock.json` by its version, commit or archive hash and a hash of its files. Other
 commands never download: a module not installed, or whose files changed since, is refused with
 `run oxid init`. `oxid init -upgrade` picks new registry versions and git commits. Private
-registries read `TF_TOKEN_<host>` and the CLI configuration's `credentials` blocks.
+registries read `TF_TOKEN_<host>` and the CLI configuration's `credentials` blocks, for modules
+and providers alike ([private registries](#private-provider-registries)).
 Resources in modules have their module addresses everywhere (`module.vpc.aws_subnet.private[0]`):
 in plans, state, `-target=module.vpc` and `oxid state list --filter module=module.vpc`.
 
-### Installing providers from local directories
+### Installing providers
 
-As in OpenTofu, `oxid init` installs providers from local directories as well as registries:
+As in OpenTofu, `oxid init` installs providers from registries, network mirrors and local
+directories.
+
+#### Private provider registries
+
+New in 0.10.0. A provider whose source names a host (`registry.example.com/acme/thing`) is found
+through that host's service discovery, `https://<host>/.well-known/terraform.json` and its
+`providers.v1` entry, as OpenTofu finds it; registry.opentofu.org is found the same way. The
+host's token comes from `TF_TOKEN_<host>` (dots as `_`, hyphens as `__`:
+`TF_TOKEN_registry_example_com`) or a `credentials "<host>" { token = "..." }` block in the CLI
+configuration file or in the `*.tfrc` and `*.tfrc.json` files of `~/.terraform.d` (or
+`$XDG_CONFIG_HOME/opentofu`), `credentials.tfrc.json` among them; those files are skipped when
+`TF_CLI_CONFIG_FILE` names the configuration file.
+
+The token is sent only to the registry's own host and port, and only over https: to its
+discovery document, and to its `providers.v1` API when that API is on the same host and port. A
+`providers.v1` that names another host, and every download (the archive, `SHA256SUMS` and its
+signature, wherever they are), get no credentials. Registry requests are never redirected from
+https to plain http. Packages are verified as for any non-HashiCorp provider: against the
+registry's `SHA256SUMS`, signed by a key the registry returns, and the lock file.
+
+#### Network mirrors
+
+New in 0.10.0. A `network_mirror` in `provider_installation` serves providers by OpenTofu's
+[network mirror protocol](https://opentofu.org/docs/v1.11/internals/provider-network-mirror-protocol/)
+(`<url><host>/<namespace>/<type>/index.json`, then `<version>.json`):
+
+```hcl
+provider_installation {
+  network_mirror {
+    url     = "https://mirror.example.com/providers/"
+    include = ["registry.terraform.io/hashicorp/*"]
+  }
+  direct {
+    exclude = ["registry.terraform.io/hashicorp/*"]
+  }
+}
+```
+
+The URL must be https, and so must every archive URL the mirror gives. Mirror packages are not
+signed, in OpenTofu either: an archive must match one of the hashes the mirror lists for it (when
+it lists any) and, once the provider is locked, `.terraform.lock.hcl`. **The lock file is the
+trust anchor**: commit it, and review changes to it. A new entry records the mirror's hashes
+beside the package's own `h1:`. A mirror's index and version documents are requested with the
+mirror host's token, if it has one. `oci_mirror` is not supported yet: installing a provider it
+would serve fails, naming it.
+
+#### A shared plugin cache
+
+New in 0.10.0. `plugin_cache_dir` in the CLI configuration (`$HOME` and other `$VARIABLES`
+expanded, as OpenTofu expands them), or `TF_PLUGIN_CACHE_DIR`, which wins, names a cache that
+working directories share. The directory must exist; otherwise oxid uses its own
+`.oxid/providers`. It has OpenTofu's layout (`<host>/<namespace>/<type>/<version>/<os>_<arch>/`),
+so oxid and tofu can share one directory.
+
+- oxid writes nothing into a shared package directory, which would change the `h1:` hash tofu
+  computes: its install record and schema cache go to `.oxid/providers-meta/` in each working
+  directory.
+- A new package is unpacked next to its place and renamed into it. If another oxid or tofu put
+  it there first, that copy is used when it hashes the same, and refused otherwise.
+- Every cached package is hashed again on every use, so a swapped binary is caught. An official
+  `hashicorp/*` provider found in the shared cache is downloaded and verified against HashiCorp's
+  key once per working directory, since the record of that check lives there.
+- Packages installed in `.oxid/providers` before the cache was set are still used.
+
+#### A read-only lock file
+
+New in 0.10.0. `oxid init -lockfile=readonly` installs what `.terraform.lock.hcl` records and
+fails, with OpenTofu's "Provider dependency changes detected", rather than add a provider to it
+or move one to another version (oxid never removes entries, so a provider dropped from the
+configuration does not fail it, where tofu fails). New hashes for a locked version (another platform's)
+are not saved, with OpenTofu's warning "Provider lock file not updated". It cannot be combined
+with `-upgrade`.
+
+#### Local directories
 
 - `oxid init -plugin-dir=PATH` (repeatable) installs only from those directories, never a registry.
 - Otherwise the CLI configuration decides (`TF_CLI_CONFIG_FILE`, else `~/.tofurc`, `~/.terraformrc`
@@ -473,8 +592,6 @@ place you chose, as OpenTofu trusts it. Registry downloads keep every check they
 `dev_overrides` makes oxid run the provider binary in that directory (`terraform-provider-TYPE`)
 without installing, version selection or lock file checks; `init`, `plan`, `apply`, `destroy`
 and `validate` print OpenTofu's "Provider development overrides are in effect" warning.
-`network_mirror` and `oci_mirror` are not supported yet: installing a provider they would serve
-fails, naming them. `plugin_cache_dir` is ignored: oxid keeps its own cache in `.oxid/providers`.
 
 ### Machine-readable UI (`-json`)
 
@@ -482,8 +599,10 @@ fails, naming them. `plugin_cache_dir` is ignored: oxid keeps its own cache in `
 standard output, one object per line, with `@level`, `@message`, `@module`, `@timestamp` and
 `type`: `version`, `resource_drift`, `planned_change` (`remove` for a forget), `change_summary`
 (with `forget`), `outputs`, `refresh_start`/`refresh_complete`, `apply_start`, `apply_progress`
-(every 10 seconds), `apply_complete`, `apply_errored` and `diagnostic`, with the `change` and `hook`
-objects `tofu apply -json` writes. Nothing else is written to standard output; `apply -json` and
+(every 10 seconds), `apply_complete`, `apply_errored` and `diagnostic`, and from 0.10.0
+`provision_start`, `provision_progress`, `provision_complete` and `provision_errored`, with the
+`change` and `hook` objects `tofu apply -json` writes. Nothing else is written to standard
+output; `apply -json` and
 `destroy -json` need `-auto-approve` (or a plan file), as in OpenTofu. Differences: the version
 message is `{"oxid": "<version>", "ui": "1.2"}` and `@module` is `oxid.ui`; an error is a
 diagnostic with oxid's wording and no source range; objects that leave the configuration are not refreshed before
@@ -495,7 +614,95 @@ depends on them), so several runs can each
 work on their own resources. It warns, in one line, that other changes may be pending. When the run
 updates or replaces a targeted resource that other resources read (`triggers = { a = x.id }`, not a
 plain `depends_on`), the warning lists those it leaves out: they keep values computed from the old
-object until they are planned too (add them with `-target`, or run `oxid plan`).
+object until they are planned too (plan them too, or run `oxid plan`). `-exclude` and the
+address files are under [plan modes](#plan-modes--replace--refresh-only--exclude).
+
+### JSON output and error codes
+
+New in 0.10.0. These commands take `--json` (or `-json`) and then print exactly one JSON
+document on standard output, everything else going to standard error:
+
+| Command | Document (besides `"format_version": "1"`) |
+|---|---|
+| `init` | `providers: [{source, status, path}]` (`status`: `installed`, `local`, `cached` or `dev_override`), `imported_state: {source, imported, skipped}` or null |
+| `refresh` | `refreshed: [address]`, `removed: [address]` (objects the provider reported gone) |
+| `taint`, `untaint` | `address`, `tainted` (null: not in state, with `-allow-missing`), `changed` |
+| `import tfstate [PATH\|-]` | `imported`, `skipped`, `warnings` |
+| `import ADDRESS ID`, `import resource` | `address`, `id` |
+| `state list` | `resources: [{address, resource_type, status, module_path}]` (`module_path` is `""` for the root module) |
+| `state show` | `resource` (as `tofu show -json` writes one, values masked), `status`, `created_at`, `updated_at` |
+| `state rm` | `removed: [address]` |
+| `state mv` | `moved: [{from, to}]` |
+| `state unlock` | `address`, `run`, `released` (how many locks) |
+| `state replace-provider` | `from`, `to`, `replaced: [address]` |
+| `state migrate` | `dry_run`, `versions: [n]` |
+| `workspace list` | `workspaces`, `selected`, `overridden_by` (`OXID_WORKSPACE` or `TF_WORKSPACE`, or null) |
+| `workspace show` | `workspace` |
+| `workspace new`, `select`, `delete` | `workspace`, `created`, `selected`, `deleted` |
+| `providers` | `providers: [{address, constraint, locked_version}]` |
+| `drift` | `has_drift`, `resource_drift`, `refresh_failed: [address]` |
+
+`drift`'s `resource_drift` entries are `{address, mode, type, name, index, provider_name, change:
+{actions}, reason, attributes}`: `reason` is `changed_outside` (action `update`, with each
+attribute that differs as `{path, before, after}`, the values as the text output shows them),
+`deleted_outside` or `not_in_configuration` (`delete`), or `not_in_state` (`create`). The exit
+status stays 2 on drift, with its document.
+
+Values in these documents are always masked, as `state show` masks them. The OpenTofu formats
+are different on purpose: `show -json`, `plan --json` and saved plan files hold sensitive values
+in plain text and mark where they are, as OpenTofu's do.
+
+When one of these commands fails, the document is:
+
+```json
+{"format_version": "1", "error": {"code": "lock_held", "message": "...", "hint": "Another run holds the lock; retry when it has finished.", "next": "retry", "details": null}}
+```
+
+with the exit status unchanged. `code` is stable (codes are only added, never renamed or reused),
+`next` says what to do (`fix`, `retry`, `replan`, `ask_human` or `unknown`), and `details` holds
+structured facts when a refusal has them (the addresses and construct of an `unsupported`
+refusal, the target of an `encryption_enforced` one). Codes raised in 0.10 include `usage`,
+`lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch`, `pending_operations`,
+`schema_too_new`, `locks_lost`, `interrupted`, `unsupported` (oxid cannot run this yet; do not
+work around it), `encryption_enforced`, and `internal` for an error with no code of its own.
+`src/agent/codes.rs` holds the full table of design 0004, and many of its codes are not raised
+yet: rely on the ones above. The refusals of a `cloud` block and of a backend oxid cannot import
+from still report `internal`. Error messages are masked with the run's secrets.
+
+The `--json` of `plan`, `show` with a plan file, `apply`, `destroy`, `output`, `validate`,
+`version` and `history` is unchanged, failures included. `sync`, `state recover`, `state
+pending`, `blast-radius`, `graph` and `watch` have no `--json` yet; `query --format json` and
+`state export` already print JSON.
+
+### Plan modes: `-replace`, `-refresh-only`, `-exclude`
+
+New in 0.10.0, as in OpenTofu:
+
+- **`-replace=ADDRESS`** (plan and apply, repeatable) plans a replacement of that instance even
+  when the plan would update it or do nothing (`action_reason: "replace_by_request"`, "will be
+  replaced, as requested"). `create_before_destroy` and `prevent_destroy` apply as for any
+  replacement. An address not in state is ignored. Not with `-destroy` or `-refresh-only`.
+- **`oxid taint ADDRESS`** marks an instance tainted, so the next plan replaces it;
+  **`oxid untaint ADDRESS`** removes the mark (an instance that is not tainted is an error).
+  `-allow-missing` succeeds, with a warning, when the instance is not in state. A change takes
+  the address's lock and records a run and a history row (`taint`, `untaint`); tainting an
+  instance that is already tainted, or a missing one with `-allow-missing`, writes nothing.
+- **`-refresh-only`** (plan and apply) reads every managed object from its provider and shows
+  what changed outside oxid ("Note: Objects have changed outside of Oxid"), with no change to
+  undo it. `apply -refresh-only` writes the refreshed objects and the root outputs to state, under
+  the locks of the rows it writes and checked against their versions, and removes the objects
+  their provider reports gone (history action `refresh`, run operation `refresh`).
+  **`oxid refresh`** is `apply -refresh-only -auto-approve` (it takes `-target`). Not with
+  `-refresh=false` or `-destroy`.
+- **`-exclude=ADDRESS`** (plan, apply and destroy, repeatable) leaves out that instance, module
+  or resource and everything that depends on it; a destroy keeps it and everything it depends
+  on. It cannot be combined with `-target` or `-target-file`.
+- **`-target-file=FILE`** and **`-exclude-file=FILE`** (repeatable) read addresses, one per line;
+  `#` starts a comment (not inside a quoted key: `a["#1"]`), and a blank line is OpenTofu's error
+  ("Variable name required"). A file that names no address is refused, so an empty file never
+  selects everything.
+
+Both `-target` and `-exclude` print OpenTofu's "Resource targeting is in effect" warning.
 
 ### Saved plans
 
@@ -531,8 +738,13 @@ does.
 Unlike Terraform, the plan file does not carry a copy of the configuration and the variable values:
 apply reads them again and requires them to be the same. Run apply from the same checkout, with the
 same variables (`TF_VAR_*`, `-var`, `-var-file`) as the plan; Terraform would use the saved ones.
-`-target` cannot be combined with a saved plan (plan with `-target -out` instead), and saved destroy
-plans (`plan -destroy -out`) cannot be applied yet: use `oxid destroy`.
+`-target`, `-target-file`, `-exclude`, `-replace` and `-refresh-only` cannot be combined with a
+saved plan: plan with them and `-out` instead, and the plan keeps them. Saved destroy plans (`plan
+-destroy -out`) cannot be applied yet: use `oxid destroy`. A saved plan never holds an ephemeral
+variable's value or a hash of it: at `apply tfplan`, each ephemeral variable without a default
+must be set again (`-var`, `-var-file`, `TF_VAR_*`), or the apply is refused naming them, and a
+value other than the plan's is accepted. With `encryption { plan { enforced = true } }`, `plan
+-out` is refused.
 
 The file carries a SHA-256 of its contents, so a truncated, damaged or edited file is refused.
 That is integrity, not authenticity: anyone who can write the file can also recompute the hash, so
@@ -599,6 +811,11 @@ it is still at `expected_version`. The file is JSON:
   }]
 }
 ```
+
+If an ephemeral value would be written there (a provider returned one in its new state), the
+object's matching bytes read `(ephemeral value removed)`, its `write` is `none` and it has
+`"redacted": true`: `oxid state recover` never saves it, leaves its pending operation in place
+(so plans keep reporting it) and says how to adopt the real object with `oxid import resource`.
 
 A provider error that comes with a new object (a create that failed half way) keeps the object
 in state as `tainted`; the next plan replaces it.
