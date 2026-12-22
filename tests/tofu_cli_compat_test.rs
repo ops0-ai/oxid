@@ -376,3 +376,135 @@ fn output_changes_pad_to_every_output_name() {
         "{plan}"
     );
 }
+
+/// `-target-file` (relative to `-chdir`, `#` comments, a blank line refused), the plan options
+/// OpenTofu refuses together, and the local-backend options, each in OpenTofu's words.
+#[test]
+fn target_files_and_refused_option_combinations() {
+    let dir = project();
+    let d = &dir.path().join("sub");
+    std::fs::write(d.join("t.txt"), "# why\nterraform_data.a # this one\n").unwrap();
+    let o = ok(oxid(
+        dir.path(),
+        &["-chdir=sub", "plan", "-target-file=t.txt"],
+    ));
+    assert!(
+        text(&o).contains("terraform_data.a will be created"),
+        "{}",
+        text(&o)
+    );
+    assert!(text(&o).contains("Resource targeting is in effect"));
+    ok(oxid_env(
+        d,
+        &["plan"],
+        &[("TF_CLI_ARGS", "-target-file=t.txt")],
+    ));
+    std::fs::write(d.join("blank.txt"), "terraform_data.a\n\n").unwrap();
+    let o = oxid(d, &["plan", "-target-file=blank.txt"]);
+    assert!(text(&o).contains("on blank.txt line 2"), "{}", text(&o));
+    usage_error(o, "Variable name required");
+    usage_error(oxid(d, &["plan", "-target-file=nope.txt"]), "open nope.txt");
+
+    let exclusive = "The target and exclude planning options are mutually-exclusive";
+    usage_error(oxid(d, &["plan", "-target=a.b", "-exclude=a.b"]), exclusive);
+    usage_error(
+        oxid(d, &["plan", "-target-file=t.txt", "-exclude=a.b"]),
+        exclusive,
+    );
+    let replace = "Forcing resource instance replacement (with -replace=...) is allowed only in \
+                   normal planning mode.";
+    usage_error(oxid(d, &["plan", "-destroy", "-replace=a.b"]), replace);
+    usage_error(oxid(d, &["plan", "-refresh-only", "-replace=a.b"]), replace);
+    usage_error(
+        oxid(d, &["destroy", "-auto-approve", "-replace=a.b"]),
+        replace,
+    );
+    usage_error(
+        oxid(d, &["plan", "-refresh-only", "-refresh=false"]),
+        "It doesn't make sense to use -refresh-only at the same time as -refresh=false",
+    );
+    usage_error(
+        oxid(d, &["plan", "-refresh-only", "-destroy"]),
+        "The -destroy and -refresh-only options are mutually-exclusive.",
+    );
+    for flag in ["-state=x", "-state-out=x", "-backup=x", "--state=x"] {
+        usage_error(
+            oxid(d, &["plan", flag]),
+            "oxid keeps state in its database (`-w`, `OXID_DATABASE_URL`)",
+        );
+    }
+}
+
+#[test]
+fn init_lockfile_readonly_flags() {
+    let dir = project();
+    let d = &dir.path().join("sub");
+    usage_error(
+        oxid(d, &["init", "-upgrade", "-lockfile=readonly"]),
+        "The -upgrade flag conflicts with -lockfile=readonly.",
+    );
+    usage_error(oxid(d, &["init", "-lockfile=bogus"]), "invalid value");
+    ok(oxid(d, &["init", "-lockfile=readonly"]));
+}
+
+/// Setting a deprecated root variable warns, in OpenTofu's words; leaving it at its default
+/// does not.
+#[test]
+fn deprecated_root_variables_warn_when_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config =
+        "variable \"old\" {\n  default    = \"d\"\n  deprecated = \"Use new instead.\"\n}\n\
+                  resource \"terraform_data\" \"a\" {\n  input = var.old\n}\n";
+    std::fs::write(d.join("main.tf"), config).unwrap();
+    ok(oxid(d, &["init"]));
+    let summary = "Warning: Deprecated variable used from the root module";
+    let detail = "The root variable \"old\" is deprecated with the following message: Use new \
+                  instead.";
+    let env = [("TF_VAR_old", "y")];
+    let cases = [
+        (&["plan", "-var", "old=x"][..], &env[..0]),
+        (&["plan"], &env[..]),
+        (
+            &["plan", "-deprecation=module:none", "-var=old=x"],
+            &env[..0],
+        ),
+    ];
+    for (args, env) in cases {
+        let o = ok(oxid_env(d, args, env));
+        assert!(text(&o).contains(summary), "{args:?}: {}", text(&o));
+        assert_eq!(text(&o).matches(detail).count(), 1, "{}", text(&o));
+    }
+    let o = ok(oxid(d, &["plan"]));
+    assert!(!text(&o).contains("Deprecated"), "{}", text(&o));
+}
+
+/// `watch` relays an unknown Terraform event (its text may hold values) at debug through the
+/// target that relays terraform output: shown with TF_LOG_PROVIDER, not with TF_LOG alone.
+#[test]
+fn watch_keeps_unknown_events_behind_tf_log_provider() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let canary = "watch-canary-5d1e";
+    let event = format!("{{\"type\":\"weird\",\"@message\":\"{canary}\"}}\n");
+    let watch = |env: (&str, &str)| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+            .current_dir(dir.path())
+            .arg("watch")
+            .env_remove("TF_LOG")
+            .env_remove("TF_LOG_PROVIDER")
+            .env("NO_COLOR", "1")
+            .env(env.0, env.1)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(event.as_bytes()).unwrap();
+        drop(stdin);
+        text(&ok(child.wait_with_output().unwrap()))
+    };
+    assert!(!watch(("TF_LOG", "DEBUG")).contains(canary));
+    assert!(watch(("TF_LOG_PROVIDER", "DEBUG")).contains(canary));
+}

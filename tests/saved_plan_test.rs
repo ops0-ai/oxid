@@ -485,3 +485,76 @@ resource "random_shuffle" "s" {
         "random_shuffle.s: the change differs from the approved plan (planned values of input",
     );
 }
+
+/// A saved plan records the plan options it was made with (design 0007, 6.4), and the advice
+/// to plan again names them.
+#[test]
+fn saved_plans_record_their_plan_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = "resource \"terraform_data\" \"a\" {}\nresource \"terraform_data\" \"b\" {}\n";
+    std::fs::write(d.join("main.tf"), config).unwrap();
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(
+        d,
+        &["plan", "-target=terraform_data.a", "-out=p"],
+        &[],
+    ));
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("p")).unwrap()).unwrap();
+    let body: serde_json::Value = serde_json::from_str(file["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["targets"], serde_json::json!(["terraform_data.a"]));
+    assert_eq!(body["excludes"], serde_json::json!([]));
+    assert_eq!(body["replace"], serde_json::json!([]));
+    assert_eq!(body["refresh_only"], false);
+    assert_eq!(body["ephemeral_variables"], serde_json::json!([]));
+    // Made by another oxid, with -refresh-only and -replace: the advice repeats them.
+    edit_plan(
+        &d.join("p"),
+        |b| {
+            let mut v: serde_json::Value = serde_json::from_str(b).unwrap();
+            v["oxid_version"] = "0.0.1".into();
+            v["refresh_only"] = true.into();
+            v["replace"] = serde_json::json!(["terraform_data.b"]);
+            v.to_string()
+        },
+        true,
+    );
+    fails(
+        oxid_env(d, &["apply", "p"], &[]),
+        "`oxid plan -refresh-only -target=terraform_data.a -replace=terraform_data.b -out=p`",
+    );
+}
+
+/// Ephemeral variables leave no value or hash in a saved plan: applied with another value it is
+/// not stale; without one that has no default, refused with its name (design 0007, 4.1).
+#[test]
+#[ignore = "needs ephemeral variables (B, C1): refused at load, and C1 keeps their values out of PlanSummary.variables"]
+fn saved_plans_need_ephemeral_variables_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = "variable \"e\" {\n  type      = string\n  ephemeral = true\n}\n\
+                  variable \"f\" {\n  type      = string\n  ephemeral = true\n  default   = \"x\"\n}\n\
+                  resource \"terraform_data\" \"a\" {}\n";
+    std::fs::write(d.join("main.tf"), config).unwrap();
+    ok(oxid_env(d, &["init"], &[]));
+    let secret = "ephemeral-canary-3b9f";
+    ok(oxid_env(
+        d,
+        &["plan", "-out=p", &format!("-var=e={secret}")],
+        &[],
+    ));
+    let raw = std::fs::read_to_string(d.join("p")).unwrap();
+    assert!(!raw.contains(secret));
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let body: serde_json::Value = serde_json::from_str(file["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["ephemeral_variables"], serde_json::json!(["e", "f"]));
+    assert!(body["variables"].get("e").is_none(), "{body}");
+    fails(
+        oxid_env(d, &["apply", "p"], &[]),
+        "ephemeral variable(s) e, which a saved plan does not keep",
+    );
+    ok(oxid_env(d, &["apply", "p", "-var=e=other"], &[]));
+    ok(oxid_env(d, &["plan", "-out=p2", "-var=e=1"], &[]));
+    ok(oxid_env(d, &["apply", "p2"], &[("TF_VAR_e", "2")]));
+}

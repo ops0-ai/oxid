@@ -7489,3 +7489,52 @@ fn test_provider_function_needs_required_provider() {
         assert!(!o.status.success() && t.contains(want), "{expr}:\n{t}");
     }
 }
+
+/// `drift` shortens a long drifted string on a character boundary: cut by byte, a multibyte
+/// character (CJK, emoji) at the cut panicked. Needs Docker: its provider reads the network's
+/// name from the live object, so a stored name that differs is drift.
+#[test]
+fn drift_shortens_multibyte_strings_on_a_character_boundary() {
+    if !docker_up() {
+        eprintln!("skipped: docker unavailable");
+        return;
+    }
+    struct Network(String);
+    impl Drop for Network {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["network", "rm", &self.0])
+                .output();
+        }
+    }
+    let net = Network(format!(
+        "oxid-test-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let dir = project(&format!(
+        r#"
+terraform {{
+  required_providers {{
+    docker = {{ source = "kreuzwerker/docker", version = "3.6.2" }}
+  }}
+}}
+resource "docker_network" "n" {{ name = "{}" }}
+"#,
+        net.0
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    // 1 byte, then 3-byte characters: byte 77 falls inside one.
+    let long = format!("a{}", "\u{6f22}".repeat(100));
+    let conn = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    conn.execute(
+        "UPDATE resources SET attributes_json = json_set(attributes_json, '$.name', ?1)",
+        [&long],
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["drift"]);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{t}");
+    let shown: String = long.chars().take(77).collect();
+    assert!(t.contains(&format!("\"{shown}...\"")), "{t}");
+}

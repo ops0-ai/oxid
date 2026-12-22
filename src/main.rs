@@ -118,20 +118,20 @@ struct Cli {
     concise: bool,
 
     /// Accepted for compatibility, no effect (oxid prints each warning once)
-    #[arg(long, global = true, hide = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    #[arg(long, global = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     consolidate_warnings: Option<bool>,
 
     /// Accepted for compatibility, no effect
-    #[arg(long, global = true, hide = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    #[arg(long, global = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     consolidate_errors: Option<bool>,
 
-    /// Which deprecation warnings of modules to show: `module:all`, `module:local` or
-    /// `module:none` (no effect yet)
-    #[arg(long, global = true, hide = true, value_name = "LEVEL", value_parser = ["module:all", "module:local", "module:none"])]
+    /// Which deprecation warnings of module calls to show: `module:all` (the default),
+    /// `module:local` or `module:none`; those of the root module always show
+    #[arg(long, global = true, value_name = "LEVEL", value_parser = ["module:all", "module:local", "module:none"])]
     deprecation: Option<String>,
 
     /// Accepted for compatibility, no effect: oxid never prints secrets on request
-    #[arg(long, global = true, hide = true)]
+    #[arg(long, global = true)]
     show_sensitive: bool,
 
     /// Plan or apply an empty workspace even though the configuration has Terraform state
@@ -151,8 +151,9 @@ struct Cli {
     command: Commands,
 }
 
-/// The plan modes of design 0007 (`-replace`, `-refresh-only`, `-exclude` and the address
-/// files) on plan, apply and destroy: hidden until each is built.
+/// The plan modes of design 0007 on plan, apply and destroy. `-replace`, `-refresh-only` and
+/// `-exclude` (with `-exclude-file`) stay hidden, and refused by `PlanOptions::refuse_unbuilt`,
+/// until the engine builds them.
 #[derive(clap::Args)]
 struct PlanModeArgs {
     /// Replace this instance even if nothing else would (repeatable)
@@ -171,18 +172,20 @@ struct PlanModeArgs {
     #[arg(long, hide = true, value_name = "FILE")]
     exclude_file: Vec<std::path::PathBuf>,
 
-    /// Read `-target` addresses from this file, one per line (repeatable)
-    #[arg(long, hide = true, value_name = "FILE")]
+    /// Read `-target` addresses from this file, one per line, `#` starting a comment
+    /// (repeatable)
+    #[arg(long, value_name = "FILE")]
     target_file: Vec<std::path::PathBuf>,
 }
 
 impl PlanModeArgs {
-    /// The plan's options: these flags with `-target`, `-refresh` and `-destroy`.
+    /// The plan's options: these flags with `-target`, `-refresh` and `-destroy`, refused in
+    /// OpenTofu's words where they cannot be combined.
     fn options(&self, target: &[String], refresh: bool, destroy: bool) -> Result<PlanOptions> {
         let mut targets = target.to_vec();
-        targets.extend(read_address_files("target-file", &self.target_file)?);
+        targets.extend(read_address_files(&self.target_file)?);
         let mut excludes = self.exclude.clone();
-        excludes.extend(read_address_files("exclude-file", &self.exclude_file)?);
+        excludes.extend(read_address_files(&self.exclude_file)?);
         let opts = PlanOptions {
             refresh,
             refresh_only: self.refresh_only,
@@ -191,33 +194,79 @@ impl PlanModeArgs {
             excludes,
             replace: self.replace.clone(),
         };
+        check_plan_modes(&opts)?;
         // Before the command touches anything, as when they were unknown flags.
         opts.refuse_unbuilt()?;
         Ok(opts)
     }
 }
 
-/// Refuse the plan modes not built where nothing plans (a saved plan, the destroy command), in
-/// the words used before they were flags; `-exclude` too when `excludes`.
-fn refuse_unbuilt_modes(opts: &PlanOptions, excludes: bool) -> Result<()> {
-    let unbuilt = [
-        ("-refresh-only", opts.refresh_only),
-        ("-exclude", excludes && !opts.excludes.is_empty()),
-        ("-replace", !opts.replace.is_empty()),
-    ];
-    match unbuilt.iter().find(|(_, given)| *given) {
-        Some((flag, _)) => bail!("flag provided but not defined: {flag}"),
-        None => Ok(()),
+/// OpenTofu's refusals of plan options that cannot be combined.
+fn check_plan_modes(opts: &PlanOptions) -> Result<()> {
+    if !opts.targets.is_empty() && !opts.excludes.is_empty() {
+        bail!(
+            "Invalid combination of arguments\nThe target and exclude planning options are \
+             mutually-exclusive. Each plan must use either only the target options or only the \
+             exclude options."
+        );
     }
+    if opts.refresh_only && !opts.refresh {
+        bail!(
+            "Incompatible refresh options\nIt doesn't make sense to use -refresh-only at the same \
+             time as -refresh=false, because oxid would have nothing to do."
+        );
+    }
+    if opts.refresh_only && opts.destroy {
+        bail!(
+            "Incompatible plan mode options\nThe -destroy and -refresh-only options are \
+             mutually-exclusive."
+        );
+    }
+    if !opts.replace.is_empty() && (opts.destroy || opts.refresh_only) {
+        bail!(
+            "Unsupported plan mode\nForcing resource instance replacement (with -replace=...) is \
+             allowed only in normal planning mode."
+        );
+    }
+    Ok(())
 }
 
-/// The addresses of `-target-file` or `-exclude-file` files. Not built yet: refused in the
-/// words used before they were flags.
-fn read_address_files(flag: &str, files: &[std::path::PathBuf]) -> Result<Vec<String>> {
-    if !files.is_empty() {
-        bail!("flag provided but not defined: -{flag}");
+/// The addresses of `-target-file` or `-exclude-file` files: one per line, surrounding space
+/// and a `#` comment ignored; a line with no address is OpenTofu's error.
+fn read_address_files(files: &[std::path::PathBuf]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("open {}: {e}", file.display()))?;
+        for (n, line) in text.lines().enumerate() {
+            let address = strip_comment(line).trim();
+            if !address.is_empty() {
+                out.push(address.to_string());
+            } else if !line.trim_start().starts_with('#') {
+                bail!(
+                    "Variable name required\n  on {} line {}:\nMust begin with a variable name.",
+                    file.display(),
+                    n + 1
+                );
+            }
+        }
     }
-    Ok(Vec::new())
+    Ok(out)
+}
+
+/// `line` up to a `#` outside a quoted instance key (`a["#1"]` keeps its `#`).
+fn strip_comment(line: &str) -> &str {
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in line.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '#' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }
 
 #[derive(Subcommand)]
@@ -259,6 +308,11 @@ enum Commands {
         /// Accepted for compatibility, no effect
         #[arg(long)]
         force_copy: bool,
+
+        /// `readonly`: fail rather than add, change or remove any entry of
+        /// .terraform.lock.hcl, and install what it records
+        #[arg(long, value_name = "MODE", value_parser = ["readonly"])]
+        lockfile: Option<String>,
     },
 
     /// Show execution plan (resource-level create/update/delete)
@@ -360,6 +414,35 @@ enum Commands {
         mode: PlanModeArgs,
     },
 
+    /// Update state and root outputs to match the real objects, changing no infrastructure
+    /// (`apply -refresh-only -auto-approve`). Hidden until `-refresh-only` is built.
+    #[command(hide = true)]
+    Refresh {
+        /// Refresh only specific resource address(es) and what they depend on
+        #[arg(short, long)]
+        target: Vec<String>,
+    },
+
+    /// Mark a resource instance as tainted, so the next plan replaces it
+    Taint {
+        /// Resource instance address (e.g. aws_instance.web, module.a.aws_instance.b[0])
+        address: String,
+
+        /// Succeed, with a warning, when the instance is not in state
+        #[arg(long)]
+        allow_missing: bool,
+    },
+
+    /// Remove the tainted mark of a resource instance
+    Untaint {
+        /// Resource instance address
+        address: String,
+
+        /// Succeed, with a warning, when the instance is not in state
+        #[arg(long)]
+        allow_missing: bool,
+    },
+
     /// Sync state from Terraform remote backend (S3) or local tfstate
     Sync {
         /// Path to a local .tfstate file (overrides remote backend detection)
@@ -450,7 +533,7 @@ enum Commands {
         json: bool,
 
         /// Accepted for compatibility, no effect (oxid has no `test`)
-        #[arg(long, hide = true)]
+        #[arg(long)]
         no_tests: bool,
     },
 
@@ -568,6 +651,28 @@ enum StateCommands {
 
     /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<database>_<schema>)
     SetupQueryRole,
+
+    /// Use another provider for every resource that uses FROM (`[<host>/]<namespace>/<type>`),
+    /// as `tofu state replace-provider`. The configuration's required_providers must name TO.
+    ReplaceProvider {
+        /// The provider the resources use now (e.g. hashicorp/aws)
+        from: String,
+        /// The provider they use afterwards (e.g. registry.example.com/acme/aws)
+        to: String,
+
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        auto_approve: bool,
+    },
+
+    /// Apply the state database's pending schema migrations and print each version (every
+    /// other command applies them on first use too)
+    Migrate {
+        /// Only list the pending migrations; change nothing. On PostgreSQL, opening the
+        /// database still creates an empty OXID_DATABASE_SCHEMA that does not exist yet
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -582,9 +687,11 @@ enum PendingCommands {
 
 #[derive(Subcommand)]
 enum ImportCommands {
-    /// Import from a .tfstate file (local path or auto-detect remote backend)
+    /// Import from a .tfstate file (local path, `-` for standard input, or auto-detect remote
+    /// backend)
     Tfstate {
-        /// Path to .tfstate file (omit to auto-detect backend from .tf files)
+        /// Path to .tfstate file, or `-` to read it from standard input (`tofu state pull |
+        /// oxid import tfstate -`); omit to auto-detect the backend from .tf files
         path: Option<String>,
     },
 
@@ -725,6 +832,23 @@ fn tf_style_args(
         .map(|(i, a)| {
             after_dashes |= a == "--";
             let s = a.to_string_lossy();
+            // OpenTofu's local-backend options: refused, as ignoring them would write state
+            // somewhere the user did not ask for.
+            let bare = s
+                .trim_start_matches('-')
+                .split('=')
+                .next()
+                .unwrap_or_default();
+            if i > 0
+                && !after_dashes
+                && s.starts_with('-')
+                && matches!(bare, "state" | "state-out" | "backup")
+            {
+                return Err(format!(
+                    "oxid keeps state in its database (`-w`, `OXID_DATABASE_URL`); `-{bare}` is \
+                     not supported"
+                ));
+            }
             let Some(name) = s.strip_prefix('-').filter(|r| !r.starts_with('-')) else {
                 if let Some(sub) = (i > 0 && !after_dashes)
                     .then(|| current.find_subcommand(s.as_ref()))
@@ -841,39 +965,53 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|e| usage_error(e));
     let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
         .unwrap_or_else(|e| usage_error(e));
-    // The plan modes not built yet are refused here, where unknown flags were.
-    let mode = match &cli.command {
-        Commands::Plan {
-            target,
-            refresh,
-            destroy,
-            mode,
-            ..
-        } => Some(mode.options(target, *refresh, *destroy)),
-        Commands::Apply {
-            target,
-            refresh,
-            mode,
-            ..
-        } => Some(mode.options(target, *refresh, false)),
-        Commands::Destroy {
-            target,
-            refresh,
-            mode,
-            ..
-        } => Some(mode.options(target, *refresh, true)),
-        _ => None,
-    };
-    if let Some(Err(e)) = mode {
-        eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
-        telemetry::exit(1);
-    }
     if let Some(dir) = &cli.chdir {
         if let Err(e) = std::env::set_current_dir(dir) {
             eprintln!("Error handling -chdir option: chdir {}: {e}", dir.display());
             telemetry::exit(1);
         }
     }
+    // The plan options of plan, apply, destroy and refresh, checked here (after -chdir, which
+    // the address files are relative to), where unknown flags were refused.
+    let plan_opts = match &cli.command {
+        Commands::Plan {
+            target,
+            refresh,
+            destroy,
+            mode,
+            ..
+        } => mode.options(target, *refresh, *destroy),
+        Commands::Apply {
+            target,
+            refresh,
+            mode,
+            ..
+        } => mode.options(target, *refresh, false),
+        Commands::Destroy {
+            target,
+            refresh,
+            mode,
+            ..
+        } => mode.options(target, *refresh, true),
+        Commands::Refresh { target } => {
+            let opts = PlanOptions {
+                refresh_only: true,
+                targets: target.clone(),
+                ..PlanOptions::default()
+            };
+            match opts.refuse_unbuilt() {
+                Ok(()) => Ok(opts),
+                Err(_) => Err(anyhow::anyhow!(
+                    "oxid refresh needs -refresh-only, which is not supported yet"
+                )),
+            }
+        }
+        _ => Ok(PlanOptions::default()),
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("Error: {e}\n\nFor more help, run: oxid --help");
+        telemetry::exit(1)
+    });
     if cli.no_color {
         colored::control::set_override(false);
     }
@@ -926,23 +1064,25 @@ async fn main() -> Result<()> {
                 upgrade,
                 ref plugin_dir,
                 ref backend_config,
+                ref lockfile,
                 ..
-            } => cmd_init(&cli, upgrade, plugin_dir, !backend_config.is_empty()).await,
+            } => {
+                let readonly = lockfile.is_some();
+                cmd_init(
+                    &cli,
+                    upgrade,
+                    plugin_dir,
+                    !backend_config.is_empty(),
+                    readonly,
+                )
+                .await
+            }
             Commands::Plan {
-                ref target,
                 json,
-                ui_json: _,
-                refresh,
-                destroy,
                 ref out_file,
                 detailed_exitcode,
-                ref mode,
-            } => match async {
-                let opts = mode.options(target, refresh, destroy)?;
-                cmd_plan(&cli, &opts, json, out_file.as_deref()).await
-            }
-            .await
-            {
+                ..
+            } => match cmd_plan(&cli, &plan_opts, json, out_file.as_deref()).await {
                 Ok(true) if detailed_exitcode => {
                     use std::io::Write;
                     match std::io::stdout().flush() {
@@ -958,26 +1098,23 @@ async fn main() -> Result<()> {
             } => cmd_show(plan_file, json),
             Commands::Apply {
                 ref plan_file,
-                ref target,
                 auto_approve,
-                json: _,
-                refresh,
-                ref mode,
-            } => match mode.options(target, refresh, false) {
-                Ok(opts) => cmd_apply(&cli, &opts, auto_approve, plan_file.as_deref()).await,
-                Err(e) => Err(e),
-            },
+                ..
+            } => cmd_apply(&cli, &plan_opts, auto_approve, plan_file.as_deref()).await,
             Commands::Destroy {
-                ref target,
                 auto_approve,
-                refresh,
                 suppress_forget_errors,
-                json: _,
-                ref mode,
-            } => match mode.options(target, refresh, true) {
-                Ok(opts) => cmd_destroy(&cli, &opts, auto_approve, suppress_forget_errors).await,
-                Err(e) => Err(e),
-            },
+                ..
+            } => cmd_destroy(&cli, &plan_opts, auto_approve, suppress_forget_errors).await,
+            Commands::Refresh { .. } => cmd_apply(&cli, &plan_opts, true, None).await,
+            Commands::Taint {
+                ref address,
+                allow_missing,
+            } => cmd_taint(&cli, address, true, allow_missing).await,
+            Commands::Untaint {
+                ref address,
+                allow_missing,
+            } => cmd_taint(&cli, address, false, allow_missing).await,
             Commands::Sync { ref state_file } => cmd_sync(&cli, state_file.as_deref()).await,
             Commands::State { ref command } => cmd_state(&cli, command).await,
             Commands::Import {
@@ -1391,8 +1528,12 @@ async fn cmd_init(
     upgrade: bool,
     plugin_dirs: &[std::path::PathBuf],
     backend_config_given: bool,
+    readonly_lock: bool,
 ) -> Result<()> {
     tracing::info!(event = "command.init", config = %cli.config, "Initializing project");
+    if upgrade && readonly_lock {
+        bail!("The -upgrade flag conflicts with -lockfile=readonly.");
+    }
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
     // Create working directory structure
@@ -1466,6 +1607,7 @@ async fn cmd_init(
             Ok(workspace) => {
                 let pm = provider_manager(working_dir)
                     .with_upgrade(upgrade)
+                    .with_readonly_lock(readonly_lock)
                     .with_plugin_dirs(plugin_dirs.to_vec());
                 warn_dev_overrides(&pm, true)?;
                 let project = Path::new(provider::install::PROJECT_PLUGIN_DIR);
@@ -1585,6 +1727,8 @@ async fn cmd_init(
         if let Some((source, state_json)) =
             existing_tfstate(config_path, backend_config.as_ref()).await?
         {
+            refuse_enforced(root_settings(cli)?.as_ref(), "state", "oxid init")
+                .context("Found existing Terraform state to import")?;
             println!();
             println!(
                 "  {} Found existing Terraform state: {}",
@@ -1686,6 +1830,7 @@ async fn existing_tfstate(
     backend: Option<&config::types::BackendConfig>,
 ) -> Result<Option<(String, String)>> {
     use config::types::BackendConfig;
+    refuse_non_literal_path(backend)?;
     let found = match backend {
         None | Some(BackendConfig::Local { .. }) => {
             let path = local_tfstate_path(config_dir(config_path), backend);
@@ -1719,6 +1864,71 @@ async fn existing_tfstate(
             Ok((source, json))
         })
         .transpose()
+}
+
+/// Design 0007, 4.9: a `backend "local"` whose `path` is an expression (`path = var.p`) names a
+/// file oxid cannot find, as oxid does not evaluate backend settings: refused where the file
+/// would be read, rather than reading the expression's text as a path.
+fn refuse_non_literal_path(backend: Option<&config::types::BackendConfig>) -> Result<()> {
+    if let Some(config::types::BackendConfig::Local {
+        path: Some(path),
+        non_literal,
+    }) = backend
+    {
+        if non_literal.iter().any(|a| a == "path") {
+            bail!(
+                "backend \"local\": `path` reads `{path}`; oxid does not evaluate backend \
+                 settings. Import the state yourself: `tofu state pull | oxid import tfstate -`"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The root configuration's `terraform` settings, for a command that does not load it (`state
+/// rm`, `taint`): `None` without one.
+fn root_settings(cli: &Cli) -> Result<Option<config::types::TerraformSettings>> {
+    let path = Path::new(&cli.config);
+    if loader::detect_mode(path) != loader::ConfigMode::Hcl || !loader::has_config(path) {
+        return Ok(None);
+    }
+    let parsed = crate::hcl::parse_module_dir(path)
+        .context("Failed to read the configuration's terraform block (its encryption)")?;
+    Ok(parsed.terraform_settings)
+}
+
+/// Design 0007, 5.9: `encryption { state { enforced = true } }` (`target` "state") or `plan {
+/// enforced = true }` ("plan") asks that the state or plan never be written unencrypted. oxid's
+/// database and plan files are not encrypted by the block, so `command`, which writes them, is
+/// refused.
+fn refuse_enforced(
+    settings: Option<&config::types::TerraformSettings>,
+    target: &str,
+    command: &str,
+) -> Result<()> {
+    let encryption = settings.and_then(|t| t.encryption.as_ref());
+    let enforced = match target {
+        "plan" => encryption.and_then(|e| e.plan.as_ref()),
+        _ => encryption.and_then(|e| e.state.as_ref()),
+    }
+    .is_some_and(|t| t.enforced);
+    if !enforced {
+        return Ok(());
+    }
+    let what = match target {
+        "plan" => "the plan file",
+        _ => "state",
+    };
+    Err(state::error::Refused::with_details(
+        "encryption_enforced",
+        format!(
+            "terraform.encryption.{target} sets `enforced = true`, and `{command}` would write \
+             {what} unencrypted: the encryption block applies to OpenTofu's files, not to oxid's \
+             state database or plan files. Remove `enforced = true` to use oxid with this \
+             configuration."
+        ),
+        serde_json::json!({ "target": target, "command": command }),
+    ))
 }
 
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
@@ -1869,6 +2079,11 @@ async fn check_state_imported(
         .terraform_settings
         .as_ref()
         .and_then(|t| t.backend.as_ref());
+    // Where its state file is cannot be known: it may hold state.
+    refuse_non_literal_path(configured).context(
+        "The workspace is empty and was never imported; pass --allow-empty-state if that state \
+         really is empty",
+    )?;
     let source = match configured {
         None | Some(BackendConfig::Local { .. }) => {
             let path = local_tfstate_path(Path::new(&workspace.root_dir), configured);
@@ -1909,6 +2124,48 @@ fn warn_targeting(
         Vec::new()
     });
     print_targeting(&stale, false);
+}
+
+/// OpenTofu's deprecation warnings after a plan, each once: a deprecated root variable given a
+/// value (always), then those collected while planning the module calls, unless
+/// `-deprecation=module:none`.
+fn warn_deprecations(
+    cli: &Cli,
+    workspace: &config::types::WorkspaceConfig,
+    plan: &executor::engine::PlanSummary,
+) {
+    let root = (workspace.variables.iter().filter(|v| v.from_input)).filter_map(|v| {
+        Some(executor::engine::Warning {
+            summary: "Deprecated variable used from the root module".to_string(),
+            detail: format!(
+                "The root variable \"{}\" is deprecated with the following message: {}",
+                v.name,
+                v.deprecated.as_ref()?
+            ),
+        })
+    });
+    // shortcut: `module:local` shows every module call's warnings, as a collected warning does
+    // not say whether its call's source is local; filter there once it does.
+    let modules = match cli.deprecation.as_deref() {
+        Some("module:none") => &[][..],
+        _ => &plan.deprecations[..],
+    };
+    let mut shown: Vec<executor::engine::Warning> = Vec::new();
+    for w in root.chain(modules.iter().cloned()) {
+        if shown.contains(&w) {
+            continue;
+        }
+        match output::json_ui::enabled() {
+            true => output::json_ui::warn_later(&w.summary, &w.detail),
+            false => eprintln!(
+                "\n{} {}\n\n{}\n",
+                "Warning:".yellow().bold(),
+                w.summary,
+                w.detail
+            ),
+        }
+        shown.push(w);
+    }
 }
 
 /// The `-target` warning, listing `stale`: dependents left out (see [`warn_targeting`]). A
@@ -1984,14 +2241,26 @@ fn left_out_dependents(
     Ok(stale)
 }
 
-/// How to make a new plan in place of a stale one: the same command, with the same targets
+/// How to make a new plan in place of a stale one: the same command, with the same plan options
 /// (and plan file). A plan made from a checkout older than the change that made this one stale
 /// would revert that change.
-fn replan_advice(targets: &[String], plan_file: Option<&str>, auto_approve: bool) -> String {
-    let t: String = targets
-        .iter()
-        .map(|t| format!(" {}", shell_word(&format!("-target={t}"))))
-        .collect();
+fn replan_advice(opts: &PlanOptions, plan_file: Option<&str>, auto_approve: bool) -> String {
+    let flag = |name: &str, values: &[String]| -> String {
+        (values.iter())
+            .map(|v| format!(" {}", shell_word(&format!("-{name}={v}"))))
+            .collect()
+    };
+    let t = format!(
+        "{}{}{}{}",
+        if opts.refresh_only {
+            " -refresh-only"
+        } else {
+            ""
+        },
+        flag("target", &opts.targets),
+        flag("exclude", &opts.excludes),
+        flag("replace", &opts.replace)
+    );
     let run = match plan_file {
         Some(f) => {
             let f = shell_word(f);
@@ -2027,6 +2296,13 @@ async fn cmd_plan(
 ) -> Result<bool> {
     let (targets, destroy) = (opts.targets.as_slice(), opts.destroy);
     let workspace = load_selected_workspace(cli)?;
+    if out_file.is_some() {
+        refuse_enforced(
+            workspace.terraform_settings.as_ref(),
+            "plan",
+            "oxid plan -out",
+        )?;
+    }
     // Hashed with the configuration just loaded: an edit during the plan must not be bound to it.
     let digests = out_file.map(|_| digests(cli, &workspace)).transpose()?;
     // Without a lock file a provider release between plan and apply would go unnoticed.
@@ -2090,6 +2366,10 @@ async fn cmd_plan(
             lock_sha256,
             destroy,
             targets: targets.to_vec(),
+            excludes: opts.excludes.clone(),
+            replace: opts.replace.clone(),
+            refresh_only: opts.refresh_only,
+            ephemeral_variables: ephemeral_variables(&workspace),
             variables: variable_digests(&workspace)?,
             var_options: var_options(),
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
@@ -2131,6 +2411,7 @@ async fn cmd_plan(
         true if !targets.is_empty() => print_targeting(&[], true),
         _ => warn_targeting(&workspace, targets, &plan),
     }
+    warn_deprecations(cli, &workspace, &plan);
     output::json_ui::flush_warnings();
     Ok(plan.has_changes()
         || plan
@@ -2229,6 +2510,17 @@ struct SavedPlan<P> {
     /// The `-target`s it was made with, to name the command that makes it again.
     #[serde(default)]
     targets: Vec<String>,
+    /// The `-exclude`s, `-replace`s and `-refresh-only` it was made with, likewise.
+    #[serde(default)]
+    excludes: Vec<String>,
+    #[serde(default)]
+    replace: Vec<String>,
+    #[serde(default)]
+    refresh_only: bool,
+    /// The root module's ephemeral variables (names only, never a value or its hash): those
+    /// without a default must be set again at apply.
+    #[serde(default)]
+    ephemeral_variables: Vec<String>,
     /// [`variable_digests`] at plan time, and the `-var`/`-var-file` options (no values): an
     /// apply without the same values is told which.
     #[serde(default)]
@@ -2315,11 +2607,15 @@ fn config_digest(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Resul
 }
 
 /// Each root variable's value in cty's JSON with its type, so a value of another type differs.
+/// Ephemeral variables are left out: a saved plan holds no hash of their values, and a value
+/// given again at apply may differ.
 fn variable_values(
     workspace: &config::types::WorkspaceConfig,
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    let ephemeral = ephemeral_variables(workspace);
     executor::engine::build_variable_defaults(workspace)?
         .into_iter()
+        .filter(|(k, _)| !ephemeral.contains(k))
         .map(|(k, v)| {
             let json = crate::cty::json::encode(&v.unmark_deep().0, &crate::cty::Type::Dynamic)?;
             Ok((k, json))
@@ -2336,6 +2632,43 @@ fn variable_digests(
         .into_iter()
         .map(|(k, json)| (k, sha256_hex(json.as_bytes())))
         .collect())
+}
+
+/// The names of the root module's ephemeral variables, sorted.
+fn ephemeral_variables(workspace: &config::types::WorkspaceConfig) -> Vec<String> {
+    let mut names: Vec<String> = (workspace.variables.iter())
+        .filter(|v| v.ephemeral)
+        .map(|v| v.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A saved plan holds no ephemeral value, so each of its ephemeral variables without a default
+/// must be set again at apply (`-var`, `-var-file`, `TF_VAR_*`); refused with their names
+/// otherwise.
+fn check_ephemeral_given(
+    saved: &[String],
+    workspace: &config::types::WorkspaceConfig,
+    path: &str,
+) -> Result<()> {
+    let missing: Vec<&str> = (workspace.variables.iter())
+        .filter(|v| v.ephemeral && saved.contains(&v.name))
+        .filter(|v| !v.from_input && v.default.is_none())
+        .map(|v| v.name.as_str())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(state::error::Refused::with_details(
+        "usage",
+        format!(
+            "{path} was made with the ephemeral variable(s) {}, which a saved plan does not \
+             keep: set them again to apply it (-var, -var-file or TF_VAR_*).",
+            missing.join(", ")
+        ),
+        serde_json::json!({ "ephemeral_variables": missing }),
+    ))
 }
 
 /// The `-var` (name only) and `-var-file` options of this command, as words to show.
@@ -2406,21 +2739,30 @@ fn read_plan_file(
         oxid_version: String,
         // Absent from files of versions that did not record it.
         targets: Option<Vec<String>>,
+        #[serde(default)]
+        excludes: Vec<String>,
+        #[serde(default)]
+        replace: Vec<String>,
+        #[serde(default)]
+        refresh_only: bool,
     }
     let made: Made = serde_json::from_str(&file.body)
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
     if made.oxid_version != env!("CARGO_PKG_VERSION") {
+        let opts = PlanOptions {
+            targets: made.targets.clone().unwrap_or_default(),
+            excludes: made.excludes,
+            replace: made.replace,
+            refresh_only: made.refresh_only,
+            ..PlanOptions::default()
+        };
         return Err(state::error::Refused::error(
             "saved_plan_mismatch",
             format!(
                 "{path} was made by oxid {}, this is oxid {}. {}{}",
                 made.oxid_version,
                 env!("CARGO_PKG_VERSION"),
-                replan_advice(
-                    made.targets.as_deref().unwrap_or_default(),
-                    Some(path),
-                    true
-                ),
+                replan_advice(&opts, Some(path), true),
                 match made.targets {
                     Some(_) => "",
                     None => " Add the -target options it was made with, if any.",
@@ -2438,9 +2780,10 @@ fn read_plan_file(
     Ok(saved)
 }
 
-/// The plan in `path` and its targets (`origin`: the plan, once read), if it was made from what is here now (the oxid version is checked
-/// when it is read): the same selected workspace, configuration and variable values, and lock file. Row versions are checked
-/// later, under the locks, as for any plan.
+/// The plan in `path` and the options it was made with (`origin`: the plan, once read), if it
+/// was made from what is here now (the oxid version is checked when it is read): the same
+/// selected workspace, configuration and variable values (its ephemeral variables set again),
+/// and lock file. Row versions are checked later, under the locks, as for any plan.
 fn saved_plan_for(
     path: &str,
     // `digests` of the configuration loaded for this apply
@@ -2448,14 +2791,21 @@ fn saved_plan_for(
     ws: &state::models::Workspace,
     workspace: &config::types::WorkspaceConfig,
     origin: &mut Option<PlanOrigin>,
-) -> Result<(executor::engine::PlanSummary, Vec<String>)> {
+) -> Result<(executor::engine::PlanSummary, PlanOptions)> {
     let saved = read_plan_file(path, origin)?;
+    let opts = PlanOptions {
+        targets: saved.targets.clone(),
+        excludes: saved.excludes.clone(),
+        replace: saved.replace.clone(),
+        refresh_only: saved.refresh_only,
+        ..PlanOptions::default()
+    };
     let stale = |what: &str| {
         state::error::Refused::error(
             "saved_plan_mismatch",
             format!(
                 "Saved plan is stale: {what} changed since it was made. {}",
-                replan_advice(&saved.targets, Some(path), true)
+                replan_advice(&opts, Some(path), true)
             ),
         )
     };
@@ -2496,14 +2846,15 @@ fn saved_plan_for(
                  options, and the same TF_VAR_* environment variables and .tfvars files. If the \
                  configuration changed instead: {}",
                 differ.join(", "),
-                replan_advice(&saved.targets, Some(path), true)
+                replan_advice(&opts, Some(path), true)
             ),
         ));
     }
     if saved.lock_sha256 != lock_sha256 {
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
     }
-    Ok((saved.plan, saved.targets))
+    check_ephemeral_given(&saved.ephemeral_variables, workspace, path)?;
+    Ok((saved.plan, opts))
 }
 
 /// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
@@ -2548,12 +2899,15 @@ async fn cmd_apply(
         plan_file = ?plan_file,
         "Starting apply"
     );
-    if plan_file.is_some() && !targets.is_empty() {
-        bail!("-target cannot be used with a saved plan: plan with -target and -out instead.");
-    }
-    // A saved plan is applied without planning, so nothing else would refuse these yet.
-    if plan_file.is_some() {
-        refuse_unbuilt_modes(opts, true)?;
+    // A saved plan is applied as it was made: its options are the plan's.
+    let given = [
+        ("-target", !targets.is_empty()),
+        ("-exclude", !opts.excludes.is_empty()),
+        ("-replace", !opts.replace.is_empty()),
+        ("-refresh-only", opts.refresh_only),
+    ];
+    if let (Some(_), Some((flag, _))) = (plan_file, given.iter().find(|(_, g)| *g)) {
+        bail!("{flag} cannot be used with a saved plan: plan with {flag} and -out instead.");
     }
     // A saved plan was approved when it was saved, as in Terraform.
     let auto_approve = auto_approve || plan_file.is_some();
@@ -2566,6 +2920,15 @@ async fn cmd_apply(
         require_input(cli)?;
     }
     let workspace = load_selected_workspace(cli)?;
+    let mut operation = match opts.refresh_only {
+        true => state::models::operation::REFRESH,
+        false => "apply",
+    };
+    let command = match opts.refresh_only {
+        true => "oxid refresh",
+        false => "oxid apply",
+    };
+    refuse_enforced(workspace.terraform_settings.as_ref(), "state", command)?;
     let here = plan_file.map(|_| digests(cli, &workspace)).transpose()?;
 
     // Validate count/for_each references before applying
@@ -2586,26 +2949,30 @@ async fn cmd_apply(
     let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
 
     // Plan first, or the saved plan
-    let (plan, targets, origin) = match (plan_file, here) {
+    let (plan, plan_opts, origin) = match (plan_file, here) {
         (Some(path), Some(here)) => {
             let mut origin = None;
             match saved_plan_for(path, here, &ws, &workspace, &mut origin) {
-                Ok((plan, targets)) => (plan, targets, origin),
+                Ok((plan, saved)) => (plan, saved, origin),
                 Err(e) => {
                     return Err(
-                        record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await,
+                        record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await,
                     )
                 }
             }
         }
         _ => (
             engine.plan(&workspace, &*backend, &ws.id, opts).await?,
-            targets.to_vec(),
+            opts.clone(),
             None,
         ),
     };
+    if plan_opts.refresh_only {
+        operation = state::models::operation::REFRESH;
+    }
+    let targets = plan_opts.targets.clone();
     // A plan made stale by another run is made again with the same command.
-    let replan = replan_advice(&targets, plan_file, auto_approve);
+    let replan = replan_advice(&plan_opts, plan_file, auto_approve);
     // Shown before the prompt; applied without one, once the locks are taken and the plan is
     // known not to be stale, so a refused apply prints only the refusal.
     let show_plan = || {
@@ -2618,6 +2985,7 @@ async fn cmd_apply(
             false => output::formatter::print_resource_plan(&plan, &[]),
         }
         warn_targeting(&workspace, &targets, &plan);
+        warn_deprecations(cli, &workspace, &plan);
     };
     // Resource versions the plan is based on (read with the states it planned from);
     // re-checked after locking so a concurrent apply between plan and lock cannot be
@@ -2637,7 +3005,7 @@ async fn cmd_apply(
     reap_dead_runs(&*backend, &ws.id).await?;
     if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), true).await {
         engine.shutdown().await?;
-        return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
+        return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
     }
 
     if !plan.has_changes() {
@@ -2716,13 +3084,15 @@ async fn cmd_apply(
     }
     let locks = match acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await {
         Ok(locks) => locks,
-        Err(e) => return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await),
+        Err(e) => {
+            return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await)
+        }
     };
 
     let applied = hold_run_locks(&*backend, &locks, async {
         // Again under the locks: a run that held them while we planned may have died since.
         if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), false).await {
-            return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
+            return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
         }
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
         if let Some(address) = changed
@@ -2735,13 +3105,13 @@ async fn cmd_apply(
                     "{address} changed in state after this plan was made (another run?). {replan}"
                 ),
             );
-            return Err(record_refusal(&*backend, &ws.id, "apply", origin.as_ref(), e).await);
+            return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
         }
         output::json_ui::set_applying(&plan);
         let run = begin_run(
             &*backend,
             &ws.id,
-            "apply",
+            operation,
             (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
             &run_provenance(origin.as_ref()),
         )
@@ -3588,6 +3958,7 @@ async fn store_outputs(
 async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     tracing::info!(event = "command.sync", state_file = ?state_file, "Starting state sync");
     let config_path = Path::new(&cli.config);
+    refuse_enforced(root_settings(cli)?.as_ref(), "state", "oxid sync")?;
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -3655,9 +4026,9 @@ async fn cmd_destroy(
     auto_approve: bool,
     suppress_forget_errors: bool,
 ) -> Result<()> {
-    let (targets, refresh) = (opts.targets.as_slice(), opts.refresh);
-    // `-exclude` is refused by `destroy_addresses` until it is built.
-    refuse_unbuilt_modes(opts, false)?;
+    let (targets, excludes, refresh) = (opts.targets.as_slice(), &opts.excludes, opts.refresh);
+    // Neither -target nor -exclude: everything is destroyed.
+    let whole = targets.is_empty() && excludes.is_empty();
     tracing::info!(
         event = "command.destroy",
         auto_approve = auto_approve,
@@ -3665,7 +4036,7 @@ async fn cmd_destroy(
         targets = ?targets,
         "Starting destroy"
     );
-    if !targets.is_empty() {
+    if !whole {
         // Destroying a target destroys its dependents too: none is left out.
         print_targeting(&[], true);
     }
@@ -3678,6 +4049,11 @@ async fn cmd_destroy(
         require_input(cli)?;
     }
     let workspace = load_selected_workspace(cli)?;
+    refuse_enforced(
+        workspace.terraform_settings.as_ref(),
+        "state",
+        "oxid destroy",
+    )?;
     let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
@@ -3693,30 +4069,41 @@ async fn cmd_destroy(
         .await?;
     // At the addresses plan gives them (`x` <-> `x[0]` when `count` was added or removed)
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
-    let excludes = &opts.excludes;
-    let to_destroy = executor::engine::destroy_addresses(&workspace, targets, excludes, &rows)?;
-    // What oxid cannot run (a `remote-exec` destroy-time provisioner): refused before anything.
-    if let Err(e) = executor::engine::refuse_unsupported_destroy(&workspace, &to_destroy) {
-        return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
-    }
-    // `removed` blocks without `destroy = true`, `lifecycle { destroy = false }`: only removed
-    // from state.
-    let forgotten = executor::engine::forgotten_addresses(&workspace, targets, excludes, &rows)?;
+    // What is selected, then what oxid cannot run (a `remote-exec` destroy-time provisioner):
+    // refused before anything, and recorded. `removed` blocks without `destroy = true` and
+    // `lifecycle { destroy = false }` are only removed from state (`forgotten`).
+    let selected = executor::engine::destroy_addresses(&workspace, targets, excludes, &rows)
+        .and_then(|to_destroy| {
+            executor::engine::refuse_unsupported_destroy(&workspace, &to_destroy)?;
+            let forgotten =
+                executor::engine::forgotten_addresses(&workspace, targets, excludes, &rows)?;
+            Ok((to_destroy, forgotten))
+        });
+    let (to_destroy, forgotten) = match selected {
+        Ok(selected) => selected,
+        Err(e) => return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await),
+    };
     if to_destroy.is_empty() && forgotten.is_empty() {
         // As OpenTofu: an empty plan, and nothing destroyed.
         output::json_ui::destroy_plan(&[], &[], &[]);
         output::json_ui::destroy_nothing();
-        if targets.is_empty() {
+        if whole {
             let clear = backend.clear_outputs(&ws.id, "");
             if let Err(e) = with_workspace_lock(cli, &*backend, &ws.id, clear).await {
                 return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
             }
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
         } else {
+            let flag = match targets.is_empty() {
+                true => "-exclude",
+                false => "-target",
+            };
             println!(
                 "{}",
-                "No resources in state match the given -target addresses. Nothing to destroy."
-                    .dimmed()
+                format!(
+                    "No resources in state match the given {flag} addresses. Nothing to destroy."
+                )
+                .dimmed()
             );
         }
         return Ok(());
@@ -3747,7 +4134,7 @@ async fn cmd_destroy(
             .filter(|a| !is_gone(a))
             .map(|a| (a.clone(), prior(a)))
             .collect();
-        let outputs: Vec<(String, bool)> = match targets.is_empty() {
+        let outputs: Vec<(String, bool)> = match whole {
             true => (backend.list_outputs(&ws.id, Some("")).await?.into_iter())
                 .map(|o| (o.output_name, o.sensitive))
                 .collect(),
@@ -3801,7 +4188,7 @@ async fn cmd_destroy(
         require_input(cli)?;
         println!(
             "\nDo you really want to destroy {}{}? Only '{}' will be accepted.",
-            if targets.is_empty() {
+            if whole {
                 "all resources"
             } else {
                 "these resources"
@@ -3822,7 +4209,7 @@ async fn cmd_destroy(
 
     // A full destroy touches everything: the whole-workspace lock. A targeted one locks only
     // the addresses it destroys (a moved one: both addresses), like apply.
-    let lock_addresses = if targets.is_empty() {
+    let lock_addresses = if whole {
         vec![state::models::WORKSPACE_LOCK_ADDRESS.to_string()]
     } else {
         let stored = (to_destroy.iter().chain(&forgotten)).filter_map(|a| moves.get(a));
@@ -3872,6 +4259,8 @@ async fn cmd_destroy(
         )
         .await?;
         let run_id = run.id.as_str();
+        // `destroy` selects by `targets` alone: `-exclude` stays refused (`destroy_addresses`)
+        // until it selects by the excludes too.
         let summary = engine
             .destroy(
                 &workspace,
@@ -3904,7 +4293,7 @@ async fn cmd_destroy(
         )
         .await?;
         // As OpenTofu, a whole destroy leaves no root outputs in state.
-        if targets.is_empty() && status == "succeeded" {
+        if whole && status == "succeeded" {
             backend.clear_outputs(&ws.id, "").await?;
         }
         anyhow::Ok(summary)
@@ -4218,6 +4607,20 @@ async fn export_tfstate(
 }
 
 async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
+    let writes = match command {
+        StateCommands::Rm { .. } => Some("oxid state rm"),
+        StateCommands::Mv { .. } => Some("oxid state mv"),
+        StateCommands::Recover { .. } => Some("oxid state recover"),
+        StateCommands::ReplaceProvider { .. } => Some("oxid state replace-provider"),
+        _ => None,
+    };
+    if let Some(command) = writes {
+        refuse_enforced(root_settings(cli)?.as_ref(), "state", command)?;
+    }
+    // Before `initialize`, which would apply the migrations it is to list or apply.
+    if let StateCommands::Migrate { dry_run } = command {
+        return cmd_state_migrate(cli, *dry_run).await;
+    }
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -4499,8 +4902,271 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             }
             _ => bail!("setup-query-role is for the PostgreSQL backend (set OXID_DATABASE_URL)"),
         },
+
+        StateCommands::ReplaceProvider {
+            from,
+            to,
+            auto_approve,
+        } => replace_provider(cli, &*backend, &ws, from, to, *auto_approve).await?,
+
+        StateCommands::Migrate { .. } => unreachable!("handled before the backend is initialized"),
     }
 
+    Ok(())
+}
+
+/// `oxid taint ADDRESS` (`taint`) or `oxid untaint ADDRESS`: the row's status changed under
+/// the address's lock, fenced and version-checked in one transaction with its history row,
+/// recorded as a run (design 0007, 5.1). OpenTofu's messages.
+async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -> Result<()> {
+    use state::models::{action, operation, status};
+    let (verb, operation, history_action) = match taint {
+        true => ("taint", operation::TAINT, action::TAINT),
+        false => ("untaint", operation::UNTAINT, action::UNTAINT),
+    };
+    refuse_enforced(
+        root_settings(cli)?.as_ref(),
+        "state",
+        &format!("oxid {verb}"),
+    )?;
+    if executor::engine::is_data_address(address) {
+        bail!("Resource instance {address} cannot be {verb}ed");
+    }
+    let backend = open_backend(&cli.working_dir).await?;
+    backend.initialize().await?;
+    let ws = selected_workspace(cli, &*backend).await?;
+
+    let Some(row) = backend.get_resource(&ws.id, address).await? else {
+        if allow_missing {
+            eprintln!(
+                "\n{} No such resource instance\n\nResource instance {address} was not found, but \
+                 this is not an error because -allow-missing was set.\n",
+                "Warning:".yellow().bold()
+            );
+            return Ok(());
+        }
+        if backend.count_resources(&ws.id).await? == 0 {
+            bail!(
+                "No such resource instance\nThe state currently contains no resource instances \
+                 whatsoever. This may occur if the configuration has never been applied or if it \
+                 has recently been destroyed."
+            );
+        }
+        bail!(
+            "No such resource instance\nThere is no resource instance in the state with the \
+             address {address}. If the resource configuration has just been added, you must run \
+             \"oxid apply\" once to create the corresponding instance(s) before they can be \
+             tainted."
+        );
+    };
+    let tainted = row.status == status::TAINTED;
+    if !taint && !tainted {
+        bail!(
+            "Resource instance is not tainted\nResource instance {address} is not currently \
+             tainted, and so it cannot be untainted."
+        );
+    }
+    let done = match taint {
+        true => format!("Resource instance {address} has been marked as tainted."),
+        false => format!("Resource instance {address} has been successfully untainted."),
+    };
+    // Already tainted: nothing to write, as nothing changes.
+    if taint && tainted {
+        println!("{done}");
+        return Ok(());
+    }
+
+    let addresses = [address.to_string()];
+    let locks = match acquire_run_locks(&*backend, &ws.id, &addresses, cli.lock_timeout).await {
+        Ok(locks) => locks,
+        Err(e) => return Err(record_refusal(&*backend, &ws.id, operation, None, e).await),
+    };
+    let written = async {
+        // Read again under the lock: written only if no run changed it since.
+        let now = backend.get_resource(&ws.id, address).await?;
+        if now.as_ref().map(|r| (r.version, &r.status)) != Some((row.version, &row.status)) {
+            bail!("{}", state_changed(address));
+        }
+        let run = begin_run(&*backend, &ws.id, operation, 1, &run_provenance(None)).await?;
+        let mut new = row.clone();
+        new.status = match taint {
+            true => status::TAINTED,
+            false => status::CREATED,
+        }
+        .to_string();
+        let attributes: serde_json::Value = serde_json::from_str(&row.attributes_json)?;
+        let history = executor::engine::history_attributes(&attributes, &row.sensitive_attrs)?;
+        if executor::test_fault("unlock-before-commit", operation) {
+            backend.force_unlock(address, &ws.id).await?;
+        }
+        let committed = backend
+            .commit_change(
+                &state::models::ChangeCommit {
+                    workspace_id: &ws.id,
+                    address,
+                    run_id: Some(&run.id),
+                    write: state::models::RowWrite::Upsert(&new, Some(row.version)),
+                    history_action,
+                    history_attributes: Some(&history),
+                    clears: state::models::JournalClear::Nothing,
+                    journal: None,
+                },
+                Some(state::lock::process_holder()),
+            )
+            .await;
+        let finished = match &committed {
+            Ok(_) => finish_run(&*backend, &run, "succeeded", 1, 0, None, None).await,
+            Err(_) => {
+                let code = Some("state_write_failed");
+                finish_run(&*backend, &run, "failed", 0, 1, code, None).await
+            }
+        };
+        committed?;
+        finished
+    }
+    .await;
+    release_run_locks(&*backend, &locks).await;
+    written?;
+    println!("{done}");
+    Ok(())
+}
+
+/// `oxid state migrate [--dry-run]`: apply (or list) the pending schema migrations, under the
+/// lock the migrator takes. Records no run. A dry run on SQLite with no database yet creates
+/// none.
+async fn cmd_state_migrate(cli: &Cli, dry_run: bool) -> Result<()> {
+    let sqlite = match resolve_backend_config() {
+        StateBackendConfig::Sqlite { path } => Some(format!("{}/{path}", cli.working_dir)),
+        StateBackendConfig::Postgres { .. } => None,
+    };
+    let versions = match &sqlite {
+        // Every migration is pending for a database that does not exist.
+        Some(path) if dry_run && !Path::new(path).exists() => {
+            let all = state::migration::SQLITE_MIGRATIONS.iter().map(|(v, _)| *v);
+            all.collect()
+        }
+        _ => {
+            open_backend(&cli.working_dir)
+                .await?
+                .migrate(dry_run)
+                .await?
+        }
+    };
+    if versions.is_empty() {
+        println!("The state database is up to date: no migration to apply.");
+        return Ok(());
+    }
+    let verb = match dry_run {
+        true => "Would apply",
+        false => "Applied",
+    };
+    for v in &versions {
+        println!("  {verb} migration {v}");
+    }
+    let summary = match dry_run {
+        true => format!(
+            "{} migration(s) pending; nothing was changed.",
+            versions.len()
+        ),
+        false => format!("Applied {} migration(s).", versions.len()),
+    };
+    output::formatter::print_success(&summary);
+    Ok(())
+}
+
+/// `oxid state replace-provider FROM TO`: every row whose provider is FROM gets TO, under the
+/// locks of the addresses it changes, after a confirmation (as `tofu state replace-provider`).
+async fn replace_provider(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    from: &str,
+    to: &str,
+    auto_approve: bool,
+) -> Result<()> {
+    use state::models::{provider_pair, replaced_provider};
+    const OPERATION: &str = state::models::operation::STATE_REPLACE_PROVIDER;
+    let (from_fqn, to_fqn) = provider_pair(from, to)?;
+    let rows = backend
+        .list_resources(&ws.id, &ResourceFilter::default())
+        .await?;
+    let addresses: Vec<String> = (rows.iter())
+        .filter(|r| replaced_provider(&r.provider_source, &from_fqn, &to_fqn).is_some())
+        .map(|r| r.address.clone())
+        .collect();
+    if addresses.is_empty() {
+        println!("No matching resources found.");
+        return Ok(());
+    }
+    println!(
+        "oxid will perform the following actions:\n\n  {} Updating provider:\n    {} {from_fqn}\n    \
+         {} {to_fqn}\n\nChanging {} resources:\n",
+        "~".yellow(),
+        "-".red(),
+        "+".green(),
+        addresses.len()
+    );
+    for a in &addresses {
+        println!("  {a}");
+    }
+    if !auto_approve {
+        require_input(cli)?;
+        println!(
+            "\nDo you want to make these changes?\nOnly '{}' will be accepted to continue.",
+            "yes".bold()
+        );
+        print!("\n  Enter a value: ");
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        if input.trim() != "yes" {
+            bail!("Cancelled replacing providers.");
+        }
+    }
+    let locks = match acquire_run_locks(backend, &ws.id, &addresses, cli.lock_timeout).await {
+        Ok(locks) => locks,
+        Err(e) => return Err(record_refusal(backend, &ws.id, OPERATION, None, e).await),
+    };
+    let replaced = async {
+        let n = addresses.len() as i32;
+        let run = begin_run(backend, &ws.id, OPERATION, n, &run_provenance(None)).await?;
+        if executor::test_fault("unlock-before-commit", OPERATION) {
+            for a in &addresses {
+                backend.force_unlock(a, &ws.id).await?;
+            }
+        }
+        // Fenced: a row another run added meanwhile is not covered by these locks, so nothing
+        // is written, as nothing is when a lock was lost.
+        let holder = state::lock::process_holder();
+        let result = backend
+            .replace_provider(&ws.id, &from_fqn, &to_fqn, Some(&run.id), Some(holder))
+            .await;
+        let finished = match &result {
+            Ok(changed) => {
+                let n = changed.len() as i32;
+                finish_run(backend, &run, "succeeded", n, 0, None, None).await
+            }
+            Err(_) => {
+                let code = Some("state_write_failed");
+                finish_run(backend, &run, "failed", 0, n, code, None).await
+            }
+        };
+        let changed = result?;
+        finished?;
+        anyhow::Ok(changed)
+    }
+    .await;
+    release_run_locks(backend, &locks).await;
+    let changed = replaced?;
+    output::formatter::print_success(&format!(
+        "Successfully replaced provider for {} resources.",
+        changed.len()
+    ));
+    println!(
+        "  The configuration's required_providers must name {to_fqn} for these resources (oxid \
+         changes neither it nor .terraform.lock.hcl): run `oxid init` after changing it."
+    );
     Ok(())
 }
 
@@ -4831,7 +5497,30 @@ async fn state_moves(
     Ok(moves)
 }
 
+/// `oxid import tfstate -`: the state on standard input, whole.
+fn read_stdin_tfstate() -> Result<String> {
+    use std::io::{IsTerminal, Read};
+    let how = "pipe it in, e.g. `tofu state pull | oxid import tfstate -`";
+    if std::io::stdin().is_terminal() {
+        bail!("`oxid import tfstate -` reads the state from standard input: {how}");
+    }
+    let mut json = String::new();
+    std::io::stdin()
+        .read_to_string(&mut json)
+        .context("Failed to read the state from standard input")?;
+    if json.trim().is_empty() {
+        bail!("No state was given on standard input: {how}");
+    }
+    Ok(json)
+}
+
 async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
+    refuse_enforced(root_settings(cli)?.as_ref(), "state", "oxid import")?;
+    // Read before anything else: a pipe's writer may be waiting.
+    let stdin_state = match command {
+        ImportCommands::Tfstate { path: Some(p) } if p == "-" => Some(read_stdin_tfstate()?),
+        _ => None,
+    };
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -4839,14 +5528,17 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
 
     match command {
         ImportCommands::Tfstate { path } => {
-            let state_json = match path {
-                Some(file_path) => {
+            let state_json = match (path, stdin_state) {
+                (_, Some(json)) => {
+                    state::remote::prepare_tfstate(json, Some(Path::new(&cli.config)))?
+                }
+                (Some(file_path), None) => {
                     let json = std::fs::read_to_string(file_path)
                         .context(format!("Failed to read tfstate file: {}", file_path))?;
                     state::remote::prepare_tfstate(json, Some(Path::new(&cli.config)))?
                 }
                 // Prepared by `existing_tfstate`.
-                None => {
+                (None, None) => {
                     let config_path = Path::new(&cli.config);
                     existing_tfstate(config_path, configured_backend(config_path)?.as_ref())
                         .await?
@@ -5505,8 +6197,11 @@ async fn cmd_watch() -> Result<()> {
                 }
             }
             _ => {
-                // Unknown event type - log at debug level
+                // Unknown event type, at debug. Its message is Terraform's own text and may hold
+                // values, so it goes through the target that relays a terraform child's output:
+                // shown with TF_LOG_PROVIDER or --verbose, not with TF_LOG alone.
                 tracing::debug!(
+                    target: "oxid::executor::terraform",
                     event = "tf.unknown",
                     source = %detected_source,
                     event_type = %event_type,
@@ -5610,12 +6305,16 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
     );
     println!();
 
-    // Parse all entries' attributes upfront for diffing
+    // Parse all entries' attributes upfront for diffing. A `replace-provider` row holds the
+    // provider before and after, not the object: shown as such, and not diffed.
+    let replaced =
+        |e: &state::models::ResourceHistory| e.action == state::models::action::REPLACE_PROVIDER;
     let parsed_entries: Vec<Option<serde_json::Value>> = entries
         .iter()
         .map(|e| {
             e.attributes_json
                 .as_ref()
+                .filter(|_| !replaced(e))
                 .and_then(|s| serde_json::from_str(s).ok())
         })
         .collect();
@@ -5627,6 +6326,8 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
             "delete" => "-  delete".red(),
             "replace-destroy" => "-/+ replace".magenta(),
             "replace-create" => "+  replace".magenta(),
+            "taint" => "!  taint".yellow(),
+            "untaint" => "!  untaint".yellow(),
             other => other.normal(),
         };
 
@@ -5662,6 +6363,13 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
 
         if !resource_id.is_empty() {
             println!("    id: {}", resource_id.dimmed());
+        }
+        if replaced(entry) {
+            let change: serde_json::Value = (entry.attributes_json.as_deref())
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let side = |k: &str| change[k].as_str().unwrap_or("?").to_string();
+            println!("    provider: {} → {}", side("from"), side("to").dimmed());
         }
 
         if let Some(ref attrs) = parsed_entries[i] {
@@ -5699,7 +6407,10 @@ async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Resu
             }
 
             // Diff against previous entry (next in array since sorted DESC)
-            if let Some(Some(ref prev_attrs)) = parsed_entries.get(i + 1) {
+            let previous = (entries.iter().zip(&parsed_entries).skip(i + 1))
+                .find(|(e, _)| !replaced(e))
+                .and_then(|(_, p)| p.as_ref());
+            if let Some(prev_attrs) = previous {
                 let mut changes: Vec<String> = Vec::new();
 
                 // Diff tags specifically
@@ -6607,8 +7318,9 @@ fn format_drift_value(v: &serde_json::Value) -> String {
         serde_json::Value::String(s) => {
             if s.is_empty() {
                 "(empty)".to_string()
-            } else if s.len() > 80 {
-                format!("\"{}...\"", &s[..77])
+            } else if let Some((cut, _)) = s.char_indices().nth(77).filter(|_| s.len() > 80) {
+                // On a character boundary: a byte index can split a multibyte character.
+                format!("\"{}...\"", &s[..cut])
             } else {
                 format!("\"{}\"", s)
             }
