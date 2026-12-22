@@ -313,7 +313,10 @@ create and delete, so it refuses earlier with the same information.
 - `engine.rs` checks once, after every change is planned and before the plan is returned or
   saved (`refuse_unsupported(&plan, &graph, &workspace)`): a create or replace of an instance
   whose node holds a create-time entry fails the plan, and so does every `Delete` or `Replace`
-  (orphans included) whose `destroy_provisioners` holds a type other than `local-exec`.
+  (orphans included) whose `destroy_provisioners` holds a type other than `local-exec`, except
+  a tainted instance's replacement (`replace_because_tainted`) and a `create_before_destroy`
+  replacement's old object, which
+  run no destroy-time provisioners (4.2).
 - **Ephemeral resources are refused at expansion,** in the graph builder of a plan (B), not after
   the whole plan: an expansion to at least one instance, or a `count`, `for_each` or `enabled`
   unknown at plan, fails there. Otherwise a reference to it (from a resource, or from provider
@@ -454,7 +457,9 @@ safety, tests, effort and track (section 11). Docs are cited at
   failure with `on_failure = fail` taints the instance and fails the apply; with `continue` it is
   a warning. Destroy-time provisioners run before the object is deleted, only while the resource
   block is in the configuration (so they run for `a[1]` when `count` drops from 2 to 1), and a
-  failure stops the delete. `self` is the instance's own
+  failure stops the delete. They do not run for a tainted object, nor for a deposed one (the old
+  object of a `create_before_destroy` replacement): checked against tofu 1.11.5 by track C1,
+  which overrules this design's first draft. `self` is the instance's own
   object. `quiet = true` prints "local-exec: Executing: Suppressed by quiet=true" instead of the
   command (output is still shown); output is replaced by "(output suppressed due to sensitive
   value in config)" when the configuration holds a sensitive value. With an ephemeral value the
@@ -526,7 +531,12 @@ safety, tests, effort and track (section 11). Docs are cited at
     `ResourceEngine::destroy`, so `oxid destroy` runs them). The lookup is by base address, so an
     orphan whose block remains (`a[1]` after `count` drops, a dropped `for_each` key, `enabled =
     false`) runs its block's provisioners, an orphan deleted through a `removed` block runs that
-    block's, and one whose block is gone with no `removed` block runs none. A failure with `fail`
+    block's, and one whose block is gone with no `removed` block runs none. As in OpenTofu, a
+    tainted object runs none (`run_destroy_provisioners` skips a tainted stored object) and
+    neither does a deposed one, a `create_before_destroy` replacement's old object destroyed by
+    `deposed_executor`. `refuse_unsupported` leaves out a `replace_because_tainted`
+    replacement and a create_before_destroy's old object; a tainted orphan, and the destroy
+    command's check, are still refused (the safe side). A failure with `fail`
     keeps the row and fails that instance (its dependents are skipped, as for any failed delete).
   - **What the delete paths are given** (none takes an evaluation context today, section 2). The
     interface commit adds `DestroyProvisioners { provisioners: Vec<ProvisionerConfig>, key:
@@ -561,7 +571,8 @@ safety, tests, effort and track (section 11). Docs are cited at
   sensitive variable; `on_failure = fail` taints and the next plan replaces (`-/+`, "tainted");
   `continue` warns; postconditions see the provisioners' effects (evaluated after them);
   destroy-time on `oxid destroy`, on an orphan's delete in apply, and on a replace's destroy half
-  (in place, create_before_destroy and destroy-first); on `a[1]` when `count` drops from 2 to 1,
+  (in place and destroy-first; none for a create_before_destroy's old object or a tainted
+  object, as tofu); on `a[1]` when `count` drops from 2 to 1,
   on a dropped `for_each` key and on `enabled = false` (each runs, compared with `tofu apply`);
   skipped when the block is removed; in a `removed` block; a
   destroy-time reference other than `self`, `count.index`, `each.key` refused at validate; a
@@ -757,8 +768,16 @@ safety, tests, effort and track (section 11). Docs are cited at
   `var.b`; oxid does not evaluate backend settings. Import the state yourself: `tofu state pull |
   oxid import tfstate -`". A configuration whose backend is never read is unaffected (section 3).
   Evaluating backend settings is later, with early evaluation (section 13).
-- **Tests.** `local` with `path = var.p` and `s3` with `bucket = local.b` at `init` (refused, no
-  workspace created), and a plan of the same configuration with state already imported (runs).
+  **As built** (E1): `init` with a `local` backend whose `path` is non-literal does not refuse.
+  It prints that message as a warning, says nothing was imported, and succeeds; the database and
+  the `default` workspace exist afterwards. `plan` and `apply` then refuse the empty workspace as
+  never imported (`check_state_imported`, which cannot tell whether that file holds state) until
+  the state is imported or `--allow-empty-state` is given. `sync` and `import tfstate` without a
+  path still refuse, and an `s3` backend with a non-literal setting it reads is refused by
+  `fetch_remote_state` at `init` too.
+- **Tests.** `local` with `path = var.p` at `init` (a warning, nothing imported, then `plan`
+  refused until `--allow-empty-state`), `s3` with `bucket = local.b` at `init` (refused), and a
+  plan of the same configuration with state already imported (runs).
   0.5 day: A (parse), K (`fetch_remote_state` in `remote.rs`), E1 (the local-path readers
   `existing_tfstate` and `check_state_imported` in `main.rs`).
 
@@ -932,8 +951,8 @@ input. 0.5 day: E1.
 | `-deprecation=module:all\|local\|none` | honoured (4.6) |
 | `validate -no-tests` | accepted, no effect (oxid has no `test`) |
 | `-show-sensitive` | accepted, no effect: oxid never prints secrets on request (section 17) |
-| `-state`, `-state-out`, `-backup` | still refused, as today ("flag provided but not defined"); only the message changes: "oxid keeps state in its database (`-w`, `OXID_DATABASE_URL`); `-state` is not supported", code `usage`. Ignoring them would write state somewhere the user did not ask for |
-| `init -lockfile=readonly` | honoured: init fails if it would add, change or remove any entry of `.terraform.lock.hcl`, with OpenTofu's message, and verifies against the file as it is |
+| `-state`, `-state-out`, `-backup` | still refused, as today ("flag provided but not defined"); only the message changes: "oxid keeps state in its database (`-w`, `OXID_DATABASE_URL`); `-state` is not supported" (as built, naming the flag given), code `usage`. Ignoring them would write state somewhere the user did not ask for |
+| `init -lockfile=readonly` | honoured: init fails, with OpenTofu's "Provider dependency changes detected", if it would add or remove a provider or change a locked version, and verifies against the file as it is. A change that only adds hashes to a locked version (another platform's) is not refused: it is not saved, with OpenTofu's warning "Provider lock file not updated" (as tofu does; the first draft said refuse). `-upgrade` with it is refused |
 
 The global accept-list lives with the other no-op flags in `Cli` (`main.rs:104-114`).
 `-lockfile=readonly` is a mode of `LockFile` (`src/provider/lockfile.rs`) that the installer
@@ -954,8 +973,12 @@ checks before writing. Tests: each flag on the commands tofu accepts it on, thro
   (`registry.rs`). The provider and config layers already import each other (section 2); the new
   module keeps this feature from adding a third crossing and is a step toward one-way dependencies
   (constitution VIII), not a fix of the existing ones. It is declared in both `src/lib.rs` and
-  `src/main.rs`. The token is sent only to the registry host's API, never to a download URL on
-  another host. Signatures are checked against the keys the registry returns, as for any
+  `src/main.rs`. The token is sent only to a request on the registry's own host and port, over
+  https: its discovery document, and its `providers.v1` API when that API is on the same host
+  and port (`RegistryClient::api_get`). An absolute `providers.v1` on another host, and every
+  download (archive, `SHA256SUMS`, signature), get none; https is never redirected to http. A
+  network mirror's documents carry the mirror host's own token (5.8). Decided by the main
+  session at review. Signatures are checked against the keys the registry returns, as for any
   non-HashiCorp namespace today.
 - **Tests.** A local https test server (as `tests/module_install_test.rs` uses) serving discovery
   with absolute and relative `providers.v1`, a token required, a download on another host (no
@@ -1093,7 +1116,22 @@ warns), and a canary in provider stderr that does not appear on stderr under `TF
     with no plan file, which prints OpenTofu's `show -json` state format (`format_version`,
     `values.root_module`; C-07), built from the code that writes `prior_state` for plan JSON. Each
     payload is a typed struct in a new `src/cli_json.rs` (one place, so 0004's envelope can later
-    wrap the same values as its `result`). `drift --json` mirrors `resource_drift`. `sync`, `state
+    wrap the same values as its `result`). Each document is `{"format_version": "1", ...the
+    payload}`; `state list --json` is `{"resources": [{address, resource_type, status,
+    module_path}]}`, an object, not a bare array (0004 section 3.5 is updated to match).
+    `drift --json` is `{has_drift, resource_drift, refresh_failed}`: each `resource_drift` entry
+    has `address`, `mode`, `type`, `name`, `index`, `provider_name` (null for an instance only in
+    the configuration), `change: {actions}` without `before` and `after`, `reason`
+    (`changed_outside`, `deleted_outside`, `not_in_configuration`, `not_in_state`) and
+    `attributes: [{path, before, after}]`, the values as masked strings exactly as the text
+    output shows them; `refresh_failed` lists the instances whose refresh failed, so were not
+    compared. Its exit code stays 2 on drift, with the payload, not an error document.
+  - **Sensitivity (main session decision).** The OpenTofu-compatible formats keep OpenTofu's
+    behaviour: `show -json` (with or without a plan file), `plan --json` and plan JSON hold
+    sensitive values in plain text and mark them in `sensitive_values`, `before_sensitive` and
+    `after_sensitive`, as `tofu show -json` does. oxid's own `--json` payloads of this section
+    always mask sensitive values, and the error document's message is masked with the run's
+    secrets. `sync`, `state
     recover`, `state pending`, `blast-radius`, `graph` and `watch` get no `--json` in 0.10 (0.11
     with the envelope); `query --format json` and `state export` already print JSON.
   - **Codes.** There is no new error type: `state::error::Refused { code, message }`
@@ -1239,7 +1277,7 @@ raises it today (0.9's parse-time refusals are plain errors); 0.10 raises it as 
    one) must be reviewed before apply, that in 0.10 `local-exec` runs for agents too, so agent
    setups need their own review step, and that a provisioner inherits oxid's environment,
    database variables included. Agent-mode guardrails come in 0.11 (section 17).
-4. Registry tokens go only to the registry host they belong to (5.7).
+4. Registry tokens go only to the registry host and port they belong to, over https (5.7).
 5. Network mirror archives are checked against the lock file and the mirror's hashes; https only
    (5.8).
 6. Nothing is written into a shared plugin cache's package directories (5.8).
@@ -1384,6 +1422,8 @@ track owns, so that the tracks own disjoint files:
   `-target-file` on `plan`, `apply` and the destroy command, and the no-op flags of 5.6, parsed
   into `PlanOptions` (and `cmd_destroy`'s arguments) and hidden from `--help` until their track
   merges. The engine ignores the new fields, so C2's CLI tests can drive them before E1 merges.
+  (Shipped: all of them are visible in `--help` and built since 27d5dbd; see the end of this
+  section.)
 - **Seams with today's behaviour:** `refuse_unsupported` and `refuse_unsupported_destroy`
   (`engine.rs`, return `Ok`) called from `plan` and `cmd_destroy`; `assert_no_ephemeral_bytes`
   and `StateWriter::commit_keep_open` (`journal.rs`), the first called from `main.rs` by the
@@ -1399,12 +1439,18 @@ track owns, so that the tracks own disjoint files:
   declared in both `src/lib.rs` and `src/main.rs`.
 
 Behaviour identical to main except hidden flags that do nothing yet. Gates: fmt, clippy, the full
-suite. As built: rather than being ignored, `-replace`, `-refresh-only` and `-exclude` are
+suite. As built: rather than being ignored, `-replace`, `-refresh-only` and `-exclude` were
 refused right after argument parsing, before telemetry or state, in the words used when they
-were unknown flags (`main` calls `PlanOptions::refuse_unbuilt` in `engine.rs`, which `plan`
-also calls and C2 relaxes mode by mode; `main.rs` refuses
-them separately for a saved plan and for `cmd_destroy`, which E1 relaxes), and `-target-file`
-and `-exclude-file` by `read_address_files` in `main.rs` (E1), so no flag is silently ignored.
+were unknown flags (`main` called `PlanOptions::refuse_unbuilt` in `engine.rs`, which `plan`
+also called and C2 relaxed mode by mode; `main.rs` refused
+them separately for a saved plan and for `cmd_destroy`, which E1 relaxed), and `-target-file`
+and `-exclude-file` were read by `read_address_files` in `main.rs` (E1), so no flag was silently
+ignored. **The modes shipped:** 27d5dbd removed `refuse_unbuilt` and the hidden flags.
+`-replace`, `-refresh-only`, `-exclude`, `-exclude-file` and `-target-file` are visible on
+`plan`, `apply` and the destroy command (with the combinations OpenTofu refuses still refused by
+`check_plan_modes`), the destroy command's `-exclude` selects through `destroy_excluding`, and
+`oxid refresh` is a visible command. With a saved plan, `-target`, `-target-file`, `-exclude`,
+`-replace` and `-refresh-only` are refused, as the plan keeps its own.
 
 ### 11.1 Tracks
 
@@ -1417,7 +1463,7 @@ and `-exclude-file` by `read_address_files` in `main.rs` (E1), so no flag is sil
 | D Output | `src/output/formatter.rs`, `src/output/json_ui.rs`, `tests/modules_plan_json_test.rs`, new `tests/plan_output_test.rs` | Fills the interface's `json_ui` stubs: import (`# x will be imported`, `importing`), replace-by-request, refresh-only drift and check text and JSON (the check read's two comment lines); provision UI messages and the suppressed and `quiet` lines; `provisioners` in configuration JSON; L-20. The `Plan:` summary line is C2's (`engine.rs:258`) | interface (fixtures from hand-built `PlanSummary`s), merges after C1 | 5 d |
 | E1 CLI | `src/main.rs`, `tests/cli_regressions_test.rs`, `tests/saved_plan_test.rs`, `tests/tofu_cli_compat_test.rs` | Flags of 5.1 to 5.6 made visible and checked (`-target` with `-exclude`, file forms), `cmd_destroy`'s `-exclude` and refusal recording, `refresh`, `taint`, `untaint`, `state replace-provider`, `state migrate`, `import tfstate -`, saved-plan fields, `variable_values` without ephemeral variables and their saved-plan apply, the `enforced` checks, L-11 refusals in `existing_tfstate` and `check_state_imported`, root deprecation warnings | interface; merges after C2 and F | 7 d |
 | E2 JSON and codes | `src/cli_json.rs`, `src/agent/codes.rs`, new `tests/json_output_test.rs`; `src/main.rs` after E1 has merged | Section 5.12. Payload structs and the code table from the interface on; the `main.rs` wiring (2 of the 5 days) only after E1 merges | interface; wiring after E1 | 5 d |
-| F State | `src/state/backend.rs`, `sqlite.rs`, `postgres.rs`, `models.rs`, `migration.rs`, `tests/state_backend_test.rs` | `replace_provider` (fenced, long-form conversion), history and run words, `OXID_PG_POOL_MAX`, the migrate entry point | interface | 2.5 d |
+| F State | `src/state/backend.rs`, `sqlite.rs`, `postgres.rs`, `models.rs`, `migration.rs`, `tests/state_backend_test.rs`, `tests/pg_pool_env_test.rs` | `replace_provider` (fenced, long-form conversion), history and run words, `OXID_PG_POOL_MAX`, the migrate entry point | interface | 2.5 d |
 | G Providers | `src/provider/registry.rs`, `manager.rs`, `install.rs`, `cache.rs`, `lockfile.rs`, `src/config/module_install.rs`, `src/svchost.rs`, new `tests/provider_install_test.rs`, `tests/module_install_test.rs` | 5.7, 5.8 (including the schema cache moved out of `manager.rs`), the readonly lock file | interface | 5 d |
 | H Telemetry | `src/telemetry.rs`, `tests/telemetry_test.rs` | 5.10 | interface | 1.5 d |
 | K Encryption and remote state | new `src/state/tofu_encryption.rs`, `src/state/remote.rs`, `Cargo.toml`, `Cargo.lock`, new `tests/tofu_encryption_test.rs`, `tests/remote_state_test.rs`, `tests/fixtures/encryption/**` | 5.9 decryption behind `prepare_tfstate`, the passphrase, `TF_ENCRYPTION`, L-11 refusal in `fetch_remote_state` | interface | 4 d |

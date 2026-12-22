@@ -336,7 +336,7 @@ policy (7.1).
 | `query` | Rows as JSON: `--format` defaults to `json` |
 | `query --schema` | `{table: [column, ...]}` for the tables `oxid query` can read (4.2) |
 | `validate` | `valid`, `warnings` |
-| `state list` | `[{address, resource_type, status, module_path}]` |
+| `state list` | `{resources: [{address, resource_type, status, module_path}]}`: an object, not a bare array, so fields can be added (as built in 0.10, design 0007 section 5.12; `module_path` is `""` for the root module) |
 | `history` | As `history --json` |
 | `agent context`, `agent init` | Section 3.7 |
 
