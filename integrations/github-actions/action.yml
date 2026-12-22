@@ -36,9 +36,10 @@ inputs:
   agent-id:
     description: >-
       Recorded as OXID_AGENT_ID on every run and lock (runs.agent_id, oxid 0.8
-      and later). Attribution only, not authentication.
+      and later) when the job is an AI agent. Leave empty for plain CI, which
+      oxid records as CI. Attribution only, not authentication.
     required: false
-    default: "github-actions"
+    default: ""
   reason:
     description: >-
       Why this run is made, recorded as OXID_REASON in runs.reason. Needs oxid
@@ -134,7 +135,9 @@ runs:
         # One line each: a newline in an input must not add other variables.
         agent_id="${AGENT_ID//[$'\r\n']/ }"
         reason="${REASON//[$'\r\n']/ }"
-        echo "OXID_AGENT_ID=${agent_id}" >> "$GITHUB_ENV"
+        if [ -n "$agent_id" ]; then
+          echo "OXID_AGENT_ID=${agent_id}" >> "$GITHUB_ENV"
+        fi
         if [ -n "$reason" ]; then
           echo "OXID_REASON=${reason}" >> "$GITHUB_ENV"
         fi
@@ -153,8 +156,9 @@ runs:
           echo "::warning::OXID_DATABASE_URL is not set: planning against a new, empty SQLite state on this runner"
         fi
         oxid init -input=false -no-color || exit 1
-        oxid plan -input=false -no-color -detailed-exitcode -out="$PLAN_FILE"
-        code=$?
+        # GitHub runs bash with -e: exit 2 (changes) must not end the step.
+        code=0
+        oxid plan -input=false -no-color -detailed-exitcode -out="$PLAN_FILE" || code=$?
         if [ "$code" != 0 ] && [ "$code" != 2 ]; then
           echo "::error::oxid plan failed (exit $code)"
           exit "$code"
