@@ -608,9 +608,10 @@ impl PostgresBackend {
                 resources_planned, error_code, error_message, holder, agent_id,
                 invocation_id, initiator_kind, actor, actor_source, os_user, hostname, agent,
                 agent_session, ci_system, ci_run_url, vcs_commit, reason, plan_sha256, trace_id,
-                oxid_version, provenance_json, cloud_identities)
+                oxid_version, provenance_json, cloud_identities, config_commit, config_dirty,
+                config_tree, config_worktree, config_hash, allow_stale)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
+                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
         )
         .bind(&id)
         .bind(workspace_id)
@@ -640,6 +641,12 @@ impl PostgresBackend {
         .bind(text(p.oxid_version.as_ref()))
         .bind(p.details.as_ref().map(provenance_json))
         .bind(p.cloud_identities.as_ref().map(provenance_json))
+        .bind(text(p.revision.commit.as_ref()))
+        .bind(p.revision.dirty)
+        .bind(text(p.revision.tree.as_ref()))
+        .bind(text(p.revision.worktree.as_ref()))
+        .bind(text(p.revision.config_hash.as_ref()))
+        .bind(p.allow_stale)
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -1117,6 +1124,11 @@ impl StateBackend for PostgresBackend {
                     .await
                     .context("Postgres migration 10 failed")?;
             }
+            if *version == 11 {
+                refresh_views(&mut tx, &self.schema, &["resources", "runs", "workspaces"])
+                    .await
+                    .context("Postgres migration 11 failed")?;
+            }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
                 .bind(version)
                 .bind(Self::now_dt())
@@ -1148,7 +1160,8 @@ impl StateBackend for PostgresBackend {
 
     async fn get_workspace(&self, name: &str) -> Result<Option<Workspace>> {
         let row = sqlx::query(
-            "SELECT id, name, created_at, updated_at, COALESCE(lineage, '') AS lineage, serial
+            "SELECT id, name, created_at, updated_at, COALESCE(lineage, '') AS lineage, serial,
+                 pin_commit, pin_tree, pin_advance
              FROM workspaces WHERE name = $1",
         )
         .bind(name)
@@ -1160,7 +1173,8 @@ impl StateBackend for PostgresBackend {
 
     async fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let rows = sqlx::query(
-            "SELECT id, name, created_at, updated_at, COALESCE(lineage, '') AS lineage, serial
+            "SELECT id, name, created_at, updated_at, COALESCE(lineage, '') AS lineage, serial,
+                 pin_commit, pin_tree, pin_advance
              FROM workspaces ORDER BY name",
         )
         .fetch_all(&self.pool)
@@ -1177,6 +1191,65 @@ impl StateBackend for PostgresBackend {
         Ok(())
     }
 
+    async fn set_workspace_pin(
+        &self,
+        workspace_id: &str,
+        pin: Option<&Pin>,
+        only_if: Option<&str>,
+    ) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE workspaces SET pin_commit = $1, pin_tree = $2, pin_advance = $3, updated_at = $4
+             WHERE id = $5 AND ($6::text IS NULL OR (pin_commit = $6 AND pin_advance))",
+        )
+        .bind(pin.map(|p| &p.commit))
+        .bind(pin.and_then(|p| p.tree.as_ref()))
+        .bind(pin.is_some_and(|p| p.advance))
+        .bind(Self::now_dt())
+        .bind(workspace_id)
+        .bind(only_if)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn deleted_by(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+    ) -> Result<HashMap<String, Revision>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (h.address) h.address, h.action, r.config_commit, r.config_dirty,
+                    r.config_tree, r.config_worktree, r.config_hash, r.id AS run_id
+             FROM resource_history h LEFT JOIN runs r ON r.id = h.run_id AND r.operation = 'apply'
+             WHERE h.workspace_id = $1 AND h.address = ANY($2)
+             ORDER BY h.address, h.captured_at DESC",
+        )
+        .bind(workspace_id)
+        .bind(addresses)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let action: String = row.try_get("action")?;
+            let commit: Option<String> = row.try_get("config_commit")?;
+            if action != "delete" || commit.is_none() {
+                continue;
+            }
+            out.insert(
+                row.try_get("address")?,
+                Revision {
+                    commit,
+                    dirty: row.try_get("config_dirty")?,
+                    tree: row.try_get("config_tree")?,
+                    worktree: row.try_get("config_worktree")?,
+                    config_hash: row.try_get("config_hash")?,
+                    run_id: row.try_get("run_id")?,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
     async fn get_resource(
@@ -1187,7 +1260,8 @@ impl StateBackend for PostgresBackend {
         let row = sqlx::query(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                 config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
              FROM resources WHERE workspace_id = $1 AND address = $2",
         )
         .bind(workspace_id)
@@ -1208,8 +1282,10 @@ impl StateBackend for PostgresBackend {
             "WITH up AS (
                 INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                    config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17,
+                    $18, $19, $20, $21, $22, $23)
                 ON CONFLICT(workspace_id, address) DO UPDATE SET
                     status = EXCLUDED.status,
                     attributes_json = EXCLUDED.attributes_json,
@@ -1218,7 +1294,10 @@ impl StateBackend for PostgresBackend {
                     updated_at = EXCLUDED.updated_at,
                     version = resources.version + 1,
                     private = EXCLUDED.private,
-                    skip_destroy = EXCLUDED.skip_destroy
+                    skip_destroy = EXCLUDED.skip_destroy,
+                    config_commit = EXCLUDED.config_commit, config_dirty = EXCLUDED.config_dirty,
+                    config_tree = EXCLUDED.config_tree, config_worktree = EXCLUDED.config_worktree,
+                    config_hash = EXCLUDED.config_hash, config_run_id = EXCLUDED.config_run_id
                 RETURNING workspace_id)
              UPDATE workspaces SET serial = serial + 1 WHERE id IN (SELECT workspace_id FROM up)",
         )
@@ -1239,6 +1318,12 @@ impl StateBackend for PostgresBackend {
         .bind(updated_at)
         .bind(private_param(&resource.private))
         .bind(resource.skip_destroy)
+        .bind(&resource.revision.commit)
+        .bind(resource.revision.dirty)
+        .bind(&resource.revision.tree)
+        .bind(&resource.revision.worktree)
+        .bind(&resource.revision.config_hash)
+        .bind(&resource.revision.run_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1265,7 +1350,8 @@ impl StateBackend for PostgresBackend {
         let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                 config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
              FROM resources WHERE workspace_id = $1",
         );
         let mut param_values: Vec<String> = vec![workspace_id.to_string()];
@@ -1603,6 +1689,23 @@ impl StateBackend for PostgresBackend {
                 }
                 .into());
             };
+            if let Some(r) = &m.revision {
+                sqlx::query(
+                    "UPDATE resources SET config_commit = $1, config_dirty = $2, config_tree = $3,
+                        config_worktree = $4, config_hash = $5, config_run_id = $6
+                     WHERE workspace_id = $7 AND address = $8",
+                )
+                .bind(&r.commit)
+                .bind(r.dirty)
+                .bind(&r.tree)
+                .bind(&r.worktree)
+                .bind(&r.config_hash)
+                .bind(&r.run_id)
+                .bind(workspace_id)
+                .bind(&m.to)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 "UPDATE resource_history SET address = $1 WHERE workspace_id = $2 AND address = $3",
             )
@@ -2061,11 +2164,11 @@ impl StateBackend for PostgresBackend {
         run_id: Option<&str>,
     ) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now_dt();
         let attrs = attributes_json.map(parse_json);
+        // The server's clock, as `insert_history`.
         sqlx::query(
             "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 1)",
+             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), 1)",
         )
         .bind(&id)
         .bind(workspace_id)
@@ -2073,7 +2176,6 @@ impl StateBackend for PostgresBackend {
         .bind(action)
         .bind(attrs)
         .bind(run_id)
-        .bind(now)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2440,7 +2542,9 @@ impl StateBackend for PostgresBackend {
                     private = EXCLUDED.private,
                     skip_destroy = EXCLUDED.skip_destroy,
                     updated_at = EXCLUDED.updated_at,
-                    version = resources.version + 1",
+                    version = resources.version + 1,
+                    config_commit = NULL, config_dirty = NULL, config_tree = NULL,
+                    config_worktree = NULL, config_hash = NULL, config_run_id = NULL",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(workspace_id)
@@ -2644,6 +2748,14 @@ fn resource_from_row(row: &sqlx::postgres::PgRow) -> ResourceState {
             .flatten()
             .unwrap_or_default(),
         skip_destroy: row.try_get("skip_destroy").unwrap_or_default(),
+        revision: Revision {
+            commit: row.try_get("config_commit").unwrap_or_default(),
+            dirty: row.try_get("config_dirty").unwrap_or_default(),
+            tree: row.try_get("config_tree").unwrap_or_default(),
+            worktree: row.try_get("config_worktree").unwrap_or_default(),
+            config_hash: row.try_get("config_hash").unwrap_or_default(),
+            run_id: row.try_get("config_run_id").unwrap_or_default(),
+        },
     }
 }
 
@@ -2660,6 +2772,15 @@ fn workspace_from_row(r: &sqlx::postgres::PgRow) -> Workspace {
         updated_at: read_ts(r, "updated_at"),
         lineage: r.get("lineage"),
         serial: r.get("serial"),
+        pin: r
+            .try_get::<Option<String>, _>("pin_commit")
+            .ok()
+            .flatten()
+            .map(|commit| Pin {
+                commit,
+                tree: r.try_get("pin_tree").unwrap_or_default(),
+                advance: r.try_get("pin_advance").unwrap_or_default(),
+            }),
     }
 }
 
@@ -2704,8 +2825,10 @@ async fn upsert_checked(
                 "WITH up AS (
                     INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                         resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17)
+                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                        config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17,
+                        $18, $19, $20, $21, $22, $23)
                     ON CONFLICT(workspace_id, address) DO NOTHING
                     RETURNING workspace_id, version),
                  s AS (UPDATE workspaces SET serial = serial + 1
@@ -2729,6 +2852,12 @@ async fn upsert_checked(
             .bind(updated_at)
             .bind(private_param(&r.private))
             .bind(r.skip_destroy)
+            .bind(&r.revision.commit)
+            .bind(r.revision.dirty)
+            .bind(&r.revision.tree)
+            .bind(&r.revision.worktree)
+            .bind(&r.revision.config_hash)
+            .bind(&r.revision.run_id)
             .fetch_optional(&mut *conn)
             .await?
         }
@@ -2737,7 +2866,9 @@ async fn upsert_checked(
                 "WITH up AS (
                     UPDATE resources SET status = $1, attributes_json = $2, sensitive_attrs = $3,
                         schema_version = $4, updated_at = $5, version = version + 1, private = $9,
-                        skip_destroy = $10
+                        skip_destroy = $10, config_commit = $11, config_dirty = $12,
+                        config_tree = $13, config_worktree = $14, config_hash = $15,
+                        config_run_id = $16
                     WHERE workspace_id = $6 AND address = $7 AND version = $8
                     RETURNING workspace_id, version),
                  s AS (UPDATE workspaces SET serial = serial + 1
@@ -2754,6 +2885,12 @@ async fn upsert_checked(
             .bind(v)
             .bind(private_param(&r.private))
             .bind(r.skip_destroy)
+            .bind(&r.revision.commit)
+            .bind(r.revision.dirty)
+            .bind(&r.revision.tree)
+            .bind(&r.revision.worktree)
+            .bind(&r.revision.config_hash)
+            .bind(&r.revision.run_id)
             .fetch_optional(&mut *conn)
             .await?
         }
@@ -2895,10 +3032,10 @@ async fn write_batch_by_set(
         }
     }
     if !changes.is_empty() {
-        let now = PostgresBackend::now_dt();
+        // The server's clock, as `insert_history`.
         sqlx::query(
             "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
-             SELECT *, $7, 1 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[])",
+             SELECT *, clock_timestamp(), 1 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[])",
         )
         .bind(
             changes
@@ -2916,7 +3053,6 @@ async fn write_batch_by_set(
                 .collect::<Vec<_>>(),
         )
         .bind(changes.iter().map(|c| c.run_id).collect::<Vec<_>>())
-        .bind(now)
         .execute(&mut *conn)
         .await?;
     }
@@ -3041,9 +3177,10 @@ async fn insert_history(
     attributes_json: Option<&str>,
     run_id: Option<&str>,
 ) -> Result<()> {
+    // The server's clock: `deleted_by` takes the newest row, whichever runner wrote it.
     sqlx::query(
         "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 1)",
+         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), 1)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(workspace_id)
@@ -3051,7 +3188,6 @@ async fn insert_history(
     .bind(action)
     .bind(attributes_json.map(parse_json))
     .bind(run_id)
-    .bind(PostgresBackend::now_dt())
     .execute(conn)
     .await?;
     Ok(())

@@ -157,7 +157,8 @@ impl StateBackend for SqliteBackend {
     async fn get_workspace(&self, name: &str) -> Result<Option<Workspace>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, created_at, updated_at, COALESCE(lineage, ''), serial
+            "SELECT id, name, created_at, updated_at, COALESCE(lineage, ''), serial,
+                 pin_commit, pin_tree, pin_advance
              FROM workspaces WHERE name = ?1",
         )?;
         let result = stmt
@@ -169,7 +170,8 @@ impl StateBackend for SqliteBackend {
     async fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, created_at, updated_at, COALESCE(lineage, ''), serial
+            "SELECT id, name, created_at, updated_at, COALESCE(lineage, ''), serial,
+                 pin_commit, pin_tree, pin_advance
              FROM workspaces ORDER BY name",
         )?;
         let rows = stmt
@@ -184,6 +186,56 @@ impl StateBackend for SqliteBackend {
         Ok(())
     }
 
+    async fn set_workspace_pin(
+        &self,
+        workspace_id: &str,
+        pin: Option<&Pin>,
+        only_if: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE workspaces SET pin_commit = ?1, pin_tree = ?2, pin_advance = ?3, updated_at = ?4
+             WHERE id = ?5 AND (?6 IS NULL OR (pin_commit = ?6 AND pin_advance))",
+            params![
+                pin.map(|p| &p.commit),
+                pin.and_then(|p| p.tree.as_ref()),
+                pin.is_some_and(|p| p.advance),
+                Self::now(),
+                workspace_id,
+                only_if
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    async fn deleted_by(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+    ) -> Result<HashMap<String, Revision>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(DELETED_BY_SQL)?;
+        let mut out = HashMap::new();
+        for address in addresses {
+            let found = stmt
+                .query_row(params![workspace_id, address], |r| {
+                    Ok(Revision {
+                        commit: r.get(0)?,
+                        dirty: r.get(1)?,
+                        tree: r.get(2)?,
+                        worktree: r.get(3)?,
+                        config_hash: r.get(4)?,
+                        run_id: r.get(5)?,
+                    })
+                })
+                .optional()?;
+            if let Some(revision) = found {
+                out.insert(address.clone(), revision);
+            }
+        }
+        Ok(out)
+    }
+
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
     async fn get_resource(
@@ -195,7 +247,8 @@ impl StateBackend for SqliteBackend {
         let mut stmt = conn.prepare(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                 config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
              FROM resources WHERE workspace_id = ?1 AND address = ?2",
         )?;
         let result = stmt
@@ -213,8 +266,10 @@ impl StateBackend for SqliteBackend {
         tx.execute(
             "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                 resource_mode, provider_source, index_key, address, status,
-                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16, ?17)
+                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(workspace_id, address) DO UPDATE SET
                 status = excluded.status,
                 attributes_json = excluded.attributes_json,
@@ -223,7 +278,10 @@ impl StateBackend for SqliteBackend {
                 updated_at = excluded.updated_at,
                 version = resources.version + 1,
                 private = excluded.private,
-                skip_destroy = excluded.skip_destroy",
+                skip_destroy = excluded.skip_destroy,
+                config_commit = excluded.config_commit, config_dirty = excluded.config_dirty,
+                config_tree = excluded.config_tree, config_worktree = excluded.config_worktree,
+                config_hash = excluded.config_hash, config_run_id = excluded.config_run_id",
             params![
                 resource.id,
                 resource.workspace_id,
@@ -242,6 +300,12 @@ impl StateBackend for SqliteBackend {
                 resource.updated_at,
                 private_param(&resource.private),
                 resource.skip_destroy,
+                resource.revision.commit,
+                resource.revision.dirty,
+                resource.revision.tree,
+                resource.revision.worktree,
+                resource.revision.config_hash,
+                resource.revision.run_id,
             ],
         )?;
         bump_serial(&tx, &resource.workspace_id)?;
@@ -272,7 +336,8 @@ impl StateBackend for SqliteBackend {
         let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                 config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
              FROM resources WHERE workspace_id = ?1",
         );
         let mut param_values: Vec<String> = vec![workspace_id.to_string()];
@@ -654,6 +719,23 @@ impl StateBackend for SqliteBackend {
                 }
                 .into());
             };
+            if let Some(r) = &m.revision {
+                tx.execute(
+                    "UPDATE resources SET config_commit = ?1, config_dirty = ?2, config_tree = ?3,
+                        config_worktree = ?4, config_hash = ?5, config_run_id = ?6
+                     WHERE workspace_id = ?7 AND address = ?8",
+                    params![
+                        r.commit,
+                        r.dirty,
+                        r.tree,
+                        r.worktree,
+                        r.config_hash,
+                        r.run_id,
+                        workspace_id,
+                        m.to
+                    ],
+                )?;
+            }
             tx.execute(
                 "UPDATE resource_history SET address = ?1 WHERE workspace_id = ?2 AND address = ?3",
                 params![m.to, workspace_id, m.from],
@@ -1337,7 +1419,9 @@ impl StateBackend for SqliteBackend {
                     private = excluded.private,
                     skip_destroy = excluded.skip_destroy,
                     updated_at = excluded.updated_at,
-                    version = resources.version + 1",
+                    version = resources.version + 1,
+                    config_commit = NULL, config_dirty = NULL, config_tree = NULL,
+                    config_worktree = NULL, config_hash = NULL, config_run_id = NULL",
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     workspace_id,
@@ -1520,6 +1604,15 @@ const QUERY_REDACTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// `deleted_by` for one address: the newest history row (by insertion), when it is a delete by
+/// an apply that recorded a commit (a refresh finding an object gone is not a decision).
+const DELETED_BY_SQL: &str = "
+SELECT r.config_commit, r.config_dirty, r.config_tree, r.config_worktree, r.config_hash, r.id
+FROM (SELECT action, run_id FROM resource_history WHERE workspace_id = ?1 AND address = ?2
+      ORDER BY rowid DESC LIMIT 1) h
+JOIN runs r ON r.id = h.run_id
+WHERE h.action = 'delete' AND r.config_commit IS NOT NULL AND r.operation = 'apply'";
+
 /// Whether `db` holds `table`.
 fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
     db.query_row(
@@ -1635,6 +1728,14 @@ fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
             .flatten()
             .unwrap_or_default(),
         skip_destroy: row.get(17).unwrap_or_default(),
+        revision: Revision {
+            commit: row.get(18).unwrap_or_default(),
+            dirty: row.get(19).unwrap_or_default(),
+            tree: row.get(20).unwrap_or_default(),
+            worktree: row.get(21).unwrap_or_default(),
+            config_hash: row.get(22).unwrap_or_default(),
+            run_id: row.get(23).unwrap_or_default(),
+        },
     }
 }
 
@@ -1651,6 +1752,11 @@ fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         updated_at: row.get(3)?,
         lineage: row.get(4)?,
         serial: row.get(5)?,
+        pin: row.get::<_, Option<String>>(6)?.map(|commit| Pin {
+            commit,
+            tree: row.get(7).unwrap_or_default(),
+            advance: row.get(8).unwrap_or_default(),
+        }),
     })
 }
 
@@ -1673,8 +1779,10 @@ fn upsert_checked(
             .query_row(
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16, ?17)
+                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+                    config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, COALESCE((SELECT serial FROM workspaces WHERE id = ?2), 0) + 1, ?16, ?17,
+                    ?18, ?19, ?20, ?21, ?22, ?23)
                  ON CONFLICT(workspace_id, address) DO NOTHING
                  RETURNING version",
                 params![
@@ -1695,6 +1803,12 @@ fn upsert_checked(
                     r.updated_at,
                     private_param(&r.private),
                     r.skip_destroy,
+                    r.revision.commit,
+                    r.revision.dirty,
+                    r.revision.tree,
+                    r.revision.worktree,
+                    r.revision.config_hash,
+                    r.revision.run_id,
                 ],
                 |row| row.get(0),
             )
@@ -1703,7 +1817,9 @@ fn upsert_checked(
             .query_row(
                 "UPDATE resources SET status = ?1, attributes_json = ?2, sensitive_attrs = ?3,
                     schema_version = ?4, updated_at = ?5, version = version + 1, private = ?9,
-                    skip_destroy = ?10
+                    skip_destroy = ?10, config_commit = ?11, config_dirty = ?12,
+                    config_tree = ?13, config_worktree = ?14, config_hash = ?15,
+                    config_run_id = ?16
                  WHERE workspace_id = ?6 AND address = ?7 AND version = ?8
                  RETURNING version",
                 params![
@@ -1717,6 +1833,12 @@ fn upsert_checked(
                     v,
                     private_param(&r.private),
                     r.skip_destroy,
+                    r.revision.commit,
+                    r.revision.dirty,
+                    r.revision.tree,
+                    r.revision.worktree,
+                    r.revision.config_hash,
+                    r.revision.run_id,
                 ],
                 |row| row.get(0),
             )
@@ -1916,9 +2038,10 @@ fn insert_run(
             resources_planned, error_code, error_message, holder, agent_id,
             invocation_id, initiator_kind, actor, actor_source, os_user, hostname, agent,
             agent_session, ci_system, ci_run_url, vcs_commit, reason, plan_sha256, trace_id,
-            oxid_version, provenance_json, cloud_identities)
+            oxid_version, provenance_json, cloud_identities, config_commit, config_dirty,
+            config_tree, config_worktree, config_hash, allow_stale)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
         params![
             id,
             workspace_id,
@@ -1948,6 +2071,12 @@ fn insert_run(
             p.oxid_version,
             json(&p.details),
             json(&p.cloud_identities),
+            p.revision.commit,
+            p.revision.dirty,
+            p.revision.tree,
+            p.revision.worktree,
+            p.revision.config_hash,
+            p.allow_stale,
         ],
     )?;
     Ok(id)

@@ -3,9 +3,9 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::models::{
-    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, OutputValue, PendingOp,
-    ResourceFilter, ResourceHistory, ResourceResult, ResourceState, RunProvenance, RunRecord,
-    SyncResult, Workspace,
+    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, OutputValue, PendingOp, Pin,
+    ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance,
+    RunRecord, SyncResult, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -39,6 +39,24 @@ pub trait StateBackend: Send + Sync {
 
     /// Delete a workspace and all its resources.
     async fn delete_workspace(&self, name: &str) -> Result<()>;
+
+    /// Set (or with `None` clear) the workspace's revision pin, in one UPDATE; with `only_if`,
+    /// only while its pin is still that commit in advance mode (the compare and set of an
+    /// advancing apply). Whether the row changed.
+    async fn set_workspace_pin(
+        &self,
+        workspace_id: &str,
+        pin: Option<&Pin>,
+        only_if: Option<&str>,
+    ) -> Result<bool>;
+
+    /// For each of `addresses` whose newest history row is a `delete`, the revision of the run
+    /// that wrote it, if that run is an `apply` that recorded a commit (design 0008, 21.3).
+    async fn deleted_by(
+        &self,
+        workspace_id: &str,
+        addresses: &[String],
+    ) -> Result<HashMap<String, Revision>>;
 
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
@@ -181,6 +199,7 @@ pub trait StateBackend: Send + Sync {
             from: from.to_string(),
             to: to.to_string(),
             expected_version,
+            revision: None,
         }];
         let versions = self.move_resources(workspace_id, &moves).await?;
         Ok(versions[0])

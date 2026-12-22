@@ -329,6 +329,8 @@ pub fn capture(
             oxid_version: Some(env!("CARGO_PKG_VERSION").into()),
             details: Some(Value::Object(details)),
             cloud_identities: None,
+            revision: Default::default(),
+            allow_stale: None,
         },
         warnings,
     }

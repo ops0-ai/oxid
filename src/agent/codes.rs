@@ -153,6 +153,16 @@ pub const CODES: &[Code] = &[
         "ask_human",
         "The configuration's encryption forbids this write.",
     ),
+    code(
+        "stale_config",
+        "ask_human",
+        "Rebase onto the commits that wrote these resources, or a human passes -allow-stale.",
+    ),
+    code(
+        "pin_not_satisfied",
+        "fix",
+        "Merge the pinned commit, commit your changes, or unpin the workspace.",
+    ),
 ];
 
 /// The entry of `code`, if it is one.

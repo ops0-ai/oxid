@@ -15,5 +15,6 @@ pub mod planner;
 pub mod private_fs;
 pub mod provenance;
 pub mod provider;
+pub mod revision;
 pub mod state;
 pub mod svchost;

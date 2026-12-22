@@ -1097,6 +1097,26 @@ async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
 }
 
 /// The provenance columns of migration 10, in table order.
+/// The columns migration 11 adds (design 0008, 21.3), left out where a test checks an older
+/// migration.
+const V11_COLUMNS: &[(&str, &str)] = &[
+    ("resources", "config_commit"),
+    ("resources", "config_dirty"),
+    ("resources", "config_tree"),
+    ("resources", "config_worktree"),
+    ("resources", "config_hash"),
+    ("resources", "config_run_id"),
+    ("runs", "config_commit"),
+    ("runs", "config_dirty"),
+    ("runs", "config_tree"),
+    ("runs", "config_worktree"),
+    ("runs", "config_hash"),
+    ("runs", "allow_stale"),
+    ("workspaces", "pin_commit"),
+    ("workspaces", "pin_tree"),
+    ("workspaces", "pin_advance"),
+];
+
 const PROVENANCE_COLUMNS: [&str; 18] = [
     "invocation_id",
     "initiator_kind",
@@ -1158,6 +1178,7 @@ fn full_prov(holder: &str) -> RunProvenance {
             "region": "us-west-2", "account": "123456789012", "principal": null,
             "sources": {"region": "config", "account": "derived"},
         }])),
+        ..Default::default()
     }
 }
 
@@ -1915,6 +1936,159 @@ async fn sqlite() -> SqliteBackend {
     b
 }
 
+/// Revisions (design 0008, 21.3) round-trip through every row writer; moves keep or take one;
+/// `deleted_by` finds deletes by runs with a commit only; the pin's compare and set; the runs'
+/// columns.
+async fn check_revisions(b: &dyn StateBackend) {
+    use oxid::state::models::{ChangeCommit, JournalClear, Move, Pin, Revision, RowWrite};
+    let ws = b.create_workspace("rev").await.unwrap();
+    let rev = |c: &str| Revision {
+        commit: Some(c.repeat(40)),
+        dirty: Some(false),
+        tree: Some("f".repeat(40)),
+        worktree: Some("w".into()),
+        config_hash: Some("h".into()),
+        run_id: Some(format!("run-{c}")),
+    };
+    let mut r = ResourceState::new(&ws, "terraform_data", "a", "terraform_data.a");
+    r.revision = rev("a");
+    b.upsert_resource(&r).await.unwrap();
+    let got = b
+        .get_resource(&ws, "terraform_data.a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.revision, rev("a"));
+    // A checked update takes the row's new revision; one that keeps the read row keeps it.
+    let mut next = got.clone();
+    next.revision = rev("b");
+    let v = b
+        .upsert_resource_checked(&next, Some(got.version))
+        .await
+        .unwrap();
+    let listed = b.list_resources(&ws, &Default::default()).await.unwrap();
+    assert_eq!(listed[0].revision, rev("b"));
+    // A move without a revision keeps it; with one, takes it.
+    let mv = |from: &str, to: &str, v: i64, revision| Move {
+        from: from.into(),
+        to: to.into(),
+        expected_version: v,
+        revision,
+    };
+    let v = b
+        .move_resources(&ws, &[mv("terraform_data.a", "terraform_data.m", v, None)])
+        .await
+        .unwrap()[0];
+    let got = b
+        .get_resource(&ws, "terraform_data.m")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.revision, rev("b"));
+    let v = b
+        .move_resources(
+            &ws,
+            &[mv(
+                "terraform_data.m",
+                "terraform_data.n",
+                v,
+                Some(rev("c")),
+            )],
+        )
+        .await
+        .unwrap()[0];
+    let got = b
+        .get_resource(&ws, "terraform_data.n")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.revision, rev("c"));
+
+    // A delete by a run with a commit counts; by one without (a destroy, `state rm`), not.
+    let mut p = prov("h", None);
+    p.revision = rev("d");
+    p.allow_stale = Some(true);
+    let run = b.start_run(&ws, "apply", 1, &p).await.unwrap();
+    let delete = |address, version, run_id| ChangeCommit {
+        workspace_id: &ws,
+        address,
+        run_id,
+        write: RowWrite::Delete(version),
+        history_action: "delete",
+        history_attributes: None,
+        clears: JournalClear::Nothing,
+        journal: None,
+    };
+    b.commit_change(&delete("terraform_data.n", v, Some(&run)), None)
+        .await
+        .unwrap();
+    let mut other = ResourceState::new(&ws, "terraform_data", "o", "terraform_data.o");
+    other.revision = rev("a");
+    b.upsert_resource(&other).await.unwrap();
+    let ov = b
+        .get_resource(&ws, "terraform_data.o")
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
+    let rm = b
+        .start_run(&ws, "state rm", 1, &prov("h", None))
+        .await
+        .unwrap();
+    b.commit_change(&delete("terraform_data.o", ov, Some(&rm)), None)
+        .await
+        .unwrap();
+    let found = b
+        .deleted_by(
+            &ws,
+            &s(&["terraform_data.n", "terraform_data.o", "terraform_data.x"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let by = &found["terraform_data.n"];
+    // The run's own columns, read back through the join (`allow_stale` is checked end to end).
+    assert_eq!(
+        (by.commit.clone(), by.run_id.clone()),
+        (rev("d").commit, Some(run.clone()))
+    );
+    assert_eq!((by.tree.clone(), by.dirty), (rev("d").tree, Some(false)));
+
+    // The pin: set, compare and set, cleared.
+    let pin = |c: &str, advance| Pin {
+        commit: c.repeat(40),
+        tree: None,
+        advance,
+    };
+    assert!(b
+        .set_workspace_pin(&ws, Some(&pin("1", true)), None)
+        .await
+        .unwrap());
+    let w = b.get_workspace("rev").await.unwrap().unwrap();
+    assert_eq!(w.pin, Some(pin("1", true)));
+    let stale = "9".repeat(40);
+    assert!(!b
+        .set_workspace_pin(&ws, Some(&pin("2", true)), Some(&stale))
+        .await
+        .unwrap());
+    let one = "1".repeat(40);
+    assert!(b
+        .set_workspace_pin(&ws, Some(&pin("2", true)), Some(&one))
+        .await
+        .unwrap());
+    assert_eq!(
+        b.list_workspaces().await.unwrap()[0].pin,
+        Some(pin("2", true))
+    );
+    assert!(b.set_workspace_pin(&ws, None, None).await.unwrap());
+    assert_eq!(b.get_workspace("rev").await.unwrap().unwrap().pin, None);
+}
+
+#[tokio::test]
+async fn sqlite_revisions() {
+    check_revisions(&sqlite().await).await;
+}
+
 #[tokio::test]
 async fn sqlite_locked_by_others() {
     check_locked_by_others(&sqlite().await, "ws").await;
@@ -2450,6 +2624,12 @@ async fn sqlite_upgrades_v9_to_v10() {
     b.initialize().await.unwrap(); // idempotent
     assert_eq!(sqlite_rows(&conn, &before_columns), before, "data changed");
     let mut after_columns = sqlite_columns(&conn);
+    for (table, column) in V11_COLUMNS {
+        after_columns
+            .get_mut(*table)
+            .unwrap()
+            .retain(|c| c != column);
+    }
     let runs = after_columns.remove("runs").unwrap();
     let old_runs = before_columns["runs"].clone();
     assert_eq!(
@@ -2480,8 +2660,7 @@ async fn sqlite_upgrades_v9_to_v10() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(v, 10);
-    assert_eq!(oxid::state::migration::LATEST_VERSION, 10);
+    assert_eq!(v, oxid::state::migration::LATEST_VERSION);
     // The old runs are still runs (and the refused one is still not).
     let listed = b.list_runs("w1", 10).await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -2494,19 +2673,19 @@ async fn sqlite_upgrades_v9_to_v10() {
         provenance_row(&b, &id).await["actor_source"],
         "env:GITHUB_TRIGGERING_ACTOR"
     );
-    // A binary that knows only 10 refuses 11.
-    let e = oxid::state::migration::ensure_not_newer(11).unwrap_err();
+    // A database newer than this binary is refused (as 0.10.0, which knows 10, refuses 11).
+    let e = oxid::state::migration::ensure_not_newer(12).unwrap_err();
     assert!(
         matches!(
             state_err(&e),
             StateError::SchemaTooNew {
-                found: 11,
-                supported: 10
+                found: 12,
+                supported: 11
             }
         ),
         "{e:#}"
     );
-    oxid::state::migration::ensure_not_newer(10).unwrap();
+    oxid::state::migration::ensure_not_newer(11).unwrap();
 }
 
 #[tokio::test]
@@ -2679,6 +2858,13 @@ mod pg {
     async fn pg_versions() {
         let t = pg_or_skip!();
         check_versions(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_revisions() {
+        let t = pg_or_skip!();
+        check_revisions(&t.backend().await).await;
         t.drop().await;
     }
 
@@ -3015,11 +3201,15 @@ mod pg {
         t.backend().await; // and from a second connection
         let mut after = pg_rows(&pool, &t.name).await;
         for (table, row) in &mut after {
+            let row = row.as_object_mut().unwrap();
             if table == "runs" {
-                let row = row.as_object_mut().unwrap();
                 for c in PROVENANCE_COLUMNS {
                     assert!(row.remove(c).unwrap().is_null(), "{c}");
                 }
+            }
+            for (_, c) in V11_COLUMNS.iter().filter(|(t, _)| t == table) {
+                let v = row.remove(*c).unwrap();
+                assert!(v.is_null() || v == json!(false), "{c}");
             }
         }
         assert_eq!(after, before, "data changed");
@@ -3031,6 +3221,9 @@ mod pg {
         .fetch_all(&pool)
         .await
         .unwrap();
+        let columns: Vec<(String, String)> = (columns.into_iter())
+            .filter(|(n, _)| !V11_COLUMNS.contains(&("runs", n.as_str())))
+            .collect();
         let new = &columns[columns.len() - PROVENANCE_COLUMNS.len()..];
         let names: Vec<&str> = new.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, PROVENANCE_COLUMNS, "columns only appended");
@@ -3042,7 +3235,7 @@ mod pg {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, oxid::state::migration::LATEST_VERSION);
 
         // Through the views made before the upgrade: old rows NULL, a new run's `db_user` is
         // the login that wrote it.

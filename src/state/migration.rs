@@ -123,6 +123,27 @@ ALTER TABLE runs ADD COLUMN provenance_json TEXT;
 ALTER TABLE runs ADD COLUMN cloud_identities TEXT
 ";
 
+/// Migration 11 (both backends; PostgreSQL adds `IF NOT EXISTS`): the configuration revision
+/// that last wrote each row and that each run applied, and each workspace's revision pin
+/// (design 0008, 21.3; 0.11.0 on). Older rows read NULL.
+const SQLITE_V11: &str = "
+ALTER TABLE resources ADD COLUMN config_commit TEXT;
+ALTER TABLE resources ADD COLUMN config_dirty BOOLEAN;
+ALTER TABLE resources ADD COLUMN config_tree TEXT;
+ALTER TABLE resources ADD COLUMN config_worktree TEXT;
+ALTER TABLE resources ADD COLUMN config_hash TEXT;
+ALTER TABLE resources ADD COLUMN config_run_id TEXT;
+ALTER TABLE runs ADD COLUMN config_commit TEXT;
+ALTER TABLE runs ADD COLUMN config_dirty BOOLEAN;
+ALTER TABLE runs ADD COLUMN config_tree TEXT;
+ALTER TABLE runs ADD COLUMN config_worktree TEXT;
+ALTER TABLE runs ADD COLUMN config_hash TEXT;
+ALTER TABLE runs ADD COLUMN allow_stale BOOLEAN;
+ALTER TABLE workspaces ADD COLUMN pin_commit TEXT;
+ALTER TABLE workspaces ADD COLUMN pin_tree TEXT;
+ALTER TABLE workspaces ADD COLUMN pin_advance BOOLEAN NOT NULL DEFAULT FALSE
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -136,10 +157,11 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (8, &[V8_SQL]),
     (9, &[V9_SQL]),
     (10, &[SQLITE_V10]),
+    (11, &[SQLITE_V11]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 10;
+pub const LATEST_VERSION: i64 = 11;
 
 /// Migration 6 (both backends, in code): marks `import tfstate`, `init` and `sync` saved as
 /// Terraform's cty paths become oxid's (see `models::stored_marks`), and the history of those

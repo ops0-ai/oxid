@@ -251,6 +251,26 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS provenance_json JSONB;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS cloud_identities JSONB
 ";
 
+/// Migration 11 (see `migration::SQLITE_V11`); `postgres::refresh_views` then adds the columns
+/// to the query views, if they exist.
+pub const PG_V11_SQL: &str = "
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS config_commit TEXT;
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS config_dirty BOOLEAN;
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS config_tree TEXT;
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS config_worktree TEXT;
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS config_hash TEXT;
+ALTER TABLE resources ADD COLUMN IF NOT EXISTS config_run_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_commit TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_dirty BOOLEAN;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_tree TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_worktree TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_hash TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS allow_stale BOOLEAN;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_commit TEXT;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_tree TEXT;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_advance BOOLEAN NOT NULL DEFAULT FALSE
+";
+
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
 pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
@@ -264,4 +284,5 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (8, &[PG_V8_SQL]),
     (9, &[PG_V9_SQL]),
     (10, &[PG_V10_SQL]),
+    (11, &[PG_V11_SQL]),
 ];

@@ -280,9 +280,10 @@ fn test_taint_and_workspace_payloads() {
     );
     assert_eq!(
         doc(WorkspaceShow {
-            workspace: "dev".into()
+            workspace: "dev".into(),
+            pin: None,
         }),
-        r#"{"format_version":"1","workspace":"dev"}"#
+        r#"{"format_version":"1","workspace":"dev","pin":null}"#
     );
     assert_eq!(
         doc(WorkspaceChange {

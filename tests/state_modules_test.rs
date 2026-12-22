@@ -247,6 +247,7 @@ async fn check_move_resources(b: &dyn StateBackend) {
         from: from.into(),
         to: to.into(),
         expected_version: v,
+        revision: None,
     };
     let x = version["module.a.null_resource.x"];
     let y = version["module.a.null_resource.y[0]"];

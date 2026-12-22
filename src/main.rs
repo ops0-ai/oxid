@@ -43,6 +43,7 @@ mod planner;
 mod private_fs;
 mod provenance;
 mod provider;
+mod revision;
 mod state;
 mod svchost;
 mod telemetry;
@@ -138,6 +139,11 @@ struct Cli {
     /// (a backend or a state file) that was never imported
     #[arg(long, global = true)]
     allow_empty_state: bool,
+
+    /// Plan or apply changes to resources last written from a configuration (git commit) this
+    /// one does not contain, which oxid otherwise refuses (`stale_config`); recorded in the run
+    #[arg(long, global = true)]
+    allow_stale: bool,
 
     /// Set a variable, as `NAME=VALUE` (repeatable; overrides .tfvars files and TF_VAR_*)
     #[arg(long = "var", global = true, value_name = "NAME=VALUE")]
@@ -845,6 +851,28 @@ enum WorkspaceCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Pin the selected workspace to a commit: plans and applies then need a configuration
+    /// whose git commit contains it
+    Pin {
+        /// A commit or ref of the configuration's git repository
+        reference: String,
+
+        /// Move the pin to each commit an apply wholly applies (applies then run one at a time)
+        #[arg(long)]
+        advance: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the selected workspace's pin
+    Unpin {
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 const DEFAULT_WORKSPACE: &str = "default";
@@ -1160,6 +1188,7 @@ async fn main() -> Result<()> {
         cli.input = false;
     }
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
+    revision::set_allow_stale(cli.allow_stale);
     config::module_install::set_working_dir(&cli.working_dir);
 
     // Before the root span, which carries it.
@@ -1426,7 +1455,9 @@ fn json_document(command: &Commands) -> bool {
                 | WorkspaceCommands::Show { json }
                 | WorkspaceCommands::New { json, .. }
                 | WorkspaceCommands::Select { json, .. }
-                | WorkspaceCommands::Delete { json, .. },
+                | WorkspaceCommands::Delete { json, .. }
+                | WorkspaceCommands::Pin { json, .. }
+                | WorkspaceCommands::Unpin { json },
         } => *json,
         _ => false,
     }
@@ -2376,7 +2407,248 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
         }
     }
     p.cloud_identities = provenance::cloud_identities();
+    // The configuration revision, and `-allow-stale` with what it let through (design 0008, 21).
+    if let Some(current) = revision::current() {
+        p.revision = current.revision;
+    }
+    if revision::allow_stale() {
+        p.allow_stale = Some(true);
+        let overridden = revision::overridden();
+        if let Some(d) = details.as_object_mut() {
+            d.insert("stale_overridden".into(), serde_json::json!(overridden));
+        }
+    }
     p
+}
+
+/// This run's configuration revision (design 0008, 21.4), made current for the run.
+async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) {
+    let config = Path::new(&cli.config);
+    let dir = match config.is_file() {
+        true => config.parent().unwrap_or(Path::new(".")),
+        false => config,
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    // Local modules; those installed under `.terraform/` are pinned by their own source.
+    let modules: Vec<std::path::PathBuf> = executor::engine::config_tree(workspace)
+        .into_iter()
+        .flat_map(|(_, ws)| ws.modules.iter().map(|m| m.dir.clone()))
+        .filter(|d| !d.components().any(|c| c.as_os_str() == ".terraform"))
+        .collect();
+    let var_files: Vec<std::path::PathBuf> = crate::hcl::cli_vars()
+        .iter()
+        .filter_map(|v| match v {
+            crate::hcl::CliVar::File(f) => Some(f.clone()),
+            crate::hcl::CliVar::Var(_) => None,
+        })
+        .collect();
+    let yaml = matches!(loader::detect_mode(dir), loader::ConfigMode::Yaml);
+    revision::set_current(revision::detect(dir, &modules, &var_files, yaml).await);
+}
+
+/// Refuse with `pin_not_satisfied` unless this run's commit contains the workspace's pin
+/// (design 0008, 21.6).
+async fn check_pin(ws: &state::models::Workspace, apply: bool) -> Result<()> {
+    let (Some(pin), Some(current)) = (&ws.pin, revision::current()) else {
+        return Ok(());
+    };
+    match revision::check_pin(&current, pin, apply).await {
+        None => Ok(()),
+        Some(why) => Err(state::error::Refused::error(
+            "pin_not_satisfied",
+            format!(
+                "Workspace \"{}\" is pinned to commit {}, and {why}. Or run `oxid workspace unpin`.",
+                ws.name,
+                revision::short(&pin.commit)
+            ),
+        )),
+    }
+}
+
+/// After a successful apply in advance mode, under its locks: the pin moves to this run's commit
+/// (design 0008, 21.6), by compare and set from the pin it checked. A partial apply does not.
+async fn advance_pin(
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    opts: &PlanOptions,
+) -> Result<()> {
+    let (Some(pin), Some(current)) = (&ws.pin, revision::current()) else {
+        return Ok(());
+    };
+    // Set to stay put since this run took its locks.
+    if !pin.advance {
+        return Ok(());
+    }
+    let (Some(commit), tree) = (current.revision.commit, current.revision.tree) else {
+        return Ok(());
+    };
+    if !opts.targets.is_empty() || !opts.excludes.is_empty() {
+        eprintln!(
+            "{} the pin of workspace \"{}\" stays at {}: a -target or -exclude apply applies only part of commit {}.",
+            "warning:".yellow().bold(),
+            ws.name,
+            revision::short(&pin.commit),
+            revision::short(&commit)
+        );
+        return Ok(());
+    }
+    if commit == pin.commit {
+        return Ok(());
+    }
+    let new = state::models::Pin {
+        commit: commit.clone(),
+        tree,
+        advance: true,
+    };
+    let moved = backend
+        .set_workspace_pin(&ws.id, Some(&new), Some(&pin.commit))
+        .await
+        .context("advancing the workspace pin failed")?;
+    match moved {
+        true => println!(
+            "Workspace \"{}\" pin advanced to {}.",
+            ws.name,
+            revision::short(&commit)
+        ),
+        false => eprintln!(
+            "{} the pin of workspace \"{}\" was changed during this apply, so it was not advanced to {}.",
+            "warning:".yellow().bold(),
+            ws.name,
+            revision::short(&commit)
+        ),
+    }
+    Ok(())
+}
+
+/// Debug builds: with `OXID_TEST_BARRIER=<path>`, wait between plan and locks until `<path>`
+/// exists, after creating `<path>.ready.<pid>` (design 0008, 21.8).
+fn test_barrier() {
+    #[cfg(debug_assertions)]
+    if let Ok(path) = std::env::var("OXID_TEST_BARRIER") {
+        let _ = std::fs::write(format!("{path}.ready.{}", std::process::id()), "");
+        let started = std::time::Instant::now();
+        while !Path::new(&path).exists() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// The stale-write guard (design 0008, 21.5) over `plan`'s changes, on the rows as stored now:
+/// refuses with `stale_config` (unless `-allow-stale`), prints the warnings and notes, and
+/// tells the writers which rows keep their writer. `quiet`: refuse only, print nothing (a check
+/// before the prompt that is made again under the locks).
+async fn stale_guard(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    plan: &executor::engine::PlanSummary,
+    quiet: bool,
+) -> Result<()> {
+    use executor::engine::ResourceAction as A;
+    use revision::Kind;
+    let Some(current) = revision::current() else {
+        return Ok(());
+    };
+    if plan.refresh_only {
+        return Ok(());
+    }
+    let rows = backend
+        .list_resources(ws_id, &ResourceFilter::default())
+        .await?;
+    let rows: std::collections::HashMap<&str, &state::models::ResourceState> =
+        rows.iter().map(|r| (r.address.as_str(), r)).collect();
+    let creates: Vec<String> = (plan.changes.iter())
+        .filter(|c| c.action == A::Create || c.importing.is_some())
+        .map(|c| c.address.clone())
+        .collect();
+    let deleted = backend.deleted_by(ws_id, &creates).await?;
+    let mut items = Vec::new();
+    for c in &plan.changes {
+        if executor::engine::is_data_address(&c.address) || c.refreshed {
+            continue;
+        }
+        let row = rows.get(c.moved_from.as_deref().unwrap_or(&c.address));
+        let (action, kind, writer) = match (&c.action, row) {
+            (&A::Update, Some(r)) => ("update", Kind::Update, r.revision.clone()),
+            (&A::Replace, Some(r)) => ("replace", Kind::Removal, r.revision.clone()),
+            (&A::Delete, Some(r)) => ("delete", Kind::Removal, r.revision.clone()),
+            // A `moved` block or a changed `lifecycle { destroy }` rewrites the row's writer.
+            (&A::NoOp, Some(r)) if c.save_skip_destroy.is_some() || c.moved_from.is_some() => {
+                ("update", Kind::Update, r.revision.clone())
+            }
+            // Forgotten because its block is gone (stored `destroy = false`): a removal.
+            (&A::Forget, Some(r))
+                if c.action_reason.as_deref()
+                    == Some("forgot_because_lifecycle_destroy_in_state") =>
+            {
+                ("forget", Kind::Removal, r.revision.clone())
+            }
+            (_, None) if c.action == A::Create || c.importing.is_some() => {
+                match deleted.get(&c.address) {
+                    Some(w) => ("re-create", Kind::Removal, w.clone()),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        items.push(revision::Item {
+            address: c.address.clone(),
+            action,
+            kind,
+            writer,
+        });
+    }
+    let outcome = revision::guard(&current, items).await;
+    let allow = revision::allow_stale();
+    if !outcome.refused.is_empty() && !allow {
+        return Err(state::error::Refused::with_details(
+            "stale_config",
+            format!(
+                "Refusing to change resources last written from a configuration this one does \
+                 not contain:\n{}\nMerge or rebase onto those commits and plan again (or fetch \
+                 the full history). To apply this configuration over them anyway, pass \
+                 -allow-stale (recorded in the run).",
+                revision::describe(&current, &outcome.refused)
+            ),
+            revision::details(&current, &outcome.refused),
+        ));
+    }
+    revision::set_keep(outcome.keep);
+    revision::set_overridden(outcome.refused.iter().map(|f| f.address.clone()).collect());
+    if quiet {
+        return Ok(());
+    }
+    let warn = |summary: &str, detail: String| match output::json_ui::enabled() {
+        true => output::json_ui::warn_later(summary, &detail),
+        false => eprintln!("\n{} {summary}\n{detail}\n", "Warning:".yellow().bold()),
+    };
+    if !outcome.refused.is_empty() {
+        warn(
+            "-allow-stale: changing resources last written from a configuration this one does not contain",
+            revision::describe(&current, &outcome.refused),
+        );
+    }
+    if !outcome.warned.is_empty() {
+        warn(
+            "Changing resources whose last writer cannot be checked (they keep that writer)",
+            revision::describe(&current, &outcome.warned),
+        );
+    }
+    if outcome.unrecorded > 0 && current.revision.commit.is_some() {
+        warn(
+            "Some changes cannot be checked for stale configuration",
+            format!(
+                "{} of the resources this plan changes have no recorded configuration revision \
+                 (written before oxid 0.11, imported from Terraform state, or from outside a git \
+                 repository).",
+                outcome.unrecorded
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// A run row being written: its id, operation, and when it began.
@@ -2738,6 +3010,17 @@ async fn cmd_plan(
     reap_dead_runs(&*backend, &ws.id).await?;
     check_pending(cli, &*backend, &ws.id, None, true).await?;
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
+    detect_revision(cli, &workspace).await;
+    // Destroy and refresh-only plans are not checked (design 0008, 21.7).
+    let pinned = match destroy || opts.refresh_only {
+        true => Ok(()),
+        false => check_pin(&ws, false).await,
+    };
+    if let Err(e) = pinned {
+        return Err(
+            record_refusal(&*backend, &ws.id, state::models::PLAN_OPERATION, None, e).await,
+        );
+    }
 
     // With --json, stdout carries only the JSON plan: progress goes to stderr.
     let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
@@ -2757,6 +3040,17 @@ async fn cmd_plan(
         Err(e) => return Err(e),
     };
     engine.shutdown().await?;
+    // Refused plans are shown (a reviewer sees what was refused) and never saved.
+    if !destroy {
+        if let Err(e) = stale_guard(&*backend, &ws.id, &plan, false).await {
+            drop(progress_to_stderr);
+            if !json && !output::json_ui::enabled() {
+                output::formatter::print_resource_plan(&plan, targets);
+            }
+            let operation = state::models::PLAN_OPERATION;
+            return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+        }
+    }
 
     // Save plan to file if -out is specified: owner-only (it holds sensitive values)
     if let (Some(path), Some((config_sha256, lock_sha256))) = (out_file, digests) {
@@ -2794,6 +3088,7 @@ async fn cmd_plan(
             variables: variable_digests(&workspace)?,
             var_options: var_options(),
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
+            revision: revision::current().map(|c| c.revision),
             plan: &plan,
             sha256: String::new(),
         };
@@ -2955,6 +3250,10 @@ struct SavedPlan<P> {
     /// when read.
     #[serde(default)]
     made_by: Option<state::models::PlanMaker>,
+    /// The configuration revision it was planned from: an apply in another checkout is checked
+    /// and stamped with it (design 0008, 21.4).
+    #[serde(default)]
+    revision: Option<state::models::Revision>,
     plan: P,
     /// The file's SHA-256, from `read_plan_file`: not part of the body it covers.
     #[serde(skip)]
@@ -3278,6 +3577,15 @@ fn saved_plan_for(
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
     }
     check_ephemeral_given(&saved.ephemeral_variables, workspace, path)?;
+    // Applied with the revision it was planned from; this checkout's repository answers.
+    if let (Some(mut planned), Some(mut current)) = (saved.revision, revision::current()) {
+        // The file is self-asserted: an id that is not one is unknown.
+        let id = |v: Option<String>| v.filter(|s| revision::is_object_id(s));
+        planned.commit = id(planned.commit);
+        planned.tree = id(planned.tree);
+        current.revision = planned;
+        revision::set_current(current);
+    }
     Ok((saved.plan, opts))
 }
 
@@ -3367,6 +3675,12 @@ async fn cmd_apply(
 
     let ws = selected_workspace(cli, &*backend).await?;
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
+    detect_revision(cli, &workspace).await;
+    if plan_file.is_none() && !opts.refresh_only {
+        if let Err(e) = check_pin(&ws, true).await {
+            return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+        }
+    }
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
     warn_dev_overrides(&pm, false)?;
@@ -3396,6 +3710,17 @@ async fn cmd_apply(
     };
     if plan_opts.refresh_only {
         operation = state::models::operation::REFRESH;
+    }
+    // Refused, and its warnings printed, before anything is shown or asked (design 0008, 21.5);
+    // checked again under the locks (quietly, unless a saved plan was not checked here).
+    let checked = match plan_file {
+        Some(_) if plan_opts.refresh_only => Ok(()),
+        Some(_) => check_pin(&ws, true).await,
+        None => stale_guard(&*backend, &ws.id, &plan, false).await,
+    };
+    if let Err(e) = checked {
+        engine.shutdown().await?;
+        return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
     }
     // A plan made stale by another run is made again with the same command.
     let replan = replan_advice(&plan_opts, plan_file, auto_approve);
@@ -3528,7 +3853,15 @@ async fn cmd_apply(
             return Err(e);
         }
     }
-    let locks = match acquire_run_locks(&*backend, &ws.id, &changed, cli.lock_timeout).await {
+    // A workspace whose pin advances applies one run at a time (design 0008, 21.6).
+    let advancing = !plan_opts.refresh_only && ws.pin.as_ref().is_some_and(|p| p.advance);
+    let mut lock_addresses = changed.clone();
+    if advancing {
+        lock_addresses.push(state::models::WORKSPACE_LOCK_ADDRESS.to_string());
+    }
+    test_barrier();
+    let locks = match acquire_run_locks(&*backend, &ws.id, &lock_addresses, cli.lock_timeout).await
+    {
         Ok(locks) => locks,
         Err(e) => {
             return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await)
@@ -3538,6 +3871,29 @@ async fn cmd_apply(
     let applied = hold_run_locks(&*backend, &locks, async {
         // Again under the locks: a run that held them while we planned may have died since.
         if let Err(e) = check_pending(cli, &*backend, &ws.id, Some(&plan), false).await {
+            return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
+        }
+        // The pin as it is now, and the guard on the rows as they are now (design 0008, 21.5).
+        let ws_now = backend.get_workspace(&ws.name).await?.unwrap_or(ws.clone());
+        let pinned = match plan_opts.refresh_only {
+            true => Ok(()),
+            false if ws_now.pin.as_ref().is_some_and(|p| p.advance) && !advancing => {
+                Err(state::error::Refused::error(
+                    "lock_held",
+                    format!(
+                        "Workspace \"{}\" was set to advance its pin while this run planned, so \
+                         applies to it now run one at a time: run the apply again.",
+                        ws.name
+                    ),
+                ))
+            }
+            false => check_pin(&ws_now, true).await,
+        };
+        let guarded = match pinned {
+            Ok(()) => stale_guard(&*backend, &ws.id, &plan, plan_file.is_none()).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = guarded {
             return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
         }
         let current = backend.get_resource_versions(&ws.id, &changed).await?;
@@ -3690,6 +4046,10 @@ async fn cmd_apply(
         } else {
             println!();
             println!("{}", summary);
+        }
+        // Still under the locks, after the outputs (design 0008, 21.6).
+        if advancing && status == "succeeded" {
+            advance_pin(&*backend, &ws_now, &plan_opts).await?;
         }
         Ok(summary)
     })
@@ -6176,6 +6536,8 @@ async fn state_moves(
             from: row.address,
             to,
             expected_version: row.version,
+            // `state mv` keeps the row's writer.
+            revision: None,
         });
     }
     Ok(moves)
@@ -6295,6 +6657,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             if backend.get_resource(&ws.id, address).await?.is_some() {
                 bail!("{} is already in state", address);
             }
+            detect_revision(cli, &workspace).await;
 
             let pm = Arc::new(provider_manager(&cli.working_dir));
             let engine = ResourceEngine::new(Arc::clone(&pm), cli.parallelism);
@@ -6361,6 +6724,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             };
             let saved = async {
                 let run = begin_run(&*backend, &ws.id, OPERATION, 1, &run_provenance(None)).await?;
+                resource.revision = revision::stamp(address, Some(&run.id));
                 let saved = match executor::test_fault("fail-run-commit", OPERATION) {
                     true => Err(anyhow::anyhow!("injected commit failure")),
                     false => {
@@ -6431,7 +6795,47 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
     if let WorkspaceCommands::Show { .. } = command {
         let workspace = selected_workspace_name(cli)?;
         println!("{workspace}");
-        cli_json::emit(cli_json::WorkspaceShow { workspace });
+        // The pin, from state that exists (stdout stays the name, which wrappers read).
+        let exists = match resolve_backend_config() {
+            StateBackendConfig::Sqlite { path } => {
+                Path::new(&format!("{}/{}", cli.working_dir, path)).is_file()
+            }
+            #[allow(unreachable_patterns)] // without the postgres feature
+            _ => true,
+        };
+        // Read only: never migrates (a 0.10 database stays 0.10's), and any error is no pin.
+        let mut pin = None;
+        if exists {
+            let read = async {
+                let backend = open_backend(&cli.working_dir).await?;
+                match backend.migrate(true).await?.is_empty() {
+                    true => Ok(backend.get_workspace(&workspace).await?.and_then(|w| w.pin)),
+                    false => anyhow::Ok(None),
+                }
+            };
+            pin = read.await.unwrap_or_else(|e| {
+                tracing::debug!(error = %format!("{e:#}"), "Reading the workspace pin failed");
+                None
+            });
+        }
+        if let Some(p) = &pin {
+            eprintln!(
+                "pinned to {}{}",
+                p.commit,
+                if p.advance {
+                    " (advances on apply)"
+                } else {
+                    ""
+                }
+            );
+        }
+        cli_json::emit(cli_json::WorkspaceShow {
+            workspace,
+            pin: pin.map(|p| cli_json::WorkspacePin {
+                commit: p.commit,
+                advance: p.advance,
+            }),
+        });
         return Ok(());
     }
     let changed = |workspace: &str, created: bool, selected: bool, deleted: bool| {
@@ -6529,6 +6933,47 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         }
         WorkspaceCommands::Show { .. } => unreachable!("handled above"),
 
+        WorkspaceCommands::Pin {
+            reference, advance, ..
+        } => {
+            let ws = selected_workspace(cli, &*backend).await?;
+            let config = Path::new(&cli.config);
+            let dir = match config.is_file() {
+                true => config.parent().filter(|p| !p.as_os_str().is_empty()),
+                false => Some(config),
+            };
+            let (commit, tree) =
+                revision::resolve(dir.unwrap_or(Path::new(".")), reference).await?;
+            let pin = state::models::Pin {
+                commit: commit.clone(),
+                tree: Some(tree),
+                advance: *advance,
+            };
+            set_pin(&*backend, &ws, Some(&pin), "workspace pin").await?;
+            output::formatter::print_success(&format!(
+                "Pinned workspace \"{}\" to {commit}{}.",
+                ws.name,
+                if *advance { " (advances on apply)" } else { "" }
+            ));
+            cli_json::emit(cli_json::WorkspaceShow {
+                workspace: ws.name.clone(),
+                pin: Some(cli_json::WorkspacePin {
+                    commit,
+                    advance: *advance,
+                }),
+            });
+        }
+
+        WorkspaceCommands::Unpin { .. } => {
+            let ws = selected_workspace(cli, &*backend).await?;
+            set_pin(&*backend, &ws, None, "workspace unpin").await?;
+            output::formatter::print_success(&format!("Workspace \"{}\" is not pinned.", ws.name));
+            cli_json::emit(cli_json::WorkspaceShow {
+                workspace: ws.name.clone(),
+                pin: None,
+            });
+        }
+
         WorkspaceCommands::Delete { name, force, .. } => {
             if name == DEFAULT_WORKSPACE {
                 bail!("Cannot delete the default workspace.");
@@ -6564,6 +7009,33 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// `workspace pin` and `unpin`: the pin written, and a run recording who did it.
+async fn set_pin(
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    pin: Option<&state::models::Pin>,
+    operation: &'static str,
+) -> Result<()> {
+    let run = begin_run(backend, &ws.id, operation, 0, &run_provenance(None)).await?;
+    match backend.set_workspace_pin(&ws.id, pin, None).await {
+        Ok(_) => finish_run(backend, &run, "succeeded", 0, 0, None, None).await,
+        Err(e) => {
+            let message = format!("{e:#}");
+            let _ = finish_run(
+                backend,
+                &run,
+                "failed",
+                0,
+                0,
+                Some("internal"),
+                Some(&message),
+            )
+            .await;
+            Err(e)
+        }
+    }
 }
 
 /// `workspace delete` of `ws`, its lock held.

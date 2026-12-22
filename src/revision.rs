@@ -1,0 +1,641 @@
+//! Configuration revisions and the stale-write guard (design 0008, section 21): which commit a
+//! run applies, whether a row's last writer is contained in it, and the workspace pin's check.
+//! git is run read-only, without network, hooks or prompts, each call under a timeout.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use crate::state::models::{Pin, Revision};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Commits of C's history the tree search reads at most (design 0008, 21.5 step 5).
+const HISTORY_LIMIT: usize = 2000;
+
+/// This run's revision, and the repository that answers containment questions.
+#[derive(Debug, Clone, Default)]
+pub struct Current {
+    /// `run_id` is never set here.
+    pub revision: Revision,
+    pub repo: Option<Repo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub top: PathBuf,
+    pub shallow: bool,
+    pub partial: bool,
+}
+
+/// How a writer's revision relates to this run's commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Contained,
+    /// Refused for every change; the reason code.
+    Stale(&'static str),
+    /// Refused for removals, warned for updates; the reason code.
+    Unknown(&'static str),
+}
+
+// ─── Process state ───
+
+#[derive(Default)]
+struct Process {
+    current: Option<Current>,
+    /// Rows written with a warning only: they keep their stored writer (21.3).
+    keep: HashMap<String, Revision>,
+    /// Addresses `-allow-stale` let through, for the run row.
+    overridden: Vec<String>,
+    allow_stale: bool,
+}
+
+static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut Process) -> T) -> T {
+    let mut p = PROCESS.lock().unwrap();
+    f(p.get_or_insert_with(Process::default))
+}
+
+pub fn set_current(current: Current) {
+    with(|p| p.current = Some(current));
+}
+
+/// This run's revision, once `set_current` was called.
+pub fn current() -> Option<Current> {
+    with(|p| p.current.clone())
+}
+
+pub fn set_allow_stale(yes: bool) {
+    with(|p| p.allow_stale = yes);
+}
+
+pub fn allow_stale() -> bool {
+    with(|p| p.allow_stale)
+}
+
+pub fn set_keep(keep: HashMap<String, Revision>) {
+    with(|p| p.keep = keep);
+}
+
+pub fn set_overridden(addresses: Vec<String>) {
+    with(|p| p.overridden = addresses);
+}
+
+pub fn overridden() -> Vec<String> {
+    with(|p| p.overridden.clone())
+}
+
+/// The revision a row written at `address` by this run takes: the stored one when the guard
+/// let the change through with a warning only, else this run's (empty outside a run that
+/// detected one).
+pub fn stamp(address: &str, run_id: Option<&str>) -> Revision {
+    with(|p| match p.keep.get(address) {
+        Some(kept) => kept.clone(),
+        None => {
+            let mut r = p
+                .current
+                .as_ref()
+                .map(|c| c.revision.clone())
+                .unwrap_or_default();
+            r.run_id = run_id.map(str::to_string);
+            r
+        }
+    })
+}
+
+// ─── git ───
+
+/// A full commit or tree id (SHA-1 or SHA-256): only these reach git from stored values.
+pub fn is_object_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `git -C dir args`: its exit code and stdout, `None` when it could not run or timed out.
+async fn git(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
+    let mut cmd = tokio::process::Command::new("git");
+    for c in [
+        "protocol.allow=never",
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "color.ui=never",
+    ] {
+        cmd.arg("-c").arg(c);
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let code = out.status.code()?;
+    Some((code, String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// stdout of a git call that succeeded.
+async fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
+    match git(dir, args).await? {
+        (0, out) => Some(out),
+        _ => None,
+    }
+}
+
+// ─── Detection (21.4) ───
+
+/// Whether a file name is one of the configuration files 21.4 step 4 counts.
+fn is_config_file(name: &str, yaml: bool) -> bool {
+    crate::hcl::is_config_file(name)
+        || name.ends_with(".tfvars")
+        || name.ends_with(".tfvars.json")
+        || (yaml && (name.ends_with(".yaml") || name.ends_with(".yml")))
+}
+
+/// The revision of the configuration in `config_dir` (with its local module directories and
+/// `-var-file`s), and its repository.
+pub async fn detect(
+    config_dir: &Path,
+    module_dirs: &[PathBuf],
+    var_files: &[PathBuf],
+    yaml: bool,
+) -> Current {
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    let mut dirs: Vec<PathBuf> = std::iter::once(config_dir)
+        .chain(module_dirs.iter().map(PathBuf::as_path))
+        .filter_map(canonical)
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let vars: Vec<PathBuf> = var_files.iter().filter_map(|p| canonical(p)).collect();
+    let top = git_ok(config_dir, &["rev-parse", "--show-toplevel"])
+        .await
+        .and_then(|t| canonical(Path::new(t.trim())));
+    let head = match &top {
+        Some(top) => git_ok(top, &["rev-parse", "HEAD^{commit}", "HEAD^{tree}"]).await,
+        None => None,
+    };
+    let ids: Vec<&str> = head.as_deref().map_or(vec![], |h| h.lines().collect());
+    let (Some(top), [commit, tree]) = (top.clone(), ids.as_slice()) else {
+        let base = canonical(config_dir).unwrap_or_else(|| config_dir.to_path_buf());
+        return Current {
+            revision: Revision {
+                config_hash: Some(files_hash(&base, &dirs, &vars, yaml)),
+                ..Revision::default()
+            },
+            repo: None,
+        };
+    };
+    if !is_object_id(commit) || !is_object_id(tree) {
+        return Current::default();
+    }
+    let inside = |p: &PathBuf| p.strip_prefix(&top).ok().map(Path::to_path_buf);
+    let rel_dirs: Vec<PathBuf> = dirs.iter().filter_map(inside).collect();
+    let rel_vars: Vec<PathBuf> = vars.iter().filter_map(inside).collect();
+    let dirty = is_dirty(&top, &rel_dirs, &rel_vars, yaml).await;
+    let shallow = git_ok(&top, &["rev-parse", "--is-shallow-repository"])
+        .await
+        .is_some_and(|s| s.trim() == "true");
+    let partial = git_ok(&top, &["config", "--get", "extensions.partialClone"])
+        .await
+        .is_some_and(|s| !s.trim().is_empty());
+    let worktree = {
+        let mut h = Sha256::new();
+        h.update(crate::state::lock::hostname().as_bytes());
+        h.update([0]);
+        h.update(top.as_os_str().as_encoded_bytes());
+        hex::encode(h.finalize())
+    };
+    // Hashed relative to the top level, so the hash is the same on every machine.
+    let inside_top = |v: &Vec<PathBuf>| -> Vec<PathBuf> {
+        v.iter().filter(|d| d.starts_with(&top)).cloned().collect()
+    };
+    let (dirs_inside, vars_inside) = (inside_top(&dirs), inside_top(&vars));
+    Current {
+        revision: Revision {
+            commit: Some(commit.to_string()),
+            dirty: Some(dirty),
+            tree: Some(tree.to_string()),
+            worktree: Some(worktree),
+            config_hash: Some(files_hash(&top, &dirs_inside, &vars_inside, yaml)),
+            run_id: None,
+        },
+        repo: Some(Repo {
+            top,
+            shallow,
+            partial,
+        }),
+    }
+}
+
+/// Whether a configuration file directly in `dirs`, or one of `vars`, is changed, untracked or
+/// ignored but present (all relative to the top level). A git failure is dirty.
+async fn is_dirty(top: &Path, dirs: &[PathBuf], vars: &[PathBuf], yaml: bool) -> bool {
+    let mut args: Vec<String> = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        // Files in ignored directories one by one (`matching` would show only the directory).
+        "--ignored=traditional",
+        "--",
+    ]
+    .map(String::from)
+    .to_vec();
+    // Only the files directly in each directory (`*` does not cross `/` in glob magic), so a
+    // large tree under the configuration is never walked; names are escaped, never globs.
+    let escape = |p: &Path| {
+        let s = p.to_string_lossy();
+        s.chars()
+            .flat_map(|c| match c {
+                '*' | '?' | '[' | ']' | '\\' => vec!['\\', c],
+                c => vec![c],
+            })
+            .collect::<String>()
+    };
+    let mut exts = vec![
+        "tf",
+        "tf.json",
+        "tofu",
+        "tofu.json",
+        "tfvars",
+        "tfvars.json",
+    ];
+    if yaml {
+        exts.extend(["yaml", "yml"]);
+    }
+    for dir in dirs {
+        let prefix = match dir.as_os_str().is_empty() {
+            true => String::new(),
+            false => format!("{}/", escape(dir)),
+        };
+        args.extend(exts.iter().map(|e| format!(":(glob){prefix}*.{e}")));
+    }
+    args.extend(vars.iter().map(|v| format!(":(literal){}", v.display())));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(out) = git_ok(top, &args).await else {
+        return true;
+    };
+    let counts = |path: &str| {
+        let path = Path::new(path.trim_end_matches('/'));
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        vars.iter().any(|v| v == path)
+            || (dirs.iter().any(|d| d == parent) && is_config_file(name, yaml))
+    };
+    let mut tokens = out.split('\0');
+    while let Some(entry) = tokens.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (status, path) = entry.split_at(3);
+        // A rename or copy, in either column, is followed by its original path.
+        let original = match status.contains('R') || status.contains('C') {
+            true => tokens.next(),
+            false => None,
+        };
+        if counts(path) || original.is_some_and(counts) {
+            return true;
+        }
+    }
+    false
+}
+
+/// SHA-256 over each configuration file directly in `dirs` and each of `vars`: its path
+/// relative to `base` and its contents.
+fn files_hash(base: &Path, dirs: &[PathBuf], vars: &[PathBuf], yaml: bool) -> String {
+    let mut files: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| is_config_file(n, yaml))
+        })
+        .chain(vars.iter().cloned())
+        .collect();
+    files.sort();
+    files.dedup();
+    let mut h = Sha256::new();
+    for file in files {
+        let rel = file.strip_prefix(base).unwrap_or(&file);
+        let data = std::fs::read(&file).unwrap_or_default();
+        h.update(rel.as_os_str().as_encoded_bytes());
+        h.update([0]);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(&data);
+    }
+    hex::encode(h.finalize())
+}
+
+/// The commit `reference` names in the repository of `config_dir`, and its tree.
+pub async fn resolve(config_dir: &Path, reference: &str) -> anyhow::Result<(String, String)> {
+    if reference.starts_with('-') || reference.is_empty() {
+        anyhow::bail!("{reference:?} is not a commit or ref");
+    }
+    let (commit, tree) = (
+        format!("{reference}^{{commit}}"),
+        format!("{reference}^{{tree}}"),
+    );
+    let out = git_ok(config_dir, &["rev-parse", "--verify", "-q", &commit])
+        .await
+        .zip(git_ok(config_dir, &["rev-parse", "--verify", "-q", &tree]).await);
+    match out {
+        Some((c, t)) if is_object_id(c.trim()) && is_object_id(t.trim()) => {
+            Ok((c.trim().to_string(), t.trim().to_string()))
+        }
+        _ => anyhow::bail!(
+            "{reference:?} names no commit in the repository of {} (or it is not a git repository)",
+            config_dir.display()
+        ),
+    }
+}
+
+// ─── Containment (21.5) ───
+
+/// Answers "does this run's commit contain W", each W once.
+pub struct Checker<'a> {
+    current: &'a Current,
+    cache: HashMap<(String, Option<String>), Verdict>,
+}
+
+impl<'a> Checker<'a> {
+    pub fn new(current: &'a Current) -> Self {
+        Self {
+            current,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// The verdict on a row's writer; `None` when it recorded no commit.
+    pub async fn writer(&mut self, w: &Revision) -> Option<Verdict> {
+        let commit = w.commit.as_deref()?;
+        if self.current.revision.commit.is_none() {
+            return Some(Verdict::Unknown("unknown_commit"));
+        }
+        let own = w.worktree.is_some() && w.worktree == self.current.revision.worktree;
+        if w.dirty != Some(false) && !own {
+            return Some(Verdict::Stale("dirty_writer"));
+        }
+        Some(self.contains(commit, w.tree.as_deref()).await)
+    }
+
+    /// Whether this run's commit contains `commit` (whose root tree is `tree`, if known).
+    pub async fn contains(&mut self, commit: &str, tree: Option<&str>) -> Verdict {
+        let key = (commit.to_string(), tree.map(str::to_string));
+        if let Some(v) = self.cache.get(&key) {
+            return *v;
+        }
+        let v = contains(self.current, commit, tree).await;
+        self.cache.insert(key, v);
+        v
+    }
+}
+
+async fn contains(current: &Current, w: &str, w_tree: Option<&str>) -> Verdict {
+    let (Some(c), Some(repo)) = (current.revision.commit.as_deref(), &current.repo) else {
+        return Verdict::Unknown("unknown_commit");
+    };
+    // Only ids reach git: C may come from a plan file.
+    if !is_object_id(w) || !is_object_id(c) {
+        return Verdict::Unknown("unknown_commit");
+    }
+    let w_tree = w_tree.filter(|t| is_object_id(t));
+    if w == c || (w_tree.is_some() && w_tree == current.revision.tree.as_deref()) {
+        return Verdict::Contained;
+    }
+    let top = repo.top.as_path();
+    // The parents of C, listed even in a depth-1 clone. Without C (a saved plan applied in
+    // another clone) nothing here can be decided.
+    let Some(body) = git_ok(top, &["cat-file", "commit", c]).await else {
+        return Verdict::Unknown("git_failed");
+    };
+    let parents = body.lines().take_while(|l| !l.is_empty());
+    if parents
+        .filter_map(|l| l.strip_prefix("parent "))
+        .any(|p| p == w)
+    {
+        return Verdict::Contained;
+    }
+    let exists = git(top, &["cat-file", "-e", &format!("{w}^{{commit}}")])
+        .await
+        .is_some_and(|(code, _)| code == 0);
+    if exists {
+        match git(top, &["merge-base", "--is-ancestor", w, c]).await {
+            Some((0, _)) => return Verdict::Contained,
+            Some((1, _)) => {}
+            _ => return Verdict::Unknown("git_failed"),
+        }
+    }
+    // The tree search: a commit of C's history holding exactly what W applied.
+    let mut too_long = false;
+    if let Some(w_tree) = w_tree {
+        let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
+        match git_ok(
+            top,
+            &["log", "--no-show-signature", "--format=%T", &limit, c],
+        )
+        .await
+        {
+            Some(trees) => {
+                let trees: Vec<&str> = trees.lines().collect();
+                if trees.contains(&w_tree) {
+                    return Verdict::Contained;
+                }
+                too_long = trees.len() > HISTORY_LIMIT;
+            }
+            None => return Verdict::Unknown("git_failed"),
+        }
+    }
+    if repo.shallow {
+        Verdict::Unknown("shallow")
+    } else if repo.partial {
+        Verdict::Unknown("partial_clone")
+    } else if too_long {
+        Verdict::Unknown("history_too_long")
+    } else {
+        // Every ancestor of C is present: a W missing or not an ancestor is not in C.
+        Verdict::Stale("not_contained")
+    }
+}
+
+/// Why `pin` is not satisfied by this run (`None`: it is). An `apply` also needs a clean tree.
+pub async fn check_pin(current: &Current, pin: &Pin, apply: bool) -> Option<String> {
+    let Some(c) = current.revision.commit.as_deref() else {
+        return Some("this configuration is not in a git repository with a commit".into());
+    };
+    if apply && current.revision.dirty != Some(false) {
+        return Some(
+            "the configuration has uncommitted changes, and a pinned workspace applies only \
+             committed configuration: commit them first"
+                .into(),
+        );
+    }
+    match Checker::new(current)
+        .contains(&pin.commit, pin.tree.as_deref())
+        .await
+    {
+        Verdict::Contained => None,
+        Verdict::Stale(_) => Some(format!(
+            "this configuration's commit {} does not contain the pinned commit {}: merge or \
+             rebase onto it",
+            short(c),
+            short(&pin.commit)
+        )),
+        Verdict::Unknown(why) => Some(format!(
+            "whether commit {} contains the pinned commit {} cannot be checked ({}): fetch the \
+             full history",
+            short(c),
+            short(&pin.commit),
+            reason_text(why)
+        )),
+    }
+}
+
+// ─── The guard's decision (21.5) ───
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Update,
+    Removal,
+}
+
+/// A planned change the guard checks: the action word shown, and the writer it is checked
+/// against (the row's, or for a re-create the deleting run's).
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub address: String,
+    pub action: &'static str,
+    pub kind: Kind,
+    pub writer: Revision,
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub address: String,
+    pub action: &'static str,
+    pub writer: Revision,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub refused: Vec<Finding>,
+    pub warned: Vec<Finding>,
+    /// Changes over rows that recorded no commit.
+    pub unrecorded: usize,
+    /// Rows written with a warning only, with the writer they keep.
+    pub keep: HashMap<String, Revision>,
+}
+
+pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
+    let mut checker = Checker::new(current);
+    let mut out = Outcome::default();
+    for item in items {
+        let finding = |reason| Finding {
+            address: item.address.clone(),
+            action: item.action,
+            writer: item.writer.clone(),
+            reason,
+        };
+        let verdict = checker.writer(&item.writer).await;
+        // A run without a commit never replaces a recorded writer, overridden or not.
+        if verdict.is_some() && current.revision.commit.is_none() {
+            out.keep.insert(item.address.clone(), item.writer.clone());
+        }
+        match verdict {
+            None => out.unrecorded += 1,
+            Some(Verdict::Contained) => {}
+            Some(Verdict::Stale(r)) => out.refused.push(finding(r)),
+            // Only a missing history is warned for an update (a depth-1 CI clone), and the row
+            // keeps its writer; no repository, or git failing, refuses.
+            Some(Verdict::Unknown(r)) if item.kind == Kind::Update && history_missing(r) => {
+                out.warned.push(finding(r));
+                out.keep.insert(item.address.clone(), item.writer.clone());
+            }
+            Some(Verdict::Unknown(r)) => out.refused.push(finding(r)),
+        }
+    }
+    out
+}
+
+fn history_missing(reason: &str) -> bool {
+    matches!(reason, "shallow" | "partial_clone" | "history_too_long")
+}
+
+/// The first 12 characters of an id.
+pub fn short(id: &str) -> &str {
+    &id[..id.len().min(12)]
+}
+
+pub fn reason_text(reason: &str) -> &'static str {
+    match reason {
+        "not_contained" => "it is not in this configuration's history",
+        "dirty_writer" => "it was applied with uncommitted changes from another checkout",
+        "shallow" => "this clone is shallow; fetch the full history (e.g. `fetch-depth: 0`)",
+        "partial_clone" => "this clone is partial; fetch the full history",
+        "history_too_long" => "it is not among the last 2000 commits",
+        "git_failed" => "git could not answer",
+        _ => "this configuration's commit is unknown (not a git repository?)",
+    }
+}
+
+/// One line per finding, for errors and warnings.
+pub fn describe(current: &Current, findings: &[Finding]) -> String {
+    let here = current.revision.commit.as_deref().map_or("none", short);
+    findings
+        .iter()
+        .map(|f| {
+            let commit = f.writer.commit.as_deref().map_or("?", short);
+            let run = f.writer.run_id.as_deref().map_or("?", short);
+            format!(
+                "  - {} ({}): last written by commit {commit} (run {run}); this configuration is \
+                 at {here}: {}",
+                f.address,
+                f.action,
+                reason_text(f.reason)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The error document's `details` of a refusal.
+pub fn details(current: &Current, findings: &[Finding]) -> serde_json::Value {
+    let stale: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "address": f.address,
+                "action": f.action,
+                "last_commit": f.writer.commit,
+                "last_run_id": f.writer.run_id,
+                "current_commit": current.revision.commit,
+                "reason": f.reason,
+            })
+        })
+        .collect();
+    serde_json::json!({ "stale": stale })
+}

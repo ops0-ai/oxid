@@ -34,6 +34,31 @@ pub struct ResourceState {
     /// is forgotten, not destroyed, also once its configuration is gone.
     #[serde(default)]
     pub skip_destroy: bool,
+    /// The configuration revision that last wrote the row (design 0008, 21.3); all `None` for
+    /// rows written before 0.11 or outside a repository.
+    #[serde(default, skip_serializing)]
+    pub revision: Revision,
+}
+
+/// A configuration revision: the commit and tree a run applied, whether its checkout had
+/// uncommitted changes, which checkout it was, a hash of its configuration files, and the run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    pub commit: Option<String>,
+    pub dirty: Option<bool>,
+    pub tree: Option<String>,
+    pub worktree: Option<String>,
+    pub config_hash: Option<String>,
+    pub run_id: Option<String>,
+}
+
+/// A workspace's revision pin (design 0008, 21.6): plans and applies need a commit containing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub commit: String,
+    pub tree: Option<String>,
+    /// The pin moves to each commit an apply wholly applies.
+    pub advance: bool,
 }
 
 impl ResourceState {
@@ -63,6 +88,7 @@ impl ResourceState {
             version: 0,
             private: vec![],
             skip_destroy: false,
+            revision: Revision::default(),
         }
     }
 }
@@ -309,6 +335,9 @@ pub struct Workspace {
     /// Incremented on every state-changing write in this workspace.
     #[serde(default)]
     pub serial: i64,
+    /// The revision pin, if any.
+    #[serde(default)]
+    pub pin: Option<Pin>,
 }
 
 // ─── Dependencies ───────────────────────────────────────────────────────────
@@ -418,6 +447,12 @@ pub struct RunProvenance {
     /// Stored as `provenance_json`.
     pub details: Option<serde_json::Value>,
     pub cloud_identities: Option<serde_json::Value>,
+    /// The configuration revision the run applies (its `run_id` unused).
+    #[serde(default)]
+    pub revision: Revision,
+    /// `-allow-stale` was given.
+    #[serde(default)]
+    pub allow_stale: Option<bool>,
 }
 
 /// Who made a saved plan, as embedded in the plan file (design 0006, 3.5).
@@ -526,6 +561,8 @@ pub struct Move {
     pub from: String,
     pub to: String,
     pub expected_version: i64,
+    /// The revision the moved row takes (a `moved` block); `None` keeps its own (`state mv`).
+    pub revision: Option<Revision>,
 }
 
 /// Which `pending_ops` rows a [`ChangeCommit`] removes.

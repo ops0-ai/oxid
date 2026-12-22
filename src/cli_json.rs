@@ -225,10 +225,18 @@ pub struct WorkspaceList {
     pub overridden_by: Option<String>,
 }
 
-/// `workspace show`.
+/// `workspace show`, and `workspace pin` and `unpin`: the workspace and its revision pin
+/// (`null`: not pinned).
 #[derive(Debug, Serialize)]
 pub struct WorkspaceShow {
     pub workspace: String,
+    pub pin: Option<WorkspacePin>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspacePin {
+    pub commit: String,
+    pub advance: bool,
 }
 
 /// `workspace new`, `select` and `delete`: the workspace, and what the command did to it.

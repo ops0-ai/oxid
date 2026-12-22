@@ -84,6 +84,9 @@ pub struct UnsavedObject {
     /// so the journal row that records the object stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redacted: bool,
+    /// The configuration revision the object was written with (design 0008, 21.3).
+    #[serde(default)]
+    pub revision: crate::state::models::Revision,
 }
 
 impl UnsavedObject {
@@ -109,6 +112,7 @@ impl UnsavedObject {
                 o.schema_version = r.schema_version;
                 o.private = base64::engine::general_purpose::STANDARD.encode(&r.private);
                 o.skip_destroy = r.skip_destroy;
+                o.revision = r.revision.clone();
             }
             RowWrite::Delete(expected) => {
                 o.write = "delete".into();
@@ -200,6 +204,7 @@ impl UnsavedObject {
         r.schema_version = self.schema_version;
         r.private = base64::engine::general_purpose::STANDARD.decode(&self.private)?;
         r.skip_destroy = self.skip_destroy;
+        r.revision = self.revision.clone();
         Ok(Some(r))
     }
 }
@@ -493,6 +498,11 @@ impl StateWriter {
             ops: Arc::default(),
             queue,
         }
+    }
+
+    /// The run its writes belong to.
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
     }
 
     /// Queue a write for the writer task and wait until it committed (or failed).

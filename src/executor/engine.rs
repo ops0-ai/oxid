@@ -1809,10 +1809,12 @@ impl ResourceEngine {
             };
             match c.moved_object {
                 Some(ref object) => across.push((c, row.clone(), object)),
+                // A `moved` block is this configuration's: the row takes its revision (21.3).
                 None => moving.push(crate::state::models::Move {
                     from: from.clone(),
                     to: c.address.clone(),
                     expected_version: row.version,
+                    revision: Some(crate::revision::stamp(&c.address, run_id)),
                 }),
             }
         }
@@ -1839,6 +1841,7 @@ impl ResourceEngine {
             new_row.schema_version = object.schema_version;
             new_row.sensitive_attrs = row.sensitive_attrs.clone();
             new_row.skip_destroy = row.skip_destroy;
+            new_row.revision = crate::revision::stamp(&c.address, run_id);
             // The provider's new object (MoveResourceState) is new data; the stored one is not.
             if new_row.attributes_json != row.attributes_json {
                 super::journal::assert_no_ephemeral_bytes(&new_row.attributes_json).with_context(
@@ -1960,6 +1963,10 @@ impl ResourceEngine {
             let stored_row = rows.iter().find(|r| r.address == c.address);
             let pm = &self.provider_manager;
             let mut row = object_row(pm, workspace_id, c, stored_row, object).await?;
+            // An import is written by this configuration; a refresh keeps the row's writer.
+            if stored_row.is_none() {
+                row.revision = crate::revision::stamp(&c.address, run_id);
+            }
             let attrs = history_attributes(object, &row.sensitive_attrs)?;
             let write = RowWrite::Upsert(&row, expected);
             let version = writer
@@ -2439,6 +2446,11 @@ impl ResourceEngine {
                                         row.schema_version = Some(version);
                                     }
                                     row.sensitive_attrs = marks.clone();
+                                    // `lifecycle { destroy }` comes from this configuration.
+                                    if row.skip_destroy != lc.skip_destroy {
+                                        row.revision =
+                                            crate::revision::stamp(address, writer.run_id());
+                                    }
                                     row.skip_destroy = lc.skip_destroy;
                                     row.updated_at = chrono::Utc::now().to_rfc3339();
                                     let saved = serde_json::from_str(&row.attributes_json)?;
@@ -2477,6 +2489,7 @@ impl ResourceEngine {
                             row.schema_version = schema.as_deref().and_then(schema_version_of);
                             row.sensitive_attrs = marks.clone();
                             row.skip_destroy = lc.skip_destroy;
+                            row.revision = crate::revision::stamp(address, writer.run_id());
                             row.index_key = match index {
                                 Some(crate::config::types::ResourceIndex::Count(i)) => {
                                     Some(i.to_string())
@@ -10233,6 +10246,10 @@ async fn save_unchanged_row(
         row.sensitive_attrs = change.resave_marks.clone();
     }
     if let Some(skip) = change.save_skip_destroy {
+        // From this configuration, as the apply path stamps it (design 0008, 21.3).
+        if row.skip_destroy != skip {
+            row.revision = crate::revision::stamp(&change.address, None);
+        }
         row.skip_destroy = skip;
     }
     row.sensitive_attrs
