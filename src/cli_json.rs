@@ -122,7 +122,7 @@ pub struct ResourceObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
     pub provider_name: String,
-    /// A row with none recorded: 0, as plan JSON writes it.
+    /// A row with none recorded (`state show`'s "unknown"): 0, as plan JSON writes it.
     pub schema_version: i64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tainted: bool,
@@ -226,6 +226,8 @@ pub struct ProviderEntry {
 pub struct Drift {
     pub has_drift: bool,
     pub resource_drift: Vec<DriftEntry>,
+    /// The instances whose refresh failed (warned on stderr), so not compared.
+    pub refresh_failed: Vec<String>,
 }
 
 /// One entry of `resource_drift`, with oxid's `reason`.
@@ -248,6 +250,8 @@ pub struct DriftEntry {
     pub attributes: Vec<DriftAttribute>,
 }
 
+/// `resource_drift`'s `change` without `before` and `after`: whole objects would carry values
+/// the text output never shows; the masked attributes are in [`DriftEntry::attributes`].
 #[derive(Debug, Serialize)]
 pub struct DriftChange {
     pub actions: Vec<&'static str>,
@@ -278,7 +282,8 @@ pub struct ImportResource {
 }
 
 /// `init`: each provider and how it was installed, the Terraform state imported, if any, and
-/// the warnings the text output prints (the lock file, the git-ignore hint).
+/// the warnings the text output prints (the lock file, the git-ignore hint). Module
+/// installation lines are progress, for stderr.
 #[derive(Debug, Serialize)]
 pub struct Init {
     pub providers: Vec<InitProvider>,
@@ -328,6 +333,10 @@ pub struct ShowState {
 impl ShowState {
     /// The document of a state: `terraform_version` only beside `values`, as tofu writes it.
     pub fn new(values: Option<StateValues>) -> Self {
+        let empty = |v: &StateValues| {
+            v.outputs.is_empty() && v.root_module.as_object().is_none_or(|m| m.is_empty())
+        };
+        let values = values.filter(|v| !empty(v));
         ShowState {
             format_version: "1.0",
             terraform_version: values

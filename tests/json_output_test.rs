@@ -31,7 +31,7 @@ fn test_error_document_of_a_plain_error_is_internal() {
         json!({"format_version": "1", "error": {
             "code": "internal", "message": "loading: boom",
             "hint": "Not classified: read the message; if it is an oxid bug, report it.",
-            "next": "ask_human", "details": null}})
+            "next": "unknown", "details": null}})
     );
 }
 
@@ -102,7 +102,8 @@ fn test_code_table_is_well_formed() {
 }
 
 /// Every code a `Refused` is built with in `src/` is in the table, so no error document
-/// falls back to `internal`'s advice.
+/// falls back to `internal`'s advice. Literal codes only: one passed on (`code: r.code`) or
+/// named by a constant is not checked.
 #[test]
 fn test_every_raised_code_is_in_the_table() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -322,11 +323,12 @@ fn test_providers_drift_import_init_refresh_payloads() {
                     attributes: vec![],
                 },
             ],
+            refresh_failed: vec!["local_file.h".into()],
         }),
         concat!(
             r#"{"format_version":"1","has_drift":true,"resource_drift":["#,
             r#"{"address":"local_file.f","mode":"managed","type":"local_file","name":"f","provider_name":"registry.opentofu.org/hashicorp/local","change":{"actions":["update"]},"reason":"changed_outside","attributes":[{"path":"tags.Name","before":"\"a\"","after":"(sensitive value)"}]},"#,
-            r#"{"address":"local_file.g[0]","mode":"managed","type":"local_file","name":"g","index":0,"provider_name":null,"change":{"actions":["create"]},"reason":"not_in_state","attributes":[]}]}"#
+            r#"{"address":"local_file.g[0]","mode":"managed","type":"local_file","name":"g","index":0,"provider_name":null,"change":{"actions":["create"]},"reason":"not_in_state","attributes":[]}],"refresh_failed":["local_file.h"]}"#
         )
     );
     assert_eq!(
@@ -377,14 +379,22 @@ fn test_providers_drift_import_init_refresh_payloads() {
     );
 }
 
-/// As `tofu show -json` (1.11.5) prints an empty state and one with an output and a resource.
+/// The document's shape, as `tofu show -json` (1.11.5) prints an empty state and one with an
+/// output and a resource (the comparison with real tofu output comes with the wiring).
 #[test]
-fn test_show_state_matches_tofu() {
-    let empty = ShowState::new(None);
-    assert_eq!(
-        serde_json::to_string(&empty).unwrap(),
-        r#"{"format_version":"1.0"}"#
-    );
+fn test_show_state_has_tofus_shape() {
+    for empty in [
+        ShowState::new(None),
+        ShowState::new(Some(StateValues {
+            outputs: Default::default(),
+            root_module: json!({}),
+        })),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            r#"{"format_version":"1.0"}"#
+        );
+    }
     let state = ShowState::new(Some(StateValues {
         outputs: [(
             "o".to_string(),

@@ -129,7 +129,7 @@ pub const CODES: &[Code] = &[
     ),
     code(
         "internal",
-        "ask_human",
+        "unknown",
         "Not classified: read the message; if it is an oxid bug, report it.",
     ),
     code(
@@ -162,6 +162,8 @@ pub fn lookup(code: &str) -> Option<&'static Code> {
 
 /// The code of an error, in design 0004's order: `unsupported` by its text first, then the
 /// innermost [`Refused`], then the typed state errors and an interrupt; otherwise `internal`.
+/// A refusal is found only as the root error of its chain (`Refused::error`), not when given
+/// as `.context(...)`, which anyhow does not expose to `downcast_ref` on the chain.
 pub fn resolve(e: &anyhow::Error) -> &'static str {
     if e.chain()
         .any(|c| c.to_string().contains("not supported yet"))
