@@ -89,18 +89,14 @@ not one with a date.
 ## Module corpus results
 
 The latest compatibility run, an internal QA run whose full report is not published, used oxid
-**0.7.1** (2026-12-18) and compared plans only: 74 example configurations from 42
-widely used registry modules, planned offline and compared with OpenTofu 1.11.5. Nothing was
-created.
+**0.10.0** (2026-12-22) and compared plans only: 201 example configurations from widely used
+registry modules, planned offline and compared with OpenTofu 1.11.5. Nothing was created.
 
 | Result | Configurations |
 |---|---|
-| Same plan as OpenTofu | 20 |
-| Planned, with differences | 14 (4 of them planned something different, or installed a different module version, without an error; the other 10 differ in display or plan JSON only) |
-| Refused by oxid where OpenTofu got further | 27 |
-| Failed in both (an API the offline run did not answer, or a bug in the example) | 13 |
+| Same plan as OpenTofu | 129 (0.9.1 on the same corpus: 67) |
+| Planned, with differences | 12 (all differ in display only: 6 in `path.cwd`, because the two tools ran in different directories, and 6 in `plantimestamp()`, because the plans ran seconds apart; 4 of the 12 also show an object in azapi's `retry` attribute with quoted keys) |
+| Refused by oxid where OpenTofu got further | 1 (an `ephemeral` resource) |
+| Failed in both (an API the offline run did not answer, or a bug in the example) | 59 |
 
-0.8.0 fixed the causes of the 4 wrong plans and five of the causes of the refusals (see the
-[CHANGELOG](../CHANGELOG.md)). The two biggest blockers in that run, provisioners (8 of the 42
-modules) and ephemeral values (4 to 5 of them), are supported from 0.10.0. The results of a
-corpus run on 0.10 will replace this table when it is published.
+No configuration crashed, and none that planned the same on 0.9.1 differs on 0.10.0.
