@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased (0.11.0)
+
+### Upgrading from 0.10
+
+- **The state schema moves to version 11 when 0.11 first opens a database**, and oxid 0.10 then
+  refuses that database ("newer schema"). Upgrade every runner that shares a database (SQLite
+  file or PostgreSQL schema) together. Nothing is rewritten: rows from 0.10 simply have no
+  recorded revision until they are next written.
+- **Plans and applies can now be refused with `stale_config`.** In a git repository, oxid records
+  on each resource the commit that last wrote it, and refuses to update, replace or delete a
+  resource (or re-create one another branch deleted) when the current commit does not contain
+  that writer's configuration. Merge or rebase, or pass `-allow-stale` (recorded in the run).
+  CI with a depth-1 clone: in-place updates still apply (with a warning), but deletes and
+  replaces of resources written before the previous commit need the full history
+  (`actions/checkout` with `fetch-depth: 0`). Outside a git repository nothing changes, unless
+  a resource was last written from a git checkout: then changing it from a copy without `.git`
+  is refused too.
+
+### Safe concurrency
+
+- Every resource row and run records its configuration revision: `config_commit`,
+  `config_dirty`, `config_tree`, `config_worktree`, `config_hash`, `config_run_id`, queryable
+  with `oxid query` on SQLite and PostgreSQL.
+- The stale-write guard checks at plan and again at apply under the resource locks, so a saved
+  plan overtaken by another branch's apply is refused as `stale_config`. Squash merges, rebases
+  and merge checkouts are recognized by tree; a writer with uncommitted changes is trusted only by
+  its own checkout. Creating new resources is never blocked: two branches that each add one apply
+  concurrently.
+- `oxid workspace pin <commit-or-ref> [-advance]` and `oxid workspace unpin`: a pinned workspace
+  refuses (`pin_not_satisfied`) configurations whose commit does not contain the pin, and
+  uncommitted applies; in advance mode the pin follows each whole apply and applies to the
+  workspace run one at a time. Shown by `workspace show` (stderr), `workspace show -json` and
+  `oxid query`.
+- Known gaps: variable values from outside the repository, and root outputs, are not covered
+  ([State and safety](docs/state-and-safety.md#branches-and-stale-configurations)).
+
 ## v0.10.0 (2026-12-22)
 
 OpenTofu parity. Configurations written for OpenTofu 1.11 that oxid refused now plan and apply:

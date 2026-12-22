@@ -369,6 +369,9 @@ oxid apply                             # apply changes (exit 1 if you decline)
 oxid apply tfplan                      # apply exactly the saved plan, without a prompt (same -var/-var-file)
 oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy takes -json too)
 oxid apply --reason "rotate keys"      # record why with the run (0.9.0; any command; OXID_REASON too)
+oxid apply -allow-stale                # change resources last written from a commit this one lacks (0.11; recorded)
+oxid workspace pin <commit> [-advance] # plans and applies need a commit containing it (0.11)
+oxid workspace unpin                   # remove the pin
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
 oxid destroy -refresh=false            # destroy from stored state, without refreshing
 oxid destroy -suppress-forget-errors   # succeed when lifecycle.destroy = false left objects in place
@@ -637,7 +640,7 @@ document on standard output, everything else going to standard error:
 | `state replace-provider` | `from`, `to`, `replaced: [address]` |
 | `state migrate` | `dry_run`, `versions: [n]` |
 | `workspace list` | `workspaces`, `selected`, `overridden_by` (`OXID_WORKSPACE` or `TF_WORKSPACE`, or null) |
-| `workspace show` | `workspace` |
+| `workspace show`, `pin`, `unpin` | `workspace`, `pin` (`{commit, advance}`, or null) |
 | `workspace new`, `select`, `delete` | `workspace`, `created`, `selected`, `deleted` |
 | `providers` | `providers: [{address, constraint, locked_version}]` |
 | `drift` | `has_drift`, `resource_drift`, `refresh_failed: [address]` |
@@ -664,7 +667,9 @@ structured facts when a refusal has them (the addresses and construct of an `uns
 refusal, the target of an `encryption_enforced` one). Codes raised in 0.10 include `usage`,
 `lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch`, `pending_operations`,
 `schema_too_new`, `locks_lost`, `interrupted`, `unsupported` (oxid cannot run this yet; do not
-work around it), `encryption_enforced`, and `internal` for an error with no code of its own.
+work around it), `encryption_enforced`, and `internal` for an error with no code of its own;
+0.11 adds `stale_config` (its `details.stale` lists `{address, action, last_commit, last_run_id,
+current_commit, reason}`) and `pin_not_satisfied` ([State and safety](state-and-safety.md#branches-and-stale-configurations)).
 `src/agent/codes.rs` holds the full table of design 0004, and many of its codes are not raised
 yet: rely on the ones above. The refusals of a `cloud` block and of a backend oxid cannot import
 from still report `internal`. Error messages are masked with the run's secrets.
@@ -757,7 +762,8 @@ checked like `workspace select`, which refuses while either is set), the one `ox
 select` wrote to `.oxid/.workspace`, then `default`. As `tofu init`, `oxid init` creates the
 workspace `TF_WORKSPACE` (or `OXID_WORKSPACE`) names when it does not exist (unless the configuration
 has a backend or `terraform.tfstate.d/<name>`: oxid imports Terraform state only into `default`, so
-create it with `workspace new` and `import tfstate` its state); other commands refuse a missing one. `oxid workspace show` prints the workspace in use.
+create it with `workspace new` and `import tfstate` its state); other commands refuse a missing one. `oxid workspace show` prints the workspace in use (and, on
+stderr, its revision pin, if any).
 
 #### Locks and crashes
 
