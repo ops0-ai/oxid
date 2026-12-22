@@ -151,25 +151,28 @@ struct Cli {
     command: Commands,
 }
 
-/// The plan modes of design 0007 on plan, apply and destroy. `-replace`, `-refresh-only` and
-/// `-exclude` (with `-exclude-file`) stay hidden, and refused by `PlanOptions::refuse_unbuilt`,
-/// until the engine builds them.
+/// The plan modes of design 0007 on plan, apply and destroy.
 #[derive(clap::Args)]
 struct PlanModeArgs {
-    /// Replace this instance even if nothing else would (repeatable)
-    #[arg(long, hide = true, value_name = "ADDRESS")]
+    /// Force replacement of this resource instance, even if the plan would otherwise update it
+    /// or do nothing (repeatable)
+    #[arg(long, value_name = "ADDRESS")]
     replace: Vec<String>,
 
-    /// Only refresh state and root outputs; change no infrastructure
-    #[arg(long, hide = true)]
+    /// Select the refresh-only planning mode: check whether remote objects still match the
+    /// last apply, proposing no change to undo what changed outside oxid (an apply saves what
+    /// it found to state and root outputs)
+    #[arg(long)]
     refresh_only: bool,
 
-    /// Leave out this address and what depends on it (repeatable)
-    #[arg(long, hide = true, value_name = "ADDRESS")]
+    /// Leave out this resource and what depends on it; a destroy keeps it and what it
+    /// depends on (repeatable; not with -target)
+    #[arg(long, value_name = "ADDRESS")]
     exclude: Vec<String>,
 
-    /// Read `-exclude` addresses from this file, one per line (repeatable)
-    #[arg(long, hide = true, value_name = "FILE")]
+    /// Read `-exclude` addresses from this file, one per line, `#` starting a comment
+    /// (repeatable)
+    #[arg(long, value_name = "FILE")]
     exclude_file: Vec<std::path::PathBuf>,
 
     /// Read `-target` addresses from this file, one per line, `#` starting a comment
@@ -195,8 +198,6 @@ impl PlanModeArgs {
             replace: self.replace.clone(),
         };
         check_plan_modes(&opts)?;
-        // Before the command touches anything, as when they were unknown flags.
-        opts.refuse_unbuilt()?;
         Ok(opts)
     }
 }
@@ -426,9 +427,8 @@ enum Commands {
         mode: PlanModeArgs,
     },
 
-    /// Update state and root outputs to match the real objects, changing no infrastructure
-    /// (`apply -refresh-only -auto-approve`). Hidden until `-refresh-only` is built.
-    #[command(hide = true)]
+    /// Update state and root outputs to match the remote objects, changing no infrastructure
+    /// (`apply -refresh-only -auto-approve`)
     Refresh {
         /// Refresh only specific resource address(es) and what they depend on
         #[arg(short, long)]
@@ -1136,19 +1136,11 @@ async fn main() -> Result<()> {
             mode,
             ..
         } => mode.options(target, *refresh, true),
-        Commands::Refresh { target, .. } => {
-            let opts = PlanOptions {
-                refresh_only: true,
-                targets: target.clone(),
-                ..PlanOptions::default()
-            };
-            match opts.refuse_unbuilt() {
-                Ok(()) => Ok(opts),
-                Err(_) => Err(anyhow::anyhow!(
-                    "oxid refresh needs -refresh-only, which is not supported yet"
-                )),
-            }
-        }
+        Commands::Refresh { target, .. } => Ok(PlanOptions {
+            refresh_only: true,
+            targets: target.clone(),
+            ..PlanOptions::default()
+        }),
         _ => Ok(PlanOptions::default()),
     }
     .unwrap_or_else(|e| {
@@ -1741,7 +1733,8 @@ fn configured_providers(
                 );
             }
         }
-        for r in ws.resources.iter().chain(&ws.data_sources) {
+        let scoped = ws.checks.iter().filter_map(|c| c.data.as_ref());
+        for r in ws.resources.iter().chain(&ws.data_sources).chain(scoped) {
             let name = dag::resource_graph::provider_local_name(r);
             if !providers.contains_key(name) {
                 providers.insert(
@@ -2509,15 +2502,15 @@ async fn check_state_imported(
     Ok(())
 }
 
-/// The warning for `-target` (as Terraform's), naming the resources the plan leaves out
-/// that read an attribute of an instance it updates or replaces: they keep values computed
-/// from the old object until they are planned too.
+/// The warning for `-target` or `-exclude` (as OpenTofu's), naming the resources the plan
+/// leaves out that read an attribute of an instance it updates or replaces: they keep values
+/// computed from the old object until they are planned too.
 fn warn_targeting(
     workspace: &config::types::WorkspaceConfig,
-    targets: &[String],
+    opts: &PlanOptions,
     plan: &executor::engine::PlanSummary,
 ) {
-    if targets.is_empty() {
+    if opts.targets.is_empty() && opts.excludes.is_empty() {
         return;
     }
     // Only a warning: a failure to work out the list does not stop the run.
@@ -2525,7 +2518,7 @@ fn warn_targeting(
         tracing::warn!(error = %format!("{e:#}"), "Failed to list the dependents -target leaves out");
         Vec::new()
     });
-    print_targeting(&stale, false);
+    print_targeting(&stale, false, !opts.excludes.is_empty());
 }
 
 /// OpenTofu's deprecation warnings after a plan, each once: a deprecated root variable given a
@@ -2570,19 +2563,36 @@ fn warn_deprecations(
     }
 }
 
-/// The `-target` warning, listing `stale`: dependents left out (see [`warn_targeting`]). A
-/// destroy takes the targets' dependents too.
-fn print_targeting(stale: &[String], destroy: bool) {
+/// The `-target` (or, with `exclude`, `-exclude`) warning, listing `stale`: dependents left
+/// out (see [`warn_targeting`]). A destroy takes the targets' dependents too, and keeps what the
+/// excluded depend on.
+fn print_targeting(stale: &[String], destroy: bool, exclude: bool) {
     output::json_ui::warn_later(
         "Resource targeting is in effect",
-        "You are creating a plan with the -target option, which means that the result of this plan may not represent all of the changes requested by the current configuration.\n\nThe -target option is not for routine use, and is provided only for exceptional situations such as recovering from errors or mistakes, or when oxid specifically suggests to use it as part of an error message.",
+        "You are creating a plan with either the -target option or the -exclude option, which means that the result of this plan may not represent all of the changes requested by the current configuration.\n\nThe -target and -exclude options are not for routine use, and are provided only for exceptional situations such as recovering from errors or mistakes, or when oxid specifically suggests to use it as part of an error message.",
     );
-    let warning = "warning:".yellow().bold();
-    if destroy {
+    if output::json_ui::enabled() {
+        return;
+    }
+    // OpenTofu's summary line, as the probes compare it.
+    let warning = "Warning:".yellow().bold();
+    if destroy && exclude {
+        eprintln!(
+            "\n{warning} Resource targeting is in effect: the excluded resources and what they \
+             depend on are kept, everything else is planned for destruction; run `oxid plan` to \
+             see what else is pending.\n"
+        );
+    } else if destroy {
         eprintln!(
             "\n{warning} Resource targeting is in effect: only the targeted resources and those \
              that depend on them are planned for destruction; run `oxid plan` to see what else \
              is pending.\n"
+        );
+    } else if stale.is_empty() && exclude {
+        eprintln!(
+            "\n{warning} Resource targeting is in effect: the excluded resources and what \
+             depends on them are left out of this plan; run `oxid plan` to see what else is \
+             pending.\n"
         );
     } else if stale.is_empty() {
         eprintln!(
@@ -2593,7 +2603,7 @@ fn print_targeting(stale: &[String], destroy: bool) {
         eprintln!(
             "\n{warning} Resource targeting is in effect, and it leaves out resources that read \
              an attribute this run changes. They keep the old values until they are planned too \
-             (add them with -target, or run `oxid plan`):"
+             (plan them too, or run `oxid plan`):"
         );
         for address in stale {
             eprintln!("  - {address}");
@@ -2817,10 +2827,13 @@ async fn cmd_plan(
         output::json_ui::check_results(&plan.checks);
     } else {
         output::formatter::print_resource_plan(&plan, targets);
+        output::formatter::print_check_results(&plan.checks);
     }
     match destroy {
-        true if !targets.is_empty() => print_targeting(&[], true),
-        _ => warn_targeting(&workspace, targets, &plan),
+        true if !targets.is_empty() || !opts.excludes.is_empty() => {
+            print_targeting(&[], true, !opts.excludes.is_empty())
+        }
+        _ => warn_targeting(&workspace, opts, &plan),
     }
     warn_deprecations(cli, &workspace, &plan);
     output::json_ui::flush_warnings();
@@ -3384,7 +3397,6 @@ async fn cmd_apply(
     if plan_opts.refresh_only {
         operation = state::models::operation::REFRESH;
     }
-    let targets = plan_opts.targets.clone();
     // A plan made stale by another run is made again with the same command.
     let replan = replan_advice(&plan_opts, plan_file, auto_approve);
     // Shown before the prompt; applied without one, once the locks are taken and the plan is
@@ -3396,9 +3408,16 @@ async fn cmd_apply(
                 output::json_ui::plan(&plan, plan_file.is_some());
                 output::json_ui::check_results(&plan.checks);
             }
-            false => output::formatter::print_resource_plan(&plan, &[]),
+            false => {
+                output::formatter::print_resource_plan(&plan, &[]);
+                // Before a prompt, as OpenTofu; applied without one, the apply's own results
+                // follow (the checks run again), unless nothing is applied.
+                if !auto_approve || !plan.has_changes() {
+                    output::formatter::print_check_results(&plan.checks);
+                }
+            }
         }
-        warn_targeting(&workspace, &targets, &plan);
+        warn_targeting(&workspace, &plan_opts, &plan);
         warn_deprecations(cli, &workspace, &plan);
     };
     // Resource versions the plan is based on (read with the states it planned from);
@@ -3477,7 +3496,7 @@ async fn cmd_apply(
 
     // Lock only what this run changes (a move: both addresses), so applies on disjoint
     // resources can run concurrently against the same state.
-    let changed: Vec<String> = plan
+    let mut changed: Vec<String> = plan
         .changes
         .iter()
         .filter(|c| {
@@ -3493,6 +3512,14 @@ async fn cmd_apply(
         .flat_map(|c| [Some(c.address.clone()), c.moved_from.clone()])
         .flatten()
         .collect();
+    // Only check reads: they write nothing, but the outputs are stored under a lock. Only then,
+    // so other applies do not wait on the checks' data sources.
+    if changed.is_empty() {
+        changed = (plan.changes.iter())
+            .filter(|c| c.action_reason.as_deref() == Some("read_because_check_nested"))
+            .map(|c| c.address.clone())
+            .collect();
+    }
     // A saved plan's providers are configured here, before the locks, as a fresh plan's
     // were: its run row then records their cloud identities (design 0006, 5.1).
     if plan_file.is_some() {
@@ -3689,6 +3716,16 @@ async fn cmd_apply(
     Ok(())
 }
 
+/// `v` with every unknown part null.
+fn null_unknowns(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(null_unknowns),
+        serde_json::Value::Object(map) => map.values_mut().for_each(null_unknowns),
+        other if executor::unknown::is_unknown(other) => *other = serde_json::Value::Null,
+        _ => {}
+    }
+}
+
 /// A failed run's `runs.error_message`: the errors as shown, every secret this run noted
 /// (sensitive and ephemeral values) masked once more.
 fn run_error_message(text: &str) -> String {
@@ -3708,8 +3745,6 @@ fn failure_message(results: &[dag::walker::NodeResult]) -> Option<String> {
 }
 
 /// `refresh --json`'s payload: what the refresh-only plan wrote (only `refresh` enables it).
-/// shortcut: never reached while `refresh` is refused (`-refresh-only` unbuilt), so untested;
-/// test it end to end when track C2's refresh-only lands.
 fn emit_refreshed(plan: &executor::engine::PlanSummary) {
     let (gone, refreshed): (Vec<_>, Vec<_>) = (plan.changes.iter())
         .filter(|c| c.refreshed)
@@ -4333,8 +4368,13 @@ async fn store_outputs(
         // Again: a value unknown at plan (a data source read at apply, a function of an
         // unknown) may carry its marks only now.
         executor::engine::refuse_sensitive_output(output, &typed)?;
-        let value = executor::eval::to_json(&typed)
+        let mut value = executor::eval::to_json(&typed)
             .with_context(|| format!("output \"{}\"", output.name))?;
+        // An object found gone reads as unknown: stored null, as OpenTofu stores an output it
+        // cannot know (`UnknownAsNull`).
+        if plan.refresh_only {
+            null_unknowns(&mut value);
+        }
         if output::json_ui::enabled() {
             let mut plain = value.clone();
             crate::cty::json::strip_wrappers(&mut plain);
@@ -4487,11 +4527,6 @@ async fn cmd_destroy(
     let (targets, excludes, refresh) = (opts.targets.as_slice(), &opts.excludes, opts.refresh);
     // Neither -target nor -exclude: everything is destroyed.
     let whole = targets.is_empty() && excludes.is_empty();
-    // `engine.destroy` selects by `targets` alone: with only excludes it would destroy what they
-    // keep. Refused here too until it selects by the excludes.
-    if !excludes.is_empty() {
-        bail!("flag provided but not defined: -exclude");
-    }
     tracing::info!(
         event = "command.destroy",
         auto_approve = auto_approve,
@@ -4501,7 +4536,7 @@ async fn cmd_destroy(
     );
     if !whole {
         // Destroying a target destroys its dependents too: none is left out.
-        print_targeting(&[], true);
+        print_targeting(&[], true, !excludes.is_empty());
     }
     if output::json_ui::enabled() && !auto_approve {
         bail!(
@@ -4557,17 +4592,15 @@ async fn cmd_destroy(
             }
             println!("{}", "No resources in state. Nothing to destroy.".dimmed());
         } else {
-            let flag = match targets.is_empty() {
-                true => "-exclude",
-                false => "-target",
+            let message = if rows.is_empty() {
+                "No resources in state. Nothing to destroy."
+            } else if targets.is_empty() {
+                "Every resource in state is excluded or is what an excluded one depends on. \
+                 Nothing to destroy."
+            } else {
+                "No resources in state match the given -target addresses. Nothing to destroy."
             };
-            println!(
-                "{}",
-                format!(
-                    "No resources in state match the given {flag} addresses. Nothing to destroy."
-                )
-                .dimmed()
-            );
+            println!("{}", message.dimmed());
         }
         return Ok(());
     }
@@ -4722,14 +4755,12 @@ async fn cmd_destroy(
         )
         .await?;
         let run_id = run.id.as_str();
-        // `destroy` selects by `targets` alone: `-exclude` stays refused (`destroy_addresses`)
-        // until it selects by the excludes too.
         let destroyed = engine
-            .destroy(
+            .destroy_excluding(
                 &workspace,
                 Arc::clone(&backend),
                 &ws.id,
-                targets,
+                (targets, excludes),
                 Some(run_id),
                 refreshed.as_ref(),
             )

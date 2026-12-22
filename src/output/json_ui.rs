@@ -414,7 +414,7 @@ pub fn error(e: &anyhow::Error) {
 /// A diagnostic's summary and detail from an error's text: a provider's own diagnostic
 /// (`…Provider errors:\n<summary>: <detail>`) as the provider gave it, else the first line and
 /// the rest.
-fn split_error(text: &str) -> (String, String) {
+pub fn split_error(text: &str) -> (String, String) {
     // `<address>: Resource postcondition failed: <message>`: OpenTofu's summary and detail.
     for kind in [
         "Resource precondition failed",

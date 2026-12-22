@@ -235,14 +235,6 @@ impl Default for PlanOptions {
     }
 }
 
-impl PlanOptions {
-    /// Refuse the modes not built yet. Every mode is built now: nothing is refused, and the
-    /// callers can go.
-    pub fn refuse_unbuilt(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// A `check` block's result: after plan and after apply.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CheckResult {
@@ -2866,7 +2858,7 @@ impl ResourceEngine {
                             Ok(r) => r,
                             // A `check` block's: a warning, and its check is not evaluated.
                             Err(e) if scoped_check.is_some() => {
-                                warn_check_read(&e);
+                                warn_check_read(address, &e);
                                 lock(&failed_reads).insert(address.clone());
                                 return Ok(None);
                             }
@@ -5881,7 +5873,7 @@ impl NodePlanner {
                         // Read at apply, unknown until then; its check is not evaluated. Only
                         // a warning, so the UI's read ends without an error.
                         crate::output::json_ui::apply_done(address, Ok(None));
-                        warn_check_read(&e);
+                        warn_check_read(address, &e);
                         let base = super::eval::type_key(address);
                         let planned =
                             planned_data_object(self.scope().unplanned(&base), &configured);
@@ -6278,9 +6270,16 @@ const READ_BECAUSE_CHECK_NESTED: &str = "read_because_check_nested";
 
 /// A `check` block's scoped data source could not be read: OpenTofu's warning (the provider's
 /// diagnostic), never an error.
-fn warn_check_read(e: &anyhow::Error) {
-    eprintln!("\n{} {e:#}\n", "Warning:".yellow().bold());
-    crate::output::json_ui::warn_later(&e.to_string(), &e.root_cause().to_string());
+fn warn_check_read(address: &str, e: &anyhow::Error) {
+    let text = super::eval::mask_run_secrets(&format!("{e:#}"));
+    let (summary, detail) = crate::output::json_ui::split_error(&text);
+    match crate::output::json_ui::enabled() {
+        true => crate::output::json_ui::warn_later(&summary, &detail),
+        false => eprintln!(
+            "\n{} {summary}\n\n  with {address},\n\n{detail}\n",
+            "Warning:".yellow().bold()
+        ),
+    }
 }
 
 /// A `check` block's result in `ctx` (its module instance): each assertion evaluated as

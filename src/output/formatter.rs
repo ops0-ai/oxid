@@ -409,6 +409,7 @@ fn reason_line(change: &PlannedChange) -> Option<String> {
             Some(Key::Int(_)) => "resource does not use count".to_string(),
             Some(Key::Str(_)) => "resource does not use for_each".to_string(),
         },
+        "delete_because_enabled_false" => return Some("(because enabled is false)".into()),
         "read_because_config_unknown" => {
             return Some("(config refers to values not yet known)".into())
         }
@@ -643,6 +644,10 @@ fn attribute_lines(
             && (change.sensitive_attrs.iter().chain(&change.new_sensitive))
                 .any(|p| crate::cty::path::path_steps(p).0 == k)
     };
+    // An import that changes nothing shows the whole object, as OpenTofu 1.11.5 does.
+    let whole = change.action == ResourceAction::NoOp
+        && change.importing.is_some()
+        && change.moved_from.is_none();
     // (sign, name, value) of each attribute shown.
     let mut lines: Vec<(char, &str, String)> = Vec::new();
     let mut hidden = 0;
@@ -695,7 +700,7 @@ fn attribute_lines(
                     continue;
                 }
                 let (sign, v) = match (old == new, masked(k)) {
-                    (true, _) if !important(k) && !marks_change(k) => {
+                    (true, _) if !whole && !important(k) && !marks_change(k) => {
                         hidden += 1;
                         continue;
                     }
