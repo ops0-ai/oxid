@@ -332,7 +332,7 @@ jobs:
           # Provenance comes from attest-build-provenance below.
           provenance: false
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign the image (keyless, GitHub OIDC)
         env:
@@ -387,7 +387,7 @@ jobs:
             --target ${{ matrix.target }} --override-filename ${{ matrix.artifact }}.cdx
           mv ${{ matrix.artifact }}.cdx.json artifacts/
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign the tarball (keyless, GitHub OIDC)
         run: |
