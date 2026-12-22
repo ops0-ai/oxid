@@ -33,11 +33,13 @@ mod stdout;
 
 mod agent;
 mod cli_json;
+mod cloud_auth;
 mod config;
 mod cty;
 mod dag;
 mod executor;
 mod hcl;
+mod os_process;
 mod output;
 mod planner;
 mod private_fs;
@@ -1387,13 +1389,13 @@ async fn main() -> Result<()> {
             output::json_ui::error(e);
         }
         if e.downcast_ref::<state::lock::Interrupted>().is_none() {
-            provider::protocol::kill_live_providers();
+            provider::transport::kill_live_providers();
             telemetry::exit(1);
         }
     }
     if let Some(e) = result.as_ref().err() {
         if e.downcast_ref::<state::lock::Interrupted>().is_some() {
-            provider::protocol::kill_live_providers();
+            provider::transport::kill_live_providers();
             eprintln!("\n{}", "Interrupted. State locks were released.".yellow());
             telemetry::exit(130);
         }
@@ -1574,11 +1576,8 @@ async fn cmd_show_state(cli: &Cli) -> Result<()> {
 
 /// The instance key of `address` as state JSON writes `index`: a number or a string.
 fn instance_key(address: &str) -> Option<serde_json::Value> {
-    use config::address::{Address, Key};
-    match Address::parse(address).ok()?.key? {
-        Key::Int(n) => Some(n.into()),
-        Key::Str(s) => Some(s.into()),
-    }
+    let key = config::address::Address::parse(address).ok()?.key?;
+    Some(state::models::instance_key(key))
 }
 
 fn resolve_backend_config() -> StateBackendConfig {
@@ -2262,7 +2261,7 @@ async fn existing_tfstate(
         Some(remote) => {
             let source = match remote {
                 BackendConfig::S3 { bucket, key, .. } => format!("s3://{bucket}/{key}"),
-                BackendConfig::Unsupported { backend_type } => format!("{backend_type} backend"),
+                BackendConfig::Other { backend_type, .. } => format!("{backend_type} backend"),
                 BackendConfig::Local { .. } => unreachable!("matched above"),
             };
             println!();
@@ -2757,7 +2756,7 @@ async fn check_state_imported(
             path.is_file().then(|| path.display().to_string())
         }
         Some(BackendConfig::S3 { bucket, key, .. }) => Some(format!("s3://{bucket}/{key}")),
-        Some(BackendConfig::Unsupported { backend_type }) => {
+        Some(BackendConfig::Other { backend_type, .. }) => {
             Some(format!("the {backend_type} backend"))
         }
     };
@@ -3099,7 +3098,9 @@ async fn cmd_plan(
             sha256: sha256_hex(body.as_bytes()),
             body,
         };
-        write_private_file(Path::new(path), &serde_json::to_vec(&file)?)
+        let sealed =
+            state::crypto::seal_file(state::crypto::FileKind::Plan, serde_json::to_vec(&file)?)?;
+        write_private_file(Path::new(path), &sealed)
             .context(format!("Failed to write plan file: {}", path))?;
         // Then its run row, best effort: the file does not need it (it names its maker).
         provenance.plan_sha256 = Some(file.sha256.clone());
@@ -3434,6 +3435,7 @@ fn read_plan_file(
     origin: &mut Option<PlanOrigin>,
 ) -> Result<SavedPlan<executor::engine::PlanSummary>> {
     let data = std::fs::read(path).context(format!("Failed to read plan file: {}", path))?;
+    let data = state::crypto::open_file(state::crypto::FileKind::Plan, data)?;
     // Parse errors are not shown: serde's messages can quote values, which may be secrets.
     let file: PlanFile = serde_json::from_slice(&data).map_err(|_| {
         anyhow::anyhow!(
@@ -3593,11 +3595,7 @@ fn saved_plan_for(
 fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let _ = std::fs::remove_file(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut file = opts.open(path)?;
+    let mut file = private_fs::create_new(path)?;
     file.write_all(data)?;
     file.sync_all()?;
     Ok(())
@@ -4342,7 +4340,9 @@ fn state_write_failed(
     let json = serde_json::to_vec_pretty(&file).unwrap_or_default();
     let path = Path::new(&cli.working_dir).join(format!("errored-{run_id}.json"));
     let n = summary.unsaved.len();
-    Some(match write_private_file(&path, &json) {
+    let written = state::crypto::seal_file(state::crypto::FileKind::Errored, json.clone())
+        .and_then(|sealed| write_private_file(&path, &sealed));
+    Some(match written {
         Ok(()) => anyhow::anyhow!(
             "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in state; \
              they were written to {}. Fix the cause (e.g. free disk space), then run \
@@ -6165,10 +6165,10 @@ async fn replace_provider(
 /// holding the same object is left as it is; one holding another object is reported.
 async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> Result<()> {
     use state::models::RowWrite;
-    let data: executor::journal::ErroredFile = serde_json::from_slice(
-        &std::fs::read(file).with_context(|| format!("Failed to read {file}"))?,
-    )
-    .with_context(|| format!("{file} is not an oxid errored-objects file"))?;
+    let bytes = std::fs::read(file).with_context(|| format!("Failed to read {file}"))?;
+    let bytes = state::crypto::open_file(state::crypto::FileKind::Errored, bytes)?;
+    let data: executor::journal::ErroredFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{file} is not an oxid errored-objects file"))?;
     if data.format_version != executor::journal::ERRORED_FORMAT_VERSION {
         bail!(
             "{file} has format version {}; this oxid reads version {}",
@@ -7941,6 +7941,9 @@ async fn cmd_blast_radius(
                 dag::resource_graph::DagNode::DataSource { resource_type, .. } => {
                     format!("data.{}", resource_type)
                 }
+                dag::resource_graph::DagNode::Ephemeral { resource_type, .. } => {
+                    format!("ephemeral.{resource_type}")
+                }
                 dag::resource_graph::DagNode::Output { .. }
                 | dag::resource_graph::DagNode::Barrier { .. }
                 | dag::resource_graph::DagNode::Check { .. } => "output".to_string(),
@@ -7993,7 +7996,8 @@ async fn cmd_blast_radius(
                     dag::resource_graph::DagNode::DataSource { .. } => "~".blue(),
                     dag::resource_graph::DagNode::Output { .. }
                     | dag::resource_graph::DagNode::Barrier { .. }
-                    | dag::resource_graph::DagNode::Check { .. } => "~".dimmed(),
+                    | dag::resource_graph::DagNode::Check { .. }
+                    | dag::resource_graph::DagNode::Ephemeral { .. } => "~".dimmed(),
                 };
                 let kind = match &graph[*idx] {
                     dag::resource_graph::DagNode::Output { .. } => " (output)".dimmed(),

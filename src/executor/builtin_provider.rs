@@ -412,6 +412,11 @@ async fn fetch_state(
                 role_arn: None,
                 endpoint,
                 profile: text("profile")?,
+                assume_role: None,
+                assume_role_with_web_identity: None,
+                workspace_key_prefix: None,
+                use_path_style: false,
+                sts_endpoint: None,
                 non_literal: Vec::new(),
             };
             crate::state::remote::fetch_remote_state(&backend).await

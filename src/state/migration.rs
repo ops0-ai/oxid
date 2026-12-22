@@ -144,6 +144,23 @@ ALTER TABLE workspaces ADD COLUMN pin_tree TEXT;
 ALTER TABLE workspaces ADD COLUMN pin_advance BOOLEAN NOT NULL DEFAULT FALSE
 ";
 
+/// Migration 12 (design 0008, 8.3 and 8.7): each workspace's data keys, wrapped by the key
+/// provider's key. Applied only by `oxid state encryption enable`, never on open, so it is not
+/// in [`SQLITE_MIGRATIONS`]; track X runs it.
+pub const SQLITE_V12: &str = "
+CREATE TABLE IF NOT EXISTS encryption_keys (
+    workspace_id TEXT NOT NULL,
+    kid TEXT NOT NULL,
+    wrapped_dek BLOB NOT NULL,
+    key_provider TEXT NOT NULL,
+    provider_meta TEXT,
+    created_at TEXT NOT NULL,
+    retired_at TEXT,
+    PRIMARY KEY (workspace_id, kid),
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+)
+";
+
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
 pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[

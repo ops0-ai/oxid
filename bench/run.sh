@@ -31,6 +31,9 @@ OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
 WORK=${BENCH_WORK:-$(mktemp -d -t oxid-bench)}
 export TF_PLUGIN_CACHE_DIR=${TF_PLUGIN_CACHE_DIR:-$HOME/.cache/oxid-bench/plugin-cache}
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1 NO_COLOR=1
+# Agent mode stays off here, even when an agent runs this script (design 0008, 12.2).
+export OXID_AGENT_DETECT=0
+unset OXID_AGENT_ID
 mkdir -p "$TF_PLUGIN_CACHE_DIR" "$WORK/res" "$REPO/bench/results"
 
 STEPS="init apply plan plan_norefresh destroy"

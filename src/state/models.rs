@@ -235,6 +235,14 @@ pub fn tfstate_index_key(key: Option<&serde_json::Value>) -> Option<String> {
     })
 }
 
+/// An address's instance key as Terraform state writes `index_key`: a number or a string.
+pub fn instance_key(key: crate::config::address::Key) -> serde_json::Value {
+    match key {
+        crate::config::address::Key::Int(n) => n.into(),
+        crate::config::address::Key::Str(s) => s.into(),
+    }
+}
+
 /// Decode a Terraform state instance's base64 `private` field (invalid or empty: none).
 pub fn decode_tfstate_private(private: Option<&str>) -> Option<Vec<u8>> {
     use base64::Engine;
@@ -1166,10 +1174,7 @@ impl TfState {
                 ));
                 continue;
             };
-            let index_key = parsed.key.map(|k| match k {
-                crate::config::address::Key::Int(n) => serde_json::Value::from(n),
-                crate::config::address::Key::Str(k) => serde_json::Value::String(k),
-            });
+            let index_key = parsed.key.map(instance_key);
             let mut attributes = serde_json::from_str(&r.attributes_json)
                 .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
             // Dynamic values oxid keeps with their type, in Terraform's form.

@@ -22,6 +22,7 @@ pub fn yaml_to_workspace(yaml: &YamlConfig) -> Result<WorkspaceConfig> {
             config_default: Some(yaml_value_to_expression(value)),
             ephemeral: false,
             deprecated: None,
+            const_value: false,
         });
     }
 
@@ -36,6 +37,8 @@ pub fn yaml_to_workspace(yaml: &YamlConfig) -> Result<WorkspaceConfig> {
             name: name.clone(),
             source: module.source.clone(),
             version: module.version.clone(),
+            source_expr: None,
+            version_expr: None,
             count: None,
             for_each: None,
             depends_on: module.depends_on.clone(),

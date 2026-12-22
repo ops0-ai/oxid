@@ -2925,6 +2925,7 @@ impl ResourceEngine {
                         Ok(None)
                     }
                     DagNode::Barrier { .. } => Ok(None),
+                    DagNode::Ephemeral { ref address, .. } => Err(not_built_ephemeral(address)),
                 }
             })
         });
@@ -5213,7 +5214,10 @@ impl NodeScopes {
             DagNode::DataSource { config, index, .. } => {
                 ctx.with_node_instance(config, true, index.as_ref())
             }
-            DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => ctx,
+            DagNode::Output { .. }
+            | DagNode::Barrier { .. }
+            | DagNode::Check { .. }
+            | DagNode::Ephemeral { .. } => ctx,
         }
     }
 }
@@ -5974,6 +5978,7 @@ impl NodePlanner {
                 Ok(None)
             }
             DagNode::Output { .. } | DagNode::Barrier { .. } => Ok(None),
+            DagNode::Ephemeral { address, .. } => Err(not_built_ephemeral(address)),
         }
     }
 
@@ -6309,6 +6314,16 @@ fn warn_check_read(address: &str, e: &anyhow::Error) {
             "Warning:".yellow().bold()
         ),
     }
+}
+
+/// The refusal of an ephemeral instance's node, which nothing builds yet.
+fn not_built_ephemeral(address: &str) -> anyhow::Error {
+    crate::state::error::Refused::error(
+        "unsupported",
+        format!(
+            "{address}: ephemeral resources are not built yet (track C, design 0008 section 3.6)"
+        ),
+    )
 }
 
 /// A `check` block's result in `ctx` (its module instance): each assertion evaluated as
@@ -8709,7 +8724,10 @@ fn collect_read_resources(
             }
         }
         // Orders only: passes no value on.
-        DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => {}
+        DagNode::Output { .. }
+        | DagNode::Barrier { .. }
+        | DagNode::Check { .. }
+        | DagNode::Ephemeral { .. } => {}
     }
 }
 

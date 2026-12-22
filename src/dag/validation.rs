@@ -100,13 +100,14 @@ pub fn check_destroy_references(ws: &WorkspaceConfig, module: &str) -> anyhow::R
             continue;
         }
         let what = format!("{}.{}", r.resource_type, r.name);
-        let own = r.connection.iter().flat_map(|c| c.values());
+        let own = r.connection.iter().flat_map(|c| c.expressions());
         for e in own {
             check_destroy_expression(e)
                 .map_err(|m| anyhow::anyhow!("{}: {m}", at(what.clone(), None)))?;
         }
         for p in destroy {
-            let exprs = (p.config.values()).chain(p.connection.iter().flat_map(|c| c.values()));
+            let exprs =
+                (p.config.values()).chain(p.connection.iter().flat_map(|c| c.expressions()));
             for e in exprs {
                 check_destroy_expression(e).map_err(|m| {
                     anyhow::anyhow!("{}: {m}", at(what.clone(), p.location.as_ref()))
@@ -116,7 +117,8 @@ pub fn check_destroy_references(ws: &WorkspaceConfig, module: &str) -> anyhow::R
     }
     for rm in &ws.removed {
         for p in &rm.provisioners {
-            let exprs = (p.config.values()).chain(p.connection.iter().flat_map(|c| c.values()));
+            let exprs =
+                (p.config.values()).chain(p.connection.iter().flat_map(|c| c.expressions()));
             for e in exprs {
                 check_destroy_expression(e).map_err(|m| {
                     let what = format!("removed {{ from = {} }}", rm.from);

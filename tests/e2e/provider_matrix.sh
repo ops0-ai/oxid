@@ -32,6 +32,9 @@ CASES=${*:-random noblock indexed null time functions tls local external archive
 ROOT=$(mktemp -d -t oxid-matrix)
 RUN_ID=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)
 export NO_COLOR=1
+# Agent mode stays off here, even when an agent runs this script (design 0008, 12.2).
+export OXID_AGENT_DETECT=0
+unset OXID_AGENT_ID
 mkdir -p "$CACHE"
 
 RESULTS="$ROOT/results"; : > "$RESULTS"   # case|init|plan|apply|noop|destroy|verdict

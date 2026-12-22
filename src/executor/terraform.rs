@@ -150,7 +150,7 @@ pub async fn run_terraform(
         .stderr(std::process::Stdio::piped());
 
     // Not while a provider's watchdog pipe may still be inheritable (see `SPAWNING`).
-    let spawning = crate::provider::protocol::SPAWNING
+    let spawning = crate::provider::transport::SPAWNING
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let spawned = cmd.spawn();

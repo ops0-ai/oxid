@@ -1,4 +1,6 @@
 pub mod backend;
+pub mod backends;
+pub mod crypto;
 pub mod error;
 pub mod lock;
 pub mod migration;

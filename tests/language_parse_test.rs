@@ -101,7 +101,7 @@ const PROVISIONERS: &str = r#"resource "terraform_data" "a" {
 fn provisioners_are_parsed_in_order() {
     let ws = hcl(PROVISIONERS).unwrap();
     let r = &ws.resources[0];
-    assert_eq!(r.connection.as_ref().unwrap()["host"], lit("h"));
+    assert_eq!(r.connection.as_ref().unwrap().settings["host"], lit("h"));
     let p = &r.provisioners;
     let types: Vec<&str> = p.iter().map(|p| p.provisioner_type.as_str()).collect();
     assert_eq!(types, ["local-exec", "remote-exec", "file"]);
@@ -116,7 +116,7 @@ fn provisioners_are_parsed_in_order() {
         (ProvisionerWhen::Destroy, OnFailure::Continue)
     );
     let conn = p[1].connection.as_ref().unwrap();
-    assert_eq!(conn["host"], reference("self.input"));
+    assert_eq!(conn.settings["host"], reference("self.input"));
     assert!(!p[1].config.contains_key("when") && !p[1].config.contains_key("connection"));
     assert_eq!(
         (p[2].when, p[2].on_failure),
@@ -143,7 +143,7 @@ fn provisioners_are_parsed_in_order() {
     )
     .unwrap();
     let r = &ws.resources[0];
-    assert_eq!(r.connection.as_ref().unwrap()["host"], lit("h"));
+    assert_eq!(r.connection.as_ref().unwrap().settings["host"], lit("h"));
     let p = &r.provisioners;
     assert_eq!(p.len(), 2);
     assert_eq!(p[0].provisioner_type, "local-exec");
@@ -152,7 +152,7 @@ fn provisioners_are_parsed_in_order() {
         ("remote-exec", ProvisionerWhen::Destroy, OnFailure::Continue)
     );
     assert_eq!(
-        p[1].connection.as_ref().unwrap()["host"],
+        p[1].connection.as_ref().unwrap().settings["host"],
         reference("self.input")
     );
 }

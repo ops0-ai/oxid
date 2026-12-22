@@ -1,0 +1,6 @@
+# What every process cargo runs here sees, the test suite's oxid children included.
+[env]
+# Agent mode is not detected from the environment (CLAUDECODE, AI_AGENT) in this repository's
+# own builds and tests, which agents run (design 0008, 12.2), whatever the shell exports; a test
+# that wants it sets the variable on its own command.
+OXID_AGENT_DETECT = { value = "0", force = true }

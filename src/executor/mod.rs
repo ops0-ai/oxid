@@ -1,5 +1,6 @@
 pub mod builtin_provider;
 pub mod engine;
+pub mod ephemeral;
 pub mod eval;
 mod funcspec;
 pub mod functions;

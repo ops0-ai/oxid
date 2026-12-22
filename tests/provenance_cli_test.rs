@@ -321,14 +321,17 @@ fn human_or_unknown(db: &Db) {
     );
 
     // No USER or LOGNAME: the kernel's uid.
-    std::fs::write(d.join("main.tf"), with_c()).unwrap();
-    ok(&oxid(db, d, APPLY, &[]));
-    // SAFETY: geteuid has no preconditions.
-    let uid = format!("uid:{}", unsafe { libc::geteuid() });
-    let run = last_run(db, d, "apply");
-    assert_eq!(run["actor"], uid.as_str());
-    assert_eq!(run["os_user"], uid.as_str());
-    assert_eq!(run["actor_source"], "os");
+    #[cfg(unix)]
+    {
+        std::fs::write(d.join("main.tf"), with_c()).unwrap();
+        ok(&oxid(db, d, APPLY, &[]));
+        // SAFETY: geteuid has no preconditions.
+        let uid = format!("uid:{}", unsafe { libc::geteuid() });
+        let run = last_run(db, d, "apply");
+        assert_eq!(run["actor"], uid.as_str());
+        assert_eq!(run["os_user"], uid.as_str());
+        assert_eq!(run["actor_source"], "os");
+    }
 }
 both!(
     human_or_unknown,

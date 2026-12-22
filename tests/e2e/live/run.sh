@@ -30,6 +30,9 @@ if [ -z "${RUN_ID:-}" ]; then
 fi
 [[ $RUN_ID =~ ^oxid-live-[a-z0-9]{6,12}$ ]] || { echo "bad RUN_ID: $RUN_ID" >&2; exit 2; }
 export TF_VAR_run_id=$RUN_ID TF_VAR_project=$GCP_PROJECT NO_COLOR=1
+# Agent mode stays off here, even when an agent runs this script (design 0008, 12.2).
+export OXID_AGENT_DETECT=0
+unset OXID_AGENT_ID
 WORK=${OXID_LIVE_DIR:-$HOME/.cache/oxid-e2e/live}/$RUN_ID/$CLOUD
 oxid() { (cd "$WORK" && "$OXID_BIN" "$@"); }
 

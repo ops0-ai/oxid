@@ -657,13 +657,23 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
             role_arn: attrs.remove("role_arn"),
             endpoint: attrs.remove("endpoint"),
             profile: attrs.remove("profile"),
+            assume_role: None,
+            assume_role_with_web_identity: None,
+            workspace_key_prefix: None,
+            use_path_style: false,
+            sts_endpoint: None,
             non_literal,
         },
         "local" => BackendConfig::Local {
             path: attrs.remove("path"),
             non_literal,
         },
-        _ => BackendConfig::Unsupported { backend_type },
+        // Its settings are not kept: nothing reads them yet.
+        _ => BackendConfig::Other {
+            backend_type,
+            settings: Default::default(),
+            non_literal: Vec::new(),
+        },
     }
 }
 
@@ -755,6 +765,7 @@ fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<Provide
         source: format!("hashicorp/{}", name),
         version_constraint: None,
         alias,
+        for_each: None,
         config,
         block_paths: (!file.ends_with(".json")).then_some(block_paths),
     }))
@@ -867,7 +878,7 @@ fn parse_resource_body(
                 "connection" if connection.is_some() => bail!(
                     "Duplicate connection block: This resource already has a connection block."
                 ),
-                "connection" => connection = Some(parse_body_map(inner_block)?),
+                "connection" => connection = Some(connection_config(parse_body_map(inner_block)?)),
                 "dynamic"
                     if inner_block.labels().first().is_some_and(|l| {
                         ["lifecycle", "provisioner", "connection"].contains(&l.as_str())
@@ -967,7 +978,11 @@ fn parse_provisioner_block(
                     "{what}: Duplicate connection block: This provisioner already has a \
                      connection block."
                 ),
-                "connection" => connection = Some(parse_body_map(inner).context(what.clone())?),
+                "connection" => {
+                    connection = Some(connection_config(
+                        parse_body_map(inner).context(what.clone())?,
+                    ))
+                }
                 "lifecycle" => bail!(
                     "{what}: Reserved block type name in provisioner block: The block type name \
                      \"lifecycle\" is reserved for use by OpenTofu in a future version."
@@ -987,6 +1002,14 @@ fn parse_provisioner_block(
         connection,
         location: Some(location),
     })
+}
+
+/// A `connection` block's arguments, its `type` apart.
+fn connection_config(mut settings: HashMap<String, Expression>) -> ConnectionConfig {
+    ConnectionConfig {
+        kind: settings.remove("type"),
+        settings,
+    }
 }
 
 /// Record the dotted path of `block` and of the blocks nested in it; a `dynamic "x"` block
@@ -1347,6 +1370,7 @@ fn parse_variable_block(block: &hcl::Block) -> Result<Option<VariableConfig>> {
         from_input: false,
         ephemeral,
         deprecated,
+        const_value: false,
     }))
 }
 
@@ -1524,6 +1548,8 @@ fn parse_module_block(block: &hcl::Block) -> Result<Option<ModuleRef>> {
         source: source.with_context(|| format!("module \"{name}\": `source` is required"))?,
         name,
         version,
+        source_expr: None,
+        version_expr: None,
         count,
         for_each,
         depends_on,
@@ -1777,6 +1803,7 @@ fn parse_import_block(block: &hcl::Block, at: &At) -> Result<ImportBlock> {
         id: id.ok_or_else(|| missing("id"))?,
         for_each,
         provider,
+        identity: None,
         location: Some(at.location()),
     })
 }

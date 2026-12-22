@@ -478,6 +478,9 @@ for v in $(compgen -e); do
 done
 mkdir -p "$ROOT/home"
 export HOME=$ROOT/home NO_COLOR=1 TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
+# Agent mode stays off here, even when an agent runs this script (design 0008, 12.2).
+export OXID_AGENT_DETECT=0
+unset OXID_AGENT_ID
 : > "$ROOT/empty.tfrc"; export TF_CLI_CONFIG_FILE=$ROOT/empty.tfrc
 echo 'plugin_cache_may_break_dependency_lock_file = true' > "$ROOT/tofu.tfrc"
 export AWS_ACCESS_KEY_ID=AKIAOXIDCORPUS000000 AWS_SECRET_ACCESS_KEY=oxid-corpus-fake-secret

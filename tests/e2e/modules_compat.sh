@@ -39,6 +39,9 @@ CASES=${*:-$(cd "$CASES_DIR" && ls -d */ | tr -d /)}
 ROOT=$(mktemp -d /tmp/oxid-compat.XXXXXX)
 export TMPDIR=$ROOT
 export NO_COLOR=1 TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
+# Agent mode stays off here, even when an agent runs this script (design 0008, 12.2).
+export OXID_AGENT_DETECT=0
+unset OXID_AGENT_ID
 # Never pick up real credentials or the user's CLI configuration (~/.tofurc, ~/.terraformrc):
 # both tools read an empty one, or TOFU_CLI_CONFIG for tofu's init.
 unset AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_DEFAULT_PROFILE

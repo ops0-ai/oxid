@@ -4,6 +4,7 @@ pub mod lockfile;
 pub mod manager;
 pub mod protocol;
 pub mod registry;
+pub mod transport;
 
 /// Generated gRPC types from OpenTofu plugin protocol.
 #[allow(clippy::all)]

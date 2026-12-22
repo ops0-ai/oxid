@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -120,6 +120,33 @@ pub struct TerraformSettings {
     pub provider_meta: bool,
     /// OpenTofu's `encryption` block: how OpenTofu's state and plan files are encrypted.
     pub encryption: Option<EncryptionConfig>,
+    /// `cloud { ... }`: HCP Terraform state, read for import only (design 0008, 3.2).
+    pub cloud: Option<CloudConfig>,
+    /// `language { ... }` (OpenTofu 1.12): its arguments as written.
+    pub language: Option<LanguageConfig>,
+}
+
+/// `terraform { cloud { ... } }` (or `TF_CLOUD_*`): the HCP Terraform workspace to import from.
+#[derive(Debug, Clone, Default)]
+pub struct CloudConfig {
+    pub organization: Option<String>,
+    pub hostname: Option<String>,
+    pub token: Option<String>,
+    pub workspaces: Option<CloudWorkspaces>,
+}
+
+/// `cloud { workspaces { name | tags | project } }`.
+#[derive(Debug, Clone, Default)]
+pub struct CloudWorkspaces {
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    pub project: Option<String>,
+}
+
+/// `terraform { language { ... } }` (OpenTofu 1.12): its arguments and nested blocks as written.
+#[derive(Debug, Clone, Default)]
+pub struct LanguageConfig {
+    pub config: HashMap<String, Expression>,
 }
 
 /// `terraform { encryption { ... } }`, as OpenTofu reads it. It describes OpenTofu's files;
@@ -165,6 +192,15 @@ pub enum BackendConfig {
         role_arn: Option<String>,
         endpoint: Option<String>,
         profile: Option<String>,
+        /// `assume_role = { ... }`; `role_arn` above also holds its role.
+        assume_role: Option<Box<AssumeRole>>,
+        /// `assume_role_with_web_identity = { ... }`.
+        assume_role_with_web_identity: Option<Box<AssumeRoleWithWebIdentity>>,
+        /// Non-default workspaces' key prefix (OpenTofu's default `env:`).
+        workspace_key_prefix: Option<String>,
+        use_path_style: bool,
+        /// `endpoints.sts` (or the older `sts_endpoint`).
+        sts_endpoint: Option<String>,
         /// The arguments given as expressions, not literals: oxid does not evaluate them.
         non_literal: Vec<String>,
     },
@@ -174,9 +210,37 @@ pub enum BackendConfig {
         /// As `S3::non_literal`.
         non_literal: Vec<String>,
     },
-    Unsupported {
+    /// Any other backend type, its arguments and nested blocks as written.
+    Other {
         backend_type: String,
+        settings: BTreeMap<String, Expression>,
+        /// As `S3::non_literal`.
+        non_literal: Vec<String>,
     },
+}
+
+/// The s3 backend's `assume_role = { ... }`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AssumeRole {
+    pub role_arn: String,
+    pub external_id: Option<String>,
+    pub session_name: Option<String>,
+    /// As written (`1h`).
+    pub duration: Option<String>,
+    pub policy: Option<String>,
+    pub tags: BTreeMap<String, String>,
+    pub source_identity: Option<String>,
+}
+
+/// The s3 backend's `assume_role_with_web_identity = { ... }`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AssumeRoleWithWebIdentity {
+    pub role_arn: String,
+    pub web_identity_token: Option<String>,
+    pub web_identity_token_file: Option<String>,
+    pub session_name: Option<String>,
+    pub duration: Option<String>,
+    pub policy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +260,8 @@ pub struct ProviderConfig {
     pub source: String,
     pub version_constraint: Option<String>,
     pub alias: Option<String>,
+    /// `for_each` (OpenTofu 1.9): one provider instance per element, keyed `name.alias["k"]`.
+    pub for_each: Option<Expression>,
     pub config: HashMap<String, Expression>,
     /// As `ResourceConfig::block_paths`, for a block in native syntax; `None` in `.tf.json`,
     /// whose syntax does not tell a block from an attribute.
@@ -220,7 +286,7 @@ pub struct ResourceConfig {
     pub block_paths: HashSet<String>,
     pub provisioners: Vec<ProvisionerConfig>,
     /// The resource's `connection` block, which its provisioners inherit.
-    pub connection: Option<HashMap<String, Expression>>,
+    pub connection: Option<ConnectionConfig>,
     pub source_location: Option<SourceLocation>,
 }
 
@@ -248,8 +314,24 @@ pub struct ProvisionerConfig {
     pub when: ProvisionerWhen,
     pub on_failure: OnFailure,
     /// The provisioner's own `connection` block (the resource's is not merged in).
-    pub connection: Option<HashMap<String, Expression>>,
+    pub connection: Option<ConnectionConfig>,
     pub location: Option<SourceLocation>,
+}
+
+/// A `connection` block, evaluated late (with `self`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionConfig {
+    /// `type`: `ssh` when absent.
+    pub kind: Option<Expression>,
+    /// Every other argument.
+    pub settings: HashMap<String, Expression>,
+}
+
+impl ConnectionConfig {
+    /// Every expression of the block, `type` included.
+    pub fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        self.kind.iter().chain(self.settings.values())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -275,6 +357,9 @@ pub struct ModuleRef {
     pub name: String,
     pub source: String,
     pub version: Option<String>,
+    /// `source` and `version` when not literal strings, evaluated early (OpenTofu 1.8).
+    pub source_expr: Option<Expression>,
+    pub version_expr: Option<Expression>,
     pub count: Option<Expression>,
     pub for_each: Option<Expression>,
     pub depends_on: Vec<String>,
@@ -327,6 +412,8 @@ pub struct ImportBlock {
     pub for_each: Option<Expression>,
     /// `provider = aws.west`, as written.
     pub provider: Option<String>,
+    /// `identity = { ... }` (OpenTofu 1.12), the alternative to `id`.
+    pub identity: Option<Expression>,
     pub location: Option<SourceLocation>,
 }
 
@@ -350,6 +437,8 @@ pub struct VariableConfig {
     pub ephemeral: bool,
     /// `deprecated = "message"`.
     pub deprecated: Option<String>,
+    /// `const = true` (OpenTofu 1.12).
+    pub const_value: bool,
 }
 
 #[derive(Debug, Clone)]

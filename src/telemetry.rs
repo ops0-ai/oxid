@@ -293,6 +293,12 @@ pub fn trace_id() -> Option<String> {
     otel::TRACE_ID.get().cloned()
 }
 
+/// The W3C `traceparent` of the current span, for `local-exec`'s `TRACEPARENT` (OpenTofu
+/// 1.13). `None` until track W builds it (design 0008, section 4).
+pub fn traceparent() -> Option<String> {
+    None
+}
+
 /// The `run.started` audit event, after a run row is written.
 pub fn audit_run_started(provenance: &RunProvenance, run_id: &str, operation: &str) {
     let p = provenance;

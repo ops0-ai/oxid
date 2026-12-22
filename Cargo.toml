@@ -85,9 +85,19 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
-# AWS SDK for S3 backend state import (optional)
+# AWS SDK for S3 backend state import and the `aws_kms` key provider (feature `aws`). The
+# STS role providers come with aws-config.
 aws-sdk-s3 = { version = "1", optional = true }
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
+aws-sdk-kms = { version = "1.135", optional = true }
+
+# SSH for the `remote-exec` and `file` provisioners (design 0008, 3.3): pure Rust, Apache-2.0.
+russh = "0.65.4"
+
+# AutoMTLS to providers over TCP (design 0008, 7.3): the per-run client certificate and the
+# TLS dial. rustls and tokio-rustls were already in Cargo.lock through reqwest and sqlx.
+rcgen = "0.14.12"
+tokio-rustls = { version = "0.26", default-features = false }
 
 # Provider SHA256SUMS signature verification (pure-Rust OpenPGP). 0.21.1 rather than the newest
 # 0.22.x, which was under two weeks old when adopted; bzip2 default feature not needed.
@@ -98,12 +108,15 @@ base64 = "0.22"
 # already in Cargo.lock through pgp.
 aes-gcm = "0.10.3"
 pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
+# Azure Shared Key signatures (src/cloud_auth/azure.rs); already in Cargo.lock through pbkdf2.
+hmac = "0.12"
 
 # Built-in functions (src/executor/functions.rs). All but bcrypt were already in Cargo.lock as
 # dependencies of pgp, rsa and serde_yaml.
 md-5 = "0.10"
 sha1 = "0.10"
-rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+# `sha2`: RS256 signatures of Google service-account JWTs (src/cloud_auth/gcp.rs).
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha2"] }
 bcrypt = { version = "0.16", default-features = false, features = ["std"] }
 # Exact numbers: cty computes with 512-bit binary floats
 num-bigint-dig = "0.8"
@@ -121,11 +134,25 @@ unsafe-libyaml = "0.2.11"
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
 
+# Job Objects, owner-only DACLs, process liveness and SetStdHandle on Windows (design 0008,
+# 7.4 and 7.5); already in Cargo.lock.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [features]
-default = ["sqlite", "postgres", "s3-backend"]
+default = ["sqlite", "postgres", "aws"]
 sqlite = []
 postgres = ["sqlx"]
-s3-backend = ["aws-sdk-s3", "aws-config"]
+aws = ["aws-sdk-s3", "aws-config", "aws-sdk-kms"]
+# The feature's name before 0.11.
+s3-backend = ["aws"]
 
 [build-dependencies]
 tonic-build = "0.12"

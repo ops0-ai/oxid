@@ -57,7 +57,7 @@ impl LocalExec {
             .and_then(string)
             .ok_or_else(|| anyhow::anyhow!("{address}: local-exec: `command` is required"))?;
         let interpreter = match arg("interpreter") {
-            None => vec!["/bin/sh".to_string(), "-c".to_string()],
+            None => crate::os_process::default_shell(),
             Some(serde_json::Value::Array(items)) if !items.is_empty() => items
                 .iter()
                 .map(string)
@@ -194,23 +194,17 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
     if let Some(dir) = &cfg.working_dir {
         cmd.current_dir(dir);
     }
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::os_process::spawn_in_group(&mut cmd)
         .with_context(|| format!("{address}: local-exec: starting {:?} failed", argv[0]))?;
     let pid = child.id();
     if let Some(pid) = pid {
-        crate::provider::protocol::track_child(pid);
+        crate::provider::transport::track_child(pid);
     }
     let kill = |pid: Option<u32>| {
         if let Some(pid) = pid {
-            #[cfg(unix)]
-            // SAFETY: kill(2) on the process group of the child spawned above, not reaped yet.
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
-            crate::provider::protocol::untrack_child(pid);
+            // Not reaped yet: the child is waited for after this.
+            crate::os_process::kill_group(pid);
+            crate::provider::transport::untrack_child(pid);
         }
     };
 
@@ -254,7 +248,7 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
         }
     };
     if let Some(pid) = pid {
-        crate::provider::protocol::untrack_child(pid);
+        crate::provider::transport::untrack_child(pid);
     }
     let status = status.with_context(|| format!("{address}: local-exec: waiting failed"))?;
     if status.success() {

@@ -116,6 +116,11 @@ async fn test_fetch_refuses_non_literal_backend_settings() {
         role_arn: Some("var.role".into()),
         endpoint: None,
         profile: None,
+        assume_role: None,
+        assume_role_with_web_identity: None,
+        workspace_key_prefix: None,
+        use_path_style: false,
+        sts_endpoint: None,
         non_literal: vec!["dynamodb_table".into(), "bucket".into()],
     };
     // `dynamodb_table` is not used to read; `bucket` is, and is refused before the role is.

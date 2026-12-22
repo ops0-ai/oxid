@@ -5819,6 +5819,7 @@ fn closed_stdout_exits_quietly() {
 /// SIGPIPE does not kill a run. On Linux a write to a provider's unix socket that the
 /// provider already closed raises it, and with the default disposition oxid died mid-run with
 /// no message (CI saw `signal: 13 (SIGPIPE)`).
+#[cfg(unix)]
 #[test]
 fn sigpipe_does_not_kill_a_run() {
     let dir = project(

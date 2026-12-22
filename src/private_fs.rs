@@ -25,6 +25,15 @@ pub fn open_append(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
+/// Create the new file `path` for writing, owner-only (0600 on Unix); fails if it exists.
+pub fn create_new(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
+}
+
 /// Warn when the file at `path` exists and is group- or world-readable.
 pub fn warn_if_readable_by_others(path: &Path) {
     #[cfg(unix)]

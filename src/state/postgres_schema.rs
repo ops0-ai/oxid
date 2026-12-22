@@ -271,6 +271,21 @@ ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_tree TEXT;
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_advance BOOLEAN NOT NULL DEFAULT FALSE
 ";
 
+/// Migration 12 (see `migration::SQLITE_V12`): applied only by `oxid state encryption enable`,
+/// so it is not in [`PG_MIGRATIONS`] (nor in the tables the query role reads).
+pub const PG_V12_SQL: &str = "
+CREATE TABLE IF NOT EXISTS encryption_keys (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    kid TEXT NOT NULL,
+    wrapped_dek BYTEA NOT NULL,
+    key_provider TEXT NOT NULL,
+    provider_meta JSONB,
+    created_at TIMESTAMPTZ NOT NULL,
+    retired_at TIMESTAMPTZ,
+    PRIMARY KEY (workspace_id, kid)
+)
+";
+
 /// Ordered Postgres migrations: (version, `;`-separated statements).
 /// Version numbers are shared with the SQLite list (`migration::LATEST_VERSION`).
 pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[

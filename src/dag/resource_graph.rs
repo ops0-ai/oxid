@@ -65,6 +65,18 @@ pub enum DagNode {
         module: String,
         check: CheckBlock,
     },
+    /// An instance of an `ephemeral` block (design 0008, 3.6): opened when the walk needs it,
+    /// closed after. Nothing builds one yet (track B does).
+    Ephemeral {
+        address: String,
+        base_address: String,
+        module: String,
+        resource_type: String,
+        name: String,
+        provider_source: String,
+        config: ResourceConfig,
+        index: Option<ResourceIndex>,
+    },
 }
 
 /// A construct an instance carries that oxid cannot execute (a `remote-exec` provisioner).
@@ -81,7 +93,7 @@ impl DagNode {
     pub fn address(&self) -> &str {
         match self {
             DagNode::Resource { address, .. } => address,
-            DagNode::DataSource { address, .. } => address,
+            DagNode::DataSource { address, .. } | DagNode::Ephemeral { address, .. } => address,
             DagNode::Output { name, .. } => name,
             DagNode::Barrier { address, .. } | DagNode::Check { address, .. } => address,
         }
@@ -90,7 +102,9 @@ impl DagNode {
     pub fn base_address(&self) -> &str {
         match self {
             DagNode::Resource { base_address, .. } => base_address,
-            DagNode::DataSource { base_address, .. } => base_address,
+            DagNode::DataSource { base_address, .. } | DagNode::Ephemeral { base_address, .. } => {
+                base_address
+            }
             DagNode::Output { name, .. } => name,
             DagNode::Barrier { address, .. } | DagNode::Check { address, .. } => address,
         }
@@ -99,7 +113,7 @@ impl DagNode {
     pub fn index(&self) -> Option<&ResourceIndex> {
         match self {
             DagNode::Resource { index, .. } => index.as_ref(),
-            DagNode::DataSource { index, .. } => index.as_ref(),
+            DagNode::DataSource { index, .. } | DagNode::Ephemeral { index, .. } => index.as_ref(),
             DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => None,
         }
     }
@@ -107,7 +121,9 @@ impl DagNode {
     /// The module instance path (`""` at the root).
     pub fn module(&self) -> &str {
         match self {
-            DagNode::Resource { module, .. } | DagNode::DataSource { module, .. } => module,
+            DagNode::Resource { module, .. }
+            | DagNode::DataSource { module, .. }
+            | DagNode::Ephemeral { module, .. } => module,
             DagNode::Output { module_path, .. } => module_path,
             DagNode::Barrier { module, .. } | DagNode::Check { module, .. } => module,
         }
@@ -1872,9 +1888,10 @@ impl<'g> WaitsIndex<'g> {
                     name,
                     ..
                 } => (module, true, resource_type, name),
-                DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => {
-                    continue
-                }
+                DagNode::Output { .. }
+                | DagNode::Barrier { .. }
+                | DagNode::Check { .. }
+                | DagNode::Ephemeral { .. } => continue,
             };
             let key = (
                 config_path(module),
@@ -2228,11 +2245,11 @@ pub fn unsupported_of(r: &ResourceConfig) -> Vec<Unsupported> {
 /// The expressions of a resource's provisioners and connection blocks (its own and theirs):
 /// what they read is applied before the resource, as for its attributes.
 fn provisioner_expressions(r: &ResourceConfig) -> impl Iterator<Item = &Expression> {
-    let own = r.connection.iter().flat_map(|c| c.values());
+    let own = r.connection.iter().flat_map(|c| c.expressions());
     let provisioners = r
         .provisioners
         .iter()
-        .flat_map(|p| (p.config.values()).chain(p.connection.iter().flat_map(|c| c.values())));
+        .flat_map(|p| (p.config.values()).chain(p.connection.iter().flat_map(|c| c.expressions())));
     own.chain(provisioners)
 }
 
@@ -3416,9 +3433,9 @@ pub fn to_dot(graph: &ResourceGraph) -> String {
                 "#a8c8d8",
             ),
             DagNode::Output { name, .. } => (format!("output.{}", dot_escape(name)), "#d8d8a8"),
-            // Not shown, nor its edges: it orders, as OpenTofu's resource node. (No check node
-            // is built yet; track B decides how one shows.)
-            DagNode::Barrier { .. } | DagNode::Check { .. } => continue,
+            // Not shown, nor its edges: it orders, as OpenTofu's resource node. (No check or
+            // ephemeral node is built yet; track B decides how one shows.)
+            DagNode::Barrier { .. } | DagNode::Check { .. } | DagNode::Ephemeral { .. } => continue,
         };
         dot.push_str(&format!(
             "  n{} [label=\"{}\", fillcolor=\"{}\"];\n",
