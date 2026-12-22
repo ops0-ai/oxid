@@ -277,7 +277,10 @@ fn test_refresh_only_matches_tofu() {
     );
     assert!(json.get("resource_changes").is_none(), "{json:#}");
 
-    let shown = text(&refresh_only_plan(false));
+    // A refreshed object equal to the stored one is no drift.
+    let mut plan = refresh_only_plan(false);
+    plan.changes[0].refreshed = true;
+    let shown = text(&plan);
     let expected = fixture("refresh-only-none.txt");
     let from = |s: &str| as_oxid(&s[s.find("No changes.").unwrap()..]);
     assert_eq!(from(&expected), from(&shown), "{shown}");
@@ -696,6 +699,8 @@ fn test_json_ui_matches_tofu() {
         &fixture_lines("import-noop.jsonl"),
         &plan(import_noop_plan()),
     );
+    // Applying a saved plan, an import that changes nothing is not reported (tofu 1.11.5).
+    assert!(ui_messages(|| json_ui::plan(&import_noop_plan(), true)).is_empty());
     let ours = plan(import_update_plan());
     assert_same_messages(
         "import update",

@@ -39,7 +39,8 @@ fn out(args: std::fmt::Arguments<'_>) {
     }
 }
 
-/// What [`print_resource_plan`] prints for `plan`.
+/// What [`print_resource_plan`] prints for `plan` (tests).
+#[doc(hidden)]
 pub fn plan_text(plan: &PlanSummary) -> String {
     CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
     print_resource_plan(plan, &[]);
@@ -48,7 +49,8 @@ pub fn plan_text(plan: &PlanSummary) -> String {
 
 /// What `local-exec` prints instead of its command with `quiet = true` (OpenTofu 1.11.5).
 pub const LOCAL_EXEC_QUIET: &str = "local-exec: Executing: Suppressed by quiet=true";
-/// What replaces each line a provisioner prints (its `Executing` line too) when its
+/// What replaces each line a provisioner prints (its `Executing` line too, and blank lines:
+/// replace each raw line, before [`provision_output_lines`] drops blank ones) when its
 /// configuration holds a sensitive value.
 pub const OUTPUT_SUPPRESSED_SENSITIVE: &str =
     "(output suppressed due to sensitive value in config)";
@@ -313,7 +315,7 @@ fn print_output_changes(
 /// nothing changed; it plans no action, so there is no `Plan:` line.
 fn print_refresh_only(plan: &PlanSummary, outputs: &[&crate::executor::engine::PlannedOutput]) {
     let mut drift: Vec<PlannedChange> = (plan.changes.iter())
-        .filter(|c| c.refreshed)
+        .filter(|c| drifted(c))
         .map(drift_change)
         .collect();
     if drift.is_empty() && !outputs.is_empty() {
@@ -1396,6 +1398,11 @@ fn after_value(c: &PlannedChange) -> Option<serde_json::Value> {
     }
 }
 
+/// Whether a `refreshed` change is drift: its object is gone or differs from the stored one.
+pub(crate) fn drifted(c: &PlannedChange) -> bool {
+    c.refreshed && (c.refreshed_gone || c.prior_state != c.planned_state)
+}
+
 /// A refresh-only plan's `refreshed` change as the drift it shows: an update from the prior
 /// object to the refreshed one, or a delete of an object gone.
 fn drift_change(c: &PlannedChange) -> PlannedChange {
@@ -1494,7 +1501,7 @@ pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
         .map(resource_change_json)
         .collect();
     let resource_drift: Vec<serde_json::Value> = (changes.iter())
-        .filter(|c| plan.refresh_only && c.refreshed)
+        .filter(|c| plan.refresh_only && drifted(c))
         .map(|c| resource_change_json(&drift_change(c)))
         .collect();
 
@@ -1651,7 +1658,7 @@ fn checks_json(checks: &[CheckResult]) -> serde_json::Value {
     for c in checks {
         let (module, name) = match c.address.rsplit_once(".check.") {
             Some((m, n)) => (m, n),
-            None => ("", c.address.trim_start_matches("check.")),
+            None => ("", c.address.strip_prefix("check.").unwrap_or(&c.address)),
         };
         // The block's module: the instance's without keys.
         let config_module = match crate::config::address::ModuleInstance::parse(module) {
@@ -1683,7 +1690,11 @@ fn checks_json(checks: &[CheckResult]) -> serde_json::Value {
         block.1.push((i, c.status));
     }
     let blocks: Vec<serde_json::Value> = (blocks.into_values())
-        .map(|(address, instances)| {
+        .map(|(address, mut instances)| {
+            // By module instance, as OpenTofu lists them (`x.y`: any resource in it).
+            let module = |i: &serde_json::Value| i["address"]["module"].as_str().map(String::from);
+            instances
+                .sort_by_cached_key(|(i, _)| module(i).map(|m| tofu_order(&format!("{m}.x.y"))));
             let any = |s| instances.iter().any(|(_, t)| *t == s);
             let overall = match () {
                 _ if any(CheckStatus::Fail) => CheckStatus::Fail,

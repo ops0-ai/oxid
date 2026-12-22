@@ -432,7 +432,8 @@ pub fn plan(plan: &PlanSummary, saved: bool) {
     for c in changes {
         let action = change_action(c);
         // Data sources read during the plan are not changes.
-        if action == "noop" || read_in_plan(c) {
+        // A saved plan's import that changes nothing is not reported, as OpenTofu applies it.
+        if action == "noop" || (saved && action == "import") || read_in_plan(c) {
             continue;
         }
         let change = Change {
@@ -826,7 +827,7 @@ pub fn refresh_only_drift(plan: &PlanSummary) {
         return;
     };
     let mut drift = lock(&ui.drift);
-    for c in plan.changes.iter().filter(|c| c.refreshed) {
+    for c in (plan.changes.iter()).filter(|c| crate::output::formatter::drifted(c)) {
         if !drift.iter().any(|(a, _)| *a == c.address) {
             let action = if c.refreshed_gone { "delete" } else { "update" };
             drift.push((c.address.clone(), action));
@@ -880,6 +881,8 @@ pub fn set_applying(plan: &PlanSummary) {
     let Some(ui) = UI.get() else {
         return;
     };
+    // This apply's imports are counted from here.
+    ui.imported.store(0, Ordering::Relaxed);
     let mut planned = lock(&ui.planned);
     for c in &plan.changes {
         let action = match &c.action {
