@@ -1,0 +1,2 @@
+{"@level":"info","@message":"Plan: 2 to import, 0 to add, 0 to change, 0 to destroy.","@module":"tofu.ui","changes":{"add":0,"change":0,"import":2,"remove":0,"forget":0,"operation":"plan"},"type":"change_summary"}
+{"@level":"info","@message":"Apply complete! Resources: 2 imported, 0 added, 0 changed, 0 destroyed.","@module":"tofu.ui","changes":{"add":0,"change":0,"import":2,"remove":0,"forget":0,"operation":"apply"},"type":"change_summary"}

@@ -1,12 +1,106 @@
 use crate::executor::unknown::{contains_unknown, is_unknown};
 use colored::Colorize;
 
-use crate::executor::engine::{BlockShape, PlanSummary, PlannedChange, ResourceAction};
+use crate::executor::engine::{
+    BlockShape, CheckResult, CheckStatus, PlanSummary, PlannedChange, ResourceAction,
+};
 use crate::state::models::ResourceState;
 
 /// Stand for a masked part of a value being shown, unchanged or changed.
 const MASKED: &str = "\u{1}(sensitive value)";
 const MASKED_NEW: &str = "\u{2}(sensitive value)";
+
+thread_local! {
+    /// Where this module's `println!` writes while [`plan_text`] captures it.
+    static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+// This module's `println!`: the crate's, or the capture of [`plan_text`].
+macro_rules! println {
+    () => {
+        out(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        out(format_args!($($arg)*))
+    };
+}
+
+fn out(args: std::fmt::Arguments<'_>) {
+    let captured = CAPTURE.with(|c| match &mut *c.borrow_mut() {
+        Some(s) => {
+            use std::fmt::Write;
+            let _ = writeln!(s, "{args}");
+            true
+        }
+        None => false,
+    });
+    if !captured {
+        crate::stdout::print(args, true);
+    }
+}
+
+/// What [`print_resource_plan`] prints for `plan`.
+pub fn plan_text(plan: &PlanSummary) -> String {
+    CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
+    print_resource_plan(plan, &[]);
+    CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default()
+}
+
+/// What `local-exec` prints instead of its command with `quiet = true` (OpenTofu 1.11.5).
+pub const LOCAL_EXEC_QUIET: &str = "local-exec: Executing: Suppressed by quiet=true";
+/// What replaces each line a provisioner prints (its `Executing` line too) when its
+/// configuration holds a sensitive value.
+pub const OUTPUT_SUPPRESSED_SENSITIVE: &str =
+    "(output suppressed due to sensitive value in config)";
+/// [`OUTPUT_SUPPRESSED_SENSITIVE`] for an ephemeral value.
+pub const OUTPUT_SUPPRESSED_EPHEMERAL: &str =
+    "(output suppressed due to ephemeral value in config)";
+
+/// `local-exec`'s line naming what it runs, Go's `%q` of the arguments as OpenTofu prints
+/// it: `Executing: ["/bin/sh" "-c" "echo hi"]`.
+pub fn local_exec_executing(argv: &[String]) -> String {
+    let args: Vec<String> = argv.iter().map(|a| quote(a)).collect();
+    format!("Executing: [{}]", args.join(" "))
+}
+
+/// `<address>: Provisioning with 'local-exec'...`, printed before a provisioner runs.
+pub fn provision_start_line(address: &str, provisioner: &str) -> String {
+    format!("{address}: Provisioning with '{provisioner}'...")
+        .bold()
+        .to_string()
+}
+
+/// The lines printed for a provisioner's `output` (its `Executing` line, or what the command
+/// printed, already masked or suppressed), as OpenTofu prints them: `<address> (local-exec):
+/// <line>` for each line not blank, without its trailing spaces.
+pub fn provision_output_lines(address: &str, provisioner: &str, output: &str) -> Vec<String> {
+    (output.lines().map(str::trim_end))
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("{address} ({provisioner}): {l}"))
+        .collect()
+}
+
+/// A resource's `provisioners` in plan JSON's `configuration`, as `tofu show -json` writes
+/// them: each one's type and its arguments' expressions (`expr`: how the configuration's
+/// expressions are written); `None` without provisioners.
+pub fn provisioners_json(
+    provisioners: &[crate::config::types::ProvisionerConfig],
+    expr: impl Fn(&crate::config::types::Expression) -> serde_json::Value,
+) -> Option<serde_json::Value> {
+    let all: Vec<serde_json::Value> = (provisioners.iter())
+        .map(|p| {
+            let expressions: serde_json::Map<String, serde_json::Value> = (p.config.iter())
+                .map(|(k, e)| (k.clone(), expr(e)))
+                .collect();
+            let mut entry = serde_json::json!({ "type": p.provisioner_type });
+            if !expressions.is_empty() {
+                entry["expressions"] = expressions.into();
+            }
+            entry
+        })
+        .collect();
+    (!all.is_empty()).then(|| all.into())
+}
 
 /// Print a success message.
 pub fn print_success(msg: &str) {
@@ -42,6 +136,10 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         .collect();
     outputs.sort_by(|a, b| a.name.cmp(&b.name));
 
+    if plan.refresh_only {
+        print_refresh_only(plan, &outputs);
+        return;
+    }
     if plan.changes.is_empty() && outputs.is_empty() {
         println!("{}", "No changes. Infrastructure is up-to-date.".green());
         return;
@@ -52,8 +150,10 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
     let mut actionable: Vec<&PlannedChange> = plan
         .changes
         .iter()
-        .filter(|c| c.action != ResourceAction::NoOp || c.moved_from.is_some())
-        .filter(|c| !(c.action == ResourceAction::Read && c.planned_state.is_some()))
+        .filter(|c| {
+            c.action != ResourceAction::NoOp || c.moved_from.is_some() || c.importing.is_some()
+        })
+        .filter(|c| !read_in_plan(c))
         .collect();
     actionable.sort_by_cached_key(|c| tofu_order(&c.address));
     // Whether a change does more than move (OpenTofu's `counts`): without one, there is no
@@ -144,52 +244,108 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         println!();
     }
 
-    if !outputs.is_empty() {
-        println!("Changes to Outputs:");
-        // Padded to every output's name, unchanged and null ones too, as OpenTofu pads them.
-        let name_width = plan
-            .outputs
-            .iter()
-            .map(|o| o.name.len())
-            .max()
-            .unwrap_or(10);
-        for output in &outputs {
-            let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match output.action {
-                ResourceAction::Update => ("~", |s: &str| s.yellow()),
-                ResourceAction::Delete => ("-", |s: &str| s.red()),
-                _ => ("+", |s: &str| s.green()),
-            };
-            let new = output.value.as_ref();
-            let value_display = match (&output.action, &output.prior) {
-                (ResourceAction::Delete, _) if output.sensitive => {
-                    "(sensitive value) -> null".to_string()
-                }
-                _ if output.sensitive => "(sensitive value)".to_string(),
-                (ResourceAction::Delete, Some(p)) => format!("{} -> null", render(p, '-', 0)),
-                (ResourceAction::Update, Some(p)) => match new {
-                    Some(n) => diff(p, n, 0),
-                    None => format!("{} -> (known after apply)", render(p, '-', 0)),
-                },
-                _ => new.map_or("(known after apply)".to_string(), |n| render(n, '+', 0)),
-            };
-            let line = format!(
-                "  {} {:<width$} = {}",
-                icon,
-                output.name,
-                value_display,
-                width = name_width,
-            );
-            println!("{}", color_fn(&line));
-        }
-        println!();
-        if !acts {
-            println!(
-                "You can apply this plan to save these new output values to the Oxid state, \
-                 without changing any real infrastructure."
-            );
-            println!();
-        }
+    print_output_changes(plan, &outputs, acts);
+}
+
+/// The `Changes to Outputs` of a plan (`outputs`: those that change); `acts`: whether the
+/// plan changes resources too (else it says the outputs are all it saves).
+fn print_output_changes(
+    plan: &PlanSummary,
+    outputs: &[&crate::executor::engine::PlannedOutput],
+    acts: bool,
+) {
+    if outputs.is_empty() {
+        return;
     }
+    println!("Changes to Outputs:");
+    // Padded to every output's name, unchanged and null ones too, as OpenTofu pads them.
+    let name_width = plan
+        .outputs
+        .iter()
+        .map(|o| o.name.len())
+        .max()
+        .unwrap_or(10);
+    for output in outputs {
+        let (icon, color_fn): (&str, fn(&str) -> colored::ColoredString) = match output.action {
+            ResourceAction::Update => ("~", |s: &str| s.yellow()),
+            ResourceAction::Delete => ("-", |s: &str| s.red()),
+            _ => ("+", |s: &str| s.green()),
+        };
+        let new = output.value.as_ref();
+        let value_display = match (&output.action, &output.prior) {
+            (ResourceAction::Delete, _) if output.sensitive => {
+                "(sensitive value) -> null".to_string()
+            }
+            _ if output.sensitive => "(sensitive value)".to_string(),
+            (ResourceAction::Delete, Some(p)) => format!("{} -> null", render(p, '-', 0)),
+            (ResourceAction::Update, Some(p)) => match new {
+                Some(n) => diff(p, n, 0),
+                None => format!("{} -> (known after apply)", render(p, '-', 0)),
+            },
+            _ => new.map_or("(known after apply)".to_string(), |n| render(n, '+', 0)),
+        };
+        let line = format!(
+            "  {} {:<width$} = {}",
+            icon,
+            output.name,
+            value_display,
+            width = name_width,
+        );
+        println!("{}", color_fn(&line));
+    }
+    println!();
+    if !acts {
+        println!(
+            "You can apply this plan to save these new output values to the Oxid state, \
+             without changing any real infrastructure."
+        );
+        println!();
+    }
+}
+
+/// A refresh-only plan as OpenTofu 1.11.5 shows it: the objects changed outside (its
+/// `refreshed` changes, each prior object against the refreshed one) and the note, or that
+/// nothing changed; it plans no action, so there is no `Plan:` line.
+fn print_refresh_only(plan: &PlanSummary, outputs: &[&crate::executor::engine::PlannedOutput]) {
+    let mut drift: Vec<PlannedChange> = (plan.changes.iter())
+        .filter(|c| c.refreshed)
+        .map(drift_change)
+        .collect();
+    if drift.is_empty() && !outputs.is_empty() {
+        print_output_changes(plan, outputs, false);
+        return;
+    }
+    if drift.is_empty() {
+        println!(
+            "{}",
+            "No changes. Your infrastructure still matches the configuration.".green()
+        );
+        println!();
+        println!(
+            "Oxid has checked that the real remote objects still match the result of your most \
+             recent changes, and found no differences."
+        );
+        return;
+    }
+    drift.sort_by_cached_key(|c| tofu_order(&c.address));
+    println!("{}", "Note: Objects have changed outside of Oxid".bold());
+    println!();
+    println!(
+        "Oxid detected the following changes made outside of Oxid since the last \"oxid apply\" \
+         which may have affected this plan:"
+    );
+    println!();
+    for change in &drift {
+        print_resource_change(change);
+    }
+    println!();
+    println!(
+        "This is a refresh-only plan, so Oxid will not take any actions to undo these. If you \
+         were expecting these changes then you can apply this plan to record the updated values \
+         in the Oxid state without changing any remote objects."
+    );
+    println!();
+    print_output_changes(plan, outputs, false);
 }
 
 /// OpenTofu's order of resource instances (`AbsResourceInstance.Less`), in which it lists
@@ -249,6 +405,9 @@ fn reason_line(change: &PlannedChange) -> Option<String> {
         "read_because_config_unknown" => {
             return Some("(config refers to values not yet known)".into())
         }
+        "read_because_check_nested" => {
+            return Some("(config will be reloaded to verify a check block)".into())
+        }
         "forgot_because_lifecycle_destroy_in_config" => {
             return Some("(because lifecycle.destroy = false is set in the configuration)".into())
         }
@@ -274,9 +433,15 @@ fn important(name: &str) -> bool {
 /// Print a single resource change with its attributes, as OpenTofu shows it.
 fn print_resource_change(change: &PlannedChange) {
     let action_desc = match (&change.action, change.action_reason.as_deref()) {
-        (ResourceAction::NoOp, _) => match change.moved_from {
-            Some(ref from) => format!("{from} has moved to {}", change.address),
-            None => return,
+        // Drift a refresh-only plan found (shown as a delete or an update).
+        _ if change.refreshed => match change.refreshed_gone {
+            true => "has been deleted".into(),
+            false => "has changed".into(),
+        },
+        (ResourceAction::NoOp, _) => match (&change.moved_from, &change.importing) {
+            (Some(from), _) => format!("{from} has moved to {}", change.address),
+            (None, Some(_)) => format!("{} will be imported", change.address),
+            (None, None) => return,
         },
         (ResourceAction::Create, _) => "will be created".into(),
         (ResourceAction::Update, _) => "will be updated in-place".into(),
@@ -286,6 +451,9 @@ fn print_resource_change(change: &PlannedChange) {
         }
         (ResourceAction::Replace, Some("replace_because_tainted")) => {
             "is tainted, so it must be replaced".into()
+        }
+        (ResourceAction::Replace, Some("replace_by_request")) => {
+            "will be replaced, as requested".into()
         }
         (ResourceAction::Replace, _) => "must be replaced".into(),
         (ResourceAction::Read, _) => "will be read during apply".into(),
@@ -379,6 +547,13 @@ fn print_resource_change(change: &PlannedChange) {
             "#".dimmed(),
             format!("(moved from {from})").dimmed()
         );
+    }
+    // As OpenTofu 1.11.5: the id as given, unquoted inside (a no-op import says so above).
+    if let Some(i) = (change.importing.as_ref())
+        .filter(|_| change.action != ResourceAction::NoOp || change.moved_from.is_some())
+    {
+        let line = format!("(imported from \"{}\")", i.id);
+        println!("  {} {}", "#".dimmed(), line.dimmed());
     }
 
     // Block: `+ resource "aws_vpc" "main" {`, the type and name without module or key.
@@ -1197,88 +1372,132 @@ fn module_tree(resources: Vec<(String, serde_json::Value)>) -> serde_json::Value
 }
 
 /// A read whose result the plan already has (read during the plan): part of the prior
-/// state, not a change.
-fn read_in_plan(c: &PlannedChange) -> bool {
+/// state, not a change. A check block's scoped data source, read during the plan too, is
+/// read again at apply: a change.
+pub(crate) fn read_in_plan(c: &PlannedChange) -> bool {
+    read_with_result(c) && c.action_reason.as_deref() != Some("read_because_check_nested")
+}
+
+/// A read with the result of a read during the plan, which plan JSON's prior state lists.
+fn read_with_result(c: &PlannedChange) -> bool {
     c.action == ResourceAction::Read && c.planned_state.is_some()
+}
+
+/// A read during apply: what its configuration gives; else the planned object.
+fn after_value(c: &PlannedChange) -> Option<serde_json::Value> {
+    match (&c.action, &c.planned_state) {
+        (ResourceAction::Read, None) => c.user_config.clone(),
+        _ => c.planned_state.clone(),
+    }
+}
+
+/// A refresh-only plan's `refreshed` change as the drift it shows: an update from the prior
+/// object to the refreshed one, or a delete of an object gone.
+fn drift_change(c: &PlannedChange) -> PlannedChange {
+    PlannedChange {
+        action: match c.refreshed_gone {
+            true => ResourceAction::Delete,
+            false => ResourceAction::Update,
+        },
+        planned_state: c.planned_state.clone().filter(|_| !c.refreshed_gone),
+        action_reason: None,
+        ..c.clone()
+    }
+}
+
+/// A change in plan JSON's `resource_changes` (or `resource_drift`).
+fn resource_change_json(c: &PlannedChange) -> serde_json::Value {
+    use serde_json::json;
+    let (module, mode, resource_type, name) = address_parts(&c.address);
+    let actions = match c.action {
+        ResourceAction::Replace if c.forget_prior => vec!["forget", "create"],
+        ResourceAction::Replace if c.create_before_destroy => vec!["create", "delete"],
+        _ => action_to_tf_actions(&c.action),
+    };
+    let typed_after = after_value(c);
+    let after = typed_after.as_ref().map(plain);
+    let mut entry = json!({
+        "address": c.address,
+        "mode": mode,
+        "type": resource_type,
+        "name": name,
+        "provider_name": normalize_provider_name(&c.provider_source),
+        "change": {
+            "actions": actions,
+            "before": c.prior_state.as_ref().map(plain),
+            "after": after.as_ref().map(omit_unknowns),
+            "after_unknown": match after.as_ref().is_some_and(contains_unknown) {
+                true => build_after_unknown(after.as_ref()),
+                false => json!({}),
+            },
+            "before_sensitive": marked_sensitive_values(c.prior_state.as_ref(), c),
+            "after_sensitive": marked_sensitive_values(typed_after.as_ref(), c),
+        }
+    });
+    if !module.is_empty() {
+        entry["module_address"] = json!(module);
+    }
+    if let Some(ref idx) = c.index {
+        entry["index"] = idx.clone();
+    }
+    if let Some(ref from) = c.moved_from {
+        entry["previous_address"] = json!(from);
+    }
+    if let Some(ref why) = c.action_reason {
+        entry["action_reason"] = json!(why);
+    }
+    if c.action == ResourceAction::Replace
+        && !c.requires_replace.is_empty()
+        && c.action_reason.as_deref() != Some("replace_because_tainted")
+    {
+        let paths: Vec<serde_json::Value> = (c.requires_replace.iter())
+            .map(|p| {
+                let (top, steps) = crate::cty::path::path_steps(p);
+                let mut path = vec![json!(top)];
+                path.extend(steps.unwrap_or_default());
+                path.into()
+            })
+            .collect();
+        entry["change"]["replace_paths"] = paths.into();
+    }
+    if let Some(ref i) = c.importing {
+        entry["change"]["importing"] = json!({ "id": i.id });
+    }
+    entry
 }
 
 /// Print the plan as JSON, as `tofu show -json <plan>` writes it.
 pub fn print_plan_json(plan: &PlanSummary) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&plan_json(plan)).unwrap_or_default()
+    );
+}
+
+/// The plan as JSON, as `tofu show -json <plan>` writes it.
+pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
     use serde_json::json;
     // In OpenTofu's order of resource instances. Values keep oxid's type wrapper (dynamic
     // values) for their sensitive shapes; shown as Terraform shows them, without it (`plain`).
     let mut changes: Vec<PlannedChange> = plan.changes.clone();
     changes.sort_by_cached_key(|c| tofu_order(&c.address));
-    // A read during apply: what its configuration gives.
-    let after = |c: &PlannedChange| match (&c.action, &c.planned_state) {
-        (ResourceAction::Read, None) => c.user_config.clone(),
-        _ => c.planned_state.clone(),
-    };
+    let after = after_value;
 
-    let resource_changes: Vec<serde_json::Value> = changes
-        .iter()
-        .filter(|c| !read_in_plan(c))
-        .map(|c| {
-            let (module, mode, resource_type, name) = address_parts(&c.address);
-            let actions = match c.action {
-                ResourceAction::Replace if c.forget_prior => vec!["forget", "create"],
-                ResourceAction::Replace if c.create_before_destroy => vec!["create", "delete"],
-                _ => action_to_tf_actions(&c.action),
-            };
-            let typed_after = after(c);
-            let after = typed_after.as_ref().map(plain);
-            let mut entry = json!({
-                "address": c.address,
-                "mode": mode,
-                "type": resource_type,
-                "name": name,
-                "provider_name": normalize_provider_name(&c.provider_source),
-                "change": {
-                    "actions": actions,
-                    "before": c.prior_state.as_ref().map(plain),
-                    "after": after.as_ref().map(omit_unknowns),
-                    "after_unknown": match after.as_ref().is_some_and(contains_unknown) {
-                        true => build_after_unknown(after.as_ref()),
-                        false => json!({}),
-                    },
-                    "before_sensitive": marked_sensitive_values(c.prior_state.as_ref(), c),
-                    "after_sensitive": marked_sensitive_values(typed_after.as_ref(), c),
-                }
-            });
-            if !module.is_empty() {
-                entry["module_address"] = json!(module);
-            }
-            if let Some(ref idx) = c.index {
-                entry["index"] = idx.clone();
-            }
-            if let Some(ref from) = c.moved_from {
-                entry["previous_address"] = json!(from);
-            }
-            if let Some(ref why) = c.action_reason {
-                entry["action_reason"] = json!(why);
-            }
-            if c.action == ResourceAction::Replace
-                && !c.requires_replace.is_empty()
-                && c.action_reason.as_deref() != Some("replace_because_tainted")
-            {
-                let paths: Vec<serde_json::Value> = (c.requires_replace.iter())
-                    .map(|p| {
-                        let (top, steps) = crate::cty::path::path_steps(p);
-                        let mut path = vec![json!(top)];
-                        path.extend(steps.unwrap_or_default());
-                        path.into()
-                    })
-                    .collect();
-                entry["change"]["replace_paths"] = paths.into();
-            }
-            entry
-        })
+    // A refresh-only plan lists no change, only what it found changed outside (`resource_drift`).
+    let resource_changes: Vec<serde_json::Value> = (changes.iter())
+        .filter(|c| !read_in_plan(c) && !plan.refresh_only)
+        .map(resource_change_json)
+        .collect();
+    let resource_drift: Vec<serde_json::Value> = (changes.iter())
+        .filter(|c| plan.refresh_only && c.refreshed)
+        .map(|c| resource_change_json(&drift_change(c)))
         .collect();
 
-    // What the plan leaves in state; forgotten objects listed without values.
+    // What the plan leaves in state (nothing for a refresh-only plan); forgotten objects
+    // listed without values.
     let planned_resources: Vec<(String, serde_json::Value)> = changes
         .iter()
-        .filter(|c| !read_in_plan(c) && c.action != ResourceAction::Delete)
+        .filter(|c| !read_in_plan(c) && c.action != ResourceAction::Delete && !plan.refresh_only)
         .map(|c| {
             let values = match c.action {
                 ResourceAction::Forget => None,
@@ -1376,8 +1595,13 @@ pub fn print_plan_json(plan: &PlanSummary) {
     let prior: Vec<(String, serde_json::Value)> = changes
         .iter()
         .filter_map(|c| {
-            let values = match read_in_plan(c) {
+            let values = match read_with_result(c) {
                 true => c.planned_state.as_ref(),
+                // A refresh-only plan's state is the refreshed one, without the gone objects.
+                false if plan.refresh_only && c.refreshed => match c.refreshed_gone {
+                    true => None,
+                    false => c.planned_state.as_ref(),
+                },
                 false => c.prior_state.as_ref(),
             }?;
             Some((address_parts(&c.address).0, resource_json(c, Some(values))))
@@ -1396,11 +1620,105 @@ pub fn print_plan_json(plan: &PlanSummary) {
     if !plan.configuration.is_null() {
         json["configuration"] = plan.configuration.clone();
     }
+    if !resource_drift.is_empty() {
+        json["resource_drift"] = resource_drift.into();
+    }
+    if !plan.checks.is_empty() {
+        json["checks"] = checks_json(&plan.checks);
+    }
+    json
+}
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+/// Plan JSON's `checks`, as OpenTofu 1.11.5 writes `check` blocks: one entry per block (its
+/// address without instance keys), sorted by it, with each instance's status and failure
+/// messages; a block fails when one instance does, else is unknown when one is.
+fn checks_json(checks: &[CheckResult]) -> serde_json::Value {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let status = |s: CheckStatus| match s {
+        CheckStatus::Pass => "pass",
+        CheckStatus::Fail => "fail",
+        CheckStatus::Unknown => "unknown",
+    };
+    // By block: its address and its instances with their statuses.
+    let mut blocks: BTreeMap<String, (serde_json::Value, Vec<(serde_json::Value, CheckStatus)>)> =
+        BTreeMap::new();
+    for c in checks {
+        let (module, name) = match c.address.rsplit_once(".check.") {
+            Some((m, n)) => (m, n),
+            None => ("", c.address.trim_start_matches("check.")),
+        };
+        // The block's module: the instance's without keys.
+        let config_module = match crate::config::address::ModuleInstance::parse(module) {
+            Ok(m) => (m.0.iter().map(|(n, _)| format!("module.{n}")))
+                .collect::<Vec<_>>()
+                .join("."),
+            Err(_) => module.to_string(),
+        };
+        let display = match config_module.as_str() {
+            "" => format!("check.{name}"),
+            m => format!("{m}.check.{name}"),
+        };
+        let mut address = json!({ "kind": "check", "name": name, "to_display": display });
+        let mut instance = json!({ "to_display": c.address });
+        if !module.is_empty() {
+            address["module"] = json!(config_module);
+            instance["module"] = json!(module);
+        }
+        let mut i = json!({ "address": instance, "status": status(c.status) });
+        if !c.failures.is_empty() {
+            let problems: Vec<_> = (c.failures.iter())
+                .map(|m| json!({ "message": m }))
+                .collect();
+            i["problems"] = problems.into();
+        }
+        let block = blocks
+            .entry(display)
+            .or_insert_with(|| (address, Vec::new()));
+        block.1.push((i, c.status));
+    }
+    let blocks: Vec<serde_json::Value> = (blocks.into_values())
+        .map(|(address, instances)| {
+            let any = |s| instances.iter().any(|(_, t)| *t == s);
+            let overall = match () {
+                _ if any(CheckStatus::Fail) => CheckStatus::Fail,
+                _ if any(CheckStatus::Unknown) => CheckStatus::Unknown,
+                _ => CheckStatus::Pass,
+            };
+            let instances: Vec<serde_json::Value> = instances.into_iter().map(|(i, _)| i).collect();
+            json!({ "address": address, "status": status(overall), "instances": instances })
+        })
+        .collect();
+    blocks.into()
+}
+
+/// The warnings OpenTofu 1.11.5 gives for `check` block results (summary, detail): one per
+/// failed assertion, and one for a block not known until apply.
+pub fn check_warnings(checks: &[CheckResult]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for c in checks {
+        match c.status {
+            CheckStatus::Fail => out.extend(
+                (c.failures.iter())
+                    .map(|m| ("Check block assertion failed".to_string(), m.clone())),
+            ),
+            CheckStatus::Unknown => out.push((
+                "Check block assertion known after apply".to_string(),
+                "The condition could not be evaluated at this time, a result will be known when \
+                 this plan is applied."
+                    .to_string(),
+            )),
+            CheckStatus::Pass => {}
+        }
+    }
+    out
+}
+
+/// Print the `check` blocks' warnings ([`check_warnings`]) to stderr, as oxid prints warnings.
+pub fn print_check_results(checks: &[CheckResult]) {
+    for (summary, detail) in check_warnings(checks) {
+        eprintln!("\n{} {summary}\n\n{detail}\n", "Warning:".yellow().bold());
+    }
 }
 
 /// [`build_sensitive_values`] of `state` with `c`'s marks set at their paths, as OpenTofu
@@ -1419,7 +1737,11 @@ fn marked_sensitive_values(
             *m = Json::Bool(true);
             return true;
         };
-        if crate::cty::json::is_wrapped(v) || is_unknown(v) {
+        // Inside a dynamic value: its parts, whose marks `typed_sensitive` shaped (L-20).
+        if let Some((_, inner)) = crate::cty::json::wrapped_json(v) {
+            return mark_at(inner, m, steps);
+        }
+        if is_unknown(v) {
             *m = Json::Bool(true);
             return true;
         }

@@ -1,0 +1,19 @@
+terraform_data.b["k"]: Preparing import... [id=id-k]
+terraform_data.a: Preparing import... [id=abc-123]
+terraform_data.a: Refreshing state... [id=abc-123]
+terraform_data.b["k"]: Refreshing state... [id=id-k]
+
+OpenTofu will perform the following actions:
+
+  # terraform_data.a will be imported
+    resource "terraform_data" "a" {
+        id = "abc-123"
+    }
+
+  # terraform_data.b["k"] will be imported
+    resource "terraform_data" "b" {
+        id = "id-k"
+    }
+
+Plan: 2 to import, 0 to add, 0 to change, 0 to destroy.
+

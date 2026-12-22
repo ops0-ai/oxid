@@ -1,0 +1,35 @@
+[
+  {
+    "address": "terraform_data.body",
+    "change": {
+      "after_sensitive": {
+        "input": {
+          "properties": {
+            "secrets": [
+              {
+                "value": true
+              },
+              {}
+            ]
+          }
+        },
+        "output": {}
+      }
+    }
+  },
+  {
+    "address": "terraform_data.s",
+    "change": {
+      "after_sensitive": {
+        "input": {
+          "k": true,
+          "l": [
+            true,
+            false
+          ]
+        },
+        "output": {}
+      }
+    }
+  }
+]

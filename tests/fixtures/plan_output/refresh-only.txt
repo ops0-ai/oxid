@@ -1,0 +1,30 @@
+terraform_data.c: Refreshing state... [id=8c55b345-e33a-426b-bf0b-91fb78aee5e2]
+local_file.a: Refreshing state... [id=aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d]
+local_file.b: Refreshing state... [id=78c9a53e2f28b543ea62c8266acfdf36d5c63e61]
+
+Note: Objects have changed outside of OpenTofu
+
+OpenTofu detected the following changes made outside of OpenTofu since the
+last "tofu apply" which may have affected this plan:
+
+  # local_file.b has been deleted
+  - resource "local_file" "b" {
+      - content              = "bye" -> null
+      - content_base64sha256 = "tJ9CWn4fnP84VjKa2iI/L502jxWgDPSN8WypWYYTf+g=" -> null
+      - content_base64sha512 = "I8ne546Wm7SD/a5WPWga8BC3d0jfvZWUIqu3kvpFTbjj2ctOGjIkBms0lGXwmnENAl6FbbGdol1Vw5KKvvF8jA==" -> null
+      - content_md5          = "bfa99df33b137bc8fb5f5407d7e58da8" -> null
+      - content_sha1         = "78c9a53e2f28b543ea62c8266acfdf36d5c63e61" -> null
+      - content_sha256       = "b49f425a7e1f9cff3856329ada223f2f9d368f15a00cf48df16ca95986137fe8" -> null
+      - content_sha512       = "23c9dee78e969bb483fdae563d681af010b77748dfbd959422abb792fa454db8e3d9cb4e1a3224066b349465f09a710d025e856db19da25d55c3928abef17c8c" -> null
+      - directory_permission = "0777" -> null
+      - file_permission      = "0777" -> null
+      - filename             = "./b.txt" -> null
+      - id                   = "78c9a53e2f28b543ea62c8266acfdf36d5c63e61" -> null
+    }
+
+
+This is a refresh-only plan, so OpenTofu will not take any actions to undo
+these. If you were expecting these changes then you can apply this plan to
+record the updated values in the OpenTofu state without changing any remote
+objects.
+

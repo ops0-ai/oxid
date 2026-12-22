@@ -1,0 +1,33 @@
+[
+  {
+    "address": "terraform_data.a",
+    "mode": "managed",
+    "type": "terraform_data",
+    "name": "a",
+    "provider_name": "terraform.io/builtin/terraform",
+    "change": {
+      "actions": [
+        "update"
+      ],
+      "before": {
+        "id": "abc-123",
+        "input": null,
+        "output": null,
+        "triggers_replace": null
+      },
+      "after": {
+        "id": "abc-123",
+        "input": "x",
+        "triggers_replace": null
+      },
+      "after_unknown": {
+        "output": true
+      },
+      "before_sensitive": {},
+      "after_sensitive": {},
+      "importing": {
+        "id": "abc-123"
+      }
+    }
+  }
+]

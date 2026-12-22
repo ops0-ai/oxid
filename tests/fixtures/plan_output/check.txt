@@ -1,0 +1,85 @@
+data.local_file.f: Reading...
+data.local_file.f: Read complete after 0s [id=55ca6286e3e4f4fba5d0448333fa99fc5a404a73]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+ <= read (data resources)
+
+OpenTofu will perform the following actions:
+
+  # data.local_file.f will be read during apply
+  # (config will be reloaded to verify a check block)
+ <= data "local_file" "f" {
+      + content              = <<-EOT
+            hi
+        EOT
+      + content_base64       = "aGkK"
+      + content_base64sha256 = "mOpuTyFvL7S2n/+bOkSELDhobKaF8/VdxIxdP7EQe+Q="
+      + content_base64sha512 = "14q7BUJzaGX5RwRSFgnCMNrAOi82nQQ6whLWkzuRQQ4GOZ43+cXMiENqMXNzMMHI7MssL583TWL3FkMqMtUPrA=="
+      + content_md5          = "764efa883dda1e11db47671c4a3bbd9e"
+      + content_sha1         = "55ca6286e3e4f4fba5d0448333fa99fc5a404a73"
+      + content_sha256       = "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4"
+      + content_sha512       = "d78abb0542736865f94704521609c230dac03a2f369d043ac212d6933b91410e06399e37f9c5cc88436a31737330c1c8eccb2c2f9f374d62f716432a32d50fac"
+      + filename             = "./f.txt"
+      + id                   = "55ca6286e3e4f4fba5d0448333fa99fc5a404a73"
+    }
+
+  # terraform_data.t will be created
+  + resource "terraform_data" "t" {
+      + id     = (known after apply)
+      + input  = "x"
+      + output = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+Warning: Check block assertion failed
+
+  on main.tf line 9, in check "scoped":
+   9:     condition     = data.local_file.f.content == "nope"
+    ├────────────────
+    │ data.local_file.f.content is "hi\n"
+    ├────────────────
+    │ Diff: 
+    │     <<-EOT
+    │       - hi
+    │       + nope
+    │     EOT
+
+content is not nope
+
+Warning: Check block assertion failed
+
+  on main.tf line 21, in check "fails":
+  21:     condition     = var.one == 2
+    ├────────────────
+    │ var.one is 1
+    ├────────────────
+    │ Diff: 
+    │     1 -> 2
+
+one is not two
+
+Warning: Check block assertion failed
+
+  on main.tf line 25, in check "fails":
+  25:     condition     = var.one == 3
+    ├────────────────
+    │ var.one is 1
+    ├────────────────
+    │ Diff: 
+    │     1 -> 3
+
+two is not three
+
+Warning: Check block assertion known after apply
+
+  on main.tf line 31, in check "unknown":
+  31:     condition     = terraform_data.t.output == "x"
+    ├────────────────
+    │ terraform_data.t.output is a string
+
+The condition could not be evaluated at this time, a result will be known
+when this plan is applied.
+

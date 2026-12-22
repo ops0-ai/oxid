@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value as Json;
 
 use crate::executor::engine::{ApplySummary, PlanSummary, PlannedChange, ResourceAction};
+use crate::output::formatter::read_in_plan;
 
 /// The JSON UI version these messages follow (OpenTofu 1.11's).
 const UI_VERSION: &str = "1.2";
@@ -33,6 +35,8 @@ struct Ui {
     masks: Mutex<HashMap<String, Vec<String>>>,
     /// Instances whose error was noted.
     reported: Mutex<std::collections::HashSet<String>>,
+    /// Objects `import` blocks wrote to state during this apply.
+    imported: std::sync::atomic::AtomicUsize,
 }
 
 /// An object's id attribute and value (`("id", "i-123")`).
@@ -67,7 +71,13 @@ pub fn start() -> Result<()> {
             std::io::Error::last_os_error()
         );
     }
-    let out = unsafe { std::fs::File::from_raw_fd(saved) };
+    start_to(unsafe { std::fs::File::from_raw_fd(saved) })
+}
+
+/// Turn the JSON UI on, writing its messages to `out` (stdout is left as it is): [`start`]
+/// once stdout is set apart, and tests.
+#[doc(hidden)]
+pub fn start_to(out: std::fs::File) -> Result<()> {
     let ui = Ui {
         out: Mutex::new(out),
         applying: Default::default(),
@@ -77,6 +87,7 @@ pub fn start() -> Result<()> {
         errors: Default::default(),
         masks: Default::default(),
         reported: Default::default(),
+        imported: Default::default(),
     };
     if UI.set(ui).is_err() {
         bail!("the JSON UI is already on");
@@ -229,6 +240,7 @@ fn change_action(c: &PlannedChange) -> &'static str {
         ResourceAction::Read => "read",
         ResourceAction::Forget => "remove",
         ResourceAction::NoOp if c.moved_from.is_some() => "move",
+        ResourceAction::NoOp if c.importing.is_some() => "import",
         ResourceAction::NoOp => "noop",
     }
 }
@@ -262,6 +274,8 @@ struct Change {
     action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    importing: Option<crate::executor::engine::Importing>,
 }
 
 /// Note drift the refresh found in `address` (`update`, or `delete`: gone), reported with the
@@ -282,6 +296,7 @@ fn drift(ui: &Ui) {
             previous_resource: None,
             action,
             reason: None,
+            importing: None,
         };
         emit(
             "info",
@@ -413,7 +428,7 @@ pub fn plan(plan: &PlanSummary, saved: bool) {
     for c in changes {
         let action = change_action(c);
         // Data sources read during the plan are not changes.
-        if action == "noop" || (c.action == ResourceAction::Read && c.planned_state.is_some()) {
+        if action == "noop" || read_in_plan(c) {
             continue;
         }
         let change = Change {
@@ -421,6 +436,7 @@ pub fn plan(plan: &PlanSummary, saved: bool) {
             previous_resource: c.moved_from.as_deref().map(resource_addr),
             action,
             reason: change_reason(c.action_reason.as_deref()),
+            importing: c.importing.clone(),
         };
         emit(
             "info",
@@ -435,6 +451,7 @@ pub fn plan(plan: &PlanSummary, saved: bool) {
     let forget_prior = plan.changes.iter().filter(|c| c.forget_prior).count();
     change_summary(
         "plan",
+        plan.imports,
         plan.creates + plan.replaces,
         plan.updates,
         plan.deletes + plan.replaces - forget_prior,
@@ -492,6 +509,7 @@ pub fn destroy_plan(
             previous_resource: None,
             action,
             reason: None,
+            importing: None,
         };
         emit(
             "info",
@@ -500,7 +518,7 @@ pub fn destroy_plan(
             &[("change", js(&change))],
         );
     }
-    change_summary("plan", 0, 0, deletes.len(), forgets.len());
+    change_summary("plan", 0, 0, 0, deletes.len(), forgets.len());
     if !outputs.is_empty() {
         #[derive(Serialize)]
         struct Output {
@@ -532,7 +550,14 @@ pub fn destroy_plan(
     }
 }
 
-fn change_summary(operation: &str, add: usize, change: usize, remove: usize, forget: usize) {
+fn change_summary(
+    operation: &str,
+    import: usize,
+    add: usize,
+    change: usize,
+    remove: usize,
+    forget: usize,
+) {
     #[derive(Serialize)]
     struct Changes<'a> {
         add: usize,
@@ -547,21 +572,29 @@ fn change_summary(operation: &str, add: usize, change: usize, remove: usize, for
         (n, true) => format!(", {n} to forget."),
         (n, false) => format!(", {n} forgotten."),
     };
+    // As OpenTofu: only when something is imported.
+    let imports = |future: bool| match (import, future) {
+        (0, _) => String::new(),
+        (n, true) => format!("{n} to import, "),
+        (n, false) => format!("{n} imported, "),
+    };
     let message = match operation {
         "plan" => format!(
-            "Plan: {add} to add, {change} to change, {remove} to destroy{}",
+            "Plan: {}{add} to add, {change} to change, {remove} to destroy{}",
+            imports(true),
             forgotten(true)
         ),
         "destroy" => format!("Destroy complete! Resources: {remove} destroyed."),
         _ => format!(
-            "Apply complete! Resources: {add} added, {change} changed, {remove} destroyed{}",
+            "Apply complete! Resources: {}{add} added, {change} changed, {remove} destroyed{}",
+            imports(false),
             forgotten(false)
         ),
     };
     let changes = Changes {
         add,
         change,
-        import: 0,
+        import,
         remove,
         forget,
         operation,
@@ -577,7 +610,7 @@ fn change_summary(operation: &str, add: usize, change: usize, remove: usize, for
 /// The summary of a destroy that had nothing to destroy.
 pub fn destroy_nothing() {
     if enabled() {
-        change_summary("destroy", 0, 0, 0, 0);
+        change_summary("destroy", 0, 0, 0, 0, 0);
     }
 }
 
@@ -587,15 +620,17 @@ pub fn apply_summary(summary: Option<&ApplySummary>) {
         return;
     }
     flush_warnings();
+    let imported = UI.get().map_or(0, |ui| ui.imported.load(Ordering::Relaxed));
     match summary {
         Some(s) => change_summary(
             if s.is_destroy { "destroy" } else { "apply" },
+            imported,
             s.added,
             s.changed,
             s.destroyed,
             s.forgotten,
         ),
-        None => change_summary("apply", 0, 0, 0, 0),
+        None => change_summary("apply", imported, 0, 0, 0, 0),
     }
 }
 
@@ -695,44 +730,103 @@ pub fn refresh_complete(address: &str, refreshed: Option<&Json>, masked: &[Strin
 
 // ─── Provisioners, imports, checks, refresh-only (design 0007; filled by track D) ─
 
-/// `provision_start`: `provisioner` (`local-exec`) starts on `address`.
-pub fn provision_start(address: &str, provisioner: &str) {
-    let _ = (address, provisioner);
+/// A provisioner's hook message, as OpenTofu 1.11.5 writes it (`output`: a progress line's).
+fn provision_hook(
+    kind: &str,
+    message: String,
+    address: &str,
+    provisioner: &str,
+    line: Option<&str>,
+) {
+    #[derive(Serialize)]
+    struct Provision<'a> {
+        resource: ResourceAddr,
+        provisioner: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<&'a str>,
+    }
+    let h = Provision {
+        resource: resource_addr(address),
+        provisioner,
+        output: line,
+    };
+    emit("info", &message, kind, &[("hook", js(&h))]);
 }
 
-/// `provision_progress`: one line of the provisioner's output (already masked or suppressed).
+/// `provision_start`: `provisioner` (`local-exec`) starts on `address`.
+pub fn provision_start(address: &str, provisioner: &str) {
+    if enabled() {
+        let msg = format!("{address}: Provisioning with '{provisioner}'...");
+        provision_hook("provision_start", msg, address, provisioner, None);
+    }
+}
+
+/// `provision_progress`: the provisioner's output (already masked or suppressed), one message
+/// per line that is not blank, without its trailing spaces, as OpenTofu splits it.
 pub fn provision_progress(address: &str, provisioner: &str, output: &str) {
-    let _ = (address, provisioner, output);
+    if !enabled() {
+        return;
+    }
+    for line in output.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+        let msg = format!("{address}: ({provisioner}): {line}");
+        provision_hook("provision_progress", msg, address, provisioner, Some(line));
+    }
 }
 
 /// `provision_complete`.
 pub fn provision_complete(address: &str, provisioner: &str) {
-    let _ = (address, provisioner);
+    if enabled() {
+        let msg = format!("{address}: ({provisioner}) Provisioning complete");
+        provision_hook("provision_complete", msg, address, provisioner, None);
+    }
 }
 
-/// `provision_errored`.
+/// `provision_errored` (also when `on_failure = continue` lets the apply go on).
 pub fn provision_errored(address: &str, provisioner: &str) {
-    let _ = (address, provisioner);
+    if enabled() {
+        let msg = format!("{address}: ({provisioner}) Provisioning errored");
+        provision_hook("provision_errored", msg, address, provisioner, None);
+    }
 }
 
 /// An `import` block's object is being written to state at apply (`id`: the provider's id).
+/// OpenTofu 1.11.5's JSON UI reports nothing here: `apply -json` of an import-only plan has
+/// only its summary.
 pub fn import_start(address: &str, id: &str) {
     let _ = (address, id);
 }
 
-/// The imported object at `address` was saved.
+/// The imported object at `address` was saved: counted in the apply's summary (`N imported`).
 pub fn import_complete(address: &str, id: &str) {
     let _ = (address, id);
+    if let Some(ui) = UI.get() {
+        ui.imported.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// The `check` blocks' results, after the plan or the apply.
+/// The `check` blocks' results, after the plan or the apply: OpenTofu's warnings, reported
+/// with the other diagnostics ([`flush_warnings`]).
+// shortcut: no `range` or `snippet` (a `CheckResult` has no source location); add them once
+// it carries the assertion's.
 pub fn check_results(checks: &[crate::executor::engine::CheckResult]) {
-    let _ = checks;
+    for (summary, detail) in crate::output::formatter::check_warnings(checks) {
+        warn_later(&summary, &detail);
+    }
 }
 
-/// A refresh-only plan's drift (its `refreshed` changes); nothing for any other plan.
+/// A refresh-only plan's drift (its `refreshed` changes), reported with the drift the refresh
+/// noted ([`plan`]), once each; nothing for any other plan.
 pub fn refresh_only_drift(plan: &PlanSummary) {
-    let _ = plan;
+    let Some(ui) = UI.get().filter(|_| plan.refresh_only) else {
+        return;
+    };
+    let mut drift = lock(&ui.drift);
+    for c in plan.changes.iter().filter(|c| c.refreshed) {
+        if !drift.iter().any(|(a, _)| *a == c.address) {
+            let action = if c.refreshed_gone { "delete" } else { "update" };
+            drift.push((c.address.clone(), action));
+        }
+    }
 }
 
 /// Seconds since the epoch, rounded as OpenTofu rounds hook times.
@@ -788,7 +882,7 @@ pub fn set_applying(plan: &PlanSummary) {
             ResourceAction::Create => "create",
             ResourceAction::Update => "update",
             // Read during the plan: not read again.
-            ResourceAction::Read if c.planned_state.is_some() => continue,
+            _ if read_in_plan(c) => continue,
             ResourceAction::Read => "read",
             // As OpenTofu applies them: the old object destroyed first, unless it is created
             // first (create_before_destroy) or forgotten.

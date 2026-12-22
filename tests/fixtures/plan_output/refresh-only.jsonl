@@ -1,0 +1,2 @@
+{"@level":"info","@message":"local_file.b: Drift detected (delete)","@module":"tofu.ui","change":{"resource":{"addr":"local_file.b","module":"","resource":"local_file.b","implied_provider":"local","resource_type":"local_file","resource_name":"b","resource_key":null},"action":"delete"},"type":"resource_drift"}
+{"@level":"info","@message":"Plan: 0 to add, 0 to change, 0 to destroy.","@module":"tofu.ui","changes":{"add":0,"change":0,"import":0,"remove":0,"forget":0,"operation":"plan"},"type":"change_summary"}

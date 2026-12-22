@@ -1,0 +1,68 @@
+terraform_data.s: Refreshing state... [id=aff429e1-85b0-1493-627b-5e89d36d249d]
+terraform_data.body: Refreshing state... [id=44b65017-ecdf-f29d-be96-50f844c65851]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  ~ update in-place (current -> planned)
+
+OpenTofu will perform the following actions:
+
+  # terraform_data.body will be updated in-place
+  ~ resource "terraform_data" "body" {
+        id     = "44b65017-ecdf-f29d-be96-50f844c65851"
+      ~ input  = {
+          ~ properties = {
+              ~ secrets = [
+                  ~ {
+                      ~ value = (sensitive value)
+                        # (1 unchanged attribute hidden)
+                    },
+                    {
+                        key   = "b"
+                        value = "clear"
+                    },
+                ]
+                # (1 unchanged attribute hidden)
+            }
+        }
+      ~ output = {
+          - properties = {
+              - label   = "n"
+              - secrets = [
+                  - {
+                      - key   = "a"
+                      - value = "hunter2"
+                    },
+                  - {
+                      - key   = "b"
+                      - value = "clear"
+                    },
+                ]
+            }
+        } -> (known after apply)
+    }
+
+  # terraform_data.s will be updated in-place
+  ~ resource "terraform_data" "s" {
+        id     = "aff429e1-85b0-1493-627b-5e89d36d249d"
+      ~ input  = {
+          ~ k     = (sensitive value)
+          ~ l     = [
+              - (sensitive value),
+              + (sensitive value),
+                "x",
+            ]
+            # (1 unchanged attribute hidden)
+        }
+      ~ output = {
+          - k     = "HUNTER2"
+          - l     = [
+              - "hunter2",
+              - "x",
+            ]
+          - plain = "p"
+        } -> (known after apply)
+    }
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+

@@ -1,0 +1,70 @@
+[
+  {
+    "address": "terraform_data.body",
+    "change": {
+      "before_sensitive": {
+        "input": {
+          "properties": {
+            "secrets": [
+              {
+                "value": true
+              },
+              {}
+            ]
+          }
+        },
+        "output": {
+          "properties": {
+            "secrets": [
+              {},
+              {}
+            ]
+          }
+        }
+      },
+      "after_sensitive": {
+        "input": {
+          "properties": {
+            "secrets": [
+              {
+                "value": true
+              },
+              {}
+            ]
+          }
+        },
+        "output": {}
+      }
+    }
+  },
+  {
+    "address": "terraform_data.s",
+    "change": {
+      "before_sensitive": {
+        "input": {
+          "k": true,
+          "l": [
+            true,
+            false
+          ]
+        },
+        "output": {
+          "l": [
+            false,
+            false
+          ]
+        }
+      },
+      "after_sensitive": {
+        "input": {
+          "k": true,
+          "l": [
+            true,
+            false
+          ]
+        },
+        "output": {}
+      }
+    }
+  }
+]

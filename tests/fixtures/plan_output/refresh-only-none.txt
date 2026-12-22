@@ -1,0 +1,7 @@
+terraform_data.c: Refreshing state... [id=8c55b345-e33a-426b-bf0b-91fb78aee5e2]
+local_file.a: Refreshing state... [id=aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d]
+
+No changes. Your infrastructure still matches the configuration.
+
+OpenTofu has checked that the real remote objects still match the result of
+your most recent changes, and found no differences.

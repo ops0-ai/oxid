@@ -1,0 +1,104 @@
+[
+  {
+    "address": "terraform_data.cont",
+    "mode": "managed",
+    "type": "terraform_data",
+    "name": "cont",
+    "provider_config_key": "terraform",
+    "provisioners": [
+      {
+        "type": "local-exec",
+        "expressions": {
+          "command": {
+            "constant_value": "exit 3"
+          }
+        }
+      }
+    ],
+    "schema_version": 0
+  },
+  {
+    "address": "terraform_data.plain",
+    "mode": "managed",
+    "type": "terraform_data",
+    "name": "plain",
+    "provider_config_key": "terraform",
+    "provisioners": [
+      {
+        "type": "local-exec",
+        "expressions": {
+          "command": {
+            "constant_value": "echo hello; echo world"
+          }
+        }
+      }
+    ],
+    "schema_version": 0
+  },
+  {
+    "address": "terraform_data.quiet",
+    "mode": "managed",
+    "type": "terraform_data",
+    "name": "quiet",
+    "provider_config_key": "terraform",
+    "provisioners": [
+      {
+        "type": "local-exec",
+        "expressions": {
+          "command": {
+            "constant_value": "echo shh"
+          },
+          "quiet": {
+            "constant_value": true
+          }
+        }
+      }
+    ],
+    "schema_version": 0
+  },
+  {
+    "address": "terraform_data.secret",
+    "mode": "managed",
+    "type": "terraform_data",
+    "name": "secret",
+    "provider_config_key": "terraform",
+    "provisioners": [
+      {
+        "type": "local-exec",
+        "expressions": {
+          "command": {
+            "references": [
+              "var.pw"
+            ]
+          },
+          "environment": {
+            "constant_value": {
+              "A": "b"
+            }
+          },
+          "interpreter": {
+            "constant_value": [
+              "/bin/sh",
+              "-c"
+            ]
+          },
+          "working_dir": {
+            "constant_value": "."
+          }
+        }
+      },
+      {
+        "type": "local-exec",
+        "expressions": {
+          "command": {
+            "references": [
+              "self.id",
+              "self"
+            ]
+          }
+        }
+      }
+    ],
+    "schema_version": 0
+  }
+]

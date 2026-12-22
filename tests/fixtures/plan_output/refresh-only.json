@@ -1,0 +1,89 @@
+{
+  "resource_drift": [
+    {
+      "address": "local_file.b",
+      "mode": "managed",
+      "type": "local_file",
+      "name": "b",
+      "provider_name": "registry.opentofu.org/hashicorp/local",
+      "change": {
+        "actions": [
+          "delete"
+        ],
+        "before": {
+          "content": "bye",
+          "content_base64": null,
+          "content_base64sha256": "tJ9CWn4fnP84VjKa2iI/L502jxWgDPSN8WypWYYTf+g=",
+          "content_base64sha512": "I8ne546Wm7SD/a5WPWga8BC3d0jfvZWUIqu3kvpFTbjj2ctOGjIkBms0lGXwmnENAl6FbbGdol1Vw5KKvvF8jA==",
+          "content_md5": "bfa99df33b137bc8fb5f5407d7e58da8",
+          "content_sha1": "78c9a53e2f28b543ea62c8266acfdf36d5c63e61",
+          "content_sha256": "b49f425a7e1f9cff3856329ada223f2f9d368f15a00cf48df16ca95986137fe8",
+          "content_sha512": "23c9dee78e969bb483fdae563d681af010b77748dfbd959422abb792fa454db8e3d9cb4e1a3224066b349465f09a710d025e856db19da25d55c3928abef17c8c",
+          "directory_permission": "0777",
+          "file_permission": "0777",
+          "filename": "./b.txt",
+          "id": "78c9a53e2f28b543ea62c8266acfdf36d5c63e61",
+          "sensitive_content": null,
+          "source": null
+        },
+        "after": null,
+        "after_unknown": {},
+        "before_sensitive": {
+          "sensitive_content": true
+        },
+        "after_sensitive": false
+      }
+    }
+  ],
+  "planned_values": {
+    "root_module": {}
+  },
+  "prior_state": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "local_file.a",
+          "mode": "managed",
+          "type": "local_file",
+          "name": "a",
+          "provider_name": "registry.opentofu.org/hashicorp/local",
+          "schema_version": 0,
+          "values": {
+            "content": "hello",
+            "content_base64": null,
+            "content_base64sha256": "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+            "content_base64sha512": "m3HSJL1i83hdltRq0+o9czGb+8KJDKra4t/3JRlnPKcjI8PZm6XBHXx6zG4UuMXaDEZjR1wuXDre9G9zvN7AQw==",
+            "content_md5": "5d41402abc4b2a76b9719d911017c592",
+            "content_sha1": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+            "content_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "content_sha512": "9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043",
+            "directory_permission": "0777",
+            "file_permission": "0777",
+            "filename": "./a.txt",
+            "id": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+            "sensitive_content": null,
+            "source": null
+          },
+          "sensitive_values": {
+            "sensitive_content": true
+          }
+        },
+        {
+          "address": "terraform_data.c",
+          "mode": "managed",
+          "type": "terraform_data",
+          "name": "c",
+          "provider_name": "terraform.io/builtin/terraform",
+          "schema_version": 0,
+          "values": {
+            "id": "8c55b345-e33a-426b-bf0b-91fb78aee5e2",
+            "input": "same",
+            "output": "same",
+            "triggers_replace": null
+          },
+          "sensitive_values": {}
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"@level":"info","@message":"terraform_data.a: Plan to update","@module":"tofu.ui","change":{"resource":{"addr":"terraform_data.a","module":"","resource":"terraform_data.a","implied_provider":"terraform","resource_type":"terraform_data","resource_name":"a","resource_key":null},"action":"update","importing":{"id":"abc-123"}},"type":"planned_change"}

@@ -1,0 +1,17 @@
+terraform_data.a: Refreshing state... [id=3908bcbb-65b5-5934-2aa2-a30da724e773]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+-/+ destroy and then create replacement
+
+OpenTofu will perform the following actions:
+
+  # terraform_data.a will be replaced, as requested
+-/+ resource "terraform_data" "a" {
+      ~ id     = "3908bcbb-65b5-5934-2aa2-a30da724e773" -> (known after apply)
+      ~ output = "x" -> (known after apply)
+        # (1 unchanged attribute hidden)
+    }
+
+Plan: 1 to add, 0 to change, 1 to destroy.
+
