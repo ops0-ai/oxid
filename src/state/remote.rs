@@ -188,7 +188,8 @@ pub fn check_importable_tfstate(state_json: &str) -> Result<()> {
     }) = serde_json::from_str(state_json)
     {
         bail!(
-            "The state is encrypted (OpenTofu state encryption), which oxid cannot read.\n\
+            "The state holds OpenTofu's `encrypted_data` without its `encryption_version`, \
+             which oxid cannot read.\n\
              Export it decrypted (tofu state pull > plain.tfstate, with the encryption \
              configured) and import that: oxid import tfstate plain.tfstate"
         );

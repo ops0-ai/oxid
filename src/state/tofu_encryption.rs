@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 
 use crate::config::types::{
-    EncryptionBlock, EncryptionConfig, EncryptionTarget, Expression, Value,
+    EncryptionBlock, EncryptionConfig, EncryptionTarget, Expression, TemplatePart, Value,
 };
 
 /// The variable OpenTofu reads an `encryption` block from (HCL, or JSON when it starts with `{`).
@@ -104,7 +104,8 @@ fn labels(parent: &str, key: &str) -> Option<usize> {
 fn json_body(parent: &str, json: &serde_json::Value) -> Result<hcl::Body> {
     let obj = json.as_object().context("expected a JSON object")?;
     let mut body = hcl::Body::builder();
-    for (key, value) in obj {
+    // `//` is a comment in OpenTofu's JSON.
+    for (key, value) in obj.iter().filter(|(k, _)| *k != "//") {
         match labels(parent, key) {
             Some(n) => {
                 for block in json_blocks(key, n, value, Vec::new())? {
@@ -174,12 +175,7 @@ pub fn parse_body(body: &hcl::Body) -> Result<EncryptionConfig> {
                 let config = block
                     .body()
                     .attributes()
-                    .map(|a| {
-                        Ok((
-                            a.key.to_string(),
-                            crate::hcl::parser::hcl_expr_to_expression(&a.expr)?,
-                        ))
-                    })
+                    .map(|a| Ok((a.key.to_string(), expression(&a.key, &a.expr)?)))
                     .collect::<Result<_>>()
                     .with_context(|| {
                         format!("encryption.{kind}.{}.{}", ty.as_str(), name.as_str())
@@ -225,6 +221,12 @@ pub fn parse_body(body: &hcl::Body) -> Result<EncryptionConfig> {
     Ok(cfg)
 }
 
+/// An argument's expression. The parser's error quotes the text, which may be a passphrase.
+fn expression(key: &str, expr: &hcl::Expression) -> Result<Expression> {
+    crate::hcl::parser::hcl_expr_to_expression(expr)
+        .map_err(|_| anyhow!("`{key}`: invalid expression (not shown: it may hold a passphrase)"))
+}
+
 fn parse_target(body: &hcl::Body, at: &str) -> Result<EncryptionTarget> {
     let mut target = EncryptionTarget {
         method: None,
@@ -232,7 +234,7 @@ fn parse_target(body: &hcl::Body, at: &str) -> Result<EncryptionTarget> {
         fallback: None,
     };
     for attr in body.attributes() {
-        let expr = crate::hcl::parser::hcl_expr_to_expression(&attr.expr)?;
+        let expr = expression(&attr.key, &attr.expr)?;
         match attr.key.as_str() {
             "method" => target.method = Some(expr),
             "enforced" => match expr {
@@ -258,7 +260,7 @@ fn parse_target(body: &hcl::Body, at: &str) -> Result<EncryptionTarget> {
 
 /// `override` (TF_ENCRYPTION) merged into `base` (the configuration's block), as OpenTofu's
 /// `MergeConfigs`: a key provider or method in both keeps the base's arguments the override
-/// does not set; a target takes the override's `method` and `fallback` when it has them.
+/// does not set; a target in both takes the override's `method`, and its `fallback` if any.
 pub fn merge(
     base: Option<EncryptionConfig>,
     over: Option<EncryptionConfig>,
@@ -291,7 +293,9 @@ pub fn merge(
             (b, None) => b,
             (None, o) => o,
             (Some(b), Some(o)) => Some(EncryptionTarget {
-                method: o.method.or(b.method),
+                // An override target without `method` has none, as in tofu (which then
+                // refuses it); its `fallback` block, when absent, is the base's.
+                method: o.method,
                 enforced: b.enforced || o.enforced,
                 fallback: o.fallback.or(b.fallback),
             }),
@@ -382,7 +386,10 @@ pub fn decrypt(
     bail!(
         "The state is encrypted (OpenTofu state encryption), and no configured method decrypts \
          it:\n  {}\n{HINT}",
-        errors.join("\n  ")
+        match errors.is_empty() {
+            true => "only `unencrypted` methods are configured".to_string(),
+            false => errors.join("\n  "),
+        }
     )
 }
 
@@ -510,6 +517,20 @@ fn passphrase(expr: Option<&Expression>, vars: VarLookup) -> Result<String> {
     let pass = match expr {
         None => None,
         Some(Expression::Literal(Value::String(s))) => Some(s.clone()),
+        // A template of text only (`"a$${b"`): its text.
+        Some(Expression::Template(parts))
+            if parts.iter().all(|p| matches!(p, TemplatePart::Literal(_))) =>
+        {
+            Some(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        TemplatePart::Literal(s) => s.as_str(),
+                        _ => "",
+                    })
+                    .collect(),
+            )
+        }
         Some(Expression::Reference(p)) if p.len() == 2 && p[0] == "var" => {
             Some(vars(&p[1])?.with_context(|| format!("`passphrase`: var.{} has no value", p[1]))?)
         }

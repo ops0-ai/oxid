@@ -198,6 +198,12 @@ fn the_passphrase_is_a_literal_or_a_root_variable() {
     let e =
         parse("key_provider \"pbkdf2\" \"main\" { passphrase = \"hunter2-secret-pass").unwrap_err();
     assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
+    let e = parse(r#"{"key_provider": {"pbkdf2": {"main": {"passphrase": "hunter2%{x"}}}}"#)
+        .unwrap_err();
+    assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
+    // A template of text only (`$${` escapes `${`) is a literal: tried, not refused.
+    let e = decrypt_with("sha512.tfstate", &enc("\"not-it-$${x}-at-all\"")).unwrap_err();
+    assert!(format!("{e:#}").contains("wrong passphrase"), "{e:#}");
 }
 
 #[test]
@@ -219,6 +225,12 @@ fn tf_encryption_merges_over_the_configuration_as_tofu_does() {
         parse("key_provider \"pbkdf2\" \"main\" { encrypted_metadata_alias = \"other\" }").unwrap();
     let cfg = merge(Some(block), Some(env)).unwrap();
     assert!(decrypt(&read("sha512.tfstate"), &cfg, Target::State, &no_vars).is_ok());
+    // A target in TF_ENCRYPTION without `method` has none (tofu refuses it too).
+    let block = parse(&enc(&format!("\"{P512}\""))).unwrap();
+    let env = parse("state {\n  enforced = true\n}\n").unwrap();
+    let cfg = merge(Some(block), Some(env)).unwrap();
+    assert!(cfg.state.as_ref().unwrap().enforced);
+    assert!(decrypt(&read("sha512.tfstate"), &cfg, Target::State, &no_vars).is_err());
     // TF_ENCRYPTION alone, in JSON, as OpenTofu also reads it.
     let env = format!(
         r#"{{"key_provider": {{"pbkdf2": {{"main": {{"passphrase": "{P512}"}}}}}},
