@@ -1731,6 +1731,14 @@ import {
         deps(&g, "terraform_data.a"),
         ["data.terraform_remote_state.s"]
     );
+    // So is one another resource gives, once planned (design 4.4: "an id read from another
+    // resource, ordered after it").
+    let ws = parsed(
+        "resource \"terraform_data\" \"b\" {}\nresource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = terraform_data.b.id\n}\n",
+    );
+    assert_eq!(imports(&ws), [("terraform_data.a".to_string(), None)]);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(deps(&g, "terraform_data.a"), ["terraform_data.b"]);
     // Into a module instance (the loader refuses import blocks until the engine runs them,
     // so the block is added to the loaded tree).
     let (_dir, mut ws) = tree(&[
@@ -1763,12 +1771,6 @@ import {
             "main.tf:6: Duplicate import configuration for \"terraform_data.a\": An import block \
              for the resource \"terraform_data.a\" was already declared at main.tf:2. A resource \
              can have only one import block.",
-        ),
-        (
-            "resource \"terraform_data\" \"b\" {}\nresource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = terraform_data.b.id\n}\n",
-            "Invalid import id argument: The import block \"id\" argument depends on resource \
-             attributes that cannot be determined until apply, so oxid cannot plan to import \
-             this resource.",
         ),
         (
             "resource \"terraform_data\" \"a\" {\n  count = 1\n}\nimport {\n  to = terraform_data.a[3]\n  id = \"x\"\n}\n",

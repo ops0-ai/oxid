@@ -239,6 +239,8 @@ fn terraform_applying_is_an_ephemeral_bool_of_the_phase() {
         "resource \"terraform_data\" \"a\" {\n  input = terraform.applying\n}\n",
         "locals {\n  l = !terraform.applying\n}\nresource \"terraform_data\" \"a\" {\n  input = local.l\n}\n",
         "output \"o\" {\n  value = terraform.applying\n}\n",
+        "resource \"terraform_data\" \"a\" {\n  for_each = { k = terraform.applying }\n  input = each.value\n}\n",
+        "resource \"terraform_data\" \"a\" {\n  input = { \"${terraform.applying}\" = 1 }\n}\n",
     ] {
         let e = format!("{:#}", graph(&parse(src)).err().expect("refused"));
         assert!(e.contains("`terraform.applying` (an ephemeral value)"), "{src}\n{e}");
@@ -310,13 +312,21 @@ fn ephemeral_resources_with_instances_are_refused_at_expansion() {
             "{expansion}: {text}"
         );
         assert!(text.contains(why), "{expansion}: {text}");
-        // `validate`, `graph` and a destroy build without refusing (section 3.1).
+        // `validate` and `graph` build without refusing (section 3.1); a destroy refuses too.
         let vars = build_variable_defaults(&ws).unwrap();
-        for (expansion, destroy) in [
-            (Expansion::State(&[]), false),
-            (Expansion::Data(&HashMap::new()), true),
-        ] {
-            build_graph(&ws, &build_provider_map(&ws), &vars, expansion, destroy).unwrap();
+        let env = || Some(Arc::new(FnEnv::new(Phase::Plan, chrono::Utc::now())));
+        let p = build_provider_map(&ws);
+        build_graph_in(&ws, &p, &vars, Expansion::State(&[]), false, env()).unwrap();
+        for expansion in [Expansion::State(&[]), Expansion::Data(&HashMap::new())] {
+            let e = build_graph_in(&ws, &p, &vars, expansion, true, env()).err();
+            let e = format!(
+                "{:#}",
+                e.unwrap_or_else(|| panic!("{expansion:?}: destroy"))
+            );
+            assert!(
+                e.contains("ephemeral resources are not supported yet"),
+                "{e}"
+            );
         }
     }
     // In a child module too, named with its module path.

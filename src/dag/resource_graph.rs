@@ -347,8 +347,8 @@ pub fn build_graph_in(
 /// What an `import` block imports into one instance (see [`BuiltGraph::imports`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportTarget {
-    /// The provider's id of the object; `None` while what it reads is not read yet (a data
-    /// source, read during the plan): the plan evaluates it again then.
+    /// The provider's id of the object; `None` while what it reads is not planned or read yet
+    /// (a resource or data source): the plan evaluates it again then, and refuses it if unknown.
     pub id: Option<String>,
     /// `provider = aws.west`, as written.
     pub provider: Option<String>,
@@ -498,17 +498,19 @@ impl<'w> Builder<'w> {
     }
 
     /// An ephemeral resource gets no node: oxid does not open one (design 0007, 4.10), so a
-    /// plan (and apply) refuses one that expands to an instance, or whose expansion is not
-    /// known, before any reference to it is evaluated (section 3.3). Every other build (a
-    /// destroy, `validate`, `graph`) takes it as it is.
+    /// plan, apply or destroy refuses one that expands to an instance, or whose expansion is
+    /// not known, before any reference to it is evaluated (section 3.3). `validate` and `graph`
+    /// (a state-expanded build that is no destroy) take it as it is.
     fn expand_ephemeral(&mut self, id: usize, e: &'w ResourceConfig) -> Result<()> {
-        if !matches!(self.expansion, Expansion::Data(_)) || self.destroy {
+        let plan = matches!(self.expansion, Expansion::Data(_));
+        if !plan && !self.destroy {
             return Ok(());
         }
         let rel = format!("ephemeral.{}.{}", e.resource_type, e.name);
         let address = absolute(&self.insts[id].ctx.scope.module, &rel).into_owned();
-        match instance_keys(&address, expansion(e), &self.insts[id].ctx, true)? {
+        match instance_keys(&address, expansion(e), &self.insts[id].ctx, !self.destroy)? {
             Ok(keys) => refuse_ephemeral(&address, e, keys.len()),
+            Err(_) if !plan => Err(ephemeral_refusal(&address, e, None)),
             // Expanded once what it reads is (`settle`), refused then.
             Err(_) => {
                 let error = format!("{:#}", ephemeral_refusal(&address, e, None));
@@ -1009,8 +1011,13 @@ impl<'w> Builder<'w> {
                 .unwrap_or_else(|| "an import block".into());
             let reads = std::iter::once(&block.id).chain(&block.for_each);
             let found = self.reached(0, reads, None).nodes;
-            let reads_data =
-                (found.iter()).any(|&n| matches!(self.graph[n], DagNode::DataSource { .. }));
+            let reads_objects = (found.iter()).any(|&n| {
+                matches!(
+                    self.graph[n],
+                    DagNode::Resource { .. } | DagNode::DataSource { .. }
+                )
+            });
+
             for key in keys {
                 let kctx = ctx.clone().with_index(key.as_ref());
                 let address = import_address(&block.to, &kctx)?;
@@ -1034,7 +1041,7 @@ impl<'w> Builder<'w> {
                 let id = eval(&block.id, &kctx)
                     .with_context(|| format!("{at}: in the import block's `id`"))?;
                 let id = match id.unmark_deep().0 {
-                    v if !v.is_wholly_known() && reads_data => None,
+                    v if !v.is_wholly_known() && reads_objects => None,
                     v if !v.is_wholly_known() => bail!(
                         "{at}: Invalid import id argument: The import block \"id\" argument \
                          depends on resource attributes that cannot be determined until apply, \
@@ -2157,8 +2164,18 @@ fn refuse_unchecked_ephemeral(ws: &WorkspaceConfig, module: &str) -> Result<()> 
     fn reads(e: &Expression, ws: &WorkspaceConfig, seen: &mut HashSet<String>) -> bool {
         let mut found = false;
         e.walk(&mut |x| {
-            let Expression::Reference(p) = x else {
-                return;
+            let p = match x {
+                Expression::Reference(p) => p,
+                // Map keys are kept as template source.
+                Expression::Literal(v) => {
+                    let mut keys = Vec::new();
+                    crate::config::loader::template_keys(v, &mut keys);
+                    found |= (keys.iter())
+                        .filter_map(|k| crate::hcl::parser::parse_template(k).ok())
+                        .any(|k| reads(&k, ws, seen));
+                    return;
+                }
+                _ => return,
             };
             let second = p.get(1).map(String::as_str);
             found |= match p[0].as_str() {
@@ -2177,7 +2194,9 @@ fn refuse_unchecked_ephemeral(ws: &WorkspaceConfig, module: &str) -> Result<()> 
     let mut sinks: Vec<(String, &Expression)> = Vec::new();
     for (r, mode) in objects {
         let at = absolute(module, &format!("{mode}{}.{}", r.resource_type, r.name)).into_owned();
-        sinks.extend(r.attributes.values().map(|e| (at.clone(), e)));
+        // `for_each` too (OpenTofu takes one holding it, but `each.value` would store it).
+        let exprs = r.attributes.values().chain(&r.for_each);
+        sinks.extend(exprs.map(|e| (at.clone(), e)));
     }
     if module.is_empty() {
         sinks.extend(
@@ -3278,9 +3297,8 @@ impl ModuleProviders {
             "" => "the root module",
             c => c,
         };
-        if (m.count.is_some() || m.for_each.is_some() || !m.depends_on.is_empty())
-            && has_provider_blocks(child)
-        {
+        let repeated = m.count.is_some() || m.for_each.is_some() || m.enabled.is_some();
+        if (repeated || !m.depends_on.is_empty()) && has_provider_blocks(child) {
             bail!(
                 "{path}: Module is incompatible with count, for_each, enabled and depends_on: the \
                  module is a legacy module which contains its own local provider \
