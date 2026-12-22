@@ -242,44 +242,6 @@ fn refuse_enabled_with_repetition(workspace: &WorkspaceConfig, at: &str) -> Resu
 /// track that builds each construct fills `refuse_unsupported` in the engine, and that track
 /// deletes its line here).
 fn refuse_unbuilt(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
-    let resource = |r: &crate::config::types::ResourceConfig, kind: &str| {
-        format!("{at}{kind} \"{}\" \"{}\"", r.resource_type, r.name)
-    };
-    // Track C1 (provisioners, section 4.2).
-    if let Some(r) = workspace
-        .resources
-        .iter()
-        .find(|r| !r.provisioners.is_empty())
-    {
-        anyhow::bail!(
-            "{}: provisioner blocks are not supported yet (provisioner \"{}\")",
-            resource(r, "resource"),
-            r.provisioners[0].provisioner_type
-        );
-    }
-    if let Some(r) = workspace
-        .removed
-        .iter()
-        .find(|r| !r.provisioners.is_empty())
-    {
-        anyhow::bail!(
-            "{at}removed {{ from = {} }}: provisioner blocks are not supported yet",
-            r.from
-        );
-    }
-    // Tracks B and C1 (ephemeral values, section 4.1).
-    if let Some(v) = workspace.variables.iter().find(|v| v.ephemeral) {
-        anyhow::bail!(
-            "{at}variable \"{}\": `ephemeral` is not supported yet",
-            v.name
-        );
-    }
-    if let Some(o) = workspace.outputs.iter().find(|o| o.ephemeral) {
-        anyhow::bail!(
-            "{at}output \"{}\": `ephemeral` is not supported yet",
-            o.name
-        );
-    }
     // Tracks B and C2 (sections 4.3 and 4.4).
     if let Some(c) = workspace.checks.first() {
         anyhow::bail!(

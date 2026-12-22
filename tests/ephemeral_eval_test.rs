@@ -233,18 +233,15 @@ fn terraform_applying_is_an_ephemeral_bool_of_the_phase() {
         parse("resource \"terraform_data\" \"a\" {\n  count = terraform.applying ? 1 : 0\n}\n");
     let g = graph(&ws).unwrap();
     assert!(!g.nodes.keys().any(|a| a.starts_with("terraform_data.a")));
-    // Until the engine checks ephemeral sinks (track C1), a plan refuses it where it would be
-    // stored: a resource argument (also through a local) or a root output.
+    // The graph takes it where the engine's sink check refuses it (a resource argument, also
+    // through a local, or a root output, and `for_each`: tests/ephemeral_test.rs).
     for src in [
         "resource \"terraform_data\" \"a\" {\n  input = terraform.applying\n}\n",
         "locals {\n  l = !terraform.applying\n}\nresource \"terraform_data\" \"a\" {\n  input = local.l\n}\n",
         "output \"o\" {\n  value = terraform.applying\n}\n",
-        "resource \"terraform_data\" \"a\" {\n  for_each = { k = terraform.applying }\n  input = each.value\n}\n",
         "resource \"terraform_data\" \"a\" {\n  input = { \"${terraform.applying}\" = 1 }\n}\n",
     ] {
-        let e = format!("{:#}", graph(&parse(src)).err().expect("refused"));
-        assert!(e.contains("`terraform.applying` (an ephemeral value)"), "{src}\n{e}");
-        assert!(e.contains("not supported yet"), "{e}");
+        graph(&parse(src)).unwrap();
         // `validate` and `graph` take it.
         let ws = parse(src);
         let vars = build_variable_defaults(&ws).unwrap();

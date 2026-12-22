@@ -579,6 +579,7 @@ impl ResourceEngine {
         let (refresh, targets, destroy) = (opts.refresh, opts.targets.as_slice(), opts.destroy);
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
+        super::journal::scan_for(workspace, &var_defaults);
 
         // Start and configure all providers (verifying their packages) while state loads.
         let filter = crate::state::models::ResourceFilter::default();
@@ -1145,9 +1146,14 @@ impl ResourceEngine {
         let forgets = count(ResourceAction::Forget);
         warn_possible_moves(&changes);
 
-        // Build variables map from workspace config (resolved defaults)
+        // Build variables map from workspace config (resolved defaults). An ephemeral variable's
+        // given value is never in a plan; its default is, as `tofu show -json` writes it.
         let mut variables = std::collections::HashMap::new();
-        for var in &workspace.variables {
+        for var in workspace
+            .variables
+            .iter()
+            .filter(|v| !(v.ephemeral && v.from_input))
+        {
             let value = match var_defaults.get(&var.name) {
                 Some(v) => super::eval::to_json(v)?,
                 None => serde_json::Value::Null,
@@ -1350,7 +1356,7 @@ impl ResourceEngine {
                     moved_from,
                 });
             };
-            let error = first.error.clone();
+            let error = pending_error(first);
             let graph = &built.graph;
             // Every instance of each resource waited for, and what it reads.
             let waited: HashSet<&str> = (built.pending.iter())
@@ -1382,7 +1388,7 @@ impl ResourceEngine {
                 })
                 .collect();
             if ready.is_empty() {
-                anyhow::bail!("{error}");
+                return Err(error);
             }
             // Prior objects where plan will find them: moved as far as this graph shows
             // (plan moves them again from the whole graph and plans again what differs).
@@ -1466,7 +1472,7 @@ impl ResourceEngine {
                 .filter(|&&i| ready.contains(graph[i].base_address()))
                 .all(|&i| values.contains_key(graph[i].address()));
             if !progressed || !complete {
-                anyhow::bail!("{error}");
+                return Err(error);
             }
         }
     }
@@ -1508,6 +1514,7 @@ impl ResourceEngine {
         self.initialize_providers(workspace).await?;
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
+        super::journal::scan_for(workspace, &var_defaults);
         let types = self.state_types_of(workspace, &provider_map).await;
         // `plantimestamp()` is the plan's.
         let mut env = super::functions::FnEnv::new(
@@ -1751,6 +1758,12 @@ impl ResourceEngine {
             new_row.schema_version = object.schema_version;
             new_row.sensitive_attrs = row.sensitive_attrs.clone();
             new_row.skip_destroy = row.skip_destroy;
+            // The provider's new object (MoveResourceState) is new data; the stored one is not.
+            if new_row.attributes_json != row.attributes_json {
+                super::journal::assert_no_ephemeral_bytes(&new_row.attributes_json).with_context(
+                    || format!("{}: moving {} was refused", c.address, row.address),
+                )?;
+            }
             let change = |address, write| {
                 crate::state::models::BatchWrite::Change(crate::state::models::ChangeCommit {
                     workspace_id,
@@ -1786,6 +1799,7 @@ impl ResourceEngine {
                 if let Some(mut row) = backend.get_resource(workspace_id, &to).await? {
                     row.skip_destroy = skip;
                     row.updated_at = chrono::Utc::now().to_rfc3339();
+                    // Its attributes are the stored ones: nothing new to scan.
                     version = backend
                         .upsert_resource_checked(&row, Some(version))
                         .await
@@ -1875,6 +1889,14 @@ impl ResourceEngine {
         let first_nodes = Arc::new(add_destroy_first(&mut graph, &node_map, plan, &orphan_set)?);
         let stored_states = Arc::new(stored_states);
         let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
+        // What each delete runs first: orphans, and replacements that destroy their old object.
+        let prov = Arc::new(destroy_provisioners_of(
+            workspace,
+            (plan.changes.iter())
+                .filter(|c| matches!(c.action, ResourceAction::Delete | ResourceAction::Replace))
+                .filter(|c| !c.forget_prior)
+                .map(|c| c.address.as_str()),
+        ));
         let orphan_executor = destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),
@@ -1885,7 +1907,7 @@ impl ResourceEngine {
             Arc::clone(&stored_states),
             Arc::clone(&orphan_set),
             Arc::default(),
-            Arc::default(),
+            Arc::clone(&prov),
         );
 
         let run_writer = writer.clone();
@@ -1912,7 +1934,8 @@ impl ResourceEngine {
             Arc::clone(&first_nodes),
             Arc::clone(&approved),
             Arc::clone(&stored_states),
-            Arc::default(),
+            Arc::clone(&prov),
+            Arc::clone(scopes.root()),
         );
         // Registered by each replacement for its old-object node.
         let deposed_objects: Arc<std::sync::Mutex<HashMap<String, Deposed>>> = Arc::default();
@@ -1923,7 +1946,6 @@ impl ResourceEngine {
             Arc::clone(&deposed_nodes),
             Arc::clone(&deposed_objects),
             Arc::clone(&destroyed_old),
-            Arc::default(),
         );
         let deposed_list = Arc::clone(&deposed_objects);
         let deposed_of = Arc::clone(&deposed_nodes);
@@ -1953,6 +1975,7 @@ impl ResourceEngine {
             let writer = writer.clone();
             let approved = Arc::clone(&approved);
             let read_deps = Arc::clone(&read_deps);
+            let prov = Arc::clone(&prov);
 
             Box::pin(async move {
                 match node {
@@ -2064,6 +2087,8 @@ impl ResourceEngine {
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         // Its marked values mask provider text and log lines.
                         super::eval::note_marked(&configured);
+                        let block = schema.as_deref().and_then(|s| s.get("block"));
+                        check_ephemeral(address, &configured, block)?;
                         let user_config = super::eval::to_json(&configured)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
@@ -2198,8 +2223,23 @@ impl ResourceEngine {
                                 }
                                 _ => plan_result.planned_state.clone(),
                             };
-                            let block = schema.as_deref().and_then(|s| s.get("block"));
                             check_approved(address, approved, &action, planned.as_ref(), block)?;
+                        }
+                        // The backstop of the sink checks, before anything is sent: the planned
+                        // object and the configuration as a plan holds it (no write-only values).
+                        if super::journal::scanning() {
+                            let mut held = user_config.clone();
+                            if let Some(b) = block {
+                                super::objchange::take_write_only(b, &mut held);
+                            }
+                            (super::journal::assert_no_ephemeral_json(&held))
+                                .and_then(|_| {
+                                    let planned = plan_result.planned_state.as_ref();
+                                    planned.map_or(Ok(()), super::journal::assert_no_ephemeral_json)
+                                })
+                                .with_context(|| {
+                                    format!("{address}: refused before the provider was called")
+                                })?;
                         }
 
                         // A tainted object (a create that failed part way) is replaced.
@@ -2212,11 +2252,7 @@ impl ResourceEngine {
                         // an unknown may have dropped a mark at plan, as in OpenTofu).
                         let kept = stored.filter(|_| prior_state.is_some() && !replace);
                         let ignore = &config.lifecycle.ignore_changes;
-                        let applied_marks: Vec<String> = configured
-                            .marked_paths()
-                            .iter()
-                            .filter_map(|(p, _)| p.to_mark_text())
-                            .collect();
+                        let applied_marks = sensitive_marks(&configured);
                         let mut marks = schema
                             .as_deref()
                             .map(schema_sensitive_keys)
@@ -2356,6 +2392,16 @@ impl ResourceEngine {
                                         replace_fields = ?plan_result.requires_replace,
                                         "Resource requires replacement — destroying old, creating new"
                                     );
+                                    if let Some(s) = stored {
+                                        run_destroy_provisioners(
+                                            prov.get(address),
+                                            address,
+                                            prior,
+                                            s,
+                                            &eval_ctx.scope,
+                                        )
+                                        .await?;
+                                    }
                                     destroy_instance(
                                         &pm,
                                         &writer,
@@ -2366,7 +2412,6 @@ impl ResourceEngine {
                                         prior,
                                         prior_private,
                                         &config_json,
-                                        None,
                                     )
                                     .await
                                     .with_context(|| {
@@ -2442,7 +2487,7 @@ impl ResourceEngine {
                             }
                         };
 
-                        let apply_result = match applied {
+                        let mut apply_result = match applied {
                             Ok(r) => r,
                             Err(e) => {
                                 // An object the provider made or changed in part is kept, as
@@ -2492,6 +2537,17 @@ impl ResourceEngine {
                             }
                         };
 
+                        ephemeral_answer_fault(address, &mut apply_result.new_state);
+                        // create_before_destroy: what its old-object node destroys.
+                        let deposed_of = |old| Deposed {
+                            provider_source: provider_source.clone(),
+                            resource_type: resource_type.clone(),
+                            old,
+                            private: prior_private.to_vec(),
+                            config: config_json.clone(),
+                            marks: marks.clone(),
+                        };
+
                         // Store the new state in both the database and the shared map
                         if let Some(ref new_state) = apply_result.new_state {
                             // Insert into shared resource states for dependent resources
@@ -2500,20 +2556,64 @@ impl ResourceEngine {
                             // Its marked values mask provider text and log lines.
                             super::eval::note_marked(&typed);
 
-                            let resource_state = new_row(
-                                new_state,
-                                &apply_result.private_data,
-                                crate::state::models::status::CREATED,
-                            )?;
-                            writer
+                            // A new object with create-time provisioners is saved tainted
+                            // until they succeed (design 0007, 4.2): a crash in between leaves
+                            // it tainted, and the next apply replaces it and runs them again.
+                            let provisioners: Vec<&crate::config::types::ProvisionerConfig> =
+                                match action {
+                                    "update" => Vec::new(),
+                                    _ => (config.provisioners.iter())
+                                        .filter(|p| {
+                                            p.when == crate::config::types::ProvisionerWhen::Create
+                                        })
+                                        .collect(),
+                                };
+                            let status = match provisioners.is_empty() {
+                                true => crate::state::models::status::CREATED,
+                                false => crate::state::models::status::TAINTED,
+                            };
+                            let mut resource_state =
+                                new_row(new_state, &apply_result.private_data, status)?;
+                            let attrs = history_attributes(new_state, &marks)?;
+                            let version = writer
                                 .commit(
                                     address,
                                     RowWrite::Upsert(&resource_state, expected_version),
                                     action,
-                                    Some(&history_attributes(new_state, &marks)?),
+                                    Some(&attrs),
                                     destroy_after.as_ref(),
                                 )
                                 .await?;
+                            if !provisioners.is_empty() {
+                                super::journal::kill_fault("kill-before-provisioners", address);
+                                let ctx = eval_ctx.clone().with_self(typed.clone());
+                                let ran =
+                                    super::provisioner::run_all(address, &provisioners, &ctx).await;
+                                if let Err(e) = ran {
+                                    // create_before_destroy: the old object is kept, not
+                                    // destroyed (`keep_deposed` records it), as OpenTofu keeps
+                                    // it deposed.
+                                    if let Some(old) = destroy_after.take() {
+                                        lock(&deposed).insert(address.clone(), deposed_of(old));
+                                    }
+                                    return Err(e.context(format!(
+                                        "{address}: the object was created and saved tainted \
+                                         (the next apply replaces it)"
+                                    )));
+                                }
+                                // The old object's `replace-destroy` op (create_before_destroy)
+                                // stays open until its destroy.
+                                resource_state.status =
+                                    crate::state::models::status::CREATED.into();
+                                writer
+                                    .commit_keep_open(
+                                        address,
+                                        RowWrite::Upsert(&resource_state, version),
+                                        crate::state::models::action::UNTAINT,
+                                        Some(&attrs),
+                                    )
+                                    .await?;
+                            }
                             // On the new object, saved first (as OpenTofu saves it).
                             let kind = format!("{address}: Resource postcondition failed");
                             let ctx = eval_ctx.clone().with_self(typed);
@@ -2552,18 +2652,7 @@ impl ResourceEngine {
                         // create_before_destroy: the replacement is saved; its old-object node
                         // destroys the old one once what depends on it has moved off it.
                         if let Some(old) = destroy_after {
-                            lock(&deposed).insert(
-                                address.clone(),
-                                Deposed {
-                                    provider_source: provider_source.clone(),
-                                    resource_type: resource_type.clone(),
-                                    old,
-                                    private: prior_private.to_vec(),
-                                    config: config_json.clone(),
-                                    marks: marks.clone(),
-                                    prov: None,
-                                },
-                            );
+                            lock(&deposed).insert(address.clone(), deposed_of(old));
                         }
 
                         // Saved first so the object is tracked; an unknown here is a provider bug
@@ -2601,11 +2690,9 @@ impl ResourceEngine {
                         let configured = attributes_to_value(&config.attributes, &eval_ctx)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         super::eval::note_marked(&configured);
+                        check_ephemeral(address, &configured, None)?;
                         // The configuration's marks, known now (see the resource's).
-                        marks.extend(
-                            (configured.marked_paths().iter())
-                                .filter_map(|(p, _)| p.to_mark_text()),
-                        );
+                        marks.extend(sensitive_marks(&configured));
                         let user_config = super::eval::to_json(&configured)
                             .with_context(|| format!("{}: invalid configuration", address))?;
                         ensure_known(address, "configuration", &user_config)?;
@@ -2778,6 +2865,7 @@ impl ResourceEngine {
     ) -> Result<ApplySummary> {
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
+        super::journal::scan_for(workspace, &var_defaults);
 
         // Current state, for prevent_destroy and for evaluating configs that
         // reference other resources.
@@ -2889,6 +2977,7 @@ impl ResourceEngine {
             writer.commit(row, RowWrite::Delete(*version), "forget", None, None)
         }))
         .await;
+        let prov = destroy_provisioners_of(workspace, to_destroy.iter().map(String::as_str));
         let executor = Arc::new(destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),
@@ -2899,7 +2988,7 @@ impl ResourceEngine {
             stored_states,
             Arc::clone(&to_destroy),
             Arc::new(moves),
-            Arc::default(),
+            Arc::new(prov),
         ));
 
         // Progress is shown only for what is destroyed.
@@ -3370,8 +3459,7 @@ struct Deposed {
     private: Vec<u8>,
     config: serde_json::Value,
     marks: Vec<String>,
-    /// Its destroy-time provisioners.
-    prov: Option<DestroyProvisioners>,
+    // No destroy-time provisioners: OpenTofu 1.11.5 runs none for a deposed object.
 }
 
 /// How progress lines name an old object (Terraform: `<address> (deposed object <key>)`).
@@ -3488,8 +3576,6 @@ fn deposed_executor(
     of: Arc<HashMap<NodeIndex, String>>,
     deposed: Arc<std::sync::Mutex<HashMap<String, Deposed>>>,
     destroyed: Arc<std::sync::Mutex<HashSet<String>>>,
-    // Destroy-time provisioners by address (see `destroy_provisioners`)
-    _prov: Arc<HashMap<String, DestroyProvisioners>>,
 ) -> NodeExecutor {
     Box::new(move |idx, _| {
         let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
@@ -3509,7 +3595,6 @@ fn deposed_executor(
                 &d.old,
                 &d.private,
                 &d.config,
-                d.prov.as_ref(),
             )
             .await?;
             lock(&destroyed).insert(address.clone());
@@ -3667,11 +3752,13 @@ fn destroy_first_executor(
     stored: Arc<HashMap<String, StoredInstance>>,
     // Destroy-time provisioners by address (see `destroy_provisioners`)
     prov: Arc<HashMap<String, DestroyProvisioners>>,
+    // Types `self` for them
+    scope: Arc<EvalScope>,
 ) -> NodeExecutor {
     Box::new(move |idx, node| {
         let (pm, writer, address) = (Arc::clone(&pm), writer.clone(), of[&idx].clone());
         let (approved, stored) = (Arc::clone(&approved), Arc::clone(&stored));
-        let prov = Arc::clone(&prov);
+        let (prov, scope) = (Arc::clone(&prov), Arc::clone(&scope));
         Box::pin(async move {
             let DagNode::Resource {
                 resource_type,
@@ -3691,6 +3778,13 @@ fn destroy_first_executor(
                 anyhow::bail!("internal error: {address}: no prior object to destroy first");
             };
             check_prevent_destroy(&address, &ResourceAction::Replace, &config.lifecycle)?;
+            // The replacement's backstop scan (see the apply executor), before anything changes.
+            for held in [&c.planned_state, &c.user_config].into_iter().flatten() {
+                super::journal::assert_no_ephemeral_json(held).with_context(|| {
+                    format!("{address}: refused before the provider was called")
+                })?;
+            }
+            run_destroy_provisioners(prov.get(&address), &address, prior, row, &scope).await?;
             // No configuration, as OpenTofu destroys.
             destroy_instance(
                 &pm,
@@ -3702,7 +3796,6 @@ fn destroy_first_executor(
                 prior,
                 &c.prior_private,
                 &serde_json::Value::Null,
-                prov.get(&address),
             )
             .await
             .with_context(|| format!("{address}: destroying old object failed"))?;
@@ -4137,6 +4230,10 @@ fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: 
             if key.is_some() || call.count.is_some() || call.for_each.is_some() {
                 return None;
             }
+            // `enabled` may make no instance: the graph decides.
+            if call.enabled.is_some() {
+                return None;
+            }
             ws = call.child.as_deref()?;
         }
         Some(ws)
@@ -4163,7 +4260,8 @@ fn still_declared(workspace: &WorkspaceConfig, path: &str, from: &Endpoint, to: 
             };
             let to_call =
                 matches!(to, Endpoint::Module(t) if t.0.last().is_some_and(|s| s.1.is_none()));
-            key.is_none() && (to_call || (call.count.is_none() && call.for_each.is_none()))
+            let single = call.count.is_none() && call.for_each.is_none() && call.enabled.is_none();
+            key.is_none() && (to_call || single)
         }
         Endpoint::Resource(_) => false,
     }
@@ -4459,6 +4557,9 @@ fn delete_reason(
     if !instances.contains_key(&a.module) {
         return "delete_because_no_module";
     }
+    if a.key.is_none() && r.lifecycle.enabled.is_some() {
+        return "delete_because_enabled_false";
+    }
     match (&a.key, r.count.is_some(), r.for_each.is_some()) {
         (Some(Key::Int(_)), true, _) => "delete_because_count_index",
         (Some(Key::Str(_)), _, true) => "delete_because_each_key",
@@ -4665,7 +4766,6 @@ fn forgotten_rows(
     graph: &resource_graph::ResourceGraph,
     rows: &[crate::state::models::ResourceState],
 ) -> Result<HashMap<String, Option<&'static str>>> {
-    use crate::config::address::Address;
     let mut statements = Vec::new();
     for (path, ws) in config_tree(workspace) {
         for r in &ws.removed {
@@ -4677,33 +4777,8 @@ fn forgotten_rows(
             });
         }
     }
-    let matches = |st: &RemoveStatement, address: &str| -> bool {
-        let Ok(a) = Address::parse(address) else {
-            return false;
-        };
-        let Some((_, rel)) = split_at_path(&st.path, &a) else {
-            return false;
-        };
-        // Every instance, as OpenTofu's `TargetContains`: a step without a key matches any key
-        // (`from` names no instance keys).
-        let steps_match = |from: &crate::config::address::ModuleInstance| {
-            let m = rel.module_instance();
-            m.0.len() >= from.0.len()
-                && (from.0.iter().zip(&m.0))
-                    .all(|((f, fk), (n, k))| f == n && (fk.is_none() || fk == k))
-        };
-        match &st.from {
-            Endpoint::Resource(f) => {
-                rel.mode == crate::config::address::Mode::Managed
-                    && rel.type_ == f.type_
-                    && rel.name == f.name
-                    && (f.key.is_none() || rel.key == f.key)
-                    && rel.module_instance().0.len() == f.module_instance().0.len()
-                    && steps_match(&f.module_instance())
-            }
-            Endpoint::Module(f) => steps_match(f),
-        }
-    };
+    let matches =
+        |st: &RemoveStatement, address: &str| removed_matches(&st.path, &st.from, address);
     let mut out = HashMap::new();
     // Matched by a `removed` block with `destroy = true`: the latest intent, destroyed.
     let mut destroyed = HashSet::new();
@@ -4746,6 +4821,36 @@ fn forgotten_rows(
         out.insert(r.address.clone(), Some(why));
     }
     Ok(out)
+}
+
+/// Whether the `removed` block `from`, declared in the module path `path`, names the stored
+/// object at `address`.
+fn removed_matches(path: &str, from: &Endpoint, address: &str) -> bool {
+    let Ok(a) = crate::config::address::Address::parse(address) else {
+        return false;
+    };
+    let Some((_, rel)) = split_at_path(path, &a) else {
+        return false;
+    };
+    // Every instance, as OpenTofu's `TargetContains`: a step without a key matches any key
+    // (`from` names no instance keys).
+    let steps_match = |from: &crate::config::address::ModuleInstance| {
+        let m = rel.module_instance();
+        m.0.len() >= from.0.len()
+            && (from.0.iter().zip(&m.0))
+                .all(|((f, fk), (n, k))| f == n && (fk.is_none() || fk == k))
+    };
+    match from {
+        Endpoint::Resource(f) => {
+            rel.mode == crate::config::address::Mode::Managed
+                && rel.type_ == f.type_
+                && rel.name == f.name
+                && (f.key.is_none() || rel.key == f.key)
+                && rel.module_instance().0.len() == f.module_instance().0.len()
+                && steps_match(&f.module_instance())
+        }
+        Endpoint::Module(f) => steps_match(f),
+    }
 }
 
 // ─── Module tree ────────────────────────────────────────────────────────────
@@ -5039,11 +5144,7 @@ impl NodePlanner {
                 super::eval::note_marked(&configured);
                 let user_config = super::eval::to_json(&configured)
                     .with_context(|| format!("{}: invalid configuration", address))?;
-                let configured_marks: Vec<String> = configured
-                    .marked_paths()
-                    .iter()
-                    .filter_map(|(p, _)| p.to_mark_text())
-                    .collect();
+                let configured_marks = sensitive_marks(&configured);
 
                 // Pad configs and states with all schema attributes (cty msgpack needs every key)
                 let schema = pm
@@ -5051,6 +5152,8 @@ impl NodePlanner {
                     .await
                     .ok()
                     .flatten();
+                let block = schema.as_deref().and_then(|s| s.get("block"));
+                let ephemeral_paths = check_ephemeral(address, &configured, block)?;
                 if let Some(ref s) = schema {
                     check_config_against_schema(address, &user_config, &config.block_paths, s)?;
                     check_ignore_changes(address, &config.lifecycle.ignore_changes, s)?;
@@ -5331,7 +5434,7 @@ impl NodePlanner {
                     importing: None,
                     refreshed: false,
                     refreshed_gone: false,
-                    ephemeral_paths: Vec::new(),
+                    ephemeral_paths,
                 }))
             }
             DagNode::DataSource {
@@ -5406,13 +5509,10 @@ impl NodePlanner {
                 let configured = attributes_to_value(&config.attributes, &data_ctx)
                     .with_context(|| format!("{}: invalid configuration", address))?;
                 super::eval::note_marked(&configured);
+                check_ephemeral(address, &configured, None)?;
                 let user_config = super::eval::to_json(&configured)
                     .with_context(|| format!("{}: invalid configuration", address))?;
-                let configured_marks: Vec<String> = configured
-                    .marked_paths()
-                    .iter()
-                    .filter_map(|(p, _)| p.to_mark_text())
-                    .collect();
+                let configured_marks = sensitive_marks(&configured);
                 let schema = pm
                     .get_data_source_schema(provider_source, resource_type)
                     .await
@@ -5736,6 +5836,12 @@ fn module_configuration(
         );
         if !resource.depends_on.is_empty() {
             entry["depends_on"] = serde_json::json!(resource.depends_on);
+        }
+        let provisioners = &resource.provisioners;
+        if let Some(p) =
+            crate::output::formatter::provisioners_json(provisioners, expr_to_config_json)
+        {
+            entry["provisioners"] = p;
         }
         resources.push(entry);
     }
@@ -6146,7 +6252,12 @@ pub fn sensitive_values(
     var_values: &HashMap<String, Value>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for var in workspace.variables.iter().filter(|v| v.sensitive) {
+    // An ephemeral one's too: never shown, as never stored.
+    for var in workspace
+        .variables
+        .iter()
+        .filter(|v| v.sensitive || v.ephemeral)
+    {
         if let Some(v) = var_values
             .get(&var.name)
             .and_then(|v| super::eval::to_json(v).ok())
@@ -6275,6 +6386,14 @@ pub fn refuse_sensitive_output(
     out: &crate::config::types::OutputConfig,
     value: &Value,
 ) -> Result<()> {
+    // A root output is never ephemeral (refused at load): its value is stored.
+    if value.has_mark(crate::cty::Marks::EPHEMERAL) {
+        anyhow::bail!(
+            "output \"{}\": Output does not allow ephemeral value: The value that was generated \
+             for the output is ephemeral, but it is not configured to allow one.",
+            out.name
+        );
+    }
     if out.sensitive || !value.has_marks() {
         return Ok(());
     }
@@ -6560,6 +6679,10 @@ fn sensitive_attrs(
 
 /// Adds the paths (saved-mark form, from `path`) of the strings in `value` showing a secret.
 pub fn revealing(value: &serde_json::Value, path: &str, secrets: &Secrets, out: &mut Vec<String>) {
+    // A dynamic value written with its type: its paths are the value's.
+    if let Some((_, inner)) = crate::cty::json::wrapped_json(value) {
+        return revealing(inner, path, secrets, out);
+    }
     match value {
         serde_json::Value::Array(items) => {
             for (i, v) in items.iter().enumerate() {
@@ -7627,9 +7750,10 @@ fn destroy_executor(
     // Implied moves (address -> stored row address): the row a delete removes
     moves: Arc<HashMap<String, String>>,
     // Destroy-time provisioners by address (see `destroy_provisioners`)
-    _prov: Arc<HashMap<String, DestroyProvisioners>>,
+    prov: Arc<HashMap<String, DestroyProvisioners>>,
 ) -> NodeExecutor {
     Box::new(move |_idx: NodeIndex, node: DagNode| {
+        let prov = Arc::clone(&prov);
         let pm = Arc::clone(&pm);
         let ws_id = ws_id.clone();
         let writer = writer.clone();
@@ -7698,6 +7822,12 @@ fn destroy_executor(
             )
             .await
             .with_context(|| format!("{address}: invalid configuration"))?;
+
+            if let Some(current) = &current_state {
+                let scope = &eval_ctx.scope;
+                run_destroy_provisioners(prov.get(address), address, current, stored, scope)
+                    .await?;
+            }
 
             // Plan destroy (proposed_new_state = null)
             let plan_result = pm
@@ -7938,7 +8068,7 @@ pub fn plan_graph(
         scope.fn_env.clone(),
     )?;
     if let Some(p) = built.pending.first() {
-        anyhow::bail!("{}", p.error);
+        return Err(pending_error(p));
     }
     Ok(built)
 }
@@ -8138,37 +8268,393 @@ pub struct DestroyProvisioners {
     pub module_path: String,
     /// The module's directory (`path.module`).
     pub module_dir: std::path::PathBuf,
+    /// `path.root`.
+    pub root_dir: String,
+}
+
+impl DestroyProvisioners {
+    /// What the provisioners are evaluated in: `self` (the object deleted), `count.index` or
+    /// `each.key`, and `path.*` of the module, as OpenTofu allows a destroy-time provisioner
+    /// nothing else (validated at load).
+    fn context(&self, this: Value) -> EvalContext {
+        let mut config = super::eval::ConfigScope::default();
+        config.path = self.module_path.clone();
+        config.dir = self.module_dir.to_string_lossy().into_owned();
+        let mut scope = EvalScope::default();
+        scope.config = Arc::new(config);
+        scope.module = self.module_path.clone();
+        scope.root_dir = self.root_dir.clone();
+        let env = super::functions::FnEnv::new(super::functions::Phase::Apply, chrono::Utc::now());
+        EvalContext::plan_only(HashMap::new())
+            .with_scope(Arc::new(scope))
+            .with_fn_env(env)
+            .with_index(self.key.as_ref())
+            .with_self(this)
+    }
 }
 
 /// The destroy-time provisioners of the instance at `address`, from its resource block in
-/// its module, or else the `removed` block naming it. None today: nothing parses provisioners.
+/// its module, or else the `removed` block naming it (`None` when neither has any): what runs
+/// before its object is deleted. A block removed with no `removed` block runs none, as in
+/// OpenTofu.
 pub fn destroy_provisioners(
     workspace: &WorkspaceConfig,
     address: &str,
 ) -> Option<DestroyProvisioners> {
-    let _ = (workspace, address);
-    None
+    use crate::config::address::{Address, Key, Mode};
+    use crate::config::types::ProvisionerWhen;
+    let a = Address::parse(address)
+        .ok()
+        .filter(|a| a.mode == Mode::Managed)?;
+    let dirs = module_dirs(workspace);
+    let config_path = super::eval::config_path(&a.module_instance());
+    let destroy_time = |all: &[crate::config::types::ProvisionerConfig]| -> Vec<_> {
+        (all.iter())
+            .filter(|p| p.when == ProvisionerWhen::Destroy)
+            .cloned()
+            .collect()
+    };
+    let block = module_config(workspace, &config_path).and_then(|ws| {
+        (ws.resources.iter()).find(|r| r.resource_type == a.type_ && r.name == a.name)
+    });
+    let (provisioners, dir) = match block {
+        Some(r) => (
+            destroy_time(&r.provisioners),
+            dirs.get(&config_path).cloned(),
+        ),
+        // A `removed` block's, in the module it is declared in.
+        None => config_tree(workspace).into_iter().find_map(|(path, ws)| {
+            let r = (ws.removed.iter()).find(|r| {
+                !r.provisioners.is_empty()
+                    && Endpoint::parse(&r.from)
+                        .is_ok_and(|from| removed_matches(&path, &from, address))
+            })?;
+            Some((destroy_time(&r.provisioners), dirs.get(&path).cloned()))
+        })?,
+    };
+    if provisioners.is_empty() {
+        return None;
+    }
+    let key = a.key.map(|k| match k {
+        Key::Int(i) => ResourceIndex::Count(i as usize),
+        // `each.value` is not available to a destroy-time provisioner.
+        Key::Str(k) => ResourceIndex::ForEach(k, Arc::new(Value::null(crate::cty::Type::Dynamic))),
+    });
+    Some(DestroyProvisioners {
+        provisioners,
+        key,
+        module_path: a.module.clone(),
+        module_dir: dir.unwrap_or_default().into(),
+        root_dir: workspace.root_dir.clone(),
+    })
 }
 
-/// Refuse a plan that would run what oxid cannot (an unsupported provisioner on a create,
-/// replace or delete), before it is returned or saved. Nothing is refused yet.
+/// [`destroy_provisioners`] of each of `addresses` that has some, by address.
+fn destroy_provisioners_of<'a>(
+    workspace: &WorkspaceConfig,
+    addresses: impl Iterator<Item = &'a str>,
+) -> HashMap<String, DestroyProvisioners> {
+    if !has_provisioners(workspace) {
+        return HashMap::new();
+    }
+    (addresses)
+        .filter_map(|a| Some((a.to_string(), destroy_provisioners(workspace, a)?)))
+        .collect()
+}
+
+/// Whether any resource or `removed` block of the tree has a provisioner (most configurations:
+/// none, and the per-address lookups are skipped).
+fn has_provisioners(workspace: &WorkspaceConfig) -> bool {
+    config_tree(workspace).iter().any(|(_, ws)| {
+        ws.resources.iter().any(|r| !r.provisioners.is_empty())
+            || ws.removed.iter().any(|r| !r.provisioners.is_empty())
+    })
+}
+
+/// The directory (`path.module`) of each module of the tree, by its path without keys.
+fn module_dirs(workspace: &WorkspaceConfig) -> HashMap<String, String> {
+    let root = match workspace.root_dir.as_str() {
+        "" => ".".to_string(),
+        d => d.to_string(),
+    };
+    let mut out = HashMap::from([(String::new(), root)]);
+    for (path, ws) in config_tree(workspace) {
+        for m in &ws.modules {
+            let child = match path.as_str() {
+                "" => format!("module.{}", m.name),
+                p => format!("{p}.module.{}", m.name),
+            };
+            out.insert(child, m.dir.to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+/// Run the destroy-time provisioners `prov` of the instance at `address` before its object
+/// `object` (stored as `stored`) is deleted, `self` typed by `scope`. A tainted object runs
+/// none, as in OpenTofu.
+async fn run_destroy_provisioners(
+    prov: Option<&DestroyProvisioners>,
+    address: &str,
+    object: &serde_json::Value,
+    stored: &StoredInstance,
+    scope: &EvalScope,
+) -> Result<()> {
+    let Some(prov) = prov.filter(|_| !stored.tainted) else {
+        return Ok(());
+    };
+    let this = scope.state_value(address, object, &stored.sensitive_attrs);
+    let all: Vec<&crate::config::types::ProvisionerConfig> = prov.provisioners.iter().collect();
+    super::provisioner::run_all(address, &all, &prov.context(this)).await
+}
+
+/// One instance's constructs oxid cannot run, as the refusal lists them.
+fn unsupported_line(
+    address: &str,
+    what: &str,
+    location: Option<&crate::config::types::SourceLocation>,
+) -> String {
+    match location {
+        Some(l) => format!("{address}: {what} ({}:{})", l.file, l.line),
+        None => format!("{address}: {what}"),
+    }
+}
+
+/// The refusal of `lines` (sorted, one per construct and instance), code `unsupported`.
+fn unsupported_refusal(mut lines: Vec<String>, addresses: Vec<String>) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    lines.sort();
+    lines.dedup();
+    let constructs: Vec<&str> = (lines.iter())
+        .filter_map(|l| l.split(": ").nth(1))
+        .map(|w| w.split(" (").next().unwrap_or(w))
+        .collect();
+    Err(crate::state::error::Refused::with_details(
+        "unsupported",
+        format!(
+            "This plan would run what oxid does not support yet, so nothing was changed:\n  {}\n\
+             oxid runs only `local-exec` provisioners; remove the others, or apply with OpenTofu.",
+            lines.join("\n  ")
+        ),
+        serde_json::json!({ "construct": constructs.first(), "addresses": addresses }),
+    ))
+}
+
+/// The destroy-time constructs oxid cannot run of the instance at `address`.
+fn unsupported_destroy_lines(workspace: &WorkspaceConfig, address: &str) -> Vec<String> {
+    let Some(prov) = destroy_provisioners(workspace, address) else {
+        return Vec::new();
+    };
+    (prov.provisioners.iter())
+        .filter(|p| p.provisioner_type != "local-exec")
+        .map(|p| {
+            let what = format!("provisioner \"{}\" (when = destroy)", p.provisioner_type);
+            unsupported_line(address, &what, p.location.as_ref())
+        })
+        .collect()
+}
+
+/// Refuse a plan that would run what oxid cannot, before it is returned or saved (design
+/// 0007, 3.3): a create or replace of an instance whose node holds a create-time construct,
+/// and a delete or replace (orphans included) whose destroy-time provisioners hold a type other
+/// than `local-exec`. One error lists every instance.
 pub fn refuse_unsupported(
     plan: &PlanSummary,
     graph: &resource_graph::ResourceGraph,
     workspace: &WorkspaceConfig,
 ) -> Result<()> {
-    let _ = (plan, graph, workspace);
-    Ok(())
+    use crate::config::types::ProvisionerWhen;
+    let nodes: HashMap<&str, &Vec<resource_graph::Unsupported>> = (graph.node_weights())
+        .filter_map(|n| match n {
+            DagNode::Resource {
+                address,
+                unsupported,
+                ..
+            } if !unsupported.is_empty() => Some((address.as_str(), unsupported)),
+            _ => None,
+        })
+        .collect();
+    let (mut lines, mut addresses) = (Vec::new(), Vec::new());
+    if nodes.is_empty() && !has_provisioners(workspace) {
+        return Ok(());
+    }
+    for c in &plan.changes {
+        let creates = matches!(c.action, ResourceAction::Create | ResourceAction::Replace);
+        // A create_before_destroy's old object and a tainted object run none (as OpenTofu).
+        let deletes = matches!(c.action, ResourceAction::Delete | ResourceAction::Replace)
+            && !c.forget_prior
+            && !c.create_before_destroy
+            && c.action_reason.as_deref() != Some("replace_because_tainted");
+        let before = lines.len();
+        if let Some(all) = nodes.get(c.address.as_str()).filter(|_| creates) {
+            for u in all.iter().filter(|u| u.when == ProvisionerWhen::Create) {
+                lines.push(unsupported_line(&c.address, &u.what, u.location.as_ref()));
+            }
+        }
+        if deletes {
+            lines.extend(unsupported_destroy_lines(workspace, &c.address));
+        }
+        if lines.len() > before {
+            addresses.push(c.address.clone());
+        }
+    }
+    addresses.sort();
+    unsupported_refusal(lines, addresses)
 }
 
 /// As [`refuse_unsupported`], for the destroy command's selected addresses (it does not
-/// plan).
+/// plan): their destroy-time provisioners, from their blocks or `removed` blocks.
 pub fn refuse_unsupported_destroy(
     workspace: &WorkspaceConfig,
     to_destroy: &[String],
 ) -> Result<()> {
-    let _ = (workspace, to_destroy);
-    Ok(())
+    let mut lines = Vec::new();
+    let mut addresses = Vec::new();
+    if !has_provisioners(workspace) {
+        return Ok(());
+    }
+    for a in to_destroy {
+        let found = unsupported_destroy_lines(workspace, a);
+        if !found.is_empty() {
+            addresses.push(a.clone());
+        }
+        lines.extend(found);
+    }
+    addresses.sort();
+    unsupported_refusal(lines, addresses)
+}
+
+/// An ephemeral value in a resource's or data source's configuration `configured`, refused
+/// with OpenTofu's error unless it is in a write-only attribute of the schema `block` (a data
+/// source has none: `None`); before it becomes JSON, where its marks are gone (design 0007,
+/// 4.1). Returns the paths that held one, as saved marks (all write-only).
+pub fn check_ephemeral(
+    address: &str,
+    configured: &Value,
+    block: Option<&serde_json::Value>,
+) -> Result<Vec<String>> {
+    use crate::cty::{Marks, Path, Step};
+    fn parts(v: &Value, at: &mut Path, out: &mut Vec<Path>) {
+        if v.marks().contains(Marks::EPHEMERAL) {
+            // A null holds nothing to keep (`ephemeralasnull` makes one).
+            if !v.unmarked().is_null() {
+                out.push(at.clone());
+            }
+            return;
+        }
+        let mut each = |step: Step, x: &Value, out: &mut Vec<Path>| {
+            at.0.push(step);
+            parts(x, at, out);
+            at.0.pop();
+        };
+        match v.unmarked() {
+            Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+                for (i, x) in items.iter().enumerate() {
+                    each(Step::Index(i as u64), x, out);
+                }
+            }
+            Value::Map(_, m) => m
+                .iter()
+                .for_each(|(k, x)| each(Step::Key(k.clone()), x, out)),
+            Value::Object(m) => m
+                .iter()
+                .for_each(|(k, x)| each(Step::Attr(k.clone()), x, out)),
+            _ => {}
+        }
+    }
+    // Whether `path` is inside a write-only attribute of `block` (indexes and map keys of
+    // nested collections skipped).
+    fn write_only(block: &serde_json::Value, path: &[Step]) -> bool {
+        let Some((Step::Attr(name), rest)) = path.split_first() else {
+            return false;
+        };
+        let rest = match rest.first() {
+            Some(Step::Index(_) | Step::Key(_)) => &rest[1..],
+            _ => rest,
+        };
+        let named = |key: &str, list: &str| {
+            (block
+                .get(list)
+                .and_then(|l| l.as_array())
+                .into_iter()
+                .flatten())
+            .find(|x| x.get(key).and_then(|n| n.as_str()) == Some(name))
+        };
+        if let Some(a) = named("name", "attributes") {
+            if a.get("write_only").and_then(|w| w.as_bool()) == Some(true) {
+                return true;
+            }
+            return (a.get("nested_type").filter(|n| !n.is_null()))
+                .is_some_and(|n| write_only(n, rest));
+        }
+        (named("type_name", "block_types").and_then(|b| b.get("block")))
+            .is_some_and(|b| write_only(b, rest))
+    }
+    if super::test_fault("skip-ephemeral-check", address) {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    parts(configured, &mut Path::default(), &mut found);
+    let mut out = Vec::new();
+    for path in found {
+        if !block.is_some_and(|b| write_only(b, &path.0)) {
+            let shown: String = (path.0.iter())
+                .map(|s| match s {
+                    Step::Attr(n) => format!(".{n}"),
+                    Step::Key(k) => format!("[{}]", serde_json::Value::from(k.as_str())),
+                    Step::Index(i) => format!("[{i}]"),
+                })
+                .collect();
+            anyhow::bail!(
+                "{address}: Ephemeral value used in non-ephemeral context: Attribute \"{shown}\" \
+                 is referencing an ephemeral value but ephemeral values can be referenced only by \
+                 other ephemeral attributes or by write-only ones."
+            );
+        }
+        out.extend(path.to_mark_text());
+    }
+    Ok(out)
+}
+
+/// The saved marks of `configured`'s sensitive parts (an ephemeral value is not stored, so its
+/// mark is not saved).
+fn sensitive_marks(configured: &Value) -> Vec<String> {
+    (configured.marked_paths().iter())
+        .filter(|(_, m)| m.contains(crate::cty::Marks::SENSITIVE))
+        .filter_map(|(p, _)| p.to_mark_text())
+        .collect()
+}
+
+/// The error of an expansion `p` still unknown: an ephemeral resource's keeps its refusal
+/// code (`unsupported`), as when it is refused at once.
+fn pending_error(p: &resource_graph::PendingExpansion) -> anyhow::Error {
+    let ephemeral = p.address.starts_with("ephemeral.") || p.address.contains(".ephemeral.");
+    match ephemeral
+        && p.error
+            .contains("ephemeral resources are not supported yet")
+    {
+        true => crate::state::error::Refused::with_details(
+            "unsupported",
+            p.error.clone(),
+            serde_json::json!({ "construct": "ephemeral resource", "addresses": [p.address] }),
+        ),
+        false => anyhow::anyhow!("{}", p.error),
+    }
+}
+
+/// Debug builds: the fault `ephemeral-answer:<address>` makes the provider's new object hold
+/// one of the run's ephemeral values (in its `id`), as a provider bug would: the state writer
+/// must refuse to store it.
+fn ephemeral_answer_fault(address: &str, new_state: &mut Option<serde_json::Value>) {
+    if !super::test_fault("ephemeral-answer", address) {
+        return;
+    }
+    let value = super::journal::scanned().into_iter().next();
+    if let (Some(obj), Some(v)) = (new_state.as_mut().and_then(|s| s.as_object_mut()), value) {
+        obj.insert("id".into(), serde_json::Value::String(v));
+    }
 }
 
 /// [`destroy_addresses`] in the destroy graph `graph`.
@@ -8609,8 +9095,6 @@ async fn destroy_instance(
     prior: &serde_json::Value,
     prior_private: &[u8],
     config_json: &serde_json::Value,
-    // Its destroy-time provisioners, run before the delete (none yet)
-    _prov: Option<&DestroyProvisioners>,
 ) -> Result<()> {
     let destroy_plan = pm
         .plan_resource(
@@ -8718,7 +9202,14 @@ async fn save_unchanged_row(
         return Ok(());
     };
     if let Some((schema_version, state)) = upgraded {
-        row.attributes_json = serde_json::to_string(state)?;
+        let refreshed = serde_json::to_string(state)?;
+        // What the provider read is new data, unless it is what is stored.
+        if refreshed != row.attributes_json {
+            super::journal::assert_no_ephemeral_bytes(&refreshed).with_context(|| {
+                format!("{}: saving the refreshed state was refused", change.address)
+            })?;
+        }
+        row.attributes_json = refreshed;
         row.private = change.prior_private.clone();
         row.schema_version = Some(schema_version);
     }

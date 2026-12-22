@@ -51,6 +51,17 @@ fn null_state_fault(
     }
 }
 
+/// Debug builds: the fault `echo-config:<type>` (`echo-config:provider` for Configure) makes the
+/// provider answer with an error whose detail is the configuration sent (`bytes`, of type `ty`),
+/// as a provider that echoes its configuration does: what masks real echoes must mask it.
+fn echo_fault(target: &str, bytes: &[u8], ty: &Type) -> Option<String> {
+    if !crate::executor::test_fault("echo-config", target) {
+        return None;
+    }
+    let sent = decode_msgpack_json(bytes, ty).unwrap_or_default();
+    Some(format!("the configuration sent: {sent}"))
+}
+
 /// The Stop (tfplugin5) or StopProvider (tfplugin6) call; its answer is not needed.
 async fn send_stop(v5: Option<V5Client<Channel>>, v6: Option<V6Client<Channel>>) {
     if let Some(mut client) = v5 {
@@ -103,6 +114,17 @@ fn lock_live_pids() -> std::sync::MutexGuard<'static, Vec<u32>> {
     LIVE_PIDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Track another child oxid started in its own process group (a `local-exec` command), so an
+/// interrupted run kills it with the providers.
+pub fn track_child(pid: u32) {
+    lock_live_pids().push(pid);
+}
+
+/// Stop tracking a child of [`track_child`] (it has exited).
+pub fn untrack_child(pid: u32) {
+    lock_live_pids().retain(|p| *p != pid);
 }
 
 /// Kill every running provider process (before exiting on Ctrl-C).
@@ -707,8 +729,10 @@ impl ProviderConnection {
     ) -> Result<()> {
         info!("Sending Configure RPC...");
         let timeout_dur = std::time::Duration::from_secs(30);
-        let config_msgpack = to_msgpack(config, &self.schema()?.provider_type()?, "configuration")
+        let provider_type = self.schema()?.provider_type()?;
+        let config_msgpack = to_msgpack(config, &provider_type, "configuration")
             .context("provider configuration")?;
+        let echoed = echo_fault("provider", &config_msgpack, &provider_type);
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
@@ -725,7 +749,16 @@ impl ProviderConnection {
                     .await
                     .map_err(|_| anyhow::anyhow!("Configure RPC timed out after 30s"))?
                     .context("Configure RPC failed")?;
-                check_diagnostics_v5(&response.into_inner().diagnostics)?;
+                let mut diagnostics = response.into_inner().diagnostics;
+                if let Some(detail) = echoed.clone() {
+                    diagnostics.push(super::tfplugin5::Diagnostic {
+                        severity: super::tfplugin5::diagnostic::Severity::Error as i32,
+                        summary: "injected echo of the configuration".into(),
+                        detail,
+                        ..Default::default()
+                    });
+                }
+                check_diagnostics_v5(&diagnostics)?;
             }
             ProtocolVersion::V6 => {
                 let client = self.v6_client.as_mut().context("No v6 client")?;
@@ -742,7 +775,16 @@ impl ProviderConnection {
                         .await
                         .map_err(|_| anyhow::anyhow!("ConfigureProvider RPC timed out after 30s"))?
                         .context("ConfigureProvider RPC failed")?;
-                check_diagnostics_v6(&response.into_inner().diagnostics)?;
+                let mut diagnostics = response.into_inner().diagnostics;
+                if let Some(detail) = echoed.clone() {
+                    diagnostics.push(super::tfplugin6::Diagnostic {
+                        severity: super::tfplugin6::diagnostic::Severity::Error as i32,
+                        summary: "injected echo of the configuration".into(),
+                        detail,
+                        ..Default::default()
+                    });
+                }
+                check_diagnostics_v6(&diagnostics)?;
             }
         }
         info!("Provider configured successfully");
@@ -919,6 +961,7 @@ impl ProviderConnection {
         let prior = to_msgpack(prior_state.unwrap_or(&null_val), &ty, "prior state")?;
         let planned = to_msgpack(planned_state.unwrap_or(&null_val), &ty, "planned state")?;
         let config_mp = to_msgpack(config, &ty, "configuration")?;
+        let echoed = echo_fault(type_name, &config_mp, &ty);
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
@@ -948,6 +991,14 @@ impl ProviderConnection {
                     inner.diagnostics.push(super::tfplugin5::Diagnostic {
                         severity: super::tfplugin5::diagnostic::Severity::Error as i32,
                         summary: "injected apply error".into(),
+                        ..Default::default()
+                    });
+                }
+                if let Some(detail) = echoed.clone() {
+                    inner.diagnostics.push(super::tfplugin5::Diagnostic {
+                        severity: super::tfplugin5::diagnostic::Severity::Error as i32,
+                        summary: "injected echo of the configuration".into(),
+                        detail,
                         ..Default::default()
                     });
                 }
@@ -1019,6 +1070,14 @@ impl ProviderConnection {
                     inner.diagnostics.push(super::tfplugin6::Diagnostic {
                         severity: super::tfplugin6::diagnostic::Severity::Error as i32,
                         summary: "injected apply error".into(),
+                        ..Default::default()
+                    });
+                }
+                if let Some(detail) = echoed.clone() {
+                    inner.diagnostics.push(super::tfplugin6::Diagnostic {
+                        severity: super::tfplugin6::diagnostic::Severity::Error as i32,
+                        summary: "injected echo of the configuration".into(),
+                        detail,
                         ..Default::default()
                     });
                 }

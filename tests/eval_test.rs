@@ -91,17 +91,12 @@ fn dynamic_blocks_and_provisioners_error() {
 }"#;
     load(src).unwrap();
 
-    // Parsed (design 0007, section 3), refused at load until the engine runs them.
+    // Parsed and loaded (design 0007, section 4.2); apply runs `local-exec`.
     let src = r#"resource "null_resource" "x" {
   provisioner "local-exec" { command = "echo hi" }
 }"#;
     assert_eq!(parse(src).unwrap().resources[0].provisioners.len(), 1);
-    let e = err_of(load(src));
-    assert!(
-        e.contains("provisioner blocks are not supported yet"),
-        "{}",
-        e
-    );
+    assert_eq!(load(src).unwrap().resources[0].provisioners.len(), 1);
 }
 
 #[test]

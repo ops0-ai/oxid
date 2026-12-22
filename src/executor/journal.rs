@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::protocol::{ApplyFailed, ApplyResult};
@@ -80,6 +80,10 @@ pub struct UnsavedObject {
     pub old_object: Option<serde_json::Value>,
     /// Why it was not saved.
     pub error: String,
+    /// An ephemeral value was removed from it (see `UnsavedObject::redact`): recover refuses it,
+    /// so the journal row that records the object stays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
 }
 
 impl UnsavedObject {
@@ -115,9 +119,66 @@ impl UnsavedObject {
         o
     }
 
+    /// Every ephemeral value of the run in it replaced by [`EPHEMERAL_REMOVED`] (its private data
+    /// dropped if it holds one). A redacted object is never written: `write` becomes `none`.
+    fn redact(&mut self) {
+        // Leaf by leaf (keys too), so the object stays whole for `oxid import`.
+        fn json(v: &mut serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::String(s) => match redacted(s) {
+                    Some(r) => {
+                        *s = r;
+                        true
+                    }
+                    None => false,
+                },
+                serde_json::Value::Array(items) => items.iter_mut().fold(false, |h, x| json(x) | h),
+                serde_json::Value::Object(m) => {
+                    let mut hit = false;
+                    for (k, mut x) in std::mem::take(m) {
+                        hit |= json(&mut x);
+                        let key = redacted(&k).inspect(|_| hit = true).unwrap_or(k);
+                        m.insert(key, x);
+                    }
+                    hit
+                }
+                _ => false,
+            }
+        }
+        let attributes = self.attributes.as_mut().is_some_and(json);
+        let old = self.old_object.as_mut().is_some_and(json);
+        let private = {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(&self.private);
+            bytes.is_ok_and(|b| redacted(&String::from_utf8_lossy(&b)).is_some())
+        };
+        if private {
+            self.private.clear();
+        }
+        if let Some(error) = redacted(&self.error) {
+            self.error = error;
+        }
+        if attributes || old || private {
+            self.write = "none".into();
+            self.redacted = true;
+            self.error = format!(
+                "{}; it holds an ephemeral value, removed here, so `oxid state recover` does not \
+                 write it: bring the object into state with `oxid import resource`",
+                self.error
+            );
+        }
+    }
+
     /// The row to write for an `upsert` (`None` otherwise).
     pub fn resource(&self, workspace_id: &str) -> Result<Option<ResourceState>> {
         use base64::Engine;
+        if self.redacted {
+            anyhow::bail!(
+                "{}: not recovered: {} (its journal row stays, so plans keep reporting it)",
+                self.address,
+                self.error
+            );
+        }
         if self.write != "upsert" {
             return Ok(None);
         }
@@ -208,8 +269,12 @@ impl Queued {
 
     /// `OXID_TEST_FAULT=<kind>:<address>` for this outcome: `fail-save`, the database
     /// refuses it; `fail-commit`, it is saved but its COMMIT reports a failure.
+    /// `<kind>:<history action>:<address>` names only the write with that history action (the
+    /// second write of a create with provisioners is `untaint`).
     fn faulted(&self, kind: &str) -> bool {
-        matches!(self, Queued::Change { address, .. } if super::test_fault(kind, address))
+        matches!(self, Queued::Change { address, history_action, .. }
+            if super::test_fault(kind, address)
+                || super::test_fault(kind, &format!("{history_action}:{address}")))
     }
 }
 
@@ -284,12 +349,109 @@ async fn save_queued(
     }
 }
 
+/// Values shorter than this are not scanned for (design 0007, 4.1): `true` or a short number
+/// would trip on unrelated text; the sink checks cover them.
+const MIN_SCANNED: usize = 8;
+
+/// What the scan looks for (see [`scan_for`]): each value as shown and JSON-escaped, longest
+/// first (so one that holds a shorter one is replaced whole).
+static SCANNED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Set what the scan looks for in this run: the values given to the root module's ephemeral
+/// variables (`values`: the run's variable values), the secrets no state or plan may hold,
+/// found also inside other strings (`"prefix-${var.e}"`). Not every value marked ephemeral on
+/// the way: a stored value passed into an ephemeral child variable (`password_wo =
+/// random_password.p.result`) is ephemeral there and stored where it comes from, so scanning
+/// for it would refuse that row. A declared default is configuration text, which plan files
+/// and plan JSON hold as OpenTofu's do: not scanned for either. Values shorter than 8 bytes are
+/// left to the sink checks.
+// shortcut: a value derived from an ephemeral variable that does not contain it (`upper()`,
+// `base64encode()`) is caught by the sink checks only; scan for those too if a sink is missed.
+pub fn scan_for(
+    workspace: &crate::config::types::WorkspaceConfig,
+    values: &HashMap<String, crate::cty::Value>,
+) {
+    let mut given = Vec::new();
+    for v in workspace
+        .variables
+        .iter()
+        .filter(|v| v.ephemeral && v.from_input)
+    {
+        if let Some(value) = values.get(&v.name) {
+            super::eval::value_string_leaves(value, &mut given);
+        }
+    }
+    let mut forms: Vec<String> = (given.into_iter())
+        .filter(|v| v.len() >= MIN_SCANNED)
+        .flat_map(|v| {
+            let escaped = serde_json::to_string(&v).unwrap_or_default();
+            [escaped[1..escaped.len() - 1].to_string(), v]
+        })
+        .collect();
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.dedup();
+    if let Ok(mut all) = SCANNED.write() {
+        *all = forms;
+    }
+}
+
+/// Whether the scan looks for anything this run (most runs: no).
+pub(crate) fn scanning() -> bool {
+    SCANNED.read().is_ok_and(|s| !s.is_empty())
+}
+
+/// See [`SCANNED`].
+pub(crate) fn scanned() -> Vec<String> {
+    SCANNED.read().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// What replaces an ephemeral value in an object that could not be saved.
+pub const EPHEMERAL_REMOVED: &str = "(ephemeral value removed)";
+
+/// `text` with every ephemeral value of the run replaced by [`EPHEMERAL_REMOVED`]; `None`
+/// when it holds none.
+fn redacted(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    for form in scanned() {
+        out = out.replace(&form, EPHEMERAL_REMOVED);
+    }
+    (out != text).then_some(out)
+}
+
 /// Fail when `text` (state, a plan file, an output) holds an ephemeral value this run noted,
-/// as shown or JSON-escaped: the backstop of the sink checks. No values are noted yet, so it
-/// finds nothing.
+/// as shown or JSON-escaped: the backstop of the sink checks. The error names no value.
 pub fn assert_no_ephemeral_bytes(text: &str) -> Result<()> {
-    let _ = text;
-    Ok(())
+    match scanned().iter().any(|f| text.contains(f.as_str())) {
+        false => Ok(()),
+        true => anyhow::bail!(
+            "an ephemeral value would be written to state or a plan (an internal error, or a \
+             provider returning it): nothing was written"
+        ),
+    }
+}
+
+/// [`assert_no_ephemeral_bytes`] of `v`'s JSON.
+pub fn assert_no_ephemeral_json(v: &serde_json::Value) -> Result<()> {
+    match !scanning() {
+        true => Ok(()),
+        false => assert_no_ephemeral_bytes(&v.to_string()),
+    }
+}
+
+/// Debug builds: the fault `<kind>:<address>` kills this process here (`SIGKILL`), as a crash
+/// or `kill -9` would.
+pub(crate) fn kill_fault(kind: &str, address: &str) {
+    #[cfg(all(debug_assertions, unix))]
+    if super::test_fault(kind, address) {
+        // SAFETY: signals this process.
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        // Another thread may take the signal, and this one go on to save the outcome
+        // before it lands: wait for it here.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    let _ = (kind, address);
 }
 
 /// An open journal row: (id, action, old object of a `replace-destroy`).
@@ -343,7 +505,10 @@ impl StateWriter {
 
     /// The failure so far (empty if every write succeeded).
     pub fn take_failure(&self) -> StateFailure {
-        std::mem::take(&mut *self.failure.lock().unwrap_or_else(|p| p.into_inner()))
+        let mut f = std::mem::take(&mut *self.failure.lock().unwrap_or_else(|p| p.into_inner()));
+        // Redacted objects last: recover stops at one, after saving the others.
+        f.unsaved.sort_by_key(|o| o.redacted);
+        f
     }
 
     /// A state write failed: nothing new starts, and `unsaved` is kept for the errored file.
@@ -446,6 +611,24 @@ impl StateWriter {
             },
             journal: next.as_ref(),
         };
+        // What the provider returned is new data: scanned before anything is written.
+        let held = match write {
+            RowWrite::Upsert(r, _) => assert_no_ephemeral_bytes(&r.attributes_json)
+                .and_then(|_| assert_no_ephemeral_bytes(&String::from_utf8_lossy(&r.private))),
+            _ => Ok(()),
+        };
+        // (Not the old object of `then_destroy`: it is in state already, not new data.)
+        let held = held.and_then(|_| history_attributes.map_or(Ok(()), assert_no_ephemeral_bytes));
+        if let Err(e) = held {
+            let mut unsaved = UnsavedObject::new(&change, &e);
+            unsaved.old_object = match keep_open {
+                true => self.ops().get(address).and_then(|(.., old)| old.clone()),
+                false => then_destroy.cloned(),
+            };
+            unsaved.redact();
+            self.failed(&e, Some(unsaved));
+            return Err(e.context(format!("{address}: saving the new state was refused")));
+        }
         let queued = Queued::Change {
             address: address.to_string(),
             row: match write {
@@ -499,6 +682,7 @@ impl StateWriter {
         let saved = if super::test_fault("fail-history", address) {
             Err(anyhow::anyhow!("injected history write failure"))
         } else {
+            // Not scanned: the old object was in state already (no new data).
             self.backend
                 .record_resource_history(
                     &self.ws_id,
@@ -510,7 +694,7 @@ impl StateWriter {
                 .await
         };
         saved.map_err(|e| {
-            let unsaved = UnsavedObject {
+            let mut unsaved = UnsavedObject {
                 address: address.to_string(),
                 write: "none".into(),
                 action: "deposed".into(),
@@ -518,6 +702,7 @@ impl StateWriter {
                 error: format!("{e:#}"),
                 ..Default::default()
             };
+            unsaved.redact();
             self.failed(&e, Some(unsaved));
             e.context(format!(
                 "{address}: recording the old object in history failed; no new operations start"
@@ -548,6 +733,12 @@ impl StateWriter {
         op: impl std::future::Future<Output = Result<ApplyResult>>,
     ) -> Result<ApplyResult> {
         let journaled = self.ops().get(address).is_some_and(|(_, a, _)| a == action);
+        // The journal holds the object: nothing is sent if a new one (a create's planned object)
+        // holds an ephemeral value. A stored object (an update's, a delete's) is not new data.
+        if let Some(o) = object.filter(|_| matches!(action, "create" | "replace-create")) {
+            assert_no_ephemeral_json(o)
+                .with_context(|| format!("{address}: refused before the provider was called"))?;
+        }
         if !journaled {
             let pending = self.pending_op(address, action, object);
             if let Err(e) = self.save(Queued::Journal(pending.clone())).await {
@@ -565,15 +756,8 @@ impl StateWriter {
                 .insert(address.to_string(), (pending.id, pending.action, None));
         }
         let result = op.await;
-        #[cfg(all(debug_assertions, unix))]
-        if result.is_ok() && super::test_fault("kill-after-apply", address) {
-            // SAFETY: signals this process.
-            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-            // Another thread may take the signal, and this one go on to save the outcome
-            // before it lands: wait for it here.
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
+        if result.is_ok() {
+            kill_fault("kill-after-apply", address);
         }
         if let Err(e) = &result {
             // A failed replace-destroy keeps its row: the old object still exists and is in

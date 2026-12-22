@@ -661,7 +661,7 @@ fn opentofu_load_refusals() {
         let e = err_of(oxid::config::loader::load_workspace(dir.path()));
         assert!(e.contains(want), "{root}\n{e}");
     }
-    // An ephemeral output in a child module is not this refusal.
+    // An ephemeral output in a child module is not this refusal: it loads.
     let dir = dir_with(&[
         ("main.tf", "module \"m\" {\n  source = \"./m\"\n}\n"),
         (
@@ -669,40 +669,16 @@ fn opentofu_load_refusals() {
             "output \"o\" {\n  value = 1\n  ephemeral = true\n}\n",
         ),
     ]);
-    let e = err_of(oxid::config::loader::load_workspace(dir.path()));
-    assert!(!e.contains("Root modules"), "{e}");
-    assert!(
-        e.contains("module.m: output \"o\": `ephemeral` is not supported yet"),
-        "{e}"
-    );
+    oxid::config::loader::load_workspace(dir.path()).unwrap();
 }
 
 // ─── Lazy refusal: nothing the engine cannot run reaches a plan ─────────────
 
 /// Each construct parsed but not run yet (design 0007, section 3), in a configuration that is
-/// otherwise valid. The interface's `refuse_unsupported` seams in the engine refuse nothing
-/// yet, so each is refused when the configuration is loaded, before any command can plan.
+/// otherwise valid, refused when the configuration is loaded, before any command can plan.
+/// (Provisioners and ephemeral values are refused or run by the engine: tests/provisioner_test.rs
+/// and tests/ephemeral_test.rs.)
 const UNBUILT: &[(&str, &str)] = &[
-    (
-        "local-exec",
-        "resource \"terraform_data\" \"a\" {\n  provisioner \"local-exec\" {\n    command = \"touch ran\"\n  }\n}\n",
-    ),
-    (
-        "remote-exec",
-        "resource \"terraform_data\" \"a\" {\n  provisioner \"remote-exec\" {\n    inline = [\"x\"]\n    connection {\n      host = \"h\"\n    }\n  }\n}\n",
-    ),
-    (
-        "destroy-time file",
-        "resource \"terraform_data\" \"a\" {\n  provisioner \"file\" {\n    when        = destroy\n    source      = \"a\"\n    destination = \"b\"\n  }\n}\n",
-    ),
-    (
-        "removed provisioner",
-        "removed {\n  from = terraform_data.gone\n  provisioner \"local-exec\" {\n    when    = destroy\n    command = \"touch ran\"\n  }\n}\n",
-    ),
-    (
-        "ephemeral variable",
-        "variable \"pw\" {\n  type      = string\n  default   = \"secret-value\"\n  ephemeral = true\n}\nresource \"terraform_data\" \"a\" {}\n",
-    ),
     (
         "check",
         "resource \"terraform_data\" \"a\" {}\ncheck \"c\" {\n  assert {\n    condition     = terraform_data.a.id != \"\"\n    error_message = \"m\"\n  }\n}\n",
