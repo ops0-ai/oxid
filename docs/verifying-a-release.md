@@ -39,19 +39,4 @@ gh attestation verify "$f" --repo ops0-ai/oxid
 `gh attestation verify` checks the build provenance; the SBOM is attested to the same tarball
 (add `--predicate-type https://cyclonedx.org/bom` to check that attestation).
 
-## The container image
-
-`ghcr.io/ops0-ai/oxid:<version>` (`linux/amd64` and `linux/arm64`; `:latest` is the newest stable
-release, never a release candidate) is signed by digest and carries build provenance and
-BuildKit's SBOM of its alpine packages:
-
-```bash
-cosign verify "ghcr.io/ops0-ai/oxid:$VERSION" \
-  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
-gh attestation verify "oci://ghcr.io/ops0-ai/oxid:$VERSION" --repo ops0-ai/oxid
-```
-
-Pin the digest that `cosign verify` printed (`ghcr.io/ops0-ai/oxid@sha256:...`) in your own
-Dockerfiles and CI, rather than the tag.
-
 Releases before 0.10.0 have only the `.sha256` files.

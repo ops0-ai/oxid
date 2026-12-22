@@ -17,6 +17,8 @@
   (`actions/checkout` with `fetch-depth: 0`). Outside a git repository nothing changes, unless
   a resource was last written from a git checkout: then changing it from a copy without `.git`
   is refused too.
+- **No container image.** Releases no longer publish `ghcr.io/ops0-ai/oxid`; use the release
+  binaries or Homebrew. The 0.10.0 image stays where it is but gets no updates.
 
 ### Safe concurrency
 
