@@ -30,10 +30,19 @@ fn invalid_reference(msg: String) -> anyhow::Error {
     InvalidReference(msg).into()
 }
 
+/// An ephemeral value given where none is allowed (a module variable or output not declared
+/// ephemeral): OpenTofu's error, which names no value, so it is shown even though what was
+/// evaluated is marked; `try` and `can` re-raise it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct EphemeralNotAllowed(pub String);
+
 /// Whether `try`/`can` must pass `e` on instead of catching it: they catch only genuine
 /// evaluation failures.
 pub fn is_uncatchable(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<Unsupported>().is_some() || e.downcast_ref::<InvalidReference>().is_some()
+    e.downcast_ref::<Unsupported>().is_some()
+        || e.downcast_ref::<InvalidReference>().is_some()
+        || e.downcast_ref::<EphemeralNotAllowed>().is_some()
 }
 
 use crate::config::types::{
@@ -69,6 +78,16 @@ pub struct ConfigScope {
     pub calls: BTreeMap<String, ModuleCall>,
     /// `required_providers`: local name to source (`provider::<name>::<function>` names one).
     pub required_providers: HashMap<String, String>,
+    /// The `lifecycle { enabled }` of resources and data sources, by base address: a disabled
+    /// one reads as a null.
+    pub enabled: HashMap<String, Expression>,
+    /// Ephemeral resources (`ephemeral.<type>.<name>`): their `count`, `for_each` and `enabled`.
+    pub ephemerals: HashMap<String, [Option<Expression>; 3]>,
+    /// The data sources scoped to a `check` block (also in `data_sources`), by base address:
+    /// the check's name.
+    pub scoped: HashMap<String, String>,
+    /// The call that makes this module has a relative-path source (`./`, `../`).
+    pub local_source: bool,
 }
 
 /// A `module` block as its caller evaluates it.
@@ -76,6 +95,8 @@ pub struct ConfigScope {
 pub struct ModuleCall {
     pub count: Option<Expression>,
     pub for_each: Option<Expression>,
+    /// `lifecycle { enabled }`: one instance without a key when true, none when false.
+    pub enabled: Option<Expression>,
     /// The arguments: the child's input variables, evaluated in the caller's scope.
     pub args: HashMap<String, Expression>,
     /// The child's configuration; `None` when the tree was not loaded (`parse_directory`).
@@ -94,11 +115,14 @@ impl ConfigScope {
                         p => format!("{p}.module.{}", m.name),
                     };
                     let dir = m.dir.to_string_lossy().into_owned();
-                    Arc::new(ConfigScope::new(c, path, m.name.clone(), dir))
+                    let mut scope = ConfigScope::new(c, path, m.name.clone(), dir);
+                    scope.local_source = m.source.starts_with("./") || m.source.starts_with("../");
+                    Arc::new(scope)
                 });
                 let call = ModuleCall {
                     count: m.count.clone(),
                     for_each: m.for_each.clone(),
+                    enabled: m.enabled.clone(),
                     args: m.variables.clone(),
                     child,
                 };
@@ -120,9 +144,8 @@ impl ConfigScope {
                 .iter()
                 .map(|r| format!("{}.{}", r.resource_type, r.name))
                 .collect(),
-            data_sources: ws
-                .data_sources
-                .iter()
+            data_sources: (ws.data_sources.iter())
+                .chain(ws.checks.iter().filter_map(|c| c.data.as_ref()))
                 .map(|d| format!("data.{}.{}", d.resource_type, d.name))
                 .collect(),
             multi_instance: (ws.resources.iter().map(|r| (r, "")))
@@ -143,6 +166,32 @@ impl ConfigScope {
                 .flat_map(|tf| &tf.required_providers)
                 .map(|(name, req)| (name.clone(), req.source.clone()))
                 .collect(),
+            enabled: (ws.resources.iter().map(|r| (r, "")))
+                .chain(ws.data_sources.iter().map(|d| (d, "data.")))
+                .filter_map(|(r, mode)| {
+                    let e = r.lifecycle.enabled.clone()?;
+                    Some((format!("{mode}{}.{}", r.resource_type, r.name), e))
+                })
+                .collect(),
+            ephemerals: (ws.ephemerals.iter())
+                .map(|e| {
+                    let base = format!("ephemeral.{}.{}", e.resource_type, e.name);
+                    let exprs = [
+                        e.count.clone(),
+                        e.for_each.clone(),
+                        e.lifecycle.enabled.clone(),
+                    ];
+                    (base, exprs)
+                })
+                .collect(),
+            scoped: (ws.checks.iter())
+                .filter_map(|c| {
+                    let d = c.data.as_ref()?;
+                    let base = format!("data.{}.{}", d.resource_type, d.name);
+                    Some((base, c.name.clone()))
+                })
+                .collect(),
+            local_source: false,
         }
     }
 }
@@ -654,7 +703,8 @@ impl EvalContext {
         let mut out = (*self.scope.secrets).clone();
         // `var_values` are the root module's; a child's variables carry their marks.
         let root_vars = self.scope.config.variables.values();
-        for var in root_vars.filter(|v| v.sensitive && self.scope.module.is_empty()) {
+        let secret = |v: &&VariableConfig| v.sensitive || v.ephemeral;
+        for var in root_vars.filter(|v| secret(v) && self.scope.module.is_empty()) {
             if let Some(v) = self.var_values.get(&var.name) {
                 value_string_leaves(v, &mut out);
             }
@@ -781,7 +831,49 @@ fn lock_map<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub fn note_marked(v: &Value) {
     if v.has_marks() {
         note_run_secrets(&marked_strings_of(v));
+        let mut ephemeral = Vec::new();
+        ephemeral_strings(v, false, &mut ephemeral);
+        note_run_ephemerals(&ephemeral);
     }
+}
+
+/// The string leaves of the ephemeral parts of `v` (`inside`: `v` is inside one).
+pub fn ephemeral_strings(v: &Value, inside: bool, out: &mut Vec<String>) {
+    let inside = inside || v.marks().contains(Marks::EPHEMERAL);
+    match v.unmarked() {
+        v if inside => value_string_leaves(v, out),
+        Value::List(_, items) | Value::Set(_, items) | Value::Tuple(items) => {
+            items.iter().for_each(|i| ephemeral_strings(i, false, out))
+        }
+        Value::Map(_, m) | Value::Object(m) => {
+            m.values().for_each(|i| ephemeral_strings(i, false, out))
+        }
+        _ => {}
+    }
+}
+
+/// The ephemeral values this run met (design 0007, 4.1): what no state, plan file or log may
+/// hold (`assert_no_ephemeral_bytes` scans for them). Every one is a secret of the run too.
+static RUN_EPHEMERALS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Add `values` to [`RUN_EPHEMERALS`] and to the run's secrets (so that output masks them).
+pub fn note_run_ephemerals(values: &[String]) {
+    if values.is_empty() {
+        return;
+    }
+    note_run_secrets(values);
+    if let Ok(mut all) = RUN_EPHEMERALS.write() {
+        for s in values {
+            if !all.contains(s) {
+                all.push(s.clone());
+            }
+        }
+    }
+}
+
+/// The ephemeral values noted so far (see [`RUN_EPHEMERALS`]).
+pub fn run_ephemerals() -> Vec<String> {
+    RUN_EPHEMERALS.read().map(|v| v.clone()).unwrap_or_default()
 }
 
 /// The string leaves of the marked parts of a state, but its `id` (see `masked_strings`).
@@ -978,7 +1070,8 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
         seen(v);
     }
     r.map_err(|e| {
-        if format!("{e:#}").contains(SENSITIVE_ERROR) {
+        let free = e.downcast_ref::<EphemeralNotAllowed>().is_some();
+        if free || format!("{e:#}").contains(SENSITIVE_ERROR) {
             return e;
         }
         // A failing argument of `sensitive(...)` is hidden too: its value was to be marked.
@@ -1771,7 +1864,11 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         "var" => {
             let n = name()?;
             if let Some(v) = ctx.var_values.get(n) {
-                traverse(v.clone(), &parts[2..], ctx)
+                let v = match ctx.scope.config.variables.get(n) {
+                    Some(decl) if decl.ephemeral => v.clone().mark(Marks::EPHEMERAL),
+                    _ => v.clone(),
+                };
+                traverse(v, &parts[2..], ctx)
             } else if ctx.scope.config.variables.contains_key(n) {
                 // OpenTofu asks for it before evaluating anything: not a `try` fallback.
                 Err(invalid_reference(format!(
@@ -1843,17 +1940,24 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         "terraform" if parts.get(1).is_some_and(|p| p == "workspace") => {
             traverse(Value::string(&ctx.scope.workspace_name), &parts[2..], ctx)
         }
-        "terraform" if parts.get(1).is_some_and(|p| p == "applying") => Err(unsupported(
-            "`terraform.applying` (OpenTofu 1.10) is not supported yet".into(),
-        )),
+        // True during apply (and destroy), and ephemeral (OpenTofu 1.10).
+        "terraform" if parts.get(1).is_some_and(|p| p == "applying") => {
+            let applying = Value::Bool(ctx.at_apply()).mark(Marks::EPHEMERAL);
+            traverse(applying, &parts[2..], ctx)
+        }
         "terraform" => Err(invalid_reference(format!(
-            "`{}`: `terraform` has only the attribute `workspace`",
+            "`{}`: `terraform` has the attributes `workspace` and `applying` only",
             join_ref(parts)
         ))),
-        // `self` is valid only in provisioners and postconditions: not a `try` fallback.
-        "self" => Err(unsupported(
-            "`self.*` references are not supported yet".to_string(),
+        // Bound only in provisioners, connections and postconditions (`with_self`): elsewhere
+        // an error OpenTofu reports before evaluating, not a `try` fallback.
+        "self" => Err(invalid_reference(
+            "Invalid \"self\" reference: The \"self\" object is not available in this context. \
+             This object can be used only in resource provisioner, connection, and \
+             postcondition blocks."
+                .to_string(),
         )),
+        "ephemeral" => resolve_ephemeral(parts, ctx),
         "module" => {
             let n = name()?;
             let Some(call) = ctx.scope.config.calls.get(n) else {
@@ -1884,6 +1988,50 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
             resolve_resource(&base, &parts[2..], declared, ctx)
         }
     }
+}
+
+/// `ephemeral.<type>.<name>` and the steps after it. oxid does not open ephemeral resources
+/// (design 0007, 4.10): the graph builder of a plan refuses one that expands to an instance, so
+/// what is read here has none (an empty tuple for `count`, an empty object for `for_each`, a
+/// null when disabled), or is unknown (`validate` and `graph`, which build without refusing).
+/// Ephemeral, as every value derived from an ephemeral resource is in OpenTofu.
+fn resolve_ephemeral(parts: &[String], ctx: &EvalContext) -> Result<Value> {
+    if parts.len() < 3 || parts[1].starts_with('[') || parts[2].starts_with('[') {
+        return Err(invalid_reference(format!(
+            "invalid ephemeral resource reference `{}`",
+            join_ref(parts)
+        )));
+    }
+    let base = format!("ephemeral.{}.{}", parts[1], parts[2]);
+    let Some([count, for_each, enabled]) = ctx.scope.config.ephemerals.get(&base) else {
+        return Err(invalid_reference(format!(
+            "reference to undeclared ephemeral resource `{base}`"
+        )));
+    };
+    let mctx = enter(ctx.module_level(), ctx.scope.absolute(&base))?;
+    let known = |e: &Expression| -> Result<Option<Value>> {
+        let v = eval_expr(e, &mctx)?.unmark_deep().0;
+        Ok(v.is_wholly_known().then_some(v))
+    };
+    let none = match (count, for_each, enabled) {
+        (Some(c), _, _) => known(c)?.and_then(|v| {
+            let n = crate::dag::resource_graph::count_value(&base, &v).ok()?;
+            (n == 0).then(|| Value::tuple(Vec::new()))
+        }),
+        (_, Some(f), _) => known(f)?.and_then(|v| match v {
+            Value::Map(_, m) | Value::Object(m) if m.is_empty() => {
+                Some(Value::object(BTreeMap::new()))
+            }
+            Value::Set(_, items) if items.is_empty() => Some(Value::object(BTreeMap::new())),
+            _ => None,
+        }),
+        (_, _, Some(e)) => known(e)?
+            .filter(|v| matches!(v, Value::Bool(false)))
+            .map(|_| Value::null(Type::Dynamic)),
+        _ => None,
+    };
+    let v = none.unwrap_or_else(|| Value::unknown(Type::Dynamic));
+    traverse(v.mark(Marks::EPHEMERAL), &parts[3..], ctx)
 }
 
 fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value> {
@@ -1950,8 +2098,10 @@ fn uncatchable(e: anyhow::Error) -> anyhow::Error {
 /// The instances of a module call, from its `count` or `for_each` in the caller's scope.
 enum CallInstances {
     One,
-    /// `count` or `for_each` not known yet: the graph builder refuses it, or waits for the
-    /// data sources it reads.
+    /// `enabled = false`: no instance, and the call reads as a null.
+    Disabled,
+    /// `count`, `for_each` or `enabled` not known yet: the graph builder refuses it, or waits
+    /// for the data sources it reads.
     Unknown,
     /// (is `count`, the instance keys)
     Keys(bool, Vec<ResourceIndex>),
@@ -1988,6 +2138,21 @@ fn call_instances(name: &str, call: &ModuleCall, ctx: &EvalContext) -> Result<Ca
             .map(|(k, v)| ResourceIndex::ForEach(k, Arc::new(v)));
         return Ok(CallInstances::Keys(false, keys.collect()));
     }
+    if let Some(e) = &call.enabled {
+        let at = enter(mctx, format!("{addr}.lifecycle.enabled"))?;
+        let mut v = eval_expr(e, &at).with_context(|| format!("{addr}: in `enabled`"))?;
+        // A destroy takes a sensitive one, as the graph builder does.
+        if ctx.scope.destroying {
+            v = v.unmark_deep().0;
+        }
+        return Ok(
+            match crate::dag::resource_graph::enabled_value(&addr, &v)? {
+                None => CallInstances::Unknown,
+                Some(true) => CallInstances::One,
+                Some(false) => CallInstances::Disabled,
+            },
+        );
+    }
     Ok(CallInstances::One)
 }
 
@@ -2017,6 +2182,7 @@ fn resolve_module(
     };
     let (is_count, keys) = match call_instances(name, call, ctx).map_err(uncatchable)? {
         CallInstances::One => return one(None, rest),
+        CallInstances::Disabled => return traverse(Value::null(Type::Dynamic), rest, ctx),
         CallInstances::Unknown => return Ok(Value::unknown(Type::Dynamic)),
         CallInstances::Keys(is_count, keys) => (is_count, keys),
     };
@@ -2132,10 +2298,32 @@ fn module_output(
     let v = eval_expr(&output.value, &inner)
         .with_context(|| format!("in {addr}"))
         .map_err(uncatchable)?;
+    let v = match (output.ephemeral, v.has_mark(Marks::EPHEMERAL)) {
+        (true, _) => v.mark(Marks::EPHEMERAL),
+        (false, false) => v,
+        (false, true) => {
+            return Err(EphemeralNotAllowed(format!(
+                "{addr}: Output does not allow ephemeral value: The value that was generated \
+                 for the output is ephemeral, but it is not configured to allow one."
+            ))
+            .into())
+        }
+    };
     let v = match output.sensitive {
         true => v.mark(Marks::SENSITIVE),
         false => v,
     };
+    if let Some(msg) = &output.deprecated {
+        ctx.fn_env.note_deprecation(super::functions::Deprecation {
+            summary: "Value derived from a deprecated source".into(),
+            detail: format!(
+                "This value is derived from {}.{name}, which is deprecated with the following \
+                 message:\n\n{msg}",
+                cctx.scope.module
+            ),
+            local: child.local_source,
+        });
+    }
     cache(&cctx, &slot, &v);
     Ok(v)
 }
@@ -2233,6 +2421,15 @@ fn module_input(decl: &VariableConfig, addr: &str, given: Option<Value>) -> Resu
             )
         })?,
     };
+    if !decl.ephemeral && given.has_mark(Marks::EPHEMERAL) {
+        let call = addr.rsplit_once(".var.").map_or(addr, |(call, _)| call);
+        return Err(EphemeralNotAllowed(format!(
+            "{call}: Variable does not allow ephemeral value: The value used for the variable \
+             \"{}\" is ephemeral, but it is not configured to allow one.",
+            decl.name
+        ))
+        .into());
+    }
     let marked = given.has_marks();
     let mut v = to_type(&given).map_err(|e| {
         let which = match decl.sensitive {
@@ -2252,6 +2449,9 @@ fn module_input(decl: &VariableConfig, addr: &str, given: Option<Value>) -> Resu
                  variable may not be set to null."
             )
         })?;
+    }
+    if decl.ephemeral {
+        v = v.mark(Marks::EPHEMERAL);
     }
     Ok(match decl.sensitive {
         true => v.mark(Marks::SENSITIVE),
@@ -2358,6 +2558,20 @@ fn resolve_resource(
     };
     if ctx.scope.strict && !declared {
         return missing(rest);
+    }
+    // A disabled object is a null of its type (OpenTofu 1.11), whatever state holds.
+    if let Some(e) = ctx.scope.config.enabled.get(rel) {
+        // An `enabled` reading its own object is a cycle, not a recursion.
+        let at = enter(ctx.module_level(), format!("{base}.lifecycle.enabled"))?;
+        let on = eval_expr(e, &at)?.unmark_deep().0;
+        if !on.is_wholly_known() {
+            return traverse(ctx.scope.unplanned(rel), rest, ctx);
+        }
+        if on.is_null() || !condition_true(&on)? {
+            let ty = (ctx.scope.types.get(type_key(base).as_ref()))
+                .map_or(Type::Dynamic, |t| t.ty.clone());
+            return traverse(Value::null(ty), rest, ctx);
+        }
     }
     let state_at = |address: &str| ctx.resource_states.get(address).map(|s| s.clone());
 
@@ -2474,7 +2688,7 @@ fn json_scalar_text(k: &Json) -> Result<String> {
 }
 
 /// Evaluate a `[expr]` reference part.
-fn eval_index(part: &str, ctx: &EvalContext) -> Result<Value> {
+pub(crate) fn eval_index(part: &str, ctx: &EvalContext) -> Result<Value> {
     let inner = &part[1..part.len() - 1];
     if let Ok(n) = inner.parse::<u64>() {
         return Ok(Value::Number(Number::uint(n)));
@@ -3110,6 +3324,7 @@ fn template_roots(e: &Expression, bound: &mut Vec<String>, out: &mut Vec<String>
 pub fn check_workspace_static(workspace: &WorkspaceConfig) -> Result<()> {
     let ctx = EvalContext::for_workspace(workspace, HashMap::new(), Arc::new(DashMap::new()));
     check_module_static(workspace, &ctx)?;
+    crate::dag::validation::refuse_destroy_references(workspace)?;
     // Provider configurations passed to and inherited by modules (design 0002, 4.3).
     let providers = super::engine::build_provider_map(workspace);
     crate::dag::resource_graph::ModuleProviders::new(workspace, &providers)?;
@@ -3120,14 +3335,16 @@ pub fn check_workspace_static(workspace: &WorkspaceConfig) -> Result<()> {
 /// calls.
 fn check_module_static(ws: &WorkspaceConfig, ctx: &EvalContext) -> Result<()> {
     let at = |addr: String| ctx.scope.absolute(&addr);
-    for (r, mode) in
-        (ws.resources.iter().map(|r| (r, ""))).chain(ws.data_sources.iter().map(|d| (d, "data.")))
+    for (r, mode) in (ws.resources.iter().map(|r| (r, "")))
+        .chain(ws.data_sources.iter().map(|d| (d, "data.")))
+        .chain(ws.ephemerals.iter().map(|e| (e, "ephemeral.")))
     {
         let addr = at(format!("{mode}{}.{}", r.resource_type, r.name));
         let exprs = r
             .count
             .iter()
             .chain(&r.for_each)
+            .chain(&r.lifecycle.enabled)
             .chain(r.attributes.values());
         for e in exprs {
             check_static(e, ctx).with_context(|| addr.clone())?;
@@ -3145,6 +3362,7 @@ fn check_module_static(ws: &WorkspaceConfig, ctx: &EvalContext) -> Result<()> {
             .count
             .iter()
             .chain(&m.for_each)
+            .chain(&m.enabled)
             .chain(m.variables.values());
         for e in exprs {
             check_static(e, ctx).with_context(|| addr.clone())?;
@@ -3202,11 +3420,30 @@ fn check_static(expr: &Expression, ctx: &EvalContext) -> Result<()> {
                             bail!("reference to undeclared local value `local.{}`", n);
                         }
                     }
-                    ("count" | "each" | "path" | "self" | "terraform" | "module", _) => {}
+                    // Not bound (see above): not in a provisioner, connection or postcondition.
+                    ("self", _) => return resolve_reference(parts, ctx).map(|_| ()),
+                    ("count" | "each" | "path" | "terraform" | "module", _) => {}
                     ("data", _) if ctx.scope.strict => {
                         let base = parts.get(1..3).map(|p| format!("data.{}", p.join(".")));
-                        if !base.is_some_and(|b| ctx.scope.config.data_sources.contains(&b)) {
+                        if !base
+                            .as_ref()
+                            .is_some_and(|b| ctx.scope.config.data_sources.contains(b))
+                        {
                             bail!("reference to undeclared data source `{}`", join_ref(parts));
+                        }
+                        if base.is_some_and(|b| ctx.scope.config.scoped.contains_key(&b)) {
+                            bail!("{}", scoped_reference(&parts[1], &parts[2]));
+                        }
+                    }
+                    ("ephemeral", _) if ctx.scope.strict => {
+                        let base = parts
+                            .get(1..3)
+                            .map(|p| format!("ephemeral.{}", p.join(".")));
+                        if !base.is_some_and(|b| ctx.scope.config.ephemerals.contains_key(&b)) {
+                            bail!(
+                                "reference to undeclared ephemeral resource `{}`",
+                                join_ref(parts)
+                            );
                         }
                     }
                     (_, Some(n))
@@ -3345,6 +3582,15 @@ fn is_builtin(name: &str) -> bool {
     super::functions::is_function(name)
 }
 
+/// OpenTofu's refusal of a reference, from outside its `check` block, to the data source
+/// `data.<ty>.<name>` the check scopes.
+pub fn scoped_reference(ty: &str, name: &str) -> String {
+    format!(
+        "Reference to scoped resource: The referenced data resource \"{ty}\" \"{name}\" is not \
+         available from this context."
+    )
+}
+
 /// Build a map of variable name -> value from workspace variables (defaults, after
 /// .tfvars and TF_VAR_* overrides), as OpenTofu prepares them: `optional` defaults applied,
 /// converted to their `type` (`any` keeps the value's own type), checked against `nullable`
@@ -3371,9 +3617,12 @@ pub fn build_variable_defaults(workspace: &WorkspaceConfig) -> Result<HashMap<St
             let mut value =
                 value.with_context(|| format!("in value of variable `{}`", var.name))?;
             let mut secrets = Vec::new();
-            if var.sensitive {
+            if var.sensitive || var.ephemeral {
                 value_string_leaves(&value, &mut secrets);
                 note_run_secrets(&secrets);
+            }
+            if var.ephemeral {
+                note_run_ephemerals(&secrets);
             }
             if let Some(ref ty) = var.var_type {
                 let constraint = crate::cty::typeexpr::parse(ty, &optional_default)
@@ -3546,7 +3795,7 @@ fn validate_scope(ctx: &EvalContext) -> Result<()> {
         };
         let keys = match call_instances(name, call, ctx).map_err(uncatchable)? {
             CallInstances::One => vec![None],
-            CallInstances::Unknown => continue,
+            CallInstances::Disabled | CallInstances::Unknown => continue,
             CallInstances::Keys(_, keys) => keys.into_iter().map(Some).collect(),
         };
         for key in &keys {

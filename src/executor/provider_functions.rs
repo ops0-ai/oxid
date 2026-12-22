@@ -286,11 +286,20 @@ pub(crate) fn call(name: &str, args: &[Value], ctx: &EvalContext) -> Result<Valu
     let (local, alias, function) = parse_name(name).expect("a provider:: name")?;
     let source = source_of(local, ctx)?;
     if super::builtin_provider::is_builtin(source) {
-        return Err(Unsupported(format!(
-            "call to function `{name}()`: the built-in provider's functions are not supported \
-             by oxid yet"
-        ))
-        .into());
+        use super::builtin_provider::{call_function, function_spec};
+        let Some(spec) = function_spec(function) else {
+            return Err(InvalidReference(format!(
+                "Function not found in provider: Function {name:?} was not registered by provider"
+            ))
+            .into());
+        };
+        return funcspec::call_with(
+            name,
+            &spec,
+            args,
+            |_| Ok(spec.ret.clone()),
+            |a, _| call_function(name, function, a),
+        );
     }
     let Some(host) = ctx.fn_env.functions.clone().or_else(fallback) else {
         return Err(Unsupported(format!(

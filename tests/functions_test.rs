@@ -693,6 +693,147 @@ fn test_nonsensitive_keeps_configured_marks_under_a_schema_mark() {
     assert!(paths("nonsensitive(sensitive(var.s))").is_empty());
 }
 
+/// `provider::terraform::encode_tfvars`, `decode_tfvars` and `encode_expr` (design 0007, 4.7)
+/// against OpenTofu 1.11.5. `tofu console` cannot call provider functions ("BUG: Uninitialized
+/// function provider"), so the expected values are `tofu plan`'s, of `jsonencode(<case>)` as
+/// an output (the errors: of the case itself), with the built-in provider required.
+#[test]
+fn test_builtin_provider_functions_match_opentofu() {
+    let ws = oxid::hcl::parser::parse_hcl(
+        "terraform {\n  required_providers {\n    terraform = { source = \"terraform.io/builtin/terraform\" }\n  }\n}\nvariable \"s\" {\n  default   = \"secret\"\n  sensitive = true\n}\nresource \"terraform_data\" \"u\" { input = \"x\" }\n",
+        Path::new("main.tf"),
+    )
+    .unwrap();
+    let ctx =
+        EvalContext::for_workspace(&ws, build_variable_defaults(&ws).unwrap(), Arc::default());
+    let eval = |src: &str| eval(&parse_expression_str(src).unwrap(), &ctx);
+    let t = |s: &str| json!(s);
+    for (expr, want) in [
+        (
+            r#"encode_tfvars({b = 1, a = "s", l = [1, 2], m = {k = true}})"#,
+            t("a = \"s\"\nb = 1\nl = [1, 2]\nm = {\n  k = true\n}\n"),
+        ),
+        (
+            r#"encode_tfvars({s = "a\"b\\c\n$${x} %%{y} é", n = 1.5, z = null, big = 12345678901234567890, neg = -3})"#,
+            t("big = 12345678901234567890\nn   = 1.5\nneg = -3\ns   = \"a\\\"b\\\\c\\n$${x} %%{y} é\"\nz   = null\n"),
+        ),
+        (
+            r#"encode_tfvars({lo = [{a = 1, b = [true, false]}, {a = 2, b = []}], st = toset(["b", "a"]), e = {}, el = [], t = ["x", 1]})"#,
+            t("e  = {}\nel = []\nlo = [{\n  a = 1\n  b = [true, false]\n  }, {\n  a = 2\n  b = []\n}]\nst = [\"a\", \"b\"]\nt  = [\"x\", 1]\n"),
+        ),
+        ("encode_tfvars({})", t("")),
+        (r#"encode_expr({b = 1, a = "s"})"#, t("{\n  a = \"s\"\n  b = 1\n}")),
+        (
+            r#"encode_expr([{a = 1, "b c" = {d = "x"}}, "y"])"#,
+            t("[{\n  a = 1\n  \"b c\" = {\n    d = \"x\"\n  }\n}, \"y\"]"),
+        ),
+        (
+            r#"encode_expr({"1a" = 1, "a-b" = 2, "for" = 3, "" = 4, "a.b" = 5})"#,
+            t("{\n  \"\"    = 4\n  \"1a\"  = 1\n  a-b   = 2\n  \"a.b\" = 5\n  for   = 3\n}"),
+        ),
+        (
+            "encode_expr({a = {b = {c = [1, {d = 2}]}}})",
+            t("{\n  a = {\n    b = {\n      c = [1, {\n        d = 2\n      }]\n    }\n  }\n}"),
+        ),
+        ("encode_expr([[1, 2], [{}]])", t("[[1, 2], [{}]]")),
+        (r#"encode_expr(tomap({a = "1"}))"#, t("{\n  a = \"1\"\n}")),
+        ("encode_expr(toset([3, 1, 2]))", t("[1, 2, 3]")),
+        (r#"encode_expr("str")"#, t("\"str\"")),
+        (r#"encode_expr("multi\nline\ttab")"#, t("\"multi\\nline\\ttab\"")),
+        (
+            r#"encode_expr("\u0001\u007f\u00a0\u200b")"#,
+            t("\"\\u0001\\u007f\\u00a0\\u200b\""),
+        ),
+        ("encode_expr(true)", t("true")),
+        ("encode_expr(1e30)", t("1000000000000000000000000000000")),
+        ("encode_expr(0.1)", t("0.1")),
+        ("encode_expr(-0.5)", t("-0.5")),
+        ("encode_expr([])", t("[]")),
+        ("encode_expr({})", t("{}")),
+        ("encode_expr({a = null})", t("{\n  a = null\n}")),
+        (
+            r#"decode_tfvars("a = 1\nb = \"x\"\nc = [1, {d = true}]\n")"#,
+            json!({"a": 1, "b": "x", "c": [1, {"d": true}]}),
+        ),
+        (r#"decode_tfvars("")"#, json!({})),
+        (
+            r#"decode_tfvars("a = [for x in [1, 2] : x * 2]\nb = 1.5e3\n")"#,
+            json!({"a": [2, 4], "b": 1500}),
+        ),
+    ] {
+        let src = format!("provider::terraform::{expr}");
+        let v = eval(&src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        assert_eq!(oxid::executor::eval::to_json(&v).unwrap(), want, "{src}");
+    }
+    for (expr, want) in [
+        (
+            "encode_tfvars(null)",
+            "Invalid value for \"input\" parameter: argument must not be null.",
+        ),
+        (
+            "encode_tfvars([1])",
+            "Call to function \"provider::terraform::encode_tfvars\" failed: invalid input: must be an object.",
+        ),
+        (
+            r#"encode_tfvars(tomap({a = "1"}))"#,
+            "invalid input: must be an object.",
+        ),
+        (
+            r#"encode_tfvars({"a b" = 1})"#,
+            "invalid input: object key: a b - must be a valid identifier.",
+        ),
+        (
+            "encode_expr(null)",
+            "Invalid value for \"expr\" parameter: argument must not be null.",
+        ),
+        // OpenTofu's text goes on with HCL's diagnostic (`:0,4-7: Variables not allowed; ...`).
+        (
+            r#"decode_tfvars("a = var.x")"#,
+            "Call to function \"provider::terraform::decode_tfvars\" failed: failed to decode tfvars content",
+        ),
+        (
+            r#"decode_tfvars("x = upper(\"a\")")"#,
+            "failed to decode tfvars content",
+        ),
+        (
+            r#"decode_tfvars("b {\n}\n")"#,
+            "Unexpected \"b\" block; Blocks are not allowed here.",
+        ),
+        (
+            "nope(1)",
+            "Function not found in provider: Function \"provider::terraform::nope\" was not registered by provider",
+        ),
+    ] {
+        let src = format!("provider::terraform::{expr}");
+        let e = format!("{:#}", eval(&src).unwrap_err());
+        assert!(e.contains(want), "{src}: {e}");
+    }
+    // Where OpenTofu 1.11.5 panics (an unknown, or a sensitive value, given to hclwrite), oxid
+    // gives an unknown result, or a marked one.
+    for src in [
+        "encode_tfvars({a = terraform_data.u.output})",
+        "encode_expr(terraform_data.u.output)",
+        "decode_tfvars(terraform_data.u.output)",
+    ] {
+        let v = eval(&format!("provider::terraform::{src}")).unwrap();
+        assert!(!v.is_wholly_known(), "{src}");
+    }
+    let v = eval("provider::terraform::encode_expr(var.s)").unwrap();
+    assert!(v.has_mark(oxid::cty::Marks::SENSITIVE));
+    // A function of a provider the module does not require is OpenTofu's error.
+    let bare = oxid::hcl::parser::parse_hcl("", Path::new("main.tf")).unwrap();
+    let c = EvalContext::for_workspace(&bare, HashMap::new(), Arc::default());
+    let e = format!(
+        "{:#}",
+        oxid::executor::eval::eval(
+            &parse_expression_str("provider::terraform::encode_expr(1)").unwrap(),
+            &c
+        )
+        .unwrap_err()
+    );
+    assert!(e.contains("Unknown function provider"), "{e}");
+}
+
 #[test]
 fn test_phase_dependent_functions_are_unsupported_without_a_phase() {
     for name in ["timestamp", "uuid", "plantimestamp"] {

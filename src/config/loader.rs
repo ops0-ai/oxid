@@ -280,26 +280,6 @@ fn refuse_unbuilt(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
             o.name
         );
     }
-    // Track B (`enabled`, section 4.5).
-    let enabled = [
-        ("resource", &workspace.resources),
-        ("data", &workspace.data_sources),
-        ("ephemeral", &workspace.ephemerals),
-    ]
-    .into_iter()
-    .find_map(|(kind, list)| {
-        (list.iter())
-            .find(|r| r.lifecycle.enabled.is_some())
-            .map(|r| resource(r, kind))
-    })
-    .or_else(|| {
-        (workspace.modules.iter())
-            .find(|m| m.enabled.is_some())
-            .map(|m| format!("{at}module \"{}\"", m.name))
-    });
-    if let Some(what) = enabled {
-        anyhow::bail!("{what}: `lifecycle {{ enabled }}` is not supported yet");
-    }
     // Tracks B and C2 (sections 4.3 and 4.4).
     if let Some(c) = workspace.checks.first() {
         anyhow::bail!(
@@ -309,13 +289,6 @@ fn refuse_unbuilt(workspace: &WorkspaceConfig, at: &str) -> Result<()> {
     }
     if !workspace.imports.is_empty() {
         anyhow::bail!("{at}`import` blocks are not supported yet");
-    }
-    // Track B (ephemeral resources, section 4.10).
-    if let Some(e) = workspace.ephemerals.first() {
-        anyhow::bail!(
-            "{}: `ephemeral` resource blocks are not supported yet",
-            resource(e, "ephemeral")
-        );
     }
     Ok(())
 }

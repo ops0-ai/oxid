@@ -56,6 +56,129 @@ pub fn print_validation_errors(errors: &[ValidationError]) {
     );
 }
 
+/// OpenTofu's refusal of a reference a destroy-time provisioner may not make.
+const DESTROY_REFERENCE: &str = "Invalid reference from destroy provisioner: Destroy-time \
+     provisioners and their connection configurations may only reference attributes of the \
+     related resource, via 'self', 'count.index', or 'each.key'.\n\nReferences to other \
+     resources during the destroy phase can cause dependency cycles and interact poorly with \
+     create_before_destroy.";
+
+/// Refuses, in `workspace` and the modules it calls, a destroy-time provisioner (of a
+/// resource or a `removed` block), or a connection block it uses, that references anything
+/// but `self`, `count.index`, `each.key`, `path.*` and `terraform.workspace` (OpenTofu's
+/// "Invalid reference from destroy provisioner"): its evaluation context has nothing else.
+pub fn refuse_destroy_references(workspace: &WorkspaceConfig) -> anyhow::Result<()> {
+    let mut stack = vec![(workspace, String::new())];
+    while let Some((ws, path)) = stack.pop() {
+        check_destroy_references(ws, &path)?;
+        for m in &ws.modules {
+            let child_path = match path.as_str() {
+                "" => format!("module.{}", m.name),
+                p => format!("{p}.module.{}", m.name),
+            };
+            stack.extend(m.child.as_deref().map(|c| (c, child_path)));
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_destroy_references`] for the module `ws` (at the path `module`) only.
+pub fn check_destroy_references(ws: &WorkspaceConfig, module: &str) -> anyhow::Result<()> {
+    let at = |what: String, l: Option<&SourceLocation>| {
+        let m = match module {
+            "" => String::new(),
+            m => format!("{m}."),
+        };
+        let line = l.map(|l| format!(" ({}:{})", l.file, l.line));
+        format!("{m}{what}{}", line.unwrap_or_default())
+    };
+    for r in &ws.resources {
+        let destroy: Vec<&ProvisionerConfig> = (r.provisioners.iter())
+            .filter(|p| p.when == ProvisionerWhen::Destroy)
+            .collect();
+        if destroy.is_empty() {
+            continue;
+        }
+        let what = format!("{}.{}", r.resource_type, r.name);
+        let own = r.connection.iter().flat_map(|c| c.values());
+        for e in own {
+            check_destroy_expression(e)
+                .map_err(|m| anyhow::anyhow!("{}: {m}", at(what.clone(), None)))?;
+        }
+        for p in destroy {
+            let exprs = (p.config.values()).chain(p.connection.iter().flat_map(|c| c.values()));
+            for e in exprs {
+                check_destroy_expression(e).map_err(|m| {
+                    anyhow::anyhow!("{}: {m}", at(what.clone(), p.location.as_ref()))
+                })?;
+            }
+        }
+    }
+    for rm in &ws.removed {
+        for p in &rm.provisioners {
+            let exprs = (p.config.values()).chain(p.connection.iter().flat_map(|c| c.values()));
+            for e in exprs {
+                check_destroy_expression(e).map_err(|m| {
+                    let what = format!("removed {{ from = {} }}", rm.from);
+                    anyhow::anyhow!("{}: {m}", at(what, p.location.as_ref()))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`DESTROY_REFERENCE`] when `e` references what a destroy-time provisioner may not.
+fn check_destroy_expression(e: &Expression) -> Result<(), &'static str> {
+    let mut bound = HashSet::new();
+    e.walk(&mut |x| match x {
+        Expression::ForExpr {
+            key_var, val_var, ..
+        } => {
+            bound.extend(key_var.clone());
+            bound.insert(val_var.clone());
+        }
+        Expression::DynamicBlocks { iterator, .. } => {
+            bound.insert(iterator.clone());
+        }
+        _ => {}
+    });
+    let allowed = |p: &[String]| {
+        let second = p.get(1).map(String::as_str);
+        match p[0].as_str() {
+            "self" | "path" => true,
+            "count" => second == Some("index"),
+            "each" => second == Some("key"),
+            "terraform" => second == Some("workspace"),
+            head => bound.contains(head) || head == crate::executor::eval::SPLAT_ITEM,
+        }
+    };
+    let mut refused = false;
+    let mut nested = Vec::new();
+    e.walk(&mut |x| match x {
+        Expression::Reference(p) => {
+            refused |= !allowed(p);
+            nested.extend(
+                reference_indexes(p)
+                    .filter_map(|i| crate::hcl::parser::parse_expression_str(i).ok()),
+            );
+        }
+        Expression::Literal(v) => {
+            let mut keys = Vec::new();
+            crate::config::loader::template_keys(v, &mut keys);
+            nested.extend(
+                keys.iter()
+                    .filter_map(|k| crate::hcl::parser::parse_template(k).ok()),
+            );
+        }
+        _ => {}
+    });
+    if refused {
+        return Err(DESTROY_REFERENCE);
+    }
+    nested.iter().try_for_each(check_destroy_expression)
+}
+
 /// Validate that references to resources with count/for_each include an index or splat.
 ///
 /// Terraform requires that when a resource has `count` or `for_each`, any reference to it

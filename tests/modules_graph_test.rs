@@ -1366,3 +1366,427 @@ resource "null_resource" "attr" { count = length(module.child.attributes) }
         addresses(&g)
     );
 }
+
+// ─── Design 0007, track B: `enabled`, provisioners, checks, imports ─────────
+//
+// Configurations the loader still refuses until the engine runs them (provisioners, checks,
+// imports) are parsed with `parse_hcl`; expected texts are `tofu plan`'s (OpenTofu 1.11.5).
+
+fn parsed(src: &str) -> WorkspaceConfig {
+    oxid::hcl::parser::parse_hcl(src, std::path::Path::new("main.tf")).unwrap()
+}
+
+fn eval_in(ws: &WorkspaceConfig, src: &str) -> anyhow::Result<serde_json::Value> {
+    let c = oxid::executor::engine::EvalContext::for_workspace(
+        ws,
+        build_variable_defaults(ws).unwrap(),
+        std::sync::Arc::new(dashmap::DashMap::new()),
+    );
+    let e = oxid::hcl::parser::parse_expression_str(src).unwrap();
+    oxid::executor::eval::eval_expression(&e, &c)
+}
+
+/// `enabled`: one instance without a key when true, none when false, for resources, data
+/// sources and module calls; what it reads comes first; a disabled object reads as null.
+#[test]
+fn enabled_expands_to_one_instance_or_none() {
+    let (_dir, ws) = tree(&[
+        (
+            "main.tf",
+            r#"
+resource "terraform_data" "a" {
+  lifecycle { enabled = true }
+}
+resource "terraform_data" "b" {
+  lifecycle { enabled = false }
+}
+resource "terraform_data" "c" {
+  lifecycle { enabled = length([terraform_data.a]) > 0 }
+}
+data "terraform_remote_state" "d" {
+  backend = "local"
+  lifecycle { enabled = false }
+}
+module "on" {
+  source = "./m"
+  lifecycle { enabled = true }
+}
+module "off" {
+  source = "./m"
+  lifecycle { enabled = false }
+}
+"#,
+        ),
+        (
+            "m/main.tf",
+            "resource \"terraform_data\" \"x\" {}\noutput \"o\" { value = \"1\" }\n",
+        ),
+    ]);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(
+        addresses(&g),
+        [
+            "module.on.terraform_data.x",
+            "terraform_data.a",
+            "terraform_data.c"
+        ],
+    );
+    assert_eq!(deps(&g, "terraform_data.c"), ["terraform_data.a"]);
+    for (src, want) in [
+        ("terraform_data.b == null", serde_json::json!(true)),
+        ("try(terraform_data.b.id, \"fb\")", serde_json::json!("fb")),
+        ("terraform_data.b[*]", serde_json::json!([])),
+        (
+            "data.terraform_remote_state.d == null",
+            serde_json::json!(true),
+        ),
+        ("module.off == null", serde_json::json!(true)),
+        ("try(module.off.o, \"fb\")", serde_json::json!("fb")),
+        ("module.on.o", serde_json::json!("1")),
+    ] {
+        assert_eq!(eval_in(&ws, src).unwrap(), want, "{src}");
+    }
+    let e = format!("{:#}", eval_in(&ws, "terraform_data.b.id").unwrap_err());
+    assert!(e.contains("null"), "{e}");
+}
+
+#[test]
+fn enabled_values_refused_as_tofu_refuses_them() {
+    for (value, want) in [
+        (
+            "null",
+            "The given \"enabled\" argument value is unsuitable: the given value is null.",
+        ),
+        (
+            "\"yes\"",
+            "The given \"enabled\" argument value is unsuitable: a bool is required.",
+        ),
+        (
+            "sensitive(true)",
+            "Sensitive values, or values derived from sensitive values, cannot be used in \
+             \"enabled\" arguments. If used, the sensitive value would be exposed by whether an \
+             instance is present.",
+        ),
+    ] {
+        let src = format!(
+            "resource \"terraform_data\" \"a\" {{\n  lifecycle {{ enabled = {value} }}\n}}\n"
+        );
+        let e = err(&[("main.tf", &src)]);
+        assert!(
+            e.contains(&format!(
+                "terraform_data.a: Invalid enabled argument: {want}"
+            )),
+            "{value}: {e}"
+        );
+    }
+    // An object's `enabled` reading the object itself is a cycle, not a recursion.
+    let e = err(&[(
+        "main.tf",
+        "resource \"terraform_data\" \"s\" {\n  lifecycle { enabled = terraform_data.s.id != \"\" }\n}\n",
+    )]);
+    assert!(e.contains("cycle"), "{e}");
+    // Not known at plan: the expansion waits for the resource it reads, then refuses.
+    for block in ["resource \"terraform_data\" \"a\"", "module \"m\""] {
+        let src = format!(
+            "resource \"terraform_data\" \"u\" {{\n  input = true\n}}\n{block} {{\n  {}lifecycle {{ enabled = terraform_data.u.output }}\n}}\n",
+            if block.starts_with("module") { "source = \"./m\"\n  " } else { "" }
+        );
+        let g = graph(&[("main.tf", &src), ("m/main.tf", "")]);
+        let p = g
+            .pending
+            .first()
+            .unwrap_or_else(|| panic!("{block}: nothing pending"));
+        assert!(
+            p.error.ends_with(
+                "Invalid enabled argument: The given \"enabled\" argument value is derived from \
+                 a value that won't be known until the apply phase, so oxid cannot determine \
+                 whether an instance of this object is declared or not."
+            ),
+            "{block}: {}",
+            p.error
+        );
+    }
+}
+
+/// What provisioners and connection blocks read is applied first; what a node carries that
+/// oxid cannot run is listed on it.
+#[test]
+fn provisioner_references_are_edges_and_unsupported_ones_are_listed() {
+    let ws = parsed(
+        r#"
+resource "terraform_data" "b" {}
+resource "terraform_data" "c" {}
+resource "terraform_data" "d" {}
+resource "terraform_data" "a" {
+  # Its own connection may read only `self`: it has a destroy-time provisioner.
+  connection {
+    host = self.id
+  }
+  provisioner "local-exec" {
+    command     = "echo ${terraform_data.b.id} ${self.id}"
+    environment = { C = terraform_data.c.id }
+  }
+  provisioner "remote-exec" {
+    inline = ["x"]
+    connection {
+      host = terraform_data.d.id
+    }
+  }
+  provisioner "file" {
+    when        = destroy
+    source      = "a"
+    destination = "b"
+  }
+}
+"#,
+    );
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(
+        deps(&g, "terraform_data.a"),
+        ["terraform_data.b", "terraform_data.c", "terraform_data.d"]
+    );
+    let DagNode::Resource { unsupported, .. } = &g.graph[g.nodes["terraform_data.a"]] else {
+        panic!("not a resource");
+    };
+    let listed: Vec<(&str, oxid::config::types::ProvisionerWhen)> = unsupported
+        .iter()
+        .map(|u| (u.what.as_str(), u.when))
+        .collect();
+    use oxid::config::types::ProvisionerWhen::{Create, Destroy};
+    assert_eq!(
+        listed,
+        [
+            ("provisioner \"remote-exec\"", Create),
+            ("provisioner \"file\"", Destroy)
+        ]
+    );
+    assert!(unsupported.iter().all(|u| u.location.is_some()));
+    // A node with a `local-exec` only lists nothing.
+    let DagNode::Resource { unsupported, .. } = &g.graph[g.nodes["terraform_data.b"]] else {
+        panic!("not a resource");
+    };
+    assert!(unsupported.is_empty());
+}
+
+#[test]
+fn destroy_provisioners_reference_only_self_count_index_and_each_key() {
+    let refused = [
+        "command = \"echo ${terraform_data.b.id}\"",
+        "command = var.x",
+        "command = local.l",
+        "command = each.value",
+        "command = data.terraform_remote_state.s.outputs",
+    ];
+    let text = "Invalid reference from destroy provisioner: Destroy-time provisioners and their \
+                connection configurations may only reference attributes of the related \
+                resource, via 'self', 'count.index', or 'each.key'.";
+    let wrap = |body: &str, conn: &str| {
+        format!(
+            "variable \"x\" {{ default = 1 }}\nlocals {{ l = 1 }}\nresource \"terraform_data\" \"b\" {{}}\nresource \"terraform_data\" \"a\" {{\n  for_each = toset([\"k\"])\n{conn}  provisioner \"local-exec\" {{\n    when = destroy\n    {body}\n  }}\n}}\n"
+        )
+    };
+    for body in refused {
+        let ws = parsed(&wrap(body, ""));
+        for e in [
+            format!(
+                "{:#}",
+                build(&ws, Expansion::Data(&HashMap::new())).err().unwrap()
+            ),
+            format!(
+                "{:#}",
+                oxid::executor::eval::check_workspace_static(&ws).unwrap_err()
+            ),
+        ] {
+            assert!(
+                e.contains("terraform_data.a (main.tf:6): ") && e.contains(text),
+                "{body}: {e}"
+            );
+        }
+    }
+    // The resource's own connection block too, when it has a destroy-time provisioner.
+    let ws = parsed(&wrap(
+        "command = \"x\"",
+        "  connection {\n    host = terraform_data.b.id\n  }\n",
+    ));
+    let e = format!(
+        "{:#}",
+        build(&ws, Expansion::Data(&HashMap::new())).err().unwrap()
+    );
+    assert!(e.contains(text), "{e}");
+    // And a `removed` block's.
+    let ws = parsed("removed {\n  from = terraform_data.gone\n  provisioner \"local-exec\" {\n    when    = destroy\n    command = var.x\n  }\n}\nvariable \"x\" { default = 1 }\n");
+    let e = format!(
+        "{:#}",
+        build(&ws, Expansion::Data(&HashMap::new())).err().unwrap()
+    );
+    assert!(
+        e.contains("removed { from = terraform_data.gone }") && e.contains(text),
+        "{e}"
+    );
+    // What tofu allows: `self`, `each.key`, `path`, `terraform.workspace`, functions and
+    // `for` variables; and anything in a create-time provisioner.
+    let ws = parsed(&wrap(
+        "command = \"${self.id} ${each.key} ${path.module} ${terraform.workspace} ${upper(\"x\")} ${join(\",\", [for s in [\"a\"] : s])}\"",
+        "",
+    ));
+    build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    let ws = parsed(
+        "resource \"terraform_data\" \"a\" {\n  count = 1\n  provisioner \"local-exec\" {\n    when = destroy\n    command = count.index\n  }\n  provisioner \"local-exec\" {\n    command = var.x\n  }\n}\nvariable \"x\" { default = 1 }\n",
+    );
+    build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+}
+
+/// A `check` block is a leaf after its scoped data source and what its assertions read; the
+/// scoped data source is a data source node naming its check, which nothing else may read.
+#[test]
+fn check_blocks_are_leaves_with_scoped_data_sources() {
+    let check = r#"
+resource "terraform_data" "z" {}
+check "c" {
+  data "terraform_remote_state" "s" {
+    backend = "local"
+    config  = { path = "x.tfstate" }
+  }
+  assert {
+    condition     = terraform_data.z.id != ""
+    error_message = "m"
+  }
+}
+"#;
+    let ws = parsed(check);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(
+        deps(&g, "check.c"),
+        ["data.terraform_remote_state.s", "terraform_data.z"]
+    );
+    let DagNode::DataSource { scoped_check, .. } =
+        &g.graph[g.nodes["data.terraform_remote_state.s"]]
+    else {
+        panic!("not a data source");
+    };
+    assert_eq!(scoped_check.as_deref(), Some("c"));
+    assert!(matches!(g.graph[g.nodes["check.c"]], DagNode::Check { .. }));
+    // Read from outside the check: OpenTofu's error, at plan and at validate.
+    let ws = parsed(&format!(
+        "{check}output \"o\" {{ value = data.terraform_remote_state.s.outputs }}\n"
+    ));
+    let want = "Reference to scoped resource: The referenced data resource \
+                \"terraform_remote_state\" \"s\" is not available from this context.";
+    let e = format!(
+        "{:#}",
+        build(&ws, Expansion::Data(&HashMap::new())).err().unwrap()
+    );
+    assert!(e.contains(want), "{e}");
+    let e = format!(
+        "{:#}",
+        oxid::executor::eval::check_workspace_static(&ws).unwrap_err()
+    );
+    assert!(e.contains(want), "{e}");
+}
+
+/// `import` blocks: each expanded to an instance address the configuration has, with its id,
+/// and ordered after what `id` reads; OpenTofu's errors otherwise.
+#[test]
+fn import_blocks_expand_to_configured_instances() {
+    let imports = |ws: &WorkspaceConfig| -> Vec<(String, Option<String>)> {
+        let g = build(ws, Expansion::Data(&HashMap::new())).unwrap();
+        (g.imports.iter())
+            .map(|(a, t)| (a.clone(), t.id.clone()))
+            .collect()
+    };
+    let ws = parsed(
+        r#"
+resource "terraform_data" "a" {}
+resource "terraform_data" "f" {
+  for_each = toset(["p", "q"])
+}
+import {
+  to = terraform_data.a
+  id = "x"
+}
+import {
+  for_each = { p = "id1", q = "id2" }
+  to       = terraform_data.f[each.key]
+  id       = each.value
+}
+"#,
+    );
+    let s = |x: &str| Some(x.to_string());
+    assert_eq!(
+        imports(&ws),
+        [
+            ("terraform_data.a".to_string(), s("x")),
+            ("terraform_data.f[\"p\"]".to_string(), s("id1")),
+            ("terraform_data.f[\"q\"]".to_string(), s("id2")),
+        ]
+    );
+    // An id a data source gives is read during the plan: evaluated again then, the target
+    // after the data source.
+    let ws = parsed(
+        "data \"terraform_remote_state\" \"s\" {\n  backend = \"local\"\n}\nresource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = data.terraform_remote_state.s.outputs.id\n}\n",
+    );
+    assert_eq!(imports(&ws), [("terraform_data.a".to_string(), None)]);
+    let g = build(&ws, Expansion::Data(&HashMap::new())).unwrap();
+    assert_eq!(
+        deps(&g, "terraform_data.a"),
+        ["data.terraform_remote_state.s"]
+    );
+    // Into a module instance (the loader refuses import blocks until the engine runs them,
+    // so the block is added to the loaded tree).
+    let (_dir, mut ws) = tree(&[
+        (
+            "main.tf",
+            "module \"m\" {\n  source = \"./m\"\n  count  = 2\n}\n",
+        ),
+        ("m/main.tf", "resource \"terraform_data\" \"x\" {}\n"),
+    ]);
+    ws.imports = parsed("import {\n  to = module.m[1].terraform_data.x\n  id = \"i\"\n}\n").imports;
+    assert_eq!(
+        imports(&ws),
+        [("module.m[1].terraform_data.x".to_string(), s("i"))]
+    );
+    // A destroy's graph has none.
+    let vars = build_variable_defaults(&ws).unwrap();
+    let g = build_graph(
+        &ws,
+        &build_provider_map(&ws),
+        &vars,
+        Expansion::Data(&HashMap::new()),
+        true,
+    )
+    .unwrap();
+    assert!(g.imports.is_empty());
+
+    for (src, want) in [
+        (
+            "resource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = \"x\"\n}\nimport {\n  to = terraform_data.a\n  id = \"y\"\n}\n",
+            "main.tf:6: Duplicate import configuration for \"terraform_data.a\": An import block \
+             for the resource \"terraform_data.a\" was already declared at main.tf:2. A resource \
+             can have only one import block.",
+        ),
+        (
+            "resource \"terraform_data\" \"b\" {}\nresource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = terraform_data.b.id\n}\n",
+            "Invalid import id argument: The import block \"id\" argument depends on resource \
+             attributes that cannot be determined until apply, so oxid cannot plan to import \
+             this resource.",
+        ),
+        (
+            "resource \"terraform_data\" \"a\" {\n  count = 1\n}\nimport {\n  to = terraform_data.a[3]\n  id = \"x\"\n}\n",
+            "Configuration for import target does not exist: The configuration for the given \
+             import terraform_data.a[3] does not exist. All target instances must have an \
+             associated configuration to be imported.",
+        ),
+        (
+            "import {\n  to = terraform_data.zz\n  id = \"x\"\n}\n",
+            "The configuration for the given import terraform_data.zz does not exist.",
+        ),
+        (
+            "data \"terraform_remote_state\" \"s\" {\n  backend = \"local\"\n}\nimport {\n  to = data.terraform_remote_state.s\n  id = \"x\"\n}\n",
+            "Only managed resources can be imported.",
+        ),
+    ] {
+        let ws = parsed(src);
+        let e = format!("{:#}", build(&ws, Expansion::Data(&HashMap::new())).err().unwrap());
+        assert!(e.contains(want), "{src}\n{e}");
+    }
+}

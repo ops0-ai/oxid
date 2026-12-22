@@ -704,20 +704,12 @@ const UNBUILT: &[(&str, &str)] = &[
         "variable \"pw\" {\n  type      = string\n  default   = \"secret-value\"\n  ephemeral = true\n}\nresource \"terraform_data\" \"a\" {}\n",
     ),
     (
-        "enabled",
-        "resource \"terraform_data\" \"a\" {\n  lifecycle {\n    enabled = false\n  }\n}\n",
-    ),
-    (
         "check",
         "resource \"terraform_data\" \"a\" {}\ncheck \"c\" {\n  assert {\n    condition     = terraform_data.a.id != \"\"\n    error_message = \"m\"\n  }\n}\n",
     ),
     (
         "import",
         "resource \"terraform_data\" \"a\" {}\nimport {\n  to = terraform_data.a\n  id = \"x\"\n}\n",
-    ),
-    (
-        "ephemeral resource",
-        "ephemeral \"random_password\" \"p\" {\n  count  = 0\n  length = 8\n}\nresource \"terraform_data\" \"a\" {}\n",
     ),
     (
         "enforced encryption",
@@ -886,13 +878,13 @@ fn review_refusals_and_merges() {
         .collect();
     assert_eq!(cmds, [&lit("1"), &lit("2")]);
 
-    // `enabled` on a data source and on a module call is refused at load like a resource's.
+    // `enabled` on a data source and on a module call loads like a resource's (track B
+    // expands it, tests/ephemeral_eval_test.rs).
     for root in [
         "data \"terraform_remote_state\" \"s\" {\n  backend = \"local\"\n  lifecycle { enabled = false }\n}\n",
         "module \"m\" {\n  source = \"./m\"\n  lifecycle { enabled = false }\n}\n",
     ] {
         let dir = dir_with(&[("main.tf", root), ("m/main.tf", "")]);
-        let e = err_of(oxid::config::loader::load_workspace(dir.path()));
-        assert!(e.contains("`lifecycle { enabled }` is not supported yet"), "{root}\n{e}");
+        oxid::config::loader::load_workspace(dir.path()).unwrap();
     }
 }

@@ -41,6 +41,8 @@ pub enum DagNode {
         provider_source: String,
         config: ResourceConfig,
         index: Option<ResourceIndex>,
+        /// The `check` block that scopes it (its name), if any.
+        scoped_check: Option<String>,
     },
     Output {
         name: String,
@@ -188,6 +190,10 @@ pub struct BuiltGraph {
     /// The scope of each module instance expanded, by its address (`""` for the root). An
     /// instance's `each.value` is as known when the graph was built.
     pub scopes: HashMap<String, Arc<EvalScope>>,
+    /// The root module's `import` blocks expanded (a plan's graph only, not a destroy's): the
+    /// instance address each imports into, a managed resource node of the graph, which comes
+    /// after what the block's `id` and `for_each` read.
+    pub imports: std::collections::BTreeMap<String, ImportTarget>,
 }
 
 impl BuiltGraph {
@@ -312,6 +318,11 @@ pub fn build_graph_in(
     b.memo.borrow_mut().clear();
     b.check_data_values()?;
     b.add_edges(workspace)?;
+    // An incomplete graph is built again once what it waits for is read.
+    let imports = match pending.is_empty() {
+        true => b.expand_imports(workspace)?,
+        false => Default::default(),
+    };
 
     // Verify no cycles
     if petgraph::algo::is_cyclic_directed(&b.graph) {
@@ -329,7 +340,19 @@ pub fn build_graph_in(
         pending,
         blocked: b.blocked,
         scopes,
+        imports,
     })
+}
+
+/// What an `import` block imports into one instance (see [`BuiltGraph::imports`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportTarget {
+    /// The provider's id of the object; `None` while what it reads is not read yet (a data
+    /// source, read during the plan): the plan evaluates it again then.
+    pub id: Option<String>,
+    /// `provider = aws.west`, as written.
+    pub provider: Option<String>,
+    pub location: Option<SourceLocation>,
 }
 
 /// One module instance as the builder expanded it.
@@ -351,6 +374,8 @@ struct Inst<'w> {
 enum Expanding<'w> {
     Resource(&'w ResourceConfig, bool),
     Call(&'w ModuleRef),
+    /// An ephemeral resource, refused if it expands to an instance.
+    Ephemeral(&'w ResourceConfig),
 }
 
 /// An expansion not known yet: of `what` in the instance `inst`, at `address`.
@@ -454,22 +479,73 @@ impl<'w> Builder<'w> {
         for d in &ws.data_sources {
             self.expand_resource(id, d, true)?;
         }
+        refuse_scoped_references(ws, &self.insts[id].ctx.scope.module)?;
+        super::validation::check_destroy_references(ws, &self.insts[id].ctx.scope.module)?;
+        for d in ws.checks.iter().filter_map(|c| c.data.as_ref()) {
+            self.expand_resource(id, d, true)?;
+        }
+        for e in &ws.ephemerals {
+            self.expand_ephemeral(id, e)?;
+        }
+        self.note_deprecated_arguments(id);
         for m in &ws.modules {
             self.expand_call(id, m)?;
         }
         Ok(id)
     }
 
+    /// An ephemeral resource gets no node: oxid does not open one (design 0007, 4.10), so a
+    /// plan (and apply) refuses one that expands to an instance, or whose expansion is not
+    /// known, before any reference to it is evaluated (section 3.3). Every other build (a
+    /// destroy, `validate`, `graph`) takes it as it is.
+    fn expand_ephemeral(&mut self, id: usize, e: &'w ResourceConfig) -> Result<()> {
+        if !matches!(self.expansion, Expansion::Data(_)) || self.destroy {
+            return Ok(());
+        }
+        let rel = format!("ephemeral.{}.{}", e.resource_type, e.name);
+        let address = absolute(&self.insts[id].ctx.scope.module, &rel).into_owned();
+        match instance_keys(&address, expansion(e), &self.insts[id].ctx, true)? {
+            Ok(keys) => refuse_ephemeral(&address, e, keys.len()),
+            // Expanded once what it reads is (`settle`), refused then.
+            Err(_) => {
+                let error = format!("{:#}", ephemeral_refusal(&address, e, None));
+                self.wait(id, Expanding::Ephemeral(e), address, error);
+                Ok(())
+            }
+        }
+    }
+
+    /// OpenTofu's warning for each argument the call that made the instance `id` gives a
+    /// variable the module deprecates.
+    fn note_deprecated_arguments(&self, id: usize) {
+        let inst = &self.insts[id];
+        let Some((_, call)) = inst.parent else {
+            return;
+        };
+        let local = call.source.starts_with("./") || call.source.starts_with("../");
+        let mut given: Vec<&String> = call.variables.keys().collect();
+        given.sort();
+        for name in given {
+            let decl = inst.ws.variables.iter().find(|v| &v.name == name);
+            if let Some(msg) = decl.and_then(|v| v.deprecated.as_ref()) {
+                inst.ctx
+                    .fn_env
+                    .note_deprecation(crate::executor::functions::Deprecation {
+                        summary: "Variable marked as deprecated by the module author".into(),
+                        detail: format!(
+                            "Variable \"{name}\" is marked as deprecated with the following \
+                             message:\n{msg}"
+                        ),
+                        local,
+                    });
+            }
+        }
+    }
+
     fn expand_resource(&mut self, id: usize, r: &'w ResourceConfig, is_data: bool) -> Result<()> {
         let rel = relative_base(r, is_data);
         let address = absolute(&self.insts[id].ctx.scope.module, &rel).into_owned();
-        let keys = instance_keys(
-            &address,
-            r.count.as_ref(),
-            r.for_each.as_ref(),
-            &self.insts[id].ctx,
-            !self.destroy,
-        )?;
+        let keys = instance_keys(&address, expansion(r), &self.insts[id].ctx, !self.destroy)?;
         match keys {
             Ok(keys) => self.add_nodes(id, r, is_data, keys),
             Err(error) => {
@@ -522,7 +598,7 @@ impl<'w> Builder<'w> {
                     provider_source,
                     config,
                     index,
-                    unsupported: Vec::new(),
+                    unsupported: unsupported_of(r),
                 },
                 true => DagNode::DataSource {
                     address: address.clone(),
@@ -533,6 +609,9 @@ impl<'w> Builder<'w> {
                     provider_source,
                     config,
                     index,
+                    scoped_check: (self.insts[id].ws.checks.iter())
+                        .find(|c| c.data.as_ref().is_some_and(|d| std::ptr::eq(d, r)))
+                        .map(|c| c.name.clone()),
                 },
             };
             let idx = self.graph.add_node(node);
@@ -558,16 +637,18 @@ impl<'w> Builder<'w> {
         .into_owned();
         let keys = instance_keys(
             &address,
-            m.count.as_ref(),
-            m.for_each.as_ref(),
+            call_expansion(m),
             &self.insts[id].ctx,
             !self.destroy,
         )?;
         match keys {
             Ok(keys) => self.add_instances(id, m, child, keys),
-            Err(_) => {
-                // OpenTofu's message for a module call.
-                let error = format!("{address}: {UNKNOWN_EXPANSION}");
+            Err(e) => {
+                // OpenTofu's message for a module call (`enabled`'s is the same as elsewhere).
+                let error = match m.enabled {
+                    Some(_) => e,
+                    None => format!("{address}: {UNKNOWN_EXPANSION}"),
+                };
                 self.wait(id, Expanding::Call(m), address, error);
                 Ok(())
             }
@@ -619,12 +700,12 @@ impl<'w> Builder<'w> {
                 let w = &self.waiting[next];
                 (w.inst, w.address.clone(), w.error.clone())
             };
-            let (count, for_each) = match self.waiting[next].what {
-                Expanding::Resource(r, _) => (r.count.as_ref(), r.for_each.as_ref()),
-                Expanding::Call(m) => (m.count.as_ref(), m.for_each.as_ref()),
+            let exprs = match self.waiting[next].what {
+                Expanding::Resource(r, _) | Expanding::Ephemeral(r) => expansion(r),
+                Expanding::Call(m) => call_expansion(m),
             };
-            let exprs: Vec<&Expression> = count.into_iter().chain(for_each).collect();
-            let found = self.reached(inst, exprs.into_iter(), None);
+            let (count, enabled) = (exprs[0], exprs[2].is_some());
+            let found = self.reached(inst, exprs.into_iter().flatten(), None);
             let mut waits_for: Vec<String> = found
                 .nodes
                 .iter()
@@ -643,6 +724,11 @@ impl<'w> Builder<'w> {
                 .collect();
             waits_for.sort();
             waits_for.dedup();
+            if let (true, Expanding::Ephemeral(e)) =
+                (waits_for.is_empty(), &self.waiting[next].what)
+            {
+                return Err(ephemeral_refusal(&address, e, None));
+            }
             if waits_for.is_empty() {
                 bail!("{error}");
             }
@@ -654,17 +740,32 @@ impl<'w> Builder<'w> {
                 }),
                 Expansion::State(rows) => {
                     let module = self.insts[inst].ctx.scope.module.clone();
+                    // `enabled`: the instance without a key, when state holds anything of it.
+                    let stored = |prefix: &str| {
+                        let held = rows
+                            .iter()
+                            .any(|r| r == prefix || r.starts_with(&format!("{prefix}.")));
+                        held.then_some(None).into_iter().collect::<Vec<_>>()
+                    };
                     match self.waiting[next].what {
                         Expanding::Resource(r, is_data) => {
-                            let keys = stored_keys(rows, &address, None, count.is_some());
+                            let keys = match enabled {
+                                true => stored(&address),
+                                false => stored_keys(rows, &address, None, count.is_some()),
+                            };
                             self.add_nodes(inst, r, is_data, keys)?;
                         }
                         Expanding::Call(m) => {
-                            let keys = stored_keys(rows, &module, Some(&m.name), count.is_some());
+                            let keys = match enabled {
+                                true => stored(&address),
+                                false => stored_keys(rows, &module, Some(&m.name), count.is_some()),
+                            };
                             if let Some(child) = m.child.as_deref() {
                                 self.add_instances(inst, m, child, keys)?;
                             }
                         }
+                        // Only a plan's graph waits for one (`expand_ephemeral`).
+                        Expanding::Ephemeral(_) => {}
                     }
                 }
             }
@@ -713,15 +814,14 @@ impl<'w> Builder<'w> {
             let mut i = 0;
             while i < self.waiting.len() {
                 let (id, address) = (self.waiting[i].inst, self.waiting[i].address.clone());
-                let (count, for_each) = match self.waiting[i].what {
-                    Expanding::Resource(r, _) => (r.count.as_ref(), r.for_each.as_ref()),
-                    Expanding::Call(m) => (m.count.as_ref(), m.for_each.as_ref()),
+                let exprs = match self.waiting[i].what {
+                    Expanding::Resource(r, _) | Expanding::Ephemeral(r) => expansion(r),
+                    Expanding::Call(m) => call_expansion(m),
                 };
                 // Fresh caches: the values cached before were computed with fewer instances.
                 let scope = self.insts[id].ctx.scope.clone();
                 let ctx = self.insts[id].ctx.clone().with_scope(scope);
-                let Ok(keys) = instance_keys(&address, count, for_each, &ctx, !self.destroy)?
-                else {
+                let Ok(keys) = instance_keys(&address, exprs, &ctx, !self.destroy)? else {
                     i += 1;
                     continue;
                 };
@@ -734,6 +834,7 @@ impl<'w> Builder<'w> {
                             self.add_instances(id, m, child, keys)?;
                         }
                     }
+                    Expanding::Ephemeral(e) => refuse_ephemeral(&w.address, e, keys.len())?,
                 }
                 progressed = true;
             }
@@ -767,8 +868,10 @@ impl<'w> Builder<'w> {
             let implicit_refs: Vec<DepEdge> = (call_refs.iter())
                 .map(|&n| (n, DependencyEdge::Implicit))
                 .collect();
+            let scoped = ws.checks.iter().filter_map(|c| c.data.as_ref());
             for (r, is_data) in (ws.resources.iter().map(|r| (r, false)))
                 .chain(ws.data_sources.iter().map(|d| (d, true)))
+                .chain(scoped.map(|d| (d, true)))
             {
                 let rel = relative_base(r, is_data);
                 let base_address = absolute(&module, &rel).into_owned();
@@ -791,9 +894,10 @@ impl<'w> Builder<'w> {
                 // What conditions and `replace_triggered_by` read is planned first (T6).
                 let conditions = (lc.preconditions.iter().chain(&lc.postconditions))
                     .flat_map(|c| [&c.condition, &c.error_message]);
-                for expr in (r.count.iter().chain(r.for_each.iter()))
+                for expr in (expansion(r).into_iter().flatten())
                     .chain(conditions)
                     .chain(&lc.replace_triggered_by)
+                    .chain(provisioner_expressions(r))
                 {
                     refs.extend(extract_references_from_expression(expr));
                 }
@@ -853,6 +957,7 @@ impl<'w> Builder<'w> {
             }
         }
         self.order_data_waits();
+        self.add_checks()?;
 
         // Root outputs
         for output in &workspace.outputs {
@@ -871,6 +976,125 @@ impl<'w> Builder<'w> {
             let found = self.reached(0, output_expressions(output), None);
             for from in found.nodes {
                 self.graph.add_edge(from, to, DependencyEdge::Implicit);
+            }
+        }
+        Ok(())
+    }
+
+    /// The root module's `import` blocks (design 0007, 4.4), each expanded by its `for_each`:
+    /// `to` evaluated to an instance address the configuration expands, `id` to a known
+    /// string, with OpenTofu's errors; what `id` and `for_each` read comes before the target.
+    /// Only a plan's graph (and apply's) has them.
+    fn expand_imports(
+        &mut self,
+        ws: &'w WorkspaceConfig,
+    ) -> Result<std::collections::BTreeMap<String, ImportTarget>> {
+        let mut out = std::collections::BTreeMap::new();
+        if !matches!(self.expansion, Expansion::Data(_)) || self.destroy {
+            return Ok(out);
+        }
+        let mut declared_at: HashMap<String, String> = HashMap::new();
+        for block in &ws.imports {
+            let ctx = self.insts[0].ctx.clone();
+            let keys = match &block.for_each {
+                None => vec![None],
+                Some(e) => instance_keys("import", [None, Some(e), None], &ctx, true)?
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            };
+            let at = (block.location.as_ref())
+                .map(|l| format!("{}:{}", l.file, l.line))
+                .unwrap_or_else(|| "an import block".into());
+            let reads = std::iter::once(&block.id).chain(&block.for_each);
+            let found = self.reached(0, reads, None).nodes;
+            let reads_data =
+                (found.iter()).any(|&n| matches!(self.graph[n], DagNode::DataSource { .. }));
+            for key in keys {
+                let kctx = ctx.clone().with_index(key.as_ref());
+                let address = import_address(&block.to, &kctx)?;
+                let target = self.node_map.get(&address).copied();
+                let Some(target) =
+                    target.filter(|&t| matches!(self.graph[t], DagNode::Resource { .. }))
+                else {
+                    bail!(
+                        "Configuration for import target does not exist: The configuration for \
+                         the given import {address} does not exist. All target instances must \
+                         have an associated configuration to be imported."
+                    );
+                };
+                if let Some(first) = declared_at.insert(address.clone(), at.clone()) {
+                    bail!(
+                        "{at}: Duplicate import configuration for \"{address}\": An import block \
+                         for the resource \"{address}\" was already declared at {first}. A \
+                         resource can have only one import block."
+                    );
+                }
+                let id = eval(&block.id, &kctx)
+                    .with_context(|| format!("{at}: in the import block's `id`"))?;
+                let id = match id.unmark_deep().0 {
+                    v if !v.is_wholly_known() && reads_data => None,
+                    v if !v.is_wholly_known() => bail!(
+                        "{at}: Invalid import id argument: The import block \"id\" argument \
+                         depends on resource attributes that cannot be determined until apply, \
+                         so oxid cannot plan to import this resource."
+                    ),
+                    v if v.is_null() => {
+                        bail!("{at}: Invalid import id argument: The import ID cannot be null.")
+                    }
+                    v => match crate::cty::convert(&v, &Type::String) {
+                        Ok(Value::String(s)) => Some(s.to_string()),
+                        _ => bail!(
+                            "{at}: Invalid import id argument: The import ID must be a string."
+                        ),
+                    },
+                };
+                for &f in found.iter().filter(|&&f| f != target) {
+                    self.graph.add_edge(f, target, DependencyEdge::Implicit);
+                }
+                let import = ImportTarget {
+                    id,
+                    provider: block.provider.clone(),
+                    location: block.location.clone(),
+                };
+                out.insert(address, import);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A [`DagNode::Check`] for each `check` block of each module instance, after its scoped
+    /// data source and everything its assertions read.
+    fn add_checks(&mut self) -> Result<()> {
+        for id in 0..self.insts.len() {
+            let ws = self.insts[id].ws;
+            let module = self.insts[id].ctx.scope.module.clone();
+            for c in &ws.checks {
+                let address = absolute(&module, &format!("check.{}", c.name)).into_owned();
+                let asserts = c
+                    .asserts
+                    .iter()
+                    .flat_map(|a| [&a.condition, &a.error_message]);
+                let mut from = self.reached(id, asserts, None).nodes;
+                if let Some(d) = &c.data {
+                    let base = absolute(&module, &relative_base(d, true)).into_owned();
+                    from.extend(
+                        self.base_to_indices
+                            .get(&base)
+                            .into_iter()
+                            .flatten()
+                            .copied(),
+                    );
+                }
+                from.sort_unstable();
+                from.dedup();
+                let to = self.graph.add_node(DagNode::Check {
+                    address: address.clone(),
+                    module: module.clone(),
+                    check: c.clone(),
+                });
+                insert_node(&mut self.node_map, address, to)?;
+                for f in from {
+                    self.graph.add_edge(f, to, DependencyEdge::Implicit);
+                }
             }
         }
         Ok(())
@@ -1037,6 +1261,19 @@ impl<'w> Builder<'w> {
             });
             return;
         }
+        if let Some(rest) = r.strip_prefix("ephemeral.") {
+            // No node (see `expand_ephemeral`): what its configuration reads.
+            let Some(e) = inst.ws.ephemerals.iter().find(|e| {
+                rest.split_once('.') == Some((e.resource_type.as_str(), e.name.as_str()))
+            }) else {
+                return;
+            };
+            self.memoized(id, r, found, || {
+                let exprs = (e.attributes.values()).chain(expansion(e).into_iter().flatten());
+                self.reached(id, exprs, None)
+            });
+            return;
+        }
         if let Some(rest) = r.strip_prefix(MODULE_REF) {
             let mut parts = rest.splitn(3, '\0');
             let (name, index, output) = (
@@ -1146,7 +1383,8 @@ impl<'w> Builder<'w> {
         self.memoized(id, &format!("call.{}", call.name), found, || {
             let exprs = (call.variables.values())
                 .chain(&call.count)
-                .chain(&call.for_each);
+                .chain(&call.for_each)
+                .chain(&call.enabled);
             let mut f = self.reached(id, exprs, None);
             for dep in &call.depends_on {
                 // Checked when the instance's own edges are added.
@@ -1453,7 +1691,7 @@ impl<'w> Builder<'w> {
                 let nodes = self.dep_nodes(caller, &owner, dep)?;
                 explicit.extend(nodes.into_iter().map(|n| (n, edge)));
             }
-            let expansion = call.count.iter().chain(&call.for_each);
+            let expansion = call_expansion(call).into_iter().flatten();
             implicit.extend(self.reached(caller, expansion, None).nodes);
             at = caller;
         }
@@ -1805,6 +2043,197 @@ fn output_expressions(
     )
 }
 
+/// What a resource's instances come from: its `count`, `for_each` and `lifecycle { enabled }`.
+fn expansion(r: &ResourceConfig) -> [Option<&Expression>; 3] {
+    [
+        r.count.as_ref(),
+        r.for_each.as_ref(),
+        r.lifecycle.enabled.as_ref(),
+    ]
+}
+
+/// [`ephemeral_refusal`] when the ephemeral resource `e` at `address` has instances.
+fn refuse_ephemeral(address: &str, e: &ResourceConfig, instances: usize) -> Result<()> {
+    match instances {
+        0 => Ok(()),
+        n => Err(ephemeral_refusal(address, e, Some(n))),
+    }
+}
+
+/// The refusal of the ephemeral resource `e` at `address` (design 0007, 3.3): it expands to
+/// `instances`, or (`None`) its expansion is not known at plan.
+fn ephemeral_refusal(address: &str, e: &ResourceConfig, instances: Option<usize>) -> anyhow::Error {
+    let what = match instances {
+        Some(n) => format!("expands to {n} instance(s)"),
+        None => "has a `count`, `for_each` or `enabled` not known at plan".to_string(),
+    };
+    let at = (e.source_location.as_ref())
+        .map(|l| format!(" ({}:{})", l.file, l.line))
+        .unwrap_or_default();
+    crate::state::error::Refused::with_details(
+        "unsupported",
+        format!(
+            "{address}{at}: ephemeral resources are not supported yet: it {what}. oxid plans an \
+             ephemeral resource only while it has no instances (`count = 0`, an empty \
+             `for_each` or `enabled = false`)."
+        ),
+        serde_json::json!({
+            "construct": "ephemeral resource",
+            "addresses": [address],
+        }),
+    )
+}
+
+/// The instance address an `import` block's `to` names, its instance keys evaluated in `ctx`
+/// (`each.key` and `each.value` of the block's `for_each`): `module.a["k"].aws_x.y[0]`.
+fn import_address(to: &Expression, ctx: &EvalContext) -> Result<String> {
+    let invalid = || {
+        anyhow::anyhow!(
+            "Invalid import address expression: A single static variable reference is required: \
+             only attribute access and indexing with constant keys or each.key and each.value"
+        )
+    };
+    let Expression::Reference(parts) = to else {
+        return Err(invalid());
+    };
+    let key = |part: &str| -> Result<String> {
+        let v = crate::executor::eval::eval_index(part, ctx)?
+            .unmark_deep()
+            .0;
+        match v {
+            Value::Number(n) if n.is_int() => Ok(format!("[{}]", n.text())),
+            Value::String(s) => Ok(format!("[\"{s}\"]")),
+            _ => Err(invalid()),
+        }
+    };
+    let mut out = String::new();
+    let mut i = 0;
+    while parts.get(i).map(String::as_str) == Some("module") {
+        let name = parts
+            .get(i + 1)
+            .filter(|n| is_identifier(n))
+            .ok_or_else(invalid)?;
+        out.push_str(&format!("module.{name}"));
+        i += 2;
+        if let Some(p) = parts.get(i).filter(|p| p.starts_with('[')) {
+            out.push_str(&key(p)?);
+            i += 1;
+        }
+        out.push('.');
+    }
+    if parts.get(i).map(String::as_str) == Some("data") {
+        bail!("Invalid import address: Only managed resources can be imported.");
+    }
+    let (Some(ty), Some(name)) = (parts.get(i), parts.get(i + 1)) else {
+        return Err(invalid());
+    };
+    if !is_identifier(ty) || !is_identifier(name) {
+        return Err(invalid());
+    }
+    out.push_str(&format!("{ty}.{name}"));
+    i += 2;
+    if let Some(p) = parts.get(i).filter(|p| p.starts_with('[')) {
+        out.push_str(&key(p)?);
+        i += 1;
+    }
+    match i == parts.len() {
+        true => Ok(out),
+        false => Err(invalid()),
+    }
+}
+
+/// OpenTofu's refusal of a reference to a data source a `check` block scopes from anywhere
+/// but that check's assertions.
+fn refuse_scoped_references(ws: &WorkspaceConfig, module: &str) -> Result<()> {
+    let scoped: HashMap<String, &str> = (ws.checks.iter())
+        .filter_map(|c| {
+            let d = c.data.as_ref()?;
+            Some((relative_base(d, true), c.name.as_str()))
+        })
+        .collect();
+    if scoped.is_empty() {
+        return Ok(());
+    }
+    let objects = (ws.resources.iter())
+        .chain(&ws.data_sources)
+        .chain(&ws.ephemerals)
+        .chain(ws.checks.iter().filter_map(|c| c.data.as_ref()));
+    let mut exprs: Vec<(Option<&str>, &Expression)> = Vec::new();
+    for r in objects {
+        let lc = &r.lifecycle;
+        let conditions = (lc.preconditions.iter().chain(&lc.postconditions))
+            .flat_map(|c| [&c.condition, &c.error_message]);
+        let all = (r.attributes.values())
+            .chain(expansion(r).into_iter().flatten())
+            .chain(conditions)
+            .chain(&lc.replace_triggered_by)
+            .chain(provisioner_expressions(r));
+        exprs.extend(all.map(|e| (None, e)));
+    }
+    for o in &ws.outputs {
+        exprs.extend(output_expressions(o).map(|e| (None, e)));
+    }
+    exprs.extend(ws.locals.values().map(|e| (None, e)));
+    for m in &ws.modules {
+        let all = (m.variables.values()).chain(call_expansion(m).into_iter().flatten());
+        exprs.extend(all.map(|e| (None, e)));
+    }
+    for c in &ws.checks {
+        let asserts = c
+            .asserts
+            .iter()
+            .flat_map(|a| [&a.condition, &a.error_message]);
+        exprs.extend(asserts.map(|e| (Some(c.name.as_str()), e)));
+    }
+    for (check, e) in exprs {
+        for r in extract_references_from_expression(e) {
+            let base = r.split('[').next().unwrap_or(&r);
+            match scoped.get(base) {
+                Some(own) if Some(*own) != check => {
+                    let mut parts = base.splitn(3, '.').skip(1);
+                    let (ty, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    let at = match module {
+                        "" => String::new(),
+                        m => format!("{m}: "),
+                    };
+                    bail!("{at}{}", crate::executor::eval::scoped_reference(ty, name));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a resource carries that oxid cannot run: every provisioner but `local-exec` (a
+/// `connection` block is used by those only).
+pub fn unsupported_of(r: &ResourceConfig) -> Vec<Unsupported> {
+    (r.provisioners.iter())
+        .filter(|p| p.provisioner_type != "local-exec")
+        .map(|p| Unsupported {
+            what: format!("provisioner \"{}\"", p.provisioner_type),
+            when: p.when,
+            location: p.location.clone(),
+        })
+        .collect()
+}
+
+/// The expressions of a resource's provisioners and connection blocks (its own and theirs):
+/// what they read is applied before the resource, as for its attributes.
+fn provisioner_expressions(r: &ResourceConfig) -> impl Iterator<Item = &Expression> {
+    let own = r.connection.iter().flat_map(|c| c.values());
+    let provisioners = r
+        .provisioners
+        .iter()
+        .flat_map(|p| (p.config.values()).chain(p.connection.iter().flat_map(|c| c.values())));
+    own.chain(provisioners)
+}
+
+/// [`expansion`] of a module call.
+fn call_expansion(m: &ModuleRef) -> [Option<&Expression>; 3] {
+    [m.count.as_ref(), m.for_each.as_ref(), m.enabled.as_ref()]
+}
+
 /// `aws_vpc.main` or `data.aws_ami.x`.
 fn relative_base(r: &ResourceConfig, is_data: bool) -> String {
     match is_data {
@@ -1877,12 +2306,29 @@ fn check_dep(ws: &WorkspaceConfig, owner: &str, dep: &str) -> Result<()> {
 #[allow(clippy::type_complexity)] // the outer error fails; the inner one waits
 fn instance_keys(
     addr: &str,
-    count: Option<&Expression>,
-    for_each: Option<&Expression>,
+    [count, for_each, enabled]: [Option<&Expression>; 3],
     ctx: &EvalContext,
     refuse_sensitive: bool,
 ) -> Result<std::result::Result<Vec<Option<ResourceIndex>>, String>> {
     let masked = |e: anyhow::Error| mask_error(e, &ctx.secrets());
+    if let Some(e) = enabled {
+        let mut val = eval(e, ctx)
+            .with_context(|| format!("{addr}: in `enabled`"))
+            .map_err(masked)?;
+        // A destroy takes a sensitive or ephemeral one, as a sensitive `for_each`.
+        if !refuse_sensitive {
+            val = val.unmark_deep().0;
+        }
+        return Ok(match enabled_value(addr, &val)? {
+            None => Err(format!(
+                "{addr}: Invalid enabled argument: The given \"enabled\" argument value is \
+                 derived from a value that won't be known until the apply phase, so oxid cannot \
+                 determine whether an instance of this object is declared or not."
+            )),
+            Some(true) => Ok(vec![None]),
+            Some(false) => Ok(Vec::new()),
+        });
+    }
     if let Some(e) = count {
         let val = eval(e, ctx)
             .with_context(|| format!("{addr}: in `count`"))
@@ -1901,6 +2347,13 @@ fn instance_keys(
         // First: no other check shows the value, but an error must not be reported before it.
         if refuse_sensitive {
             refuse_sensitive_for_each(addr, &val)?;
+        }
+        if refuse_sensitive && val.marks().contains(crate::cty::Marks::EPHEMERAL) {
+            bail!(
+                "{addr}: Invalid for_each argument: Ephemeral values, or values derived from \
+                 ephemeral values, cannot be used as for_each arguments. If used, the ephemeral \
+                 value could be exposed as a resource instance key."
+            );
         }
         if !for_each_keys_known(&val) {
             return Ok(Err(unknown_expansion(addr, "for_each", &val)));
@@ -2127,7 +2580,12 @@ pub fn statically_empty(
             if empty.contains(base) {
                 continue;
             }
-            let keys = instance_keys(base, r.count.as_ref(), r.for_each.as_ref(), &ctx, false);
+            let keys = instance_keys(
+                base,
+                [r.count.as_ref(), r.for_each.as_ref(), None],
+                &ctx,
+                false,
+            );
             if matches!(keys, Ok(Ok(k)) if k.is_empty()) {
                 empty.insert(base.clone());
             }
@@ -2135,6 +2593,39 @@ pub fn statically_empty(
         if empty.len() == before {
             return empty;
         }
+    }
+}
+
+/// What a `lifecycle { enabled }` value `val` of `addr` says: one instance (`true`), none
+/// (`false`), or not known yet (`None`); OpenTofu's errors for a sensitive, ephemeral, null or
+/// non-bool value (none shows the value).
+pub fn enabled_value(addr: &str, val: &Value) -> Result<Option<bool>> {
+    let unsuitable = |why: &str| {
+        anyhow::anyhow!(
+            "{addr}: Invalid enabled argument: The given \"enabled\" argument value is \
+             unsuitable: {why}."
+        )
+    };
+    let (inner, marks) = val.clone().unmark_deep();
+    if marks.contains(crate::cty::Marks::SENSITIVE) {
+        bail!(
+            "{addr}: Invalid enabled argument: Sensitive values, or values derived from \
+             sensitive values, cannot be used in \"enabled\" arguments. If used, the sensitive \
+             value would be exposed by whether an instance is present."
+        );
+    }
+    if marks.contains(crate::cty::Marks::EPHEMERAL) {
+        return Err(unsuitable("the given value is ephemeral"));
+    }
+    if !inner.is_known() {
+        return Ok(None);
+    }
+    if inner.is_null() {
+        return Err(unsuitable("the given value is null"));
+    }
+    match crate::cty::convert(&inner, &Type::Bool) {
+        Ok(Value::Bool(b)) => Ok(Some(b)),
+        _ => Err(unsuitable("a bool is required")),
     }
 }
 
@@ -2294,12 +2785,15 @@ pub fn direct_managed_references(r: &ResourceConfig) -> HashSet<String> {
     let conditions = (lc.preconditions.iter().chain(&lc.postconditions))
         .flat_map(|c| [&c.condition, &c.error_message]);
     let mut refs = extract_references_from_attributes(&r.attributes);
-    for expr in (r.count.iter().chain(&r.for_each)).chain(conditions) {
+    for expr in (expansion(r).into_iter().flatten())
+        .chain(conditions)
+        .chain(provisioner_expressions(r))
+    {
         refs.extend(extract_references_from_expression(expr));
     }
     refs.into_iter()
         .filter(|r| {
-            !["var.", "local.", "data.", MODULE_REF]
+            !["var.", "local.", "data.", "ephemeral.", MODULE_REF]
                 .iter()
                 .any(|p| r.starts_with(p))
         })
@@ -2347,6 +2841,10 @@ fn collect_references(expr: &Expression, refs: &mut Vec<String>) {
                     // A child's variable: resolved through its call's argument.
                     "var" => refs.push(format!("var.{}", parts[1])),
                     "local" => refs.push(format!("local.{}", parts[1])),
+                    // Resolved through the block's own expressions: it has no node.
+                    "ephemeral" if parts.len() >= 3 => {
+                        refs.push(format!("ephemeral.{}.{}", parts[1], parts[2]))
+                    }
                     "data" if parts.len() >= 3 => {
                         let base = format!("data.{}.{}", parts[1], parts[2]);
                         match parts.get(3) {

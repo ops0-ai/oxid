@@ -14,7 +14,7 @@ pub struct Marks(u8);
 impl Marks {
     pub const NONE: Marks = Marks(0);
     pub const SENSITIVE: Marks = Marks(1);
-    /// An ephemeral value (OpenTofu 1.11): never stored. Not set by anything yet.
+    /// An ephemeral value (OpenTofu 1.11): never stored.
     pub const EPHEMERAL: Marks = Marks(2);
 
     pub fn is_empty(self) -> bool {
@@ -23,6 +23,11 @@ impl Marks {
 
     pub fn union(self, o: Marks) -> Marks {
         Marks(self.0 | o.0)
+    }
+
+    /// These marks without those of `o`.
+    pub fn without(self, o: Marks) -> Marks {
+        Marks(self.0 & !o.0)
     }
 
     pub fn contains(self, o: Marks) -> bool {
@@ -251,6 +256,17 @@ impl Value {
             Value::Marked(v, old) => Value::Marked(v, old.union(m)),
             v => Value::Marked(Box::new(v), m),
         }
+    }
+
+    /// The value without its own marks `m` (its other marks and its elements' stay).
+    pub fn unmark_only(self, m: Marks) -> Value {
+        let (v, own) = self.unmark();
+        v.mark(own.without(m))
+    }
+
+    /// Whether the value or anything in it carries the mark `m`.
+    pub fn has_mark(&self, m: Marks) -> bool {
+        self.marked_paths().iter().any(|(_, own)| own.contains(m))
     }
 
     /// The value without its own marks, and those marks (cty's `Unmark`).

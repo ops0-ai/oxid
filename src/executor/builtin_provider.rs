@@ -421,3 +421,319 @@ async fn fetch_state(
         ),
     }
 }
+
+// ─── Functions ──────────────────────────────────────────────────────────────
+
+/// The signature of the provider's function `name` (`provider::terraform::<name>`), as
+/// OpenTofu 1.11's provider declares it: one parameter, no flags.
+pub(crate) fn function_spec(name: &str) -> Option<super::funcspec::Spec> {
+    use crate::cty::Type;
+    let (param, ty, ret) = match name {
+        "encode_tfvars" => ("input", Type::Dynamic, Type::String),
+        "decode_tfvars" => ("content", Type::String, Type::Dynamic),
+        "encode_expr" => ("expr", Type::Dynamic, Type::String),
+        _ => return None,
+    };
+    let param = super::funcspec::Param {
+        name: param.into(),
+        ty,
+        flags: 0,
+    };
+    Some(super::funcspec::Spec {
+        params: vec![param],
+        var: None,
+        ret,
+    })
+}
+
+/// The provider's function `function` (see [`function_spec`]) on its converted, unmarked,
+/// known argument: an argument holding an unknown gives an unknown result.
+pub(crate) fn call_function(
+    name: &str,
+    function: &str,
+    args: &[crate::cty::Value],
+) -> Result<crate::cty::Value> {
+    use crate::cty::{Type, Value as V};
+    let failed = |why: String| anyhow::anyhow!("Call to function {name:?} failed: {why}.");
+    let v = &args[0];
+    if !v.is_wholly_known() {
+        return Ok(V::unknown(
+            function_spec(function).map_or(Type::Dynamic, |s| s.ret),
+        ));
+    }
+    match function {
+        "encode_expr" => Ok(V::string(format_hcl(value_tokens(v, Vec::new())).trim())),
+        "encode_tfvars" => {
+            let V::Object(attrs) = v else {
+                return Err(failed("invalid input: must be an object".into()));
+            };
+            let mut toks = Vec::new();
+            for (k, x) in attrs.iter() {
+                if !is_identifier(k) {
+                    return Err(failed(format!(
+                        "invalid input: object key: {k} - must be a valid identifier"
+                    )));
+                }
+                toks.extend([Tok::Word(k.clone()), Tok::Equal]);
+                toks = value_tokens(x, toks);
+                toks.push(Tok::Newline);
+            }
+            Ok(V::string(&format_hcl(toks)))
+        }
+        "decode_tfvars" => {
+            let V::String(src) = v else {
+                unreachable!("converted to a string")
+            };
+            decode_tfvars(src)
+                .map_err(|e| failed(format!("failed to decode tfvars content: {e:#}")))
+        }
+        _ => unreachable!("a function of function_spec"),
+    }
+}
+
+/// `src` read as a .tfvars file is (constant attributes only): an object of the values.
+fn decode_tfvars(src: &str) -> Result<crate::cty::Value> {
+    use crate::hcl::parser;
+    let body = parser::parse_body(src)?;
+    if let Some(b) = body.blocks().next() {
+        bail!(
+            "Unexpected {:?} block; Blocks are not allowed here.",
+            b.identifier()
+        );
+    }
+    let ctx = super::eval::EvalContext::plan_only(Default::default());
+    let mut out = std::collections::BTreeMap::new();
+    for attr in body.attributes() {
+        let name = attr.key().to_string();
+        let value = parser::hcl_expr_to_expression(attr.expr())
+            .and_then(|e| parser::check_constant(&e).map(|_| e))
+            .and_then(|e| super::eval::eval(&e, &ctx))
+            .with_context(|| format!("invalid expression for variable {name:?}"))?;
+        out.insert(name, value);
+    }
+    Ok(crate::cty::Value::object(out))
+}
+
+/// hclwrite's tokens, as far as values need them.
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Open(char),
+    Close(char),
+    Comma,
+    Equal,
+    Newline,
+    /// A number, `true`, `false`, `null` or an identifier.
+    Word(String),
+    /// A quoted string, escaped, quotes included.
+    Quoted(String),
+}
+
+impl Tok {
+    fn brackets(&self) -> i32 {
+        match self {
+            Tok::Open(_) => 1,
+            Tok::Close(_) => -1,
+            _ => 0,
+        }
+    }
+
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Tok::Open(c) | Tok::Close(c) => c.to_string().into(),
+            Tok::Comma => ",".into(),
+            Tok::Equal => "=".into(),
+            Tok::Newline => "\n".into(),
+            Tok::Word(w) | Tok::Quoted(w) => w.as_str().into(),
+        }
+    }
+}
+
+/// hclwrite's `TokensForValue` (before formatting): `v`'s tokens after `toks`.
+fn value_tokens(v: &crate::cty::Value, mut toks: Vec<Tok>) -> Vec<Tok> {
+    use crate::cty::Value as V;
+    match v.unmarked() {
+        V::Null(_) => toks.push(Tok::Word("null".into())),
+        V::Bool(b) => toks.push(Tok::Word(b.to_string())),
+        V::Number(n) => toks.push(Tok::Word(n.text())),
+        V::String(s) => toks.push(Tok::Quoted(quoted(s))),
+        V::List(_, items) | V::Set(_, items) | V::Tuple(items) => {
+            toks.push(Tok::Open('['));
+            for (i, x) in items.iter().enumerate() {
+                if i > 0 {
+                    toks.push(Tok::Comma);
+                }
+                toks = value_tokens(x, toks);
+            }
+            toks.push(Tok::Close(']'));
+        }
+        V::Map(_, m) | V::Object(m) => {
+            toks.push(Tok::Open('{'));
+            if !m.is_empty() {
+                toks.push(Tok::Newline);
+            }
+            for (k, x) in m.iter() {
+                toks.push(match is_identifier(k) {
+                    true => Tok::Word(k.clone()),
+                    false => Tok::Quoted(quoted(k)),
+                });
+                toks.push(Tok::Equal);
+                toks = value_tokens(x, toks);
+                toks.push(Tok::Newline);
+            }
+            toks.push(Tok::Close('}'));
+        }
+        V::Unknown(..) | V::Marked(..) => unreachable!("known and unmarked"),
+    }
+    toks
+}
+
+/// hclsyntax's `ValidIdentifier`: a letter or `_`, then letters, digits, `_` and `-`.
+// shortcut: Rust's alphabetic/alphanumeric stand in for Unicode ID_Start/ID_Continue; they
+// differ only on rare code points (some marks and connector punctuation).
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+/// hclwrite's quoted string literal: `\n`, `\r`, `\t`, `"` and `\` escaped, `${` and `%{`
+/// doubled, what Go's `unicode.IsPrint` refuses as `\uXXXX` / `\UXXXXXXXX`.
+fn quoted(s: &str) -> String {
+    use crate::cty::unicode15::{contains, PRINTABLE};
+    let mut out = String::from('"');
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '$' | '%' => {
+                out.push(c);
+                if chars.peek() == Some(&'{') {
+                    out.push(c);
+                }
+            }
+            c if !contains(PRINTABLE, c) && (c as u32) < 0x10000 => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c if !contains(PRINTABLE, c) => out.push_str(&format!("\\U{:08x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// hclwrite's `format` of `toks`: one space between tokens but after an opening bracket,
+/// before a closing one or a comma; lines indented two spaces per bracket a line opens; the
+/// `=` of consecutive single-line attributes aligned.
+fn format_hcl(toks: Vec<Tok>) -> String {
+    // Lines: tokens up to and with a newline.
+    let mut lines: Vec<Vec<Tok>> = vec![Vec::new()];
+    for t in toks {
+        let end = t == Tok::Newline;
+        lines.last_mut().expect("a line").push(t);
+        if end {
+            lines.push(Vec::new());
+        }
+    }
+    struct Line {
+        indent: usize,
+        /// The text before the `=` of an attribute whose value ends on the line, and from it.
+        lead: String,
+        assign: Option<String>,
+        newline: bool,
+    }
+    let spaced = |toks: &[Tok]| {
+        let mut s = String::new();
+        for (i, t) in toks.iter().enumerate() {
+            if i > 0 {
+                let prev = &toks[i - 1];
+                let space =
+                    !matches!(t, Tok::Comma | Tok::Close(_)) && !matches!(prev, Tok::Open(_));
+                if space {
+                    s.push(' ');
+                }
+            }
+            s.push_str(&t.text());
+        }
+        s
+    };
+    let mut out_lines = Vec::new();
+    let mut indents: Vec<i32> = Vec::new();
+    for line in &lines {
+        let newline = line.last() == Some(&Tok::Newline);
+        let toks = &line[..line.len() - newline as usize];
+        let net: i32 = toks.iter().map(Tok::brackets).sum();
+        let indent = match net {
+            n if n > 0 => {
+                let at = indents.len();
+                indents.push(n);
+                at
+            }
+            n if n < 0 => {
+                let mut closed = -n;
+                while closed > 0 {
+                    let Some(top) = indents.last_mut() else {
+                        break;
+                    };
+                    if closed >= *top {
+                        closed -= *top;
+                        indents.pop();
+                    } else {
+                        *top -= closed;
+                        closed = 0;
+                    }
+                }
+                indents.len()
+            }
+            _ => indents.len(),
+        };
+        let eq = toks
+            .iter()
+            .position(|t| *t == Tok::Equal)
+            .filter(|&i| i > 0);
+        let (lead, assign) = match eq {
+            Some(i) if toks[i..].iter().map(Tok::brackets).sum::<i32>() == 0 => {
+                (spaced(&toks[..i]), Some(spaced(&toks[i..])))
+            }
+            _ => (spaced(toks), None),
+        };
+        out_lines.push(Line {
+            indent,
+            lead,
+            assign,
+            newline,
+        });
+    }
+    // Each run of lines with an aligned `=`: the widest lead plus one space.
+    let width = |l: &Line| 2 * l.indent + l.lead.chars().count();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < out_lines.len() {
+        let mut j = i;
+        while j < out_lines.len() && out_lines[j].assign.is_some() {
+            j += 1;
+        }
+        let run = &out_lines[i..j.max(i + 1)];
+        let max = run.iter().map(width).max().unwrap_or(0);
+        for l in run {
+            if l.lead.is_empty() && l.assign.is_none() && !l.newline {
+                continue;
+            }
+            out.push_str(&" ".repeat(2 * l.indent));
+            out.push_str(&l.lead);
+            if let Some(a) = &l.assign {
+                out.push_str(&" ".repeat(max - width(l) + 1));
+                out.push_str(a);
+            }
+            if l.newline {
+                out.push('\n');
+            }
+        }
+        i = j.max(i + 1);
+    }
+    out
+}

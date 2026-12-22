@@ -655,14 +655,16 @@ resource "a_b" "x" {
         ("gz", "base64gzip"),
         ("mod", "Reference to undeclared module"),
         ("cnt", "count.index is only valid"),
-        ("slf", "`self.*` references are not supported yet"),
-        ("tf", "`terraform` has only the attribute `workspace`"),
+        (
+            "slf",
+            "Invalid \"self\" reference: The \"self\" object is not available in this context.",
+        ),
+        (
+            "tf",
+            "`terraform` has the attributes `workspace` and `applying` only",
+        ),
         ("uv", "variable `unset` has no value"),
         ("orr", "base64gzip"),
-        (
-            "app",
-            "`terraform.applying` (OpenTofu 1.10) is not supported yet",
-        ),
         ("bare", "unknown name `foo`"),
         ("barevar", "invalid reference `var`"),
         ("barecnt", "invalid reference `count`"),
@@ -680,8 +682,10 @@ resource "a_b" "x" {
     assert!(e
         .downcast_ref::<oxid::executor::eval::Unsupported>()
         .is_some());
-    // Format flags and verbs and IPv6 prefixes evaluate (T3).
+    // `terraform.applying` evaluates (false outside apply), as do format flags and verbs and
+    // IPv6 prefixes (T3).
     for (attr, want) in [
+        ("app", json!(false)),
         ("f02", json!("web-01")),
         ("fx", json!("ff")),
         ("f5s", json!("    a")),

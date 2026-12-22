@@ -55,6 +55,21 @@ pub struct FnEnv {
     pub reads: Option<std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>>,
     /// What `provider::…` functions are called with; `None` where no provider runs.
     pub functions: Option<std::sync::Arc<super::provider_functions::ProviderFunctions>>,
+    /// The deprecation warnings evaluation met in this run (design 0007, 4.6), each once;
+    /// `None`: not collected.
+    pub deprecations: Option<std::sync::Arc<std::sync::Mutex<Vec<Deprecation>>>>,
+}
+
+/// A deprecation warning met while the configuration is evaluated, with OpenTofu's summary
+/// and detail: a module call setting a deprecated variable, or a reference to a deprecated
+/// output of a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deprecation {
+    pub summary: String,
+    pub detail: String,
+    /// The module call it comes from has a relative-path source (`-deprecation=module:local`
+    /// keeps only these).
+    pub local: bool,
 }
 
 impl FnEnv {
@@ -64,7 +79,25 @@ impl FnEnv {
             phase: Some(phase),
             reads: None,
             functions: None,
+            deprecations: Some(std::sync::Arc::default()),
         }
+    }
+
+    /// Record `d`, unless it is recorded already.
+    pub fn note_deprecation(&self, d: Deprecation) {
+        if let Some(all) = &self.deprecations {
+            let mut all = all.lock().unwrap_or_else(|p| p.into_inner());
+            if !all.contains(&d) {
+                all.push(d);
+            }
+        }
+    }
+
+    /// The deprecation warnings recorded, in the order met.
+    pub fn deprecations(&self) -> Vec<Deprecation> {
+        (self.deprecations.iter())
+            .flat_map(|all| all.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .collect()
     }
 
     fn phase(&self, name: &str) -> Result<Phase> {
@@ -2779,14 +2812,13 @@ pub(crate) fn implementation(name: &str, a: &[Value], ret: &Type, env: &FnEnv) -
             super::eval::note_run_secrets(&secrets);
             a[0].clone().mark(Marks::SENSITIVE)
         }
-        // Removes the mark on the value itself only (`Unmark`).
-        "nonsensitive" => a[0].clone().unmark().0,
+        // Removes the sensitive mark on the value itself only.
+        "nonsensitive" => a[0].clone().unmark_only(Marks::SENSITIVE),
         "issensitive" => match a[0].is_known() {
             true => Value::Bool(a[0].marks().contains(Marks::SENSITIVE)),
             false => Value::unknown(Type::Bool),
         },
-        // No value is ephemeral: they are refused where they would be made.
-        "ephemeralasnull" => a[0].clone(),
+        "ephemeralasnull" => ephemeral_as_null(&a[0]),
         // Collections.
         "length" => length(&a[0])?,
         "concat" => concat(a, ret)?,
@@ -3152,6 +3184,31 @@ fn equal(v: &Value, w: &Value) -> Option<bool> {
         Value::Bool(b) => Some(*b),
         _ => None,
     }
+}
+
+/// OpenTofu's `ephemeralasnull`: every ephemeral part of `v` a null of its type, its other
+/// marks kept (a set holds its elements' marks, so an ephemeral element nulls the set).
+pub(crate) fn ephemeral_as_null(v: &Value) -> Value {
+    let (inner, own) = v.clone().unmark();
+    if own.contains(Marks::EPHEMERAL) {
+        return Value::null(inner.ty()).mark(own.without(Marks::EPHEMERAL));
+    }
+    let items = |xs: &[Value]| xs.iter().map(ephemeral_as_null).collect();
+    let entries = |m: &BTreeMap<String, Value>| {
+        std::sync::Arc::new(
+            m.iter()
+                .map(|(k, x)| (k.clone(), ephemeral_as_null(x)))
+                .collect(),
+        )
+    };
+    match inner {
+        Value::List(e, xs) => Value::List(e, items(&xs)),
+        Value::Tuple(xs) => Value::Tuple(items(&xs)),
+        Value::Map(e, m) => Value::Map(e, entries(&m)),
+        Value::Object(m) => Value::Object(entries(&m)),
+        other => other,
+    }
+    .mark(own)
 }
 
 /// OpenTofu's `length`: a string's grapheme clusters, a collection's elements, a structural
