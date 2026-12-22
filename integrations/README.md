@@ -60,8 +60,8 @@ Things to know:
 ## Atlantis: `atlantis/`
 
 From 0.10.0. A server-side `repos.yaml` with an `oxid` workflow (`init`, `plan -out`,
-`show --json`, `apply` of the saved plan), a Dockerfile that adds oxid from
-`ghcr.io/ops0-ai/oxid` to the Atlantis image, and the script that replays Atlantis's steps
+`show --json`, `apply` of the saved plan), a Dockerfile that adds the checksum-verified oxid
+release binary to the Atlantis image, and the script that replays Atlantis's steps
 against PostgreSQL as a release check. PostgreSQL is required. See
 [`atlantis/README.md`](atlantis/README.md).
 

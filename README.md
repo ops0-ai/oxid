@@ -47,8 +47,7 @@ my-agent | apply     | succeeded
 ```
 
 On an existing project, `oxid init` imports your Terraform state; then `oxid plan` and
-`oxid apply` as usual. Also: `brew install ops0-ai/tap/oxid`, the container image
-`ghcr.io/ops0-ai/oxid`, or binaries on the [releases page](https://github.com/ops0-ai/oxid/releases)
+`oxid apply` as usual. Also: `brew install ops0-ai/tap/oxid`, or binaries on the [releases page](https://github.com/ops0-ai/oxid/releases)
 (signed: see [verifying a release](docs/verifying-a-release.md)).
 
 ## Status

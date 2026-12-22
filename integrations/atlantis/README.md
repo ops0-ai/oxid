@@ -5,13 +5,13 @@ Run oxid from [Atlantis](https://www.runatlantis.io) pull request workflows.
 | File | What it is |
 |---|---|
 | `repos.yaml` | Server-side repo config with an `oxid` workflow: `init`, `plan -out $PLANFILE`, `show --json $PLANFILE > $SHOWFILE`, then `apply $PLANFILE`. |
-| `Dockerfile` | The Atlantis image with oxid added from `ghcr.io/ops0-ai/oxid`, and `repos.yaml` as its repo config. |
+| `Dockerfile` | The Atlantis image with the checksum-verified oxid release binary added, and `repos.yaml` as its repo config. |
 | `replay.sh` | The release check: replays Atlantis's plan and apply steps against PostgreSQL. |
 
 ## Set up
 
 ```bash
-docker build -t atlantis-oxid --build-arg OXID_IMAGE=ghcr.io/ops0-ai/oxid:v0.10.0 integrations/atlantis
+docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.10.0 integrations/atlantis
 ```
 
 Run it as you run Atlantis today, and give the server `OXID_DATABASE_URL` (and
