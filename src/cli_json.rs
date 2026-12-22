@@ -308,6 +308,19 @@ pub struct ShowState {
     pub values: Option<StateValues>,
 }
 
+impl ShowState {
+    /// The document of a state: `terraform_version` only beside `values`, as tofu writes it.
+    pub fn new(values: Option<StateValues>) -> Self {
+        ShowState {
+            format_version: "1.0",
+            terraform_version: values
+                .is_some()
+                .then_some(crate::config::loader::OPENTOFU_LANGUAGE_VERSION),
+            values,
+        }
+    }
+}
+
 /// `values`: the root outputs and the module tree, built by the code that writes plan
 /// JSON's `prior_state`.
 #[derive(Debug, Serialize)]

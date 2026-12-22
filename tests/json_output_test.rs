@@ -345,32 +345,24 @@ fn test_providers_drift_import_init_refresh_payloads() {
 /// As `tofu show -json` (1.11.5) prints an empty state and one with an output and a resource.
 #[test]
 fn test_show_state_matches_tofu() {
-    let empty = ShowState {
-        format_version: "1.0",
-        terraform_version: None,
-        values: None,
-    };
+    let empty = ShowState::new(None);
     assert_eq!(
         serde_json::to_string(&empty).unwrap(),
         r#"{"format_version":"1.0"}"#
     );
-    let state = ShowState {
-        format_version: "1.0",
-        terraform_version: Some("1.11.5"),
-        values: Some(StateValues {
-            outputs: [(
-                "o".to_string(),
-                json!({"sensitive": false, "value": "x", "type": "string"}),
-            )]
-            .into(),
-            root_module: json!({"resources": [{
+    let state = ShowState::new(Some(StateValues {
+        outputs: [(
+            "o".to_string(),
+            json!({"sensitive": false, "value": "x", "type": "string"}),
+        )]
+        .into(),
+        root_module: json!({"resources": [{
                 "address": "terraform_data.a", "mode": "managed", "type": "terraform_data",
                 "name": "a", "provider_name": "terraform.io/builtin/terraform",
                 "schema_version": 0,
                 "values": {"id": "5f18e738", "input": "v", "output": "v", "triggers_replace": null},
                 "sensitive_values": {}}]}),
-        }),
-    };
+    }));
     // tofu's text; oxid's `serde_json::Value`s sort keys, so the inner objects match as values
     // and the struct's own fields keep tofu's order.
     let tofu = r#"{"format_version":"1.0","terraform_version":"1.11.5","values":{"outputs":{"o":{"sensitive":false,"value":"x","type":"string"}},"root_module":{"resources":[{"address":"terraform_data.a","mode":"managed","type":"terraform_data","name":"a","provider_name":"terraform.io/builtin/terraform","schema_version":0,"values":{"id":"5f18e738","input":"v","output":"v","triggers_replace":null},"sensitive_values":{}}]}}}"#;
