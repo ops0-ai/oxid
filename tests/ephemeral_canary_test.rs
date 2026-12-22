@@ -6,8 +6,9 @@
 //! Three canaries, one per source: an ephemeral variable, a value gated on
 //! `terraform.applying`, and a sensitive `local-exec` environment variable. The gated and the
 //! sensitive values are read from files, so no variable, plan file or configuration expression
-//! holds them; the commands never print their environment, so a `local-exec`'s own output
-//! cannot carry them either (section 10.4 excludes that output).
+//! holds them. The `local-exec` commands print nothing, except `terraform_data.f`'s, which
+//! prints every canary: its configuration is sensitive and ephemeral, so oxid must suppress
+//! that output (section 4.2), and the test checks it does.
 
 #![cfg(unix)]
 
@@ -230,8 +231,14 @@ fn refs<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
 fn clean(name: &str, bytes: &[u8]) {
     use base64::Engine;
     let mut needles = vec![CANARY.to_string(), hex::encode(CANARY)];
+    // At each of the three alignments: the characters that depend on the canary alone.
     for canary in [EPHEMERAL, GATED, SENSITIVE] {
-        needles.push(base64::engine::general_purpose::STANDARD.encode(canary));
+        for pad in 0..3 {
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}{canary}", "x".repeat(pad)));
+            let skip = [0, 2, 3][pad];
+            needles.push(encoded[skip..encoded.len() - 4].to_string());
+        }
     }
     for needle in needles {
         let found = bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
@@ -403,7 +410,7 @@ fn canaries(db: &Db) {
     clean("the exported telemetry", &bodies);
 }
 both!(
-    #[ignore = "0.10: needs A, B, C1, C2, E1 and H"]
+    #[ignore = "0.10: needs A, B, C1, C2, D, E1 and H"]
     canaries,
     test_ephemeral_canaries_reach_nothing_sqlite,
     test_ephemeral_canaries_reach_nothing_postgres
@@ -416,6 +423,11 @@ both!(
 /// checks the masking path of echoed provider errors, not that ephemeral values are noted
 /// (`canaries` covers that through the `local-exec` output).
 const ECHO_CONFIG: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "= 3.2.4" }
+  }
+}
 resource "null_resource" "e" {
   triggers = {
     k = sensitive(file("${path.module}/sensitive.txt"))

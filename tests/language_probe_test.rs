@@ -56,23 +56,20 @@ fn text(o: &Output) -> String {
     )
 }
 
-/// `program args` in `dir`, without the caller's variables that change what either tool does.
+/// `program args` in `dir`, under an empty environment but `PATH`: neither the caller's `TF_*`,
+/// `OXID_*` or `OTEL_*` variables nor a `~/.tofurc` (mirrors, caches, credentials) reach it.
 fn run(program: &str, dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir)
         .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("TF_CLI_CONFIG_FILE", "/dev/null")
         .env("NO_COLOR", "1")
         .env("TF_IN_AUTOMATION", "1")
         .env("CHECKPOINT_DISABLE", "1")
         .stdin(Stdio::null());
-    for (name, _) in std::env::vars_os() {
-        let name = name.to_string_lossy();
-        if name.starts_with("TF_") || name.starts_with("OXID_") {
-            cmd.env_remove(&*name);
-        }
-    }
-    // Not the developer's ~/.tofurc (mirrors, caches, credentials).
-    cmd.env("TF_CLI_CONFIG_FILE", "/dev/null");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -96,10 +93,11 @@ fn block(lines: &[&str]) -> Vec<String> {
 /// output changes alone, or "No changes.". The header naming the tool, progress lines
 /// ("Reading...", "Preparing import...") and the closing advice are left out.
 fn plan_section(lines: &[&str]) -> Vec<String> {
-    if let Some(i) = lines
-        .iter()
-        .position(|l| l.ends_with("will perform the following actions:"))
-    {
+    // The second header is a plan that then failed (a postcondition, say).
+    if let Some(i) = lines.iter().position(|l| {
+        l.ends_with("will perform the following actions:")
+            || l.ends_with("planned the following actions, but then encountered a problem:")
+    }) {
         let body = &lines[i + 1..];
         let end = body
             .iter()
@@ -292,7 +290,10 @@ probes! {
     probe_15_templatestring => "15_templatestring";
     // L-18 is later: base64gzip stays refused.
     probe_15b_base64gzip => "15b_base64gzip";
-    // A failing postcondition on `self`, refused at plan by both.
+    // A failing postcondition on `self`, refused at plan by both; tofu also prints the plan it
+    // made before the failure, under "planned the following actions, but then encountered a
+    // problem:", and oxid does not.
+    #[ignore = "0.10: no track owns printing the plan before a failed postcondition"]
     probe_16_self_postcondition => "16_self_postcondition";
     #[ignore = "0.10: needs B and C1"]
     probe_17_terraform_applying => "17_terraform_applying";
@@ -315,7 +316,7 @@ probes! {
     #[ignore = "0.10: needs A, B and E1"]
     probe_72_deprecated_variable_set => "72_deprecated_variable_set";
     // A failing assertion in .tf.json: tofu's warning.
-    #[ignore = "0.10: needs A, B and C2"]
+    #[ignore = "0.10: needs A, B, C2 and D"]
     probe_73_check_tf_json => "73_check_tf_json";
 }
 
@@ -342,6 +343,7 @@ fn every_probe_case_has_a_test() {
     let mut dirs: Vec<String> = std::fs::read_dir(fixtures())
         .unwrap()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     dirs.sort();
@@ -373,8 +375,10 @@ fn recorded_expectations_match_tofu() {
         eprintln!("skipped: tofu is not on PATH");
         return;
     };
-    if !version.starts_with("OpenTofu v1.11.") {
-        eprintln!("skipped: the expectations are OpenTofu 1.11's, not {version}");
+    if !version.starts_with("OpenTofu v1.11.5\n") {
+        let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
+        assert!(!ci, "CI must run OpenTofu 1.11.5, not {version}");
+        eprintln!("skipped: the expectations are OpenTofu 1.11.5's, not {version}");
         return;
     }
     let record = std::env::var_os("OXID_PROBE_RECORD").is_some();

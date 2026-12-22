@@ -1,6 +1,14 @@
 # OpenTofu 1.11.5's plan, normalized by tests/language_probe_test.rs
 exit 2
 --- plan
+
+  # terraform_data.a[0] will be created
+  + resource "terraform_data" "a" {
+      + id = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
 Changes to Outputs:
   + x = "ok"
 --- diagnostics
