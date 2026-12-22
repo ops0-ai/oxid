@@ -35,6 +35,26 @@ impl Db {
         }
     }
 
+    /// Run `sql` (one statement).
+    fn exec(&self, dir: &Path, sql: &str) {
+        match self {
+            Db::Sqlite => {
+                let conn = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
+                conn.execute_batch(sql).unwrap();
+            }
+            #[cfg(feature = "postgres")]
+            Db::Pg { url, schema } => pg(async {
+                use sqlx::Connection;
+                let mut c = sqlx::PgConnection::connect(url).await.unwrap();
+                sqlx::query(&format!("SET search_path TO {schema}"))
+                    .execute(&mut c)
+                    .await
+                    .unwrap();
+                sqlx::raw_sql(sql).execute(&mut c).await.unwrap();
+            }),
+        }
+    }
+
     /// `sql`'s rows as JSON objects (text columns as strings).
     fn rows(&self, dir: &Path, sql: &str) -> Vec<Value> {
         match self {
@@ -358,3 +378,127 @@ fn ui_stream_error_diagnostics_carry_their_code() {
         "{errors:?}"
     );
 }
+
+/// Objects of the errored file marked `redacted` (an ephemeral value was removed from them)
+/// are not recovered, nor is any other object at their address: recover names them, says how
+/// to import each (with the extra steps for an address that has a row), keeps their pending
+/// operations, and still recovers the other objects.
+fn recover_skips_redacted_objects(db: &Db) {
+    let dir = project(
+        "resource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\nresource \"terraform_data\" \"b\" {}\n",
+    );
+    let d = dir.path();
+    ok(oxid(db, d, &["init"]));
+    ok(oxid(db, d, &["apply", "-auto-approve"]));
+    ok(oxid(db, d, &["taint", "terraform_data.a"]));
+    let row = &db.rows(
+        d,
+        "SELECT r.workspace_id, r.version, r.attributes_json, r.provider_source FROM resources r \
+         WHERE r.address = 'terraform_data.a'",
+    )[0];
+    let ws = row["workspace_id"].as_str().unwrap();
+    // The redacted objects' operations, as their run journaled them: `r` (no row) and `b`.
+    for (id, address) in [("op1", "terraform_data.r"), ("op2", "terraform_data.b")] {
+        db.exec(
+            d,
+            &format!(
+                "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, \
+                 planned_json, created_at) VALUES ('{id}', '{ws}', NULL, '{address}', 'create', \
+                 NULL, '2026-01-01T00:00:00Z')"
+            ),
+        );
+    }
+    // As in `recover_compares_the_status`: as oxid writes an errored file.
+    let attributes = match &row["attributes_json"] {
+        Value::String(s) => s.clone(),
+        v => v
+            .to_string()
+            .replace("\\u0001oxid:typed", "\\u0000oxid:typed"),
+    };
+    let attributes: Value = serde_json::from_str(&attributes).unwrap();
+    let redacted = |address: &str, name: &str| {
+        json!({
+            "address": address, "write": "none", "action": "create",
+            "resource_type": "terraform_data", "resource_name": name,
+            "provider_source": row["provider_source"], "status": "created",
+            "error": "(ephemeral value removed)", "redacted": true
+        })
+    };
+    let errored = json!({
+        "format_version": 1,
+        "oxid_version": "test",
+        "run_id": null,
+        "workspace": "default",
+        "workspace_id": ws,
+        "error": "injected",
+        "objects": [
+            // Another object at the redacted address first (one that would clear its
+            // journal row), as the errored file sorts redacted objects last.
+            {
+                "address": "terraform_data.r", "write": "none", "action": "create",
+                "resource_type": "terraform_data", "resource_name": "r",
+                "provider_source": row["provider_source"], "status": "created",
+                "error": "injected"
+            },
+            redacted("terraform_data.r", "r"),
+            redacted("terraform_data.b", "b"),
+            {
+                "address": "terraform_data.a",
+                "write": "upsert",
+                "action": "update",
+                "resource_type": "terraform_data",
+                "resource_name": "a",
+                "provider_source": row["provider_source"],
+                "status": "created",
+                "attributes": attributes,
+                "schema_version": 0,
+                "expected_version": row["version"],
+                "error": "injected"
+            }
+        ]
+    });
+    std::fs::write(d.join("errored.json"), errored.to_string()).unwrap();
+    let out = fails(oxid(db, d, &["state", "recover", "errored.json"]));
+    assert!(out.contains("Recovered 1 object change(s)"), "{out}");
+    assert!(
+        out.contains(
+            "Not recovered, as an ephemeral value was removed from them: terraform_data.r, \
+             terraform_data.b."
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("Import each object: `oxid import resource ADDRESS ID` (terraform_data.r)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("`oxid state pending clear ADDRESS`") && out.contains("(terraform_data.b)"),
+        "{out}"
+    );
+    assert!(!out.contains("You can delete"), "{out}");
+    // The other object was saved; the redacted ones' pending operations stay.
+    let status = &db.rows(
+        d,
+        "SELECT status FROM resources WHERE address = 'terraform_data.a'",
+    )[0]["status"];
+    assert_eq!(status, "created");
+    let pending = db.rows(d, "SELECT address FROM pending_ops ORDER BY address");
+    assert_eq!(
+        pending,
+        [
+            json!({"address": "terraform_data.b"}),
+            json!({"address": "terraform_data.r"})
+        ],
+        "{pending:?}"
+    );
+    let rows = db.rows(
+        d,
+        "SELECT address FROM resources WHERE address = 'terraform_data.r'",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+both!(
+    recover_skips_redacted_objects,
+    recover_skips_redacted_objects_sqlite,
+    recover_skips_redacted_objects_postgres
+);

@@ -830,14 +830,11 @@ resource "terraform_data" "a" {
     assert_eq!(object["action"], "untaint", "{text}");
     let path = errored[0].display().to_string();
     ok(p.run(&["state", "recover", &path], &[]));
-    // `state recover` takes a row with the same attributes as saved already, so the object
-    // stays tainted: safe, the next apply replaces it and runs its provisioners again.
-    assert_eq!(p.statuses(), ["terraform_data.a tainted"]);
+    // `state recover` compares the status too: the object recovered as created is saved over
+    // its tainted row (same attributes), so the next plan does not replace it.
+    assert_eq!(p.statuses(), ["terraform_data.a created"]);
     let plan = ok(p.run(&["plan"], &[]));
-    assert!(
-        plan.contains("is tainted, so it must be replaced"),
-        "{plan}"
-    );
+    assert!(!plan.contains("is tainted"), "{plan}");
 }
 both!(
     second_write_fails,

@@ -3375,7 +3375,10 @@ async fn cmd_apply(
         // A refusal of the plan (a lazy `unsupported`, design 0007 3, 6.6) is a refused run.
         _ => match engine.plan(&workspace, &*backend, &ws.id, opts).await {
             Ok(plan) => (plan, opts.clone(), None),
-            Err(e) => return Err(record_refusal(&*backend, &ws.id, operation, None, e).await),
+            Err(e) if refusal(&e).is_some() => {
+                return Err(record_refusal(&*backend, &ws.id, operation, None, e).await)
+            }
+            Err(e) => return Err(e),
         },
     };
     if plan_opts.refresh_only {
@@ -3572,7 +3575,7 @@ async fn cmd_apply(
                             }
                             .into(),
                         };
-                        let message = Some(format!("{e:#}"));
+                        let message = Some(run_error_message(&format!("{e:#}")));
                         (state::models::run_status::REFUSED, r.code, message, e)
                     }
                     None => {
@@ -3753,7 +3756,7 @@ async fn record_refusal(
             operation,
             &provenance,
             code,
-            &format!("{e:#}"),
+            &run_error_message(&format!("{e:#}")),
         )
         .await
     {
@@ -4721,7 +4724,7 @@ async fn cmd_destroy(
         let run_id = run.id.as_str();
         // `destroy` selects by `targets` alone: `-exclude` stays refused (`destroy_addresses`)
         // until it selects by the excludes too.
-        let summary = engine
+        let destroyed = engine
             .destroy(
                 &workspace,
                 Arc::clone(&backend),
@@ -4730,7 +4733,21 @@ async fn cmd_destroy(
                 Some(run_id),
                 refreshed.as_ref(),
             )
-            .await?;
+            .await;
+        // An error of the destroy itself still finishes its run, as apply's does: a refusal
+        // as `refused` with its code, anything else as `failed`.
+        let summary = match destroyed {
+            Ok(summary) => summary,
+            Err(e) => {
+                let message = run_error_message(&format!("{e:#}"));
+                let (status, code) = match refusal(&e) {
+                    Some(r) => (state::models::run_status::REFUSED, r.code),
+                    None => ("failed", "apply_failed"),
+                };
+                let _ = finish_run(&*backend, &run, status, 0, 0, Some(code), Some(&message)).await;
+                return Err(e);
+            }
+        };
         if let Some(e) = state_write_failed(cli, &ws, run_id, &summary) {
             let failed = summary.failed as i32;
             let code = Some("state_write_failed");
@@ -5783,8 +5800,22 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
     let addresses: Vec<String> = data.objects.iter().map(|o| o.address.clone()).collect();
     let locks = acquire_run_locks(backend, ws_id, &addresses, cli.lock_timeout).await?;
     let recovered = async {
+        // An address with an object an ephemeral value was removed from: nothing written there
+        // (no other object of it either, which would clear the journal row that keeps plans
+        // reporting the object); the other addresses are still recovered. With whether the
+        // address has a row, for the advice.
+        let mut redacted: Vec<(String, bool)> = Vec::new();
+        for o in data.objects.iter().filter(|o| o.redacted) {
+            if !redacted.iter().any(|(a, _)| *a == o.address) {
+                let has_row = backend.get_resource(ws_id, &o.address).await?.is_some();
+                redacted.push((o.address.clone(), has_row));
+            }
+        }
         let (mut saved, mut conflicts) = (0, Vec::new());
         for o in &data.objects {
+            if redacted.iter().any(|(a, _)| *a == o.address) {
+                continue;
+            }
             let current = backend.get_resource(ws_id, &o.address).await?;
             // A replacement's old object, still to be destroyed: journaled with it.
             let old_op = o.old_object.as_ref().map(|old| state::models::PendingOp {
@@ -5882,21 +5913,58 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                 },
             }
         }
-        anyhow::Ok((saved, conflicts))
+        anyhow::Ok((saved, conflicts, redacted))
     }
     .await;
     release_run_locks(backend, &locks).await;
-    let (saved, conflicts) = recovered?;
+    let (saved, conflicts, redacted) = recovered?;
     output::formatter::print_success(&format!(
         "Recovered {saved} object change(s) from {file} into workspace \"{}\".",
         data.workspace
     ));
+    let mut problems = Vec::new();
     if !conflicts.is_empty() {
-        bail!(
+        problems.push(format!(
             "These addresses now hold another object, left as it is: {}. To save the one from \
              {file} instead, `oxid state rm` the address and recover again.",
             conflicts.join(", ")
-        );
+        ));
+    }
+    let names = |with_row: bool| -> Vec<&str> {
+        (redacted.iter())
+            .filter(|(_, r)| *r == with_row)
+            .map(|(a, _)| a.as_str())
+            .collect()
+    };
+    if !redacted.is_empty() {
+        let mut advice = vec![format!(
+            "Not recovered, as an ephemeral value was removed from them: {}. Their pending \
+             operations stay, so plans keep reporting them, and recovering this file again \
+             skips them.",
+            redacted
+                .iter()
+                .map(|(a, _)| a.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )];
+        if !names(false).is_empty() {
+            advice.push(format!(
+                "Import each object: `oxid import resource ADDRESS ID` ({}).",
+                names(false).join(", ")
+            ));
+        }
+        if !names(true).is_empty() {
+            advice.push(format!(
+                "These hold a row (an update, or a replacement whose old object may still \
+                 exist): check the real object, then `oxid state pending clear ADDRESS`, `oxid \
+                 state rm ADDRESS` and `oxid import resource ADDRESS ID` ({}).",
+                names(true).join(", ")
+            ));
+        }
+        problems.push(advice.join(" "));
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("\n"));
     }
     println!("You can delete {file} now.");
     Ok(())
