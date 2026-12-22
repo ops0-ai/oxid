@@ -403,6 +403,9 @@ fn target_files_and_refused_option_combinations() {
     let o = oxid(d, &["plan", "-target-file=blank.txt"]);
     assert!(text(&o).contains("on blank.txt line 2"), "{}", text(&o));
     usage_error(o, "Variable name required");
+    std::fs::write(d.join("space.txt"), "\u{feff}terraform_data.a\n   \n").unwrap();
+    let o = oxid(d, &["plan", "-target-file=space.txt"]);
+    assert!(text(&o).contains("on space.txt line 2"), "{}", text(&o));
     usage_error(oxid(d, &["plan", "-target-file=nope.txt"]), "open nope.txt");
 
     let exclusive = "The target and exclude planning options are mutually-exclusive";
@@ -427,6 +430,8 @@ fn target_files_and_refused_option_combinations() {
         oxid(d, &["plan", "-refresh-only", "-destroy"]),
         "The -destroy and -refresh-only options are mutually-exclusive.",
     );
+    // oxid's own `--state` is not OpenTofu's.
+    ok(oxid(d, &["blast-radius", "terraform_data.a", "--state"]));
     for flag in ["-state=x", "-state-out=x", "-backup=x", "--state=x"] {
         usage_error(
             oxid(d, &["plan", flag]),

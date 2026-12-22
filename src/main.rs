@@ -125,8 +125,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     consolidate_errors: Option<bool>,
 
-    /// Which deprecation warnings of module calls to show: `module:all` (the default),
-    /// `module:local` or `module:none`; those of the root module always show
+    /// Which deprecation warnings of module calls to show: `module:all` (the default) or
+    /// `module:none` (`module:local` shows all for now); those of the root module always show
     #[arg(long, global = true, value_name = "LEVEL", value_parser = ["module:all", "module:local", "module:none"])]
     deprecation: Option<String>,
 
@@ -238,6 +238,7 @@ fn read_address_files(files: &[std::path::PathBuf]) -> Result<Vec<String>> {
     for file in files {
         let text = std::fs::read_to_string(file)
             .map_err(|e| anyhow::anyhow!("open {}: {e}", file.display()))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         for (n, line) in text.lines().enumerate() {
             let address = strip_comment(line).trim();
             if !address.is_empty() {
@@ -843,6 +844,8 @@ fn tf_style_args(
                 && !after_dashes
                 && s.starts_with('-')
                 && matches!(bare, "state" | "state-out" | "backup")
+                // oxid's own flags of that name (`blast-radius --state`) stay.
+                && !has_long(current, bare)
             {
                 return Err(format!(
                     "oxid keeps state in its database (`-w`, `OXID_DATABASE_URL`); `-{bare}` is \
@@ -4029,6 +4032,11 @@ async fn cmd_destroy(
     let (targets, excludes, refresh) = (opts.targets.as_slice(), &opts.excludes, opts.refresh);
     // Neither -target nor -exclude: everything is destroyed.
     let whole = targets.is_empty() && excludes.is_empty();
+    // `engine.destroy` selects by `targets` alone: with only excludes it would destroy what they
+    // keep. Refused here too until it selects by the excludes.
+    if !excludes.is_empty() {
+        bail!("flag provided but not defined: -exclude");
+    }
     tracing::info!(
         event = "command.destroy",
         auto_approve = auto_approve,
@@ -4987,7 +4995,6 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
         if now.as_ref().map(|r| (r.version, &r.status)) != Some((row.version, &row.status)) {
             bail!("{}", state_changed(address));
         }
-        let run = begin_run(&*backend, &ws.id, operation, 1, &run_provenance(None)).await?;
         let mut new = row.clone();
         new.status = match taint {
             true => status::TAINTED,
@@ -4996,8 +5003,10 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
         .to_string();
         let attributes: serde_json::Value = serde_json::from_str(&row.attributes_json)?;
         let history = executor::engine::history_attributes(&attributes, &row.sensitive_attrs)?;
+        // From here every outcome finishes the run.
+        let run = begin_run(&*backend, &ws.id, operation, 1, &run_provenance(None)).await?;
         if executor::test_fault("unlock-before-commit", operation) {
-            backend.force_unlock(address, &ws.id).await?;
+            let _ = backend.force_unlock(address, &ws.id).await;
         }
         let committed = backend
             .commit_change(
@@ -5133,7 +5142,7 @@ async fn replace_provider(
         let run = begin_run(backend, &ws.id, OPERATION, n, &run_provenance(None)).await?;
         if executor::test_fault("unlock-before-commit", OPERATION) {
             for a in &addresses {
-                backend.force_unlock(a, &ws.id).await?;
+                let _ = backend.force_unlock(a, &ws.id).await;
             }
         }
         // Fenced: a row another run added meanwhile is not covered by these locks, so nothing

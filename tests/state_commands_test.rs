@@ -612,7 +612,9 @@ fn enforced_state_encryption_refuses_writes() {
     ok(oxid(&db, d, &["init"]));
     std::fs::write(d.join("main.tf"), ENFORCED).unwrap();
     let state = tfstate();
-    let cases: [(&[&str], Option<&str>); 7] = [
+    let cases: [(&[&str], Option<&str>); 9] = [
+        (&["state", "recover", "errored.json"], None),
+        (&["import", "aws_vpc.main", "vpc-1"], None),
         (&["taint", "aws_vpc.main"], None),
         (&["untaint", "aws_vpc.main"], None),
         (&["state", "rm", "aws_vpc.main"], None),
