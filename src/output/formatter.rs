@@ -74,10 +74,15 @@ pub fn provision_start_line(address: &str, provisioner: &str) -> String {
 /// printed, already masked or suppressed), as OpenTofu prints them: `<address> (local-exec):
 /// <line>` for each line not blank, without its trailing spaces.
 pub fn provision_output_lines(address: &str, provisioner: &str, output: &str) -> Vec<String> {
-    (output.lines().map(str::trim_end))
-        .filter(|l| !l.is_empty())
+    output_lines(output)
         .map(|l| format!("{address} ({provisioner}): {l}"))
         .collect()
+}
+
+/// The lines of a provisioner's output as OpenTofu splits them (at CR, LF or CRLF), without
+/// trailing spaces, blank ones left out.
+pub(crate) fn output_lines(output: &str) -> impl Iterator<Item = &str> {
+    (output.split(['\n', '\r']).map(str::trim_end)).filter(|l| !l.is_empty())
 }
 
 /// A resource's `provisioners` in plan JSON's `configuration`, as `tofu show -json` writes

@@ -574,7 +574,7 @@ fn test_provisioner_lines_match_tofu() {
         "terraform_data.plain",
         &[
             executing(&sh("echo hello; echo world")),
-            "hello\nworld\n\n".into(),
+            "hello\r\nworld\r\n\n".into(),
         ],
     );
     run("terraform_data.cont", &[executing(&sh("exit 3"))]);

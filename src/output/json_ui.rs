@@ -767,7 +767,7 @@ pub fn provision_progress(address: &str, provisioner: &str, output: &str) {
     if !enabled() {
         return;
     }
-    for line in output.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+    for line in crate::output::formatter::output_lines(output) {
         let msg = format!("{address}: ({provisioner}): {line}");
         provision_hook("provision_progress", msg, address, provisioner, Some(line));
     }
