@@ -25,6 +25,10 @@ mod states;
 #[test]
 fn test_functions_match_opentofu_corpus() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/functions");
+    // Not committed: GitHub Actions cannot load the action from a repository holding a
+    // dangling symlink.
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink("missing-target", dir.join("links/dangling"));
     let corpus: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("corpus.json")).unwrap()).unwrap();
     std::env::set_current_dir(&dir).unwrap();
