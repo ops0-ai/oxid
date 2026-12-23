@@ -37,7 +37,8 @@ fn named_workspaces_import_their_own_state() {
     no_changes(&dir, &state, &[]);
     // stage: its own file, into oxid workspace `stage`; its plan has no changes.
     let stage = [("TF_WORKSPACE", "stage")];
-    let t = ok(oxid(&dir, &state, &["init"], &stage));
+    // The path as the platform writes it (`\` on Windows, as OpenTofu there).
+    let t = ok(oxid(&dir, &state, &["init"], &stage)).replace('\\', "/");
     assert!(
         t.contains("terraform.tfstate.d/stage/terraform.tfstate"),
         "{t}"
@@ -58,7 +59,7 @@ fn import_tfstate_without_a_path_reads_the_matching_workspace() {
     let (dir, state) = two_workspaces(root.path());
     ok(oxid(&dir, &state, &["workspace", "new", "stage"], &[]));
     let env = [("OXID_WORKSPACE", "stage")];
-    let t = ok(oxid(&dir, &state, &["import", "tfstate"], &env));
+    let t = ok(oxid(&dir, &state, &["import", "tfstate"], &env)).replace('\\', "/");
     assert!(
         t.contains("terraform.tfstate.d/stage/terraform.tfstate"),
         "names the source it read:\n{t}"
