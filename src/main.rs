@@ -7307,6 +7307,14 @@ async fn cmd_encryption(
                     None => println!("  (Configure the key to count rows not yet encrypted.)"),
                 }
             }
+            let copy = Path::new(&cli.working_dir).join("oxid.db.pre-0.11");
+            if st.enabled && copy.exists() {
+                eprintln!(
+                    "  {} holds this state in plain text (the copy from before the 0.11 upgrade): \
+                     delete it once you no longer need to go back to 0.10.",
+                    copy.display()
+                );
+            }
             if st.pgcrypto_key_needed {
                 eprintln!("  OXID_STATE_ENCRYPTION_KEY is still needed: sensitive outputs are under pgcrypto.");
             } else if std::env::var("OXID_STATE_ENCRYPTION_KEY").is_ok() && st.enabled {
