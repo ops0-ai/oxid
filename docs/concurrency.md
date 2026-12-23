@@ -62,11 +62,15 @@ oxid refuses rather than guesses where history cannot show the order:
 
 - With the writer's commit here, a commit with its tree counts only when it was made after the
   writer's run, and none made before it may have that tree.
-- Without the writer's commit, a shallow or partial clone proves nothing by a matching tree
-  (the older commits it may repeat are not there), and a search that reads its whole window
-  (2000 commits for the tree, 100 that touch the configuration for the files; with the
-  configuration at the repository's root, every commit touches it) answers
-  `history_too_long`: an update is warned, a delete refused.
+- Without the writer's commit, a matching tree proves nothing in a shallow or partial clone
+  (one with `extensions.partialClone` or a promisor remote): the older commits it may repeat
+  are not there. The verdict is then what it is when nothing matches: in a shallow clone, or
+  one with `extensions.partialClone`, an update is warned and a delete refused, as before; with
+  only a promisor remote, the change is refused.
+- Without the writer's commit, files matched in a full window of the commits that touch the
+  configuration (100; with the configuration at the repository's root, every commit touches
+  it) count for nothing: an older commit with the same files may lie beyond it. The change is
+  refused (`not_contained`) unless something else matches.
 - Atlantis's merge checkout (a local merge commit, never pushed) followed by the forge's merge
   commit of the branch, and any squash or merge made in the second the writer's run started,
   are refused once: the branch head, made before the run with the writer's tree or files,
