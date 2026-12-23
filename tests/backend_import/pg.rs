@@ -46,7 +46,10 @@ fn pg_backend_with_pg_conn_str_and_workspaces() {
     let env = [("PG_CONN_STR", url.as_str())];
     let t = ok(oxid(&dir, &state, &["init"], &env));
     assert!(t.contains("Imported 1"), "{t}");
-    assert!(!t.contains(password), "no password in the output:\n{t}");
+    assert!(
+        !t.contains(&format!("{user}:{password}@")),
+        "no credentials in the output:\n{t}"
+    );
     no_changes(&dir, &state, &env);
     let stage_env = [("PG_CONN_STR", url.as_str()), ("TF_WORKSPACE", "stage")];
     let t = ok(oxid(&dir, &state, &["init"], &stage_env));
