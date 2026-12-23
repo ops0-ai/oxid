@@ -444,11 +444,12 @@ pub async fn wrap(p: &Provider, ws: &str, kid: &str, dek: &Dek) -> Result<(Vec<u
             aes_gcm::aead::OsRng.fill_bytes(&mut salt);
             let (pass, salt_v) = (pass.clone(), salt.to_vec());
             let mut k = tokio::task::spawn_blocking(move || kek(&pass, &salt_v)).await?;
-            let mut nonce = [0u8; 12];
-            aes_gcm::aead::OsRng.fill_bytes(&mut nonce);
+            let nonce = <aes_gcm::Aes256Gcm as aes_gcm::aead::AeadCore>::generate_nonce(
+                &mut aes_gcm::aead::OsRng,
+            );
             let sealed = aes_gcm::Aes256Gcm::new_from_slice(&k)?
                 .encrypt(
-                    aes_gcm::Nonce::from_slice(&nonce),
+                    &nonce,
                     Payload {
                         msg: &dek.0,
                         aad: &dek_aad(ws, kid),
