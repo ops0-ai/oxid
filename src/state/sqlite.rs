@@ -2176,8 +2176,11 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
 }
 
 /// SQL for the JSON object `$attrs` with every top-level attribute a mark in `$marks` (a
-/// `sensitive_attrs` array) points into replaced by `"(sensitive value)"`. Fails closed: NULL
-/// when either is not valid JSON of the expected shape, or a mark is not a string.
+/// `sensitive_attrs` array) points into, and every other one (but `id`) with a string that
+/// shows a string of those (a provider's copy, `terraform_data.output`: equal, or containing
+/// one of 4+ characters, as `engine::Secrets`), replaced by `"(sensitive value)"`. Fails
+/// closed: NULL when either is not valid JSON of the expected shape, or a mark is not a string.
+// The words of a dynamic value's type (`["string", "..."]`) are no secret.
 macro_rules! redact_sql {
     ($attrs:expr, $marks:expr) => {
         concat!(
@@ -2197,9 +2200,22 @@ macro_rules! redact_sql {
             "ELSE json_patch(",
             $attrs,
             ", (SELECT json_group_object(k, '(sensitive value)') FROM ",
-            "(SELECT DISTINCT substr(value, 1, instr(value || '[', '[') - 1) AS k FROM json_each(",
+            "(SELECT substr(value, 1, instr(value || '[', '[') - 1) AS k FROM json_each(",
             $marks,
-            ")) ",
+            ") UNION SELECT t.key FROM json_each(",
+            $attrs,
+            ") t, json_tree(",
+            $attrs,
+            ", '$.\"' || t.key || '\"') l WHERE t.key <> 'id' AND l.type = 'text' ",
+            "AND EXISTS (SELECT 1 FROM (SELECT substr(value, 1, instr(value || '[', '[') - 1) ",
+            "AS mk FROM json_each(",
+            $marks,
+            ")) m, json_tree(",
+            $attrs,
+            ", '$.\"' || m.mk || '\"') s WHERE m.mk <> 'id' AND s.type = 'text' ",
+            "AND s.atom <> '' AND s.atom NOT IN ('bool', 'number', 'string', 'dynamic', 'list', ",
+            "'map', 'set', 'object', 'tuple') AND (l.atom = s.atom OR (length(s.atom) >= 4 ",
+            "AND instr(l.atom, s.atom) > 0)))) ",
             "WHERE k IN (SELECT key FROM json_each(",
             $attrs,
             ")))) END"

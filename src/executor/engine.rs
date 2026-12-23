@@ -8150,11 +8150,17 @@ pub fn masked_at(
     (Some(&shown) != at(state).as_ref()).then_some(shown)
 }
 
-/// `state` as stored in `resource_history`: masked by `marks`, so history holds no secret
-/// even once the resource and its marks are gone from state.
+/// `state` as stored in `resource_history`: masked by `marks`, and strings showing a marked
+/// value, so history holds no secret even once the resource and its marks are gone from state.
 pub fn history_attributes(state: &serde_json::Value, marks: &[String]) -> Result<String> {
-    let none = Secrets::new(&[])?;
-    Ok(serde_json::to_string(&history_masked(state, marks, &none))?)
+    // A value the provider copied from a marked one (`terraform_data.output`) shows it too.
+    let mut own = Vec::new();
+    masked_strings(marks, state, &mut own);
+    Ok(serde_json::to_string(&history_masked(
+        state,
+        marks,
+        &Secrets::new(&own)?,
+    ))?)
 }
 
 /// Secret strings to mask, matched in one pass however many there are: a value shows one
