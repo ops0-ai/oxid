@@ -14,6 +14,9 @@
 //! downloaded from the registries, so these tests need registry access (section 10.2). A case
 //! using another provider must add it to the warm-up in `recorded_expectations_match_tofu`.
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -63,6 +66,7 @@ fn run(program: &str, dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Outpu
     cmd.current_dir(dir)
         .args(args)
         .env_clear()
+        .envs(common::system_env())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
         .env("TF_CLI_CONFIG_FILE", "/dev/null")

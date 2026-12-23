@@ -3,7 +3,7 @@
 //! `OXID_TEST_PG_URL`, on PostgreSQL (each test in its own schema). Offline: only
 //! `terraform_data`.
 
-#[cfg(feature = "postgres")]
+#[allow(dead_code)]
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -227,6 +227,7 @@ fn command(db: &Db, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
     cmd.current_dir(dir)
         .env_clear()
+        .envs(common::system_env())
         .env("HOME", dir)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")

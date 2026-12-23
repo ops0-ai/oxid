@@ -69,6 +69,11 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
                 .with_context(|| format!("Failed to read directory: {}", path.display()))?
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
+                // `/` in the file names diagnostics show (`./main.tf:3`), on Windows too.
+                .map(|p| match cfg!(windows) {
+                    true => p.to_string_lossy().replace('\\', "/").into(),
+                    false => p,
+                })
                 .collect(),
         ),
     };

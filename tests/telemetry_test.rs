@@ -2,6 +2,9 @@
 //! itself on 127.0.0.1: good, dead, black-hole and hostile ones. Offline: the runs use only
 //! `terraform_data`, under an empty environment plus the variables each test sets.
 
+#[allow(dead_code)]
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -227,6 +230,7 @@ fn oxid(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Output, Duration) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
     cmd.current_dir(dir)
         .env_clear()
+        .envs(common::system_env())
         .env("HOME", dir)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")

@@ -566,10 +566,12 @@ fn only_dead_holders_of_this_host_are_reclaimable() {
         .split_whitespace()
         .find(|t| t.starts_with("host="))
         .unwrap();
-    // A PID that cannot exist: dead, on this host.
-    assert!(holder_is_dead_here(&format!(
-        "u@h pid=999999999 {host} id=x"
-    )));
+    // A PID that cannot exist: dead, on this host. Windows takes no lock over early (no
+    // reliable boot identifier there; see `host_id`): its locks wait for their lease.
+    assert_eq!(
+        holder_is_dead_here(&format!("u@h pid=999999999 {host} id=x")),
+        cfg!(unix)
+    );
     // Another host, an older oxid's holder (no host id), a live process: never.
     assert!(!holder_is_dead_here(
         "u@h pid=999999999 host=000000000000 id=x"
