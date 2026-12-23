@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.11.0)
+## v0.11.0 (2026-12-23)
 
 ### Upgrading from 0.10
 
