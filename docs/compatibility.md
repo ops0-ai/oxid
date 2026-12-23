@@ -63,6 +63,17 @@ aws = aws.by_region["eu"] }` (or `[each.key]` on a module call with `for_each`).
 OpenTofu writes it, and `import tfstate` and `state export` keep it. Removing a key that
 resources still use is refused, with OpenTofu's "Provider instance not present".
 
+New in 0.11.1: `remote-exec` (`inline`, `script`, `scripts`) and `file` (`source` file or
+directory, with OpenTofu's trailing-slash rule, or `content`) provisioners over SSH, with the
+`connection` block's arguments (`host`, `port`, `user`, `password`, `private_key`,
+`certificate`, `agent`, `agent_identity`, `host_key`, `target_platform`, `script_path`,
+`timeout` and the `bastion_*` settings), uploading with SCP as OpenTofu does. Where oxid differs
+from OpenTofu 1.11: the bastion is checked with `bastion_host_key` and `script_path` is quoted
+(both as OpenTofu 1.13 does), `host_key` matches whatever key type it names (OpenTofu 1.11 matches
+it only when it is the server's preferred type), a host certificate is not accepted as a
+`host_key` match, and the SSH agent is not forwarded. See
+[state and safety](state-and-safety.md#provisioners-run-what-the-configuration-names).
+
 Provider-defined functions (`provider::<name>::<function>`, also with an alias) call the provider
 that `required_providers` names in the calling module, as OpenTofu does: `oxid init` installs and
 locks a provider used only for its functions. A provider configuration passed to a child module
@@ -77,7 +88,8 @@ changed.
 
 | Not supported | When oxid refuses it |
 |---|---|
-| `remote-exec` and `file` provisioners, and `connection` blocks that use them (WinRM included) | when a plan would run one: a create, or with `when = destroy` a delete |
+| WinRM connections (`connection { type = "winrm" }`) for `remote-exec` and `file` | when a plan would run one: a create, or with `when = destroy` a delete (at apply when `type` is not the literal `"winrm"`, a variable for example) |
+| `connection` through an HTTP proxy (`proxy_host`) | apply |
 | override files (`override.tf`, `*_override.tf`) | load |
 | `for_each` on a child module's own `provider` block (declare the instances in the root module and pass each one in `providers`) | load |
 | variables and locals in a module's `source` or `version` (early evaluation) | load |

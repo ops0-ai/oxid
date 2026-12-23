@@ -14,6 +14,7 @@ pub mod provider_functions;
 pub mod provisioner;
 mod regexp_classes;
 pub mod retry;
+mod ssh;
 pub mod terraform;
 pub mod unknown;
 

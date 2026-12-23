@@ -6506,7 +6506,7 @@ async fn cmd_destroy(
         .await?;
     // At the addresses plan gives them (`x` <-> `x[0]` when `count` was added or removed)
     let moves = executor::engine::implied_destroy_moves(&workspace, &mut rows)?;
-    // What is selected, then what oxid cannot run (a `remote-exec` destroy-time provisioner):
+    // What is selected, then what oxid cannot run (a destroy-time provisioner over WinRM):
     // refused before anything, and recorded. `removed` blocks without `destroy = true` and
     // `lifecycle { destroy = false }` are only removed from state (`forgotten`).
     let selected = executor::engine::destroy_addresses(&workspace, targets, excludes, &rows)

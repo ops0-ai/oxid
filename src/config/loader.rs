@@ -174,6 +174,22 @@ fn refuse_unsupported(workspace: &WorkspaceConfig, module_path: &str) -> Result<
              Import blocks are only allowed in the root module."
         );
     }
+    let provisioners = (workspace.resources.iter())
+        .flat_map(|r| {
+            r.provisioners
+                .iter()
+                .map(move |p| (p, r.connection.as_ref()))
+        })
+        .chain(
+            workspace
+                .removed
+                .iter()
+                .flat_map(|r| r.provisioners.iter().map(|p| (p, None))),
+        );
+    for (p, base) in provisioners {
+        crate::executor::provisioner::check_arguments(p, base)
+            .map_err(|e| anyhow::anyhow!("{at}{e}"))?;
+    }
     refuse_enabled_with_repetition(workspace, &at)?;
     refuse_constant_asserts(workspace, &at)?;
     for m in &workspace.modules {

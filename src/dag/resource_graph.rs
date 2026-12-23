@@ -2225,17 +2225,36 @@ fn refuse_scoped_references(ws: &WorkspaceConfig, module: &str) -> Result<()> {
     Ok(())
 }
 
-/// What a resource carries that oxid cannot run: every provisioner but `local-exec` (a
-/// `connection` block is used by those only).
+/// What a resource carries that oxid cannot run: a `remote-exec` or `file` provisioner that
+/// connects with WinRM ([`uses_winrm`]).
 pub fn unsupported_of(r: &ResourceConfig) -> Vec<Unsupported> {
     (r.provisioners.iter())
-        .filter(|p| p.provisioner_type != "local-exec")
+        .filter(|p| uses_winrm(p, r.connection.as_ref()))
         .map(|p| Unsupported {
-            what: format!("provisioner \"{}\"", p.provisioner_type),
+            what: winrm_what(p),
             when: p.when,
             location: p.location.clone(),
         })
         .collect()
+}
+
+/// Whether the `remote-exec` or `file` provisioner `p` connects with WinRM as written: `type =
+/// "winrm"` in its own `connection` or, without a `type` there, in the resource's `base` (a
+/// computed `type` is refused when it is applied).
+pub fn uses_winrm(
+    p: &crate::config::types::ProvisionerConfig,
+    base: Option<&crate::config::types::ConnectionConfig>,
+) -> bool {
+    use crate::config::types::Value as Literal;
+    let kind = (p.connection.as_ref().and_then(|c| c.kind.as_ref()))
+        .or(base.and_then(|c| c.kind.as_ref()));
+    p.provisioner_type != "local-exec"
+        && matches!(kind, Some(Expression::Literal(Literal::String(s))) if s == "winrm")
+}
+
+/// How the refusal names a WinRM provisioner: `provisioner "remote-exec" (WinRM)`.
+pub fn winrm_what(p: &crate::config::types::ProvisionerConfig) -> String {
+    format!("provisioner \"{}\" (WinRM)", p.provisioner_type)
 }
 
 /// The expressions of a resource's provisioners and connection blocks (its own and theirs):

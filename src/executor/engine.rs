@@ -2828,8 +2828,14 @@ impl ResourceEngine {
                             if !provisioners.is_empty() {
                                 super::journal::kill_fault("kill-before-provisioners", address);
                                 let ctx = eval_ctx.clone().with_self(typed.clone());
-                                let ran =
-                                    super::provisioner::run_all(address, &provisioners, &ctx).await;
+                                let connection = config.connection.as_ref();
+                                let ran = super::provisioner::run_all(
+                                    address,
+                                    &provisioners,
+                                    connection,
+                                    &ctx,
+                                )
+                                .await;
                                 if let Err(e) = ran {
                                     // create_before_destroy: the old object is kept, not
                                     // destroyed (`keep_deposed` records it), as OpenTofu keeps
@@ -9674,6 +9680,8 @@ pub fn forgotten_addresses(
 #[derive(Debug, Clone)]
 pub struct DestroyProvisioners {
     pub provisioners: Vec<crate::config::types::ProvisionerConfig>,
+    /// The resource block's `connection` (a `removed` block has none).
+    pub connection: Option<crate::config::types::ConnectionConfig>,
     /// `count.index` or `each.key`; `None` without one.
     pub key: Option<ResourceIndex>,
     /// The module instance path (`""` at the root).
@@ -9729,9 +9737,10 @@ pub fn destroy_provisioners(
     let block = module_config(workspace, &config_path).and_then(|ws| {
         (ws.resources.iter()).find(|r| r.resource_type == a.type_ && r.name == a.name)
     });
-    let (provisioners, dir) = match block {
+    let (provisioners, connection, dir) = match block {
         Some(r) => (
             destroy_time(&r.provisioners),
+            r.connection.clone(),
             dirs.get(&config_path).cloned(),
         ),
         // A `removed` block's, in the module it is declared in.
@@ -9741,7 +9750,11 @@ pub fn destroy_provisioners(
                     && Endpoint::parse(&r.from)
                         .is_ok_and(|from| removed_matches(&path, &from, address))
             })?;
-            Some((destroy_time(&r.provisioners), dirs.get(&path).cloned()))
+            Some((
+                destroy_time(&r.provisioners),
+                None,
+                dirs.get(&path).cloned(),
+            ))
         })?,
     };
     if provisioners.is_empty() {
@@ -9754,6 +9767,7 @@ pub fn destroy_provisioners(
     });
     Some(DestroyProvisioners {
         provisioners,
+        connection,
         key,
         module_path: a.module.clone(),
         module_dir: dir.unwrap_or_default().into(),
@@ -9817,7 +9831,8 @@ async fn run_destroy_provisioners(
     };
     let this = scope.state_value(address, object, &stored.sensitive_attrs);
     let all: Vec<&crate::config::types::ProvisionerConfig> = prov.provisioners.iter().collect();
-    super::provisioner::run_all(address, &all, &prov.context(this)).await
+    let connection = prov.connection.as_ref();
+    super::provisioner::run_all(address, &all, connection, &prov.context(this)).await
 }
 
 /// One instance's constructs oxid cannot run, as the refusal lists them.
@@ -9847,7 +9862,8 @@ fn unsupported_refusal(mut lines: Vec<String>, addresses: Vec<String>) -> Result
         "unsupported",
         format!(
             "This plan would run what oxid does not support yet, so nothing was changed:\n  {}\n\
-             oxid runs only `local-exec` provisioners; remove the others, or apply with OpenTofu.",
+             oxid runs `remote-exec` and `file` provisioners over SSH only; connect them with \
+             `type = \"ssh\"`, or apply with OpenTofu.",
             lines.join("\n  ")
         ),
         serde_json::json!({ "construct": constructs.first(), "addresses": addresses }),
@@ -9860,9 +9876,9 @@ fn unsupported_destroy_lines(workspace: &WorkspaceConfig, address: &str) -> Vec<
         return Vec::new();
     };
     (prov.provisioners.iter())
-        .filter(|p| p.provisioner_type != "local-exec")
+        .filter(|p| resource_graph::uses_winrm(p, prov.connection.as_ref()))
         .map(|p| {
-            let what = format!("provisioner \"{}\" (when = destroy)", p.provisioner_type);
+            let what = format!("{} (when = destroy)", resource_graph::winrm_what(p));
             unsupported_line(address, &what, p.location.as_ref())
         })
         .collect()
@@ -9870,8 +9886,8 @@ fn unsupported_destroy_lines(workspace: &WorkspaceConfig, address: &str) -> Vec<
 
 /// Refuse a plan that would run what oxid cannot, before it is returned or saved (design
 /// 0007, 3.3): a create or replace of an instance whose node holds a create-time construct,
-/// and a delete or replace (orphans included) whose destroy-time provisioners hold a type other
-/// than `local-exec`. One error lists every instance.
+/// and a delete or replace (orphans included) whose destroy-time provisioners connect with
+/// WinRM. One error lists every instance.
 pub fn refuse_unsupported(
     plan: &PlanSummary,
     graph: &resource_graph::ResourceGraph,
