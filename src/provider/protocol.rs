@@ -76,6 +76,51 @@ impl Drop for ProviderConnection {
     }
 }
 
+/// What OpenEphemeralResource answered (see [`ProviderConnection::open_ephemeral`]).
+pub struct OpenedEphemeral {
+    pub result: serde_json::Value,
+    pub private: Option<Vec<u8>>,
+    pub renew_at: Option<std::time::SystemTime>,
+}
+
+/// How long an ephemeral resource RPC may take: a provider that never answers must not hang
+/// the run, or its exit, which closes what is open.
+const EPHEMERAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The ephemeral resource RPC `$rpc` for either protocol: `$request` built with `pb` standing
+/// for the protocol's module, its response `r` checked for error diagnostics, then `$done`.
+macro_rules! ephemeral_rpc {
+    ($self:ident, $rpc:ident, |$pb:ident| $request:expr, |$r:ident| $done:expr) => {{
+        let what = stringify!($rpc);
+        let failed = |e: tonic::Status| anyhow::anyhow!("{what} RPC failed: {}", e.message());
+        let late = |_| anyhow::anyhow!("{what}: the provider did not answer in time");
+        match $self.protocol_version {
+            ProtocolVersion::V5 => {
+                use super::tfplugin5 as $pb;
+                let mut client = $self.v5_client.as_ref().context("No v5 client")?.clone();
+                let call = client.$rpc($request);
+                let $r = (tokio::time::timeout(EPHEMERAL_TIMEOUT, call).await)
+                    .map_err(late)?
+                    .map_err(failed)?
+                    .into_inner();
+                check_diagnostics_v5(&$r.diagnostics)?;
+                $done
+            }
+            ProtocolVersion::V6 => {
+                use super::tfplugin6 as $pb;
+                let mut client = $self.v6_client.as_ref().context("No v6 client")?.clone();
+                let call = client.$rpc($request);
+                let $r = (tokio::time::timeout(EPHEMERAL_TIMEOUT, call).await)
+                    .map_err(late)?
+                    .map_err(failed)?
+                    .into_inner();
+                check_diagnostics_v6(&$r.diagnostics)?;
+                $done
+            }
+        }
+    }};
+}
+
 type SchemaMemo =
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>>;
 
@@ -87,7 +132,8 @@ pub struct ProviderSchema {
     summary: serde_json::Value,
     resources: SchemaMemo,
     data_sources: SchemaMemo,
-    /// Implied cty types, by `resource.<type>`, `data.<type>` and `provider`.
+    ephemerals: SchemaMemo,
+    /// Implied cty types, by `resource.<type>`, `data.<type>`, `ephemeral.<type>` and `provider`.
     types: std::sync::Mutex<std::collections::HashMap<String, Type>>,
     /// Configuration decoding specs, by `resource.<type>` and `data.<type>`.
     specs: std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<ConfigSpec>>>>,
@@ -123,6 +169,7 @@ impl ProviderSchema {
             summary,
             resources: Default::default(),
             data_sources: Default::default(),
+            ephemerals: Default::default(),
             types: Default::default(),
             specs: Default::default(),
         })
@@ -194,6 +241,26 @@ impl ProviderSchema {
             RawSchema::V5(r) => r.data_source_schemas.get(type_name).map(schema_to_json_v5),
             RawSchema::V6(r) => r.data_source_schemas.get(type_name).map(schema_to_json_v6),
         })
+    }
+
+    /// The schema of the ephemeral resource type `type_name` (`ephemeral_resource_schemas`).
+    pub fn ephemeral(&self, type_name: &str) -> Option<std::sync::Arc<serde_json::Value>> {
+        memo(&self.ephemerals, type_name, || match &self.raw {
+            RawSchema::V5(r) => {
+                (r.ephemeral_resource_schemas.get(type_name)).map(schema_to_json_v5)
+            }
+            RawSchema::V6(r) => {
+                (r.ephemeral_resource_schemas.get(type_name)).map(schema_to_json_v6)
+            }
+        })
+    }
+
+    /// The type of an ephemeral resource's results, as [`ProviderSchema::resource_type`].
+    pub fn ephemeral_type(&self, type_name: &str) -> Result<Type> {
+        self.implied(format!("ephemeral.{type_name}"), || {
+            self.ephemeral(type_name)
+        })?
+        .with_context(|| format!("the provider has no ephemeral resource type {type_name}"))
     }
 
     /// The signature of the function `name`, from the response's `functions`.
@@ -1235,6 +1302,94 @@ impl ProviderConnection {
         }
     }
 
+    /// ValidateEphemeralResourceConfig: provider errors fail it.
+    pub async fn validate_ephemeral(
+        &self,
+        type_name: &str,
+        config: &serde_json::Value,
+    ) -> Result<()> {
+        let ty = self.schema()?.ephemeral_type(type_name)?;
+        let config = to_msgpack(config, &ty, "configuration")?;
+        ephemeral_rpc!(
+            self,
+            validate_ephemeral_resource_config,
+            |pb| pb::validate_ephemeral_resource_config::Request {
+                type_name: type_name.to_string(),
+                config: Some(pb::DynamicValue {
+                    msgpack: config,
+                    json: vec![],
+                }),
+            },
+            |_r| Ok(())
+        )
+    }
+
+    /// OpenEphemeralResource: the result (oxid JSON), its private data and when to renew it.
+    pub async fn open_ephemeral(
+        &self,
+        type_name: &str,
+        config: &serde_json::Value,
+    ) -> Result<OpenedEphemeral> {
+        let ty = self.schema()?.ephemeral_type(type_name)?;
+        let config = to_msgpack(config, &ty, "configuration")?;
+        ephemeral_rpc!(
+            self,
+            open_ephemeral_resource,
+            |pb| pb::open_ephemeral_resource::Request {
+                type_name: type_name.to_string(),
+                config: Some(pb::DynamicValue {
+                    msgpack: config,
+                    json: vec![],
+                }),
+                client_capabilities: Some(pb::ClientCapabilities {
+                    deferral_allowed: false,
+                    write_only_attributes_allowed: true,
+                }),
+            },
+            |r| {
+                let result = (r.result.as_ref())
+                    .map(|dv| from_msgpack(&dv.msgpack, &dv.json, &ty, "ephemeral result"))
+                    .transpose()?
+                    .context("the provider opened the ephemeral resource without a result")?;
+                Ok(OpenedEphemeral {
+                    result,
+                    private: r.private,
+                    renew_at: r.renew_at.and_then(|t| t.try_into().ok()),
+                })
+            }
+        )
+    }
+
+    /// RenewEphemeralResource: when to renew next, and the new private data.
+    pub async fn renew_ephemeral(
+        &self,
+        type_name: &str,
+        private: Option<Vec<u8>>,
+    ) -> Result<(Option<std::time::SystemTime>, Option<Vec<u8>>)> {
+        ephemeral_rpc!(
+            self,
+            renew_ephemeral_resource,
+            |pb| pb::renew_ephemeral_resource::Request {
+                type_name: type_name.to_string(),
+                private,
+            },
+            |r| Ok((r.renew_at.and_then(|t| t.try_into().ok()), r.private))
+        )
+    }
+
+    /// CloseEphemeralResource.
+    pub async fn close_ephemeral(&self, type_name: &str, private: Option<Vec<u8>>) -> Result<()> {
+        ephemeral_rpc!(
+            self,
+            close_ephemeral_resource,
+            |pb| pb::close_ephemeral_resource::Request {
+                type_name: type_name.to_string(),
+                private,
+            },
+            |_r| Ok(())
+        )
+    }
+
     /// Import a resource by its ID.
     pub async fn import_resource(
         &self,
@@ -1454,6 +1609,14 @@ impl ProviderConnection {
         type_name: &str,
     ) -> Option<std::sync::Arc<serde_json::Value>> {
         self.schema.as_ref()?.data_source(type_name)
+    }
+
+    /// The schema of an ephemeral resource type.
+    pub fn get_ephemeral_schema(
+        &self,
+        type_name: &str,
+    ) -> Option<std::sync::Arc<serde_json::Value>> {
+        self.schema.as_ref()?.ephemeral(type_name)
     }
 
     /// The schema this connection encodes and decodes values with.

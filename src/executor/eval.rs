@@ -1996,10 +1996,9 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
     }
 }
 
-/// `ephemeral.<type>.<name>` and the steps after it. oxid does not open ephemeral resources
-/// (design 0007, 4.10): the graph builder of a plan refuses one that expands to an instance, so
-/// what is read here has none (an empty tuple for `count`, an empty object for `for_each`, a
-/// null when disabled), or is unknown (`validate` and `graph`, which build without refusing).
+/// `ephemeral.<type>.<name>` and the steps after it: the results of its open instances (an
+/// empty tuple for `count = 0`, an empty object for an empty `for_each`, a null when disabled),
+/// unknown where not open (a configuration unknown at plan, `validate`, a destroy).
 /// Ephemeral, as every value derived from an ephemeral resource is in OpenTofu.
 fn resolve_ephemeral(parts: &[String], ctx: &EvalContext) -> Result<Value> {
     if parts.len() < 3 || parts[1].starts_with('[') || parts[2].starts_with('[') {
@@ -2036,8 +2035,12 @@ fn resolve_ephemeral(parts: &[String], ctx: &EvalContext) -> Result<Value> {
             .map(|_| Value::null(Type::Dynamic)),
         _ => None,
     };
-    let v = none.unwrap_or_else(|| Value::unknown(Type::Dynamic));
-    traverse(v.mark(Marks::EPHEMERAL), &parts[3..], ctx)
+    let v = match none {
+        Some(v) => traverse(v, &parts[3..], ctx)?,
+        // The open result (`ephemeral::EphemeralHandles`), unknown until it is open.
+        None => resolve_resource(&base, &parts[3..], true, ctx)?,
+    };
+    Ok(v.mark(Marks::EPHEMERAL))
 }
 
 fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value> {

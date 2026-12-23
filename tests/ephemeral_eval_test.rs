@@ -281,48 +281,44 @@ fn ephemeral_resources_without_instances_plan_and_read_as_empty() {
 }
 
 #[test]
-fn ephemeral_resources_with_instances_are_refused_at_expansion() {
-    for (expansion, why) in [
-        ("count = 1", "it expands to 1 instance(s)"),
-        ("for_each = { a = 1, b = 2 }", "it expands to 2 instance(s)"),
+fn ephemeral_resources_expand_to_nodes_in_a_plans_graph() {
+    for (expansion, instances) in [
+        ("count = 1", vec!["ephemeral.random_password.p[0]"]),
+        (
+            "for_each = { a = 1, b = 2 }",
+            vec![
+                "ephemeral.random_password.p[\"a\"]",
+                "ephemeral.random_password.p[\"b\"]",
+            ],
+        ),
         (
             "lifecycle { enabled = true }",
-            "it expands to 1 instance(s)",
+            vec!["ephemeral.random_password.p"],
         ),
-        // Unknown at plan, and reading nothing that planning could make known.
-        ("count = timestamp() == \"\" ? 1 : 0", "not known at plan"),
+        ("count = 0", vec![]),
     ] {
         let src = format!(
             "resource \"terraform_data\" \"u\" {{ input = \"x\" }}\nephemeral \"random_password\" \"p\" {{\n  {expansion}\n  length = 8\n}}\n"
         );
         let ws = parse(&src);
-        let e = plan_graph(&ws)
-            .err()
-            .unwrap_or_else(|| panic!("{expansion}: no refusal"));
-        let refused = e
-            .downcast_ref::<oxid::state::error::Refused>()
-            .unwrap_or_else(|| panic!("{expansion}: not a refusal: {e:#}"));
-        assert_eq!(refused.code, "unsupported", "{expansion}");
-        let text = format!("{e:#}");
-        assert!(
-            text.contains("ephemeral.random_password.p (main.tf:2): ephemeral resources are not supported yet"),
-            "{expansion}: {text}"
-        );
-        assert!(text.contains(why), "{expansion}: {text}");
-        // `validate` and `graph` build without refusing (section 3.1); a destroy refuses too.
+        let g = plan_graph(&ws).unwrap_or_else(|e| panic!("{expansion}: {e:#}"));
+        let mut found: Vec<&str> = (g.graph.node_weights())
+            .filter(|n| matches!(n, oxid::dag::resource_graph::DagNode::Ephemeral { .. }))
+            .map(|n| n.address())
+            .collect();
+        found.sort();
+        assert_eq!(found, instances, "{expansion}");
+        // A destroy, `validate` and `graph` keep no node of them, and refuse nothing.
         let vars = build_variable_defaults(&ws).unwrap();
         let env = || Some(Arc::new(FnEnv::new(Phase::Plan, chrono::Utc::now())));
         let p = build_provider_map(&ws);
         build_graph_in(&ws, &p, &vars, Expansion::State(&[]), false, env()).unwrap();
         for expansion in [Expansion::State(&[]), Expansion::Data(&HashMap::new())] {
-            let e = build_graph_in(&ws, &p, &vars, expansion, true, env()).err();
-            let e = format!(
-                "{:#}",
-                e.unwrap_or_else(|| panic!("{expansion:?}: destroy"))
-            );
+            let g = build_graph_in(&ws, &p, &vars, expansion, true, env()).unwrap();
             assert!(
-                e.contains("ephemeral resources are not supported yet"),
-                "{e}"
+                !(g.graph.node_weights())
+                    .any(|n| matches!(n, oxid::dag::resource_graph::DagNode::Ephemeral { .. })),
+                "{expansion:?}"
             );
         }
     }
@@ -334,22 +330,14 @@ fn ephemeral_resources_with_instances_are_refused_at_expansion() {
             "ephemeral \"random_password\" \"p\" {\n  length = 8\n}\n",
         ),
     ]);
-    let e = format!("{:#}", graph(&ws).err().unwrap());
-    assert!(e.contains("module.c.ephemeral.random_password.p"), "{e}");
-    // A `count` waiting for a resource or data source is expanded once it is planned or read
-    // (as OpenTofu does), and refused then if still not known.
+    let g = plan_graph(&ws).unwrap();
+    assert!(g.nodes.contains_key("module.c.ephemeral.random_password.p"));
+    // A `count` waiting for a resource is expanded once it is planned, as a data source's.
     let ws = parse(
         "resource \"terraform_data\" \"u\" { input = \"x\" }\nephemeral \"random_password\" \"p\" {\n  count  = terraform_data.u.output == \"\" ? 1 : 0\n  length = 8\n}\n",
     );
     let g = plan_graph(&ws).unwrap();
-    let p = &g.pending[0];
-    assert_eq!(p.waits_for, ["terraform_data.u"]);
-    assert!(
-        p.error
-            .contains("ephemeral resources are not supported yet"),
-        "{}",
-        p.error
-    );
+    assert_eq!(g.pending[0].waits_for, ["terraform_data.u"]);
 }
 
 /// A plan's graph: with the plan phase, so `timestamp()` is unknown.
@@ -510,9 +498,9 @@ fn enabled_creates_and_deletes(env: &[(&'static str, String)]) {
     assert!(!listed.contains("terraform_data"), "{listed}");
 }
 
-/// An ephemeral resource (no longer refused at load) with an instance is refused by `plan`
-/// and `apply` before anything changes; without one, the configuration plans and applies.
-fn ephemeral_resource_refused_before_any_change(env: &[(&'static str, String)]) {
+/// An ephemeral resource with an instance plans and applies (opened, never stored), and so
+/// does one without.
+fn ephemeral_resource_opened_by_plan_and_apply(env: &[(&'static str, String)]) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let with = |count: u8| {
@@ -522,33 +510,28 @@ fn ephemeral_resource_refused_before_any_change(env: &[(&'static str, String)]) 
     };
     std::fs::write(d.join("main.tf"), with(1)).unwrap();
     ok(d, env, &["init"]);
-    for args in [&["plan"][..], &["apply", "--auto-approve"]] {
-        let o = oxid(d, env, args);
-        let t = text(&o);
-        assert!(!o.status.success(), "{args:?}:\n{t}");
-        assert!(
-            t.contains("ephemeral.random_password.p (./main.tf:1): ephemeral resources are not supported yet: it expands to 1 instance(s)"),
-            "{args:?}:\n{t}"
-        );
-        assert!(!t.contains("Apply complete"), "{args:?}:\n{t}");
-    }
-    let listed = ok(d, env, &["state", "list"]);
+    // Opened by plan and by apply (no longer refused, 0.11.1), never stored.
+    let t = ok(d, env, &["plan"]);
     assert!(
-        !listed.contains("terraform_data"),
-        "nothing changed:\n{listed}"
-    );
-    std::fs::write(d.join("main.tf"), with(0)).unwrap();
-    let t = ok(d, env, &["apply", "--auto-approve"]);
-    assert!(
-        t.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
+        t.contains("ephemeral.random_password.p[0]: Open complete"),
         "{t}"
     );
+    let t = ok(d, env, &["apply", "--auto-approve"]);
+    assert!(
+        t.contains("ephemeral.random_password.p[0]: Close complete"),
+        "{t}"
+    );
+    let listed = ok(d, env, &["state", "list"]);
+    assert!(!listed.contains("ephemeral"), "{listed}");
+    std::fs::write(d.join("main.tf"), with(0)).unwrap();
+    let t = ok(d, env, &["apply", "--auto-approve"]);
+    assert!(t.contains("Apply complete"), "{t}");
 }
 
 #[test]
 fn removed_load_refusals_on_sqlite() {
     enabled_creates_and_deletes(&[]);
-    ephemeral_resource_refused_before_any_change(&[]);
+    ephemeral_resource_opened_by_plan_and_apply(&[]);
 }
 
 #[test]
@@ -581,7 +564,7 @@ async fn removed_load_refusals_on_postgres() {
             ]
         };
         enabled_creates_and_deletes(&env(&s[0]));
-        ephemeral_resource_refused_before_any_change(&env(&s[1]));
+        ephemeral_resource_opened_by_plan_and_apply(&env(&s[1]));
     })
     .await;
     let pool = sqlx::PgPool::connect(&url).await.unwrap();

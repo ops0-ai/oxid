@@ -1999,7 +1999,7 @@ fn configured_providers(
             }
         }
         let scoped = ws.checks.iter().filter_map(|c| c.data.as_ref());
-        for r in ws.resources.iter().chain(&ws.data_sources).chain(scoped) {
+        for r in (ws.resources.iter().chain(&ws.data_sources).chain(scoped)).chain(&ws.ephemerals) {
             let name = dag::resource_graph::provider_local_name(r);
             if !providers.contains_key(name) {
                 providers.insert(

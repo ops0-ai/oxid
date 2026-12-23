@@ -205,8 +205,8 @@ fn runs(db: &Db, dir: &Path, operation: &str) -> Vec<Value> {
     )
 }
 
-/// An ephemeral resource with an instance is refused lazily by `plan` and `apply` (code
-/// `unsupported`): each records a `refused` run with the code and the message.
+/// An ephemeral resource with an instance (refused lazily as `unsupported` until 0.11.1) is
+/// opened by `plan` and `apply`: a plan records no run, the apply a succeeded one.
 fn lazy_refusal_is_a_refused_run(db: &Db) {
     let dir = project(
         "ephemeral \"random_password\" \"p\" {\n  count  = 1\n  length = 8\n}\nresource \"terraform_data\" \"a\" {}\n",
@@ -217,17 +217,18 @@ fn lazy_refusal_is_a_refused_run(db: &Db) {
         (&["plan"][..], "plan"),
         (&["apply", "-auto-approve"], "apply"),
     ] {
-        let out = fails(oxid(db, d, args));
+        let out = ok(oxid(db, d, args));
         assert!(
-            out.contains("ephemeral resources are not supported yet"),
+            out.contains("ephemeral.random_password.p[0]: Open complete"),
             "{out}"
         );
         let r = runs(db, d, operation);
-        assert_eq!(r.len(), 1, "{operation}: {r:?}");
-        assert_eq!(r[0]["status"], "refused", "{operation}: {r:?}");
-        assert_eq!(r[0]["error_code"], "unsupported", "{operation}: {r:?}");
-        let message = r[0]["error_message"].as_str().unwrap_or_default();
-        assert!(message.contains("not supported yet"), "{operation}: {r:?}");
+        assert_eq!(
+            r.len(),
+            usize::from(operation == "apply"),
+            "{operation}: {r:?}"
+        );
+        assert!(r.iter().all(|r| r["status"] == "succeeded"), "{r:?}");
     }
 }
 both!(
@@ -338,8 +339,8 @@ both!(
     recover_compares_the_status_postgres
 );
 
-/// The error diagnostics of the `-json` UI stream carry their code: `unsupported` for a lazy
-/// refusal of `plan -json`, `apply_failed` for an instance of `apply -json` that failed.
+/// The error diagnostics of the `-json` UI stream carry their code: `unsupported` for what
+/// `plan -json` cannot read (a `terraform_remote_state` backend oxid does not read), `apply_failed` for an instance of `apply -json` that failed.
 #[test]
 fn ui_stream_error_diagnostics_carry_their_code() {
     let db = Db::Sqlite;
@@ -352,7 +353,7 @@ fn ui_stream_error_diagnostics_carry_their_code() {
             .collect()
     };
     let dir = project(
-        "ephemeral \"random_password\" \"p\" {\n  count  = 1\n  length = 8\n}\nresource \"terraform_data\" \"a\" {}\n",
+        "data \"terraform_remote_state\" \"r\" {\n  backend = \"consul\"\n  config  = {}\n}\nresource \"terraform_data\" \"a\" {}\n",
     );
     let d = dir.path();
     ok(oxid(&db, d, &["init"]));

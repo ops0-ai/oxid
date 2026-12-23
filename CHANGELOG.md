@@ -61,6 +61,15 @@
   (finished by `rekey` again) instead of advising `enable`.
 - Docs: a plan shows the old value of an unmarked copy of a secret, as OpenTofu does
   ([security](docs/security.md)).
+- **Ephemeral resources** (`ephemeral "type" "name" {}`), as in OpenTofu 1.11: `count`,
+  `for_each`, `enabled`, `depends_on` and conditions; opened during plan and again during apply
+  (ValidateEphemeralResourceConfig, OpenEphemeralResource), renewed at the provider's
+  `renew_at`, closed when the run ends, also after an error or an interrupt, with OpenTofu's
+  "Opening...", "Open complete", "Closing..." and "Close complete" lines. Their results are
+  ephemeral: never in state, plan files or logs, and refused with OpenTofu's error where it
+  refuses them. A root provider configuration may read one (opened before that provider is
+  configured, closed when the providers stop). They were refused when a plan expanded one to
+  instances.
 
 ## v0.11.0 (2026-12-23)
 
