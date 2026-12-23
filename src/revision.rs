@@ -15,6 +15,19 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Commits of C's history the tree search reads at most (design 0008, 21.5 step 5).
 const HISTORY_LIMIT: usize = 2000;
 
+/// [`HISTORY_LIMIT`]; debug builds take `OXID_TEST_HISTORY_LIMIT` instead (the tests' way to
+/// reach it with few commits).
+fn history_limit() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("OXID_TEST_HISTORY_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    HISTORY_LIMIT
+}
+
 /// This run's revision, and the repository that answers containment questions.
 #[derive(Debug, Clone, Default)]
 pub struct Current {
@@ -294,9 +307,17 @@ pub async fn detect(
     let partial = git_ok(&top, &["config", "--get", "extensions.partialClone"])
         .await
         .is_some_and(|s| !s.trim().is_empty())
-        || git_ok(&top, &["config", "--get-regexp", r"^remote\..*\.promisor$"])
-            .await
-            .is_some_and(|s| s.lines().any(|l| l.trim_end().ends_with(" true")));
+        || git_ok(
+            &top,
+            &[
+                "config",
+                "--type=bool",
+                "--get-regexp",
+                r"^remote\..*\.promisor$",
+            ],
+        )
+        .await
+        .is_some_and(|s| s.lines().any(|l| l.trim_end().ends_with(" true")));
     let parents = git_ok(&top, &["rev-parse", "HEAD^@"]).await.map(|out| {
         (out.lines().map(str::trim))
             .filter(|l| is_object_id(l))
@@ -631,7 +652,7 @@ async fn contains(
     // Committer times come from the committers' clocks (21.9).
     let reverted = match (exists, w_tree) {
         (true, Some(w_tree)) => {
-            let limit = format!("--max-count={HISTORY_LIMIT}");
+            let limit = format!("--max-count={}", history_limit());
             let parents = format!("{w}^@");
             match git_ok(
                 top,
@@ -653,11 +674,17 @@ async fn contains(
         _ => false,
     };
     let mut too_long = false;
-    // An older commit with exactly W's tree that is not one of W's recorded parents: W's files
-    // are an old state that came back, which the configuration files cannot prove otherwise.
+    // The recorded parents that can stand for W's branch (see [`trusted_parents`]); only
+    // without W.
+    let trusted = match exists {
+        true => Vec::new(),
+        false => trusted_parents(top, parents).await,
+    };
+    // An older commit with exactly W's tree that is not a trusted parent: W's files are an
+    // old state that came back, which the configuration files cannot prove otherwise.
     let mut old_tree = false;
     if let Some(w_tree) = w_tree.filter(|_| !reverted) {
-        let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
+        let limit = format!("--max-count={}", history_limit() + 1);
         let mut args = vec![
             "log",
             "--no-show-signature",
@@ -677,7 +704,13 @@ async fn contains(
                         Some((id, tree, parts.next().and_then(|t| t.trim().parse().ok())))
                     })
                     .collect();
-                let cut = commits.len() > HISTORY_LIMIT;
+                // Cut only when the commits read stop short of W's run: one reaching back
+                // past it is decided with what it holds.
+                let reached = match (commits.last().and_then(|(_, _, t)| *t), written) {
+                    (Some(t), Some(w_at)) => t <= w_at,
+                    _ => false,
+                };
+                let cut = commits.len() > history_limit() && !reached;
                 let matches: Vec<(&str, Option<i64>)> = (commits.iter())
                     .filter(|(_, tree, _)| *tree == w_tree)
                     .map(|(id, _, time)| (*id, *time))
@@ -696,13 +729,15 @@ async fn contains(
                     // Without W: one match made after its run (a tree the history had twice
                     // since is an old tree that came back), and before it only W's own recorded
                     // parents (Atlantis's local merge of the branch head).
-                    (false, _) => newer.len() == 1 && older.iter().all(|o| recorded(parents, o)),
+                    (false, _) => {
+                        newer.len() == 1 && older.iter().all(|o| trusted.iter().any(|t| t == o))
+                    }
                 };
                 if found {
                     return Verdict::Contained;
                 }
                 too_long = cut;
-                old_tree = older.iter().any(|o| !recorded(parents, o));
+                old_tree = older.iter().any(|o| !trusted.iter().any(|t| t == o));
             }
             None => return Verdict::Unknown("git_failed"),
         }
@@ -717,11 +752,11 @@ async fn contains(
     if let (true, false, false, Some(hash), Some(written)) =
         (whole, reverted, old_tree, w_hash, written)
     {
-        match config_hash_match(repo, c, (w, exists), hash, written, parents).await {
+        match config_hash_match(repo, c, (w, exists), hash, written, &trusted).await {
             HashMatch::Yes => return Verdict::Contained,
-            // Without W, a full window may hide an older match: unknown, not "not contained".
-            HashMatch::Cut if !exists => too_long = true,
-            HashMatch::Cut | HashMatch::No => {}
+            // A window that stops short of W's run may hide an older match: unknown.
+            HashMatch::Cut => too_long = true,
+            HashMatch::No => {}
         }
     }
     if repo.shallow {
@@ -736,9 +771,28 @@ async fn contains(
     }
 }
 
-/// Whether `o` is one of W's parents as W's run recorded them (none recorded: no).
-fn recorded(parents: Option<&[String]>, o: &str) -> bool {
-    parents.is_some_and(|p| p.iter().any(|x| x == o))
+/// The parents W's run recorded that can stand for the branch W merged: only for a merge (2 or
+/// more parents), and only one that is not an ancestor of another recorded parent. In
+/// Atlantis's local merge (main tip, pull request head) the head is never an ancestor of the
+/// main tip; a merge that keeps an older side (`merge -s ours` of a newer main) has that side as
+/// an ancestor of the other parent, an old state (team-trust T0).
+async fn trusted_parents(top: &Path, parents: Option<&[String]>) -> Vec<String> {
+    let Some(parents) = parents.filter(|p| p.len() >= 2) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    'p: for p in parents {
+        if !is_object_id(p) {
+            continue;
+        }
+        for q in parents.iter().filter(|q| *q != p) {
+            if is_ancestor(top, p, q).await != Some(false) {
+                continue 'p;
+            }
+        }
+        out.push(p.clone());
+    }
+    out
 }
 
 /// `matches` (commit, committer time) split into those made after W's run started at
@@ -777,26 +831,28 @@ enum HashMatch {
 }
 
 /// Whether a commit of C's history made after `written` has exactly the configuration files
-/// whose hash is `hash`, among the newest [`HISTORY_LIMIT`] commits that touch them (merges too, so a forge's
-/// merge of W's branch is one). A match made at or before `written` means W returned the files
-/// to an older state, unless W is absent and it is one of W's recorded `parents` (Atlantis's
-/// local merge of the branch head); with W here, any. A full window may hide such a match: no
-/// match is taken from it ([`HashMatch::Cut`]). `w_here`: W's commit is in this repository.
+/// whose hash is `hash`, among the newest [`HISTORY_LIMIT`] commits that touch them (merges
+/// too, so a forge's merge of W's branch is one). A match made at or before `written` means W
+/// returned the files to an older state, unless W is absent and it is one of the `trusted`
+/// parents W's run recorded, or an ancestor of one with the same files on every commit between
+/// (a pull request whose last commits touched no configuration); with W here, any. A window
+/// that stops short of W's run may hide such a match ([`HashMatch::Cut`]). `w_here`: W's commit
+/// is in this repository.
 async fn config_hash_match(
     repo: &Repo,
     c: &str,
     (w, w_here): (&str, bool),
     hash: &str,
     written: i64,
-    parents: Option<&[String]>,
+    trusted: &[String],
 ) -> HashMatch {
-    const WINDOW: usize = HISTORY_LIMIT;
+    let window = history_limit();
     let mut args = vec![
         "log".to_string(),
         "--no-show-signature".into(),
         "--full-history".into(),
         "--format=%H %ct".into(),
-        format!("--max-count={WINDOW}"),
+        format!("--max-count={window}"),
         c.to_string(),
         "--".into(),
     ];
@@ -829,19 +885,53 @@ async fn config_hash_match(
         .map(|(c, t)| (*c, Some(*t)))
         .collect();
     let (newer, older) = by_time(&repo.top, &matches, Some(written), (w, w_here)).await;
-    let old_state = match w_here {
-        true => !older.is_empty(),
-        false => older.iter().any(|o| !recorded(parents, o)),
-    };
+    let mut old_state = w_here && !older.is_empty();
+    if !w_here {
+        for o in &older {
+            let mut ok = trusted.iter().any(|t| t == o);
+            for t in trusted {
+                if ok {
+                    break;
+                }
+                ok = same_files_since(repo, o, t, hash).await;
+            }
+            if !ok {
+                old_state = true;
+                break;
+            }
+        }
+    }
+    // A full window that reached back past W's run is decided with what it holds.
+    let reached = commits.last().is_some_and(|(_, t)| *t <= written);
     if old_state {
         HashMatch::No
-    } else if log.lines().count() >= WINDOW {
+    } else if log.lines().count() >= window && !reached {
         HashMatch::Cut
     } else if newer.is_empty() {
         HashMatch::No
     } else {
         HashMatch::Yes
     }
+}
+
+/// Whether `o` is an ancestor of `p` with the configuration files `hash` on every commit of
+/// `o..p` (the configuration did not change between them).
+async fn same_files_since(repo: &Repo, o: &str, p: &str, hash: &str) -> bool {
+    if is_ancestor(&repo.top, o, p).await != Some(true) {
+        return false;
+    }
+    let limit = format!("--max-count={}", history_limit() + 1);
+    let range = format!("{o}..{p}");
+    let Some(list) = git_ok(&repo.top, &["rev-list", &limit, &range]).await else {
+        return false;
+    };
+    let ids: Vec<&str> = list.lines().filter(|l| is_object_id(l)).collect();
+    if ids.len() > history_limit() {
+        return false;
+    }
+    let hashes = config_hashes(repo, &ids).await;
+    ids.iter()
+        .all(|c| hashes.get(*c).and_then(Option::as_deref) == Some(hash))
 }
 
 /// Whether `a` is an ancestor of (or is) `b`; `None` when git cannot say.

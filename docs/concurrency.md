@@ -56,16 +56,21 @@ or an Atlantis merge checkout of the writer's branch is recognized when the main
 moved in between, or had moved only outside the configuration's files. Each run records its
 commit's parents (`config_parents` in the run's `provenance_json`). When the writer's commit is
 not in this clone (Atlantis's local merge commit, never pushed), a commit made before the run
-with the writer's tree or files is accepted only if it is one of those recorded parents (the
-pull request's head that the local merge took); any other one is an old state that came back,
-and the change is refused. Runs recorded by 0.11.0 have no parents, so no such older commit
-counts for them. Its exact tree must also appear only once after the run: an empty commit
-right after the forge's merge makes the change refused once. With the writer's commit here, only matches made after its run count, and none
-may be older. In a shallow or partial clone without the writer's commit, a matching tree counts
-for nothing (the older commits it may repeat are not there), and when the commits to search
-are more than 2000, none counts either (`history_too_long`: an update is warned, a delete
-refused). A writer that
-put the configuration back to an older state (a branch that only deletes a block, or sets an
+with the writer's tree or files counts only if it is a parent the local merge took that is not
+an ancestor of its other parent (the pull request's head), or an ancestor of that head with the
+same configuration files on every commit between (a pull request whose last commits touched no
+configuration). Any other one is an old state that came back, and the change is refused. Runs
+recorded by 0.11.0 have no parents, so no such older commit counts for them. The writer's exact
+tree must also appear only once after the run: an empty commit right after the forge's merge
+makes the change refused once. With the writer's commit here, only matches made after its run
+count, and none may be older.
+
+In a shallow or partial clone without the writer's commit, a matching tree counts for nothing
+(the older commits it may repeat are not there). Each search reads at most 2000 commits: when
+those stop short of the writer's run (more than 2000 commits since, counting every commit when
+the configuration is the repository's root), the answer is `history_too_long` (an update is
+warned, a delete refused); when they reach back past the run, they decide. A writer that put
+the configuration back to an older state (a branch that only deletes a block, or sets an
 attribute back) is never matched this way.
 
 When the main line moved in the configuration's own files before a squash merge or rebase, the

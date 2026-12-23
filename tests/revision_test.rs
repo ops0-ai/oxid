@@ -914,6 +914,103 @@ fn test_carried_override_names_its_writer() {
     allow_stale_writers(Vec::new());
 }
 
+/// Re-review 4, s2: the writer is a `merge -s ours` that keeps an older commit A's tree over a
+/// newer main B (deleting what B added); its recorded parents are [A, B]. A, an ancestor of
+/// the other parent, is an old state, not a branch the writer merged: a later empty commit with
+/// A's tree on a side branch, merged into main, does not make the writer contained.
+#[tokio::test]
+async fn test_a_parent_that_is_an_old_state_is_not_trusted() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    let a = git(p, &["rev-parse", "HEAD"]);
+    std::fs::write(p.join("b.tf"), "resource \"terraform_data\" \"b\" {}\n").unwrap();
+    commit_at(p, t + 5, "b");
+    git(p, &["checkout", "-q", "--detach", &a]);
+    git_at(
+        p,
+        t + 10,
+        &["merge", "-q", "-s", "ours", "--no-edit", "main"],
+    );
+    let detected = detect(p, &[], &[], false).await;
+    let (wr, parents) = (detected.revision, detected.parents.unwrap());
+    assert_eq!(parents.len(), 2);
+    let written = t + 20;
+    git(p, &["checkout", "-q", "-b", "side", &a]);
+    git_at(p, t + 30, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    git(p, &["checkout", "-q", "main"]);
+    std::fs::write(p.join("c.tf"), "resource \"terraform_data\" \"c\" {}\n").unwrap();
+    commit_at(p, t + 35, "c");
+    git_at(p, t + 40, &["merge", "-q", "--no-ff", "-m", "side", "side"]);
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+    assert_eq!(
+        c.contains_recorded(absent, tree, Some(written), hash, Some(&parents))
+            .await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// Re-review 4, s1: an Atlantis pull request of two commits, the last touching no configuration
+/// (P1 adds b, P2 docs only); the main line moves outside the configuration before the forge's
+/// merge. P1 has the writer's files too, before the run, but only P2 (unchanged files) lies
+/// between it and the recorded parent P2: contained. With the configuration changed and put
+/// back between P1 and P2, P1 is an old state: refused.
+#[tokio::test]
+async fn test_a_pull_request_whose_last_commit_touches_no_configuration() {
+    for changed_between in [false, true] {
+        let d = repo();
+        let p = d.path();
+        let t = t0();
+        git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+        let main_tf = std::fs::read_to_string(p.join("main.tf")).unwrap();
+        git(p, &["checkout", "-q", "-b", "pr"]);
+        std::fs::write(p.join("b.tf"), "resource \"terraform_data\" \"b\" {}\n").unwrap();
+        commit_at(p, t + 10, "p1");
+        if changed_between {
+            std::fs::write(p.join("main.tf"), "# changed\n").unwrap();
+            commit_at(p, t + 11, "p1b");
+            std::fs::write(p.join("main.tf"), &main_tf).unwrap();
+        }
+        std::fs::create_dir(p.join("docs")).unwrap();
+        std::fs::write(p.join("docs/pr"), "docs\n").unwrap();
+        commit_at(p, t + 12, "p2");
+        // Atlantis's local merge (main has not moved), never pushed.
+        git(p, &["checkout", "-q", "--detach", "main"]);
+        git_at(
+            p,
+            t + 15,
+            &["merge", "-q", "--no-ff", "-m", "atlantis", "pr"],
+        );
+        let detected = detect(p, &[], &[], false).await;
+        let (wr, parents) = (detected.revision, detected.parents.unwrap());
+        git(p, &["checkout", "-q", "main"]);
+        let written = t + 20;
+        std::fs::write(p.join("README"), "moved\n").unwrap();
+        commit_at(p, t + 22, "readme");
+        git_at(p, t + 24, &["merge", "-q", "--no-ff", "-m", "forge", "pr"]);
+        std::fs::write(p.join("later.tf"), "resource \"terraform_data\" \"l\" {}\n").unwrap();
+        commit_at(p, t + 30, "later");
+        let current = detect(p, &[], &[], false).await;
+        let mut c = Checker::new(&current);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+        let want = match changed_between {
+            false => Verdict::Contained,
+            true => Verdict::Stale("not_contained"),
+        };
+        assert_eq!(
+            c.contains_recorded(absent, tree, Some(written), hash, Some(&parents))
+                .await,
+            want,
+            "changed between: {changed_between}"
+        );
+    }
+}
+
 /// A partial clone is known by its promisor remote too (git 2.50 does not always set
 /// `extensions.partialClone`), and a run records its commit's parents.
 #[tokio::test]
