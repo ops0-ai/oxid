@@ -1448,6 +1448,7 @@ impl StateBackend for SqliteBackend {
                     .with_context(|| format!("Failed to read {table} for the query"))?;
             }
         }
+        register_redact(&isolated)?;
         for (table, redact) in QUERY_REDACTIONS {
             if has_table(&isolated, table)? {
                 isolated
@@ -2171,82 +2172,67 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
     })
 }
 
-/// SQL for the JSON object `$attrs` with every top-level attribute a mark in `$marks` (a
-/// `sensitive_attrs` array) points into, and every other one (but `id`) with a string that
-/// shows a string of those (a provider's copy, `terraform_data.output`: equal, or containing
-/// one of 4+ characters, as `engine::Secrets`), replaced by `"(sensitive value)"`. Fails
-/// closed: NULL when either is not valid JSON of the expected shape, or a mark is not a string.
-// The words of a dynamic value's type (`["string", "..."]`) are no secret.
-macro_rules! redact_sql {
-    ($attrs:expr, $marks:expr) => {
-        concat!(
-            "CASE WHEN json_valid(",
-            $attrs,
-            ") IS NOT 1 OR json_valid(",
-            $marks,
-            ") IS NOT 1 THEN NULL ",
-            "WHEN json_type(",
-            $attrs,
-            ") <> 'object' OR json_type(",
-            $marks,
-            ") <> 'array' THEN NULL ",
-            "WHEN EXISTS (SELECT 1 FROM json_each(",
-            $marks,
-            ") WHERE type <> 'text') THEN NULL ",
-            "ELSE json_patch(",
-            $attrs,
-            ", (SELECT json_group_object(k, '(sensitive value)') FROM ",
-            "(SELECT substr(value, 1, instr(value || '[', '[') - 1) AS k FROM json_each(",
-            $marks,
-            ") UNION SELECT t.key FROM json_each(",
-            $attrs,
-            ") t, json_tree(",
-            $attrs,
-            ", '$.\"' || t.key || '\"') l WHERE t.key <> 'id' AND l.type = 'text' ",
-            "AND EXISTS (SELECT 1 FROM (SELECT substr(value, 1, instr(value || '[', '[') - 1) ",
-            "AS mk FROM json_each(",
-            $marks,
-            ")) m, json_tree(",
-            $attrs,
-            ", '$.\"' || m.mk || '\"') s WHERE m.mk <> 'id' AND s.type = 'text' ",
-            "AND s.atom <> '' AND s.atom NOT IN ('bool', 'number', 'string', 'dynamic', 'list', ",
-            "'map', 'set', 'object', 'tuple') AND (l.atom = s.atom OR (length(s.atom) >= 4 ",
-            "AND instr(l.atom, s.atom) > 0)))) ",
-            "WHERE k IN (SELECT key FROM json_each(",
-            $attrs,
-            ")))) END"
-        )
-    };
+/// `oxid_redact(attrs, marks, source, source_marks)` on the query's copies:
+/// [`crate::executor::engine::query_redacted`], so query and history mask the same values.
+/// Fails closed: NULL when `attrs` is not a JSON object, or a marks argument is not an array
+/// of strings (a NULL `source` has no secrets).
+fn register_redact(db: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    db.create_scalar_function("oxid_redact", 4, flags, |ctx| {
+        let arg = |i| ctx.get::<Option<String>>(i);
+        let (attrs, marks, source, source_marks) = (arg(0)?, arg(1)?, arg(2)?, arg(3)?);
+        let json = |t: Option<String>| t.and_then(|t| serde_json::from_str(&t).ok());
+        let list = |t: Option<String>| -> Option<Vec<String>> {
+            json(t).and_then(|v| serde_json::from_value(v).ok())
+        };
+        let redacted = (|| {
+            let marks = list(marks)?;
+            let attrs: serde_json::Value = json(attrs)?;
+            let (source, source_marks) = match source {
+                None => (serde_json::Value::Null, Vec::new()),
+                s => (json(s)?, list(source_marks)?),
+            };
+            crate::executor::engine::query_redacted(&attrs, &marks, &source, &source_marks)
+                .ok()
+                .flatten()
+        })();
+        Ok(redacted.map(|v| v.to_string()))
+    })
 }
 
 /// What `oxid query` sees of the tables that hold secrets, run on its copies (see
-/// `query_with_columns`). Sensitive attributes (by `sensitive_attrs`, whole top-level
-/// attribute) and sensitive outputs read `(sensitive value)`; provider private data and the
-/// journal's planned objects read NULL. As `postgres::query_view_column`.
+/// `query_with_columns`), with [`register_redact`]: sensitive attributes (by
+/// `sensitive_attrs`, whole top-level attribute), the attributes showing their values, and
+/// sensitive outputs read `(sensitive value)`; provider private data and the journal's planned
+/// objects read NULL. As `postgres::query_view_column`. History first: it reads the
+/// resources' values.
 const QUERY_REDACTIONS: &[(&str, &str)] = &[
     (
         // History is stored masked (0.5.0 on): rows marked so when written are shown as
-        // stored. Older rows are masked by the resource's marks, or, once it is gone, show
-        // nothing but `id`.
+        // stored, but for copies of the resource's sensitive values (rows written before
+        // 0.11.1 kept them). Older rows are masked by the resource's marks, or, once it is
+        // gone, show nothing but `id`.
         "resource_history",
-        concat!(
-            "UPDATE resource_history SET attributes_json = ",
-            redact_sql!(
-                "attributes_json",
-                "COALESCE((SELECT r.sensitive_attrs FROM resources r WHERE r.workspace_id = \
-                 resource_history.workspace_id AND r.address = resource_history.address), \
-                 CASE WHEN json_valid(attributes_json) THEN (SELECT json_group_array(key) \
-                 FROM json_each(attributes_json) WHERE key <> 'id') END)"
-            ),
-            " WHERE stored_masked IS NOT 1",
-        ),
+        "CREATE INDEX oxid_redact_lookup ON resources (workspace_id, address);
+         UPDATE resource_history SET attributes_json = CASE WHEN stored_masked IS 1 THEN
+             COALESCE((SELECT oxid_redact(resource_history.attributes_json, '[]',
+                 r.attributes_json, r.sensitive_attrs) FROM resources r
+                 WHERE r.workspace_id = resource_history.workspace_id
+                   AND r.address = resource_history.address), attributes_json)
+           ELSE (SELECT oxid_redact(attributes_json, m, attributes_json, m) FROM (SELECT
+             COALESCE((SELECT r.sensitive_attrs FROM resources r
+                 WHERE r.workspace_id = resource_history.workspace_id
+                   AND r.address = resource_history.address),
+               CASE WHEN json_valid(attributes_json) THEN (SELECT json_group_array(key)
+                 FROM json_each(attributes_json) WHERE key <> 'id') END) AS m))
+           END;
+         DROP INDEX oxid_redact_lookup;",
     ),
     (
         "resources",
-        concat!(
-            "UPDATE resources SET private = NULL, attributes_json = ",
-            redact_sql!("attributes_json", "sensitive_attrs"),
-        ),
+        "UPDATE resources SET private = NULL, attributes_json = oxid_redact(attributes_json, \
+         sensitive_attrs, attributes_json, sensitive_attrs)",
     ),
     ("pending_ops", "UPDATE pending_ops SET planned_json = NULL"),
     (

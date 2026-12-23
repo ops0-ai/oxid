@@ -62,7 +62,8 @@ export OXID_QUERY_DATABASE_URL='postgres://oxid_query_<database>_<schema>:...@ho
 oxid's tables (any it had is revoked). Instead, the schema `<schema>_redacted` holds one view
 per table, under the same name, which `oxid query` reads (it sets `search_path` to that schema):
 sensitive attributes in `resources.attributes_json` and `resource_history.attributes_json`
-(each top-level attribute a `sensitive_attrs` mark points into) and sensitive outputs read
+(each top-level attribute a `sensitive_attrs` mark points into, and each one showing a value
+those marks point to, as [`oxid query`](commands.md) describes) and sensitive outputs read
 `"(sensitive value)"`, and `resources.private` and `pending_ops.planned_json` read NULL. The
 role gets `USAGE` on that schema and `SELECT` on its views, nothing else (oxid's user needs `CREATE` on the database to make that schema). With
 `OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
@@ -87,10 +88,11 @@ GRANT oxid_query_<database>_<schema> TO <oxid user>;
 ```
 
 Re-run it after upgrading oxid, so tables and columns added by new versions are readable. A
-role set up by an earlier version can still read the tables: `oxid query` refuses to run until
-`setup-query-role` is re-run, which revokes that. Set
-`OXID_QUERY_ROLE_PASSWORD` again when you do: a re-run without it turns the role back to
-`NOLOGIN`.
+role set up by an earlier version can still read the tables, and views made by an earlier
+version (before 0.11.1) miss values copied from sensitive ones: `oxid query` refuses to run
+until `setup-query-role` is re-run, which fixes both (views made by a newer oxid are refused
+too: upgrade oxid). A re-run without `OXID_QUERY_ROLE_PASSWORD` keeps the role's login and
+password; set it to give the role a login or a new password.
 
 ### Connections, poolers and migrations
 

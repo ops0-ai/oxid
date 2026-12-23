@@ -852,23 +852,28 @@ in state as `tainted`; the next plan replaces it.
 `oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) every
 top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
 when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, and so does every other
-attribute but `id` with a string that shows one of those values (equal to it, or containing it
-when it has 4 characters or more), such as `terraform_data.output` holding a sensitive `input`
-or a `title` built from a sensitive `prefix` (a copy in another resource, with no mark of its
-own, is shown). So does a sensitive output's
-`output_value`; `resources.private` and `pending_ops.planned_json` read NULL. History rows are
-masked when written and shown as stored (`stored_masked` = 1), so a replaced or deleted resource's
-non-secret attributes stay readable. Rows written by earlier versions (`stored_masked` NULL; before
+attribute but `id` that shows one of the values the marks point to: a string equal to one,
+containing one of 4 characters or more, or containing one as JSON escapes it, or a number or
+boolean equal to one. That covers a provider's copies, such as `terraform_data.output`
+holding a sensitive `input` or a `title` built from a sensitive `prefix`. So does a sensitive
+output's `output_value`; `resources.private` and `pending_ops.planned_json` read NULL. History
+rows are masked when written and shown as stored (`stored_masked` = 1), so a replaced or
+deleted resource's non-secret attributes stay readable; while the resource is in state, an
+attribute of such a row showing one of its sensitive values is masked too (rows written before
+0.11.1 held those copies). Rows written by earlier versions (`stored_masked` NULL; before
 0.5.0 they were not masked) are masked by the resource's marks, or, once it is gone, show only
 their `id`. A row is masked with the marks the resource had when it was written: if an
 attribute becomes sensitive later, rows written before still show it, and rows imported from
 Terraform state carry only the marks that state recorded. Error messages (`runs.error_message`,
 `run_resources.error_message`) are shown as stored: a provider error that quotes a value can
-show it. On SQLite
+show it. Not found: a copy in another resource (which has no mark of its own) or in a root
+output that is not `sensitive`, a copy changed on the way (`base64encode`, `upper`, a map
+key), a copy of a sensitive `id`, and copies shorter than 4 characters inside a longer string.
+On SQLite
 the query runs on an in-memory copy of the tables it names, redacted, never on the state
 file; on PostgreSQL naming the tables themselves (`<schema>.resources`) is refused, and so are
-query views an earlier oxid made (from 0.11.1, re-run `oxid state setup-query-role` after
-upgrading). The database itself still holds these values in plain text, as Terraform state does
+query views an earlier oxid made: after upgrading to 0.11.1, run `oxid state setup-query-role`
+once as oxid's database user (a query role that logs in keeps its login and password). The database itself still holds these values in plain text, as Terraform state does
 (on PostgreSQL sensitive outputs are encrypted): anyone who can open `.oxid/oxid.db` or log in
 as oxid's database user reads them. Columns sharing a name are kept, the later ones renamed
 `name_2`, `name_3`, ... in every format.

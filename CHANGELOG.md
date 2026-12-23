@@ -114,11 +114,20 @@
   call), as OpenTofu does; `state export` refuses a resource whose rows still name two
   provider configurations, a state OpenTofu cannot read.
 - **`oxid query` and history no longer show a sensitive value a provider copied into another
-  attribute of the same resource** (`terraform_data.output` holding a sensitive `input`, whole,
-  inside a list or map, or inside a longer string). Without an encryption key, 0.10 and 0.11.0
-  showed it in plain text in `resources.attributes_json` and `resource_history`. History rows
-  written by 0.11.0 and earlier keep what they stored. On PostgreSQL, `oxid query` refuses the
-  query views an earlier version made until `oxid state setup-query-role` is run again.
+  attribute of the same resource** (`terraform_data.output` holding a sensitive `input`: whole,
+  inside a list or map, inside a longer string or a JSON document, or a sensitive number or
+  boolean). Without an encryption key, 0.10 and 0.11.0 showed it in plain text in
+  `resources.attributes_json` and `resource_history`. Only what a mark points to counts: a
+  non-secret tag beside a sensitive one stays readable where another attribute repeats it.
+  History rows written before 0.11.1 still hold the copy; `oxid query` masks it while the
+  resource is in state. Upgrading on PostgreSQL: run `oxid state setup-query-role` once as
+  oxid's database user; until then `oxid query` refuses the views an earlier version made
+  (and views made by a newer oxid ask for an upgrade).
+- **`oxid state setup-query-role` without `OXID_QUERY_ROLE_PASSWORD` keeps the query role's
+  login and password**; 0.11.0 turned an existing role back to `NOLOGIN`, which broke
+  `OXID_QUERY_DATABASE_URL`.
+- **`oxid query` stays quick on resources with many strings and many sensitive values**: each
+  row's sensitive values are read once (on SQLite in oxid itself, as history masks them).
 - Tests: the OpenTelemetry tests that count what a collector receives re-run an attempt whose
   flush a stalled CI host cut off at its 2 s cap, instead of failing on it.
 
