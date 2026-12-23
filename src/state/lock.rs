@@ -200,18 +200,10 @@ fn host_id() -> &'static str {
                 String::new()
             }
         };
-        // The boot time to the minute: clock steps can move it, which only makes a dead
-        // holder wait for its lease (another id never takes a lock over early).
-        #[cfg(windows)]
-        let boot = {
-            // SAFETY: no arguments; milliseconds since boot.
-            let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
-            format!("{}", now.saturating_sub(up) / 60_000)
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        // Windows: no boot identifier as reliable as Linux's and macOS's (COMPUTERNAME is a
+        // truncated NetBIOS name, and two machines boot in the same second), so a dead
+        // holder's locks wait for their lease there.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let boot = String::new();
         if boot.is_empty() {
             // Unknown: matches no other process, so no lock is ever taken over early.
@@ -249,28 +241,7 @@ pub fn holder_is_dead_here(holder: &str) -> bool {
         let failed = unsafe { libc::kill(pid, 0) } != 0;
         failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        // SAFETY: opens the process `pid` to read its exit code, and closes the handle.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
-            if process.is_null() {
-                // No such process (access denied means it exists).
-                return std::io::Error::last_os_error().raw_os_error()
-                    == Some(ERROR_INVALID_PARAMETER as i32);
-            }
-            let mut code = 0u32;
-            // An exited process another handle keeps open.
-            let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE as u32;
-            CloseHandle(process);
-            exited
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     false
 }
 
@@ -444,8 +415,8 @@ pub async fn hold_locks<T>(
                 return out;
             }
             _ = &mut heartbeat, if !lock_ids.is_empty() && ttl_secs > 0 => {}
-            _ = interrupts.next() => {
-                if interrupted {
+            now = interrupts.next() => {
+                if interrupted || now {
                     return Err(Interrupted.into());
                 }
                 interrupted = true;
@@ -502,23 +473,27 @@ impl Interrupts {
         Ok(Self {})
     }
 
-    async fn next(&mut self) {
+    /// The next interrupt; `true` when it allows no graceful stop (the console window is
+    /// closing, and Windows ends the process about 5 seconds after), as a second Ctrl-C.
+    async fn next(&mut self) -> bool {
         #[cfg(unix)]
         tokio::select! {
-            _ = self.int.recv() => {}
-            _ = self.term.recv() => {}
+            _ = self.int.recv() => false,
+            _ = self.term.recv() => false,
         }
-        // Closing the console window, too: Windows ends the process a few seconds after.
         #[cfg(windows)]
         match &mut self.console {
             Some((c, b, x)) => tokio::select! {
-                _ = c.recv() => {}
-                _ = b.recv() => {}
-                _ = x.recv() => {}
+                _ = c.recv() => false,
+                _ = b.recv() => false,
+                _ = x.recv() => true,
             },
             None => std::future::pending().await,
         }
         #[cfg(not(any(unix, windows)))]
-        let _ = tokio::signal::ctrl_c().await;
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            false
+        }
     }
 }

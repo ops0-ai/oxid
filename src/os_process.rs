@@ -37,6 +37,14 @@ pub fn kill_with_oxid(pid: u32) {
     jobs::kill_on_close(pid);
 }
 
+/// Windows: the child `pid` of [`spawn_in_group`] has exited: close its Job Object, unless
+/// [`kill_with_oxid`] set it (what a `local-exec` command left running keeps running, as on
+/// unix; a provider's job is closed by [`kill_group`] or when oxid exits).
+#[cfg(windows)]
+pub fn release(pid: u32) {
+    jobs::release(pid);
+}
+
 /// `local-exec`'s interpreter when it names none: the program and its first argument
 /// (OpenTofu's defaults).
 pub fn default_shell() -> Vec<String> {
@@ -48,7 +56,8 @@ pub fn default_shell() -> Vec<String> {
 
 /// Point stdout (descriptor 1, or the Windows standard output handle, which child processes
 /// inherit too) at stderr, or at the null device when `to_null`. Returns the previous stdout,
-/// to write to or to give back to [`restore_stdout`].
+/// to write to or to give back to [`restore_stdout`]. A failed flush or open is returned as
+/// it is, a failed redirect as "cannot redirect stdout: ...".
 pub fn redirect_stdout(to_null: bool) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     std::io::stdout().flush()?;
@@ -66,7 +75,7 @@ pub fn redirect_stdout(to_null: bool) -> std::io::Result<std::fs::File> {
         // descriptor owned by the File returned.
         let saved = unsafe { libc::dup(1) };
         if saved < 0 || unsafe { libc::dup2(target, 1) } < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(redirect_failed());
         }
         Ok(unsafe { std::fs::File::from_raw_fd(saved) })
     }
@@ -81,18 +90,25 @@ pub fn redirect_stdout(to_null: bool) -> std::io::Result<std::fs::File> {
         unsafe {
             let saved = GetStdHandle(STD_OUTPUT_HANDLE);
             if saved.is_null() || saved == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::other("there is no standard output"));
+                return Err(std::io::Error::other(
+                    "cannot redirect stdout: there is no standard output",
+                ));
             }
             let target = match null {
                 Some(f) => f.into_raw_handle(),
                 None => GetStdHandle(STD_ERROR_HANDLE),
             };
             if SetStdHandle(STD_OUTPUT_HANDLE, target) == 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(redirect_failed());
             }
             Ok(std::fs::File::from_raw_handle(saved))
         }
     }
+}
+
+fn redirect_failed() -> std::io::Error {
+    let e = std::io::Error::last_os_error();
+    std::io::Error::new(e.kind(), format!("cannot redirect stdout: {e}"))
 }
 
 /// Make `saved`, from [`redirect_stdout`], stdout again.
@@ -125,16 +141,15 @@ mod jobs {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    // shortcut: a job's handle stays open until its child is killed, so a run leaks one
-    // handle per child that exits by itself; fine for the children of one run.
-    static JOBS: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+    /// Each child's pid, job handle, and whether the job is killed when oxid exits.
+    static JOBS: std::sync::Mutex<Vec<(u32, usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
-    fn jobs() -> std::sync::MutexGuard<'static, Vec<(u32, usize)>> {
+    fn jobs() -> std::sync::MutexGuard<'static, Vec<(u32, usize, bool)>> {
         JOBS.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Put `child` in a new Job Object. Without one (assignment refused), [`terminate`] kills
-    /// the child alone.
+    /// Put `child` in a new Job Object. Without one (warned), [`terminate`] kills the child
+    /// alone.
     // shortcut: what the child starts before it is assigned (microseconds after the start)
     // stays outside the job; starting it suspended needs its main thread's handle, which
     // std does not give.
@@ -145,19 +160,22 @@ mod jobs {
         // SAFETY: a new unnamed job, and the handle of a running child we own.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return;
-            }
-            if AssignProcessToJobObject(job, process as HANDLE) == 0 {
-                CloseHandle(job);
+            if job.is_null() || AssignProcessToJobObject(job, process as HANDLE) == 0 {
+                tracing::warn!(
+                    "No Job Object for process {pid} (what it starts may outlive it): {}",
+                    std::io::Error::last_os_error()
+                );
+                if !job.is_null() {
+                    CloseHandle(job);
+                }
                 return;
             }
             let mut jobs = jobs();
             // An earlier child that had this pid has exited.
-            if let Some(i) = jobs.iter().position(|(p, _)| *p == pid) {
+            if let Some(i) = jobs.iter().position(|(p, ..)| *p == pid) {
                 CloseHandle(jobs.swap_remove(i).1 as HANDLE);
             }
-            jobs.push((pid, job as usize));
+            jobs.push((pid, job as usize, false));
         }
     }
 
@@ -165,7 +183,7 @@ mod jobs {
         let job = {
             let mut jobs = jobs();
             jobs.iter()
-                .position(|(p, _)| *p == pid)
+                .position(|(p, ..)| *p == pid)
                 .map(|i| jobs.swap_remove(i).1)
         };
         let Some(job) = job else {
@@ -190,9 +208,12 @@ mod jobs {
     }
 
     pub fn kill_on_close(pid: u32) {
-        let Some(job) = jobs().iter().find(|(p, _)| *p == pid).map(|(_, j)| *j) else {
+        let mut jobs = jobs();
+        let Some(entry) = jobs.iter_mut().find(|(p, ..)| *p == pid) else {
             return;
         };
+        entry.2 = true;
+        let job = entry.1;
         // SAFETY: a zeroed limit structure (valid: no limits) with one flag set, on a job
         // handle created in `assign`.
         unsafe {
@@ -204,6 +225,14 @@ mod jobs {
                 (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
+        }
+    }
+
+    pub fn release(pid: u32) {
+        let mut jobs = jobs();
+        if let Some(i) = jobs.iter().position(|(p, _, kill)| *p == pid && !kill) {
+            // SAFETY: a job handle created in `assign`, removed from the list so closed once.
+            unsafe { CloseHandle(jobs.swap_remove(i).1 as HANDLE) };
         }
     }
 }

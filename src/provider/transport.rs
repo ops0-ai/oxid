@@ -141,6 +141,7 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
         .initial_stream_window_size((1 << 31) - 1)
         .initial_connection_window_size((1 << 31) - 1);
     let address = handshake.address.clone();
+    let over_tls = tls.is_some();
     let channel =
         match (handshake.network_type.as_str(), tls) {
             #[cfg(unix)]
@@ -169,7 +170,14 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
                 .await,
             (_, None) => endpoint.connect().await,
         }
-        .context("Failed to connect to provider gRPC")?;
+        .with_context(|| match over_tls {
+            // go-plugin speaks TLS 1.3 when built with Go 1.13 (2019) or later.
+            true => {
+                "Failed to connect to provider gRPC over mutual TLS (TLS 1.3); a provider built \
+                 with Go older than 1.13 does not offer it: upgrade the provider"
+            }
+            false => "Failed to connect to provider gRPC",
+        })?;
     Ok((protocol_version, channel))
 }
 
@@ -419,6 +427,8 @@ pub fn track_child(pid: u32) {
 /// Stop tracking a child of [`track_child`] (it has exited, or is about to be reaped).
 pub fn untrack_child(pid: u32) {
     lock_live_pids().retain(|p| *p != pid);
+    #[cfg(windows)]
+    crate::os_process::release(pid);
 }
 
 /// Kill every running provider process (before exiting on Ctrl-C).
