@@ -797,6 +797,42 @@ fn default_mode() -> String {
     "managed".to_string()
 }
 
+/// The journal action of a deposed object (see [`TfState::deposed_ops`]).
+pub const DEPOSED_ACTION: &str = "deposed";
+
+/// A deposed object, as its journal row (`pending_ops.planned_json`) holds it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct DeposedObject {
+    /// Terraform's deposed key.
+    pub key: String,
+    pub resource_type: String,
+    /// As the instance's row stores it (Terraform state's `provider` string).
+    pub provider_source: String,
+    pub attributes: serde_json::Value,
+    /// Base64, as Terraform writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<String>,
+    #[serde(default)]
+    pub schema_version: Option<i32>,
+}
+
+impl DeposedObject {
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serializes")
+    }
+
+    /// A journal row's deposed object, if it is one.
+    pub fn of(op: &PendingOp) -> Option<Self> {
+        (op.action == DEPOSED_ACTION)
+            .then(|| serde_json::from_str(op.planned_json.as_deref()?).ok())
+            .flatten()
+    }
+
+    pub fn private_bytes(&self) -> Vec<u8> {
+        decode_tfstate_private(self.private.as_deref()).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct TfInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1067,8 +1103,8 @@ pub fn set_safe_marks(
 impl TfState {
     /// Parse a Terraform state file, refusing what oxid would import wrongly: a format other
     /// than version 4 (Terraform 0.12+; older ones hold no `resources`, so nothing would be
-    /// imported), a module path it cannot read, and deposed objects (one would replace the
-    /// current object).
+    /// imported) and a module path it cannot read. Deposed objects are not rows: see
+    /// [`TfState::deposed_ops`].
     pub(crate) fn parse(state_json: &str) -> anyhow::Result<Self> {
         use anyhow::Context;
         let mut state: TfState =
@@ -1112,27 +1148,6 @@ impl TfState {
                      holding `\"` or `\\` are not supported). Nothing was imported."
                 );
             }
-        }
-        let deposed: Vec<String> = state
-            .resources
-            .iter()
-            .flat_map(|r| {
-                r.instances.iter().filter_map(move |i| {
-                    let id = i.deposed.as_deref()?;
-                    Some(format!(
-                        "{} (deposed {id})",
-                        r.address(i.index_key.as_ref())
-                    ))
-                })
-            })
-            .collect();
-        if !deposed.is_empty() {
-            anyhow::bail!(
-                "The state has deposed objects, the old objects of a create_before_destroy \
-                 replacement Terraform did not finish: {}. Finish it with `terraform apply` \
-                 first, then try again. Nothing was imported.",
-                deposed.join(", ")
-            );
         }
         let flat: Vec<String> = state
             .instances()
@@ -1253,18 +1268,96 @@ impl TfState {
     }
 
     /// Every instance with its address and resource.
+    /// The current objects (not the deposed ones), each with its address.
     pub(crate) fn instances(
         &self,
     ) -> impl Iterator<Item = (String, &TfStateResource, &TfInstance)> {
         self.resources.iter().flat_map(|r| {
-            r.instances.iter().enumerate().map(move |(idx, i)| {
-                let key = i
-                    .index_key
-                    .clone()
-                    .or_else(|| (r.instances.len() > 1).then(|| idx.into()));
+            let current = r.instances.iter().filter(|i| i.deposed.is_none());
+            let n = current.clone().count();
+            current.enumerate().map(move |(idx, i)| {
+                let key = i.index_key.clone().or_else(|| (n > 1).then(|| idx.into()));
                 (r.address(key.as_ref()), r, i)
             })
         })
+    }
+
+    /// `self` with the workspace's journaled deposed objects back as deposed instances, as
+    /// Terraform and OpenTofu keep them (exported state hands them over, still to destroy).
+    pub(crate) fn with_deposed(mut self, ops: &[PendingOp]) -> anyhow::Result<Self> {
+        use crate::config::address::Address;
+        for op in ops {
+            let Some(d) = DeposedObject::of(op) else {
+                continue;
+            };
+            let a = Address::parse(&op.address)?;
+            let module = (!a.module.is_empty()).then(|| a.module.clone());
+            let at = self.resources.iter().position(|r| {
+                r.module == module
+                    && r.mode == a.mode.as_str()
+                    && r.resource_type == a.type_
+                    && r.name == a.name
+            });
+            let at = match at {
+                Some(at) => at,
+                None => {
+                    self.resources.push(TfStateResource {
+                        module,
+                        mode: a.mode.as_str().to_string(),
+                        resource_type: a.type_.clone(),
+                        name: a.name.clone(),
+                        provider: d.provider_source.clone(),
+                        instances: Vec::new(),
+                    });
+                    self.resources.len() - 1
+                }
+            };
+            self.resources[at].instances.push(TfInstance {
+                index_key: a.key.map(instance_key),
+                status: None,
+                deposed: Some(d.key.clone()),
+                schema_version: d.schema_version.or(Some(0)),
+                attributes: d.attributes.clone(),
+                attributes_flat: None,
+                sensitive_attributes: serde_json::json!([]),
+                private: d.private.clone(),
+                skip_destroy: false,
+            });
+        }
+        Ok(self)
+    }
+
+    /// The deposed objects (old objects of a create_before_destroy replacement Terraform or
+    /// OpenTofu did not finish) as journal rows of action [`DEPOSED_ACTION`]: plan lists their
+    /// destroy and apply destroys them, as OpenTofu does.
+    pub(crate) fn deposed_ops(&self, workspace_id: &str, run_id: Option<&str>) -> Vec<PendingOp> {
+        self.resources
+            .iter()
+            .flat_map(|r| {
+                r.instances.iter().filter_map(move |i| {
+                    let key = i.deposed.as_deref()?;
+                    Some(PendingOp {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        workspace_id: workspace_id.to_string(),
+                        run_id: run_id.map(str::to_string),
+                        address: r.address(i.index_key.as_ref()),
+                        action: DEPOSED_ACTION.to_string(),
+                        planned_json: Some(
+                            DeposedObject {
+                                key: key.to_string(),
+                                resource_type: r.resource_type.clone(),
+                                provider_source: r.provider.clone(),
+                                attributes: i.attributes.clone(),
+                                private: i.private.clone(),
+                                schema_version: i.schema_version,
+                            }
+                            .to_json(),
+                        ),
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    })
+                })
+            })
+            .collect()
     }
 
     /// The Terraform state of a workspace's rows and root outputs, as Terraform writes it.

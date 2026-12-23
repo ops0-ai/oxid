@@ -120,6 +120,21 @@ The steps, in order: [Upgrading from oxid 0.10](docs/migrating.md#upgrading-from
 - `oxid sync -` reads state from standard input, and `sync` reads every backend above. A synced
   workspace is a mirror: writes are refused (`mirror_workspace`) until `oxid apply -take-over`,
   and `sync` is refused into a workspace oxid has written.
+- Deposed objects (the old objects of a create_before_destroy replacement Terraform or OpenTofu
+  did not finish) are imported instead of refusing the whole import: the plan lists each as
+  `# <address> (deposed object <key>) will be destroyed`, apply and a whole destroy destroy
+  them, and `state export` hands any left back as deposed instances.
+- `init` installs and locks the providers the imported state names for resources the
+  configuration no longer has, as `tofu init` does, so their destroy is planned instead of
+  being refused for want of `required_providers`.
+- `terraform_remote_state` decrypts encrypted state with the configuration's `encryption`
+  block (`remote_state_data_sources`: the data source's own `remote_state_data_source`, then
+  `default`), not only with `TF_ENCRYPTION`.
+- A `provider` block with `for_each` (OpenTofu 1.9's provider instances) is refused by name at
+  `init`, before anything is imported, instead of reaching the provider as an argument and
+  failing after the import.
+- A multi-line attribute that becomes unknown is shown `<<-EOT ... EOT -> (known after
+  apply)` in plans, no longer with oxid's internal unknown marker.
 
 ### Safe concurrency
 
@@ -169,6 +184,11 @@ The steps, in order: [Upgrading from oxid 0.10](docs/migrating.md#upgrading-from
 - An apply changing an address outside the login's scopes is refused `write_not_permitted`
   (new code) after planning and before any change is applied, recorded as a refused run; a
   module's writer leaves the root outputs as they are, with one warning.
+- Writers' other refusals are coded too: registering the workspace's providers needs a
+  whole-workspace scope; a writer applying to a new workspace with an encryption key
+  configured is refused before planning (making the key is an administrator's), with the
+  reason recorded; `setup-query-role` by a writer and a login left with no table privileges
+  say `write_not_permitted`, naming what to do.
 - Tested against raw SQL as each kind of login (writers in and out of scope, the query role, a
   login with no grants, administrators) on PostgreSQL 14, 16 and 17. What is not
   enforced (administrators, logins sharing a scope, self-reported content and attribution,

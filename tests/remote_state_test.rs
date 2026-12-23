@@ -31,7 +31,7 @@ async fn test_remote_state_reads_typed_outputs_over_defaults() {
         "config": {"path": path.to_str().unwrap()},
         "defaults": {"s": "default", "extra": 1},
     });
-    let (state, marks) = read("terraform_remote_state", &config).await.unwrap();
+    let (state, marks) = read("terraform_remote_state", &config, None).await.unwrap();
     let (ty, value) = outputs(&state);
     assert_eq!(
         ty,
@@ -64,7 +64,7 @@ async fn test_remote_state_reads_the_workspace_state() {
         "workspace": "w2",
         "config": {"workspace_dir": dir.path().join("states").to_str().unwrap()},
     });
-    let (state, marks) = read("terraform_remote_state", &config).await.unwrap();
+    let (state, marks) = read("terraform_remote_state", &config, None).await.unwrap();
     assert_eq!(outputs(&state).1, json!({"s": "from-w2"}));
     assert!(marks.is_empty());
 }
@@ -76,7 +76,9 @@ async fn test_remote_state_refuses_missing_state_and_bad_config() {
     let err = |config: Value| async move {
         format!(
             "{:#}",
-            read("terraform_remote_state", &config).await.unwrap_err()
+            read("terraform_remote_state", &config, None)
+                .await
+                .unwrap_err()
         )
     };
     let e = err(json!({"backend": "local", "config": {"path": missing.to_str().unwrap()}, "defaults": {"a": 1}})).await;

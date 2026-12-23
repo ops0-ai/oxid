@@ -797,3 +797,21 @@ fn test_json_ui_matches_tofu() {
         .collect();
     assert_same_messages("provisioners", &tofu, &ours);
 }
+
+/// A multi-line string becoming unknown is shown whole, then `(known after apply)`: never the
+/// unknown sentinel diffed line by line (it holds NUL characters).
+#[test]
+fn a_heredoc_becoming_unknown_shows_known_after_apply() {
+    let mut c = change("tls_self_signed_cert.ca", "Update", "hashicorp/tls");
+    c.resource_type = "tls_self_signed_cert".into();
+    c.prior_state = Some(json!({"id": "1", "cert_pem": "-----BEGIN-----\nAAAA\n-----END-----\n"}));
+    c.planned_state = Some(json!({"id": "1", "cert_pem": unknown()}));
+    let mut plan = summary(vec![c]);
+    plan.updates = 1;
+    let shown = text(&plan);
+    assert!(
+        !shown.contains('\0') && !shown.contains("oxid:unknown"),
+        "{shown}"
+    );
+    assert!(shown.contains("EOT -> (known after apply)"), "{shown}");
+}

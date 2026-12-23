@@ -203,7 +203,11 @@ run) after planning and before any change is applied; so are `state rm`, `taint`
 `state unlock` and the rest on such addresses. Planning reads every row of the workspace and
 plans a delete for each one the configuration lacks, so teams sharing a workspace apply
 `-target` of their module (or use separate workspaces). A writer without a whole-workspace scope
-leaves the root outputs as they are, with one warning.
+leaves the root outputs as they are, with one warning. A refusal is recorded as a refused run
+in the workspace, except in a workspace outside every scope of the login: a run row is a
+write too, and a login may not write anything there (the refusal is only printed, with its
+code). A writer applying to a new workspace with an encryption key configured is refused before
+planning: making a workspace's data key is an administrator's (`oxid state encryption enable`).
 
 **Upgrading a team on one shared login:** upgrade every runner to 0.11 (the first open applies
 migrations 11 to 13; nothing is enforced yet); run `setup-roles` as the login that owns the

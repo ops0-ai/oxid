@@ -1118,7 +1118,8 @@ LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 #variable_conflict error
 BEGIN
   PERFORM @S@.oxid__guard();
-  IF NOT @S@.oxid__unscoped() AND NOT @S@.oxid__any_scope(ws) THEN
+  -- The workspace's provider list is shared by every module in it: a whole-workspace scope.
+  IF NOT @S@.oxid__unscoped() AND NOT @S@.oxid__in_scope(ws, NULL::text) THEN
     PERFORM @S@.oxid__refuse_scope(ws, NULL::text);
   END IF;
   INSERT INTO @S@.providers AS t (id, workspace_id, source, version)

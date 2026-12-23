@@ -293,22 +293,6 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
             "cannot store: module.s[\"a\\\"b\"].random_id.x",
         ),
         (
-            format!(
-                r#"{{"version":4,"resources":[{root},
-                {{"module":"module.m","mode":"managed","type":"random_id","name":"x",
-                  "instances":[{{"attributes":{{"id":"1"}}}},
-                               {{"deposed":"00000002","attributes":{{"id":"2"}}}}]}}]}}"#
-            ),
-            "module.m.random_id.x (deposed 00000002)",
-        ),
-        (
-            r#"{"version":4,"resources":[{"mode":"managed","type":"random_id","name":"x",
-                "instances":[{"attributes":{"id":"111"}},
-                             {"deposed":"00000001","attributes":{"id":"222-deposed"}}]}]}"#
-                .to_string(),
-            "random_id.x (deposed 00000001)",
-        ),
-        (
             r#"{"version":3,"modules":[{"path":["root"],"resources":{"random_id.x":{}}}]}"#
                 .to_string(),
             "format version 3",
@@ -4210,6 +4194,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         requires_replace: vec![],
         planned_private: vec![],
         prior_private: b"pp".to_vec(),
+        deposed: None,
         upgraded_schema_version: Some(2),
         index: None,
         sensitive_attrs: vec![],
@@ -4252,6 +4237,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         refresh_only: false,
         checks: Vec::new(),
         deprecations: Vec::new(),
+        deposed: Vec::new(),
     };
     let planned: std::collections::HashMap<String, i64> = [("t.a", 1), ("t.b", 1), ("t.c", 1)]
         .map(|(a, v)| (a.to_string(), v))

@@ -1917,6 +1917,39 @@ async fn state_secrets(
 /// `required_providers`, which takes precedence (the correct source for non-hashicorp
 /// providers), and, as in OpenTofu, those only implied by resource and data source types
 /// (`null_resource`: hashicorp/null). Each module's constraints all hold (joined).
+/// Of the providers `recorded` in state (as rows store them), those `configured` lacks, by a
+/// key of their own: each fully qualified source, once. The built-in provider and module or
+/// aliased configurations (which need their `provider` block anyway) are left out.
+fn state_only_providers(
+    configured: &std::collections::BTreeMap<String, (String, Option<String>)>,
+    recorded: &[String],
+) -> Vec<(String, String)> {
+    use state::models::provider_fqn;
+    let known: std::collections::HashSet<String> = (configured.values())
+        .filter_map(|(s, _)| provider_fqn(s))
+        .collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in recorded {
+        let instance = state::models::provider_instance(raw);
+        if provider::manager::instance_module(&instance).is_some() {
+            continue;
+        }
+        let (source, alias) = provider::manager::split_instance(&instance);
+        let Some(fqn) = provider_fqn(source).filter(|_| alias.is_none()) else {
+            continue;
+        };
+        if executor::builtin_provider::is_builtin(&fqn)
+            || executor::builtin_provider::is_builtin(source)
+            || known.contains(&fqn)
+            || out.iter().any(|(_, s)| *s == fqn)
+        {
+            continue;
+        }
+        out.push((format!("state: {fqn}"), fqn));
+    }
+    out
+}
+
 fn configured_providers(
     workspace: &config::types::WorkspaceConfig,
 ) -> std::collections::BTreeMap<String, (String, Option<String>)> {
@@ -2213,7 +2246,25 @@ async fn cmd_init(
                 // Installed from a local directory: locked by this platform's hash only.
                 let mut local = Vec::new();
 
-                let providers_to_download = configured_providers(&workspace);
+                let mut providers_to_download = configured_providers(&workspace);
+                // As `tofu init`: the providers the state records for resources the
+                // configuration no longer has are installed and locked too, so their destroy
+                // can be planned.
+                let mut recorded: Vec<String> = match &found {
+                    Some((_, Some(json), _)) => state::models::TfState::parse(json)
+                        .map(|s| s.resources.iter().map(|r| r.provider.clone()).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                if let Some(ws) = backend.get_workspace(&dest).await? {
+                    let rows = backend
+                        .list_resources(&ws.id, &ResourceFilter::default())
+                        .await?;
+                    recorded.extend(rows.into_iter().map(|r| r.provider_source));
+                }
+                for (name, source) in state_only_providers(&providers_to_download, &recorded) {
+                    providers_to_download.insert(name, (source, None));
+                }
 
                 // Each provider that failed, with its error.
                 let mut failed: Vec<(String, String)> = Vec::new();
@@ -2952,7 +3003,12 @@ async fn import_in_run(
 ) -> Result<state::models::ImportResult> {
     let provenance = with_state_source(run_provenance(None), source);
     let run = begin_run(backend, ws_id, "import", 0, &provenance).await?;
-    let result = backend.import_tfstate(ws_id, state_json).await;
+    let mut result = backend.import_tfstate(ws_id, state_json).await;
+    if result.is_ok() {
+        if let Err(e) = journal_deposed(backend, ws_id, state_json, &run.id).await {
+            result = Err(e);
+        }
+    }
     match &result {
         Ok(r) => {
             let n = r.imported as i32;
@@ -2965,6 +3021,36 @@ async fn import_in_run(
         }
     }
     result
+}
+
+/// The deposed objects of imported state, journaled in run `run_id` (not twice), so that plan
+/// lists their destroy and apply destroys them, as OpenTofu does.
+async fn journal_deposed(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    state_json: &str,
+    run_id: &str,
+) -> Result<()> {
+    use state::models::DeposedObject;
+    let ops = state::models::TfState::parse(state_json)?.deposed_ops(ws_id, Some(run_id));
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let known = backend
+        .list_pending_ops(ws_id, state::lock::process_holder())
+        .await?;
+    for op in ops {
+        let key = DeposedObject::of(&op).map(|d| d.key);
+        let journaled = known
+            .iter()
+            .any(|k| k.address == op.address && DeposedObject::of(k).map(|d| d.key) == key);
+        if !journaled {
+            backend.add_pending_op(&op).await.with_context(|| {
+                format!("Failed to record the deposed object of {}", op.address)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
@@ -4509,6 +4595,11 @@ async fn cmd_apply(
             return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
         }
     }
+    // The keys this apply writes with, before planning: a new workspace's key is made now, and
+    // a login that may not make it (a PostgreSQL writer) is refused before any provider call.
+    if let Err(e) = state::keys::write_keys(&*backend, &ws.id).await {
+        return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+    }
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
     warn_dev_overrides(&pm, false)?;
@@ -4771,6 +4862,8 @@ async fn cmd_apply(
     // A workspace whose pin advances applies one run at a time (design 0008, 21.6).
     let advancing = !plan_opts.refresh_only && ws.pin.as_ref().is_some_and(|p| p.advance);
     let mut lock_addresses = changed.clone();
+    // The addresses of the deposed objects it destroys too.
+    lock_addresses.extend(plan.deposed.iter().map(|d| d.address.clone()));
     if advancing {
         lock_addresses.push(state::models::WORKSPACE_LOCK_ADDRESS.to_string());
     }
@@ -5139,9 +5232,13 @@ async fn check_pending(
     // false: only refuse (already reported)
     report: bool,
 ) -> Result<()> {
-    let pending = backend
+    // Deposed objects are not unfinished operations: the plan destroys them.
+    let pending: Vec<_> = backend
         .list_pending_ops(workspace_id, state::lock::process_holder())
-        .await?;
+        .await?
+        .into_iter()
+        .filter(|p| p.action != state::models::DEPOSED_ACTION)
+        .collect();
     if report {
         report_pending(cli, &pending);
     }
@@ -5992,9 +6089,14 @@ async fn cmd_sync_into(
         }
         // A run, as apply records, so the history rows of this sync share its id.
         let run = begin_run(backend, &ws.id, "sync", 0, &provenance).await?;
-        let synced = backend
+        let mut synced = backend
             .sync_tfstate(&ws.id, &state_json, Some(&run.id))
             .await;
+        if synced.is_ok() {
+            if let Err(e) = journal_deposed(backend, &ws.id, &state_json, &run.id).await {
+                synced = Err(e);
+            }
+        }
         let (status, succeeded) = match &synced {
             Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
             Err(_) => ("failed", 0),
@@ -6445,10 +6547,13 @@ async fn export_tfstate(
 ) -> Result<Vec<u8>> {
     // Read under the workspace lock: no apply writes in between, so rows, outputs and serial
     // are one snapshot.
-    let (ws, mut resources, outputs) = with_workspace_lock(cli, backend, &ws.id, async {
-        let pending = backend
+    let (ws, mut resources, outputs, deposed) = with_workspace_lock(cli, backend, &ws.id, async {
+        // Deposed objects are state (exported as deposed instances), not unfinished operations.
+        let (deposed, pending): (Vec<_>, Vec<_>) = backend
             .list_pending_ops(&ws.id, state::lock::process_holder())
-            .await?;
+            .await?
+            .into_iter()
+            .partition(|p| p.action == state::models::DEPOSED_ACTION);
         if !pending.is_empty() {
             let ops: Vec<String> = pending
                 .iter()
@@ -6471,7 +6576,7 @@ async fn export_tfstate(
             .await?;
         resources.sort_by(|a, b| a.address.cmp(&b.address));
         let outputs = backend.list_outputs(&ws.id, Some("")).await?;
-        Ok((ws, resources, outputs))
+        Ok((ws, resources, outputs, deposed))
     })
     .await?;
 
@@ -6630,8 +6735,10 @@ async fn export_tfstate(
             .with_context(|| format!("{}: writing its dynamic values", r.address))?;
         r.attributes_json = attributes.to_string();
     }
+    // Deposed objects too: Terraform or OpenTofu then destroys them.
     let tfstate =
-        state::models::TfState::export(&ws, &resources, &outputs, &paths, &sensitive_outputs)?;
+        state::models::TfState::export(&ws, &resources, &outputs, &paths, &sensitive_outputs)?
+            .with_deposed(&deposed)?;
     report_pending(cli, &[]); // errored-objects files: objects missing from this state
 
     // shortcut: output types are not stored (see `cty_type`); store them to drop the warning.

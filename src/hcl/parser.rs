@@ -833,6 +833,14 @@ fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<Provide
                 let key: &str = &attr.key;
                 if key == "alias" {
                     alias = Some(expr_to_string(&attr.expr));
+                } else if key == "for_each" {
+                    // Before anything is imported or planned: as an argument it would reach
+                    // the provider, and its instances' resources one configuration.
+                    anyhow::bail!(
+                        "provider \"{name}\": `for_each` in a provider block (OpenTofu 1.9's \
+                         provider instances) is not supported yet. Nothing was imported or \
+                         changed; keep this configuration on OpenTofu for now."
+                    );
                 } else {
                     config.insert(key.to_string(), hcl_expr_to_expression(&attr.expr)?);
                 }

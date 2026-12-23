@@ -405,6 +405,7 @@ impl PostgresBackend {
     /// after upgrading oxid so new tables and columns are readable.
     pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
         let (role, schema) = (&self.query_role, &self.schema);
+        self.require_admin_login("setup-query-role").await?;
         // DDL takes no bind parameters: let the server quote the password (correct whatever
         // standard_conforming_strings is).
         let login: String = match password {
@@ -1114,7 +1115,21 @@ impl StateBackend for PostgresBackend {
 
         // Reads only until a version is pending, so a writer's open runs no DDL and needs no
         // CREATE on the schema (design 0008, 22.11).
-        let applied = applied_versions(&mut *self.pool.acquire().await?).await?;
+        let applied = applied_versions(&mut *self.pool.acquire().await?)
+            .await
+            .map_err(|e| match is_permission_denied(&e) {
+                true => Refused::error(
+                    "write_not_permitted",
+                    format!(
+                        "This database login may not use oxid's state in schema {} (it has no \
+                         privilege on its tables; `oxid state setup-roles` revokes those of \
+                         every login but the owner role): an administrator grants it a scope \
+                         with `oxid state grant-writer`.",
+                        self.schema
+                    ),
+                ),
+                false => e,
+            })?;
         migration::ensure_known(&applied)?;
         let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
         if dry_run || pending.is_empty() {
@@ -3389,10 +3404,11 @@ impl PostgresBackend {
 /// workspace's keys.
 fn key_write_error(e: sqlx::Error) -> anyhow::Error {
     match e.as_database_error().and_then(|d| d.code()) {
-        Some(c) if c == "42501" => anyhow::anyhow!(
+        Some(c) if c == "42501" => Refused::error(
+            "write_not_permitted",
             "this database login may not change the workspace's encryption keys: an \
              administrator runs `oxid state encryption enable` (or `rekey`, `rotate-key`) \
-             first. Nothing was changed."
+             first. Nothing was changed.",
         ),
         _ => anyhow::Error::new(e).context("Failed to store the workspace's data key"),
     }
@@ -3466,6 +3482,14 @@ fn write_error(e: sqlx::Error) -> anyhow::Error {
         "OXW06" => Refused::error("pin_not_satisfied", message),
         _ => e.into(),
     }
+}
+
+/// Whether `e` is PostgreSQL's "permission denied" (42501).
+fn is_permission_denied(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<sqlx::Error>())
+        .filter_map(|e| e.as_database_error())
+        .any(|d| d.code().is_some_and(|c| c == "42501"))
 }
 
 /// Run `sql`, several statements, as one simple-query batch on `conn`.
