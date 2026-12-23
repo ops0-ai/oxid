@@ -732,7 +732,9 @@ enum StateCommands {
     /// sensitive values in plain text, as Terraform state does (`state pull`: to stdout), unless
     /// the configuration's `encryption` block (or TF_ENCRYPTION) has a `state` method: then it
     /// is encrypted as OpenTofu writes it (pbkdf2 and aes_gcm). Its lineage is the imported
-    /// state's and its serial above it, so `tofu state push` takes it without `-force`
+    /// state's and its serial above it, so `tofu state push` takes it without `-force`. An
+    /// encrypted export is not read by `tofu state push`: use
+    /// `oxid state export -unencrypted | tofu state push -`, which writes nothing to disk
     #[command(visible_alias = "pull")]
     Export {
         /// Write it to this file instead of stdout
