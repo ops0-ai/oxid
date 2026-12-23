@@ -3,11 +3,25 @@
 How to bring an existing Terraform or OpenTofu project to oxid, run both side by side for a
 while, hand the state back, and upgrade oxid itself from 0.10 to 0.11.
 
+## Where your state goes
+
+`oxid init` copies the Terraform state into oxid's state database and never writes the Terraform
+backend (S3, GCS and the others) again. That database is `.oxid/oxid.db` in the working directory,
+unless `OXID_DATABASE_URL` names a PostgreSQL database (any value, even an empty one, selects
+PostgreSQL). For a team or CI, set `OXID_DATABASE_URL` (and `OXID_DATABASE_SCHEMA`) **before the
+first `oxid init`**, so every runner sees the same state; on PostgreSQL, sensitive outputs need a
+key ([PostgreSQL](postgresql.md), [encryption at rest](encryption.md)). Add `.oxid/` to
+`.gitignore`: it holds the state.
+
 ## 1. Check the configuration
 
-Run `oxid plan` on a copy of the project first: oxid stops with an error naming anything it does
-not run yet, before it changes anything. See [compatibility](compatibility.md#not-supported-yet).
-`oxid plan` never writes resource state.
+Copy the project, and in the copy run `oxid init`, then `oxid plan` (with `OXID_DATABASE_URL`
+unset, so the copy's state stays in its own `.oxid/oxid.db`). `oxid plan` needs `init` first, and
+`oxid validate` does too for a configuration with registry or git modules. oxid stops with an
+error naming anything it does not run yet, before it changes anything. See
+[compatibility](compatibility.md#not-supported-yet). `remote-exec`, `file` and `ephemeral`
+resources are refused only when a plan would run them. `oxid plan` never writes resource state.
+Delete the copy afterwards: its `.oxid/oxid.db` holds the state's secrets in plain text.
 
 ## 2. Import the state with `oxid init`
 
@@ -80,9 +94,9 @@ TF_WORKSPACE=prod OXID_WORKSPACE=prod-eu oxid init   # Terraform's prod into oxi
 ```
 
 `init` creates the workspace when it does not exist, and after importing `default` it names the
-other Terraform workspaces a local backend has. When tofu has another workspace selected
-(`.terraform/environment`) and neither variable is set, `init` refuses and asks which one you
-mean.
+other Terraform workspaces a local, `s3`, `gcs`, `azurerm` or `pg` backend has (not `http` or
+HCP). When tofu has another workspace selected (`.terraform/environment`) and neither variable is
+set, `init` refuses and asks which one you mean.
 
 ### One state, one workspace
 
@@ -112,16 +126,38 @@ tofu state pull | oxid sync -      # from standard input
 A workspace kept current by `sync` is a mirror: Terraform still owns it. oxid refuses to apply
 to it (`mirror_workspace`), so the two never write over each other. `sync` refuses a state that is another one (`state_mismatch`), or older than the last one it synced (`-adopt-lineage` lets both through).
 
-When you are ready to move, stop Terraform's writers (lock the backend, turn off its apply jobs),
-sync once more, then take the workspace over:
+A workspace imported by `oxid init` (or `oxid import tfstate`) is not a mirror: oxid may apply to
+it at once. If Terraform or OpenTofu still applies to the same state, run `oxid sync` once after
+the import so the workspace becomes a mirror, or stop Terraform's writers before the first
+`oxid apply`.
+
+When you are ready to move, stop Terraform's writers, sync once more, then take the workspace
+over:
 
 ```bash
 oxid sync
 oxid apply -take-over
 ```
 
+How to stop the writers depends on the backend: on S3, a bucket policy that denies `s3:PutObject`
+on the state keys; on GCS, IAM without write access to the state objects; on `pg`, a role without
+write access to the states table; on HCP Terraform, lock the workspace and turn off its VCS-driven
+runs and run triggers (recreate its variable sets as `.tfvars` or environment variables). Also
+turn off the CI jobs that run `terraform apply`.
+
+`-take-over` reads the Terraform state first and refuses (`backend_changed`) when it was written
+after the last sync (a higher serial or another lineage) or cannot be read: sync again to bring
+in those changes. `-force` takes it over anyway.
+
 From then on oxid owns the workspace, and `sync` refuses to overwrite it (`mirror_workspace`), as it does after any oxid write to a workspace (an apply, a `state` edit).
-`-take-over` is recorded in the run, and refused in agent mode (`approval_required`).
+`oxid state export` is not such a write: a mirror stays a mirror after it.
+`-take-over` is recorded in the run, and refused in agent mode (`approval_required`): a person
+runs it.
+
+Keep the `backend` block after the move. With it, a CI job whose `OXID_DATABASE_URL` is missing or
+wrong is refused instead of planning every resource as new, and a rollback can still be checked
+against the backend. `oxid init` still lists the backend's other workspaces, so it needs that
+backend's credentials and network access.
 
 ## 5. Going back
 
@@ -136,6 +172,17 @@ tofu state push oxid.tfstate       # no -force needed
 tofu plan                          # No changes.
 ```
 
+- **Nothing written since?** A push of the export replaces whatever the backend holds. So when
+  the workspace was imported or synced from a backend or a file, `oxid state export` reads that
+  state first and refuses (`backend_changed`, naming both serials) when it was written after oxid
+  last read it (a higher serial or another lineage), unless it already holds what this export
+  writes. It also refuses when it cannot read it (the backend block was removed, settings
+  given only with `-backend-config`, no credentials). On a mirror, `oxid sync` brings in the changes; otherwise compare the two
+  (`tofu state pull`, `oxid state list`) before you pass `-force`, which exports anyway. An
+  export you pushed earlier counts as such a write once oxid has changed the state since: check,
+  then `-force`. A state piped in on standard input is not checked: compare
+  `tofu state pull | jq .serial` with the serial oxid recorded (the `state_source` in
+  `oxid query "SELECT operation, provenance_json FROM runs"`) before you push.
 - An empty workspace that was never imported or applied is not exported (its empty state pushed
   over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
 - When the configuration's `encryption` block has a `state` target with pbkdf2 and aes_gcm, the

@@ -425,6 +425,11 @@ enum Commands {
         #[arg(long, value_name = "BOOL", default_value = "true", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         refresh: bool,
 
+        /// With -take-over: take the workspace over even when the Terraform state it mirrors
+        /// was written since the last sync (or cannot be read)
+        #[arg(long)]
+        force: bool,
+
         #[command(flatten)]
         mode: PlanModeArgs,
     },
@@ -738,7 +743,8 @@ enum StateCommands {
     /// sensitive values in plain text, as Terraform state does (`state pull`: to stdout), unless
     /// the configuration's `encryption` block (or TF_ENCRYPTION) has a `state` method: then it
     /// is encrypted as OpenTofu writes it (pbkdf2 and aes_gcm). Its lineage is the imported
-    /// state's and its serial above it, so `tofu state push` takes it without `-force`. An
+    /// state's and its serial above it, so `tofu state push` takes it without `-force`; so it is
+    /// refused when that Terraform state was written after oxid last read it (`-force`). An
     /// encrypted export is not read by `tofu state push`: use
     /// `oxid state export -unencrypted | tofu state push -`, which writes nothing to disk
     #[command(visible_alias = "pull")]
@@ -749,6 +755,10 @@ enum StateCommands {
         /// Write it in plain text even when the configuration encrypts state
         #[arg(long)]
         unencrypted: bool,
+        /// Export even when the Terraform state it was imported or synced from was written
+        /// since (or cannot be read): pushing it then overwrites those changes
+        #[arg(long)]
+        force: bool,
     },
 
     /// Encryption at rest of this workspace's state (see docs/encryption.md)
@@ -3011,6 +3021,97 @@ async fn refuse_mirror(backend: &dyn StateBackend, ws: &state::models::Workspace
     Ok(())
 }
 
+/// Refuse (`backend_changed`) when the Terraform state workspace `ws` was imported or synced
+/// from was written since: another lineage or a higher serial there, unless it holds the
+/// resources and outputs of `ours` (the export about to be written, pushed there before):
+/// overwriting that loses nothing. Run before `state export` and `apply -take-over`, so a push
+/// or a take-over never silently drops a Terraform apply oxid has not seen. A backend that
+/// cannot be read is refused too. `-force` skips it. Standard input, or a file that is gone,
+/// cannot be read again: not checked.
+async fn refuse_backend_changed(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    ours: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    let (_, Some(stored)) = stored_source(backend, ws).await? else {
+        return Ok(());
+    };
+    let config_path = Path::new(&cli.config);
+    let tf_ws = (stored.workspace.clone()).unwrap_or_else(|| tf_workspace(&ws.name));
+    let refused = |what: String| {
+        state::error::Refused::error(
+            "backend_changed",
+            format!(
+                "{what}. On a workspace that mirrors it, `oxid sync` brings in those changes; \
+                 otherwise compare the two states (`tofu state pull`, `oxid state list`). Pass \
+                 -force to go ahead and overwrite it. Nothing was changed."
+            ),
+        )
+    };
+    // `Configured::read` is not used: it prints to stdout, where the export may be going.
+    let read = async {
+        let json = match (stored.backend, configured_source(config_path, &[])?) {
+            (true, Some(Configured::Backend(t, s))) => {
+                state::backends::read(&t, &s, &tf_ws).await?.state
+            }
+            (true, _) => bail!("the configuration has no backend block now"),
+            (false, _) if Path::new(&stored.label).is_file() => {
+                Some(std::fs::read_to_string(&stored.label)?)
+            }
+            (false, _) => return Ok(None),
+        };
+        let json = json.filter(|j| !j.trim().is_empty());
+        json.map(|j| state::remote::prepare_tfstate(j, Some(config_path)))
+            .transpose()
+    };
+    let now = match read.await {
+        Ok(Some(now)) => now,
+        // Nothing there: nothing a push or a take-over would overwrite.
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            return Err(refused(format!(
+                "Could not read the Terraform state at {} to check that nobody wrote it since \
+                 oxid read it ({e:#})",
+                stored.label
+            )))
+        }
+    };
+    let (lineage, serial) = state::source::lineage_serial(&now);
+    let moved = match (&stored.lineage, &lineage) {
+        (Some(was), Some(is)) if was != is => Some(format!("its lineage is {is} now, not {was}")),
+        _ => match (stored.serial, serial) {
+            (Some(was), Some(is)) if is > was => Some(format!(
+                "its serial is {is} now, above the {was} oxid last read"
+            )),
+            _ => None,
+        },
+    };
+    let Some(moved) = moved else {
+        return Ok(());
+    };
+    // It holds what this export writes (an earlier export pushed there): nothing to lose.
+    // shortcut: an earlier export followed by more oxid changes is not recognised (no hash of
+    // it is kept, as a hash of the state would let a query login test guesses at secrets), so
+    // that needs -force.
+    let content = |json: &str| {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        (v.get("resources").cloned(), v.get("outputs").cloned())
+    };
+    if lineage == stored.lineage && ours.is_some_and(|ours| content(ours) == content(&now)) {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "The Terraform state at {} was written after oxid last read it: {moved}. Someone may have \
+         applied with Terraform or OpenTofu since, and their changes are not in workspace \"{}\"",
+        stored.label, ws.name
+    )))
+}
+
 /// `terraform.workspace` follows the Terraform workspace the oxid workspace was imported from.
 async fn imported_workspace_name(
     backend: &dyn StateBackend,
@@ -4888,7 +4989,13 @@ async fn cmd_apply(
     }
     // A mirror of Terraform state is written by `sync` only, until a human's `apply -take-over`.
     let mirror = match cli.take_over && !opts.refresh_only {
-        true => agent::mode::refuse_in_agent_mode("-take-over"),
+        true => match agent::mode::refuse_in_agent_mode("-take-over") {
+            Ok(()) => {
+                let force = matches!(cli.command, Commands::Apply { force: true, .. });
+                refuse_backend_changed(cli, &*backend, &ws, None, force).await
+            }
+            refused => refused,
+        },
         false => refuse_mirror(&*backend, &ws).await,
     };
     if let Err(e) = mirror {
@@ -7441,6 +7548,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         StateCommands::Export {
             out_file,
             unencrypted,
+            force,
         } => {
             // Never over a file: it may be the Terraform state oxid imported from.
             let exists = |path: &str| {
@@ -7470,9 +7578,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 );
             }
             let mut json = export_tfstate(cli, &*backend, &ws).await?;
+            let plain = String::from_utf8(json.clone()).context("export is not UTF-8")?;
+            refuse_backend_changed(cli, &*backend, &ws, Some(&plain), *force).await?;
             let mut encrypted = false;
             if !unencrypted {
-                let plain = String::from_utf8(json.clone()).context("export is not UTF-8")?;
                 if let Some(sealed) =
                     state::tofu_encryption::encrypt_for_config(&plain, Path::new(&cli.config))
                         .context("Encrypting the export as the configuration's `encryption` block says (pass -unencrypted to write it in plain text)")?

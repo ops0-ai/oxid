@@ -203,6 +203,11 @@ pub const CODES: &[Code] = &[
         "ask_human",
         "This workspace mirrors Terraform state, or oxid owns it: a human decides to take it over (`oxid apply -take-over`) or to stop syncing.",
     ),
+    code(
+        "backend_changed",
+        "ask_human",
+        "The Terraform state was written after oxid last read it (or cannot be read): a human decides between `oxid sync` and -force, which overwrites it.",
+    ),
 ];
 
 /// The entry of `code`, if it is one.

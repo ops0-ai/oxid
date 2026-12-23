@@ -75,3 +75,80 @@ fn s3_assume_role_and_workspace_layout() {
         "{t}"
     );
 }
+
+/// The S3 object after a teammate's Terraform apply: serial up by one, one more resource.
+fn teammate_write(json: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    let mut extra = v["resources"][0].clone();
+    extra["name"] = "teammate".into();
+    v["resources"].as_array_mut().unwrap().push(extra);
+    v.to_string()
+}
+
+#[test]
+fn s3_export_and_take_over_refuse_a_newer_terraform_write() {
+    let root = tempfile::tempdir().unwrap();
+    let object = std::sync::Arc::new(std::sync::Mutex::new(Some(tfstate(
+        root.path(),
+        &["a"],
+        "default",
+    ))));
+    let served = std::sync::Arc::clone(&object);
+    let stub = Stub::start(
+        move |r| match (r.method.as_str(), served.lock().unwrap().clone()) {
+            ("GET", Some(state)) if r.path.starts_with("/bkt/app.tfstate") => {
+                (200, "application/json", state)
+            }
+            _ => (
+                403,
+                "application/xml",
+                "<Error><Code>AccessDenied</Code></Error>".into(),
+            ),
+        },
+    );
+    let tf = format!(
+        "terraform {{\n  backend \"s3\" {{\n    bucket = \"bkt\"\n    key    = \"app.tfstate\"\n    region = \"eu-central-1\"\n    use_path_style = true\n    endpoints = {{ s3 = \"{}\" }}\n  }}\n}}\n{}",
+        stub.url(),
+        config(&["a"])
+    );
+    let (dir, state) = project(root.path(), "app", &tf);
+    let aws = [
+        ("AWS_ACCESS_KEY_ID", "AKIABASE"),
+        ("AWS_SECRET_ACCESS_KEY", "base"),
+        ("AWS_REGION", "eu-central-1"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_CONFIG_FILE", "/dev/null"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+    ];
+    ok(oxid(&dir, &state, &["init"], &aws));
+    // Unchanged since the import: exported.
+    ok(oxid(&dir, &state, &["state", "export"], &aws));
+    // A teammate applies with Terraform: export and take-over are refused, naming both serials.
+    let theirs = teammate_write(object.lock().unwrap().as_deref().unwrap());
+    *object.lock().unwrap() = Some(theirs);
+    let t = fails(oxid(&dir, &state, &["state", "export"], &aws));
+    assert!(
+        t.contains("s3://bkt/app.tfstate was written after oxid last read it")
+            && t.contains("now, above the")
+            && t.contains("-force"),
+        "{t}"
+    );
+    let t = fails(oxid(
+        &dir,
+        &state,
+        &["apply", "-auto-approve", "-take-over"],
+        &aws,
+    ));
+    assert!(t.contains("was written after oxid last read it"), "{t}");
+    ok(oxid(&dir, &state, &["state", "export", "-force"], &aws));
+    // A backend that cannot be read is refused too, unless -force.
+    *object.lock().unwrap() = None;
+    let t = fails(oxid(&dir, &state, &["state", "export"], &aws));
+    assert!(
+        t.contains("Could not read the Terraform state at s3://bkt/app.tfstate")
+            && t.contains("-force"),
+        "{t}"
+    );
+    ok(oxid(&dir, &state, &["state", "export", "-force"], &aws));
+}
