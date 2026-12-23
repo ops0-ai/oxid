@@ -21,6 +21,9 @@ pub struct Current {
     /// `run_id` is never set here.
     pub revision: Revision,
     pub repo: Option<Repo>,
+    /// The parents of `revision.commit` (`HEAD^@` when detected), recorded with the run in its
+    /// provenance (`config_parents`); `None` when not known (another commit's plan).
+    pub parents: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +193,8 @@ async fn git_raw(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Option<(i32
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        // No grafts file either: it would rewrite history as replace objects do.
+        .env("GIT_GRAFT_FILE", "/nonexistent/oxid-no-grafts")
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -271,6 +276,7 @@ pub async fn detect(
                 ..Revision::default()
             },
             repo: None,
+            parents: None,
         };
     };
     if !is_object_id(commit) || !is_object_id(tree) {
@@ -283,9 +289,20 @@ pub async fn detect(
     let shallow = git_ok(&top, &["rev-parse", "--is-shallow-repository"])
         .await
         .is_some_and(|s| s.trim() == "true");
+    // git 2.50 marks a partial clone's remote (`remote.<name>.promisor`), not always
+    // `extensions.partialClone`.
     let partial = git_ok(&top, &["config", "--get", "extensions.partialClone"])
         .await
-        .is_some_and(|s| !s.trim().is_empty());
+        .is_some_and(|s| !s.trim().is_empty())
+        || git_ok(&top, &["config", "--get-regexp", r"^remote\..*\.promisor$"])
+            .await
+            .is_some_and(|s| s.lines().any(|l| l.trim_end().ends_with(" true")));
+    let parents = git_ok(&top, &["rev-parse", "HEAD^@"]).await.map(|out| {
+        (out.lines().map(str::trim))
+            .filter(|l| is_object_id(l))
+            .map(str::to_string)
+            .collect()
+    });
     let worktree = {
         let mut h = Sha256::new();
         h.update(crate::state::lock::hostname().as_bytes());
@@ -315,6 +332,7 @@ pub async fn detect(
             vars: rel_vars,
             yaml,
         }),
+        parents,
     }
 }
 
@@ -459,7 +477,13 @@ pub async fn resolve(config_dir: &Path, reference: &str) -> anyhow::Result<(Stri
 // ─── Containment (21.5) ───
 
 /// A containment question: the writer's commit, tree, run start and configuration hash.
-type CacheKey = (String, Option<String>, Option<i64>, Option<String>);
+type CacheKey = (
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<Vec<String>>,
+);
 
 /// Answers "does this run's commit contain W", each W once.
 pub struct Checker<'a> {
@@ -475,9 +499,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The verdict on a row's writer, whose run started at `written` (Unix seconds, if known);
-    /// `None` when it recorded no commit.
-    pub async fn writer(&mut self, w: &Revision, written: Option<i64>) -> Option<Verdict> {
+    /// The verdict on a row's writer, whose run started at `written` (Unix seconds, if known)
+    /// and recorded its commit's `parents` (if it did); `None` when it recorded no commit.
+    pub async fn writer(
+        &mut self,
+        w: &Revision,
+        written: Option<i64>,
+        parents: Option<&[String]>,
+    ) -> Option<Verdict> {
         let commit = w.commit.as_deref()?;
         if self.current.revision.commit.is_none() {
             return Some(Verdict::Unknown("unknown_commit"));
@@ -488,7 +517,7 @@ impl<'a> Checker<'a> {
         }
         let hash = w.config_hash.as_deref();
         Some(
-            self.contains_hashed(commit, w.tree.as_deref(), written, hash)
+            self.contains_recorded(commit, w.tree.as_deref(), written, hash, parents)
                 .await,
         )
     }
@@ -513,16 +542,32 @@ impl<'a> Checker<'a> {
         written: Option<i64>,
         hash: Option<&str>,
     ) -> Verdict {
+        self.contains_recorded(commit, tree, written, hash, None)
+            .await
+    }
+
+    /// As [`Self::contains_hashed`], with the parents W's run recorded for its commit: with W
+    /// absent, an older commit with W's tree or files counts only when it is one of them
+    /// (Atlantis's local merge commit has the branch head as a parent).
+    pub async fn contains_recorded(
+        &mut self,
+        commit: &str,
+        tree: Option<&str>,
+        written: Option<i64>,
+        hash: Option<&str>,
+        parents: Option<&[String]>,
+    ) -> Verdict {
         let key = (
             commit.to_string(),
             tree.map(str::to_string),
             written,
             hash.map(str::to_string),
+            parents.map(<[String]>::to_vec),
         );
         if let Some(v) = self.cache.get(&key) {
             return *v;
         }
-        let v = contains(self.current, commit, tree, written, hash).await;
+        let v = contains(self.current, commit, tree, written, hash, parents).await;
         self.cache.insert(key, v);
         v
     }
@@ -534,6 +579,8 @@ async fn contains(
     w_tree: Option<&str>,
     written: Option<i64>,
     w_hash: Option<&str>,
+    // W's parents as its run recorded them (`None`: not recorded)
+    parents: Option<&[String]>,
 ) -> Verdict {
     let (Some(c), Some(repo)) = (current.revision.commit.as_deref(), &current.repo) else {
         return Verdict::Unknown("unknown_commit");
@@ -556,8 +603,8 @@ async fn contains(
     let Some(body) = git_ok(top, &["cat-file", "commit", c]).await else {
         return Verdict::Unknown("git_failed");
     };
-    let parents = body.lines().take_while(|l| !l.is_empty());
-    if parents
+    let c_parents = body.lines().take_while(|l| !l.is_empty());
+    if c_parents
         .filter_map(|l| l.strip_prefix("parent "))
         .any(|p| p == w)
     {
@@ -606,6 +653,9 @@ async fn contains(
         _ => false,
     };
     let mut too_long = false;
+    // An older commit with exactly W's tree that is not one of W's recorded parents: W's files
+    // are an old state that came back, which the configuration files cannot prove otherwise.
+    let mut old_tree = false;
     if let Some(w_tree) = w_tree.filter(|_| !reverted) {
         let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
         let mut args = vec![
@@ -627,45 +677,32 @@ async fn contains(
                         Some((id, tree, parts.next().and_then(|t| t.trim().parse().ok())))
                     })
                     .collect();
-                // Strictly later: a commit of the same second as W's run cannot be ordered after it.
-                let after = |time: Option<i64>| match (written, time) {
-                    (Some(w), Some(t)) => t > w,
-                    _ => false,
-                };
+                let cut = commits.len() > HISTORY_LIMIT;
                 let matches: Vec<(&str, Option<i64>)> = (commits.iter())
                     .filter(|(_, tree, _)| *tree == w_tree)
                     .map(|(id, _, time)| (*id, *time))
                     .collect();
-                // Without W: a commit made after W's run with W's tree; any other commit with
-                // that tree is an old tree that came back (a revert), not W's, except the
-                // branch a forge merge after the run brought in (see [`merged_branch`]).
-                let found = match exists {
-                    true => !matches.is_empty(),
-                    // A shallow or partial clone may not hold the older commits with W's tree
-                    // (what W reverted to): a lone match there proves nothing.
-                    false if repo.shallow || repo.partial => false,
-                    false => {
-                        let mut found = false;
-                        for (n, _) in matches.iter().filter(|(_, t)| after(*t)) {
-                            let others: Vec<&str> = (matches.iter().map(|(id, _)| *id))
-                                .filter(|id| id != n)
-                                .collect();
-                            // A cut history may hide what came between: only a lone match.
-                            if !others.is_empty() && commits.len() > HISTORY_LIMIT {
-                                continue;
-                            }
-                            if merged_branch(repo, c, &others, &[n], Same::Tree(w_tree)).await {
-                                found = true;
-                                break;
-                            }
-                        }
-                        found
-                    }
+                let (newer, older) = by_time(top, &matches, written, (w, exists)).await;
+                let found = match (exists, written) {
+                    // W here, its run's time unknown: any match outside W's ancestors (0.11.0).
+                    (true, None) => !matches.is_empty(),
+                    // A cut history may hide an older match.
+                    _ if cut => false,
+                    // W here: only matches made after its run, and none before.
+                    (true, Some(_)) => !newer.is_empty() && older.is_empty(),
+                    // Without W, a shallow or partial clone may not hold the older commits
+                    // with W's tree (what W reverted to): a match there proves nothing.
+                    (false, _) if repo.shallow || repo.partial => false,
+                    // Without W: one match made after its run (a tree the history had twice
+                    // since is an old tree that came back), and before it only W's own recorded
+                    // parents (Atlantis's local merge of the branch head).
+                    (false, _) => newer.len() == 1 && older.iter().all(|o| recorded(parents, o)),
                 };
                 if found {
                     return Verdict::Contained;
                 }
-                too_long = commits.len() > HISTORY_LIMIT;
+                too_long = cut;
+                old_tree = older.iter().any(|o| !recorded(parents, o));
             }
             None => return Verdict::Unknown("git_failed"),
         }
@@ -675,10 +712,16 @@ async fn contains(
     // here); the same files at a commit older than W's run mean W returned them to an older
     // state. Only on a whole history: a shallow or partial one cannot show those older commits.
     let whole = !repo.shallow && !repo.partial;
-    // Not when W returned the configuration to one of its ancestors' trees (see above).
-    if let (true, false, Some(hash), Some(written)) = (whole, reverted, w_hash, written) {
-        if config_hash_match(repo, c, (w, exists), hash, written).await {
-            return Verdict::Contained;
+    // Not when W returned the configuration to one of its ancestors' trees, or to an older
+    // commit's tree (see above).
+    if let (true, false, false, Some(hash), Some(written)) =
+        (whole, reverted, old_tree, w_hash, written)
+    {
+        match config_hash_match(repo, c, (w, exists), hash, written, parents).await {
+            HashMatch::Yes => return Verdict::Contained,
+            // Without W, a full window may hide an older match: unknown, not "not contained".
+            HashMatch::Cut if !exists => too_long = true,
+            HashMatch::Cut | HashMatch::No => {}
         }
     }
     if repo.shallow {
@@ -693,26 +736,67 @@ async fn contains(
     }
 }
 
+/// Whether `o` is one of W's parents as W's run recorded them (none recorded: no).
+fn recorded(parents: Option<&[String]>, o: &str) -> bool {
+    parents.is_some_and(|p| p.iter().any(|x| x == o))
+}
+
+/// `matches` (commit, committer time) split into those made after W's run started at
+/// `written` and the others. One made in that second counts as made after only when W is here
+/// (`w_here`) and it is not one of W's ancestors; with the time unknown, none does.
+async fn by_time<'m>(
+    top: &Path,
+    matches: &[(&'m str, Option<i64>)],
+    written: Option<i64>,
+    (w, w_here): (&str, bool),
+) -> (Vec<&'m str>, Vec<&'m str>) {
+    let (mut newer, mut older) = (Vec::new(), Vec::new());
+    for (m, time) in matches {
+        let is_newer = match (written, time) {
+            (Some(w_at), Some(t)) => match t.cmp(&w_at) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => w_here && is_ancestor(top, m, w).await == Some(false),
+            },
+            _ => false,
+        };
+        match is_newer {
+            true => newer.push(*m),
+            false => older.push(*m),
+        }
+    }
+    (newer, older)
+}
+
+/// What [`config_hash_match`] found.
+enum HashMatch {
+    Yes,
+    No,
+    /// The window of commits read was full: older ones may be missing from it.
+    Cut,
+}
+
 /// Whether a commit of C's history made after `written` has exactly the configuration files
-/// whose hash is `hash`, among the 100 newest commits that touch them (merges too, so a forge's
-/// merge of W's branch is one); when those 100 are all newer, the older ones are unknown: no
-/// match. A match made at or before `written` means W returned the files to an older state,
-/// unless W is absent and it is the branch a forge merged after the run ([`merged_branch`]).
-/// One made in the second W's run started counts as newer when W is
-/// here and it is not one of W's ancestors (`w_here`: W's commit is in this repository).
+/// whose hash is `hash`, among the newest [`HISTORY_LIMIT`] commits that touch them (merges too, so a forge's
+/// merge of W's branch is one). A match made at or before `written` means W returned the files
+/// to an older state, unless W is absent and it is one of W's recorded `parents` (Atlantis's
+/// local merge of the branch head); with W here, any. A full window may hide such a match: no
+/// match is taken from it ([`HashMatch::Cut`]). `w_here`: W's commit is in this repository.
 async fn config_hash_match(
     repo: &Repo,
     c: &str,
     (w, w_here): (&str, bool),
     hash: &str,
     written: i64,
-) -> bool {
+    parents: Option<&[String]>,
+) -> HashMatch {
+    const WINDOW: usize = HISTORY_LIMIT;
     let mut args = vec![
         "log".to_string(),
         "--no-show-signature".into(),
         "--full-history".into(),
         "--format=%H %ct".into(),
-        "--max-count=100".into(),
+        format!("--max-count={WINDOW}"),
         c.to_string(),
         "--".into(),
     ];
@@ -729,7 +813,7 @@ async fn config_hash_match(
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let Some(log) = git_ok(&repo.top, &args).await else {
-        return false;
+        return HashMatch::No;
     };
     let commits: Vec<(&str, i64)> = (log.lines())
         .filter_map(|l| {
@@ -738,128 +822,26 @@ async fn config_hash_match(
         })
         .filter(|(commit, _)| is_object_id(commit))
         .collect();
-    let reached_older = log.lines().count() < 100 || commits.iter().any(|(_, t)| *t <= written);
     let ids: Vec<&str> = commits.iter().map(|(c, _)| *c).collect();
     let hashes = config_hashes(repo, &ids).await;
-    let (mut newer, mut older) = (Vec::new(), Vec::new());
-    for (commit, time) in commits {
-        if hashes.get(commit).and_then(Option::as_deref) != Some(hash) {
-            continue;
-        }
-        let is_newer = match time.cmp(&written) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            // The same second: ordered by ancestry, which only W here can give.
-            std::cmp::Ordering::Equal => {
-                w_here && is_ancestor(&repo.top, commit, w).await == Some(false)
-            }
-        };
-        match is_newer {
-            true => newer.push(commit),
-            false => older.push(commit),
-        }
-    }
-    // An older match means W returned the files to an older state: with W here, always; without
-    // it, unless it is the branch a forge merged after the run ([`merged_branch`]), and only on
-    // a whole history (a cut one may hide what came between).
-    let whole = log.lines().count() < 100;
-    !newer.is_empty()
-        && reached_older
-        && (older.is_empty()
-            || (!w_here && whole && merged_branch(repo, c, &older, &newer, Same::Hash(hash)).await))
-}
-
-/// What a merge's first parent must not have (see [`merged_branch`]).
-#[derive(Clone, Copy)]
-enum Same<'a> {
-    Tree(&'a str),
-    Hash(&'a str),
-}
-
-/// Whether each of `older` (commits with W's tree or configuration files, made before W's run,
-/// with W's commit absent) is the branch a forge merged after the run, in the one shape that
-/// shows it: one of `newer` (such commits made after the run) is a merge commit with it as a
-/// non-first parent, whose first parent (the main line) has another tree or other files and does
-/// not contain it. That is Atlantis's merge checkout (W, its local merge of the branch, never
-/// pushed) and then the forge's merge of the branch. Anything else, an older commit with W's
-/// files followed by any later commit, is an old state that came back (team-trust T0). It
-/// must also reach C (`c`) only through that merge: a branch stacked on it (the change W
-/// reverted) merged later is not W's.
-async fn merged_branch(
-    repo: &Repo,
-    c: &str,
-    older: &[&str],
-    newer: &[&str],
-    same: Same<'_>,
-) -> bool {
-    // Each pair costs git calls: a history with more such commits is not followed.
-    if older.len() > 10 {
-        return false;
-    }
-    let top = repo.top.as_path();
-    'older: for o in older {
-        for n in newer {
-            // `<n> <parent>...`
-            let Some(line) = git_ok(top, &["rev-list", "--parents", "--max-count=1", n]).await
-            else {
-                return false;
-            };
-            let ids: Vec<&str> = line.split_whitespace().collect();
-            let [_, first, rest @ ..] = ids.as_slice() else {
-                continue;
-            };
-            if !rest.contains(o) || !is_object_id(first) {
-                continue;
-            }
-            let main_differs = match same {
-                Same::Tree(tree) => {
-                    let spec = format!("{first}^{{tree}}");
-                    match git_ok(top, &["rev-parse", "--verify", "--quiet", &spec]).await {
-                        Some(t) => t.trim() != tree,
-                        None => return false,
-                    }
-                }
-                Same::Hash(hash) => {
-                    let hashes = config_hashes(repo, &[first]).await;
-                    match hashes.get(*first) {
-                        Some(Some(h)) => h != hash,
-                        _ => return false,
-                    }
-                }
-            };
-            if main_differs
-                && is_ancestor(top, o, first).await == Some(false)
-                && only_through(top, o, n, c).await
-            {
-                continue 'older;
-            }
-        }
-        return false;
-    }
-    true
-}
-
-/// Whether every commit between `o` and `c` (`--ancestry-path o..c`) is `n` or after it
-/// (`--ancestry-path n..c`): `o` reaches `c` only through `n`.
-async fn only_through(top: &Path, o: &str, n: &str, c: &str) -> bool {
-    let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
-    let (from_o, from_n) = (format!("{o}..{c}"), format!("{n}..{c}"));
-    let list = |range: &str| {
-        let args = ["rev-list", "--ancestry-path", limit.as_str(), range];
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        async move {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            git_ok(top, &args).await
-        }
+    let matches: Vec<(&str, Option<i64>)> = (commits.iter())
+        .filter(|(c, _)| hashes.get(*c).and_then(Option::as_deref) == Some(hash))
+        .map(|(c, t)| (*c, Some(*t)))
+        .collect();
+    let (newer, older) = by_time(&repo.top, &matches, Some(written), (w, w_here)).await;
+    let old_state = match w_here {
+        true => !older.is_empty(),
+        false => older.iter().any(|o| !recorded(parents, o)),
     };
-    let (Some(from_o), Some(from_n)) = (list(&from_o).await, list(&from_n).await) else {
-        return false;
-    };
-    if from_o.lines().count() > HISTORY_LIMIT {
-        return false;
+    if old_state {
+        HashMatch::No
+    } else if log.lines().count() >= WINDOW {
+        HashMatch::Cut
+    } else if newer.is_empty() {
+        HashMatch::No
+    } else {
+        HashMatch::Yes
     }
-    let after_n: std::collections::HashSet<&str> = from_n.lines().collect();
-    from_o.lines().all(|id| id == n || after_n.contains(id))
 }
 
 /// Whether `a` is an ancestor of (or is) `b`; `None` when git cannot say.
@@ -1151,7 +1133,11 @@ pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
             reason,
         };
         let written = item.run.as_ref().and_then(|r| unix_seconds(&r.started_at));
-        let mut verdict = checker.writer(&item.writer, written).await;
+        // The parents the writer's run recorded, when that run applied the writer's commit.
+        let parents = (item.run.as_ref())
+            .filter(|r| r.revision.commit == item.writer.commit)
+            .and_then(|r| r.parents.as_deref());
+        let mut verdict = checker.writer(&item.writer, written, parents).await;
         // A row whose last run kept an older writer (a depth-1 update that could not check
         // it): this configuration must contain that run's commit too, or it would undo that
         // run's change. Not when that run applied exactly the writer's files (an uncommitted
@@ -1162,7 +1148,8 @@ pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
                 && (r.config_hash.is_none() || r.config_hash != item.writer.config_hash)
         });
         if let (Some(v), Some(last)) = (verdict, last) {
-            let last_verdict = match checker.writer(last, written).await {
+            let last_parents = item.run.as_ref().and_then(|r| r.parents.as_deref());
+            let last_verdict = match checker.writer(last, written, last_parents).await {
                 Some(Verdict::Stale("not_contained")) => {
                     Some(Verdict::Stale("last_change_not_contained"))
                 }

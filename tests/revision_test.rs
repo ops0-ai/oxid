@@ -169,16 +169,16 @@ async fn test_containment() {
         worktree: current.revision.worktree.clone(),
         ..Revision::default()
     };
-    assert_eq!(c.writer(&own, None).await, Some(Verdict::Contained));
+    assert_eq!(c.writer(&own, None, None).await, Some(Verdict::Contained));
     let other = Revision {
         worktree: Some("elsewhere".into()),
         ..own
     };
     assert_eq!(
-        c.writer(&other, None).await,
+        c.writer(&other, None, None).await,
         Some(Verdict::Stale("dirty_writer"))
     );
-    assert_eq!(c.writer(&Revision::default(), None).await, None);
+    assert_eq!(c.writer(&Revision::default(), None, None).await, None);
 }
 
 #[tokio::test]
@@ -436,8 +436,9 @@ async fn test_same_second_revert_refused() {
 /// Atlantis's merge checkout: the writer is its local merge of the pull request's branch (never
 /// pushed, so absent here), then the forge merges the branch with a merge commit. The main
 /// line then holds the writer's tree twice, at the branch head (before the run) and at the
-/// forge's merge (after), with nothing else in between: contained. Also when the main line
-/// moved outside the configuration before the forge's merge (matched by the files' hash).
+/// forge's merge (after). The branch head is one of the parents the writer's run recorded:
+/// contained. Also when the main line moved outside the configuration before the forge's merge
+/// (matched by the files' hash). Without recorded parents (a 0.11.0 run): refused, as 0.11.0.
 #[tokio::test]
 async fn test_atlantis_merge_checkout() {
     for moved in [false, true] {
@@ -456,7 +457,9 @@ async fn test_atlantis_merge_checkout() {
             &["merge", "-q", "--no-ff", "-m", "atlantis-merge", "pr"],
         );
         let atlantis = git(p, &["rev-parse", "HEAD"]);
-        let wr = detect(p, &[], &[], false).await.revision;
+        let detected = detect(p, &[], &[], false).await;
+        let (wr, parents) = (detected.revision, detected.parents.unwrap());
+        assert!(parents.contains(&head), "{parents:?}");
         assert_eq!(
             wr.tree.as_deref().unwrap(),
             git(p, &["rev-parse", &format!("{head}^{{tree}}")])
@@ -489,10 +492,16 @@ async fn test_atlantis_merge_checkout() {
         let mut c = Checker::new(&current);
         let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
         assert_eq!(
-            c.contains_hashed(&atlantis, tree, Some(written), hash)
+            c.contains_recorded(&atlantis, tree, Some(written), hash, Some(&parents))
                 .await,
             Verdict::Contained,
             "moved: {moved}"
+        );
+        assert_eq!(
+            c.contains_hashed(&atlantis, tree, Some(written), hash)
+                .await,
+            Verdict::Stale("not_contained"),
+            "moved: {moved}, no parents recorded"
         );
     }
 }
@@ -613,50 +622,171 @@ async fn test_a_later_empty_commit_does_not_match_a_revert() {
     );
 }
 
-/// Second re-review: a branch stacked on the branch a forge merged after the run. Main R; A
-/// (a branch base, R + a.tf); B on A adds `gone` and is applied; the writer (absent) reverts B
-/// to A's tree; after its run main merges A (tree A's), then the stacked branch (B, `gone`).
-/// A reaches C through B too, not only through the merge of A: not the writer's, refused.
+/// A branch stacked on another (re-reviews 2 and 3). Main R; A (a branch base, R + a.tf); B on
+/// A adds `gone` and is applied; the writer (absent, parent B as its run recorded) reverts B to
+/// A's tree; after its run main takes A (by a merge, a squash, or a cherry-pick as "rebase and
+/// merge" does), then `feat` (B, `gone`). A is not one of the writer's parents: refused, however
+/// A landed.
 #[tokio::test]
-async fn test_a_stacked_branch_merged_later_does_not_match() {
+async fn test_a_stacked_branch_landed_later_does_not_match() {
+    for how in ["merge", "squash", "cherry-pick"] {
+        let d = repo();
+        let p = d.path();
+        let t = t0();
+        git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+        git(p, &["checkout", "-q", "-b", "base"]);
+        std::fs::write(p.join("a.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
+        let a = commit_at(p, t + 5, "a");
+        let wr = detect(p, &[], &[], false).await.revision;
+        git(p, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(
+            p.join("gone.tf"),
+            "resource \"terraform_data\" \"gone\" {}\n",
+        )
+        .unwrap();
+        let b = commit_at(p, t + 10, "gone");
+        let written = t + 20; // the writer's run (a revert of B, never pushed)
+        git(p, &["checkout", "-q", "main"]);
+        match how {
+            "merge" => {
+                git_at(p, t + 30, &["merge", "-q", "--no-ff", "-m", "base", "base"]);
+            }
+            "squash" => {
+                git(p, &["merge", "-q", "--squash", "base"]);
+                git_at(p, t + 30, &["commit", "-q", "-m", "base (squash)"]);
+            }
+            _ => {
+                git_at(p, t + 30, &["cherry-pick", &a]);
+            }
+        }
+        assert_eq!(
+            git(p, &["rev-parse", "HEAD^{tree}"]),
+            wr.tree.clone().unwrap()
+        );
+        git_at(p, t + 40, &["merge", "-q", "--no-ff", "-m", "feat", "feat"]);
+        let current = detect(p, &[], &[], false).await;
+        let mut c = Checker::new(&current);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+        let parents = [b.clone()];
+        assert_eq!(
+            c.contains_recorded(absent, tree, Some(written), hash, Some(&parents))
+                .await,
+            Verdict::Stale("not_contained"),
+            "{how}"
+        );
+    }
+}
+
+/// Re-review 3, a2: the writer is here, and a commit with its exact tree made before its run
+/// (on a parallel line, not one of its ancestors) is in this history: an old state, refused.
+#[tokio::test]
+async fn test_a_present_writer_is_not_matched_by_an_older_parallel_commit() {
     let d = repo();
     let p = d.path();
     let t = t0();
     git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
-    git(p, &["checkout", "-q", "-b", "base"]);
+    // A parallel line adds a.tf: tree {main, a}.
+    git(p, &["checkout", "-q", "-b", "side"]);
     std::fs::write(p.join("a.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
-    commit_at(p, t + 5, "a");
-    let wr = detect(p, &[], &[], false).await.revision;
-    git(p, &["checkout", "-q", "-b", "feat"]);
+    commit_at(p, t + 1, "side a");
+    // feat adds a.tf and gone; the writer W removes gone again: W's tree is side's.
+    git(p, &["checkout", "-q", "-b", "feat", "main"]);
+    std::fs::write(p.join("a.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
     std::fs::write(
         p.join("gone.tf"),
         "resource \"terraform_data\" \"gone\" {}\n",
     )
     .unwrap();
-    commit_at(p, t + 10, "gone");
-    let written = t + 20; // the writer's run (a revert of feat's commit, never pushed)
-    git(p, &["checkout", "-q", "main"]);
-    git_at(
-        p,
-        t + 30,
-        &["merge", "-q", "--no-ff", "-m", "merge base", "base"],
-    );
-    assert_eq!(
-        git(p, &["rev-parse", "HEAD^{tree}"]),
-        wr.tree.clone().unwrap()
-    );
+    commit_at(p, t + 5, "a and gone");
+    git(p, &["rm", "-q", "gone.tf"]);
+    let w = commit_at(p, t + 10, "remove gone");
+    let wr = writer_at(p, &w, "main").await;
+    let written = t + 20;
+    // C: main merges side, then feat's first commit (gone) only.
+    git_at(p, t + 30, &["merge", "-q", "--no-ff", "-m", "side", "side"]);
     git_at(
         p,
         t + 40,
-        &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"],
+        &["merge", "-q", "--no-ff", "-m", "feat~1", "feat~1"],
     );
     let current = detect(p, &[], &[], false).await;
     let mut c = Checker::new(&current);
-    let absent = "0123456789abcdef0123456789abcdef01234567";
     let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
     assert_eq!(
-        c.contains_hashed(absent, tree, Some(written), hash).await,
+        c.contains_hashed(&w, tree, Some(written), hash).await,
         Verdict::Stale("not_contained")
+    );
+}
+
+/// Re-review 3, a3: more commits than the history limit since the run, all with the writer's
+/// files (a revert of its change on the main line, then unrelated commits), hide whether an
+/// older commit has them: unknown, never contained.
+#[tokio::test]
+async fn test_a_cut_window_is_unknown() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    let o_tree = git(p, &["rev-parse", "HEAD^{tree}"]);
+    let wr = detect(p, &[], &[], false).await.revision;
+    std::fs::write(
+        p.join("gone.tf"),
+        "resource \"terraform_data\" \"gone\" {}\n",
+    )
+    .unwrap();
+    let change = commit_at(p, t + 10, "gone");
+    let written = t + 20; // the writer (absent) reverted `change`
+    git(p, &["rm", "-q", "gone.tf"]);
+    commit_at(p, t + 30, "revert gone");
+    // 2001 commits touching only README, fast.
+    let mut stream = String::new();
+    for i in 0..2001 {
+        let at = t + 31 + i;
+        let body = format!("{i}\n");
+        stream += &format!(
+            "commit refs/heads/main\ncommitter t <t@example.com> {at} +0000\ndata 1\nx\n\
+             {}M 100644 inline README\ndata {}\n{body}\n",
+            if i == 0 {
+                "from refs/heads/main^0\n"
+            } else {
+                ""
+            },
+            body.len()
+        );
+    }
+    let mut child = Command::new("git")
+        .current_dir(p)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    git(p, &["reset", "-q", "--hard", "main"]);
+    // This configuration then changes its files (so it is not the writer's own).
+    std::fs::write(p.join("later.tf"), "resource \"terraform_data\" \"l\" {}\n").unwrap();
+    commit_at(p, t + 3000, "later");
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let parents = [change];
+    assert_eq!(
+        c.contains_recorded(
+            absent,
+            Some(&o_tree),
+            Some(written),
+            wr.config_hash.as_deref(),
+            Some(&parents)
+        )
+        .await,
+        Verdict::Unknown("history_too_long")
     );
 }
 
@@ -726,13 +856,13 @@ async fn test_hashes_of_a_subdirectory_and_a_var_file() {
     }
 }
 
-/// An octopus merge of `k` branches, each with the writer's tree (made before its run), made
-/// after the run: up to 10 such branches are followed, more are not (each costs git calls).
+/// Re-review 3, b4: an octopus merge, after the run, of branches that each have the writer's
+/// tree (made before its run) is no proof: those branches are not the writer's recorded parents.
 #[tokio::test]
-async fn test_more_than_ten_older_matches_are_not_followed() {
+async fn test_an_octopus_merge_of_older_branches_does_not_match() {
     for (k, want) in [
-        (10, Verdict::Contained),
-        (11, Verdict::Stale("not_contained")),
+        (2, Verdict::Stale("not_contained")),
+        (3, Verdict::Stale("not_contained")),
     ] {
         let d = repo();
         let p = d.path();
@@ -782,4 +912,22 @@ fn test_carried_override_names_its_writer() {
     allow_stale_writers(vec![("terraform_data.b".into(), None)]);
     assert!(!stale_allowed("terraform_data.b", None));
     allow_stale_writers(Vec::new());
+}
+
+/// A partial clone is known by its promisor remote too (git 2.50 does not always set
+/// `extensions.partialClone`), and a run records its commit's parents.
+#[tokio::test]
+async fn test_promisor_remote_is_partial_and_parents_are_detected() {
+    let d = repo();
+    let p = d.path();
+    let base = git(p, &["rev-parse", "HEAD"]);
+    std::fs::write(p.join("b.tf"), "").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "b"]);
+    let r = detect(p, &[], &[], false).await;
+    assert!(!r.repo.as_ref().unwrap().partial);
+    assert_eq!(r.parents, Some(vec![base]));
+    git(p, &["config", "remote.origin.promisor", "true"]);
+    let r = detect(p, &[], &[], false).await;
+    assert!(r.repo.as_ref().unwrap().partial);
 }
