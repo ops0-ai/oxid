@@ -594,6 +594,70 @@ async fn test_a_later_empty_commit_does_not_match_a_revert() {
             .await,
         Verdict::Stale("not_contained")
     );
+    // The same history in a depth-2 clone (o, R's files before the run, is not in it): the
+    // empty commit is a lone match, which proves nothing there.
+    let shallow = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", p.display());
+    let dest = shallow.path().join("c");
+    git(
+        shallow.path(),
+        &["clone", "-q", "--depth", "2", &url, dest.to_str().unwrap()],
+    );
+    let current = detect(&dest, &[], &[], false).await;
+    assert!(current.repo.as_ref().unwrap().shallow);
+    let mut c = Checker::new(&current);
+    assert_eq!(
+        c.contains_hashed(absent, Some(&r_tree), Some(written), Some(&r_hash))
+            .await,
+        Verdict::Unknown("shallow")
+    );
+}
+
+/// Second re-review: a branch stacked on the branch a forge merged after the run. Main R; A
+/// (a branch base, R + a.tf); B on A adds `gone` and is applied; the writer (absent) reverts B
+/// to A's tree; after its run main merges A (tree A's), then the stacked branch (B, `gone`).
+/// A reaches C through B too, not only through the merge of A: not the writer's, refused.
+#[tokio::test]
+async fn test_a_stacked_branch_merged_later_does_not_match() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    git(p, &["checkout", "-q", "-b", "base"]);
+    std::fs::write(p.join("a.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
+    commit_at(p, t + 5, "a");
+    let wr = detect(p, &[], &[], false).await.revision;
+    git(p, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(
+        p.join("gone.tf"),
+        "resource \"terraform_data\" \"gone\" {}\n",
+    )
+    .unwrap();
+    commit_at(p, t + 10, "gone");
+    let written = t + 20; // the writer's run (a revert of feat's commit, never pushed)
+    git(p, &["checkout", "-q", "main"]);
+    git_at(
+        p,
+        t + 30,
+        &["merge", "-q", "--no-ff", "-m", "merge base", "base"],
+    );
+    assert_eq!(
+        git(p, &["rev-parse", "HEAD^{tree}"]),
+        wr.tree.clone().unwrap()
+    );
+    git_at(
+        p,
+        t + 40,
+        &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"],
+    );
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+    assert_eq!(
+        c.contains_hashed(absent, tree, Some(written), hash).await,
+        Verdict::Stale("not_contained")
+    );
 }
 
 /// The batched configuration hashes of a configuration in a subdirectory with a `-var-file`
@@ -714,5 +778,8 @@ fn test_carried_override_names_its_writer() {
     assert!(stale_allowed("terraform_data.b", Some("run-1")));
     assert!(!stale_allowed("terraform_data.b", Some("run-2")));
     assert!(!stale_allowed("terraform_data.c", Some("run-1")));
+    // A writer with no recorded run names no writer: such an entry lets nothing through.
+    allow_stale_writers(vec![("terraform_data.b".into(), None)]);
+    assert!(!stale_allowed("terraform_data.b", None));
     allow_stale_writers(Vec::new());
 }

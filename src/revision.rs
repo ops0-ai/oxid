@@ -110,7 +110,9 @@ pub fn stale_allowed(address: &str, writer: Option<&str>) -> bool {
     with(|p| {
         p.allow_stale
             || p.allow_stale_for.iter().any(|a| a == address)
-            || (p.allow_stale_writers.iter()).any(|(a, w)| a == address && w.as_deref() == writer)
+            // A writer without a recorded run is no writer to name: never carried.
+            || (p.allow_stale_writers.iter())
+                .any(|(a, w)| a == address && w.is_some() && w.as_deref() == writer)
     })
 }
 
@@ -639,6 +641,9 @@ async fn contains(
                 // branch a forge merge after the run brought in (see [`merged_branch`]).
                 let found = match exists {
                     true => !matches.is_empty(),
+                    // A shallow or partial clone may not hold the older commits with W's tree
+                    // (what W reverted to): a lone match there proves nothing.
+                    false if repo.shallow || repo.partial => false,
                     false => {
                         let mut found = false;
                         for (n, _) in matches.iter().filter(|(_, t)| after(*t)) {
@@ -649,7 +654,7 @@ async fn contains(
                             if !others.is_empty() && commits.len() > HISTORY_LIMIT {
                                 continue;
                             }
-                            if merged_branch(repo, &others, &[n], Same::Tree(w_tree)).await {
+                            if merged_branch(repo, c, &others, &[n], Same::Tree(w_tree)).await {
                                 found = true;
                                 break;
                             }
@@ -761,7 +766,7 @@ async fn config_hash_match(
     !newer.is_empty()
         && reached_older
         && (older.is_empty()
-            || (!w_here && whole && merged_branch(repo, &older, &newer, Same::Hash(hash)).await))
+            || (!w_here && whole && merged_branch(repo, c, &older, &newer, Same::Hash(hash)).await))
 }
 
 /// What a merge's first parent must not have (see [`merged_branch`]).
@@ -777,8 +782,16 @@ enum Same<'a> {
 /// non-first parent, whose first parent (the main line) has another tree or other files and does
 /// not contain it. That is Atlantis's merge checkout (W, its local merge of the branch, never
 /// pushed) and then the forge's merge of the branch. Anything else, an older commit with W's
-/// files followed by any later commit, is an old state that came back (team-trust T0).
-async fn merged_branch(repo: &Repo, older: &[&str], newer: &[&str], same: Same<'_>) -> bool {
+/// files followed by any later commit, is an old state that came back (team-trust T0). It
+/// must also reach C (`c`) only through that merge: a branch stacked on it (the change W
+/// reverted) merged later is not W's.
+async fn merged_branch(
+    repo: &Repo,
+    c: &str,
+    older: &[&str],
+    newer: &[&str],
+    same: Same<'_>,
+) -> bool {
     // Each pair costs git calls: a history with more such commits is not followed.
     if older.len() > 10 {
         return false;
@@ -814,13 +827,39 @@ async fn merged_branch(repo: &Repo, older: &[&str], newer: &[&str], same: Same<'
                     }
                 }
             };
-            if main_differs && is_ancestor(top, o, first).await == Some(false) {
+            if main_differs
+                && is_ancestor(top, o, first).await == Some(false)
+                && only_through(top, o, n, c).await
+            {
                 continue 'older;
             }
         }
         return false;
     }
     true
+}
+
+/// Whether every commit between `o` and `c` (`--ancestry-path o..c`) is `n` or after it
+/// (`--ancestry-path n..c`): `o` reaches `c` only through `n`.
+async fn only_through(top: &Path, o: &str, n: &str, c: &str) -> bool {
+    let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
+    let (from_o, from_n) = (format!("{o}..{c}"), format!("{n}..{c}"));
+    let list = |range: &str| {
+        let args = ["rev-list", "--ancestry-path", limit.as_str(), range];
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            git_ok(top, &args).await
+        }
+    };
+    let (Some(from_o), Some(from_n)) = (list(&from_o).await, list(&from_n).await) else {
+        return false;
+    };
+    if from_o.lines().count() > HISTORY_LIMIT {
+        return false;
+    }
+    let after_n: std::collections::HashSet<&str> = from_n.lines().collect();
+    from_o.lines().all(|id| id == n || after_n.contains(id))
 }
 
 /// Whether `a` is an ancestor of (or is) `b`; `None` when git cannot say.
