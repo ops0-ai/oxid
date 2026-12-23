@@ -91,31 +91,29 @@ impl Provider {
     }
 
     /// Whether `other` is the same key (a rekey must change it). An AWS key alias and the
-    /// key's ARN are the same key.
-    async fn same_key(&self, other: &Provider) -> bool {
-        match (self, other) {
+    /// key's ARN are the same key; an error when KMS cannot tell.
+    async fn same_key(&self, other: &Provider) -> Result<bool> {
+        Ok(match (self, other) {
             (Provider::Passphrase(a), Provider::Passphrase(b)) => a == b,
             (Provider::Tofu(a), Provider::Tofu(b)) => a == b,
-            _ => {
-                self.name() == other.name()
-                    && match (self.key_ref(), other.key_ref()) {
-                        (Some(a), Some(b)) => same_kms_key(self, a, b).await,
-                        _ => false,
-                    }
-            }
-        }
+            _ if self.name() != other.name() => false,
+            _ => match (self.key_ref(), other.key_ref()) {
+                (Some(a), Some(b)) => same_kms_key(self, a, b).await?,
+                _ => false,
+            },
+        })
     }
 }
 
 /// Whether KMS keys `a` and `b` of `p`'s provider are one key: the same name, or, for
 /// aws_kms, an alias and an ARN (or two aliases) that KMS resolves to the same key ARN.
-/// A key KMS does not describe counts as another key (fail closed).
-async fn same_kms_key(p: &Provider, a: &str, b: &str) -> bool {
+/// An error (with KMS's reason) when `DescribeKey` fails for either: the caller fails closed.
+async fn same_kms_key(p: &Provider, a: &str, b: &str) -> Result<bool> {
     if a == b {
-        return true;
+        return Ok(true);
     }
     if !matches!(p, Provider::AwsKms { .. }) {
-        return false;
+        return Ok(false);
     }
     let arn = |key: &str| {
         let Provider::AwsKms {
@@ -130,9 +128,12 @@ async fn same_kms_key(p: &Provider, a: &str, b: &str) -> bool {
             profile: profile.clone(),
         })
     };
-    match (arn(a).await, arn(b).await) {
-        (Some(x), Some(y)) => x == y,
-        _ => false,
+    let (x, y) = (arn(a).await, arn(b).await);
+    match (x, y) {
+        (Ok(x), Ok(y)) => Ok(x == y),
+        (Err(e), _) | (_, Err(e)) => Err(e.context(format!(
+            "cannot tell whether {a} and {b} are the same key (KMS DescribeKey)"
+        ))),
     }
 }
 
@@ -332,11 +333,13 @@ fn root_block() -> Result<(Option<EncryptionConfig>, Vars)> {
         .and_then(|w| w.terraform_settings.as_ref())
         .and_then(|t| t.encryption.clone());
     let cfg = super::tofu_encryption::merge(configured, super::tofu_encryption::from_env()?);
+    // Only a key provider that reads a variable fails on the variables (an invalid or unset
+    // one): `init` of any other configuration behaves as without a key.
     let vars = workspace
-        .map(|w| crate::executor::eval::build_variable_defaults(&w))
-        .transpose()?
-        .unwrap_or_default();
+        .map(|w| crate::executor::eval::build_variable_defaults(&w).map_err(|e| format!("{e:#}")))
+        .unwrap_or_else(|| Ok(Default::default()));
     let lookup = move |name: &str| -> Result<Option<String>> {
+        let vars = vars.as_ref().map_err(|e| anyhow!("{e}"))?;
         Ok(match vars.get(name).map(|v| v.unmarked()) {
             Some(crate::cty::Value::String(s)) => Some(s.to_string()),
             Some(crate::cty::Value::Null(_)) | None => None,
@@ -429,6 +432,12 @@ fn from_block(
                 if let Some(v) = literal(k)? {
                     settings.insert(k.to_string(), v.into());
                 }
+            }
+            let delegates = kp.config.get("impersonate_service_account_delegates");
+            if let Some(d) = super::tofu_encryption::list(delegates).with_context(|| {
+                format!("key_provider.gcp_kms.{kp_name}: `impersonate_service_account_delegates`")
+            })? {
+                settings.insert("impersonate_service_account_delegates".into(), d.into());
             }
             Provider::GcpKms { key, settings }
         }
@@ -763,19 +772,20 @@ pub(crate) async fn aws_decrypt_blob(p: &Provider, blob: &[u8]) -> Result<Vec<u8
 
 /// The ARN of `p`'s key (an alias, alias ARN, key id or key ARN), from KMS `DescribeKey`.
 #[cfg(feature = "aws")]
-async fn aws_key_arn(p: Provider) -> Option<String> {
+async fn aws_key_arn(p: Provider) -> Result<String> {
     let Provider::AwsKms { key_id, .. } = &p else {
-        return None;
+        bail!("not an aws_kms key provider");
     };
     let out = aws_client(&p)
-        .await
-        .ok()?
+        .await?
         .describe_key()
         .key_id(key_id)
         .send()
         .await
-        .ok()?;
-    out.key_metadata()?.arn().map(str::to_string)
+        .map_err(|e| anyhow!("{key_id}: {}", aws_reason(&e)))?;
+    (out.key_metadata().and_then(|m| m.arn()))
+        .map(str::to_string)
+        .with_context(|| format!("{key_id}: KMS returned no key ARN"))
 }
 
 #[cfg(not(feature = "aws"))]
@@ -789,8 +799,8 @@ pub(crate) async fn aws_decrypt_blob(_: &Provider, _: &[u8]) -> Result<Vec<u8>> 
 }
 
 #[cfg(not(feature = "aws"))]
-async fn aws_key_arn(_: Provider) -> Option<String> {
-    None
+async fn aws_key_arn(_: Provider) -> Result<String> {
+    bail!("aws_kms needs oxid built with the `aws` feature")
 }
 
 #[cfg(feature = "aws")]
@@ -913,15 +923,18 @@ async fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
         let stored = meta["kms_key_id"]
             .as_str()
             .or(meta["kms_encryption_key"].as_str());
-        let same = match stored {
-            Some(s) => same_kms_key(&cfg.provider, s, want).await,
-            None => false,
+        let (same, why) = match stored {
+            Some(s) => match same_kms_key(&cfg.provider, s, want).await {
+                Ok(same) => (same, String::new()),
+                Err(e) => (false, format!(" ({e:#})")),
+            },
+            None => (false, String::new()),
         };
         if !same {
             return Err(mismatch(
                 format!(
-                    "this workspace's key {} was wrapped by {}, not the configured {}: configure \
-                     the same key on every runner. Nothing was written.",
+                    "this workspace's key {} was wrapped by {}, not the configured {}{why}: \
+                     configure the same key on every runner. Nothing was written.",
                     row.kid,
                     stored.unwrap_or("another key"),
                     cfg.provider.describe()
@@ -1590,7 +1603,7 @@ async fn old_and_new() -> Result<(KeyConfig, KeyConfig)> {
              as {PASSPHRASE_ENV} (or the `encryption` block)"
         )
     })?;
-    if old.provider.same_key(&new.provider).await {
+    if old.provider.same_key(&new.provider).await? {
         bail!("the new key is the current key: configure a different one");
     }
     Ok((old, new))

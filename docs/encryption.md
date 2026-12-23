@@ -39,15 +39,20 @@ terraform {
 - `openbao` takes `key_name` (a transit key), `address` (or `BAO_ADDR`), `token` (or
   `BAO_TOKEN`), `key_length` (16, 32 or 64) and `transit_engine_path` (default `/transit`).
   Each data key comes from the transit engine's `datakey` endpoint, as in OpenTofu.
+  `BAO_CACERT`, `BAO_SKIP_VERIFY` and `BAO_NAMESPACE` are read, and a standby node's redirect
+  is followed; `BAO_CAPATH`, `BAO_CLIENT_CERT`, `BAO_CLIENT_KEY` and `BAO_TLS_SERVER_NAME` are
+  refused by name.
 - `external` takes `command`, a program that speaks OpenTofu's external key provider protocol
-  (version 1). It runs on every key unwrap that is not cached, with a one minute timeout.
+  (version 1). It runs on every key unwrap that is not cached, with a one minute timeout, and
+  gets the environment providers get: no `OXID_STATE_*`, `TF_ENCRYPTION`, database URLs or
+  variables a key provider reads.
 - An `aws_kms` alias and the key's ARN (or the alias ARN) name the same key: when the
   configured key and the one a workspace was encrypted with differ as text, oxid asks KMS
   (`DescribeKey`) whether they are one key, so that runner needs `kms:DescribeKey`.
 - A key provider setting oxid does not use (an `aws_kms` `assume_role` or `endpoints` block, say)
-  is refused by name. `init`, `plan` and `apply` check the whole key setup before they read,
-  create or download anything; a variable the key reads that has no value is left to the first
-  state access.
+  is refused by name. `init` of a new workspace checks the whole key setup before it imports,
+  creates or downloads anything; a workspace that already holds plain state is warned about and
+  stays plain, and a variable the key reads that has no value is left to the first state access.
 - The block can also come from `TF_ENCRYPTION` (merged with the configuration's block, as
   OpenTofu merges them), or from `OXID_STATE_ENCRYPTION`, which wins over both. Without a block, or when its `state` target names no key Oxid uses (`unencrypted`, say), `OXID_STATE_PASSPHRASE` is used.
 - Only the `state` target's key provider is used for oxid's own state.

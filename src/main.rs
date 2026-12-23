@@ -2138,8 +2138,6 @@ async fn cmd_init(
     }
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
-    // A wrong key setup is refused before anything is read, created or downloaded.
-    state::keys::check_setup()?;
     // The workspace rule: where the state lands, and which Terraform workspace
     // is read.
     let dest = selected_workspace_name(cli)?;
@@ -2182,6 +2180,12 @@ async fn cmd_init(
         }
         _ => true,
     };
+    // A new workspace's first write makes its key: a key setup oxid cannot honour is refused
+    // now, before anything is imported, created or downloaded. A workspace with state keeps
+    // the warning and stays plain, as before.
+    if fresh {
+        state::keys::check_setup()?;
+    }
     if let (Some(b), Some(ws), false) = (&backend, &ws_now, fresh) {
         match (cli.adopt_lineage, &configured) {
             (true, Some(c)) => adopt_backend_lineage(cli, &**b, ws, c, config_path, &tf_ws).await?,
@@ -3178,7 +3182,8 @@ fn refuse_unencrypted(
         format!(
             "terraform.encryption.{target} sets `enforced = true`, and `{command}` would write \
              {what} unencrypted: the block names no key oxid encrypts its state with (a pbkdf2, \
-             aws_kms or gcp_kms key provider in the `state` target's aes_gcm method), or that \
+             aws_kms, gcp_kms, openbao or external key provider in the `state` target's aes_gcm \
+             method), or that \
              key cannot be read. Configure one (or set OXID_STATE_PASSPHRASE), or remove \
              `enforced = true`."
         ),
