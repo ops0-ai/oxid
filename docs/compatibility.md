@@ -103,7 +103,6 @@ changed.
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
 | variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |
 | state import from backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |
-| Windows (WSL works) | n/a |
 | Terragrunt (it reads `oxid -version` as a Terraform version and stops) | n/a |
 | modules in YAML configurations | load |
 | module sources other than local, registry, git and https (`s3::`, `gcs::`, `hg::`) | `init` |
@@ -111,7 +110,8 @@ changed.
 From 0.11, these work: the `cloud` block and `backend "remote"` (state import from HCP Terraform,
 read only), state import from `gcs`, `http`, `pg`, `azurerm` (from 0.11.1) and an `s3` backend with `role_arn`,
 `assume_role` or `assume_role_with_web_identity`, `-backend-config`, and encrypting oxid's own
-state with a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key ([encryption at rest](encryption.md)).
+state with a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key ([encryption at rest](encryption.md)). From
+0.11.1, oxid runs natively on Windows ([Windows](windows.md)).
 
 From 0.11.1, `ephemeral` resource blocks work, as in OpenTofu 1.11: with `count`, `for_each`,
 `enabled`, `depends_on`, `provider` and conditions. Plan opens every instance (one whose

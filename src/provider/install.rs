@@ -428,7 +428,16 @@ fn implicit_dirs() -> Vec<PathBuf> {
     };
     let mut dirs = Vec::new();
     let home = env("HOME");
-    if let Some(h) = &home {
+    if cfg!(windows) {
+        // `%APPDATA%\terraform.d\plugins`, then go-userdirs' `%APPDATA%\HashiCorp\Terraform`.
+        let app_data = crate::svchost::app_data();
+        dirs.extend(
+            app_data
+                .iter()
+                .map(|d| d.join("terraform.d").join("plugins")),
+        );
+        dirs.extend(app_data.map(|d| d.join("HashiCorp").join("Terraform").join("plugins")));
+    } else if let Some(h) = &home {
         dirs.push(h.join(".terraform.d").join("plugins"));
     }
     if let Some(x) = env("XDG_DATA_HOME") {

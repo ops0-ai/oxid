@@ -130,9 +130,19 @@ pub fn token_env_host(name: &str) -> String {
         .replace('\u{0}', "-")
 }
 
+/// The home directory as go-homedir finds it: `HOME`, then on Windows `USERPROFILE`.
 pub(crate) fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
+    let var = |k: &str| std::env::var_os(k).filter(|h| !h.is_empty());
+    var("HOME")
+        .or_else(|| cfg!(windows).then(|| var("USERPROFILE")).flatten())
+        .map(PathBuf::from)
+}
+
+/// Windows: the roaming application data directory (`%APPDATA%`), where OpenTofu keeps its
+/// CLI configuration (`tofu.rc`, `terraform.rc`, `terraform.d`).
+pub(crate) fn app_data() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
@@ -150,7 +160,16 @@ pub(crate) fn cli_config_files() -> Vec<PathBuf> {
     if let Some(f) = env("TF_CLI_CONFIG_FILE").or_else(|| env("TERRAFORM_CONFIG")) {
         return vec![f];
     }
-    if let Some(home) = home() {
+    // Windows: `%APPDATA%\tofu.rc` (or `terraform.rc`) and `%APPDATA%\terraform.d`, no XDG.
+    if cfg!(windows) {
+        if let Some(dir) = app_data() {
+            let (new, legacy) = (dir.join("tofu.rc"), dir.join("terraform.rc"));
+            files.push(match !new.exists() && legacy.exists() {
+                true => legacy,
+                false => new,
+            });
+        }
+    } else if let Some(home) = home() {
         let (new, legacy) = (home.join(".tofurc"), home.join(".terraformrc"));
         files.push(match &xdg {
             Some(x) if !new.exists() && !legacy.exists() => x.join("opentofu").join("tofurc"),
@@ -158,12 +177,15 @@ pub(crate) fn cli_config_files() -> Vec<PathBuf> {
             _ => new,
         });
     }
-    let dir = home()
-        .map(|h| h.join(".terraform.d"))
-        .map(|d| match (&xdg, d.exists()) {
-            (Some(x), false) => x.join("opentofu"),
-            _ => d,
-        });
+    let dir = match cfg!(windows) {
+        true => app_data().map(|d| d.join("terraform.d")),
+        false => home()
+            .map(|h| h.join(".terraform.d"))
+            .map(|d| match (&xdg, d.exists()) {
+                (Some(x), false) => x.join("opentofu"),
+                _ => d,
+            }),
+    };
     if let Some(Ok(entries)) = dir.map(std::fs::read_dir) {
         let mut found: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
