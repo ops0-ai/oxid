@@ -86,43 +86,108 @@ pub fn query_view_schema(schema: &str) -> Result<String> {
     Ok(views)
 }
 
-/// Source of `<views>.oxid_redact(attrs, marks)`: `attrs` with every top-level attribute a mark
-/// in `marks` (a `sensitive_attrs` array) points into, and every other one (but `id`) with a
-/// string that shows a string of those (a provider's copy, `terraform_data.output`: equal, or
-/// containing one of 4+ characters, as `engine::Secrets`), replaced by `"(sensitive value)"`.
-/// Fails closed: NULL when either is not of the expected shape or a mark is not a string. As
-/// `sqlite::redact_sql` (the words of a dynamic value's type are no secret).
-/// `oxid query` refuses views whose function has another source (made by an earlier version).
-const REDACT_SQL: &str = "
-SELECT CASE
-  WHEN jsonb_typeof(attrs) IS DISTINCT FROM 'object'
-    OR jsonb_typeof(marks) IS DISTINCT FROM 'array' THEN NULL
-  WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(marks) e WHERE jsonb_typeof(e) <> 'string')
-    THEN NULL
-  ELSE attrs || COALESCE((SELECT jsonb_object_agg(k, to_jsonb('(sensitive value)'::text))
-    FROM (SELECT split_part(m, '[', 1) AS k FROM jsonb_array_elements_text(marks) m
-      UNION SELECT t.key FROM jsonb_each(attrs) t
-      WHERE t.key <> 'id' AND EXISTS (SELECT 1
-        FROM jsonb_path_query(t.value, 'strict $.**') l,
-          (SELECT split_part(m, '[', 1) AS mk FROM jsonb_array_elements_text(marks) m) m,
-          jsonb_path_query(attrs -> m.mk, 'strict $.**') s
-        WHERE m.mk <> 'id' AND jsonb_typeof(l) = 'string' AND jsonb_typeof(s) = 'string'
-          AND s #>> '{}' NOT IN ('', 'bool', 'number', 'string', 'dynamic', 'list', 'map',
-            'set', 'object', 'tuple')
-          AND (l #>> '{}' = s #>> '{}'
-            OR (length(s #>> '{}') >= 4 AND strpos(l #>> '{}', s #>> '{}') > 0)))) s
-    WHERE attrs ? k), '{}'::jsonb)
-END
-";
+/// The version of `<views>.oxid_redact` this oxid makes, in the function's comment: `oxid query`
+/// refuses views made with another (an earlier one missed values copied from sensitive ones).
+const REDACT_VERSION: u32 = 2;
+const REDACT_COMMENT: &str = "oxid query redaction ";
 
-/// The rest of `CREATE FUNCTION <views>.oxid_redact(attrs jsonb, marks jsonb)`: its own search
-/// path, as it sees raw values, so a caller's search path must not choose the functions and
-/// operators it runs.
-fn redact_function_body() -> String {
-    format!(
-        "RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp \
-         AS $f${REDACT_SQL}$f$"
-    )
+/// `<views>.oxid_redact(attrs, marks, source, source_marks)`, as
+/// `engine::query_redacted` (which SQLite runs): `attrs` with each top-level attribute a mark
+/// in `marks` points into, and each other one but `id` showing a value `source` holds under
+/// `source_marks`, read `"(sensitive value)"`. A string shows a string value when it equals
+/// it or, for one of 4+ characters, contains it, also as JSON escapes it; a number or boolean
+/// when it equals one. The words of a dynamic value's type are no secret. Fails closed: NULL
+/// when `attrs` is not an object or a marks argument is not an array of strings (a NULL
+/// `source` has no secrets). Each row's secrets are read once (the long ones as `LIKE`
+/// patterns, matched in C by `LIKE ANY`). Its own search path: it sees raw values, so a caller's search path must not
+/// choose the functions and operators it runs.
+fn redact_function_sql(views: &str) -> [String; 3] {
+    [
+        format!(
+            r#"CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb,
+  source jsonb, source_marks jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE
+  typed text := chr(1) || 'oxid:typed';
+  masked text[] := '{{}}';
+  exact text[] := '{{}}';
+  long text[] := '{{}}';
+  scalars jsonb[] := '{{}}';
+  w text; m text; top text; step text; v jsonb; leaf jsonb; s text; e text; k text; val jsonb;
+BEGIN
+  IF jsonb_typeof(attrs) IS DISTINCT FROM 'object' OR jsonb_typeof(marks) IS DISTINCT FROM 'array'
+    OR EXISTS (SELECT 1 FROM jsonb_array_elements(marks) x WHERE jsonb_typeof(x) <> 'string') THEN
+    RETURN NULL;
+  END IF;
+  SELECT coalesce(array_agg(split_part(x, '[', 1)), '{{}}') INTO masked
+    FROM jsonb_array_elements_text(marks) x;
+  IF source IS NOT NULL THEN
+    IF jsonb_typeof(source) IS DISTINCT FROM 'object'
+      OR jsonb_typeof(source_marks) IS DISTINCT FROM 'array'
+      OR EXISTS (SELECT 1 FROM jsonb_array_elements(source_marks) x
+        WHERE jsonb_typeof(x) <> 'string') THEN
+      RETURN NULL;
+    END IF;
+    FOR m IN SELECT jsonb_array_elements_text(source_marks) LOOP
+      top := split_part(m, '[', 1);
+      CONTINUE WHEN top = 'id' OR NOT source ? top;
+      -- The value the mark's path points to (`input["k"][0]`), else its whole attribute.
+      v := source -> top;
+      FOR step IN SELECT x[1] FROM regexp_matches(substr(m, length(top) + 1),
+          E'\\[("(?:[^"\\\\]|\\\\.)*"|[0-9]+)\\]', 'g') x LOOP
+        IF jsonb_typeof(v) = 'object' AND v ? typed THEN v := v -> typed -> 1; END IF;
+        v := CASE WHEN left(step, 1) = '"' THEN v -> (step::jsonb #>> '{{}}')
+          ELSE v -> step::int END;
+        EXIT WHEN v IS NULL;
+      END LOOP;
+      v := coalesce(v, source -> top);
+      FOR leaf IN SELECT jsonb_path_query(v, 'strict $.**') LOOP
+        IF jsonb_typeof(leaf) IN ('number', 'boolean') THEN
+          scalars := scalars || leaf;
+        ELSIF jsonb_typeof(leaf) = 'string' THEN
+          s := leaf #>> '{{}}';
+          CONTINUE WHEN s IN ('', 'bool', 'number', 'string', 'dynamic', 'list', 'map', 'set',
+            'object', 'tuple');
+          -- As JSON escapes it too (a copy inside a JSON document).
+          e := to_jsonb(s)::text;
+          e := substr(e, 2, length(e) - 2);
+          FOREACH w IN ARRAY CASE WHEN e = s THEN ARRAY[s] ELSE ARRAY[s, e] END LOOP
+            exact := exact || w;
+            -- `LIKE '%<x>%'`, its `\`, `%` and `_` escaped.
+            IF char_length(s) >= 4 THEN
+              long := long || ('%' || replace(replace(replace(w, E'\\', E'\\\\'), '%', E'\\%'),
+                '_', E'\\_') || '%');
+            END IF;
+          END LOOP;
+        END IF;
+      END LOOP;
+    END LOOP;
+  END IF;
+  IF cardinality(exact) > 0 OR cardinality(scalars) > 0 THEN
+    FOR k, val IN SELECT key, value FROM jsonb_each(attrs) LOOP
+      CONTINUE WHEN k = 'id' OR k = ANY(masked);
+      IF EXISTS (SELECT 1 FROM jsonb_path_query(val, 'strict $.**') l WHERE
+          CASE jsonb_typeof(l)
+            WHEN 'string' THEN (l #>> '{{}}') = ANY(exact) OR (l #>> '{{}}') LIKE ANY(long)
+            WHEN 'number' THEN l = ANY(scalars)
+            WHEN 'boolean' THEN l = ANY(scalars)
+            ELSE false END) THEN
+        masked := masked || k;
+      END IF;
+    END LOOP;
+  END IF;
+  RETURN attrs || coalesce((SELECT jsonb_object_agg(x, to_jsonb('(sensitive value)'::text))
+    FROM unnest(masked) x WHERE attrs ? x), '{{}}'::jsonb);
+END
+$f$"#
+        ),
+        format!(
+            "COMMENT ON FUNCTION {views}.oxid_redact(jsonb, jsonb, jsonb, jsonb) IS \
+             '{REDACT_COMMENT}{REDACT_VERSION}'"
+        ),
+        // The one earlier versions made (its views are made again with the new one).
+        format!("DROP FUNCTION IF EXISTS {views}.oxid_redact(jsonb, jsonb)"),
+    ]
 }
 
 /// A column of a query view of `table` (read as `r`): secrets redacted, as
@@ -139,19 +204,26 @@ fn query_view_column(
     let quoted = format!("\"{}\"", column.replace('"', "\"\""));
     let expr = match (table, column) {
         ("resources", "attributes_json") => {
-            format!("{views}.oxid_redact(r.attributes_json, r.sensitive_attrs)")
+            format!(
+                "{views}.oxid_redact(r.attributes_json, r.sensitive_attrs, r.attributes_json, \
+                 r.sensitive_attrs)"
+            )
         }
         ("resources", "private") => "NULL::bytea".to_string(),
         // History is stored masked (0.5.0 on): rows marked so when written are shown as
-        // stored. Older rows are masked by the resource's marks, or, once it is gone, show
-        // nothing but `id`.
+        // stored, but for copies of the resource's sensitive values (rows written before
+        // 0.11.1 kept them). Older rows are masked by the resource's marks, or, once it is
+        // gone, show nothing but `id`.
         ("resource_history", "attributes_json") => format!(
-            "CASE WHEN {} THEN r.attributes_json ELSE \
-             {views}.oxid_redact(r.attributes_json, COALESCE((SELECT x.sensitive_attrs FROM \
+            "CASE WHEN {} THEN COALESCE((SELECT {views}.oxid_redact(r.attributes_json, \
+             '[]'::jsonb, x.attributes_json, x.sensitive_attrs) FROM {schema}.resources x \
+             WHERE x.workspace_id = r.workspace_id AND x.address = r.address), \
+             r.attributes_json) ELSE (SELECT {views}.oxid_redact(r.attributes_json, m.m, \
+             r.attributes_json, m.m) FROM (SELECT COALESCE((SELECT x.sensitive_attrs FROM \
              {schema}.resources x WHERE x.workspace_id = r.workspace_id AND x.address = \
              r.address), (SELECT COALESCE(jsonb_agg(k), '[]'::jsonb) FROM jsonb_object_keys(\
              CASE WHEN jsonb_typeof(r.attributes_json) = 'object' THEN r.attributes_json END) k \
-             WHERE k <> 'id'))) END",
+             WHERE k <> 'id')) AS m) m) END",
             match columns.iter().any(|c| c == "stored_masked") {
                 true => "r.stored_masked = 1",
                 false => "false",
@@ -198,6 +270,18 @@ async fn query_view_select(
 /// only appended, which it allows.
 async fn refresh_views(tx: &mut sqlx::PgConnection, schema: &str, tables: &[&str]) -> Result<()> {
     let views = query_view_schema(schema)?;
+    let made: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NOT NULL")
+        .bind(&views)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !made {
+        return Ok(());
+    }
+    // The views call this version's function.
+    let [function, comment, _] = redact_function_sql(&views);
+    for sql in [function, comment] {
+        sqlx::query(&sql).execute(&mut *tx).await?;
+    }
     for &table in tables {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(format!("{views}.{table}"))
@@ -421,21 +505,22 @@ impl PostgresBackend {
     /// Create the `oxid query` role if needed, let the current user switch to it, and give it
     /// SELECT on a view of each of oxid's tables in [`query_view_schema`], with secrets
     /// redacted, and nothing else (none on the tables themselves). With `password` the role
-    /// can log in (for `OXID_QUERY_DATABASE_URL`); without, it is NOLOGIN. Idempotent; re-run
-    /// after upgrading oxid so new tables and columns are readable.
+    /// can log in (for `OXID_QUERY_DATABASE_URL`) with it; without, a new role is NOLOGIN and
+    /// an existing one keeps its login and password. Idempotent; re-run after upgrading oxid so
+    /// new tables and columns are readable.
     pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
         let (role, schema) = (&self.query_role, &self.schema);
         self.require_admin_login("setup-query-role").await?;
         // DDL takes no bind parameters: let the server quote the password (correct whatever
         // standard_conforming_strings is).
-        let login: String = match password {
-            Some(p) => {
+        let login: Option<String> = match password {
+            Some(p) => Some(
                 sqlx::query_scalar("SELECT format('LOGIN PASSWORD %L', $1::text)")
                     .bind(p)
                     .fetch_one(&self.pool)
-                    .await?
-            }
-            None => "NOLOGIN".to_string(),
+                    .await?,
+            ),
+            None => None,
         };
         let existing: Vec<String> = sqlx::query_scalar(
             "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1",
@@ -467,18 +552,18 @@ impl PostgresBackend {
         let as_owner = enforced
             .as_ref()
             .map(|e| format!("SET LOCAL ROLE {}", e.owner_role));
-        let mut statements = vec![
-            format!(
-                "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
+        let mut statements = vec![format!(
+            "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
                  EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
-            ),
-            format!("ALTER ROLE {role} {login}"),
+        )];
+        statements.extend(login.map(|login| format!("ALTER ROLE {role} {login}")));
+        statements.extend([
             format!("GRANT {role} TO CURRENT_USER"),
             // The role reads the redacted views only, never the tables (grants from earlier
             // versions are revoked).
             format!("REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {role}"),
             format!("REVOKE ALL ON SCHEMA {schema} FROM {role}"),
-        ];
+        ]);
         if let Some(e) = &enforced {
             // Writers fall back to it with SET ROLE for `oxid query` (granted as this login,
             // which holds ADMIN on the role).
@@ -494,16 +579,15 @@ impl PostgresBackend {
                  RAISE EXCEPTION 'schema {views} is not owned by oxid''s database user'; \
                  END IF; END $$"
             ),
-            format!(
-                "CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {}",
-                redact_function_body()
-            ),
         ]);
+        let [function, comment, drop_old] = redact_function_sql(&views);
+        statements.extend([function, comment]);
         for table in &tables {
             let select = query_view_select(&mut tx, &views, schema, table).await?;
             statements.push(format!("DROP VIEW IF EXISTS {views}.{table}"));
             statements.push(format!("CREATE VIEW {views}.{table} AS {select}"));
         }
+        statements.push(drop_old);
         statements.push(format!("GRANT USAGE ON SCHEMA {views} TO {role}"));
         let view_names: Vec<String> = tables.iter().map(|t| format!("{views}.{t}")).collect();
         statements.push(format!(
@@ -2539,24 +2623,44 @@ impl StateBackend for PostgresBackend {
                           AND EXISTS (SELECT 1 FROM pg_class h WHERE h.relnamespace = n.oid
                               AND h.relname = 'resource_history' AND h.relkind = 'r')
                           AND has_any_column_privilege(c.oid, 'SELECT'))
-                    AND (SELECT prosrc FROM pg_proc
-                        WHERE oid = to_regprocedure($1 || '.oxid_redact(jsonb,jsonb)')) = $3
                     AND set_config('search_path', $1, true) IS NOT NULL",
             )
             .bind(&views)
             .bind(oxid_tables())
-            .bind(REDACT_SQL)
             .fetch_one(&mut *tx)
             .await
             .context("Failed to check the query role's access")?;
             if !ready {
                 anyhow::bail!(
                     "oxid query reads state through redacted views that the query role {} \
-                     cannot use yet (or an earlier oxid made them, or it can still read the \
-                     tables themselves); re-run \
+                     cannot use yet (or it can still read the tables themselves); re-run \
                      `oxid state setup-query-role` as the oxid database user",
                     self.query_role
                 );
+            }
+            // The redaction the views were made with (`redact_function_sql`).
+            let comments: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT obj_description(p.oid, 'pg_proc') FROM pg_proc p
+                 WHERE p.pronamespace = to_regnamespace($1) AND p.proname = 'oxid_redact'",
+            )
+            .bind(&views)
+            .fetch_all(&mut *tx)
+            .await
+            .context("Failed to check the query views' redaction")?;
+            let made = (comments.iter().flatten())
+                .filter_map(|c| c.strip_prefix(REDACT_COMMENT)?.parse::<u32>().ok())
+                .max();
+            match made {
+                Some(v) if v > REDACT_VERSION => anyhow::bail!(
+                    "the query views were made by a newer oxid (redaction version {v}): \
+                     upgrade oxid to query this state"
+                ),
+                Some(v) if v == REDACT_VERSION => {}
+                _ => anyhow::bail!(
+                    "the query views were made by an earlier oxid, whose redaction shows values \
+                     copied from sensitive ones: run `oxid state setup-query-role` again as the \
+                     oxid database user (the query role keeps its login and password)"
+                ),
             }
             let rows = sqlx::query(sql).fetch_all(&mut *tx).await.with_context(|| {
                 match role_exists {

@@ -8155,31 +8155,98 @@ pub fn masked_at(
     (Some(&shown) != at(state).as_ref()).then_some(shown)
 }
 
-/// `state` as stored in `resource_history`: masked by `marks`, and strings showing a marked
+/// `state` as stored in `resource_history`: masked by `marks`, and values showing a marked
 /// value, so history holds no secret even once the resource and its marks are gone from state.
 pub fn history_attributes(state: &serde_json::Value, marks: &[String]) -> Result<String> {
-    // A value the provider copied from a marked one (`terraform_data.output`) shows it too.
-    let mut own = Vec::new();
-    masked_strings(marks, state, &mut own);
-    Ok(serde_json::to_string(&history_masked(
-        state,
-        marks,
-        &Secrets::new(&own)?,
-    ))?)
+    let own = own_secrets(state, marks)?;
+    Ok(serde_json::to_string(&history_masked(state, marks, &own))?)
 }
 
-/// Secret strings to mask, matched in one pass however many there are: a value shows one
-/// when it equals it or, for secrets of 4+ characters, contains it.
+/// The values `state` holds under the saved marks `marks`, to find the copies a provider makes
+/// of them (`terraform_data.output`): its strings, and its numbers and booleans.
+pub fn own_secrets(state: &serde_json::Value, marks: &[String]) -> Result<Secrets> {
+    let mut strings = Vec::new();
+    masked_strings(marks, state, &mut strings);
+    let mut secrets = Secrets::new(&strings)?;
+    if marks.iter().any(|k| k != "id") {
+        let mut plain = state.clone();
+        crate::cty::json::strip_wrappers(&mut plain);
+        for k in marks.iter().filter(|k| *k != "id") {
+            if let Some(v) = crate::cty::path::marked_value(&plain, k) {
+                scalars(v, &mut secrets.scalars);
+            }
+        }
+    }
+    Ok(secrets)
+}
+
+/// The number and boolean leaves of `v`.
+fn scalars(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+    match v {
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => out.push(v.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|i| scalars(i, out)),
+        serde_json::Value::Object(m) => m.values().for_each(|i| scalars(i, out)),
+        _ => {}
+    }
+}
+
+/// What `oxid query` shows of `attrs` (a JSON object): each top-level attribute a mark in
+/// `marks` points into, and each other one but `id` showing a value `source` holds under
+/// `source_marks` (see [`own_secrets`]), read [`SENSITIVE_VALUE`]. `None` (shown as NULL)
+/// when `attrs` is not an object.
+pub fn query_redacted(
+    attrs: &serde_json::Value,
+    marks: &[String],
+    source: &serde_json::Value,
+    source_marks: &[String],
+) -> Result<Option<serde_json::Value>> {
+    let Some(obj) = attrs.as_object() else {
+        return Ok(None);
+    };
+    let mut keys: Vec<&str> = marks
+        .iter()
+        .map(|m| crate::cty::path::path_steps(m).0)
+        .collect();
+    let secrets = own_secrets(source, source_marks)?;
+    if !secrets.is_empty() {
+        for (k, v) in obj {
+            let mut found = Vec::new();
+            if k != "id" && !keys.contains(&k.as_str()) {
+                revealing(v, k, &secrets, &mut found);
+            }
+            if !found.is_empty() {
+                keys.push(k);
+            }
+        }
+    }
+    let mut shown = obj.clone();
+    for k in keys {
+        if let Some(v) = shown.get_mut(k) {
+            *v = SENSITIVE_VALUE.into();
+        }
+    }
+    Ok(Some(shown.into()))
+}
+
+/// Secret values to mask, matched in one pass however many there are: a string shows one when
+/// it equals it or, for secrets of 4+ characters, contains it, also as JSON escapes it (a copy
+/// inside a JSON document); a number or boolean when it equals one of `scalars`.
 pub struct Secrets {
     exact: std::collections::HashSet<String>,
     contained: Option<aho_corasick::AhoCorasick>,
+    scalars: Vec<serde_json::Value>,
 }
 
 impl Secrets {
     pub fn new(secrets: &[String]) -> Result<Self> {
-        let long: Vec<&String> = secrets.iter().filter(|s| s.len() >= 4).collect();
+        let escaped = secrets.iter().filter_map(|s| {
+            let json = serde_json::to_string(s).ok()?;
+            let inner = &json[1..json.len() - 1];
+            (inner != s).then(|| inner.to_string())
+        });
+        let all: Vec<String> = secrets.iter().cloned().chain(escaped).collect();
+        let long: Vec<&String> = all.iter().filter(|s| s.chars().count() >= 4).collect();
         Ok(Self {
-            exact: secrets.iter().cloned().collect(),
             contained: match long.is_empty() {
                 true => None,
                 false => Some(
@@ -8187,11 +8254,13 @@ impl Secrets {
                         .context("too many sensitive values to mask")?,
                 ),
             },
+            exact: all.into_iter().collect(),
+            scalars: Vec::new(),
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty()
+        self.exact.is_empty() && self.scalars.is_empty()
     }
 }
 
@@ -8204,7 +8273,7 @@ pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
         }
         serde_json::Value::Array(items) => items.iter().any(|v| reveals(v, secrets)),
         serde_json::Value::Object(m) => m.values().any(|v| reveals(v, secrets)),
-        _ => false,
+        v => secrets.scalars.contains(v),
     }
 }
 

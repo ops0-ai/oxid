@@ -93,14 +93,48 @@ async fn check_query_redacts_secrets(
             "id": name, "input": value, "output": value,
             "triggers_replace": null, "note": typed("string".into(), "visible".into()),
         });
-        copied.push((format!("terraform_data.{name}"), attrs, s(&[mark])));
+        copied.push((
+            format!("terraform_data.{name}"),
+            attrs,
+            s(&[mark]),
+            "output",
+        ));
     }
-    copied.push((
-        "random_pet.p".into(),
-        serde_json::json!({"id": "x", "prefix": "hunter2-pfx", "title": "hunter2-pfx-cat"}),
-        s(&["prefix"]),
-    ));
-    for (address, attrs, marks) in &copied {
+    // A number, a copy inside a JSON document (escaped), and one inside a longer string.
+    let quoted = "hunter2-\"q\"";
+    copied.extend([
+        (
+            "random_pet.p".into(),
+            serde_json::json!({"id": "x", "prefix": "hunter2-pfx", "title": "hunter2-pfx-cat"}),
+            s(&["prefix"]),
+            "title",
+        ),
+        (
+            "random_integer.n".into(),
+            serde_json::json!({"id": "n", "seed": 73519, "result": 73519, "min": 1}),
+            s(&["seed"]),
+            "result",
+        ),
+        (
+            "terraform_data.e".into(),
+            serde_json::json!({
+                "id": "e", "input": quoted,
+                "output": serde_json::json!({ "pw": quoted }).to_string(),
+            }),
+            s(&["input"]),
+            "output",
+        ),
+    ]);
+    // Only what the mark points to is a secret: a tag beside it that `arn` repeats is not.
+    let tagged = serde_json::json!({
+        "id": "a", "tags": {"token": "hunter2-token", "Name": "visible-name"},
+        "arn": "arn:visible-name",
+    });
+    let mut t = ResourceState::new(&ws, "aws_thing", "a", "aws_thing.a");
+    t.attributes_json = tagged.to_string();
+    t.sensitive_attrs = s(&[r#"tags["token"]"#]);
+    b.upsert_resource(&t).await.unwrap();
+    for (address, attrs, marks, _) in &copied {
         let (ty, name) = address.split_once('.').unwrap();
         let mut c = ResourceState::new(&ws, ty, name, address);
         c.attributes_json = attrs.to_string();
@@ -111,8 +145,22 @@ async fn check_query_redacts_secrets(
             .unwrap();
     }
     legacy().await;
+    // A row stored masked by marks only, as before 0.11.1: its copy is masked when shown.
+    let old = serde_json::json!({
+        "id": "t", "input": "(sensitive value)",
+        "output": typed("string".into(), "hunter2-copied".into()),
+    });
+    b.record_resource_history(
+        &ws,
+        "terraform_data.t",
+        "update",
+        Some(&old.to_string()),
+        None,
+    )
+    .await
+    .unwrap();
     // And history stored masked, as every row is now.
-    for (address, attrs, marks) in &copied {
+    for (address, attrs, marks, _) in &copied {
         let stored = oxid::executor::engine::history_attributes(attrs, marks).unwrap();
         b.record_resource_history(&ws, address, "update", Some(&stored), None)
             .await
@@ -123,20 +171,27 @@ async fn check_query_redacts_secrets(
         .await
         .unwrap();
     // History is checked below with every table: no secret anywhere.
-    for (address, _, _) in &copied {
-        let copy = if address == "random_pet.p" {
-            "title"
-        } else {
-            "output"
-        };
+    for (address, _, _, copy) in &copied {
         let row = shown.iter().find(|r| r["address"] == *address).unwrap();
         let a = &row["attributes_json"];
-        assert_eq!(a[copy], "(sensitive value)", "{row:?}");
+        assert_eq!(a[*copy], "(sensitive value)", "{row:?}");
         assert_ne!(a["id"], "(sensitive value)", "{row:?}");
         if a.get("note").is_some() {
             assert_ne!(a["note"], "(sensitive value)", "{row:?}");
         }
     }
+    let row = shown
+        .iter()
+        .find(|r| r["address"] == "aws_thing.a")
+        .unwrap();
+    let a = &row["attributes_json"];
+    assert_eq!(a["tags"], "(sensitive value)", "{row:?}");
+    assert_eq!(a["arn"], "arn:visible-name", "{row:?}");
+    let n = shown
+        .iter()
+        .find(|r| r["address"] == "random_integer.n")
+        .unwrap();
+    assert_eq!(n["attributes_json"]["min"], 1, "{n:?}");
     // A row stored masked, as every row is now, of a resource since replaced or deleted: shown
     // as stored, its non-secret attributes included.
     let masked = serde_json::json!({
@@ -223,6 +278,49 @@ async fn check_query_redacts_secrets(
         };
         assert!(!text.contains("hunter2"), "{sql}: {text}");
     }
+}
+
+/// Redaction reads each row's secrets once: many strings and many marks per resource stay
+/// quick (a guard against matching every string against every mark's values again).
+async fn check_query_redaction_scales(b: &dyn StateBackend) {
+    let ws = b.create_workspace("scale").await.unwrap();
+    let marks: Vec<String> = (0..20).map(|j| format!(r#"input["k{j}"]"#)).collect();
+    for i in 0..200 {
+        let input: serde_json::Map<String, serde_json::Value> = (0..200)
+            .map(|j| {
+                (
+                    format!("k{j}"),
+                    format!("value-{i}-{j}-of-the-input").into(),
+                )
+            })
+            .collect();
+        // `other` shows none of them: every one of its strings is looked at.
+        let other: Vec<String> = (0..200).map(|j| format!("plain-{i}-{j}")).collect();
+        let attrs = serde_json::json!({
+            "id": i.to_string(), "input": input, "output": input, "other": other,
+        });
+        let address = format!("terraform_data.r{i}");
+        let mut r = ResourceState::new(&ws, "terraform_data", &format!("r{i}"), &address);
+        r.attributes_json = attrs.to_string();
+        r.sensitive_attrs = marks.clone();
+        b.upsert_resource(&r).await.unwrap();
+        let stored = oxid::executor::engine::history_attributes(&attrs, &marks).unwrap();
+        b.record_resource_history(&ws, &address, "create", Some(&stored), None)
+            .await
+            .unwrap();
+    }
+    let start = std::time::Instant::now();
+    for table in ["resources", "resource_history"] {
+        let sql = format!("SELECT attributes_json FROM {table} WHERE workspace_id = '{ws}'");
+        let rows = b.query_raw(&sql).await.unwrap();
+        assert_eq!(rows.len(), 200, "{table}");
+        let text = serde_json::to_string(&rows).unwrap();
+        // `input["k0"]`'s values (history keeps the unmarked keys of `input`).
+        assert!(!text.contains("-0-of-the-input"), "{table}");
+        assert!(text.contains("plain-0-0"), "{table}");
+    }
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }
 
 /// Provider private data and the resource schema version round-trip through every write path.
@@ -2203,6 +2301,11 @@ async fn sqlite_move() {
 }
 
 #[tokio::test]
+async fn sqlite_query_redaction_scales() {
+    check_query_redaction_scales(&sqlite().await).await;
+}
+
+#[tokio::test]
 async fn sqlite_query_redacts_secrets() {
     let bypasses = [
         "SELECT attributes_json FROM main.resources",
@@ -2973,6 +3076,12 @@ mod pg {
     }
 
     #[tokio::test]
+    async fn pg_query_redaction_scales() {
+        let t = pg_or_skip!();
+        check_query_redaction_scales(&t.query_backend().await).await;
+    }
+
+    #[tokio::test]
     async fn pg_query_redacts_secrets() {
         let t = pg_or_skip!();
         let _one = SENSITIVE.lock().await;
@@ -3033,16 +3142,43 @@ mod pg {
         assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
         b.setup_query_role(None).await.unwrap();
         assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
-        // So are views redacting as an earlier version did (it missed copied secrets).
-        let old = format!(
-            "CREATE OR REPLACE FUNCTION {}_redacted.oxid_redact(attrs jsonb, marks jsonb) \
-             RETURNS jsonb LANGUAGE sql IMMUTABLE AS 'SELECT attrs'",
+        // So are views redacting as an earlier version did (it missed copied secrets): set up
+        // again, a role that logs in keeps its login. Views of a newer version need a newer oxid.
+        let function = format!(
+            "{}_redacted.oxid_redact(jsonb, jsonb, jsonb, jsonb)",
             t.name
         );
-        sqlx::query(&old).execute(&raw).await.unwrap();
+        let role = b.query_role().to_string();
+        for (comment, says) in [
+            ("oxid query redaction 1", "setup-query-role"),
+            ("oxid query redaction 99", "upgrade oxid"),
+        ] {
+            let sql = format!("COMMENT ON FUNCTION {function} IS '{comment}'");
+            sqlx::query(&sql).execute(&raw).await.unwrap();
+            let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
+            assert!(format!("{e:#}").contains(says), "{e:#}");
+        }
+        sqlx::query(&format!("DROP FUNCTION {function} CASCADE"))
+            .execute(&raw)
+            .await
+            .unwrap();
         let e = b.query_raw("SELECT 1 AS one").await.unwrap_err();
         assert!(format!("{e:#}").contains("setup-query-role"), "{e:#}");
+        sqlx::query(&format!("ALTER ROLE {role} LOGIN"))
+            .execute(&raw)
+            .await
+            .unwrap();
         b.setup_query_role(None).await.unwrap();
+        let login: bool = sqlx::query_scalar("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1")
+            .bind(&role)
+            .fetch_one(&raw)
+            .await
+            .unwrap();
+        assert!(login, "setup without a password keeps the role's login");
+        sqlx::query(&format!("ALTER ROLE {role} NOLOGIN"))
+            .execute(&raw)
+            .await
+            .unwrap();
         assert_eq!(b.query_raw("SELECT 1 AS one").await.unwrap().len(), 1);
         // So is a raw grant on another schema's oxid tables (another state in this database).
         let other = TestSchema::new().unwrap();

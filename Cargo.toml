@@ -27,7 +27,7 @@ hcl-rs = "0.20.2"
 petgraph = "0.6"
 
 # State storage - SQLite
-rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.32", features = ["bundled", "hooks", "functions"] }
 
 # State storage - PostgreSQL (feature-gated)
 sqlx = { version = "0.8.1", features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono", "uuid"], optional = true }
