@@ -180,6 +180,9 @@ async fn existing_tables(conn: &mut sqlx::PgConnection, schema: &str) -> Result<
                 .iter()
                 .map(|t| t.to_string()),
         )
+        // Not a query table (the query role never reads wrapped keys), but oxid's: writers read
+        // it, to open their workspace's values with their key.
+        .chain(["encryption_keys".to_string()])
         .filter(|t| existing.contains(t))
         .collect())
 }

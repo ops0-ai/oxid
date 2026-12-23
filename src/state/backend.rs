@@ -2,6 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+use super::crypto::{KeyCache, KeyRow, Reseal, ResealReport};
 use super::models::{
     BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
     Pin, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance,
@@ -49,6 +50,16 @@ pub trait StateBackend: Send + Sync {
         pin: Option<&Pin>,
         only_if: Option<&str>,
     ) -> Result<bool>;
+
+    /// Adopt a Terraform state's `lineage` for the workspace and raise its serial to at least
+    /// `serial` (design 0008, 10.3; `import tfstate` and `init` do this themselves for an empty
+    /// workspace), so `state export` hands it back without `tofu state push -force`.
+    async fn set_workspace_lineage(
+        &self,
+        workspace_id: &str,
+        lineage: &str,
+        serial: i64,
+    ) -> Result<()>;
 
     /// For each of `addresses` whose newest history row is a `delete`, the revision of the run
     /// that wrote it, if that run is an `apply` that recorded a commit (design 0008, 21.3).
@@ -444,4 +455,52 @@ pub trait StateBackend: Send + Sync {
 
     /// List providers for a workspace.
     async fn list_providers(&self, workspace_id: &str) -> Result<Vec<(String, String, String)>>; // (id, source, version)
+
+    // ─── Encryption at rest (design 0008, section 8) ────────────────────────
+
+    /// This backend's keys, unwrapped for this process (see `state::keys`).
+    fn key_cache(&self) -> &KeyCache;
+
+    /// The workspace's `encryption_keys` rows, current and retired, oldest first. Never shown
+    /// by `oxid query`.
+    async fn encryption_keys(&self, workspace_id: &str) -> Result<Vec<KeyRow>>;
+
+    /// Whether the workspace holds any resource, output or journal row (a key is made for one
+    /// that does not, on first use: ).
+    async fn workspace_has_state(&self, workspace_id: &str) -> Result<bool>;
+
+    /// Whether any stored value of the workspace is sealed (`oxenc:1:`): a workspace with such
+    /// values and no key row was changed by hand, and is refused.
+    async fn holds_sealed_values(&self, workspace_id: &str) -> Result<bool>;
+
+    /// In one transaction: each of `retired` written over the row of its kid, then `current`
+    /// inserted. Fails, writing nothing, when the workspace already has another current key.
+    async fn put_encryption_keys(&self, current: &KeyRow, retired: &[KeyRow]) -> Result<()>;
+
+    /// Replace the key rows' wrapped keys, key providers and metadata (`rotate-key`), all in
+    /// one transaction.
+    async fn update_encryption_keys(&self, rows: &[KeyRow]) -> Result<()>;
+
+    /// Delete the workspace's key rows of `kids`.
+    async fn delete_encryption_keys(&self, workspace_id: &str, kids: &[String]) -> Result<()>;
+
+    /// Rewrite every stored value of the workspace (resources, history, journal, outputs) as
+    /// `plan` says, in batches of 500 rows, each batch its own transaction (a killed run
+    /// resumes). Row versions and the serial do not change: the values do not.
+    async fn reseal_workspace(&self, workspace_id: &str, plan: &Reseal) -> Result<ResealReport>;
+
+    /// Remove the plain copies rewritten rows leave behind: SQLite `VACUUM` and a WAL
+    /// truncate; PostgreSQL `VACUUM FULL` of the four tables that hold values.
+    async fn compact(&self) -> Result<()>;
+
+    /// Before `disable` writes sensitive outputs back in plain form: PostgreSQL stores those
+    /// with pgcrypto, so it needs `OXID_STATE_ENCRYPTION_KEY` (refused up front, not halfway).
+    async fn check_plain_sensitive_outputs(&self, _workspace_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Sensitive outputs still encrypted with 0.10's pgcrypto key (`OXID_STATE_ENCRYPTION_KEY`).
+    async fn pgcrypto_outputs(&self, _workspace_id: &str) -> Result<usize> {
+        Ok(0)
+    }
 }

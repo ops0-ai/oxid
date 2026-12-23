@@ -308,8 +308,8 @@ pub const PG_FUNCTIONS_SQL: &str = include_str!("postgres_functions.sql");
 /// Tables only owners read: no query view, and writers get no SELECT on them.
 pub const PRIVATE_TABLES: &[&str] = &["writer_scopes", "enforcement"];
 
-/// Migration 12 (see `migration::SQLITE_V12`): applied only by `oxid state encryption enable`,
-/// so it is not in [`PG_MIGRATIONS`] (nor in the tables the query role reads).
+/// Migration 12 (see `migration::SQLITE_V12`), applied on open. `encryption_keys` is never
+/// granted to the query role (`oxid_tables` leaves it out): wrapped keys are not for queries.
 pub const PG_V12_SQL: &str = "
 CREATE TABLE IF NOT EXISTS encryption_keys (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -317,10 +317,14 @@ CREATE TABLE IF NOT EXISTS encryption_keys (
     wrapped_dek BYTEA NOT NULL,
     key_provider TEXT NOT NULL,
     provider_meta JSONB,
+    mode TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
     retired_at TIMESTAMPTZ,
     PRIMARY KEY (workspace_id, kid)
-)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_encryption_keys_current
+    ON encryption_keys(workspace_id) WHERE retired_at IS NULL;
+ALTER TABLE resource_outputs ADD COLUMN IF NOT EXISTS output_type TEXT
 ";
 
 /// Ordered Postgres migrations: (version, `;`-separated statements).
@@ -337,5 +341,6 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (9, &[PG_V9_SQL]),
     (10, &[PG_V10_SQL]),
     (11, &[PG_V11_SQL]),
+    (12, &[PG_V12_SQL]),
     (13, &[PG_V13_SQL]), // then PG_FUNCTIONS_SQL
 ];

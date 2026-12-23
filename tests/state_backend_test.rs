@@ -1099,8 +1099,8 @@ async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
 }
 
 /// The provenance columns of migration 10, in table order.
-/// The columns migration 11 adds (design 0008, 21.3), left out where a test checks an older
-/// migration.
+/// The columns migrations 11 and 12 add (design 0008, 21.3 and 8.3), left out where a test
+/// checks an older migration.
 const V11_COLUMNS: &[(&str, &str)] = &[
     ("resources", "config_commit"),
     ("resources", "config_dirty"),
@@ -1117,6 +1117,7 @@ const V11_COLUMNS: &[(&str, &str)] = &[
     ("workspaces", "pin_commit"),
     ("workspaces", "pin_tree"),
     ("workspaces", "pin_advance"),
+    ("resource_outputs", "output_type"),
 ];
 
 /// Migration 13's columns (design 0008, 22.10): the login of each lock and history row and a
@@ -2643,6 +2644,8 @@ async fn sqlite_upgrades_v9_to_v10() {
             .unwrap()
             .retain(|c| c != column);
     }
+    // Migration 12's table.
+    assert!(after_columns.remove("encryption_keys").is_some());
     let runs = after_columns.remove("runs").unwrap();
     let old_runs = before_columns["runs"].clone();
     assert_eq!(

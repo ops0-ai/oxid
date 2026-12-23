@@ -411,6 +411,21 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, mode: Mode) -> Result<Value> {
             if *ty == Type::Dynamic || *ty == wty {
                 return from_tok(v, &wty, path, mode);
             }
+            // An object (or map) of `type` and `value` that an import took for a dynamic value
+            // (see `cty_wrappers_as_oxid`): the object it was.
+            let shaped = match ty {
+                Type::Object(o) => {
+                    o.attrs.len() == 2
+                        && o.attrs.contains_key("type")
+                        && o.attrs.contains_key("value")
+                }
+                Type::Map(_) => true,
+                _ => false,
+            };
+            if shaped {
+                let obj = serde_json::json!({ "type": wty.to_json(), "value": to_serde(v) });
+                return from_tok(&from_serde(&obj), ty, path, mode);
+            }
         }
     }
     if mode != Mode::Cty {
@@ -430,6 +445,10 @@ fn from_tok(t: &Tok, ty: &Type, path: &mut Path, mode: Mode) -> Result<Value> {
         v
     };
     Ok(match (ty, t) {
+        (Type::Dynamic, t) if mode == Mode::Oxid && cty_wrapped(t).is_some() => {
+            let (ty, v) = cty_wrapped(t).expect("checked by the guard");
+            from_tok(v, &ty, path, mode)?
+        }
         (Type::Dynamic, t) if mode != Mode::Cty => {
             let ty = implied(t, mode).map_err(|e| at(path, e))?;
             from_tok(t, &ty, path, mode)?
@@ -547,6 +566,25 @@ fn wrapped(t: &Tok) -> Option<(Type, &Tok)> {
         return None;
     };
     is_typed_key(k).then_some(())?;
+    Some((Type::from_json(&to_serde(ty)).ok()?, v))
+}
+
+/// A dynamic value in cty's form, `{"value": .., "type": ..}` (a valid type): how Terraform state
+/// writes one, and so how `import tfstate`, `init` and `sync` store it. Read so where the schema
+/// says the value is dynamic, so that a row imported by any version reads as the value it holds,
+/// not as an object of `type` and `value`.
+fn cty_wrapped(t: &Tok) -> Option<(Type, &Tok)> {
+    let Tok::Obj(entries) = t else {
+        return None;
+    };
+    let [(a, x), (b, y)] = entries.as_slice() else {
+        return None;
+    };
+    let (ty, v) = match (a.as_str(), b.as_str()) {
+        ("type", "value") => (x, y),
+        ("value", "type") => (y, x),
+        _ => return None,
+    };
     Some((Type::from_json(&to_serde(ty)).ok()?, v))
 }
 
@@ -910,6 +948,39 @@ pub fn wrappers_as_cty(j: &mut Json) {
     match j {
         Json::Array(a) => a.iter_mut().for_each(wrappers_as_cty),
         Json::Object(m) => m.values_mut().for_each(wrappers_as_cty),
+        _ => {}
+    }
+}
+
+/// [`wrappers_as_cty`] undone, for Terraform state read without a schema (`import tfstate`,
+/// `init`, `sync`): each object of exactly `type` (a valid type) and `value` written with its
+/// type (see [`TYPED_KEY`]), as oxid stores a dynamic value, so that it reads, shows and
+/// compares as the value. An object attribute that only looks so (`{type = "string", value =
+/// ...}`) still reads as that object where its schema type is not dynamic (see `from_tok`),
+/// and exports unchanged.
+pub fn cty_wrappers_as_oxid(j: &mut Json) {
+    // A value oxid already wrote with its type is left whole: its type (`["object", {"type":
+    // .., "value": ..}]`) and value are not Terraform state's form.
+    if wrapped_json(j).is_some() {
+        return;
+    }
+    if let Some(m) = j.as_object() {
+        if m.len() == 2 {
+            if let (Some(ty), Some(v)) = (m.get("type"), m.get("value")) {
+                if Type::from_json(ty).is_ok() {
+                    // Inside, values are plain: their types are known from `ty`.
+                    let (ty, v) = (ty.clone(), v.clone());
+                    let mut w = serde_json::Map::new();
+                    w.insert(TYPED_KEY.into(), Json::Array(vec![ty, v]));
+                    *j = Json::Object(w);
+                    return;
+                }
+            }
+        }
+    }
+    match j {
+        Json::Array(a) => a.iter_mut().for_each(cty_wrappers_as_oxid),
+        Json::Object(m) => m.values_mut().for_each(cty_wrappers_as_oxid),
         _ => {}
     }
 }

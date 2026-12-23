@@ -915,9 +915,12 @@ fn module_state_export_round_trips() {
         assert_eq!(marks.as_array().unwrap().is_empty(), !root_x, "{r:#}");
     }
 
-    // Imported again: the same rows.
+    // Imported again (a copy with a new lineage: one state belongs in one workspace): the same
+    // rows.
     ok(oxid(d, &["workspace", "new", "again"]));
-    std::fs::write(d.join("exported.tfstate"), &exported).unwrap();
+    let mut copy = state.clone();
+    copy["lineage"] = serde_json::json!("copy-of-l");
+    std::fs::write(d.join("exported.tfstate"), copy.to_string()).unwrap();
     let again = [("OXID_WORKSPACE", "again")];
     ok(oxid_env(
         d,

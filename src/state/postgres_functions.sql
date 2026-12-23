@@ -796,11 +796,12 @@ BEGIN
     CASE op->>'op'
     WHEN 'set' THEN
       INSERT INTO @S@.resource_outputs AS t (id, workspace_id, module_path, output_name,
-          output_value, sensitive)
+          output_value, sensitive, output_type)
       VALUES (md5(random()::text || clock_timestamp()::text)::uuid::text, ws, mp, op->>'name',
-          op->>'value', (op->>'sensitive')::boolean)
+          op->>'value', (op->>'sensitive')::boolean, op->>'output_type')
       ON CONFLICT (workspace_id, module_path, output_name) DO UPDATE SET
-          output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive;
+          output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive,
+          output_type = EXCLUDED.output_type;
       UPDATE @S@.workspaces w SET serial = w.serial + 1 WHERE w.id = ws;
     WHEN 'retain' THEN
       DELETE FROM @S@.resource_outputs o WHERE o.workspace_id = ws AND o.module_path = mp
@@ -1123,6 +1124,69 @@ BEGIN
   INSERT INTO @S@.providers AS t (id, workspace_id, source, version)
   VALUES (provider_id, ws, provider_source, provider_version)
   ON CONFLICT (workspace_id, source) DO UPDATE SET version = EXCLUDED.version;
+END $f$;
+
+-- An import's lineage and serial (design 0008, 10.3): the workspace's serial at least
+-- `new_serial`, and its lineage `new_lineage` when given. A whole-workspace write: a scoped
+-- login needs a whole-workspace scope and its own running run.
+CREATE OR REPLACE FUNCTION @S@.oxid_adopt_lineage(ws text, run_id text, holder text,
+    new_lineage text, new_serial bigint) RETURNS void
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
+#variable_conflict error
+DECLARE
+  scoped boolean := NOT @S@.oxid__unscoped();
+BEGIN
+  PERFORM @S@.oxid__guard();
+  IF scoped AND NOT @S@.oxid__in_scope(ws, NULL::text) THEN
+    PERFORM @S@.oxid__refuse_scope(ws, NULL::text);
+  END IF;
+  PERFORM @S@.oxid__run(ws, run_id, holder, scoped);
+  IF scoped THEN
+    PERFORM @S@.oxid__fence(ws, holder, ARRAY['__workspace__'], scoped);
+  END IF;
+  UPDATE @S@.workspaces w
+  SET lineage = COALESCE(NULLIF(new_lineage, ''), w.lineage),
+      serial = GREATEST(w.serial, new_serial), updated_at = clock_timestamp()
+  WHERE w.id = ws;
+END $f$;
+
+-- Re-encryption of a workspace's stored values (`oxid state encryption enable`, `rekey`,
+-- `disable`): the value columns of the given rows replaced as they are, with no version,
+-- serial or history change (the values do not change, only how they are stored). For
+-- unscoped logins (administrators) only. History rows are not among them: no function
+-- changes history; the administrator's own UPDATE privilege re-encrypts those.
+CREATE OR REPLACE FUNCTION @S@.oxid_reseal(ws text, ops jsonb) RETURNS void
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
+#variable_conflict error
+DECLARE
+  op jsonb;
+BEGIN
+  PERFORM @S@.oxid__guard();
+  IF NOT @S@.oxid__unscoped() THEN
+    RAISE EXCEPTION USING ERRCODE = 'OXW01',
+      MESSAGE = format('database login %s may not re-encrypt workspace state: an '
+                       'administrator runs oxid state encryption', session_user);
+  END IF;
+  FOR op IN SELECT e.value FROM jsonb_array_elements(ops) e LOOP
+    CASE op->>'table'
+    WHEN 'resources' THEN
+      UPDATE @S@.resources r SET attributes_json = op->'attributes_json',
+          private = (op->>'private')::bytea
+      WHERE r.id = op->>'id' AND r.workspace_id = ws;
+    WHEN 'pending_ops' THEN
+      UPDATE @S@.pending_ops p SET planned_json = op->'planned_json'
+      WHERE p.id = op->>'id' AND p.workspace_id = ws;
+    WHEN 'resource_outputs' THEN
+      IF (op->>'delete')::boolean THEN
+        DELETE FROM @S@.resource_outputs o WHERE o.id = op->>'id' AND o.workspace_id = ws;
+      ELSE
+        UPDATE @S@.resource_outputs o SET output_value = op->>'output_value'
+        WHERE o.id = op->>'id' AND o.workspace_id = ws;
+      END IF;
+    ELSE
+      RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = format('unknown table %s', op->>'table');
+    END CASE;
+  END LOOP;
 END $f$;
 
 -- EXECUTE on these functions only for the login migrating and the roles that hold DML on

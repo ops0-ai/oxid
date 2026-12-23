@@ -185,6 +185,8 @@ fn run(db: &Db, dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &s
         .env_remove("TF_CLI_ARGS")
         .env_remove("TF_WORKSPACE")
         .env_remove("OXID_WORKSPACE")
+        // Debug builds: fewer PBKDF2 rounds for the passphrase keys of the encryption cases.
+        .env("OXID_TEST_PBKDF2_ROUNDS", "1000")
         .envs(db.env())
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
@@ -674,74 +676,101 @@ terraform {
 resource "terraform_data" "a" {}
 "#;
 
-/// The commands that write state without loading the configuration refuse it; read-only ones
-/// run.
+/// With `enforced = true` and the block's own key, a workspace whose state is not encrypted yet
+/// refuses every write (`encryption_enforced`) until `oxid state encryption enable`; read-only
+/// commands run.
 #[test]
-fn enforced_state_encryption_refuses_writes() {
+fn enforced_state_encryption_refuses_plain_writes() {
     let db = Db::Sqlite;
     let dir = project(CONFIG);
     let d = dir.path();
     ok(oxid(&db, d, &["init"]));
-    std::fs::write(d.join("main.tf"), ENFORCED).unwrap();
     let state = tfstate();
-    let cases: [(&[&str], Option<&str>); 9] = [
-        (&["state", "recover", "errored.json"], None),
-        (&["import", "aws_vpc.main", "vpc-1"], None),
+    ok(run(&db, d, &["import", "tfstate", "-"], Some(&state), &[]));
+    std::fs::write(d.join("main.tf"), ENFORCED).unwrap();
+    let before = db.rows(
+        d,
+        "SELECT address, attributes_json FROM resources ORDER BY address",
+    );
+    let cases: [(&[&str], Option<&str>); 5] = [
         (&["taint", "aws_vpc.main"], None),
-        (&["untaint", "aws_vpc.main"], None),
         (&["state", "rm", "aws_vpc.main"], None),
         (&["state", "mv", "aws_vpc.main", "aws_vpc.x"], None),
-        (
-            &[
-                "state",
-                "replace-provider",
-                "-auto-approve",
-                "hashicorp/aws",
-                "a/aws",
-            ],
-            None,
-        ),
         (&["import", "tfstate", "-"], Some(state.as_str())),
         (&["sync", "--state-file", "x.tfstate"], None),
     ];
+    std::fs::write(d.join("x.tfstate"), &state).unwrap();
     for (args, stdin) in cases {
         let o = run(&db, d, args, stdin, &[]);
-        let t = fails(o, "terraform.encryption.state sets `enforced = true`");
-        assert!(t.contains("would write state unencrypted"), "{args:?}: {t}");
+        let t = fails(o, "is not encrypted yet");
+        assert!(t.contains("oxid state encryption enable"), "{args:?}: {t}");
     }
-    assert!(providers(&db, d).is_empty());
+    assert_eq!(
+        db.rows(
+            d,
+            "SELECT address, attributes_json FROM resources ORDER BY address"
+        ),
+        before,
+        "nothing written"
+    );
     ok(oxid(&db, d, &["state", "list"]));
+    ok(oxid(
+        &db,
+        d,
+        &["state", "encryption", "enable", "-auto-approve"],
+    ));
+    ok(oxid(&db, d, &["state", "rm", "aws_vpc.main"]));
 }
 
-/// The commands that load the configuration: apply, destroy, `plan -out` and init's import are
-/// refused; plan, validate and init without an import run.
+/// With `enforced = true` and the block's own key, a new workspace is encrypted with it: apply,
+/// `plan -out` and init's import run, and write only ciphertext and sealed plan files. A block
+/// whose method encrypts nothing oxid can use is refused.
 #[test]
-fn enforced_encryption_refuses_apply_plan_out_and_init_import() {
+fn enforced_encryption_with_a_key_encrypts_oxids_state() {
     let db = Db::Sqlite;
     let dir = project(ENFORCED);
     let d = dir.path();
     ok(oxid(&db, d, &["init"]));
     ok(oxid(&db, d, &["validate"]));
-    ok(oxid(&db, d, &["plan"]));
-    for args in [
-        &["apply", "-auto-approve"][..],
-        &["destroy", "-auto-approve"],
-    ] {
-        fails(oxid(&db, d, args), "would write state unencrypted");
-    }
-    let plan = ENFORCED.replace("state {", "plan {");
-    std::fs::write(d.join("main.tf"), plan).unwrap();
-    fails(
-        oxid(&db, d, &["plan", "-out=p.bin"]),
-        "would write the plan file unencrypted",
+    ok(oxid(&db, d, &["apply", "-auto-approve"]));
+    assert_eq!(db.rows(d, "SELECT kid FROM encryption_keys").len(), 1);
+    // `plan { enforced = true }` too: plan files are sealed with the state's key.
+    let plan = ENFORCED.replace(
+        "state {",
+        "plan {\n      method   = method.aes_gcm.m\n      enforced = true\n    }\n    state {",
     );
-    assert!(!d.join("p.bin").exists());
-    // init imports a terraform.tfstate it finds: refused, nothing imported.
+    std::fs::write(d.join("main.tf"), plan).unwrap();
+    ok(oxid(&db, d, &["plan", "-out=p.bin"]));
+    let file = std::fs::read_to_string(d.join("p.bin")).unwrap();
+    assert!(
+        file.starts_with("{\"format\":\"oxid-encrypted-1\""),
+        "{file}"
+    );
+    // init imports a terraform.tfstate it finds, into an encrypted workspace.
     let fresh = project(ENFORCED);
     std::fs::write(fresh.path().join("terraform.tfstate"), tfstate()).unwrap();
-    fails(oxid(&db, fresh.path(), &["init"]), "enforced = true");
-    // Refused before anything is created.
-    assert!(!fresh.path().join(".oxid/oxid.db").exists());
+    ok(oxid(&db, fresh.path(), &["init"]));
+    assert_eq!(
+        db.rows(fresh.path(), "SELECT kid FROM encryption_keys")
+            .len(),
+        1
+    );
+    // `enforced` with a method that encrypts nothing: refused.
+    let none = ENFORCED
+        .replace(
+            "method   = method.aes_gcm.m",
+            "method   = method.unencrypted.u",
+        )
+        .replace(
+            "method \"aes_gcm\" \"m\"",
+            "method \"unencrypted\" \"u\" {}\n    method \"aes_gcm\" \"m\"",
+        );
+    let other = project(&none);
+    let _ = oxid(&db, other.path(), &["init"]);
+    fails(
+        oxid(&db, other.path(), &["apply", "-auto-approve"]),
+        "enforced = true",
+    );
 }
 
 // ─── backend "local" with a non-literal path (L-11) ──────────────────────────

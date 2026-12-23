@@ -464,18 +464,34 @@ both!(
     test_cbd_provisioner_kill_and_failure_postgres
 );
 
-/// The child's environment: no collector headers; oxid's database variables kept, so a nested
-/// `oxid output -json` reads this workspace.
+/// The child's environment: no collector headers and none of oxid's secrets (the database URL,
+/// `OXID_STATE_*`, `OXID_*PASSWORD*`); `PG*` kept. A nested `oxid output -json` reads this
+/// workspace when the provisioner names the database URL in its own `environment`.
 fn environment(db: &Db) {
+    let url = db
+        .env()
+        .into_iter()
+        .find(|(k, _)| *k == "OXID_DATABASE_URL")
+        .map(|(_, v)| v);
+    let pg = url.is_some();
     let config = |v: &str| {
+        let url = match pg {
+            true => ", OXID_DATABASE_URL = var.db_url",
+            false => "",
+        };
         format!(
             r#"
 variable "bin" {{ type = string }}
+variable "db_url" {{
+  type      = string
+  default   = ""
+  sensitive = true
+}}
 resource "terraform_data" "a" {{
   triggers_replace = "{v}"
   provisioner "local-exec" {{
     command     = "env > env.txt; \"$OXID\" -c . -w .oxid output -json > nested.json"
-    environment = {{ OXID = var.bin }}
+    environment = {{ OXID = var.bin{url} }}
   }}
 }}
 output "o" {{ value = "kept-{v}" }}
@@ -483,20 +499,36 @@ output "o" {{ value = "kept-{v}" }}
         )
     };
     let bin = env!("CARGO_BIN_EXE_oxid");
+    let url = url.unwrap_or_default();
     let env = [
         ("TF_VAR_bin", bin),
+        ("TF_VAR_db_url", url.as_str()),
         (
             "OTEL_EXPORTER_OTLP_HEADERS",
             "authorization=collector-secret",
         ),
+        ("OXID_STATE_ENCRYPTION_KEY", "state-key-secret"),
+        ("OXID_WRITER_PASSWORD", "writer-secret"),
+        ("OXID_QUERY_DATABASE_URL", "postgres://query-secret@h/db"),
+        ("PGAPPNAME", "pg-vars-kept"),
     ];
     let p = Project::new(db, &config("1"));
     ok(p.apply(&env));
     p.write(&config("2"));
     ok(p.apply(&env));
     let child = p.file("env.txt");
-    assert!(!child.contains("collector-secret"), "{child}");
+    for secret in [
+        "collector-secret",
+        "state-key-secret",
+        "writer-secret",
+        "query-secret",
+    ] {
+        assert!(!child.contains(secret), "{secret}: {child}");
+    }
     assert!(child.contains("TF_APPEND_USER_AGENT="), "{child}");
+    assert!(child.contains("PGAPPNAME=pg-vars-kept"), "{child}");
+    // The database URL only where the provisioner names it.
+    assert_eq!(child.contains("OXID_DATABASE_URL="), pg, "{child}");
     let nested: serde_json::Value = serde_json::from_str(&p.file("nested.json")).unwrap();
     assert_eq!(nested["o"]["value"], "kept-1", "{nested}");
 }

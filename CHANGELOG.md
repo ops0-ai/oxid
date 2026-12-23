@@ -19,6 +19,24 @@
   is refused too.
 - **No container image.** Releases no longer publish `ghcr.io/ops0-ai/oxid`; use the release
   binaries or Homebrew. The 0.10.0 image stays where it is but gets no updates.
+- **The first 0.11 command on a 0.10 database says so** on stderr (the migrations applied, and
+  that 0.10 can no longer open it), and on SQLite first saves a copy of the file as it was at
+  `.oxid/oxid.db.pre-0.11` (owner-only), which 0.10 still opens. Migration 12 (the encryption key
+  table and output types) is applied on open too.
+- **Providers and provisioners no longer receive oxid's secrets**: every `OXID_STATE_*` variable,
+  `TF_ENCRYPTION`, `OXID_DATABASE_URL`, `OXID_QUERY_DATABASE_URL`, `OXID_*PASSWORD*` and the
+  `TF_VAR_` of a variable a key provider reads are removed from their environment (`PG*` stays).
+  A `local-exec` that runs a nested `oxid` names what it needs in its own `environment`
+  (`OXID_DATABASE_URL = var.db_url`).
+- **`state { enforced = true }` no longer refuses every write when oxid can encrypt with the
+  block's key**: oxid then encrypts its own state and refuses only a write that would be plain
+  text. `TF_ENCRYPTION`'s `enforced` counts as the block's.
+- **The `encryption` block's key (or `TF_ENCRYPTION`'s) now also encrypts oxid's state**: a
+  workspace imported with it is encrypted, and every later command on it needs the same key
+  (0.10 used it only to read the imported file).
+- **`oxid state export` writes a serial above every earlier one** (it records the serial it
+  wrote), and refuses an empty workspace that was never imported or applied
+  (`--allow-empty-state`).
 - **Schema version 13 on first open, on both backends**, after 11. PostgreSQL gains oxid's write
   functions (every state write now goes through them; nothing is enforced until `oxid state
   setup-roles`), `resource_locks.db_role`, `resource_history.db_user` and
@@ -43,6 +61,49 @@
   0.11 open** also needs `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA <schema> TO <login>` and
   `GRANT SELECT ON <schema>.enforcement TO <login>`, as the functions are what write (logins that
   held DML when 0.11 first opened the database get both from the migration).
+
+### Encryption at rest
+
+- Once a key is configured (`OXID_STATE_PASSPHRASE`, or OpenTofu's `encryption` block with a
+  `pbkdf2`, `aws_kms` or `gcp_kms` key provider), oxid encrypts the secrets in its state client
+  side with AES-256-GCM, on SQLite and PostgreSQL: sensitive attributes, any attribute, history
+  value or output that holds one of the run's secrets (a sensitive variable copied into
+  `terraform_data.output` or a connection string), provider private data, the crash journal,
+  sensitive outputs, saved plan files and errored-objects files. Ids and other attributes stay
+  queryable; `OXID_STATE_ENCRYPTION_MODE=full` encrypts every value. The key never reaches the
+  database server, and an encrypted workspace's outputs no longer use pgcrypto.
+- New workspaces are encrypted on first use; a workspace with state warns once until `oxid state
+  encryption enable` encrypts it (in batches, resumable, then `VACUUM`). `status`, `rotate-key`,
+  `rekey` and `disable [-lost-key]` complete the life cycle; see
+  [Encryption at rest](docs/state-and-safety.md#encryption-at-rest). On PostgreSQL with
+  `setup-roles`, these commands (and making a new workspace's key) are for unscoped logins; a
+  scoped writer reads and writes an encrypted workspace with the key.
+- Fail closed: `encryption_key_missing`, `encryption_key_invalid` (a wrong passphrase),
+  `encryption_key_mismatch` (a key table that names another key or mode than the runner's) and
+  `encryption_value_invalid` (a value changed or copied by hand); nothing falls back to plain
+  text. AWS KMS keys are bound to the workspace and key row with the encryption context
+  `{"oxid_workspace": "<workspace id>", "oxid_kid": "<key id>"}`.
+- OpenTofu-encrypted state imported by `init`, `import tfstate` or `sync` is stored encrypted with
+  the configuration's key, never in plain text.
+
+### Adoption
+
+- `import tfstate` and `init` keep the imported state's lineage and serial, so `oxid state
+  export` followed by a plain `tofu state push` (no `-force`) hands the state back, also right
+  after the import; `sync` keeps the serial too.
+- Dynamically typed attributes (`terraform_data` `input`/`output`, `terraform_remote_state`
+  `outputs`, azapi `body`) imported in Terraform state's `{"value", "type"}` form read as their
+  value: the first apply after an import no longer fails with "unsupported attribute" or saves a
+  wrong value, `show -json` shows the value, and 0.10 rows are rewritten by migration 12.
+- `oxid state export` encrypts the state as the configuration's `encryption` block says (pbkdf2
+  with aes_gcm, OpenTofu's format); `-unencrypted` writes plain text.
+- Output types are kept from the imported state (a list output exports as a list), and
+  OpenTofu's `registry.opentofu.org` provider host and the default host are one provider in the
+  export.
+- Terraform 0.12's `provider.null` and 0.13's legacy `registry.terraform.io/-/null` provider
+  addresses import as `registry.terraform.io/hashicorp/null` (`provider.terraform` as the
+  built-in provider); `state replace-provider` accepts rows that still hold them. Terraform
+  0.11's `attributes_flat` objects are refused by name instead of being imported empty.
 
 ### Safe concurrency
 

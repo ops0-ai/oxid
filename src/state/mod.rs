@@ -2,6 +2,7 @@ pub mod backend;
 pub mod backends;
 pub mod crypto;
 pub mod error;
+pub mod keys;
 pub mod lock;
 pub mod migration;
 pub mod models;

@@ -923,6 +923,12 @@ pub fn note_run_secrets(secrets: &[String]) {
     }
 }
 
+/// The secrets noted so far (see [`RUN_SECRETS`]): what state encryption seals wherever a
+/// value holds one.
+pub fn run_secrets() -> Vec<String> {
+    RUN_SECRETS.read().map(|v| v.clone()).unwrap_or_default()
+}
+
 /// `text` with each secret of this run it shows replaced by "(sensitive value)".
 pub fn mask_run_secrets(text: &str) -> String {
     let secrets = match RUN_SECRETS.read() {

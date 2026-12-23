@@ -116,13 +116,18 @@ configuration from an untrusted source, or one an agent wrote, before it is appl
   agent setups their own review step (plan to a file, a human reads `oxid show`, then `oxid apply`
   of that file). Guardrails that refuse provisioners and deletes without a human are planned for
   0.11.
-- **The environment is oxid's.** A provisioner inherits oxid's environment, with the changes
-  providers get (no OpenTelemetry collector headers; `TF_APPEND_USER_AGENT` tagged), plus its
-  own `environment`. That includes oxid's database variables (`OXID_DATABASE_URL`,
-  `OXID_DATABASE_SCHEMA`, `OXID_STATE_ENCRYPTION_KEY`) and your cloud credentials. Removing them
-  would not fence a command that runs as the same user and can open `.oxid/oxid.db` itself; what
-  fences a nested `oxid` is the run's locks: a nested run that touches an address this run holds
-  is refused (`lock_held`).
+- **The environment is oxid's, without oxid's secrets.** A provisioner inherits oxid's
+  environment, with the changes providers get (no OpenTelemetry collector headers;
+  `TF_APPEND_USER_AGENT` tagged), plus its own `environment`. From 0.11, neither providers nor
+  provisioners receive oxid's own secrets: every `OXID_STATE_*` variable (passphrases, the
+  encryption block, 0.10's `OXID_STATE_ENCRYPTION_KEY`), `TF_ENCRYPTION`, `OXID_DATABASE_URL`,
+  `OXID_QUERY_DATABASE_URL` and every `OXID_*PASSWORD*`. `PG*` variables and your cloud
+  credentials are passed on (the `postgresql` provider reads `PG*`: give oxid its login in
+  `OXID_DATABASE_URL`, not in `PG*`). A provisioner that runs a nested `oxid` names what it needs
+  in its own `environment` (`OXID_DATABASE_URL = var.db_url`), so it is explicit in the
+  configuration. This removes the easy path, not a boundary: code running as the same user can
+  still read `.oxid/oxid.db` or oxid's memory. What fences a nested `oxid` is the run's locks: a
+  nested run that touches an address this run holds is refused (`lock_held`).
 - **What it prints.** Output is printed as `<address> (local-exec): ...` and masked with the
   run's secrets. When the provisioner's configuration holds a sensitive value, every line, the
   `Executing:` line included, is replaced by "(output suppressed due to sensitive value in
@@ -203,15 +208,127 @@ terraform {
   configuration's `encryption` block, and `remote_state_data_source "name"` blocks, are not read
   for it yet.
 
-**oxid does not encrypt its own state.** The `encryption` block describes OpenTofu's files, and
-oxid says so with a warning. Resource attributes in `.oxid/oxid.db` or PostgreSQL, and
-saved plan files, are not encrypted by it (on PostgreSQL, sensitive outputs are encrypted with
-`OXID_STATE_ENCRYPTION_KEY`, see [PostgreSQL](postgresql.md)). Because of that, `state {
-enforced = true }` refuses every command that writes state (`apply`, `destroy`, `refresh`,
-`import`, `sync`, `taint`, `untaint`, `state rm`, `state mv`, `state replace-provider`, `state
-recover`, and `init` when it imports), and `plan { enforced = true }` refuses `plan -out`, with
-code `encryption_enforced`; read-only commands, `plan` without `-out` and `init` without an
-import run. Encryption of oxid's own state is planned for 0.11.
+The same `encryption` block (its `state` target's `pbkdf2`, `aws_kms` or `gcp_kms` key) also
+encrypts oxid's own state: see [Encryption at rest](#encryption-at-rest). `oxid state export`
+writes the state back encrypted as the block's `state` target says (pbkdf2 with aes_gcm, which
+`tofu` reads with the same configuration); `-unencrypted` writes plain text. A KMS-encrypted
+export is refused, naming `-unencrypted`.
+
+### Encryption at rest
+
+From 0.11, oxid encrypts the secrets in its state, client side, on SQLite and PostgreSQL, as
+soon as a key is configured. A copy of `.oxid/oxid.db`, a `pg_dump`, a replica or a backup made
+after that holds ciphertext for them; the key never reaches the database server.
+
+**Configure a key** (every runner names the same key and mode itself; the database's key table
+is never trusted for them):
+
+```bash
+# One variable: a passphrase of 16 characters or more (keep it in your secret manager)
+export OXID_STATE_PASSPHRASE="$(openssl rand -base64 32)"
+oxid init && oxid apply
+```
+
+or, for AWS KMS or Cloud KMS, OpenTofu's own `encryption` block in the configuration (or in
+`TF_ENCRYPTION`, or in `OXID_STATE_ENCRYPTION`, which wins over both):
+
+```hcl
+terraform {
+  encryption {
+    key_provider "aws_kms" "main" {
+      kms_key_id = "arn:aws:kms:eu-central-1:111122223333:key/..."
+      region     = "eu-central-1"
+      key_spec   = "AES_256"
+    }
+    method "aes_gcm" "main" { keys = key_provider.aws_kms.main }
+    state { method = method.aes_gcm.main }
+  }
+}
+```
+
+`gcp_kms` takes `kms_encryption_key` (`projects/../cryptoKeys/..`) and Google credentials:
+`access_token` (or `GOOGLE_OAUTH_ACCESS_TOKEN`), `credentials` (a service-account key or a
+gcloud user file), `impersonate_service_account`, or else Application Default Credentials.
+`pbkdf2` takes `passphrase` (a literal or `var.NAME`).
+
+- **What is encrypted.** Mode `sensitive` (the default): each attribute the provider schema or
+  the configuration marks sensitive, and **any other attribute, history value or output that
+  contains one of the run's secrets** (8 bytes or longer: a sensitive variable copied into
+  `terraform_data.output`, a connection string built from a password), provider private data,
+  the crash journal's planned objects, sensitive outputs, saved plan files and errored-objects
+  files. Addresses, types, ids and the other attributes stay plain JSON, so `oxid query` keeps
+  working. Mode `full` (`OXID_STATE_ENCRYPTION_MODE=full` on every runner) encrypts every
+  attribute and output value, ids included. What `plan`, `state show`, `output -json`, `show
+  -json` and `state export` display does not change.
+- **How.** A random 256-bit data key per workspace, wrapped by the key provider (PBKDF2-HMAC-SHA512,
+  600,000 rounds, for a passphrase; `Encrypt`/`Decrypt` with the encryption context
+  `{"oxid_workspace": "<workspace id>", "oxid_kid": "<key id>"}` on AWS; `<workspace id>\n<key
+  id>` as additional authenticated data on Cloud KMS). Values are sealed with AES-256-GCM, each bound to its workspace, row address,
+  column and attribute, so a value copied to another row does not open. The workspace id is
+  `oxid query "SELECT id, name FROM workspaces"`: an AWS key policy can limit which role
+  unwraps which workspace (`kms:EncryptionContext:oxid_workspace`), and every unwrap is in
+  CloudTrail.
+- **When.** A new workspace (a new database, `workspace new`, or `init` importing into an empty
+  one) is encrypted on first use once a key is configured, including a Terraform state imported
+  from an OpenTofu-encrypted file: its values are never written in plain text. A workspace that
+  already has state is never rewritten implicitly: every command warns once ("encryption is
+  configured but not enabled"), and `oxid state encryption enable` encrypts it. With the block's
+  `state { enforced = true }`, writing to a workspace that is not encrypted is refused
+  (`encryption_enforced`); an encrypted one is written normally (`TF_ENCRYPTION`'s `enforced`
+  counts the same).
+- **Fail closed.** An encrypted workspace without its key fails every command that reads it
+  with `encryption_key_missing`, also when its key row was deleted while encrypted values remain;
+  a wrong passphrase is `encryption_key_invalid`; a key row that names another KMS key or mode
+  than this runner's, or a second current key, is `encryption_key_mismatch`; a value changed or
+  copied to another row by hand, plain provider private data, a plain errored file (a plain plan file is `plan_file_invalid`), or
+  (mode `full`) a plain attribute or output value written over a ciphertext, is
+  `encryption_value_invalid` (in mode `sensitive` a plain value replacing a ciphertext is not
+  detected). Nothing falls back to plain text, and nothing is written. Known
+  gap: deleting the key row of a workspace that holds no encrypted value yet makes it a plain
+  workspace (warned about); `enforced = true` refuses its writes.
+- **The same key on every command.** The key in the `encryption` block (or `TF_ENCRYPTION`)
+  also encrypts oxid's own state, so a key given only for one `import tfstate` is needed by every
+  later command on that workspace. A passphrase from `var.NAME` that a command cannot read is a
+  warning on a workspace that is not encrypted yet, and an error on one that is.
+
+**Commands** (each acts on the selected workspace; `rotate-key`, `rekey` and `disable` are for
+humans only in agent mode):
+
+| Command | Does |
+|---|---|
+| `oxid state encryption status [-json]` | Mode, key provider, key id, when it was created and last re-wrapped, rows not yet encrypted, whether `OXID_STATE_ENCRYPTION_KEY` is still needed |
+| `oxid state encryption enable [-mode sensitive\|full] [-auto-approve]` | Encrypts a workspace that has state, in batches (a killed run resumes), then compacts the database (`VACUUM`; PostgreSQL `VACUUM FULL`, which locks the tables while it runs). Refused while a run holds a lock in the workspace |
+| `oxid state encryption rotate-key` | Re-wraps the data key with a new key (`OXID_STATE_OLD_PASSPHRASE` or `OXID_STATE_OLD_ENCRYPTION` names the current one). No value changes. Scheduled hygiene: whoever could unwrap the data key before may have kept it |
+| `oxid state encryption rekey [-auto-approve]` | A new data key under a new key (it refuses the current one), every value encrypted again, the old data key deleted after the last row. For "someone with the key left" or a suspected leak. Resumes after a kill |
+| `oxid state encryption disable [-auto-approve]` | Decrypts everything and deletes the key. Refused under `enforced = true` |
+| `oxid state encryption disable -lost-key` | The key is gone for good: drops every value no key opens (null; sensitive outputs are removed), lists each address, and deletes the key row, or, with a new key configured, keeps the workspace encrypted under it (resumes after a kill). Refused while the configured key still opens the workspace (use `disable` or `rekey`), and in `full` mode, where every id is encrypted. Asks for the workspace name typed back. A later `apply` re-creates what providers cannot read back |
+
+**Without `-lost-key` there is no recovery from a lost passphrase.** Prefer KMS (deleting a KMS
+key has a 7 to 30 day waiting period, undone with `aws kms cancel-key-deletion`), or keep the
+passphrase in your team's secret manager.
+
+**Upgrading a 0.10 database:** upgrade every runner first (0.11 migrates the schema on first
+open, and 0.10 then refuses it; SQLite keeps a copy of the old file at
+`.oxid/oxid.db.pre-0.11`). Then, per workspace, `OXID_STATE_PASSPHRASE=... oxid state
+encryption enable`, with `OXID_STATE_ENCRYPTION_KEY` still set on PostgreSQL so the outputs
+0.10 encrypted with pgcrypto move to the new key; `status` then says the old key can be removed
+from CI. Backups, snapshots, replicas and WAL archives taken before `enable` keep their plain
+text: rotate the secrets themselves if those may leak.
+
+**Limits.** Secrets shorter than 8 bytes, and secrets a provider transforms itself (hashes,
+encodes, re-cases) before returning them, are not found in unmarked values; transforms in the
+configuration (`upper(var.x)`) are, since their result is marked; `full` mode covers the rest.
+Anyone holding the key (or the KMS permission) reads every secret of the workspaces it opens:
+separate workspaces for teams that must not read each other's secrets. Code running as the same
+user during a run (a provider, a provisioner) sees the plain values it is sent. Rolling back or
+deleting rows is not detected. History values are bound to their resource's address, not to the
+history row: one can be swapped with another of the same resource. Saved plan and errored files
+carry the workspace's wrapped data key, so they open with the key provider alone; they are bound
+to their workspace and kind (a plan, an errored file), not to the run, and the ones made before a
+`rotate-key` or `rekey` open only with the old key. A plain plan file is refused for an encrypted
+workspace. A plain-text attribute that happens to start with `oxenc:1:` makes a workspace that is
+not encrypted refuse to open (`encryption_key_missing`). oxid's AES-GCM and PBKDF2 come from the
+RustCrypto crates, which are not FIPS 140 validated; nonces are random (96 bits) per value.
 
 ### The state schema
 

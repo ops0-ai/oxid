@@ -128,6 +128,10 @@ pub fn is_object_id(s: &str) -> bool {
 /// `git -C dir args`: its exit code and stdout, `None` when it could not run or timed out.
 async fn git(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
     let mut cmd = tokio::process::Command::new("git");
+    // None of oxid's own secrets for git, its ssh and credential helpers.
+    for name in crate::provenance::child_env(|k| std::env::var(k).ok()).1 {
+        cmd.env_remove(name);
+    }
     for c in [
         "protocol.allow=never",
         "core.hooksPath=/dev/null",

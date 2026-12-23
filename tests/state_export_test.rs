@@ -173,9 +173,13 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
         env,
     ));
     let file = d.join("exported.tfstate");
+    // Each export's serial is above the last one's (a push leaves tofu's state above it).
+    let first = json(&exported);
+    let second = json(&std::fs::read(&file).unwrap());
+    assert!(second["serial"].as_i64() > first["serial"].as_i64());
     assert_eq!(
-        std::fs::read(&file).unwrap(),
-        exported,
+        content(second),
+        content(first.clone()),
         "-out writes the same"
     );
     #[cfg(unix)]

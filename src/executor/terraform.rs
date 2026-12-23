@@ -148,6 +148,10 @@ pub async fn run_terraform(
         .env("TF_INPUT", "0")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // It runs providers and provisioners too: none of oxid's own secrets (provenance::child_env).
+    for name in crate::provenance::child_env(|k| std::env::var(k).ok()).1 {
+        cmd.env_remove(name);
+    }
 
     // Not while a provider's watchdog pipe may still be inheritable (see `SPAWNING`).
     let spawning = crate::provider::transport::SPAWNING
