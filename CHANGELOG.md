@@ -139,8 +139,9 @@
   a backend or a file, they read it first and name both serials; a different lineage, or a state
   oxid cannot read, is refused too. In 0.11.0 `oxid state export | tofu state push -` silently
   replaced a teammate's newer apply, because the export's serial is above it. A backend that
-  already holds what the export writes passes. `-force` goes ahead (also needed after an export
-  was pushed and oxid changed the state since); a state piped in on standard input is not
+  already holds what the export writes passes, and so does oxid's last export pushed there (each
+  export records its lineage, serial and a hash of its instance addresses, nothing secret), also
+  after oxid applied more. `-force` goes ahead; a state piped in on standard input is not
   checked.
 - Docs: where the state goes (`.oxid/oxid.db`, or `OXID_DATABASE_URL` set before the first
   `init`), `init` before `plan` in the preflight, how to stop Terraform writers per backend, that

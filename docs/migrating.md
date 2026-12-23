@@ -175,14 +175,18 @@ tofu plan                          # No changes.
 - **Nothing written since?** A push of the export replaces whatever the backend holds. So when
   the workspace was imported or synced from a backend or a file, `oxid state export` reads that
   state first and refuses (`backend_changed`, naming both serials) when it was written after oxid
-  last read it (a higher serial or another lineage), unless it already holds what this export
-  writes. It also refuses when it cannot read it (the backend block was removed, settings
-  given only with `-backend-config`, no credentials). On a mirror, `oxid sync` brings in the changes; otherwise compare the two
-  (`tofu state pull`, `oxid state list`) before you pass `-force`, which exports anyway. An
-  export you pushed earlier counts as such a write once oxid has changed the state since: check,
-  then `-force`. A state piped in on standard input is not checked: compare
-  `tofu state pull | jq .serial` with the serial oxid recorded (the `state_source` in
-  `oxid query "SELECT operation, provenance_json FROM runs"`) before you push.
+  last read it (a higher serial or another lineage). Two states pass: one that already holds
+  what this export writes, and oxid's last export as a push leaves it (that export's lineage,
+  its serial or two above it, and the same resource instances). So export, push and keep working
+  in oxid needs no `-force`, and a Terraform apply after the push is still refused. Only the
+  last export counts: another export after the push, not pushed itself, makes the pushed state
+  look like an outside write. It also refuses when it cannot read the state (the backend block
+  was removed, settings given only with `-backend-config`, no credentials). On a mirror,
+  `oxid sync` brings in the changes; otherwise compare the two (`tofu state pull`,
+  `oxid state list`) before you pass `-force`, which exports anyway. A state piped in on
+  standard input is not checked: compare `tofu state pull | jq .serial` with the serial oxid
+  recorded (the `state_source` in `oxid query "SELECT operation, provenance_json FROM runs"`)
+  before you push.
 - An empty workspace that was never imported or applied is not exported (its empty state pushed
   over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
 - When the configuration's `encryption` block has a `state` target with pbkdf2 and aes_gcm, the

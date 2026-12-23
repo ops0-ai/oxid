@@ -86,15 +86,28 @@ fn export_and_take_over_refuse_a_newer_terraform_write() {
             theirs
         );
         let ours = p.stdout(&["state", "export", "-force"]);
-        // Pushed: the file holds what oxid exports, so the next export overwrites nothing.
+        // Pushed: the file holds oxid's own export, so neither the next export nor a take-over
+        // overwrites anything of Terraform's, also once oxid changed more.
         p.write("terraform.tfstate", &ours);
-        p.stdout(&["state", "export"]);
-        p.ok(&["apply", "-auto-approve", "-take-over", "-force"]);
-        // Once oxid changed more, that earlier export is not recognised: -force (documented).
+        p.ok(&["apply", "-auto-approve", "-take-over"]);
         p.write("main.tf", TWO);
         p.ok(&["apply", "-auto-approve"]);
-        p.fails(&["state", "export"]);
-        p.stdout(&["state", "export", "-force"]);
+        let ours = p.stdout(&["state", "export"]);
+        // As `tofu state push` leaves it: two above the export's serial.
+        let mut pushed: serde_json::Value = serde_json::from_str(&ours).unwrap();
+        pushed["serial"] = (pushed["serial"].as_u64().unwrap() + 2).into();
+        p.write("terraform.tfstate", &pushed.to_string());
+        p.write("main.tf", ONE);
+        p.ok(&["apply", "-auto-approve"]);
+        // Pushed, then a teammate applies: refused again.
+        let ours = p.stdout(&["state", "export"]);
+        p.write("terraform.tfstate", &ours);
+        p.stdout(&["state", "export"]);
+        p.write("terraform.tfstate", &teammate_write(&ours));
+        let t = p.fails(&["state", "export"]);
+        assert!(t.contains("was written after oxid last read it"), "{t}");
+        let t = p.fails(&["apply", "-auto-approve", "-take-over"]);
+        assert!(t.contains("was written after oxid last read it"), "{t}");
         // Another lineage there is refused as well.
         let other = ours.replace(
             serde_json::from_str::<serde_json::Value>(&ours).unwrap()["lineage"]

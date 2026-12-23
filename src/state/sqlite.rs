@@ -284,7 +284,24 @@ impl StateBackend for SqliteBackend {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(Origin { source, last_write })
+        let exported = conn
+            .query_row(
+                &format!(
+                    "SELECT json_extract(provenance_json, '$.{EXPORTED_KEY}') FROM runs
+                      WHERE workspace_id = ?1 AND status = 'succeeded' AND operation = 'state export'
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                ),
+                params![workspace_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok());
+        Ok(Origin {
+            source,
+            last_write,
+            exported,
+        })
     }
 
     async fn workspace_with_lineage(&self, lineage: &str, except: &str) -> Result<Option<String>> {

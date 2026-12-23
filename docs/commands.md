@@ -907,8 +907,11 @@ what `tofu state push` leaves in the backend), so the push needs no `-force`, al
 import. Because such a push takes it without question, export first reads the Terraform state
 the workspace was imported or synced from (the configured backend, or the file) and refuses
 (`backend_changed`) when it was written after oxid last read it (a higher serial or another
-lineage, and not what this export writes), or cannot be read; `oxid state export -force` exports
-anyway. `oxid apply -take-over` runs the same check (`-force` too). A state piped in on standard
+lineage, and neither what this export writes nor oxid's last export as a push leaves it: its
+lineage, its serial or two above it, and the same resource instances), or cannot be read;
+`oxid state export -force` exports anyway. Each export records that lineage, serial and a hash of
+its instance addresses in its run (nothing secret), so export, push and keep applying with oxid
+needs no `-force`. `oxid apply -take-over` runs the same check (`-force` too). A state piped in on standard
 input is not checked. A workspace imported by oxid 0.10 has its own random lineage: its first push
 needs `-force`. An empty workspace that was never imported or applied is not exported (its empty state
 pushed over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
