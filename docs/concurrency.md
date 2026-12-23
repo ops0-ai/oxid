@@ -56,8 +56,12 @@ or an Atlantis merge checkout of the writer's branch is recognized when the main
 moved in between, or had moved only outside the configuration's files. When the writer's commit
 is not in this clone (Atlantis's local merge commit), the branch head it merged, committed before
 the run with the same tree or files, does not stand in the way only in one shape: the later match
-is a merge commit with that head as a merged (not first) parent, and the main line it merged
-into had other files and did not contain the head. A writer that put the configuration back to
+is a merge commit with that head as a merged (not first) parent, the main line it merged into
+had other files and did not contain the head, and the head reaches this commit only through that
+merge (a branch stacked on it, merged later, is not the writer's). Another commit with the
+writer's tree after that merge (an empty commit, say) makes it refused once. In a shallow or
+partial clone without the writer's commit, a matching tree counts for nothing (the older commits
+it may repeat are not there). A writer that put the configuration back to
 an older state (a branch that only deletes a block, or sets an attribute back) is never matched
 this way: an older commit with the same files proves nothing, whatever later commit has them too.
 
