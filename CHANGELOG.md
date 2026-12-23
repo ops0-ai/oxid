@@ -57,8 +57,8 @@
   is one of the local merge's recorded parents); runs recorded by 0.11.0 behave as before. A
   squash or rebase committed in the second the writer's run started counts when the writer's
   commit is here. Tightened: with the writer's commit here, a commit with its tree made before
-  its run is refused; without it, a shallow or partial clone, or more than 2000 commits to
-  search, gives no match; partial clones are also recognized by a promisor remote; a grafts
+  its run is refused; without it, a shallow or partial clone gives no match; a search whose 2000
+  commits stop short of the writer's run answers `history_too_long`; partial clones are also recognized by a promisor remote; a grafts
   file is ignored. A writer that put the configuration back to an older state is never matched.
 - The guard reads the configuration files of many commits with two `git cat-file --batch` calls
   instead of a few calls per commit, and keeps each commit's result for the run.
