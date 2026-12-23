@@ -45,8 +45,9 @@
   back to an older state is still never matched.
 - The guard reads the configuration files of many commits with two `git cat-file --batch` calls
   instead of a few calls per commit, and keeps each commit's result for the run.
-- A saved plan records the `-allow-stale-for` addresses it was made with, and its apply lets them
-  through again (refused in agent mode).
+- A saved plan records what its `-allow-stale-for` let through (each address with the run that
+  last wrote it), and its apply lets those through again, only over that same writer (refused in
+  agent mode).
 - The shallow-clone refusal names both fixes: rebase onto the main line, or fetch the full
   history (`git fetch --unshallow`; in GitHub Actions `fetch-depth: 0`). In an Atlantis step, a
   stale saved plan says to comment `atlantis plan`.

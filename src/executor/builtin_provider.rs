@@ -264,6 +264,8 @@ pub struct ManagedState {
     pub hash: Option<String>,
     /// The imported state's lineage (a local file, or standard input).
     pub lineage: Option<String>,
+    /// oxid wrote the workspace since the import (its last write is not the import).
+    pub written: bool,
 }
 
 /// The run's [`ManagedState`]s (set at plan start, as this provider has no state backend), and
@@ -308,7 +310,7 @@ fn warn_if_frozen(
         Some(h) => m.hash.as_ref() == Some(h),
         None => lineage.is_some() && m.lineage == lineage,
     });
-    let Some(name) = hit.map(|m| m.workspace.clone()) else {
+    let Some((name, written)) = hit.map(|m| (m.workspace.clone(), m.written)) else {
         return;
     };
     if managed.1.contains(&name) {
@@ -316,10 +318,20 @@ fn warn_if_frozen(
     }
     managed.1.push(name.clone());
     use colored::Colorize;
+    let since = match written {
+        true => {
+            "oxid has written that workspace since, so this state is frozen as of the import \
+                 (or the last `oxid state export` pushed to it): outputs changed since are not in \
+                 it."
+        }
+        false => {
+            "oxid applies to that workspace from now on, so this state stays as of the \
+                  import (or the last `oxid state export` pushed to it): outputs oxid changes \
+                  will not be in it."
+        }
+    };
     eprintln!(
-        "{} {} reads the Terraform state that oxid workspace \"{name}\" was imported from. oxid \
-         keeps that workspace's state now, so this state is frozen as of the import (or the last \
-         `oxid state export` pushed to it): outputs changed since are not in it.",
+        "{} {} reads the Terraform state that oxid workspace \"{name}\" was imported from. {since}",
         "warning:".yellow().bold(),
         address.unwrap_or("terraform_remote_state"),
     );

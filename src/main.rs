@@ -3379,6 +3379,7 @@ async fn note_managed_states(backend: &dyn StateBackend) {
             workspace: ws.name,
             hash: source.hash,
             lineage: source.lineage,
+            written: (origin.last_write.as_ref()).is_some_and(|(_, op)| op != "import"),
         });
     }
     executor::builtin_provider::set_managed_states(managed);
@@ -3631,7 +3632,7 @@ async fn stale_guard(
     let outcome = revision::guard(&current, items).await;
     // `-allow-stale` lets every refusal through, `-allow-stale-for` only its addresses.
     let refused: Vec<revision::Finding> = (outcome.refused.iter())
-        .filter(|f| !revision::stale_allowed(&f.address))
+        .filter(|f| !revision::stale_allowed(&f.address, f.writer.run_id.as_deref()))
         .cloned()
         .collect();
     if !refused.is_empty() {
@@ -3647,7 +3648,11 @@ async fn stale_guard(
         ));
     }
     revision::set_keep(outcome.keep);
-    revision::set_overridden(outcome.refused.iter().map(|f| f.address.clone()).collect());
+    revision::set_overridden(
+        (outcome.refused.iter())
+            .map(|f| (f.address.clone(), f.writer.run_id.clone()))
+            .collect(),
+    );
     if quiet {
         return Ok(());
     }
@@ -4217,7 +4222,11 @@ async fn cmd_plan(
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
             revision: revision::current().map(|c| c.revision),
             secrets: Vec::new(),
-            allow_stale_for: revision::allow_stale_for(),
+            allow_stale_for: match cli.allow_stale {
+                // -allow-stale is not carried: it names no address.
+                true => Vec::new(),
+                false => revision::overridden_writers(),
+            },
             plan: &plan,
             sha256: String::new(),
         };
@@ -4411,10 +4420,11 @@ struct SavedPlan<P> {
     /// sensitive outputs): what it must seal at rest. Only in a file that is itself encrypted.
     #[serde(default)]
     secrets: Vec<String>,
-    /// The `-allow-stale-for` addresses it was made with: apply lets them through again, as
-    /// Terraform carries a plan's options (not `-allow-stale`, which names no address).
+    /// What `-allow-stale-for` let through when it was made: (address, the run that last wrote
+    /// it). Apply lets each through again, as Terraform carries a plan's options, but only over
+    /// that same writer (not `-allow-stale`, which names no address).
     #[serde(default)]
-    allow_stale_for: Vec<String>,
+    allow_stale_for: Vec<(String, Option<String>)>,
     plan: P,
     /// The file's SHA-256, from `read_plan_file`: not part of the body it covers.
     #[serde(skip)]
@@ -4694,7 +4704,7 @@ fn saved_plan_for(
     origin: &mut Option<PlanOrigin>,
 ) -> Result<(executor::engine::PlanSummary, PlanOptions)> {
     let saved = read_plan_bytes(path, data, origin)?;
-    revision::allow_stale_also_for(&saved.allow_stale_for);
+    revision::allow_stale_writers(saved.allow_stale_for.clone());
     // An agent may not apply a human's override (a plan file is whoever wrote it's word).
     refuse_agent_override()?;
     let opts = PlanOptions {

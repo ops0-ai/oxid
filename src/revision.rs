@@ -56,6 +56,11 @@ struct Process {
     allow_stale: bool,
     /// `-allow-stale-for` addresses: only these are let through (TT-5).
     allow_stale_for: Vec<String>,
+    /// A saved plan's overrides: (address, the writer's run it was let through over); only
+    /// that writer's change is let through again.
+    allow_stale_writers: Vec<(String, Option<String>)>,
+    /// What this run let through: (address, writer's run), for a saved plan to carry.
+    overridden_writers: Vec<(String, Option<String>)>,
 }
 
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
@@ -82,38 +87,43 @@ pub fn set_allow_stale(all: bool, only: Vec<String>) {
     });
 }
 
-/// The `-allow-stale-for` addresses given.
-pub fn allow_stale_for() -> Vec<String> {
-    with(|p| p.allow_stale_for.clone())
+/// What this run's overrides let through: (address, the writer's run), as a saved plan
+/// records them.
+pub fn overridden_writers() -> Vec<(String, Option<String>)> {
+    with(|p| p.overridden_writers.clone())
 }
 
-/// `-allow-stale-for` of `addresses` too (a saved plan's, which apply carries).
-pub fn allow_stale_also_for(addresses: &[String]) {
-    with(|p| {
-        for a in addresses {
-            if !p.allow_stale_for.contains(a) {
-                p.allow_stale_for.push(a.clone());
-            }
-        }
-    });
+/// A saved plan's overrides (see [`overridden_writers`]), which its apply carries: each lets
+/// through only the change over the writer it was made over.
+pub fn allow_stale_writers(overrides: Vec<(String, Option<String>)>) {
+    with(|p| p.allow_stale_writers = overrides);
 }
 
 /// Whether either override was given (recorded as `runs.allow_stale`).
 pub fn allow_stale() -> bool {
-    with(|p| p.allow_stale || !p.allow_stale_for.is_empty())
+    with(|p| p.allow_stale || !p.allow_stale_for.is_empty() || !p.allow_stale_writers.is_empty())
 }
 
-/// Whether an override lets the refused change at `address` through.
-pub fn stale_allowed(address: &str) -> bool {
-    with(|p| p.allow_stale || p.allow_stale_for.iter().any(|a| a == address))
+/// Whether an override lets the refused change at `address`, last written by run `writer`,
+/// through.
+pub fn stale_allowed(address: &str, writer: Option<&str>) -> bool {
+    with(|p| {
+        p.allow_stale
+            || p.allow_stale_for.iter().any(|a| a == address)
+            || (p.allow_stale_writers.iter()).any(|(a, w)| a == address && w.as_deref() == writer)
+    })
 }
 
 pub fn set_keep(keep: HashMap<String, Revision>) {
     with(|p| p.keep = keep);
 }
 
-pub fn set_overridden(addresses: Vec<String>) {
-    with(|p| p.overridden = addresses);
+/// What the overrides let through: (address, the writer's run).
+pub fn set_overridden(overridden: Vec<(String, Option<String>)>) {
+    with(|p| {
+        p.overridden = overridden.iter().map(|(a, _)| a.clone()).collect();
+        p.overridden_writers = overridden;
+    });
 }
 
 pub fn overridden() -> Vec<String> {
@@ -624,14 +634,11 @@ async fn contains(
                     .filter(|(_, tree, _)| *tree == w_tree)
                     .map(|(id, _, time)| (*id, *time))
                     .collect();
-                // Without W: a commit made after W's run with W's tree, and any earlier commit
-                // with that tree only on its way there with no other tree in between (the
-                // branch W merged, then the forge's merge of it: Atlantis's merge checkout).
-                // Otherwise a tree C's history had before is an old tree that came back (a
-                // revert), not W's.
+                // Without W: a commit made after W's run with W's tree; any other commit with
+                // that tree is an old tree that came back (a revert), not W's, except the
+                // branch a forge merge after the run brought in (see [`merged_branch`]).
                 let found = match exists {
                     true => !matches.is_empty(),
-                    // One match made after the run, every other one on its way to it.
                     false => {
                         let mut found = false;
                         for (n, _) in matches.iter().filter(|(_, t)| after(*t)) {
@@ -642,7 +649,7 @@ async fn contains(
                             if !others.is_empty() && commits.len() > HISTORY_LIMIT {
                                 continue;
                             }
-                            if chained(repo, &others, &[n], Same::Tree(w_tree)).await {
+                            if merged_branch(repo, &others, &[n], Same::Tree(w_tree)).await {
                                 found = true;
                                 break;
                             }
@@ -685,8 +692,8 @@ async fn contains(
 /// whose hash is `hash`, among the 100 newest commits that touch them (merges too, so a forge's
 /// merge of W's branch is one); when those 100 are all newer, the older ones are unknown: no
 /// match. A match made at or before `written` means W returned the files to an older state,
-/// unless it only leads to a newer match with the same files on every commit in between (W's
-/// branch, then its merge). One made in the second W's run started counts as newer when W is
+/// unless W is absent and it is the branch a forge merged after the run ([`merged_branch`]).
+/// One made in the second W's run started counts as newer when W is
 /// here and it is not one of W's ancestors (`w_here`: W's commit is in this repository).
 async fn config_hash_match(
     repo: &Repo,
@@ -747,27 +754,31 @@ async fn config_hash_match(
             false => older.push(commit),
         }
     }
-    // An older match is followed only through a whole history: a cut one may hide the other
-    // files between it and the newer match (an old state that came back).
+    // An older match means W returned the files to an older state: with W here, always; without
+    // it, unless it is the branch a forge merged after the run ([`merged_branch`]), and only on
+    // a whole history (a cut one may hide what came between).
     let whole = log.lines().count() < 100;
     !newer.is_empty()
         && reached_older
-        && (older.is_empty() || whole)
-        && chained(repo, &older, &newer, Same::Hash(hash)).await
+        && (older.is_empty()
+            || (!w_here && whole && merged_branch(repo, &older, &newer, Same::Hash(hash)).await))
 }
 
-/// What every commit between two matches must keep (see [`chained`]).
+/// What a merge's first parent must not have (see [`merged_branch`]).
 #[derive(Clone, Copy)]
 enum Same<'a> {
     Tree(&'a str),
     Hash(&'a str),
 }
 
-/// Whether each of `older` (commits with W's tree or configuration files, made before W's
-/// run) is an ancestor of one of `newer` (such commits made after it) with the same tree or
-/// files on every commit of the ancestry path from it to that one: the branch W was made from,
-/// then its merge, never an old tree that came back after another (a revert, team-trust T0).
-async fn chained(repo: &Repo, older: &[&str], newer: &[&str], same: Same<'_>) -> bool {
+/// Whether each of `older` (commits with W's tree or configuration files, made before W's run,
+/// with W's commit absent) is the branch a forge merged after the run, in the one shape that
+/// shows it: one of `newer` (such commits made after the run) is a merge commit with it as a
+/// non-first parent, whose first parent (the main line) has another tree or other files and does
+/// not contain it. That is Atlantis's merge checkout (W, its local merge of the branch, never
+/// pushed) and then the forge's merge of the branch. Anything else, an older commit with W's
+/// files followed by any later commit, is an old state that came back (team-trust T0).
+async fn merged_branch(repo: &Repo, older: &[&str], newer: &[&str], same: Same<'_>) -> bool {
     // Each pair costs git calls: a history with more such commits is not followed.
     if older.len() > 10 {
         return false;
@@ -775,40 +786,35 @@ async fn chained(repo: &Repo, older: &[&str], newer: &[&str], same: Same<'_>) ->
     let top = repo.top.as_path();
     'older: for o in older {
         for n in newer {
-            if is_ancestor(top, o, n).await != Some(true) {
-                continue;
-            }
-            let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
-            let range = format!("{o}..{n}");
-            let Some(path) = git_ok(
-                top,
-                &[
-                    "log",
-                    "--no-show-signature",
-                    "--ancestry-path",
-                    "--format=%H %T",
-                    &limit,
-                    &range,
-                ],
-            )
-            .await
+            // `<n> <parent>...`
+            let Some(line) = git_ok(top, &["rev-list", "--parents", "--max-count=1", n]).await
             else {
                 return false;
             };
-            let path: Vec<(&str, &str)> = path.lines().filter_map(|l| l.split_once(' ')).collect();
-            if path.is_empty() || path.len() > HISTORY_LIMIT {
+            let ids: Vec<&str> = line.split_whitespace().collect();
+            let [_, first, rest @ ..] = ids.as_slice() else {
+                continue;
+            };
+            if !rest.contains(o) || !is_object_id(first) {
                 continue;
             }
-            let kept = match same {
-                Same::Tree(tree) => path.iter().all(|(_, t)| *t == tree),
+            let main_differs = match same {
+                Same::Tree(tree) => {
+                    let spec = format!("{first}^{{tree}}");
+                    match git_ok(top, &["rev-parse", "--verify", "--quiet", &spec]).await {
+                        Some(t) => t.trim() != tree,
+                        None => return false,
+                    }
+                }
                 Same::Hash(hash) => {
-                    let ids: Vec<&str> = path.iter().map(|(c, _)| *c).collect();
-                    let hashes = config_hashes(repo, &ids).await;
-                    ids.iter()
-                        .all(|c| hashes.get(*c).and_then(Option::as_deref) == Some(hash))
+                    let hashes = config_hashes(repo, &[first]).await;
+                    match hashes.get(*first) {
+                        Some(Some(h)) => h != hash,
+                        _ => return false,
+                    }
                 }
             };
-            if kept {
+            if main_differs && is_ancestor(top, o, first).await == Some(false) {
                 continue 'older;
             }
         }
