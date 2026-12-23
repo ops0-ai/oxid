@@ -1315,6 +1315,74 @@ impl StateBackend for PostgresBackend {
         Ok(out)
     }
 
+    async fn workspace_origin(&self, workspace_id: &str) -> Result<Origin> {
+        let source = sqlx::query(
+            "SELECT id, provenance_json FROM runs WHERE workspace_id = $1 AND status = 'succeeded'
+               AND provenance_json ? 'state_source'
+             ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| -> Result<(String, serde_json::Value)> {
+            Ok((r.try_get("id")?, r.try_get("provenance_json")?))
+        })
+        .transpose()?;
+        let skip: Vec<String> = NON_WRITING_OPERATIONS
+            .iter()
+            .map(|o| o.to_string())
+            .collect();
+        let last_write = sqlx::query(
+            "SELECT id, operation FROM runs WHERE workspace_id = $1 AND status = 'succeeded'
+               AND operation <> ALL($2)
+             ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .bind(&skip)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| -> Result<(String, String)> { Ok((r.try_get("id")?, r.try_get("operation")?)) })
+        .transpose()?;
+        Ok(Origin { source, last_write })
+    }
+
+    async fn workspace_with_lineage(&self, lineage: &str, except: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT workspace_id FROM runs WHERE status = 'succeeded' AND workspace_id <> $2
+               AND provenance_json -> 'state_source' ->> 'lineage' = $1
+               AND workspace_id IN (SELECT id FROM workspaces)
+             ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(lineage)
+        .bind(except)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn run_writers(&self, run_ids: &[String]) -> Result<HashMap<String, RunWriter>> {
+        let rows = sqlx::query(
+            "SELECT id, started_at, actor, agent, ci_run_url, hostname FROM runs WHERE id = ANY($1)",
+        )
+        .bind(run_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let started: chrono::DateTime<chrono::Utc> = row.try_get("started_at")?;
+            out.insert(
+                row.try_get("id")?,
+                RunWriter {
+                    started_at: started.to_rfc3339(),
+                    actor: row.try_get("actor")?,
+                    agent: row.try_get("agent")?,
+                    ci_run_url: row.try_get("ci_run_url")?,
+                    hostname: row.try_get("hostname")?,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
     async fn get_resource(

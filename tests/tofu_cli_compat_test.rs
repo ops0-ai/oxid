@@ -270,26 +270,24 @@ fn workspace_show_select_or_create_and_tf_workspace() {
     );
     ok(oxid_env(d, &["plan"], &env));
 
-    // Not when the workspace has Terraform state oxid would not import (planning to create
-    // what exists).
+    // A Terraform workspace without a state file: created, and said.
     std::fs::create_dir_all(d.join("terraform.tfstate.d/staging")).unwrap();
-    let o = oxid_env(d, &["init"], &[("TF_WORKSPACE", "staging")]);
-    assert!(!o.status.success());
-    assert!(text(&o).contains("oxid import tfstate"), "{}", text(&o));
+    let o = ok(oxid_env(d, &["init"], &[("TF_WORKSPACE", "staging")]));
+    assert!(text(&o).contains("No Terraform state at"), "{}", text(&o));
 }
 
-/// `-backend-config` is ignored with a notice, but refused for the first import from a backend
-/// block, whose state oxid would read without those settings.
+/// `-backend-config` is merged into the backend block's settings, as OpenTofu's partial
+/// configuration, to read the state (design 0008, 10.3).
 #[test]
-fn backend_config_with_a_backend_block_is_refused_before_the_import() {
+fn backend_config_is_merged_into_the_backend_block() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let config = format!("terraform {{\n  backend \"local\" {{}}\n}}\n{CONFIG}");
     std::fs::write(d.join("main.tf"), config).unwrap();
-    let o = oxid(d, &["init", "-backend-config=path=other.tfstate"]);
-    assert!(!o.status.success());
+    std::fs::write(d.join("other.tfstate"), "").unwrap();
+    let o = ok(oxid(d, &["init", "-backend-config=path=other.tfstate"]));
     assert!(
-        text(&o).contains("tofu state pull > env.tfstate"),
+        text(&o).contains("used to read the Terraform state"),
         "{}",
         text(&o)
     );
@@ -310,11 +308,11 @@ fn destroy_removes_root_outputs() {
     assert!(!outputs(d).contains("\"o\""));
 }
 
-/// An s3 backend that assumes a role (`role_arn`, or OpenTofu 1.6+'s `assume_role` block) is
-/// refused before any AWS call (the `assume_role = {}` argument and the block form): oxid would read the bucket with the caller's own credentials,
-/// maybe another account's state.
+/// An s3 backend that assumes a role (`role_arn`, or OpenTofu 1.6+'s `assume_role`) assumes it
+/// through STS before reading (never with the caller's own credentials): here an STS endpoint
+/// that answers nothing, so the read fails on the role, and nothing is created.
 #[test]
-fn s3_backend_role_assumption_is_refused_not_ignored() {
+fn s3_backend_role_assumption_is_used_not_ignored() {
     for role in [
         "role_arn = \"arn:aws:iam::123456789012:role/state\"",
         "assume_role {\n      role_arn = \"arn:aws:iam::123456789012:role/state\"\n    }",
@@ -324,21 +322,24 @@ fn s3_backend_role_assumption_is_refused_not_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let config = format!(
             "terraform {{\n  backend \"s3\" {{\n    bucket = \"b\"\n    key    = \"k\"\n    \
-             region = \"eu-west-1\"\n    {role}\n  }}\n}}\n"
+             region = \"eu-west-1\"\n    endpoints = {{ sts = \"http://127.0.0.1:1\" }}\n    \
+             {role}\n  }}\n}}\n"
         );
         std::fs::write(dir.path().join("main.tf"), config).unwrap();
         let o = oxid_env(
             dir.path(),
             &["init"],
-            &[("AWS_ACCESS_KEY_ID", "x"), ("AWS_SECRET_ACCESS_KEY", "x")],
+            &[
+                ("AWS_ACCESS_KEY_ID", "x"),
+                ("AWS_SECRET_ACCESS_KEY", "x"),
+                ("AWS_MAX_ATTEMPTS", "1"),
+                ("AWS_EC2_METADATA_DISABLED", "true"),
+            ],
         );
         let t = text(&o);
         assert!(!o.status.success(), "{t}");
-        assert!(
-            t.contains("assumes the role arn:aws:iam::123456789012:role/state"),
-            "{t}"
-        );
-        assert!(t.contains("oxid import tfstate"), "{t}");
+        assert!(t.contains("s3://b/k"), "{t}");
+        assert!(!dir.path().join(".oxid/oxid.db").exists(), "{t}");
     }
 }
 

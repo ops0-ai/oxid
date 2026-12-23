@@ -236,6 +236,76 @@ impl StateBackend for SqliteBackend {
         Ok(out)
     }
 
+    async fn workspace_origin(&self, workspace_id: &str) -> Result<Origin> {
+        let conn = self.conn.lock().unwrap();
+        let source = conn
+            .query_row(
+                "SELECT id, provenance_json FROM runs WHERE workspace_id = ?1 AND status = 'succeeded'
+                   AND json_extract(provenance_json, '$.state_source') IS NOT NULL
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                params![workspace_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(id, json)| (id, serde_json::from_str(&json).unwrap_or_default()));
+        let skip = NON_WRITING_OPERATIONS
+            .iter()
+            .map(|o| format!("'{o}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let last_write = conn
+            .query_row(
+                &format!(
+                    "SELECT id, operation FROM runs WHERE workspace_id = ?1 AND status = 'succeeded'
+                       AND operation NOT IN ({skip})
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                ),
+                params![workspace_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(Origin { source, last_write })
+    }
+
+    async fn workspace_with_lineage(&self, lineage: &str, except: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT workspace_id FROM runs WHERE status = 'succeeded' AND workspace_id <> ?2
+                   AND json_extract(provenance_json, '$.state_source.lineage') = ?1
+                   AND workspace_id IN (SELECT id FROM workspaces)
+                 ORDER BY started_at DESC LIMIT 1",
+                params![lineage, except],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    async fn run_writers(&self, run_ids: &[String]) -> Result<HashMap<String, RunWriter>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT started_at, actor, agent, ci_run_url, hostname FROM runs WHERE id = ?1",
+        )?;
+        let mut out = HashMap::new();
+        for id in run_ids {
+            let found = stmt
+                .query_row(params![id], |r| {
+                    Ok(RunWriter {
+                        started_at: r.get(0)?,
+                        actor: r.get(1)?,
+                        agent: r.get(2)?,
+                        ci_run_url: r.get(3)?,
+                        hostname: r.get(4)?,
+                    })
+                })
+                .optional()?;
+            if let Some(w) = found {
+                out.insert(id.clone(), w);
+            }
+        }
+        Ok(out)
+    }
+
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
     async fn get_resource(

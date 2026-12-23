@@ -12,6 +12,7 @@ pub mod postgres_schema;
 pub mod query;
 pub mod remote;
 pub mod schema;
+pub mod source;
 pub mod sqlite;
 pub mod store;
 pub mod tofu_encryption;

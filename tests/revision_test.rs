@@ -134,27 +134,32 @@ async fn test_containment() {
     git(p, &["commit", "-q", "-m", "main"]);
     let current = detect(p, &[], &[], false).await;
     let mut c = Checker::new(&current);
-    assert_eq!(c.contains(&base, None).await, Verdict::Contained);
+    assert_eq!(c.contains(&base, None, None).await, Verdict::Contained);
     assert_eq!(
-        c.contains(&side, None).await,
+        c.contains(&side, None, None).await,
         Verdict::Stale("not_contained")
     );
     // A commit this full clone does not have is not in its history.
     let absent = "0123456789abcdef0123456789abcdef01234567";
     assert_eq!(
-        c.contains(absent, None).await,
+        c.contains(absent, None, None).await,
         Verdict::Stale("not_contained")
     );
-    // ...unless its tree is one of the history's (a squash or rebase of it).
+    // ...unless its tree is one of the history's (a squash or rebase of it), made after the
+    // writer's run started; with that time unknown, never.
     let base_tree = git(p, &["rev-parse", &format!("{base}^{{tree}}")]);
     assert_eq!(
-        c.contains(absent, Some(&base_tree)).await,
+        c.contains(absent, Some(&base_tree), Some(0)).await,
         Verdict::Contained
+    );
+    assert_eq!(
+        c.contains(absent, Some(&base_tree), None).await,
+        Verdict::Stale("not_contained")
     );
     // Not an id: never passed to git.
     assert!(!is_object_id("--upload-pack=x") && !is_object_id("HEAD"));
     assert_eq!(
-        c.contains("--output=x", None).await,
+        c.contains("--output=x", None, None).await,
         Verdict::Unknown("unknown_commit")
     );
     // A dirty writer is trusted by its own checkout only.
@@ -164,13 +169,16 @@ async fn test_containment() {
         worktree: current.revision.worktree.clone(),
         ..Revision::default()
     };
-    assert_eq!(c.writer(&own).await, Some(Verdict::Contained));
+    assert_eq!(c.writer(&own, None).await, Some(Verdict::Contained));
     let other = Revision {
         worktree: Some("elsewhere".into()),
         ..own
     };
-    assert_eq!(c.writer(&other).await, Some(Verdict::Stale("dirty_writer")));
-    assert_eq!(c.writer(&Revision::default()).await, None);
+    assert_eq!(
+        c.writer(&other, None).await,
+        Some(Verdict::Stale("dirty_writer"))
+    );
+    assert_eq!(c.writer(&Revision::default(), None).await, None);
 }
 
 #[tokio::test]
@@ -181,4 +189,114 @@ async fn test_resolve_refs() {
     assert_eq!(tree, git(d.path(), &["rev-parse", "main^{tree}"]));
     assert!(resolve(d.path(), "--output=/tmp/x").await.is_err());
     assert!(resolve(d.path(), "nope").await.is_err());
+}
+
+/// Team-trust T0: a commit of this history whose tree is the writer's proves nothing when it is
+/// older than the writer (the writer returned the configuration to it): a branch that only
+/// deletes a block, or sets an attribute back. A squash of the writer still counts.
+#[tokio::test]
+async fn test_tree_match_of_an_older_commit_is_not_containment() {
+    let d = repo();
+    let p = d.path();
+    let base = git(p, &["rev-parse", "HEAD"]);
+    let base_tree = git(p, &["rev-parse", "HEAD^{tree}"]);
+    // main adds `gone`; branch `b` (from there) deletes it again: b's tree is base's.
+    std::fs::write(
+        p.join("gone.tf"),
+        "resource \"terraform_data\" \"gone\" {}\n",
+    )
+    .unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "add gone"]);
+    let added = git(p, &["rev-parse", "HEAD"]);
+    git(p, &["checkout", "-q", "-b", "b"]);
+    git(p, &["rm", "-q", "gone.tf"]);
+    git(p, &["commit", "-q", "-m", "delete gone"]);
+    let b = git(p, &["rev-parse", "HEAD"]);
+    assert_eq!(git(p, &["rev-parse", "HEAD^{tree}"]), base_tree);
+    git(p, &["checkout", "-q", "main"]);
+    let current = detect(p, &[], &[], false).await;
+    assert_eq!(current.revision.commit.as_deref(), Some(added.as_str()));
+    // b is here: the base commit is b's ancestor, so its tree proves nothing.
+    let mut c = Checker::new(&current);
+    assert_eq!(
+        c.contains(&b, Some(&base_tree), None).await,
+        Verdict::Stale("not_contained")
+    );
+    // b missing (another clone): a match counts only if made at or after b's run started.
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let base_time: i64 = git(p, &["show", "-s", "--format=%ct", &base])
+        .parse()
+        .unwrap();
+    assert_eq!(
+        c.contains(absent, Some(&base_tree), Some(base_time + 3600))
+            .await,
+        Verdict::Stale("not_contained")
+    );
+    assert_eq!(
+        c.contains(absent, Some(&base_tree), Some(base_time)).await,
+        Verdict::Contained
+    );
+
+    // A squash of a branch writer (present), merged after it: still contained.
+    git(p, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(p.join("feat.tf"), "").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "feat"]);
+    let feat = git(p, &["rev-parse", "HEAD"]);
+    let feat_tree = git(p, &["rev-parse", "HEAD^{tree}"]);
+    git(p, &["checkout", "-q", "main"]);
+    git(p, &["merge", "-q", "--squash", "feat"]);
+    git(p, &["commit", "-q", "-m", "squash"]);
+    std::fs::write(p.join("later.tf"), "").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "later"]);
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    assert_eq!(
+        c.contains(&feat, Some(&feat_tree), None).await,
+        Verdict::Contained
+    );
+}
+
+/// Cold review: a revert on another line has the writer's (reverted-to) tree too; a merge after
+/// it brings back what the writer deleted. No coincidental match counts once the writer's tree
+/// is one of its own ancestors'.
+#[tokio::test]
+async fn test_a_coincidental_revert_and_a_merge_are_not_containment() {
+    let d = repo();
+    let p = d.path();
+    // main: A (tree T1), M adds `x` (T2); branch w from M deletes `x` again (tree T1).
+    git(p, &["checkout", "-q", "-b", "m"]);
+    std::fs::write(p.join("x.tf"), "resource \"terraform_data\" \"x\" {}\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "M adds x"]);
+    git(p, &["checkout", "-q", "-b", "w"]);
+    git(p, &["rm", "-q", "x.tf"]);
+    git(p, &["commit", "-q", "-m", "w deletes x"]);
+    let w = git(p, &["rev-parse", "HEAD"]);
+    let w_tree = git(p, &["rev-parse", "HEAD^{tree}"]);
+    // Another line from A: D, E reverts D (tree T1 again), then merges M (x is back).
+    git(p, &["checkout", "-q", "main"]);
+    git(p, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(p.join("d.tf"), "").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "D"]);
+    git(p, &["rm", "-q", "d.tf"]);
+    git(p, &["commit", "-q", "-m", "E reverts D"]);
+    assert_eq!(git(p, &["rev-parse", "HEAD^{tree}"]), w_tree);
+    git(p, &["merge", "-q", "--no-edit", "m"]);
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    assert_eq!(
+        c.contains(&w, Some(&w_tree), Some(0)).await,
+        Verdict::Stale("not_contained")
+    );
+    // The same without w's commit (another clone): its tree is in this history twice (A and E),
+    // an old tree that came back, so neither counts, whatever the times.
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        c.contains(absent, Some(&w_tree), Some(0)).await,
+        Verdict::Stale("not_contained")
+    );
 }

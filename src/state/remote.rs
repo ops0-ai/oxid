@@ -9,24 +9,100 @@ use crate::state::tofu_encryption::{self, Target};
 /// configuration), an error when it cannot be read.
 pub async fn fetch_remote_state(backend: &BackendConfig) -> Result<Option<String>> {
     refuse_non_literal(backend)?;
-    let (backend_type, settings) = match backend {
-        BackendConfig::Local { path, .. } => bail!(
+    if let BackendConfig::Local { path, .. } = backend {
+        bail!(
             "The local backend has no remote state; import its file: oxid import tfstate {}",
             path.as_deref().unwrap_or("terraform.tfstate")
-        ),
-        BackendConfig::S3 { .. } => ("s3", s3_settings(backend)?),
-        BackendConfig::Other {
-            backend_type,
-            settings,
-            non_literal,
-        } => (
-            backend_type.as_str(),
-            literal_settings(backend_type, settings, non_literal)?,
-        ),
-    };
-    Ok(backends::read(backend_type, &settings, "default")
+        );
+    }
+    let (backend_type, settings) = reader_settings(backend, None)?;
+    Ok(backends::read(&backend_type, &settings, "default")
         .await?
         .state)
+}
+
+/// A backend's type and its settings as its reader takes them: `json` (every literal argument,
+/// `TerraformSettings::backend_settings`) when the parser kept it, else the typed fields.
+/// Refuses a setting a read uses that is an expression (L-11).
+pub fn reader_settings(
+    backend: &BackendConfig,
+    json: Option<&Settings>,
+) -> Result<(String, Settings)> {
+    refuse_non_literal(backend)?;
+    let backend_type = match backend {
+        BackendConfig::Local { .. } => "local",
+        BackendConfig::S3 { .. } => "s3",
+        BackendConfig::Other { backend_type, .. } => backend_type.as_str(),
+    };
+    // An s3 setting that decides what is read or how (nested ones included) must be a literal.
+    const S3_READS: &[&str] = &[
+        "bucket",
+        "key",
+        "region",
+        "endpoint",
+        "endpoints",
+        "profile",
+        "role_arn",
+        "assume_role",
+        "assume_role_with_web_identity",
+        "workspace_key_prefix",
+        "use_path_style",
+        "force_path_style",
+        "sts_endpoint",
+        "access_key",
+        "secret_key",
+        "token",
+        "sse_customer_key",
+        "shared_credentials_files",
+        "shared_config_files",
+    ];
+    if let BackendConfig::S3 { non_literal, .. } = backend {
+        let top = |a: &String| a.split('.').next().unwrap_or("").to_string();
+        if let Some(arg) = non_literal
+            .iter()
+            .find(|a| S3_READS.contains(&top(a).as_str()))
+        {
+            bail!(
+                "backend \"s3\": `{arg}` is an expression; oxid does not evaluate backend \
+                 settings. Import the state yourself: `TF_WORKSPACE=<workspace> tofu state pull \
+                 | oxid import tfstate -`"
+            );
+        }
+    }
+    if let BackendConfig::Other {
+        non_literal,
+        backend_type,
+        ..
+    } = backend
+    {
+        if let Some(arg) = non_literal.first() {
+            bail!(
+                "backend \"{backend_type}\": `{arg}` is an expression; oxid does not evaluate \
+                 backend settings. Import the state yourself: `TF_WORKSPACE=<workspace> tofu \
+                 state pull | oxid import tfstate -`"
+            );
+        }
+    }
+    let settings = match (json, backend) {
+        (Some(json), _) => json.clone(),
+        (None, BackendConfig::S3 { .. }) => s3_settings(backend)?,
+        (None, BackendConfig::Local { path, .. }) => {
+            let mut s = Settings::new();
+            if let Some(p) = path {
+                s.insert("path".into(), p.clone().into());
+            }
+            s
+        }
+        (
+            None,
+            BackendConfig::Other {
+                backend_type,
+                settings,
+                non_literal,
+            },
+        ) => literal_settings(backend_type, settings, non_literal)?,
+    };
+    Ok((backend_type.to_string(), settings))
 }
 
 /// An `s3` backend's settings as its reader takes them.

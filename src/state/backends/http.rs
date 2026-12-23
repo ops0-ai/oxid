@@ -1,10 +1,92 @@
-//! The `http` backend reader (design 0008, 5.2.4; track K1 builds it).
+//! The `http` backend reader (design 0008, 5.2.4): GET `address`, basic auth from `username`
+//! and `password` (or `TF_HTTP_*`). No workspaces, as OpenTofu. Locking is not used to read.
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 
-use super::{Read, Settings};
+use super::{flag, refuse_settings, text, Read, Settings};
 
-/// Not read yet: refused as before.
-pub async fn read(_settings: &Settings, _workspace: &str) -> Result<Read> {
-    Err(super::not_supported("http"))
+pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
+    // Its one state lands in whichever oxid workspace is selected; only asking for a named
+    // Terraform workspace is refused.
+    let asked = std::env::var("TF_WORKSPACE").ok().filter(|w| !w.is_empty());
+    if let Some(workspace) = asked.filter(|w| w != "default") {
+        bail!(
+            "The http backend has no workspaces (tofu: \"workspaces not supported\"), so it \
+             holds no state for Terraform workspace \"{workspace}\". Unset TF_WORKSPACE, or use \
+             OXID_WORKSPACE=<name> to choose where its one state lands."
+        );
+    }
+    refuse_settings(
+        "http",
+        settings,
+        &[
+            "client_certificate_pem",
+            "client_private_key_pem",
+            "client_ca_certificate_pem",
+            "headers",
+        ],
+    )?;
+    let Some(address) = text(settings, "address") else {
+        bail!(
+            "backend \"http\": `address` is not set (in the block, -backend-config, or \
+             TF_HTTP_ADDRESS)"
+        );
+    };
+    // Not echoed: it may hold a password or a token.
+    let url = reqwest::Url::parse(address)
+        .map_err(|_| anyhow::anyhow!("backend \"http\": `address` is not a URL"))?;
+    if !matches!(url.scheme(), "https" | "http") {
+        bail!("backend \"http\": `address` must be an http or https URL");
+    }
+    let insecure = flag(settings, "skip_cert_verification");
+    if insecure {
+        eprintln!(
+            "warning: backend \"http\": skip_cert_verification is set, so the server's \
+             certificate is not checked"
+        );
+    }
+    // The address without its credentials, for the request (an error prints its URL); and
+    // without its query too (it may hold a token), for messages and the run record.
+    let mut bare = url.clone();
+    let _ = bare.set_password(None);
+    let _ = bare.set_username("");
+    let mut shown = bare.clone();
+    shown.set_query(None);
+    let source = shown.to_string();
+    let mut req = super::client(insecure)?.get(bare);
+    let decode = |s: &str| super::percent_decode(s);
+    let user = (text(settings, "username").map(str::to_string))
+        .or(Some(decode(url.username())).filter(|u| !u.is_empty()));
+    if let Some(user) = user {
+        let password =
+            (text(settings, "password").map(str::to_string)).or(url.password().map(decode));
+        req = req.basic_auth(user, password);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("backend \"http\": GET {source} failed"))?;
+    let status = resp.status();
+    // As OpenTofu: 200 is the state, 204 and 404 (and an empty body) are none.
+    let state = match status.as_u16() {
+        200 => {
+            let body = resp
+                .text()
+                .await
+                .context("backend \"http\": reading the state")?;
+            (!body.trim().is_empty()).then_some(body)
+        }
+        204 | 404 => None,
+        401 | 403 => bail!(
+            "backend \"http\": GET {source} was refused ({status}): check username and password \
+             (or TF_HTTP_USERNAME and TF_HTTP_PASSWORD)"
+        ),
+        _ => bail!("backend \"http\": GET {source} returned {status}"),
+    };
+    Ok(Read {
+        state,
+        source,
+        notes: Vec::new(),
+    })
 }

@@ -61,6 +61,30 @@ pub struct Pin {
     pub advance: bool,
 }
 
+/// What a workspace's runs say about where its state came from.
+#[derive(Debug, Clone, Default)]
+pub struct Origin {
+    /// The newest succeeded run that recorded a `state_source`: its id and `provenance_json`.
+    pub source: Option<(String, serde_json::Value)>,
+    /// The newest succeeded run that wrote state (not a plan or a pin change): its id and
+    /// operation. The workspace mirrors Terraform state while that is a `sync`.
+    pub last_write: Option<(String, String)>,
+}
+
+/// The run operations that write no state (`Origin::last_write` skips them).
+pub const NON_WRITING_OPERATIONS: &[&str] = &[PLAN_OPERATION, "workspace pin", "workspace unpin"];
+
+/// Who ran a run that wrote a row, and when, for the stale-write guard (design 0008, 21.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunWriter {
+    /// RFC 3339.
+    pub started_at: String,
+    pub actor: Option<String>,
+    pub agent: Option<String>,
+    pub ci_run_url: Option<String>,
+    pub hostname: Option<String>,
+}
+
 impl ResourceState {
     /// Create a new resource state with default values.
     pub fn new(

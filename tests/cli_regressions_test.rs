@@ -4038,17 +4038,16 @@ output "o" { value = 1 }
         ("AWS_EC2_METADATA_DISABLED", "true"),
         ("AWS_MAX_ATTEMPTS", "1"),
     ];
+    // A failed read creates nothing: no database, so plan and apply say to
+    // run init, which imports once the backend can be read.
     fails(oxid_env(s3.path(), &["init"], &aws), "s3://b/k.tfstate");
-    fails(oxid(s3.path(), &["plan"]), "never imported");
-    fails(
-        oxid(s3.path(), &["apply", "--auto-approve"]),
-        "never imported",
-    );
-    ok(oxid(s3.path(), &["plan", "--allow-empty-state"]));
+    assert!(!s3.path().join(".oxid/oxid.db").exists());
+    fails(oxid(s3.path(), &["plan"]), "oxid init");
+    fails(oxid(s3.path(), &["apply", "--auto-approve"]), "oxid init");
 
     let gcs = project("terraform {\n  backend \"gcs\" {\n    bucket = \"b\"\n  }\n}\n");
     fails(oxid(gcs.path(), &["init"]), "gcs");
-    fails(oxid(gcs.path(), &["plan"]), "never imported");
+    fails(oxid(gcs.path(), &["plan"]), "oxid init");
 
     // OpenTofu's encrypted state: JSON with `encrypted_data` instead of `resources`.
     let enc = project("output \"o\" { value = 1 }\n");
@@ -4058,7 +4057,7 @@ output "o" { value = 1 }
     )
     .unwrap();
     fails(oxid(enc.path(), &["init"]), "encrypted");
-    fails(oxid(enc.path(), &["plan"]), "never imported");
+    fails(oxid(enc.path(), &["plan"]), "oxid init");
     fails(
         oxid(enc.path(), &["import", "tfstate", "terraform.tfstate"]),
         "encrypted",
@@ -5286,31 +5285,27 @@ fn empty_state_guard_leaves_other_workspaces_alone() {
 #[test]
 fn init_does_not_import_into_a_used_workspace() {
     let dir = project(&format!(
-        r#"{NULL_ONLY}
-terraform {{
-  backend "s3" {{
-    bucket   = "b"
-    key      = "k.tfstate"
-    region   = "us-east-1"
-    endpoint = "http://127.0.0.1:1"
-  }}
-}}
-resource "null_resource" "a" {{}}
-"#
+        "{NULL_ONLY}\nresource \"null_resource\" \"a\" {{}}\n"
     ));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
+    assert!(state_addresses(dir.path()).is_empty());
+    // A backend added (or unreachable now): the used workspace reads nothing, no network.
+    let main = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "{main}terraform {{\n  backend \"s3\" {{\n    bucket   = \"b\"\n    key      = \"k.tfstate\"\n    region   = \"us-east-1\"\n    endpoint = \"http://127.0.0.1:1\"\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
     let aws = [
         ("AWS_ACCESS_KEY_ID", "x"),
         ("AWS_SECRET_ACCESS_KEY", "y"),
         ("AWS_EC2_METADATA_DISABLED", "true"),
         ("AWS_MAX_ATTEMPTS", "1"),
     ];
-    fails(oxid_env(dir.path(), &["init"], &aws), "s3://b/k.tfstate");
-    ok(oxid(
-        dir.path(),
-        &["apply", "--auto-approve", "--allow-empty-state"],
-    ));
-    ok(oxid(dir.path(), &["destroy", "--auto-approve"]));
-    assert!(state_addresses(dir.path()).is_empty());
     ok(oxid_env(dir.path(), &["init"], &aws));
 }
 

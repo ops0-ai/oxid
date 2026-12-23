@@ -148,9 +148,13 @@ impl World {
             "GITHUB_SHA",
             "GITLAB_CI",
             "CI_COMMIT_SHA",
+            "OXID_AGENT_ID",
+            "CLAUDECODE",
+            "AI_AGENT",
         ] {
             cmd.env_remove(var);
         }
+        cmd.env("OXID_AGENT_DETECT", "0");
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
@@ -246,6 +250,38 @@ fn commit(dir: &Path, message: &str) -> String {
     git(dir, &["add", "-A", "."]);
     git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
     git(dir, &["rev-parse", "HEAD"])
+}
+
+/// `commit`, dated a day ago (author and committer), as a team's base commit is older than the
+/// runs that follow it.
+fn commit_old(dir: &Path, message: &str) {
+    let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    git(dir, &["add", "-A", "."]);
+    let o = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", message])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", &day_ago)
+        .env("GIT_COMMITTER_DATE", &day_ago)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "commit failed:\n{}", text(&o));
+}
+
+/// As `base`, its commits made a day before the runs.
+fn old_base(w: &World, resources: &[(&str, &str)]) -> PathBuf {
+    let main = w.path("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    write(&main, &config(resources));
+    commit_old(&main, "base");
+    ignore_state(&main);
+    commit_old(&main, "ignore");
+    ok(w.run(&main, &["init"]));
+    ok(w.apply(&main, &[]));
+    main
 }
 
 /// A boolean column as either backend reads it (SQLite 0/1, PostgreSQL false/true).
@@ -553,7 +589,9 @@ fn shallow_clone(db: &Db) {
     write(&main, &config(&[("old", "1"), ("new", "2")]));
     commit(&main, "c2");
     ok(w.apply(&main, &[]));
-    // c3: changes both, so `new` (written by c2, the parent) and `old` (written by c1).
+    // c3: changes both, so `new` (written by c2, the parent) and `old` (written by c1). Made a
+    // second after the writes, as a later commit is (a commit of the same second is refused).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     write(&main, &config(&[("old", "2"), ("new", "3")]));
     commit(&main, "c3");
     let shallow = checkout(&w, &main, "shallow", &["--depth=1"]);
@@ -886,3 +924,337 @@ fn database_from_0_10_0_upgrades() {
         .contains("from-0.11"));
     assert!(rows[0]["config_hash"].is_string());
 }
+
+// ─── Team-trust follow-ups (prd/0011-team-trust.md section 14) ───
+
+/// T0, delete-only revert: main adds `gone`; B (with it) only deletes it, which returns its
+/// tree to the base commit's; A (still declaring it) would re-create it: refused.
+fn revert_to_an_earlier_tree_refused(db: &Db) {
+    let w = World::new(db);
+    let main = old_base(&w, &[("keep", "1")]);
+    write(&main, &config(&[("keep", "1"), ("gone", "1")]));
+    commit(&main, "add gone");
+    ok(w.apply(&main, &[]));
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&b, &config(&[("keep", "1")]));
+    commit(&b, "delete gone");
+    ok(w.apply(&b, &[]));
+    let t = fails(w.apply(&a, &[]));
+    assert!(t.contains("terraform_data.gone (re-create)"), "{t}");
+    assert_eq!(w.refused_code(&a), "stale_config");
+    assert_eq!(w.addresses(&main), ["terraform_data.keep"]);
+}
+both!(
+    revert_to_an_earlier_tree_refused,
+    revert_to_an_earlier_tree_refused_sqlite,
+    revert_to_an_earlier_tree_refused_postgres
+);
+
+/// T0, attribute revert: main sets `r` to 1; B sets it back to the base's 0 (the base tree); A
+/// (at main's commit, r = 1) would undo B: refused, and `r` stays 0.
+fn attribute_revert_refused(db: &Db) {
+    let w = World::new(db);
+    let main = old_base(&w, &[("r", "0")]);
+    write(&main, &config(&[("r", "1")]));
+    commit(&main, "r=1");
+    ok(w.apply(&main, &[]));
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&b, &config(&[("r", "0")]));
+    commit(&b, "r back to 0");
+    ok(w.apply(&b, &[]));
+    write(&a, &config(&[("r", "1"), ("other", "1")]));
+    commit(&a, "other");
+    let t = fails(w.apply(&a, &[]));
+    assert!(
+        t.contains("terraform_data.r (update)") || t.contains("terraform_data.r (replace)"),
+        "{t}"
+    );
+    let rows = w.query(&main, "SELECT attributes_json FROM resources");
+    assert!(rows[0]["attributes_json"]["input"]
+        .to_string()
+        .contains('0'));
+}
+both!(
+    attribute_revert_refused,
+    attribute_revert_refused_sqlite,
+    attribute_revert_refused_postgres
+);
+
+/// T2 and T4: the refusal names the writer and its full run id, and offers `-target` for the
+/// new resources; `-allow-stale-for` lets only its address through.
+fn allow_stale_for_and_refusal_text(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("base", "0")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    std::fs::write(b.join("b.tf"), config(&[("b1", "b"), ("b2", "b")])).unwrap();
+    commit(&b, "b");
+    ok(w.apply(&b, &[]));
+    let run = w.query(
+        &main,
+        "SELECT config_run_id FROM resources WHERE address = 'terraform_data.b1'",
+    )[0]["config_run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(a.join("a.tf"), config(&[("from_a", "a")])).unwrap();
+    commit(&a, "a");
+    let t = fails(w.apply(&a, &[]));
+    assert!(t.contains(&format!("(run {run})")), "the full run id:\n{t}");
+    assert!(t.contains("just now"), "how long ago:\n{t}");
+    assert!(
+        t.contains("`oxid apply -target=terraform_data.from_a`"),
+        "the creates-only escape:\n{t}"
+    );
+    // One of the two let through: still refused, naming only the other.
+    let t = fails(w.apply(&a, &["-allow-stale-for=terraform_data.b1"]));
+    assert!(
+        t.contains("terraform_data.b2 (delete)") && !t.contains("terraform_data.b1 (delete)"),
+        "{t}"
+    );
+    assert_eq!(
+        w.addresses(&main).len(),
+        3,
+        "nothing applied while one is refused"
+    );
+    // Agent mode: the override is for a human.
+    let o = w
+        .cmd(&a, &["apply", "-auto-approve", "-allow-stale"])
+        .env("OXID_AGENT_ID", "bot")
+        .output()
+        .unwrap();
+    let t = fails(o);
+    assert!(t.contains("for a human"), "{t}");
+    assert_eq!(w.refused_code(&a), "approval_required");
+    // Both let through: applied, and the run records exactly those.
+    ok(w.apply(
+        &a,
+        &[
+            "-allow-stale-for=terraform_data.b1",
+            "-allow-stale-for=terraform_data.b2",
+        ],
+    ));
+    assert_eq!(
+        w.addresses(&main),
+        ["terraform_data.base", "terraform_data.from_a"]
+    );
+    let run = w.query(
+        &main,
+        "SELECT allow_stale, provenance_json FROM runs WHERE operation = 'apply' ORDER BY started_at DESC LIMIT 1",
+    );
+    assert!(truthy(&run[0]["allow_stale"]));
+    assert_eq!(
+        run[0]["provenance_json"]["stale_overridden"],
+        serde_json::json!(["terraform_data.b1", "terraform_data.b2"])
+    );
+}
+both!(
+    allow_stale_for_and_refusal_text,
+    allow_stale_for_and_refusal_text_sqlite,
+    allow_stale_for_and_refusal_text_postgres
+);
+
+/// T1: the refusal as data: `details.stale` and `next` in `apply -json`'s diagnostic, and the
+/// error document on stdout of `plan --json`.
+fn refusal_as_json(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("base", "0")]);
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    std::fs::write(b.join("b.tf"), config(&[("from_b", "b")])).unwrap();
+    commit(&b, "b");
+    ok(w.apply(&b, &[]));
+    let o = w.run(&a, &["apply", "-auto-approve", "-json"]);
+    assert!(!o.status.success());
+    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+    let diagnostic = (stdout.lines())
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["diagnostic"]["code"] == "stale_config")
+        .unwrap_or_else(|| panic!("no stale_config diagnostic:\n{stdout}"));
+    let d = &diagnostic["diagnostic"];
+    assert_eq!(d["next"], "ask_human");
+    assert_eq!(d["details"]["stale"][0]["address"], "terraform_data.from_b");
+    assert_eq!(d["details"]["stale"][0]["reason"], "not_contained");
+    assert!(d["details"]["stale"][0]["last_run_id"].is_string());
+
+    let o = w.run(&a, &["plan", "--json"]);
+    assert!(!o.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|_| panic!("no error document:\n{}", text(&o)));
+    assert_eq!(doc["error"]["code"], "stale_config");
+    assert_eq!(doc["error"]["next"], "ask_human");
+    assert_eq!(doc["error"]["details"]["stale"][0]["action"], "delete");
+}
+both!(
+    refusal_as_json,
+    refusal_as_json_sqlite,
+    refusal_as_json_postgres
+);
+
+/// T5 and T2: pin history in the runs (the pinned commit, the one removed, an advance's from
+/// and to), and pin changes refused in agent mode.
+fn pin_history(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let first = git(&main, &["rev-parse", "HEAD"]);
+    let o = w
+        .cmd(&main, &["workspace", "pin", "HEAD"])
+        .env("OXID_AGENT_ID", "bot")
+        .output()
+        .unwrap();
+    fails(o);
+    assert_eq!(w.refused_code(&main), "approval_required");
+    ok(w.run(&main, &["workspace", "pin", "HEAD", "-advance"]));
+    write(&main, &config(&[("r", "2")]));
+    let second = commit(&main, "second");
+    ok(w.apply(&main, &[]));
+    let o = w
+        .cmd(&main, &["workspace", "unpin"])
+        .env("OXID_AGENT_ID", "bot")
+        .output()
+        .unwrap();
+    fails(o);
+    ok(w.run(&main, &["workspace", "unpin"]));
+    let runs = w.query(
+        &main,
+        "SELECT operation, provenance_json FROM runs WHERE status = 'succeeded' \
+         AND operation IN ('workspace pin', 'workspace unpin', 'apply') ORDER BY started_at",
+    );
+    let pins: Vec<(String, serde_json::Value)> = (runs.iter())
+        .filter(|r| !r["provenance_json"]["pin"].is_null())
+        .map(|r| {
+            (
+                r["operation"].as_str().unwrap().to_string(),
+                r["provenance_json"]["pin"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(pins.len(), 3, "{runs:?}");
+    assert_eq!(pins[0].0, "workspace pin");
+    assert_eq!(pins[0].1["commit"], first.as_str());
+    assert_eq!(pins[0].1["advance"], true);
+    assert_eq!(pins[1].0, "apply");
+    assert_eq!(pins[1].1, serde_json::json!({"from": first, "to": second}));
+    assert_eq!(pins[2].0, "workspace unpin");
+    assert_eq!(pins[2].1["removed"]["commit"], second.as_str());
+}
+both!(pin_history, pin_history_sqlite, pin_history_postgres);
+
+/// Workflows F-4: an old CI job re-run in a depth-1 clone after a newer commit's run wrote the
+/// row would revert it: refused (only a commit made after the write is warned).
+fn shallow_rerun_of_an_old_job_refused(db: &Db) {
+    let w = World::new(db);
+    let main = old_base(&w, &[("r", "1")]);
+    write(&main, &config(&[("r", "2")]));
+    commit(&main, "v2");
+    // The old job's clone, made now, of the commit that set r = 2.
+    let old = checkout(&w, &main, "old", &["--depth=1"]);
+    write(&main, &config(&[("r", "3")]));
+    commit(&main, "v3");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    ok(w.apply(&main, &[]));
+    let t = fails(w.apply(&old, &[]));
+    assert!(
+        t.contains("after this configuration's commit was made"),
+        "{t}"
+    );
+    let rows = w.query(&main, "SELECT attributes_json FROM resources");
+    assert!(rows[0]["attributes_json"]["input"]
+        .to_string()
+        .contains('3'));
+}
+both!(
+    shallow_rerun_of_an_old_job_refused,
+    shallow_rerun_of_an_old_job_refused_sqlite,
+    shallow_rerun_of_an_old_job_refused_postgres
+);
+
+/// Workflows F-5: a hotfix applied from a dirty checkout, then committed and applied clean from
+/// it: the row's uncommitted-writer mark clears, so another checkout can change it.
+fn dirty_mark_clears_once_committed(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let laptop = checkout(&w, &main, "laptop", &[]);
+    write(&laptop, &config(&[("r", "hotfix")]));
+    ok(w.apply(&laptop, &[]));
+    git(&laptop, &["commit", "-q", "-am", "hotfix"]);
+    // The clean run of the same files: no changes, and the mark clears.
+    let t = ok(w.apply(&laptop, &[]));
+    assert!(t.contains("No changes"), "{t}");
+    let row = w.query(&main, "SELECT config_dirty FROM resources");
+    assert!(!truthy(&row[0]["config_dirty"]), "{row:?}");
+    // CI (another checkout) changes it next.
+    let ci = checkout(&w, &laptop, "ci", &[]);
+    write(&ci, &config(&[("r", "2")]));
+    commit(&ci, "r=2");
+    ok(w.apply(&ci, &[]));
+}
+both!(
+    dirty_mark_clears_once_committed,
+    dirty_mark_clears_once_committed_sqlite,
+    dirty_mark_clears_once_committed_postgres
+);
+
+/// T4: a copy without `.git` says so, and points at a checkout, not at merging.
+fn no_git_refusal_wording(db: &Db) {
+    let w = World::new(db);
+    let _main = base(&w, &[("a", "1")]);
+    let plain = w.path("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    write(&plain, &config(&[("a", "2")]));
+    ok(w.run(&plain, &["init"]));
+    let t = fails(w.apply(&plain, &[]));
+    assert!(
+        t.contains("this configuration is not in a git repository"),
+        "{t}"
+    );
+    assert!(t.contains("Run from a git checkout"), "{t}");
+    assert!(!t.contains("at none"), "{t}");
+}
+both!(
+    no_git_refusal_wording,
+    no_git_refusal_wording_sqlite,
+    no_git_refusal_wording_postgres
+);
+
+/// Workflows F-11: `workspace new` and `select` with state on PostgreSQL (or a new SQLite
+/// directory) and no working directory yet.
+fn workspace_select_without_working_dir(db: &Db) {
+    let w = World::new(db);
+    let dir = w.path("fresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, &config(&[("a", "1")]));
+    let state = w.path("not-yet");
+    let run = |args: &[&str]| {
+        let cmd = w.cmd(&dir, &[]);
+        let mut real = Command::new(env!("CARGO_BIN_EXE_oxid"));
+        real.current_dir(&dir)
+            .args(["-c", ".", "-w", state.to_str().unwrap()])
+            .args(args);
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => real.env(k, v),
+                None => real.env_remove(k),
+            };
+        }
+        real.stdin(Stdio::null()).output().unwrap()
+    };
+    // On PostgreSQL the database exists and this directory never had a working directory.
+    match w.env.is_empty() {
+        true => ok(run(&["init"])),
+        false => ok(w.run(&dir, &["init"])),
+    };
+    ok(run(&["workspace", "new", "stage"]));
+    assert_eq!(
+        std::fs::read_to_string(state.join(".workspace")).unwrap(),
+        "stage"
+    );
+    ok(run(&["workspace", "select", "default"]));
+}
+both!(
+    workspace_select_without_working_dir,
+    workspace_select_without_working_dir_sqlite,
+    workspace_select_without_working_dir_postgres
+);

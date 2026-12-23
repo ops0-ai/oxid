@@ -740,7 +740,8 @@ fn enforced_encryption_refuses_apply_plan_out_and_init_import() {
     let fresh = project(ENFORCED);
     std::fs::write(fresh.path().join("terraform.tfstate"), tfstate()).unwrap();
     fails(oxid(&db, fresh.path(), &["init"]), "enforced = true");
-    assert!(providers(&db, fresh.path()).is_empty());
+    // Refused before anything is created.
+    assert!(!fresh.path().join(".oxid/oxid.db").exists());
 }
 
 // ─── backend "local" with a non-literal path (L-11) ──────────────────────────
