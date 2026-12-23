@@ -1410,6 +1410,54 @@ both!(
     squash_after_main_moved_branch_kept_postgres
 );
 
+/// Atlantis's merge checkout end to end: the apply runs from a local merge commit of the pull
+/// request (never pushed), which records its parents with the run; the forge then merges the
+/// branch with a merge commit. A fresh clone of main (without the local merge) changes the
+/// resource: the branch head is one of the recorded parents, so it is not refused.
+fn atlantis_merge_checkout(db: &Db) {
+    let w = World::new(db);
+    let main = old_base(&w, &[("r", "1")]);
+    let pr = checkout(&w, &main, "pr", &[]);
+    write(&pr, &config(&[("r", "1"), ("x", "f")]));
+    commit(&pr, "pull request");
+    let atlantis = checkout(&w, &main, "atlantis", &[]);
+    git(&atlantis, &["fetch", "-q", pr.to_str().unwrap(), "main"]);
+    git(
+        &atlantis,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "atlantis-merge",
+            "FETCH_HEAD",
+        ],
+    );
+    ok(w.apply(&atlantis, &[]));
+    let parents = w.query(
+        &main,
+        "SELECT provenance_json FROM runs WHERE operation = 'apply' AND status = 'succeeded' ORDER BY started_at DESC LIMIT 1",
+    );
+    let recorded = &parents[0]["provenance_json"]["config_parents"];
+    assert_eq!(recorded.as_array().map(Vec::len), Some(2), "{recorded}");
+    // The forge merges the branch after the run.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(&main, &["fetch", "-q", pr.to_str().unwrap(), "main:pr"]);
+    git(
+        &main,
+        &["merge", "-q", "--no-ff", "-m", "forge merge", "pr"],
+    );
+    let fresh = checkout(&w, &main, "fresh", &[]);
+    write(&fresh, &config(&[("r", "1"), ("x", "g")]));
+    commit(&fresh, "change x");
+    ok(w.apply(&fresh, &[]));
+}
+both!(
+    atlantis_merge_checkout,
+    atlantis_merge_checkout_sqlite,
+    atlantis_merge_checkout_postgres
+);
+
 /// Advance mode: a full apply with no changes still moves the pin to its commit, recorded.
 fn pin_advances_without_changes(db: &Db) {
     let w = World::new(db);

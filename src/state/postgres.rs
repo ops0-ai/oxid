@@ -1434,7 +1434,8 @@ impl StateBackend for PostgresBackend {
     async fn run_writers(&self, run_ids: &[String]) -> Result<HashMap<String, RunWriter>> {
         let rows = sqlx::query(
             "SELECT id, started_at, actor, agent, ci_run_url, hostname, config_commit,
-                    config_dirty, config_tree, config_worktree, config_hash
+                    config_dirty, config_tree, config_worktree, config_hash,
+                    provenance_json::text AS provenance_json
              FROM runs WHERE id = ANY($1)",
         )
         .bind(run_ids)
@@ -1460,6 +1461,10 @@ impl StateBackend for PostgresBackend {
                     agent: row.try_get("agent")?,
                     ci_run_url: row.try_get("ci_run_url")?,
                     hostname: row.try_get("hostname")?,
+                    parents: crate::state::models::recorded_parents(
+                        row.try_get::<Option<String>, _>("provenance_json")?
+                            .as_deref(),
+                    ),
                 },
             );
         }

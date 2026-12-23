@@ -53,17 +53,20 @@ At plan, and again at apply under the resource locks, oxid refuses (`stale_confi
 in this history made after the writer's run with exactly the writer's tree counts too, or (with
 the full history) one with exactly the writer's configuration files. So a squash merge, a rebase
 or an Atlantis merge checkout of the writer's branch is recognized when the main line had not
-moved in between, or had moved only outside the configuration's files. When the writer's commit
-is not in this clone (Atlantis's local merge commit), the branch head it merged, committed before
-the run with the same tree or files, does not stand in the way only in one shape: the later match
-is a merge commit with that head as a merged (not first) parent, the main line it merged into
-had other files and did not contain the head, and the head reaches this commit only through that
-merge (a branch stacked on it, merged later, is not the writer's). Another commit with the
-writer's tree after that merge (an empty commit, say) makes it refused once. In a shallow or
-partial clone without the writer's commit, a matching tree counts for nothing (the older commits
-it may repeat are not there). A writer that put the configuration back to
-an older state (a branch that only deletes a block, or sets an attribute back) is never matched
-this way: an older commit with the same files proves nothing, whatever later commit has them too.
+moved in between, or had moved only outside the configuration's files. Each run records its
+commit's parents (`config_parents` in the run's `provenance_json`). When the writer's commit is
+not in this clone (Atlantis's local merge commit, never pushed), a commit made before the run
+with the writer's tree or files is accepted only if it is one of those recorded parents (the
+pull request's head that the local merge took); any other one is an old state that came back,
+and the change is refused. Runs recorded by 0.11.0 have no parents, so no such older commit
+counts for them. Its exact tree must also appear only once after the run: an empty commit
+right after the forge's merge makes the change refused once. With the writer's commit here, only matches made after its run count, and none
+may be older. In a shallow or partial clone without the writer's commit, a matching tree counts
+for nothing (the older commits it may repeat are not there), and when the commits to search
+are more than 2000, none counts either (`history_too_long`: an update is warned, a delete
+refused). A writer that
+put the configuration back to an older state (a branch that only deletes a block, or sets an
+attribute back) is never matched this way.
 
 When the main line moved in the configuration's own files before a squash merge or rebase, the
 resources that branch wrote are refused once: pass `-allow-stale-for=<address>` for each (the

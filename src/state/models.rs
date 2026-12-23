@@ -85,6 +85,18 @@ pub struct RunWriter {
     pub hostname: Option<String>,
     /// The configuration revision the run applied (`runs.config_*`), its `run_id` the run.
     pub revision: Revision,
+    /// The parents of that revision's commit, as the run recorded them (`config_parents` in
+    /// `provenance_json`); `None` for a run that recorded none (0.11.0, outside git).
+    pub parents: Option<Vec<String>>,
+}
+
+/// The commit parents a run recorded in its `provenance_json` (see [`RunWriter::parents`]).
+pub fn recorded_parents(provenance_json: Option<&str>) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(provenance_json?).ok()?;
+    let list = v.get("config_parents")?.as_array()?;
+    list.iter()
+        .map(|p| p.as_str().map(str::to_string))
+        .collect()
 }
 
 impl ResourceState {
