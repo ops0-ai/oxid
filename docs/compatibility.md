@@ -18,8 +18,9 @@ The built-in functions are checked against `tofu console` on 1,928 cases. The 9 
 
 `oxid init` imports existing Terraform state (the `default` workspace; others with
 `oxid import tfstate`), from a local file or an S3 backend; `tofu state pull | oxid import
-tfstate -` imports from any other backend. State that OpenTofu encrypted with `pbkdf2` and
-`aes_gcm` is decrypted on import ([how](state-and-safety.md#reading-opentofu-encrypted-state)).
+tfstate -` imports from any other backend. State that OpenTofu encrypted (`aes_gcm` with a
+`pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key provider) is decrypted on import
+([how](state-and-safety.md#reading-opentofu-encrypted-state)).
 `oxid state export -out=terraform.tfstate` writes oxid's state back out as a Terraform state file.
 
 Providers install from registries (private ones through service discovery, with
@@ -74,7 +75,6 @@ changed.
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
 | variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |
 | state import from backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |
-| importing state that OpenTofu encrypted with a key provider other than `pbkdf2` (`aws_kms`, `gcp_kms`, `openbao`, `external`) | import; export it decrypted with `tofu state pull` and import that |
 | Windows (WSL works) | n/a |
 | Terragrunt (it reads `oxid -version` as a Terraform version and stops) | n/a |
 | modules in YAML configurations | load |
@@ -83,7 +83,7 @@ changed.
 From 0.11, these work: the `cloud` block and `backend "remote"` (state import from HCP Terraform,
 read only), state import from `gcs`, `http`, `pg`, `azurerm` (from 0.11.1) and an `s3` backend with `role_arn`,
 `assume_role` or `assume_role_with_web_identity`, `-backend-config`, and encrypting oxid's own
-state with a `pbkdf2`, `aws_kms` or `gcp_kms` key ([encryption at rest](encryption.md)).
+state with a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key ([encryption at rest](encryption.md)).
 
 Azure (`azurerm`, `azapi`) has not been tested live. The `azurerm` backend reader is tested
 against the Azurite storage emulator and local stand-ins for Azure AD.

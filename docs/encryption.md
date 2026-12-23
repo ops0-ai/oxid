@@ -36,6 +36,18 @@ terraform {
   `access_token` (or `GOOGLE_OAUTH_ACCESS_TOKEN`), `credentials` (a service-account key or a
   gcloud user file), `impersonate_service_account`, or else Application Default Credentials.
 - `pbkdf2` takes `passphrase`: a literal or a root variable (`var.NAME`).
+- `openbao` takes `key_name` (a transit key), `address` (or `BAO_ADDR`), `token` (or
+  `BAO_TOKEN`), `key_length` (16, 32 or 64) and `transit_engine_path` (default `/transit`).
+  Each data key comes from the transit engine's `datakey` endpoint, as in OpenTofu.
+- `external` takes `command`, a program that speaks OpenTofu's external key provider protocol
+  (version 1). It runs on every key unwrap that is not cached, with a one minute timeout.
+- An `aws_kms` alias and the key's ARN (or the alias ARN) name the same key: when the
+  configured key and the one a workspace was encrypted with differ as text, oxid asks KMS
+  (`DescribeKey`) whether they are one key, so that runner needs `kms:DescribeKey`.
+- A key provider setting oxid does not use (an `aws_kms` `assume_role` or `endpoints` block, say)
+  is refused by name. `init`, `plan` and `apply` check the whole key setup before they read,
+  create or download anything; a variable the key reads that has no value is left to the first
+  state access.
 - The block can also come from `TF_ENCRYPTION` (merged with the configuration's block, as
   OpenTofu merges them), or from `OXID_STATE_ENCRYPTION`, which wins over both. Without a block, or when its `state` target names no key Oxid uses (`unencrypted`, say), `OXID_STATE_PASSPHRASE` is used.
 - Only the `state` target's key provider is used for oxid's own state.
@@ -157,9 +169,9 @@ bound to their workspace and kind (a plan, an errored file), not to the run. One
 ## Exporting
 
 `oxid state export` writes the state back for Terraform or OpenTofu. When the configuration's
-`encryption` block has a `state` target with a pbkdf2 key and aes_gcm, the export is encrypted as
-OpenTofu writes it, and `tofu` reads it with the same configuration. `-unencrypted` writes plain
-text. A KMS key provider there is refused for the export, naming `-unencrypted`. `tofu state push`
+`encryption` block has a `state` target with aes_gcm and a `pbkdf2`, `aws_kms`, `gcp_kms`,
+`openbao` or `external` key, the export is encrypted as OpenTofu writes it, and `tofu` reads it
+with the same configuration. `-unencrypted` writes plain text. `tofu state push`
 does not read an encrypted file; push with `oxid state export -unencrypted | tofu state push -`,
 which writes no plain copy to disk.
 
@@ -177,7 +189,9 @@ which writes no plain copy to disk.
 ## Reading OpenTofu-encrypted state
 
 Importing state that OpenTofu encrypted is separate: `init`, `sync`, `import tfstate` and
-`terraform_remote_state` decrypt `pbkdf2` with `aes_gcm` (see
-[state and safety](state-and-safety.md#reading-opentofu-encrypted-state)). Importing state that
-OpenTofu encrypted with `aws_kms`, `gcp_kms` or another key provider is not supported yet: export
-it decrypted with tofu (`tofu state pull > plain.tfstate`) and import that.
+`terraform_remote_state` decrypt `aes_gcm` with the `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` and
+`external` key providers, reading each one's metadata as OpenTofu 1.11 stores it (see
+[state and safety](state-and-safety.md#reading-opentofu-encrypted-state)). A key provider or
+setting oxid does not support (`azure_vault`, pbkdf2 `chain`, aws_kms `assume_role`) is refused
+by name, naming the way around it: pipe the state in decrypted by tofu, never writing it to disk,
+with `tofu state pull | oxid import tfstate -`.

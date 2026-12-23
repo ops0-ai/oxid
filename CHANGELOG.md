@@ -3,6 +3,22 @@
 ## Unreleased (0.11.1)
 
 - **State import from the `azurerm` backend.** `oxid init`, `oxid sync`, `oxid import tfstate` without a path and `terraform_remote_state` read Azure Blob state as OpenTofu lays it out (`key` for `default`, `<key>env:<workspace>` for the others; other workspaces are listed after an import). Authentication follows OpenTofu's order: `access_key`, `sas_token`, then an Azure AD credential (client secret, OIDC, managed identity, AKS workload identity, the Azure CLI), used for the blob with `use_azuread_auth` or to list the account key through Resource Manager. `environment` and `metadata_host` select the cloud, and the `ARM_*` variables are read. Reads take no blob lease and leave one in place. A client certificate is refused by name. Tested against the Azurite emulator, not live Azure.
+- State that OpenTofu encrypted with the `aws_kms`, `gcp_kms`, `openbao` or `external` key
+  provider is decrypted on import (`init`, `sync`, `import tfstate`) and by
+  `terraform_remote_state`, and `oxid state export` writes it encrypted the same way, so `tofu`
+  reads it. `tofu state pull | oxid import tfstate -` is no longer needed for them.
+- `openbao` and `external` key providers also encrypt oxid's own state.
+- A key provider or setting oxid does not support is refused by name, naming
+  `tofu state pull | oxid import tfstate -`.
+- An `aws_kms` alias and the key's ARN count as the same key: a workspace encrypted with one
+  opens with the other, and a rotation between them is refused as no change.
+- A wrong key setup (an unknown key provider or argument, a missing required one) fails before
+  `init`, `plan` or `apply` reads, creates or downloads anything, instead of a warning followed
+  by a refusal at the first state write.
+- `GOOGLE_CREDENTIALS`, `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT` and
+  `GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT` are read for a `gcp_kms` key provider of
+  OpenTofu-encrypted state as OpenTofu reads them, and `GOOGLE_OAUTH_ACCESS_TOKEN` is the source
+  token of an impersonation (also for oxid's own gcp_kms key).
 
 ## v0.11.0 (2026-12-23)
 

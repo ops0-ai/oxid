@@ -2123,6 +2123,8 @@ async fn cmd_init(
     }
     let config_path = Path::new(&cli.config);
     let working_dir = &cli.working_dir;
+    // A wrong key setup is refused before anything is read, created or downloaded.
+    state::keys::check_setup()?;
     // The workspace rule: where the state lands, and which Terraform workspace
     // is read.
     let dest = selected_workspace_name(cli)?;

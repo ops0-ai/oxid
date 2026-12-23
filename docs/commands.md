@@ -897,10 +897,10 @@ import. A workspace imported by oxid 0.10 has its own random lineage: its first 
 `-force`. An empty workspace that was never imported or applied is not exported (its empty state
 pushed over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
 
-When the configuration's `encryption` block (or `TF_ENCRYPTION`) has a `state` target with a
-pbkdf2 key and aes_gcm, the export is encrypted the way OpenTofu writes it, and `tofu` reads it
-with the same configuration; `-unencrypted` writes plain text. A KMS key provider there is
-refused for the export, naming `-unencrypted`. `tofu state push` does not read an encrypted
+When the configuration's `encryption` block (or `TF_ENCRYPTION`) has a `state` target with
+aes_gcm and a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key, the export is
+encrypted the way OpenTofu writes it, and `tofu` reads it with the same configuration;
+`-unencrypted` writes plain text. `tofu state push` does not read an encrypted
 file ("can not be read without an encryption configuration"): to push to a remote backend, pipe a
 plain export straight into it, so no plain copy is written to disk:
 `oxid state export -unencrypted | tofu state push -` (tofu encrypts it again as its configuration

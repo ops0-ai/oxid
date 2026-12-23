@@ -5,7 +5,8 @@
 //!
 //! The configuration, first match wins: `OXID_STATE_ENCRYPTION` (an `encryption` block, HCL or
 //! JSON), the root configuration's `encryption` block merged with `TF_ENCRYPTION` (its `state`
-//! target: `pbkdf2`, `aws_kms` or `gcp_kms` through `aes_gcm`), then `OXID_STATE_PASSPHRASE`.
+//! target: `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` through `aes_gcm`), then
+//! `OXID_STATE_PASSPHRASE`.
 //! The mode is `OXID_STATE_ENCRYPTION_MODE` (`sensitive`, the default, or `full`). Every runner
 //! names them itself: the key table is never trusted for which key or mode to use.
 
@@ -49,6 +50,8 @@ pub enum Provider {
         key: String,
         settings: serde_json::Map<String, serde_json::Value>,
     },
+    /// `openbao` or `external`: its key encrypts the data key with AES-GCM, as a passphrase's.
+    Tofu(super::tofu_encryption::Kp),
 }
 
 impl std::fmt::Debug for Provider {
@@ -64,6 +67,7 @@ impl Provider {
             Provider::Passphrase(_) => "passphrase",
             Provider::AwsKms { .. } => "aws_kms",
             Provider::GcpKms { .. } => "gcp_kms",
+            Provider::Tofu(kp) => kp.kind(),
         }
     }
 
@@ -73,24 +77,62 @@ impl Provider {
             Provider::Passphrase(_) => "passphrase".to_string(),
             Provider::AwsKms { key_id, .. } => format!("aws_kms {key_id}"),
             Provider::GcpKms { key, .. } => format!("gcp_kms {key}"),
+            Provider::Tofu(kp) => format!("{} {}", kp.kind(), kp.key_ref()),
         }
     }
 
     /// The KMS key it names, as `provider_meta` records it.
     fn key_ref(&self) -> Option<&str> {
         match self {
-            Provider::Passphrase(_) => None,
+            Provider::Passphrase(_) | Provider::Tofu(_) => None,
             Provider::AwsKms { key_id, .. } => Some(key_id),
             Provider::GcpKms { key, .. } => Some(key),
         }
     }
 
-    /// Whether `other` is the same key (a rekey must change it).
-    fn same_key(&self, other: &Provider) -> bool {
+    /// Whether `other` is the same key (a rekey must change it). An AWS key alias and the
+    /// key's ARN are the same key.
+    async fn same_key(&self, other: &Provider) -> bool {
         match (self, other) {
             (Provider::Passphrase(a), Provider::Passphrase(b)) => a == b,
-            _ => self.name() == other.name() && self.key_ref() == other.key_ref(),
+            (Provider::Tofu(a), Provider::Tofu(b)) => a == b,
+            _ => {
+                self.name() == other.name()
+                    && match (self.key_ref(), other.key_ref()) {
+                        (Some(a), Some(b)) => same_kms_key(self, a, b).await,
+                        _ => false,
+                    }
+            }
         }
+    }
+}
+
+/// Whether KMS keys `a` and `b` of `p`'s provider are one key: the same name, or, for
+/// aws_kms, an alias and an ARN (or two aliases) that KMS resolves to the same key ARN.
+/// A key KMS does not describe counts as another key (fail closed).
+async fn same_kms_key(p: &Provider, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if !matches!(p, Provider::AwsKms { .. }) {
+        return false;
+    }
+    let arn = |key: &str| {
+        let Provider::AwsKms {
+            region, profile, ..
+        } = p
+        else {
+            unreachable!("aws_kms only")
+        };
+        aws_key_arn(Provider::AwsKms {
+            key_id: key.to_string(),
+            region: region.clone(),
+            profile: profile.clone(),
+        })
+    };
+    match (arn(a).await, arn(b).await) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -142,7 +184,27 @@ fn explicit_env() -> bool {
         .any(|v| env(v).is_some())
 }
 
+/// Fail when the key setup is wrong (an unknown key provider or argument, a missing required
+/// one, a bad mode): checked before a command downloads providers or changes state. A key whose
+/// value only is missing (`passphrase = var.x` without a value) is left to the first state
+/// access, which tolerates it where the workspace is not encrypted.
+pub fn check_setup() -> Result<()> {
+    match configured() {
+        Ok(_) => Ok(()),
+        Err(e) => match resolve_with(false, true) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(e),
+        },
+    }
+}
+
 fn resolve(old: bool) -> Result<Option<KeyConfig>> {
+    resolve_with(old, false)
+}
+
+/// [`resolve`]; `placeholders`: every variable a key provider reads has a value (a setup check).
+fn resolve_with(old: bool, placeholders: bool) -> Result<Option<KeyConfig>> {
+    let placeholder = |_: &str| -> Result<Option<String>> { Ok(Some("x".repeat(32))) };
     let mode = mode()?;
     let (block_env, pass_env) = match old {
         true => (OLD_ENCRYPTION_ENV, OLD_PASSPHRASE_ENV),
@@ -165,11 +227,16 @@ fn resolve(old: bool) -> Result<Option<KeyConfig>> {
     let enforced = !old && block_enforced();
     if let Some(text) = env(block_env) {
         let cfg = super::tofu_encryption::parse(&text).context(block_env)?;
-        let found = from_block(&cfg, mode, &|_| Ok(None)).context(block_env)?;
+        let none = |_: &str| -> Result<Option<String>> { Ok(None) };
+        let vars: &dyn Fn(&str) -> Result<Option<String>> = match placeholders {
+            true => &placeholder,
+            false => &none,
+        };
+        let found = from_block(&cfg, mode, vars).context(block_env)?;
         if found.is_none() && cfg.state.as_ref().is_some_and(|s| s.enforced) {
             bail!(
                 "{block_env} sets `enforced = true`, and its state method encrypts nothing oxid \
-                 can use: configure a pbkdf2, aws_kms or gcp_kms key provider"
+                 can use: configure a pbkdf2, aws_kms, gcp_kms, openbao or external key provider"
             );
         }
         return Ok(found.map(|c| KeyConfig {
@@ -180,15 +247,19 @@ fn resolve(old: bool) -> Result<Option<KeyConfig>> {
     if !old {
         let (cfg, vars) = root_block()?;
         if let Some(cfg) = cfg {
-            if let Some(found) = from_block(&cfg, mode, &vars)? {
+            let vars: &dyn Fn(&str) -> Result<Option<String>> = match placeholders {
+                true => &placeholder,
+                false => &vars,
+            };
+            if let Some(found) = from_block(&cfg, mode, vars)? {
                 return Ok(Some(found));
             }
             // The block names no key oxid uses (`unencrypted`): its `enforced` still counts.
             if cfg.state.as_ref().is_some_and(|s| s.enforced) && env(pass_env).is_none() {
                 bail!(
                     "terraform.encryption.state sets `enforced = true`, and its method encrypts \
-                     nothing oxid can use: configure a pbkdf2, aws_kms or gcp_kms key provider, \
-                     or set {PASSPHRASE_ENV}"
+                     nothing oxid can use: configure a pbkdf2, aws_kms, gcp_kms, openbao or \
+                     external key provider, or set {PASSPHRASE_ENV}"
                 );
             }
         }
@@ -309,22 +380,12 @@ fn from_block(
     // An argument oxid would ignore (another role, endpoint or credential) is refused: the key
     // would be reached some other way than the configuration says.
     let known: &[&str] = match kp_kind.as_str() {
-        "aws_kms" => &["kms_key_id", "region", "profile", "key_spec"],
-        "gcp_kms" => &[
-            "kms_encryption_key",
-            "key_length",
-            "access_token",
-            "credentials",
-            "impersonate_service_account",
-            "impersonate_service_account_delegates",
-        ],
+        "aws_kms" | "gcp_kms" => super::tofu_encryption::known_args(&kp_kind).unwrap_or_default(),
         _ => &[],
     };
-    if let Some(other) = kp
-        .config
-        .keys()
-        .find(|k| !known.is_empty() && !known.contains(&k.as_str()))
-    {
+    if let Some(other) = kp.config.keys().find(|k| {
+        !known.is_empty() && *k != "encrypted_metadata_alias" && !known.contains(&k.as_str())
+    }) {
         bail!(
             "key_provider.{kp_kind}.{kp_name}: oxid does not support `{other}` for its own state \
              key yet; remove it, or use a passphrase"
@@ -371,9 +432,13 @@ fn from_block(
             }
             Provider::GcpKms { key, settings }
         }
+        "openbao" | "external" => Provider::Tofu(
+            super::tofu_encryption::Kp::resolve(kp, vars)
+                .with_context(|| format!("key_provider.{kp_kind}.{kp_name}"))?,
+        ),
         other => bail!(
-            "key_provider.{other}.{kp_name}: oxid's state is encrypted with pbkdf2, aws_kms or \
-             gcp_kms keys, not {other}"
+            "key_provider.{other}.{kp_name}: oxid's state is encrypted with pbkdf2, aws_kms, \
+             gcp_kms, openbao or external keys, not {other}"
         ),
     };
     Ok(Some(KeyConfig {
@@ -477,6 +542,17 @@ pub async fn wrap(p: &Provider, ws: &str, kid: &str, dek: &Dek) -> Result<(Vec<u
             let meta = serde_json::json!({ "kms_encryption_key": key });
             Ok((unb64(ct)?, meta.to_string()))
         }
+        Provider::Tofu(kp) => {
+            let (mut k, key_meta) = kp.encryption_key().await?;
+            let nonce = <aes_gcm::Aes256Gcm as aes_gcm::aead::AeadCore>::generate_nonce(
+                &mut aes_gcm::aead::OsRng,
+            );
+            let sealed = super::tofu_encryption::gcm(&k, true, &nonce, &dek_aad(ws, kid), &dek.0);
+            zeroize::Zeroize::zeroize(&mut k);
+            let sealed = sealed?.context("wrapping the data key failed")?;
+            let meta = serde_json::json!({ "key_provider_meta": key_meta });
+            Ok(([&nonce[..], &sealed].concat(), meta.to_string()))
+        }
     }
 }
 
@@ -528,6 +604,38 @@ pub async fn unwrap(p: &Provider, row: &KeyRow) -> Result<Dek> {
             let out = gcp_call(key, settings, "decrypt", body).await?;
             unb64(out["plaintext"].as_str().context("gcp_kms: no plaintext")?)?
         }
+        Provider::Tofu(kp) => {
+            let meta: serde_json::Value =
+                serde_json::from_str(row.provider_meta.as_deref().unwrap_or("{}"))
+                    .context("invalid key metadata")?;
+            let mut k = kp
+                .decryption_key(Some(meta["key_provider_meta"].clone()))
+                .await?;
+            if row.wrapped_dek.len() < 12 {
+                bail!("the key row's wrapped key is corrupt");
+            }
+            let (nonce, msg) = row.wrapped_dek.split_at(12);
+            let plain = super::tofu_encryption::gcm(
+                &k,
+                false,
+                nonce,
+                &dek_aad(&row.workspace_id, &row.kid),
+                msg,
+            );
+            zeroize::Zeroize::zeroize(&mut k);
+            plain?.ok_or_else(|| {
+                Refused::with_details(
+                    "encryption_key_invalid",
+                    format!(
+                        "the configured {} key does not open key {} of this workspace: it is \
+                         another key, or the key row was changed. Nothing was written.",
+                        kp.kind(),
+                        row.kid
+                    ),
+                    serde_json::json!({ "kid": row.kid, "key_provider": kp.kind() }),
+                )
+            })?
+        }
     };
     let dek: [u8; 32] = dek
         .as_slice()
@@ -540,7 +648,7 @@ fn kms_refused(provider: &Provider, reason: String) -> anyhow::Error {
     Refused::with_details(
         "encryption_key_missing",
         format!(
-            "{} refused the workspace's data key: {reason}. Check the credentials and the key \
+            "{} refused the data key: {reason}. Check the credentials and the key \
              policy (a key scheduled for deletion is undone with `aws kms cancel-key-deletion`). \
              Nothing was written.",
             provider.describe()
@@ -612,6 +720,79 @@ async fn aws_decrypt(p: &Provider, ws: &str, kid: &str, wrapped: &[u8]) -> Resul
         .to_vec())
 }
 
+/// KMS `GenerateDataKey` of `p`'s key (OpenTofu's aws_kms key provider, no encryption
+/// context): the data key and its ciphertext blob.
+#[cfg(feature = "aws")]
+pub(crate) async fn aws_generate_data_key(p: &Provider, spec: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let Provider::AwsKms { key_id, .. } = p else {
+        bail!("not an aws_kms key provider");
+    };
+    let out = aws_client(p)
+        .await?
+        .generate_data_key()
+        .key_id(key_id)
+        .key_spec(aws_sdk_kms::types::DataKeySpec::from(spec))
+        .send()
+        .await
+        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+    let plain = out.plaintext().context("aws_kms: no plaintext")?;
+    let blob = out.ciphertext_blob().context("aws_kms: no ciphertext")?;
+    Ok((plain.as_ref().to_vec(), blob.as_ref().to_vec()))
+}
+
+/// KMS `Decrypt` of a blob `GenerateDataKey` made with `p`'s key (no encryption context).
+#[cfg(feature = "aws")]
+pub(crate) async fn aws_decrypt_blob(p: &Provider, blob: &[u8]) -> Result<Vec<u8>> {
+    let Provider::AwsKms { key_id, .. } = p else {
+        bail!("not an aws_kms key provider");
+    };
+    let out = aws_client(p)
+        .await?
+        .decrypt()
+        .key_id(key_id)
+        .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(blob.to_vec()))
+        .send()
+        .await
+        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+    Ok(out
+        .plaintext()
+        .context("aws_kms: no plaintext")?
+        .as_ref()
+        .to_vec())
+}
+
+/// The ARN of `p`'s key (an alias, alias ARN, key id or key ARN), from KMS `DescribeKey`.
+#[cfg(feature = "aws")]
+async fn aws_key_arn(p: Provider) -> Option<String> {
+    let Provider::AwsKms { key_id, .. } = &p else {
+        return None;
+    };
+    let out = aws_client(&p)
+        .await
+        .ok()?
+        .describe_key()
+        .key_id(key_id)
+        .send()
+        .await
+        .ok()?;
+    out.key_metadata()?.arn().map(str::to_string)
+}
+
+#[cfg(not(feature = "aws"))]
+pub(crate) async fn aws_generate_data_key(_: &Provider, _: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    bail!("aws_kms needs oxid built with the `aws` feature")
+}
+
+#[cfg(not(feature = "aws"))]
+pub(crate) async fn aws_decrypt_blob(_: &Provider, _: &[u8]) -> Result<Vec<u8>> {
+    bail!("aws_kms needs oxid built with the `aws` feature")
+}
+
+#[cfg(not(feature = "aws"))]
+async fn aws_key_arn(_: Provider) -> Option<String> {
+    None
+}
+
 #[cfg(feature = "aws")]
 fn aws_reason<E: std::error::Error + aws_sdk_kms::error::ProvideErrorMetadata>(e: &E) -> String {
     match (e.code(), e.message()) {
@@ -632,7 +813,7 @@ async fn aws_decrypt(_: &Provider, _: &str, _: &str, _: &[u8]) -> Result<Vec<u8>
 }
 
 /// `cryptoKeys.<op>` of Cloud KMS key `key` (`projects/../cryptoKeys/..`).
-async fn gcp_call(
+pub(crate) async fn gcp_call(
     key: &str,
     settings: &serde_json::Map<String, serde_json::Value>,
     op: &str,
@@ -645,18 +826,21 @@ async fn gcp_call(
     if !key.starts_with("projects/") || key.contains(['?', '#', ' ']) || key.contains("..") {
         bail!("gcp_kms: `kms_encryption_key` must be projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>");
     }
-    let token = match settings.get("access_token").and_then(|v| v.as_str()) {
-        Some(t) => t.to_string(),
-        None => match env("GOOGLE_OAUTH_ACCESS_TOKEN") {
-            Some(t) => t,
-            None => crate::cloud_auth::gcp::access_token(
-                settings,
-                &["https://www.googleapis.com/auth/cloudkms"],
-            )
-            .await
-            .map_err(|e| kms_refused(&provider, format!("{e:#}")))?,
-        },
-    };
+    // GOOGLE_OAUTH_ACCESS_TOKEN stands for `access_token`; with `impersonate_service_account`
+    // it is the source token, as in OpenTofu.
+    let mut settings = settings.clone();
+    if let (None, Some(t)) = (
+        settings.get("access_token"),
+        env("GOOGLE_OAUTH_ACCESS_TOKEN"),
+    ) {
+        settings.insert("access_token".into(), t.into());
+    }
+    let token = crate::cloud_auth::gcp::access_token(
+        &settings,
+        &["https://www.googleapis.com/auth/cloudkms"],
+    )
+    .await
+    .map_err(|e| kms_refused(&provider, format!("{e:#}")))?;
     // Debug builds only: the suite's offline stub of Cloud KMS.
     let base = match cfg!(debug_assertions) {
         true => env("OXID_TEST_GCP_KMS_ENDPOINT"),
@@ -682,7 +866,7 @@ async fn gcp_call(
 }
 
 /// Run `f` to completion from synchronous code (reading a sealed file).
-fn block_on<F: std::future::Future>(f: F) -> Result<F::Output> {
+pub(crate) fn block_on<F: std::future::Future>(f: F) -> Result<F::Output> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             Ok(tokio::task::block_in_place(|| h.block_on(f)))
@@ -703,7 +887,7 @@ fn mismatch(message: String, details: serde_json::Value) -> anyhow::Error {
 
 /// Fail unless `row` was made by the configured provider and key, in the configured mode
 /// (the key table never chooses the key or the mode).
-fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
+async fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
     let details = serde_json::json!({
         "kid": row.kid,
         "stored_key_provider": row.key_provider,
@@ -729,7 +913,11 @@ fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
         let stored = meta["kms_key_id"]
             .as_str()
             .or(meta["kms_encryption_key"].as_str());
-        if stored != Some(want) {
+        let same = match stored {
+            Some(s) => same_kms_key(&cfg.provider, s, want).await,
+            None => false,
+        };
+        if !same {
             return Err(mismatch(
                 format!(
                     "this workspace's key {} was wrapped by {}, not the configured {}: configure \
@@ -807,7 +995,7 @@ async fn unlock(
             serde_json::json!({ "key_provider": current.key_provider, "kid": current.kid }),
         ));
     };
-    check_row(cfg, current)?;
+    check_row(cfg, current).await?;
     let mut deks = Vec::new();
     for row in rows {
         let dek = unwrap_cached(b, &cfg.provider, row).await.map_err(|e| {
@@ -1140,7 +1328,7 @@ pub fn unlock_file_key(row: &KeyRow) -> Result<WorkspaceKeys> {
             ),
         )
     })?;
-    check_row(&cfg, row)?;
+    block_on(check_row(&cfg, row))??;
     let dek = block_on(unwrap(&cfg.provider, row))??;
     Ok(WorkspaceKeys::new(
         cfg.mode,
@@ -1327,7 +1515,8 @@ fn need_config() -> Result<KeyConfig> {
     configured()?.ok_or_else(|| {
         anyhow!(
             "no key is configured: set {PASSPHRASE_ENV} (at least {MIN_PASSPHRASE_LEN} \
-             characters), or an `encryption` block with a pbkdf2, aws_kms or gcp_kms key provider"
+             characters), or an `encryption` block with a pbkdf2, aws_kms, gcp_kms, openbao \
+             or external key provider"
         )
     })
 }
@@ -1389,7 +1578,7 @@ async fn stored_secrets_with(
 }
 
 /// The old key of a rotation: required, and different from the configured (new) one.
-fn old_and_new() -> Result<(KeyConfig, KeyConfig)> {
+async fn old_and_new() -> Result<(KeyConfig, KeyConfig)> {
     let new = need_config()?;
     let old = configured_old()?.ok_or_else(|| {
         anyhow!(
@@ -1397,7 +1586,7 @@ fn old_and_new() -> Result<(KeyConfig, KeyConfig)> {
              as {PASSPHRASE_ENV} (or the `encryption` block)"
         )
     })?;
-    if old.provider.same_key(&new.provider) {
+    if old.provider.same_key(&new.provider).await {
         bail!("the new key is the current key: configure a different one");
     }
     Ok((old, new))
@@ -1406,7 +1595,7 @@ fn old_and_new() -> Result<(KeyConfig, KeyConfig)> {
 /// `oxid state encryption rotate-key`: the workspace's data keys re-wrapped by the new key
 /// encryption key. No value changes.
 pub async fn rotate_key(b: &dyn StateBackend, ws: &str) -> Result<String> {
-    let (old, new) = old_and_new()?;
+    let (old, new) = old_and_new().await?;
     with_lock(b, ws, async {
         let rows = b.encryption_keys(ws).await?;
         if rows.is_empty() {
@@ -1448,7 +1637,7 @@ pub async fn rekey(b: &dyn StateBackend, ws: &str) -> Result<(String, ResealRepo
         let resuming = rows.iter().any(|r| r.retired_at.is_some())
             && unlock(b, ws, &rows, Some(&new)).await.is_ok();
         if !resuming {
-            let (old_cfg, new) = old_and_new()?;
+            let (old_cfg, new) = old_and_new().await?;
             unlock(b, ws, &rows, Some(&old_cfg)).await?;
             let mut retire = Vec::new();
             for row in &rows {
@@ -1547,8 +1736,12 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
             .filter(|r| r.retired_at.is_some())
             .all(|r| meta_flag(r, "lost_key"))
             && rows.len() > 1;
+        let row_ok = match &cfg {
+            Some(c) if resumed => check_row(c, &current).await.is_ok(),
+            _ => false,
+        };
         let to = match &cfg {
-            Some(c) if resumed && check_row(c, &current).is_ok() => {
+            Some(c) if resumed && row_ok => {
                 let dek = unwrap_cached(b, &c.provider, &current).await?;
                 Some(Arc::new(WorkspaceKeys::new(
                     c.mode,

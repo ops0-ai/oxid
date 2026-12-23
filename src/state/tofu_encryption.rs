@@ -1,7 +1,9 @@
-//! Decrypting state written by OpenTofu with state encryption (`pbkdf2` and `aes_gcm`,
-//! design 0007 section 5.9), for `state::remote::prepare_tfstate`. The payload format,
-//! the method order (a target's method, then its fallbacks) and how `TF_ENCRYPTION` merges
-//! with the configuration's block follow OpenTofu 1.11's `internal/encryption`.
+//! Decrypting state written by OpenTofu with state encryption (`aes_gcm` with the `pbkdf2`,
+//! `aws_kms`, `gcp_kms`, `openbao` or `external` key provider; design 0007 section 5.9), for
+//! `state::remote::prepare_tfstate`, and encrypting `state export` the same way. The payload
+//! format, each key provider's metadata, the method order (a target's method, then its
+//! fallbacks) and how `TF_ENCRYPTION` merges with the configuration's block follow OpenTofu
+//! 1.11's `internal/encryption`.
 
 use std::collections::HashMap;
 
@@ -172,7 +174,7 @@ pub fn parse_body(body: &hcl::Body) -> Result<EncryptionConfig> {
                 let [ty, name] = block.labels() else {
                     bail!("encryption: a {kind} block takes a type and a name");
                 };
-                let config = block
+                let mut config: HashMap<String, Expression> = block
                     .body()
                     .attributes()
                     .map(|a| Ok((a.key.to_string(), expression(&a.key, &a.expr)?)))
@@ -180,6 +182,14 @@ pub fn parse_body(body: &hcl::Body) -> Result<EncryptionConfig> {
                     .with_context(|| {
                         format!("encryption.{kind}.{}.{}", ty.as_str(), name.as_str())
                     })?;
+                // A nested block (aws_kms `endpoints`) is kept by name, so it is refused as an
+                // argument oxid does not support rather than ignored.
+                for inner in block.body().blocks() {
+                    config.insert(
+                        inner.identifier().to_string(),
+                        Expression::Literal(Value::Null),
+                    );
+                }
                 let block = EncryptionBlock {
                     kind: ty.as_str().to_string(),
                     name: name.as_str().to_string(),
@@ -406,13 +416,11 @@ fn reference(expr: Option<&Expression>, root: &str) -> Result<(String, String)> 
     }
 }
 
-fn aes_gcm(
+/// The key provider an `aes_gcm` method's `keys` names, its arguments checked.
+fn method_key_provider<'a>(
     method: &EncryptionBlock,
-    cfg: &EncryptionConfig,
-    meta: &HashMap<String, String>,
-    data: &[u8],
-    vars: VarLookup,
-) -> Result<Vec<u8>> {
+    cfg: &'a EncryptionConfig,
+) -> Result<&'a EncryptionBlock> {
     if let Some(other) = method
         .config
         .keys()
@@ -421,21 +429,42 @@ fn aes_gcm(
         bail!("unexpected argument `{other}`");
     }
     let (kind, name) = reference(method.config.get("keys"), "key_provider").context("`keys`")?;
-    let kp = cfg
-        .key_providers
+    cfg.key_providers
         .iter()
         .find(|k| k.kind == kind && k.name == name)
         .with_context(|| {
             format!("There is no key_provider \"{kind}\" \"{name}\" block declared in the encryption block.")
-        })?;
-    let key = match kind.as_str() {
-        "pbkdf2" => {
-            pbkdf2(kp, meta, vars).with_context(|| format!("key_provider.pbkdf2.{name}"))?
+        })
+}
+
+fn aes_gcm(
+    method: &EncryptionBlock,
+    cfg: &EncryptionConfig,
+    meta: &HashMap<String, String>,
+    data: &[u8],
+    vars: VarLookup,
+) -> Result<Vec<u8>> {
+    let kp = method_key_provider(method, cfg)?;
+    let at = format!("key_provider.{}.{}", kp.kind, kp.name);
+    let key = match kp.kind.as_str() {
+        "pbkdf2" => pbkdf2(kp, meta, vars).context(at)?,
+        _ => {
+            let provider = Kp::resolve(kp, vars).with_context(|| at.clone())?;
+            let key = meta_key(kp)?;
+            let stored = match meta.get(&key) {
+                Some(raw) => Some(
+                    serde_json::from_slice(&b64(raw)?)
+                        .with_context(|| format!("invalid metadata for {key}"))?,
+                ),
+                // tofu runs an external key provider without metadata too.
+                None if kp.kind == "external" => None,
+                None => bail!(
+                    "{at}: the state holds no metadata for {key}: it was not encrypted with this \
+                     key provider"
+                ),
+            };
+            super::keys::block_on(provider.decryption_key(stored))?.context(at)?
         }
-        other => bail!(
-            "key_provider.{other}.{name}: oxid does not support the {other} key provider yet \
-             (only pbkdf2)"
-        ),
     };
     let aad = method_aad(method)?;
     // Go's GCM: a 12-byte nonce, then the ciphertext and its tag.
@@ -443,18 +472,477 @@ fn aes_gcm(
         bail!("cannot decrypt data because it is too small (likely data corruption)");
     }
     let (nonce, msg) = data.split_at(12);
-    let payload = Payload { msg, aad: &aad };
-    let nonce = aes_gcm::Nonce::from_slice(nonce);
-    let plain = match key.len() {
-        16 => Aes128Gcm::new_from_slice(&key)?.decrypt(nonce, payload),
-        24 => aes_gcm::AesGcm::<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
-            &key,
-        )?
-        .decrypt(nonce, payload),
-        32 => Aes256Gcm::new_from_slice(&key)?.decrypt(nonce, payload),
+    gcm(&key, false, nonce, &aad, msg)?.with_context(|| match kp.kind.as_str() {
+        "pbkdf2" => "decryption failed: wrong passphrase, or the state was changed",
+        _ => "decryption failed: wrong key, or the state was changed",
+    })
+}
+
+/// AES-GCM with a 16, 24 or 32-byte key (AES-128, 192 or 256, as Go picks by length) and a
+/// 12-byte nonce: `seal` encrypts, else decrypts. `Ok(None)`: the data does not authenticate.
+pub(crate) fn gcm(
+    key: &[u8],
+    seal: bool,
+    nonce: &[u8],
+    aad: &[u8],
+    msg: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    fn with<C: KeyInit + Aead>(
+        key: &[u8],
+        seal: bool,
+        nonce: &[u8],
+        p: Payload,
+    ) -> Result<Option<Vec<u8>>> {
+        let c = C::new_from_slice(key).map_err(|_| anyhow!("invalid AES key"))?;
+        let nonce = aes_gcm::aead::generic_array::GenericArray::from_slice(nonce);
+        Ok(match seal {
+            true => c.encrypt(nonce, p),
+            false => c.decrypt(nonce, p),
+        }
+        .ok())
+    }
+    let p = Payload { msg, aad };
+    match key.len() {
+        16 => with::<Aes128Gcm>(key, seal, nonce, p),
+        24 => with::<aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>>(
+            key, seal, nonce, p,
+        ),
+        32 => with::<Aes256Gcm>(key, seal, nonce, p),
         n => bail!("AES-GCM requires the key length to be one of: 16, 24, 32, received {n} bytes"),
+    }
+}
+
+/// Where a key provider's metadata is stored in the payload's `meta`.
+fn meta_key(kp: &EncryptionBlock) -> Result<String> {
+    match kp.config.get("encrypted_metadata_alias") {
+        None => Ok(format!("key_provider.{}.{}", kp.kind, kp.name)),
+        Some(Expression::Literal(Value::String(s))) => Ok(s.clone()),
+        Some(_) => bail!("`encrypted_metadata_alias` must be a literal string"),
+    }
+}
+
+/// A key provider other than `pbkdf2`, its arguments read as OpenTofu 1.11 reads them (with
+/// their environment fallbacks) and checked, nothing contacted yet.
+#[derive(Clone, PartialEq)]
+pub enum Kp {
+    AwsKms {
+        key_id: String,
+        key_spec: String,
+        region: Option<String>,
+        profile: Option<String>,
+    },
+    GcpKms {
+        key: String,
+        key_length: usize,
+        settings: serde_json::Map<String, serde_json::Value>,
+    },
+    OpenBao {
+        address: String,
+        token: Option<String>,
+        key_name: String,
+        key_length: usize,
+        transit: String,
+    },
+    External {
+        command: Vec<String>,
+    },
+}
+
+/// The arguments each key provider takes in oxid (OpenTofu's, less the credential and
+/// endpoint settings oxid does not implement: those are refused by name, never ignored).
+/// aws_kms's `skip_*` settings are accepted: oxid never makes the STS calls they skip.
+pub(crate) fn known_args(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "aws_kms" => &[
+            "kms_key_id",
+            "key_spec",
+            "region",
+            "profile",
+            "skip_credentials_validation",
+            "skip_requesting_account_id",
+        ],
+        "gcp_kms" => &[
+            "kms_encryption_key",
+            "key_length",
+            "access_token",
+            "credentials",
+            "impersonate_service_account",
+            "impersonate_service_account_delegates",
+        ],
+        "openbao" => &[
+            "key_name",
+            "key_length",
+            "address",
+            "token",
+            "transit_engine_path",
+        ],
+        "external" => &["command"],
+        _ => return None,
+    })
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+impl Kp {
+    /// Read `kp` (not `pbkdf2`), as OpenTofu's `Build` validates it.
+    pub fn resolve(kp: &EncryptionBlock, vars: VarLookup) -> Result<Kp> {
+        let Some(known) = known_args(&kp.kind) else {
+            bail!("oxid does not support the {} key provider", kp.kind);
+        };
+        if let Some(other) = (kp.config.keys())
+            .find(|k| *k != "encrypted_metadata_alias" && !known.contains(&k.as_str()))
+        {
+            bail!("oxid does not support the `{other}` argument");
+        }
+        let text = |key: &str| string(kp.config.get(key), vars, key);
+        let required = |key: &str| -> Result<String> {
+            text(key)?
+                .filter(|s| !s.is_empty())
+                .with_context(|| format!("`{key}` is required"))
+        };
+        Ok(match kp.kind.as_str() {
+            "aws_kms" => {
+                let key_spec = required("key_spec")?;
+                if !["AES_256", "AES_128"].contains(&key_spec.as_str()) {
+                    bail!("invalid key_spec {key_spec}, expected one of [AES_256 AES_128]");
+                }
+                let region = text("region")?;
+                if region.is_none()
+                    && env_var("AWS_REGION")
+                        .or(env_var("AWS_DEFAULT_REGION"))
+                        .is_none()
+                {
+                    bail!("the \"region\" attribute or the \"AWS_REGION\" or \"AWS_DEFAULT_REGION\" environment variables must be set.");
+                }
+                Kp::AwsKms {
+                    key_id: required("kms_key_id")?,
+                    key_spec,
+                    region,
+                    profile: text("profile")?,
+                }
+            }
+            "gcp_kms" => {
+                let key_length = int_arg(kp, "key_length", 0)?;
+                if !(1..=1024).contains(&key_length) {
+                    bail!("`key_length` is required, from 1 to 1024 (the GCP limit)");
+                }
+                let mut settings = serde_json::Map::new();
+                // OpenTofu's environment fallbacks.
+                for (k, envs) in [
+                    ("access_token", &["GOOGLE_OAUTH_ACCESS_TOKEN"][..]),
+                    ("credentials", &["GOOGLE_CREDENTIALS"]),
+                    (
+                        "impersonate_service_account",
+                        &[
+                            "GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT",
+                            "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+                        ],
+                    ),
+                ] {
+                    if let Some(v) = text(k)?.or_else(|| envs.iter().find_map(|e| env_var(e))) {
+                        settings.insert(k.to_string(), v.into());
+                    }
+                }
+                if let Some(d) = list(kp.config.get("impersonate_service_account_delegates"))? {
+                    settings.insert("impersonate_service_account_delegates".into(), d.into());
+                }
+                Kp::GcpKms {
+                    key: required("kms_encryption_key")?,
+                    key_length: key_length as usize,
+                    settings,
+                }
+            }
+            "openbao" => {
+                let key_length = int_arg(kp, "key_length", 32)?;
+                if ![16, 32, 64].contains(&key_length) {
+                    bail!("data key length should one of 16, 32 or 64 bytes: got {key_length}");
+                }
+                Kp::OpenBao {
+                    // `address` wins over BAO_ADDR, then the OpenBao client's default.
+                    address: text("address")?
+                        .or_else(|| env_var("BAO_ADDR"))
+                        .unwrap_or_else(|| "https://127.0.0.1:8200".to_string()),
+                    token: text("token")?.or_else(|| env_var("BAO_TOKEN")),
+                    key_name: required("key_name")?,
+                    key_length: key_length as usize,
+                    transit: text("transit_engine_path")?
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/transit".to_string()),
+                }
+            }
+            _ => {
+                let command = list(kp.config.get("command"))?.unwrap_or_default();
+                if command.is_empty() {
+                    bail!("the command option is required");
+                }
+                Kp::External { command }
+            }
+        })
+    }
+
+    /// The key provider's type.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Kp::AwsKms { .. } => "aws_kms",
+            Kp::GcpKms { .. } => "gcp_kms",
+            Kp::OpenBao { .. } => "openbao",
+            Kp::External { .. } => "external",
+        }
+    }
+
+    /// The key it names, for messages (never a token).
+    pub fn key_ref(&self) -> &str {
+        match self {
+            Kp::AwsKms { key_id, .. } => key_id,
+            Kp::GcpKms { key, .. } => key,
+            Kp::OpenBao { key_name, .. } => key_name,
+            Kp::External { command } => &command[0],
+        }
+    }
+
+    fn aws(&self) -> super::keys::Provider {
+        match self {
+            Kp::AwsKms {
+                key_id,
+                region,
+                profile,
+                ..
+            } => super::keys::Provider::AwsKms {
+                key_id: key_id.clone(),
+                region: region.clone(),
+                profile: profile.clone(),
+            },
+            _ => unreachable!("only for aws_kms"),
+        }
+    }
+
+    /// The decryption key from the metadata OpenTofu stored with the payload (`None`: none).
+    pub async fn decryption_key(&self, meta: Option<serde_json::Value>) -> Result<Vec<u8>> {
+        let meta = meta.unwrap_or(serde_json::Value::Null);
+        let field = |k: &str| -> Result<Vec<u8>> {
+            b64(meta[k]
+                .as_str()
+                .with_context(|| format!("the metadata has no `{k}`"))?)
+            .with_context(|| format!("invalid `{k}` in the metadata"))
+        };
+        match self {
+            Kp::AwsKms { .. } => {
+                super::keys::aws_decrypt_blob(&self.aws(), &field("ciphertext_blob")?).await
+            }
+            Kp::GcpKms { key, settings, .. } => {
+                let body = serde_json::json!({ "ciphertext": meta["ciphertext"] });
+                let out = super::keys::gcp_call(key, settings, "decrypt", body).await?;
+                b64(out["plaintext"].as_str().context("gcp_kms: no plaintext")?)
+            }
+            Kp::OpenBao { .. } => {
+                let ct = String::from_utf8(field("ciphertext")?).context("invalid ciphertext")?;
+                let out = self
+                    .bao("decrypt", serde_json::json!({ "ciphertext": ct }))
+                    .await?;
+                b64(out["plaintext"].as_str().context("openbao: no plaintext")?)
+            }
+            Kp::External { command } => {
+                let input = serde_json::json!({ "external_data": meta["external_data"] });
+                let (keys, _) = external(command, &input).await?;
+                keys.decryption_key
+                    .filter(|k| !k.is_empty())
+                    .context("the external command returned no decryption key")
+            }
+        }
+    }
+
+    /// A new encryption key, and the metadata OpenTofu stores with the payload to decrypt it.
+    pub async fn encryption_key(&self) -> Result<(Vec<u8>, serde_json::Value)> {
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        match self {
+            Kp::AwsKms { key_spec, .. } => {
+                let (plain, blob) =
+                    super::keys::aws_generate_data_key(&self.aws(), key_spec).await?;
+                Ok((plain, serde_json::json!({ "ciphertext_blob": enc(&blob) })))
+            }
+            Kp::GcpKms {
+                key,
+                key_length,
+                settings,
+            } => {
+                use aes_gcm::aead::rand_core::RngCore;
+                let mut plain = vec![0u8; *key_length];
+                aes_gcm::aead::OsRng.fill_bytes(&mut plain);
+                let body = serde_json::json!({ "plaintext": enc(&plain) });
+                let out = super::keys::gcp_call(key, settings, "encrypt", body).await?;
+                let ct = out["ciphertext"]
+                    .as_str()
+                    .context("gcp_kms: no ciphertext")?;
+                Ok((plain, serde_json::json!({ "ciphertext": ct })))
+            }
+            Kp::OpenBao { key_length, .. } => {
+                let path = "datakey/plaintext";
+                let out = self
+                    .bao(path, serde_json::json!({ "bits": key_length * 8 }))
+                    .await?;
+                let plain = b64(out["plaintext"].as_str().context("openbao: no plaintext")?)?;
+                let ct = out["ciphertext"]
+                    .as_str()
+                    .context("openbao: no ciphertext")?;
+                Ok((
+                    plain,
+                    serde_json::json!({ "ciphertext": enc(ct.as_bytes()) }),
+                ))
+            }
+            Kp::External { command } => {
+                let input = serde_json::json!({ "external_data": null });
+                let (keys, meta) = external(command, &input).await?;
+                let key = (keys.encryption_key.filter(|k| !k.is_empty()))
+                    .context("the external command returned no encryption key")?;
+                Ok((key, serde_json::json!({ "external_data": meta })))
+            }
+        }
+    }
+
+    /// `POST <address>/v1/<transit_engine_path>/<op>/<key_name>` of OpenBao's transit engine:
+    /// its `data`.
+    async fn bao(&self, op: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+        let Kp::OpenBao {
+            address,
+            token,
+            key_name,
+            transit,
+            ..
+        } = self
+        else {
+            unreachable!("only for openbao")
+        };
+        let mut url = reqwest::Url::parse(address)
+            .with_context(|| format!("openbao: invalid address {address}"))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("openbao: invalid address {address}"))?
+            .pop_if_empty()
+            .push("v1")
+            .extend(transit.split('/').filter(|s| !s.is_empty()))
+            .extend(op.split('/'))
+            .push(key_name);
+        let mut req = crate::state::backends::client(false)?.post(url).json(&body);
+        if let Some(t) = token {
+            req = req.header("X-Vault-Token", t);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!("openbao: {address} is not reachable: {e}"))?;
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap_or_default();
+        if !status.is_success() {
+            let errors = json["errors"].as_array().map(|e| {
+                e.iter()
+                    .filter_map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            bail!(
+                "openbao {op} with key {key_name}: HTTP {status}: {}",
+                errors.unwrap_or_default()
+            );
+        }
+        Ok(json["data"].clone())
+    }
+}
+
+/// The keys an external key provider returns. `[]byte` fields are base64 in Go's JSON.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ExternalKeys {
+    #[serde(default, deserialize_with = "b64_field")]
+    encryption_key: Option<Vec<u8>>,
+    #[serde(default, deserialize_with = "b64_field")]
+    decryption_key: Option<Vec<u8>>,
+}
+
+fn b64_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+    let s: Option<String> = serde::Deserialize::deserialize(d)?;
+    s.map(|s| b64(&s).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+/// OpenTofu's external key provider protocol, version 1: run `command` with `input` on stdin;
+/// it writes a header line, then its keys and metadata. Its keys and `meta.external_data`.
+async fn external(
+    command: &[String],
+    input: &serde_json::Value,
+) -> Result<(ExternalKeys, serde_json::Value)> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        #[serde(default)]
+        magic: String,
+        #[serde(default)]
+        version: i64,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Meta {
+        #[serde(default)]
+        external_data: serde_json::Value,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Out {
+        #[serde(default)]
+        keys: ExternalKeys,
+        #[serde(default)]
+        meta: Option<Meta>,
+    }
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("cannot run the external key provider {}", command[0]))?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let data = serde_json::to_vec(input)?;
+    // The command may exit without reading its input: a failed write is its exit's to explain.
+    let write = async move {
+        let _ = stdin.write_all(&data).await;
     };
-    plain.map_err(|_| anyhow!("decryption failed: wrong passphrase, or the state was changed"))
+    let run = async { tokio::join!(write, child.wait_with_output()).1 };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), run)
+        .await
+        .map_err(|_| anyhow!("the external command did not finish within a minute"))??;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        bail!(
+            "the external command exited with an error ({})\n\nStderr:\n-------\n{stderr}",
+            out.status
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some((header, body)) = stdout.split_once('\n') else {
+        bail!("external key provider protocol failure: no header line");
+    };
+    let header: Header = serde_json::from_str(header)
+        .map_err(|e| anyhow!("failed to unmarshal header from external binary ({e})"))?;
+    if header.magic != "OpenTofu-External-Key-Provider" {
+        bail!(
+            "invalid magic received from external key provider: {}",
+            header.magic
+        );
+    }
+    if header.version != 1 {
+        bail!(
+            "invalid version number received from external key provider: {}",
+            header.version
+        );
+    }
+    let out: Out = serde_json::from_str(body).map_err(|e| {
+        anyhow!("the external command returned an invalid JSON response ({e})\n\nStderr:\n-------\n{stderr}")
+    })?;
+    Ok((
+        out.keys,
+        out.meta.map(|m| m.external_data).unwrap_or_default(),
+    ))
 }
 
 /// An `aes_gcm` method's `aad` (associated data): a literal list of bytes, empty when unset.
@@ -487,10 +975,9 @@ fn int_arg(kp: &EncryptionBlock, key: &str, default: i64) -> Result<i64> {
 /// Encrypt the Terraform state `plain` as OpenTofu does with `cfg`'s `state` target (its
 /// `method`; fallbacks only decrypt): OpenTofu's envelope, which `tofu` reads with the same
 /// configuration. `Ok(None)` when there is no `state` target or its method is `unencrypted`.
-/// Only `aes_gcm` with a `pbkdf2` key is written; any other key provider is refused, naming
+/// The method is `aes_gcm`, with any key provider [`decrypt`] reads; a failure names
 /// `-unencrypted`.
 pub fn encrypt(plain: &str, cfg: &EncryptionConfig, vars: VarLookup) -> Result<Option<String>> {
-    use aes_gcm::aead::rand_core::RngCore;
     let Some(target) = cfg.state.as_ref() else {
         return Ok(None);
     };
@@ -513,22 +1000,33 @@ pub fn encrypt(plain: &str, cfg: &EncryptionConfig, vars: VarLookup) -> Result<O
              -unencrypted to write the state in plain text"
         ),
     }
-    let (kp_kind, kp_name) =
-        reference(method.config.get("keys"), "key_provider").context("`keys`")?;
-    let kp = cfg
-        .key_providers
-        .iter()
-        .find(|k| k.kind == kp_kind && k.name == kp_name)
-        .with_context(|| {
-            format!("There is no key_provider \"{kp_kind}\" \"{kp_name}\" block declared in the encryption block.")
-        })?;
-    if kp_kind != "pbkdf2" {
-        bail!(
-            "key_provider.{kp_kind}.{kp_name}: oxid writes OpenTofu-encrypted state with a \
-             pbkdf2 key provider only; pass -unencrypted to write it in plain text, or add a \
-             `fallback` block with a pbkdf2 method for the export and let `tofu` re-encrypt it"
-        );
+    let kp = method_key_provider(method, cfg)?;
+    let at = format!("key_provider.{}.{}", kp.kind, kp.name);
+    let (key, meta) = match kp.kind.as_str() {
+        "pbkdf2" => pbkdf2_new(kp, vars),
+        _ => Kp::resolve(kp, vars).and_then(|p| super::keys::block_on(p.encryption_key())?),
     }
+    .with_context(|| format!("{at} (pass -unencrypted to write the state in plain text)"))?;
+    let aad = method_aad(method)?;
+    let nonce = <Aes256Gcm as aes_gcm::aead::AeadCore>::generate_nonce(&mut aes_gcm::aead::OsRng);
+    let sealed = gcm(&key, true, &nonce, &aad, plain.as_bytes())?.context("encryption failed")?;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let data = [nonce.as_slice(), &sealed].concat();
+    let state: serde_json::Value = serde_json::from_str(plain).context("invalid state")?;
+    let envelope = serde_json::json!({
+        "serial": state.get("serial"),
+        "lineage": state.get("lineage"),
+        "meta": { meta_key(kp)?: b64(meta.to_string().as_bytes()) },
+        "encrypted_data": b64(&data),
+        "encryption_version": VERSION,
+    });
+    Ok(Some(serde_json::to_string_pretty(&envelope)? + "\n"))
+}
+
+/// A new pbkdf2 key from the passphrase and a random salt, and its metadata, as OpenTofu
+/// writes them.
+fn pbkdf2_new(kp: &EncryptionBlock, vars: VarLookup) -> Result<(Vec<u8>, serde_json::Value)> {
+    use aes_gcm::aead::rand_core::RngCore;
     if kp.config.contains_key("chain") {
         bail!("`chain` (a passphrase from another key provider) is not supported by oxid; use `passphrase`");
     }
@@ -562,45 +1060,13 @@ pub fn encrypt(plain: &str, cfg: &EncryptionConfig, vars: VarLookup) -> Result<O
         }
         other => bail!("invalid hash function name: {other}"),
     }
-    let aad = method_aad(method)?;
-    let nonce = <Aes256Gcm as aes_gcm::aead::AeadCore>::generate_nonce(&mut aes_gcm::aead::OsRng);
-    let payload = Payload {
-        msg: plain.as_bytes(),
-        aad: &aad,
-    };
-    let nonce_ref = &nonce;
-    let sealed = match key.len() {
-        16 => Aes128Gcm::new_from_slice(&key)?.encrypt(nonce_ref, payload),
-        24 => aes_gcm::AesGcm::<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
-            &key,
-        )?
-        .encrypt(nonce_ref, payload),
-        32 => Aes256Gcm::new_from_slice(&key)?.encrypt(nonce_ref, payload),
-        n => bail!("AES-GCM requires the key length to be one of: 16, 24, 32, received {n} bytes"),
-    }
-    .map_err(|_| anyhow!("encryption failed"))?;
-    let meta_key = match kp.config.get("encrypted_metadata_alias") {
-        None => format!("key_provider.pbkdf2.{}", kp.name),
-        Some(Expression::Literal(Value::String(s))) => s.clone(),
-        Some(_) => bail!("`encrypted_metadata_alias` must be a literal string"),
-    };
-    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let meta = serde_json::json!({
-        "salt": b64(&salt),
+        "salt": base64::engine::general_purpose::STANDARD.encode(&salt),
         "iterations": iterations,
         "hash_function": hash_function,
         "key_length": key_length,
     });
-    let data = [nonce.as_slice(), &sealed].concat();
-    let state: serde_json::Value = serde_json::from_str(plain).context("invalid state")?;
-    let envelope = serde_json::json!({
-        "serial": state.get("serial"),
-        "lineage": state.get("lineage"),
-        "meta": { meta_key: b64(meta.to_string().as_bytes()) },
-        "encrypted_data": b64(&data),
-        "encryption_version": VERSION,
-    });
-    Ok(Some(serde_json::to_string_pretty(&envelope)? + "\n"))
+    Ok((key, meta))
 }
 
 /// [`encrypt`] with the `encryption` block of the root configuration in `config_dir` merged
@@ -672,11 +1138,7 @@ fn pbkdf2(
     if kp.config.contains_key("chain") {
         bail!("`chain` (a passphrase from another key provider) is not supported by oxid; use `passphrase`");
     }
-    let meta_key = match kp.config.get("encrypted_metadata_alias") {
-        None => format!("key_provider.pbkdf2.{}", kp.name),
-        Some(Expression::Literal(Value::String(s))) => s.clone(),
-        Some(_) => bail!("`encrypted_metadata_alias` must be a literal string"),
-    };
+    let meta_key = meta_key(kp)?;
     let passphrase = passphrase(kp.config.get("passphrase"), vars)?;
     let raw = meta.get(&meta_key).with_context(|| {
         format!("the state holds no metadata for {meta_key}: it was not encrypted with this key provider")
@@ -720,10 +1182,32 @@ pub fn key_provider_passphrase(kp: &EncryptionBlock, vars: VarLookup) -> Result<
         .with_context(|| format!("key_provider.pbkdf2.{}", kp.name))
 }
 
-/// `passphrase`: a literal, or a root variable (`var.NAME`). OpenTofu evaluates any static
-/// expression here; oxid does not, and says how to pass the passphrase instead.
+/// `passphrase`: a literal, or a root variable (`var.NAME`).
 fn passphrase(expr: Option<&Expression>, vars: VarLookup) -> Result<String> {
-    let pass = match expr {
+    string(expr, vars, "passphrase")?
+        .filter(|p| !p.is_empty())
+        .context("no passphrase provided")
+}
+
+/// A key provider's list of strings `[...]` (a literal), `None` when unset.
+fn list(expr: Option<&Expression>) -> Result<Option<Vec<String>>> {
+    match expr {
+        None => Ok(None),
+        Some(Expression::Literal(Value::List(items))) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .map(Some)
+            .context("expected a list of strings"),
+        Some(_) => bail!("expected a literal list of strings"),
+    }
+}
+
+/// A key provider's string argument `key`: a literal, or a root variable (`var.NAME`).
+/// OpenTofu evaluates any static expression here; oxid does not, and says how to pass the
+/// value instead.
+fn string(expr: Option<&Expression>, vars: VarLookup, key: &str) -> Result<Option<String>> {
+    Ok(match expr {
         None => None,
         Some(Expression::Literal(Value::String(s))) => Some(s.clone()),
         // A template of text only (`"a$${b"`): its text.
@@ -741,15 +1225,13 @@ fn passphrase(expr: Option<&Expression>, vars: VarLookup) -> Result<String> {
             )
         }
         Some(Expression::Reference(p)) if p.len() == 2 && p[0] == "var" => {
-            Some(vars(&p[1])?.with_context(|| format!("`passphrase`: var.{} has no value", p[1]))?)
+            Some(vars(&p[1])?.with_context(|| format!("`{key}`: var.{} has no value", p[1]))?)
         }
         Some(_) => bail!(
-            "`passphrase`: oxid evaluates only a literal or a root variable (var.NAME) here. \
+            "`{key}`: oxid evaluates only a literal or a root variable (var.NAME) here. \
              Pass it as a variable (-var, TF_VAR_name), or set the key provider in {ENV}"
         ),
-    };
-    pass.filter(|p| !p.is_empty())
-        .context("no passphrase provided")
+    })
 }
 
 fn b64(s: &str) -> Result<Vec<u8>> {

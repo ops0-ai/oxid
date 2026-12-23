@@ -52,7 +52,7 @@ pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
     refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
     warn_provider_meta(&workspace);
-    warn_encryption(&workspace);
+    warn_encryption(&workspace)?;
     Ok(workspace)
 }
 
@@ -263,17 +263,20 @@ fn refuse_constant_asserts(workspace: &WorkspaceConfig, at: &str) -> Result<()> 
 }
 
 /// An `encryption` block whose `state` target names no key oxid encrypts its own state with
-/// (`state::keys`): say so once.
-fn warn_encryption(workspace: &WorkspaceConfig) {
+/// (`state::keys`): say so once. A wrong key setup fails here, before providers are downloaded
+/// or state is touched.
+fn warn_encryption(workspace: &WorkspaceConfig) -> Result<()> {
+    crate::state::keys::check_setup()?;
     if (workspace.terraform_settings.as_ref()).is_some_and(|t| t.encryption.is_some())
         && !matches!(crate::state::keys::configured(), Ok(Some(_)))
     {
         eprintln!(
-            "warning: terraform.encryption names no state key oxid can use (a pbkdf2, aws_kms or \
-             gcp_kms key provider in the `state` target's aes_gcm method), so oxid's state \
-             database and plan files are not encrypted by it"
+            "warning: terraform.encryption names no state key oxid can use (a pbkdf2, aws_kms, \
+             gcp_kms, openbao or external key provider in the `state` target's aes_gcm method), \
+             so oxid's state database and plan files are not encrypted by it"
         );
     }
+    Ok(())
 }
 
 /// The map keys in `v` (not inside nested expressions, which `walk` reaches) that are templates.
