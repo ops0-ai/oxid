@@ -1,13 +1,17 @@
 //! The azurerm reader (design 0008, 5.2.3; no live Azure). Against the Azurite emulator in
 //! docker: tofu-written states read with an access key and a SAS token, the `<key>env:<ws>`
 //! layout, a leased blob read without touching the lease, `sync`, `terraform_remote_state`,
-//! and the account key listed through Resource Manager. Against a local stub: the Azure AD
-//! token requests (client secret, OIDC, workload identity, managed identity, Azure CLI).
-//! Each skips when what it needs (docker, tofu, `*.localhost` names) is missing.
+//! a missing container, and the account key listed through Resource Manager. Against a local
+//! stub: the Azure AD token requests (client secret, OIDC, workload identity, managed identity,
+//! Azure CLI), boolean variables, retries, timeouts, blob listing pages, and the metadata
+//! host's https rule. Blobs are reached path style (`OXID_TEST_AZURE_BLOB_URL`, debug builds
+//! only) so no `*.localhost` name has to resolve. Without docker or tofu the Azurite test
+//! skips, except under CI, where it fails.
 
-use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::harness::*;
 
@@ -16,15 +20,11 @@ const ACCOUNT: &str = "devstoreaccount1";
 const KEY: &str =
     "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 
-/// Blobs are at `<account>.blob.<suffix>`: the tests need `*.localhost` to resolve locally.
-fn localhost_names() -> bool {
-    let ok = ("devstoreaccount1.blob.localhost", 1)
-        .to_socket_addrs()
-        .is_ok_and(|mut a| a.any(|a| a.ip().is_loopback()));
-    if !ok {
-        eprintln!("skipped: *.localhost does not resolve to loopback here");
-    }
-    ok
+/// A missing prerequisite: skipped locally, a failure under CI (as `common::pg_url`).
+fn skip(why: &str) {
+    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
+    assert!(!ci, "{why} under CI: the azurerm tests must run, not skip");
+    eprintln!("skipped: {why}");
 }
 
 /// A metadata host document pointing Azure AD and Resource Manager at `stub` and blobs at
@@ -45,6 +45,12 @@ fn backend(metadata_host: &str, extra: &str, tf: &str) -> String {
     format!(
         "terraform {{\n  backend \"azurerm\" {{\n    storage_account_name = \"{ACCOUNT}\"\n    container_name = \"tfstate\"\n    key = \"app.tfstate\"\n    metadata_host = \"{metadata_host}\"\n{extra}  }}\n}}\n{tf}"
     )
+}
+
+/// The port a stub request was sent to (its Host header).
+fn port_of(r: &Request) -> String {
+    let host = r.header("host").unwrap_or("");
+    host.rsplit(':').next().unwrap_or("").to_string()
 }
 
 // ─── Azurite ────────────────────────────────────────────────────────────────
@@ -86,7 +92,7 @@ impl Drop for Azurite {
 impl Azurite {
     fn start() -> Option<Azurite> {
         if !docker_up() {
-            eprintln!("skipped: docker unavailable");
+            skip("docker unavailable");
             return None;
         }
         let name = format!(
@@ -110,16 +116,18 @@ impl Azurite {
             .next()
             .and_then(|l| l.rsplit(':').next()?.trim().parse().ok())
             .expect("the mapped port");
-        let port = az.port;
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-                && az.send("GET", "", "?comp=list", &[], "").is_ok()
-            {
+        for _ in 0..150 {
+            if az.send("GET", "", "?comp=list", &[], "").is_ok() {
                 return Some(az);
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         panic!("Azurite did not start");
+    }
+
+    /// The blob service base URL the reader is pointed at (path style).
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
     }
 
     /// `method` on `path` (`<container>/<blob>`) with Shared Key, signed by oxid's signer
@@ -132,11 +140,8 @@ impl Azurite {
         headers: &[(&str, &str)],
         body: &str,
     ) -> Result<reqwest::blocking::Response, String> {
-        let url = reqwest::Url::parse(&format!(
-            "http://{ACCOUNT}.blob.localhost:{}/{path}{query}",
-            self.port
-        ))
-        .unwrap();
+        let url = format!("{}/{ACCOUNT}/{path}{query}", self.base());
+        let url = reqwest::Url::parse(&url).unwrap();
         let date = chrono::Utc::now()
             .format("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
@@ -182,7 +187,7 @@ fn tofu_states(root: &Path, tf: &str) -> Option<(String, String)> {
     match tofu(&["init", "-input=false"]) {
         Ok(o) => assert!(o.status.success(), "tofu init: {}", text(&o)),
         Err(_) => {
-            eprintln!("skipped: tofu unavailable");
+            skip("tofu unavailable");
             return None;
         }
     }
@@ -201,8 +206,8 @@ fn tofu_states(root: &Path, tf: &str) -> Option<(String, String)> {
     ))
 }
 
-/// An account SAS for blobs (list and read), signed with the account key.
-fn account_sas() -> String {
+/// An account SAS for blobs (list and read), signed with the account key, and its signature.
+fn account_sas() -> (String, String) {
     use base64::Engine as _;
     use hmac::Mac;
     let (sp, ss, srt, se, spr, sv) = (
@@ -222,14 +227,11 @@ fn account_sas() -> String {
     q.query_pairs_mut()
         .extend_pairs([("sv", sv), ("ss", ss), ("srt", srt), ("sp", sp), ("se", se)])
         .extend_pairs([("spr", spr), ("sig", sig.as_str())]);
-    format!("?{}", q.query().unwrap())
+    (format!("?{}", q.query().unwrap()), sig)
 }
 
 #[test]
 fn azurerm_azurite_key_sas_workspaces_sync_and_remote_state() {
-    if !localhost_names() {
-        return;
-    }
     let root = tempfile::tempdir().unwrap();
     let tf = "resource \"terraform_data\" \"a\" {\n  input = terraform.workspace\n}\noutput \"ws\" {\n  value = terraform.workspace\n}\n";
     let Some((default, stage)) = tofu_states(root.path(), tf) else {
@@ -250,97 +252,130 @@ fn azurerm_azurite_key_sas_workspaces_sync_and_remote_state() {
     az.send("PUT", "tfstate/app.tfstate", "?comp=lease", &lease, "")
         .unwrap();
     // Azure AD and Resource Manager at a stub (the listKeys case); blobs at Azurite.
-    let storage = format!("localhost:{}", az.port);
-    let stub = Stub::start({
-        let storage = storage.clone();
-        move |r| {
-            let doc = metadata(
-                &format!(
-                    "http://127.0.0.1:{}",
-                    r.header("host")
-                        .unwrap_or("")
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("")
-                ),
-                &storage,
-            );
-            match (r.method.as_str(), r.path.as_str()) {
-                ("GET", p) if p.starts_with("/metadata/endpoints?api-version=2023-11-01") => {
-                    (200, "application/json", doc)
-                }
-                ("POST", "/tid/oauth2/v2.0/token")
-                    if r.body.contains("client_secret=sec")
-                        && r.body.contains("scope=https%3A%2F%2Fmanagement.core.windows.net%2F.default") =>
-                {
-                    (200, "application/json", r#"{"access_token":"armtok"}"#.into())
-                }
-                ("POST", "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/devstoreaccount1/listKeys?api-version=2023-05-01")
-                    if r.header("authorization") == Some("Bearer armtok") =>
-                {
-                    (200, "application/json", format!(r#"{{"keys":[{{"keyName":"key1","value":"{KEY}"}}]}}"#))
-                }
-                _ => (401, "application/json", r#"{"error":"invalid_client"}"#.into()),
+    let stub = Stub::start(move |r| {
+        let doc = metadata(&format!("http://127.0.0.1:{}", port_of(r)), "unused.test");
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", p) if p.starts_with("/metadata/endpoints?api-version=2023-11-01") => {
+                (200, "application/json", doc)
             }
+            ("POST", "/tid/oauth2/v2.0/token")
+                if r.body.contains("client_secret=sec")
+                    && r.body.contains("scope=https%3A%2F%2Fmanagement.core.windows.net%2F.default") =>
+            {
+                (200, "application/json", r#"{"access_token":"armtok"}"#.into())
+            }
+            ("POST", "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/devstoreaccount1/listKeys?api-version=2023-05-01")
+                if r.header("authorization") == Some("Bearer armtok") =>
+            {
+                (200, "application/json", format!(r#"{{"keys":[{{"keyName":"key1","value":"{KEY}"}}]}}"#))
+            }
+            _ => (401, "application/json", r#"{"error":"invalid_client"}"#.into()),
         }
     });
     let host = format!("127.0.0.1:{}", stub.port);
-    let key = [("ARM_ACCESS_KEY", KEY)];
+    let blob = az.base();
+    let with = |more: &[(&'static str, &str)]| {
+        let mut env = vec![("OXID_TEST_AZURE_BLOB_URL", blob.clone())];
+        env.extend(more.iter().map(|(k, v)| (*k, v.to_string())));
+        env
+    };
+    let run = |dir: &Path, state: &Path, args: &[&str], env: &[(&'static str, String)]| {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        oxid(dir, state, args, &env)
+    };
+    let key = with(&[("ARM_ACCESS_KEY", KEY)]);
 
     // Access key, default workspace; the hint names the other workspace.
     let (dir, state) = project(root.path(), "app", &backend(&host, "", tf));
-    let t = ok(oxid(&dir, &state, &["init"], &key));
-    assert!(t.contains("/tfstate/app.tfstate"), "{t}");
+    let t = ok(run(&dir, &state, &["init"], &key));
+    assert!(t.contains("/devstoreaccount1/tfstate/app.tfstate"), "{t}");
     assert!(t.contains("Imported 1"), "{t}");
     assert!(
         t.contains("Terraform workspace \"stage\" has state too"),
         "{t}"
     );
-    no_changes(&dir, &state, &key);
+    let plain: Vec<(&str, &str)> = key.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    no_changes(&dir, &state, &plain);
     let props = az.send("HEAD", "tfstate/app.tfstate", "", &[], "").unwrap();
     assert_eq!(props.headers()["x-ms-lease-state"], "leased");
     assert_eq!(props.headers()["x-ms-lease-status"], "locked");
 
     // The stage workspace: `<key>env:stage`.
-    let stage_env = [("ARM_ACCESS_KEY", KEY), ("TF_WORKSPACE", "stage")];
-    let t = ok(oxid(&dir, &state, &["init"], &stage_env));
+    let stage_env = with(&[("ARM_ACCESS_KEY", KEY), ("TF_WORKSPACE", "stage")]);
+    let t = ok(run(&dir, &state, &["init"], &stage_env));
     assert!(t.contains("app.tfstateenv:stage"), "{t}");
-    no_changes(&dir, &state, &stage_env);
+    let plain: Vec<(&str, &str)> = stage_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    no_changes(&dir, &state, &plain);
 
     // A SAS token (ARM_SAS_TOKEN), never printed.
-    let sas = account_sas();
+    let (sas, sig) = account_sas();
     let (dir2, state2) = project(root.path(), "sas", &backend(&host, "", tf));
-    let t = ok(oxid(&dir2, &state2, &["init"], &[("ARM_SAS_TOKEN", &sas)]));
+    let t = ok(run(
+        &dir2,
+        &state2,
+        &["init"],
+        &with(&[("ARM_SAS_TOKEN", sas.as_str())]),
+    ));
     assert!(t.contains("Imported 1"), "{t}");
-    assert!(!t.contains("sig="), "{t}");
-
-    // A wrong key: refused, nothing created.
-    let (dir3, state3) = project(root.path(), "wrong", &backend(&host, "", tf));
-    let bad = [("ARM_ACCESS_KEY", "d3Jvbmc=")];
-    let t = fails(oxid(&dir3, &state3, &["init"], &bad));
+    assert!(!t.contains("sig=") && !t.contains(&sig), "{t}");
+    // A SAS token with a wrong signature: refused, and not printed either.
+    let bad_sig = "AAAA".repeat(11);
+    let bad_sas = sas.replace(&percent(&sig), &percent(&bad_sig));
+    assert_ne!(bad_sas, sas);
+    let (dir2b, state2b) = project(root.path(), "badsas", &backend(&host, "", tf));
+    let o = run(
+        &dir2b,
+        &state2b,
+        &["init"],
+        &with(&[("ARM_SAS_TOKEN", bad_sas.as_str())]),
+    );
+    let t = fails(o);
     assert!(t.contains("403"), "{t}");
+    assert!(!t.contains("sig=") && !t.contains(&bad_sig), "{t}");
+    assert!(!state2b.join("oxid.db").exists());
+
+    // A wrong key: refused, not printed, nothing created.
+    let (dir3, state3) = project(root.path(), "wrong", &backend(&host, "", tf));
+    let o = run(
+        &dir3,
+        &state3,
+        &["init"],
+        &with(&[("ARM_ACCESS_KEY", "d3Jvbmc=")]),
+    );
+    let t = fails(o);
+    assert!(t.contains("403"), "{t}");
+    assert!(!t.contains("d3Jvbmc="), "{t}");
     assert!(!state3.join("oxid.db").exists());
+
+    // A missing container is an error, not "no state".
+    let missing = backend(&host, "", tf).replace("\"tfstate\"", "\"missing\"");
+    let (dir3b, state3b) = project(root.path(), "nocontainer", &missing);
+    let t = fails(run(&dir3b, &state3b, &["init"], &key));
+    assert!(t.contains("ContainerNotFound"), "{t}");
+    assert!(!state3b.join("oxid.db").exists());
 
     // `sync` reads the backend (Terraform workspace stage) into a mirror.
     let (dir4, state4) = project(root.path(), "sync", &backend(&host, "", tf));
-    let net = [
+    let net = with(&[
         ("ARM_ACCESS_KEY", KEY),
         ("TF_WORKSPACE", "stage"),
         ("OXID_WORKSPACE", "net"),
-    ];
-    ok(oxid(&dir4, &state4, &["sync"], &net));
-    assert_eq!(addresses(&dir4, &state4, &net), ["terraform_data.a"]);
+    ]);
+    ok(run(&dir4, &state4, &["sync"], &net));
+    let plain: Vec<(&str, &str)> = net.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert_eq!(addresses(&dir4, &state4, &plain), ["terraform_data.a"]);
 
     // The account key listed through Resource Manager with a client secret, as tofu does when
     // neither a key nor a SAS token is set.
     let extra = "    resource_group_name = \"rg\"\n    subscription_id = \"sub\"\n    tenant_id = \"tid\"\n    client_id = \"cid\"\n";
     let (dir5, state5) = project(root.path(), "listkeys", &backend(&host, extra, tf));
-    let t = ok(oxid(
+    let o = run(
         &dir5,
         &state5,
         &["init"],
-        &[("ARM_CLIENT_SECRET", "sec")],
-    ));
+        &with(&[("ARM_CLIENT_SECRET", "sec")]),
+    );
+    let t = ok(o);
     assert!(t.contains("Imported 1"), "{t}");
 
     // terraform_remote_state with backend = "azurerm".
@@ -348,52 +383,60 @@ fn azurerm_azurite_key_sas_workspaces_sync_and_remote_state() {
         "data \"terraform_remote_state\" \"net\" {{\n  backend = \"azurerm\"\n  workspace = \"stage\"\n  config = {{\n    storage_account_name = \"{ACCOUNT}\"\n    container_name = \"tfstate\"\n    key = \"app.tfstate\"\n    metadata_host = \"{host}\"\n  }}\n}}\noutput \"from\" {{\n  value = data.terraform_remote_state.net.outputs.ws\n}}\n"
     );
     let (dir6, state6) = project(root.path(), "remote", &remote);
-    ok(oxid(&dir6, &state6, &["init"], &key));
-    let t = ok(oxid(&dir6, &state6, &["plan"], &key));
+    ok(run(&dir6, &state6, &["init"], &key));
+    let t = ok(run(&dir6, &state6, &["plan"], &key));
     assert!(t.contains("from = \"stage\""), "{t}");
 }
 
-// ─── Azure AD token requests (stub) ─────────────────────────────────────────
+/// `s` as a query value encodes it.
+fn percent(s: &str) -> String {
+    let mut u = reqwest::Url::parse("http://x/").unwrap();
+    u.query_pairs_mut().append_pair("v", s);
+    u.query().unwrap()[2..].to_string()
+}
+
+// ─── Azure AD token requests and the Blob service protocol (stub) ───────────
 
 #[test]
 fn azurerm_azure_ad_credentials() {
-    if !localhost_names() {
-        return;
-    }
     let root = tempfile::tempdir().unwrap();
     let tfstate = tfstate(root.path(), &["a"], "default");
+    let blob_gets = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::clone(&blob_gets);
     let stub = Stub::start(move |r| {
-        let port = r
-            .header("host")
-            .unwrap_or("")
-            .rsplit(':')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        let storage_token = (r
-            .body
-            .contains("scope=https%3A%2F%2Fstorage.azure.com%2F.default"))
-        .then_some(r#"{"access_token":"stortok"}"#.to_string());
+        let port = port_of(r);
+        let body = &r.body;
+        let storage = body.contains("scope=https%3A%2F%2Fstorage.azure.com%2F.default");
+        let token = |t: &str| storage.then(|| format!(r#"{{"access_token":"{t}"}}"#));
+        let bearer = r.header("authorization").unwrap_or("");
         let path = r.path.as_str();
         let reply = match r.method.as_str() {
             "GET" if path.starts_with("/metadata/endpoints") => Some(metadata(
                 &format!("http://127.0.0.1:{port}"),
                 &format!("localhost:{port}"),
             )),
+            // Login and Resource Manager in plain http elsewhere than this host: refused.
+            "GET" if path.starts_with("/bad/metadata/endpoints") => {
+                Some(metadata("http://login.example.test", "localhost:1"))
+            }
             // A secret, or an assertion from a federated credential.
             "POST" if path == "/tid/oauth2/v2.0/token"
-                && r.body.contains("grant_type=client_credentials")
-                && r.body.contains("client_id=cid")
-                && (r.body.contains("client_secret=sec")
-                    || r.body.contains("client_assertion=idtok")
-                    || r.body.contains("client_assertion=wltok"))
-                && (!r.body.contains("client_assertion=")
-                    || r.body.contains("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer")) =>
+                && body.contains("grant_type=client_credentials")
+                && body.contains("client_id=cid")
+                && (!body.contains("client_assertion=")
+                    || body.contains("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer")) =>
             {
-                storage_token
+                match () {
+                    _ if body.contains("client_secret=sec&") => token("stortok"),
+                    _ if body.contains("client_secret=loop&") => token("looptok"),
+                    _ if body.contains("client_secret=slow&") => token("slowtok"),
+                    _ if body.contains("client_assertion=idtok") => token("stortok"),
+                    _ if body.contains("client_assertion=wltok") => token("stortok"),
+                    _ => None,
+                }
             }
             "GET" if path == "/oidc?audience=api%3A%2F%2FAzureADTokenExchange"
-                && r.header("authorization") == Some("Bearer reqtok") =>
+                && bearer == "Bearer reqtok" =>
             {
                 Some(r#"{"value":"idtok"}"#.into())
             }
@@ -403,12 +446,32 @@ fn azurerm_azure_ad_credentials() {
             {
                 Some(r#"{"access_token":"stortok"}"#.into())
             }
-            "GET" if path == "/tfstate/app.tfstate"
-                && r.header("authorization") == Some("Bearer stortok")
-                && r.header("x-ms-version").is_some()
-                && r.header("host").is_some_and(|h| h.starts_with("devstoreaccount1.blob.localhost")) =>
+            "GET" if path == "/blob/devstoreaccount1/tfstate/app.tfstate"
+                && ["Bearer stortok", "Bearer looptok", "Bearer slowtok"].contains(&bearer)
+                && r.header("x-ms-version").is_some() =>
             {
-                Some(tfstate.clone())
+                if bearer == "Bearer slowtok" {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                }
+                // The first read is throttled once: retried.
+                match gets.fetch_add(1, Ordering::SeqCst) {
+                    0 => return (503, "application/xml", "<Error/>".into()),
+                    _ => Some(tfstate.clone()),
+                }
+            }
+            // Two pages of workspaces, the second name encoded; `looptok` repeats its marker.
+            "GET" if path.starts_with("/blob/devstoreaccount1/tfstate?restype=container&comp=list&prefix=app.tfstateenv%3A") => {
+                let list = |names: &str, next: &str| {
+                    format!("<?xml version=\"1.0\"?><EnumerationResults><Blobs>{names}</Blobs><NextMarker>{next}</NextMarker></EnumerationResults>")
+                };
+                match (bearer, path.contains("&marker=m1")) {
+                    ("Bearer looptok", _) => Some(list("", "m1")),
+                    (_, false) => Some(list("<Blob><Name>app.tfstateenv:one</Name></Blob>", "m1")),
+                    (_, true) => Some(list(
+                        "<Blob><Name Encoded=\"true\">app.tfstateenv%3Atw%C3%B6</Name></Blob>",
+                        "",
+                    )),
+                }
             }
             _ => None,
         };
@@ -422,45 +485,80 @@ fn azurerm_azure_ad_credentials() {
         }
     });
     let host = format!("127.0.0.1:{}", stub.port);
-    let common = "    use_azuread_auth = true\n    tenant_id = \"tid\"\n    client_id = \"cid\"\n";
+    let blob = format!("{}/blob", stub.url());
+    let common = "    tenant_id = \"tid\"\n    client_id = \"cid\"\n";
+    let azuread = "    use_azuread_auth = true\n";
     let run = |name: &str, extra: &str, env: &[(&str, &str)]| {
         let tf = backend(&host, &format!("{common}{extra}"), &config(&["a"]));
         let (dir, state) = project(root.path(), name, &tf);
-        let o = oxid(&dir, &state, &["init"], env);
-        (o, state)
+        let mut env = env.to_vec();
+        env.push(("OXID_TEST_AZURE_BLOB_URL", blob.as_str()));
+        let o = oxid(&dir, &state, &["init"], &env);
+        (text(&o), o.status.success(), state)
     };
-    let imported = |(o, _): (std::process::Output, std::path::PathBuf)| {
-        let t = ok(o);
-        assert!(t.contains("Imported 1"), "{t}");
+    let imported = |(t, ok, _): (String, bool, std::path::PathBuf)| {
+        assert!(ok && t.contains("Imported 1"), "{t}");
+        t
     };
-    // Client secret (ARM_CLIENT_SECRET).
-    imported(run("secret", "", &[("ARM_CLIENT_SECRET", "sec")]));
+    let refused = |(t, ok, state): (String, bool, std::path::PathBuf)| {
+        assert!(!ok, "succeeded:\n{t}");
+        assert!(!state.join("oxid.db").exists());
+        t
+    };
+    // Client secret (ARM_CLIENT_SECRET), Azure AD for the blob from ARM_USE_AZUREAD=1 (a Go
+    // boolean). The first read was throttled (503) and retried; both listing pages were read.
+    let t = imported(run(
+        "secret",
+        "",
+        &[("ARM_CLIENT_SECRET", "sec"), ("ARM_USE_AZUREAD", "1")],
+    ));
+    assert!(blob_gets.load(Ordering::SeqCst) >= 2);
+    assert!(
+        t.contains("Terraform workspace \"one\" has state too"),
+        "{t}"
+    );
+    assert!(
+        t.contains("Terraform workspace \"twö\" has state too"),
+        "{t}"
+    );
+    // A listing that repeats its page marker ends (the hint is left out), it does not loop.
+    let t = imported(run("loop", azuread, &[("ARM_CLIENT_SECRET", "loop")]));
+    assert!(!t.contains("has state too"), "{t}");
+    // timeout_seconds (ARM_TIMEOUT_SECONDS) bounds a blob read; a non-number is refused.
+    let slow = [("ARM_CLIENT_SECRET", "slow"), ("ARM_TIMEOUT_SECONDS", "1")];
+    refused(run("slow", azuread, &slow));
+    let t = refused(run("badtimeout", azuread, &[("ARM_TIMEOUT_SECONDS", "x")]));
+    assert!(t.contains("timeout_seconds"), "{t}");
+    // A boolean variable that is not a Go boolean is refused, not read as false.
+    let t = refused(run("badbool", azuread, &[("ARM_USE_MSI", "yes")]));
+    assert!(t.contains("`use_msi` must be true or false"), "{t}");
     // OIDC through a GitHub-style request URL.
     let oidc = format!("{}/oidc", stub.url());
     imported(run(
         "oidc",
-        "    use_oidc = true\n",
+        &format!("{azuread}    use_oidc = true\n"),
         &[
-            ("ACTIONS_ID_TOKEN_REQUEST_URL", &oidc),
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", oidc.as_str()),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "reqtok"),
         ],
     ));
-    // AKS workload identity: the federated token file.
+    // AKS workload identity: the federated token file, sent to the cloud's login endpoint
+    // (AZURE_AUTHORITY_HOST does not override it).
     let file = root.path().join("federated");
     std::fs::write(&file, "wltok\n").unwrap();
     imported(run(
         "workload",
-        "    use_aks_workload_identity = true\n",
+        &format!("{azuread}    use_aks_workload_identity = true\n"),
         &[
             ("AZURE_FEDERATED_TOKEN_FILE", file.to_str().unwrap()),
-            ("AZURE_AUTHORITY_HOST", &stub.url()),
+            ("AZURE_AUTHORITY_HOST", "http://elsewhere.invalid"),
         ],
     ));
     // A managed identity from the instance metadata service.
     imported(run(
         "msi",
-        "    use_msi = true\n",
-        &[("AZURE_POD_IDENTITY_AUTHORITY_HOST", &stub.url())],
+        &format!("{azuread}    use_msi = true\n"),
+        &[("AZURE_POD_IDENTITY_AUTHORITY_HOST", stub.url().as_str())],
     ));
     // The Azure CLI: a stand-in `az` on PATH records how it was asked.
     let bin = root.path().join("bin");
@@ -481,18 +579,45 @@ fn azurerm_azure_ad_credentials() {
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    imported(run("cli", "", &[("PATH", &path)]));
+    imported(run("cli", azuread, &[("PATH", path.as_str())]));
     let args = std::fs::read_to_string(&args_log).unwrap();
     assert!(
         args.contains("account get-access-token --output json --resource https://storage.azure.com/ --tenant tid"),
         "{args}"
     );
     // No credential at all: refused, nothing created.
-    let (o, state) = run("none", "    use_cli = false\n", &[]);
-    let t = fails(o);
+    let t = refused(run("none", &format!("{azuread}    use_cli = false\n"), &[]));
     assert!(t.contains("no Azure credentials found"), "{t}");
-    assert!(!state.join("oxid.db").exists());
     // A client certificate is refused by name.
-    let (o, _) = run("cert", "    client_certificate_path = \"/x.pfx\"\n", &[]);
-    assert!(fails(o).contains("client certificate"));
+    let cert = format!("{azuread}    client_certificate_path = \"/x.pfx\"\n");
+    assert!(refused(run("cert", &cert, &[])).contains("client certificate"));
+    // A metadata host naming plain-http endpoints off this machine: refused.
+    let tf = backend(&format!("{host}/bad"), azuread, &config(&["a"]));
+    let (dir, state) = project(root.path(), "plainmeta", &tf);
+    let t = fails(oxid(
+        &dir,
+        &state,
+        &["init"],
+        &[("ARM_CLIENT_SECRET", "sec")],
+    ));
+    assert!(t.contains("is not https"), "{t}");
+    // Without the test override, blobs are at `<account>.blob.<suffix>` (whether or not
+    // `*.localhost` resolves here, the URL is named).
+    let tf = backend(&host, &format!("{common}{azuread}"), &config(&["a"]));
+    let (dir, state) = project(root.path(), "hoststyle", &tf);
+    let o = oxid(&dir, &state, &["init"], &[("ARM_CLIENT_SECRET", "sec")]);
+    let t = text(&o);
+    let url = format!(
+        "http://devstoreaccount1.blob.localhost:{}/tfstate/app.tfstate",
+        stub.port
+    );
+    assert!(t.contains(&url), "{t}");
+    // terraform_remote_state refuses a setting OpenTofu's azurerm backend does not have.
+    let remote = format!(
+        "data \"terraform_remote_state\" \"r\" {{\n  backend = \"azurerm\"\n  config = {{\n    storage_account_name = \"{ACCOUNT}\"\n    container_name = \"tfstate\"\n    key = \"app.tfstate\"\n    nope = \"x\"\n  }}\n}}\n"
+    );
+    let (dir, state) = project(root.path(), "remotebad", &remote);
+    ok(oxid(&dir, &state, &["init"], &[]));
+    let t = fails(oxid(&dir, &state, &["plan"], &[]));
+    assert!(t.contains("unsupported attribute \"nope\""), "{t}");
 }

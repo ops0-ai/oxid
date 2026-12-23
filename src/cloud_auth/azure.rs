@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use serde_json::Value;
 
-use crate::state::backends::{flag, text, Settings};
+use crate::state::backends::{flag, switch, text, Settings};
 
 /// The storage scope Azure's blob clients ask for, in every cloud.
 pub const STORAGE_RESOURCE: &str = "https://storage.azure.com/";
@@ -67,9 +67,10 @@ pub async fn cloud(settings: &Settings) -> Result<Cloud> {
         false => "https",
     };
     let url = format!("{scheme}://{host}/metadata/endpoints?api-version=2023-11-01");
-    let doc: Value = crate::state::backends::client(false)?
+    let req = crate::state::backends::client(false)?
         .get(url)
-        .send()
+        .timeout(timeout(settings)?);
+    let doc: Value = send(req)
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.without_url())
@@ -88,13 +89,69 @@ pub async fn cloud(settings: &Settings) -> Result<Cloud> {
         storage_suffix: field("/suffixes/storage")
             .context("could not find storage endpoint in given metadata host")?,
     };
-    // Secrets and tokens go to these: never in plain text.
+    // Secrets and tokens go to these: never in plain text (a test's loopback stub aside).
     for url in [&cloud.login, &cloud.resource_manager] {
-        if !url.starts_with("https://") && !crate::state::backends::test_plain_http() {
+        let loopback = (reqwest::Url::parse(url).ok())
+            .and_then(|u| u.host_str().map(|h| h == "127.0.0.1" || h == "localhost"))
+            .unwrap_or(false);
+        if !url.starts_with("https://") && !(loopback && crate::state::backends::test_plain_http())
+        {
             bail!("backend \"azurerm\": the metadata host's endpoint {url} is not https");
         }
     }
     Ok(cloud)
+}
+
+/// `timeout_seconds` (or ARM_TIMEOUT_SECONDS): how long a blob or metadata request may take,
+/// 300 seconds by default as OpenTofu.
+pub fn timeout(settings: &Settings) -> Result<std::time::Duration> {
+    let secs = match settings.get("timeout_seconds") {
+        None | Some(Value::Null) => Some(300),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(_) => None,
+    };
+    secs.map(std::time::Duration::from_secs)
+        .context("backend \"azurerm\": timeout_seconds expected to be a non-negative integer")
+}
+
+/// The boolean settings, checked once: a value that is not a boolean is refused, not read as
+/// false.
+pub fn check_switches(settings: &Settings) -> Result<()> {
+    for name in [
+        "use_azuread_auth",
+        "use_msi",
+        "use_oidc",
+        "use_aks_workload_identity",
+        "use_cli",
+        "snapshot",
+    ] {
+        switch(settings, name).map_err(|e| anyhow::anyhow!("backend \"azurerm\": {e}"))?;
+    }
+    Ok(())
+}
+
+/// `req` sent, retried up to three times on 429, 5xx and 410 (the instance metadata service
+/// while it starts), after `Retry-After` (at most 30s) or 1, 2 and 4 seconds.
+pub async fn send(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let mut wait = 1;
+    for _ in 0..3 {
+        let Some(attempt) = req.try_clone() else {
+            break;
+        };
+        let resp = attempt.send().await?;
+        let status = resp.status().as_u16();
+        if !(status == 429 || status == 410 || status >= 500) {
+            return Ok(resp);
+        }
+        let after = (resp.headers().get("retry-after"))
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .unwrap_or(wait)
+            .min(30);
+        tokio::time::sleep(std::time::Duration::from_secs(after)).await;
+        wait *= 2;
+    }
+    req.send().await
 }
 
 /// A setting given directly or as a file's content (`<name>_file_path`); both must agree.
@@ -179,10 +236,9 @@ pub async fn token(settings: &Settings, cloud: &Cloud, resource: &str) -> Result
         };
         let assertion = std::fs::read_to_string(&file)
             .with_context(|| format!("reading the federated token file {file}"))?;
-        let url = match env("AZURE_AUTHORITY_HOST") {
-            Some(host) => format!("{}/{tenant}/oauth2/v2.0/token", host.trim_end_matches('/')),
-            None => token_url(&tenant),
-        };
+        // The cloud's login endpoint, never AZURE_AUTHORITY_HOST: OpenTofu always passes the
+        // cloud, which takes precedence in Azure's libraries.
+        let url = token_url(&tenant);
         return client_assertion(&client, &url, &id, assertion.trim(), &scope).await;
     }
     if cli_enabled(settings) {
@@ -197,7 +253,7 @@ pub async fn token(settings: &Settings, cloud: &Cloud, resource: &str) -> Result
 
 /// `use_cli`: true unless set false, as OpenTofu.
 fn cli_enabled(settings: &Settings) -> bool {
-    settings.get("use_cli").is_none_or(|v| v.is_null()) || flag(settings, "use_cli")
+    switch(settings, "use_cli").ok().flatten().unwrap_or(true)
 }
 
 /// The ID token GitHub Actions (or a compatible service) issues for Azure AD.
@@ -215,11 +271,9 @@ async fn oidc_request_token(client: &reqwest::Client, settings: &Settings) -> Re
     let mut url = reqwest::Url::parse(url).context("`oidc_request_url` is not a URL")?;
     url.query_pairs_mut()
         .append_pair("audience", "api://AzureADTokenExchange");
-    let resp = client
-        .get(url)
-        .bearer_auth(bearer)
-        .header("Accept", "application/json; api-version=2.0")
-        .send()
+    let req =
+        (client.get(url).bearer_auth(bearer)).header("Accept", "application/json; api-version=2.0");
+    let resp = send(req)
         .await
         .map_err(|e| e.without_url())
         .context("requesting the OIDC token")?;
@@ -390,11 +444,10 @@ pub async fn list_keys(settings: &Settings, cloud: &Cloud, account: &str) -> Res
          {account}/listKeys?api-version=2023-05-01",
         cloud.resource_manager.trim_end_matches('/')
     );
-    let resp = crate::state::backends::client(false)?
-        .post(url)
+    let req = (crate::state::backends::client(false)?.post(url))
         .bearer_auth(token)
-        .header("Content-Length", "0")
-        .send()
+        .header("Content-Length", "0");
+    let resp = send(req)
         .await
         .map_err(|e| e.without_url())
         .context("listing the storage account's access keys")?;
@@ -412,8 +465,7 @@ pub async fn list_keys(settings: &Settings, cloud: &Cloud, account: &str) -> Res
 
 /// The `access_token` of an OAuth token response (Azure AD, IMDS).
 async fn token_response(req: reqwest::RequestBuilder, what: &str) -> Result<String> {
-    let resp = req
-        .send()
+    let resp = send(req)
         .await
         .map_err(|e| e.without_url())
         .with_context(|| format!("Azure token request ({what}) failed"))?;

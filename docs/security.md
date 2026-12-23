@@ -57,6 +57,9 @@ show an auditor. Each section links to the details.
   secret in `output`'s diff (`- p = "old" ... -> (known after apply)`), as OpenTofu 1.11.5 does.
   Rotating a secret through such a copy prints the old one in the plan: keep plans of such
   changes out of shared CI logs.
+- Modules are trusted code, as in OpenTofu: a module's `terraform_remote_state` can name its own
+  endpoints (an `azurerm` `metadata_host`, an `s3` endpoint), and the credentials in the
+  environment (`ARM_*`, AWS's) are sent there. Review modules before you use them.
 - Releases are signed, with provenance and an SBOM: see [Verifying a release](verifying-a-release.md).
 
 ## Evidence for an auditor

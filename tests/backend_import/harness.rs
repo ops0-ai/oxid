@@ -47,30 +47,20 @@ pub fn oxid_stdin(
         "TF_CLI_CONFIG_FILE",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "AWS_PROFILE",
-        "ARM_ACCESS_KEY",
-        "ARM_SAS_TOKEN",
-        "ARM_ENVIRONMENT",
-        "ARM_METADATA_HOST",
-        "ARM_SUBSCRIPTION_ID",
-        "ARM_TENANT_ID",
-        "ARM_CLIENT_ID",
-        "ARM_CLIENT_SECRET",
-        "ARM_USE_MSI",
-        "ARM_USE_OIDC",
-        "ARM_USE_AZUREAD",
-        "ARM_USE_CLI",
-        "ARM_OIDC_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_URL",
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "AZURE_TENANT_ID",
-        "AZURE_CLIENT_ID",
-        "AZURE_FEDERATED_TOKEN_FILE",
-        "AZURE_AUTHORITY_HOST",
         "IDENTITY_ENDPOINT",
         "IDENTITY_HEADER",
         "MSI_ENDPOINT",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     ] {
         cmd.env_remove(var);
+    }
+    // Every Azure setting the azurerm reader (or Azure's libraries) reads.
+    for (var, _) in std::env::vars_os() {
+        let name = var.to_string_lossy();
+        if name.starts_with("ARM_") || name.starts_with("AZURE_") {
+            cmd.env_remove(&var);
+        }
     }
     for (k, v) in env {
         cmd.env(k, v);

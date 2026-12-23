@@ -131,6 +131,8 @@ pub fn effective(backend_type: &str, mut settings: Settings) -> Settings {
             ("use_aks_workload_identity", "ARM_USE_AKS_WORKLOAD_IDENTITY"),
             ("use_azuread_auth", "ARM_USE_AZUREAD"),
             ("use_cli", "ARM_USE_CLI"),
+            ("snapshot", "ARM_SNAPSHOT"),
+            ("timeout_seconds", "ARM_TIMEOUT_SECONDS"),
         ],
         _ => &[],
     };
@@ -185,12 +187,23 @@ pub(crate) fn text<'a>(settings: &'a Settings, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// A boolean setting (`true` or `"true"`).
+/// A boolean setting (`true`, or a string as Go's `strconv.ParseBool` reads it, as OpenTofu
+/// reads one from an environment variable); false when unset or not a boolean.
 pub(crate) fn flag(settings: &Settings, name: &str) -> bool {
+    switch(settings, name).ok().flatten().unwrap_or(false)
+}
+
+/// A boolean setting: `None` when unset, an error when it is not a boolean.
+pub(crate) fn switch(settings: &Settings, name: &str) -> Result<Option<bool>> {
     match settings.get(name) {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::String(s)) => s == "true",
-        _ => false,
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+        Some(serde_json::Value::String(s)) => match s.as_str() {
+            "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(Some(true)),
+            "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(Some(false)),
+            _ => bail!("`{name}` must be true or false, not {s:?}"),
+        },
+        Some(other) => bail!("`{name}` must be true or false, not {other}"),
     }
 }
 
