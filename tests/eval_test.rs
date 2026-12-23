@@ -1396,7 +1396,8 @@ fn path_module_and_root_are_the_config_directory() {
     .unwrap();
     let ws = oxid::config::loader::load_workspace(&cfg).unwrap();
     let c = ctx(&ws, &[]);
-    let want = cfg.to_string_lossy().to_string();
+    // `/`-separated on Windows too, as OpenTofu's.
+    let want = cfg.to_string_lossy().replace('\\', "/");
     assert_eq!(
         eval_expression(&ws.outputs[0].value, &c).unwrap(),
         json!(want)

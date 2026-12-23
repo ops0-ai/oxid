@@ -59,6 +59,16 @@ fn text(o: &Output) -> String {
     )
 }
 
+/// An empty CLI configuration file: `/dev/null`, or on Windows (which has none) an empty file.
+fn empty_cli_config() -> PathBuf {
+    if cfg!(unix) {
+        return PathBuf::from("/dev/null");
+    }
+    let path = std::env::temp_dir().join("oxid-probe-empty.tfrc");
+    std::fs::write(&path, "").unwrap();
+    path
+}
+
 /// `program args` in `dir`, under an empty environment but `PATH`: neither the caller's `TF_*`,
 /// `OXID_*` or `OTEL_*` variables nor a `~/.tofurc` (mirrors, caches, credentials) reach it.
 fn run(program: &str, dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
@@ -69,7 +79,7 @@ fn run(program: &str, dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Outpu
         .envs(common::system_env())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
-        .env("TF_CLI_CONFIG_FILE", "/dev/null")
+        .env("TF_CLI_CONFIG_FILE", empty_cli_config())
         .env("NO_COLOR", "1")
         .env("TF_IN_AUTOMATION", "1")
         .env("CHECKPOINT_DISABLE", "1")

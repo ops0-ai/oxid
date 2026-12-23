@@ -668,7 +668,8 @@ fn test_shared_cache_between_working_directories() {
     .unwrap();
     b.cli_config(&format!(
         "plugin_cache_dir = \"{}\"\n{}",
-        cache.path().display(),
+        // `/` in an HCL string (a `\` starts an escape there), on Windows too.
+        cache.path().display().to_string().replace('\\', "/"),
         mirror_config(&m, "")
     ));
     let out = b.init_ok();
