@@ -465,6 +465,69 @@ fn pg_changed_provider_exports() {
     }
 }
 
+/// `provider` changed to a `for_each` instance together with an attribute updated in place
+/// (`time_offset.offset_days`): the updated rows record the new instance too, so the export
+/// is one OpenTofu reads with no changes.
+fn changed_provider_and_attribute(db: &Db) {
+    let config = |days: u32, provider: &str| {
+        format!(
+            r#"
+terraform {{
+  required_providers {{
+    time = {{ source = "hashicorp/time", version = "= 0.14.2" }}
+  }}
+}}
+provider "time" {{
+  alias    = "by"
+  for_each = toset(["a", "b"])
+}}
+resource "time_offset" "o" {{
+  for_each    = toset(["a", "b"])
+  {provider}
+  offset_days = {days}
+}}
+"#
+        )
+    };
+    let p = Project::new(db, &config(1, ""));
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    let v2 = config(2, "provider    = time.by[each.key]");
+    p.write("main.tf", &v2);
+    let applied = p.ok(&["apply", "-auto-approve"]);
+    assert!(applied.contains("2 changed"), "{applied}");
+    assert_eq!(
+        providers(&p),
+        vec![
+            "time_offset.o[\"a\"] hashicorp/time.by[\"a\"]".to_string(),
+            "time_offset.o[\"b\"] hashicorp/time.by[\"b\"]".to_string(),
+        ]
+    );
+    let plan = p.run(&["plan", "-detailed-exitcode"], &[]);
+    assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+    let exported = p.stdout(&["state", "export"]);
+    if let Some(tofu) = project::tofu() {
+        let t = Project::new(&Db::Sqlite, &v2);
+        t.write("terraform.tfstate", &exported);
+        let init = project::run_tofu(&tofu, t.path(), &["init", "-input=false"]);
+        assert!(init.status.success(), "{}", text(&init));
+        let plan = project::run_tofu(&tofu, t.path(), &["plan", "-detailed-exitcode"]);
+        assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+    }
+}
+
+#[test]
+fn sqlite_changed_provider_and_attribute() {
+    changed_provider_and_attribute(&Db::Sqlite);
+}
+
+#[test]
+fn pg_changed_provider_and_attribute() {
+    if let Some(db) = Db::pg() {
+        changed_provider_and_attribute(&db);
+    }
+}
+
 /// A state OpenTofu wrote with provider instances imports into rows that plan no changes,
 /// and exports back as OpenTofu wrote it.
 #[test]
