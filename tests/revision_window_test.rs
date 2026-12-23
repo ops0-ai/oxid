@@ -1,8 +1,8 @@
 //! The stale-write guard's history windows (`src/revision.rs`) at a lowered limit
-//! (`OXID_TEST_HISTORY_LIMIT`, debug builds only): a window that reaches back past the
-//! writer's run is decided with what it holds; one that stops short of it is unknown
-//! (`history_too_long`), with the writer's commit here or not. Its own test binary, since the
-//! limit is read from the process environment.
+//! (`OXID_TEST_HISTORY_LIMIT`, debug builds only). Without the writer's commit a full window
+//! never matches (`history_too_long`), whatever it holds: an older commit with the writer's
+//! files may lie beyond it. With the writer's commit here, 0.11.0's rule decides. Its own test
+//! binary, since the limit is read from the process environment.
 
 use std::path::Path;
 use std::process::Command;
@@ -93,17 +93,19 @@ async fn test_a_window_with_the_whole_history() {
     );
 }
 
-/// The window is full but reaches back past the run (older commits in it): decided with what
-/// it holds, contained.
+/// The window is full but reaches back past the run (older commits in it): with the writer
+/// here, decided (0.11.0); without it, unknown (re-review 5, a4: an older twin of the writer's
+/// files may lie beyond the window).
 #[tokio::test]
 async fn test_a_full_window_reaching_past_the_run() {
     assert_eq!(
         squash_with(15, 10).await,
-        (Verdict::Contained, Verdict::Contained)
+        (Verdict::Contained, Verdict::Unknown("history_too_long"))
     );
 }
 
-/// The window stops short of the run (more newer commits than it holds): unknown either way.
+/// The window stops short of the run (more newer commits than it holds): no match, and the
+/// cut tree walk makes it unknown either way (as 0.11.0 does).
 #[tokio::test]
 async fn test_a_window_stopping_short_of_the_run() {
     assert_eq!(

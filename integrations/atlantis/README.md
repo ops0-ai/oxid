@@ -75,8 +75,12 @@ the `oxid` workflow on plain configurations.
 ## Branches and git history
 
 From 0.11, oxid records the git commit that wrote each resource and refuses a plan that would
-undo a commit this checkout does not contain (`stale_config`). Atlantis's merge checkout is
-recognized on the main line, also when the forge then merges the branch with a merge commit.
+undo a commit this checkout does not contain (`stale_config`). A squash merge of a pull
+request is recognized on the main line. Atlantis's merge checkout (`--checkout-strategy=merge`,
+a local merge commit never pushed) followed by the forge's merge commit is not yet: the next
+change to a resource that pull request wrote is refused once. Comment
+`atlantis plan -- -allow-stale-for=<address>`, then `atlantis apply`; later changes need no
+flag. Recognising it is future work.
 Atlantis's default `--checkout-strategy=branch` clones at depth 1 (it ignores
 `--checkout-depth`), and a shallow clone can only prove its parent commit, so the workflow's
 first plan step fetches the full history (`git fetch --unshallow`) when the clone is shallow.

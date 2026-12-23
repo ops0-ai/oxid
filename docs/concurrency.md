@@ -51,27 +51,28 @@ At plan, and again at apply under the resource locks, oxid refuses (`stale_confi
 
 "Contains" means the writer's commit is this commit, its parent, or an ancestor of it. A commit
 in this history made after the writer's run with exactly the writer's tree counts too, or (with
-the full history) one with exactly the writer's configuration files. So a squash merge, a rebase
-or an Atlantis merge checkout of the writer's branch is recognized when the main line had not
-moved in between, or had moved only outside the configuration's files. Each run records its
-commit's parents (`config_parents` in the run's `provenance_json`). When the writer's commit is
-not in this clone (Atlantis's local merge commit, never pushed), a commit made before the run
-with the writer's tree or files counts only if it is a parent the local merge took that is not
-an ancestor of its other parent (the pull request's head), or an ancestor of that head with the
-same configuration files on every commit between (a pull request whose last commits touched no
-configuration). Any other one is an old state that came back, and the change is refused. Runs
-recorded by 0.11.0 have no parents, so no such older commit counts for them. The writer's exact
-tree must also appear only once after the run: an empty commit right after the forge's merge
-makes the change refused once. With the writer's commit here, only matches made after its run
-count, and none may be older.
+the full history) one with exactly the writer's configuration files. So a squash merge or a
+rebase of the writer's branch is recognized when the main line had not moved in between, or had
+moved only outside the configuration's files. A writer that put the configuration back to an
+older state (a branch that only deletes a block, or sets an attribute back) is never matched
+this way: an older commit with the same files proves nothing. So, without the writer's commit,
+a tree this history had more than once, or files an older commit already had, never count.
 
-In a shallow or partial clone without the writer's commit, a matching tree counts for nothing
-(the older commits it may repeat are not there). Each search reads at most 2000 commits: when
-those stop short of the writer's run (more than 2000 commits since, counting every commit when
-the configuration is the repository's root), the answer is `history_too_long` (an update is
-warned, a delete refused); when they reach back past the run, they decide. A writer that put
-the configuration back to an older state (a branch that only deletes a block, or sets an
-attribute back) is never matched this way.
+oxid refuses rather than guesses where history cannot show the order:
+
+- With the writer's commit here, a commit with its tree counts only when it was made after the
+  writer's run, and none made before it may have that tree.
+- Without the writer's commit, a shallow or partial clone proves nothing by a matching tree
+  (the older commits it may repeat are not there), and a search that reads its whole window
+  (2000 commits for the tree, 100 that touch the configuration for the files; with the
+  configuration at the repository's root, every commit touches it) answers
+  `history_too_long`: an update is warned, a delete refused.
+- Atlantis's merge checkout (a local merge commit, never pushed) followed by the forge's merge
+  commit of the branch, and any squash or merge made in the second the writer's run started,
+  are refused once: the branch head, made before the run with the writer's tree or files,
+  cannot be told from an old state that came back. A human passes `-allow-stale-for=<address>`
+  once (in Atlantis, `atlantis plan -- -allow-stale-for=<address>`, then `atlantis apply`).
+  Recognising these is future work.
 
 When the main line moved in the configuration's own files before a squash merge or rebase, the
 resources that branch wrote are refused once: pass `-allow-stale-for=<address>` for each (the
@@ -259,9 +260,10 @@ oxid runs them one at a time itself.
 
 Use the `oxid` workflow in [integrations/atlantis](../integrations/atlantis) with PostgreSQL.
 Atlantis's merge checkout (`--checkout-strategy=merge`) makes a local merge commit that is
-never pushed; oxid recognizes it later on the main line by its tree (or, when the main line
-moved only outside the configuration, by its configuration files), also when the forge merges
-the branch with a merge commit. Atlantis's default branch checkout clones at depth 1, and oxid
+never pushed. When the forge then merges the branch with a merge commit, the next change to a
+resource that pull request wrote is refused once (see above): comment
+`atlantis plan -- -allow-stale-for=<address>`, then `atlantis apply`. A squash merge after it is
+recognized as for any squash. Atlantis's default branch checkout clones at depth 1, and oxid
 warns or refuses as in any shallow clone, so the workflow deepens the clone before `oxid plan`:
 
 ```yaml
@@ -287,12 +289,11 @@ should rebase its branch, or stop and ask. It cannot pass `-allow-stale` or chan
 - Reused CI runners that check out different branches into the same path on the same host: oxid
   takes them for one checkout when it trusts a writer's own uncommitted work.
 - Committer times come from the committers' clocks.
-- A squash, rebase or merge made in the forge (or another clone, so the writer's own commit is
-  not in this one) and committed in the same second the writer's run started is refused once,
-  whether or not the main line moved: commit times have one-second resolution, so it cannot be
-  shown to come after the run. With the writer's commit here (its branch fetched), such a
-  commit counts when it is not one of the writer's ancestors. A bot that merges right after
-  apply can wait a second first.
+- A squash, rebase or merge committed in the same second the writer's run started is refused
+  once, whether or not the writer's commit is here: commit times have one-second resolution, so
+  it cannot be shown to come after the run. A bot that merges right after apply can wait a
+  second first.
+- Atlantis's merge checkout followed by a forge merge commit is refused once (see above).
 
 ## Upgrading
 
