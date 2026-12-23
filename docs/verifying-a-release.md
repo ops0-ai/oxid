@@ -8,7 +8,7 @@ that workflow, at that release's tag, and GitHub's OIDC issuer.
 In the commands below, set the release first:
 
 ```bash
-VERSION=v0.10.0
+VERSION=v0.11.0
 IDENTITY="https://github.com/ops0-ai/oxid/.github/workflows/release.yml@refs/tags/$VERSION"
 ISSUER="https://token.actions.githubusercontent.com"
 ```
@@ -36,7 +36,7 @@ cosign verify-blob --bundle "$f.sigstore.json" \
 gh attestation verify "$f" --repo ops0-ai/oxid
 ```
 
-`gh attestation verify` checks the build provenance; the SBOM is attested to the same tarball
+`gh attestation verify` checks the build provenance (in a script, exit code 0 means verified); the SBOM is attested to the same tarball
 (add `--predicate-type https://cyclonedx.org/bom` to check that attestation).
 
 Releases before 0.10.0 have only the `.sha256` files.

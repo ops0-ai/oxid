@@ -115,7 +115,7 @@ tag below.
 | `hostname` | the machine's host name | `os` | admin-set (the pod name in Kubernetes) |
 | `agent` | `OXID_AGENT_ID`, `AI_AGENT`, then `CLAUDECODE=1` (`claude-code`), `GEMINI_CLI=1` (`gemini-cli`), `CURSOR_AGENT` (`cursor`), `CODEX_SANDBOX` (`codex`) | `env:<name>` | self-asserted |
 | `agent_session` | `OXID_AGENT_SESSION`, `CLAUDE_CODE_SESSION_ID` | `env:<name>` | self-asserted |
-| `ci_system`, `ci_run_url`, `vcs_commit` | the CI system's own variables (GitHub Actions, GitLab CI, Jenkins, CircleCI, Buildkite, Azure Pipelines, Bitbucket, CodeBuild, Atlantis, Spacelift, env0); `CI` alone sets only `provenance_json.ci_generic` | `env:<name>` | set by the platform, but forgeable |
+| `ci_system`, `ci_run_url`, `vcs_commit` | the CI system's own variables (`vcs_commit` is the commit the CI reports, such as `GITHUB_SHA`; the commit actually checked out is `config_commit`) (GitHub Actions, GitLab CI, Jenkins, CircleCI, Buildkite, Azure Pipelines, Bitbucket, CodeBuild, Atlantis, Spacelift, env0); `CI` alone sets only `provenance_json.ci_generic` | `env:<name>` | set by the platform, but forgeable |
 | `actor` | `OXID_ACTOR`, the CI's actor (GitHub: the triggering actor), `SUDO_USER`, then `os_user` | `actor_source` | self-asserted, except `os` |
 | `initiator_kind` | `agent` if an agent is set, else `ci` if a CI system is, else `human` on a terminal, else `unknown` | derived | as its inputs |
 | `reason` | `--reason`, then `OXID_REASON` | `flag:--reason` or `env:OXID_REASON` | self-asserted |

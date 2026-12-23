@@ -33,7 +33,8 @@ directory).
 A composite action that installs a pinned oxid release, checks its SHA-256 against the
 release's `.sha256` file (and, if you give one, your own pinned hash), sets
 `OXID_AGENT_ID` and `OXID_REASON`, and runs `oxid plan -out` with the plan in the job
-summary. Examples:
+summary. Add `.oxid/`, `tfplan` and `*.tfplan` to the repository's `.gitignore`, or every `oxid init`
+warns that git does not ignore them. Examples:
 
 - `examples/oxid-plan.yml`: plan on pull requests, `contents: read` only.
 - `examples/oxid-apply.yml`: plan on push to main, then apply after a reviewer approves

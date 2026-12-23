@@ -30,7 +30,7 @@ Every resource row, and every run, records the configuration revision that wrote
 | `config_hash` | a hash of the configuration files |
 | `config_run_id` | the run that wrote it (on `resources` only) |
 
-Read them with `oxid query`, on SQLite and PostgreSQL:
+Read them with `oxid query`, on SQLite and PostgreSQL (there after `oxid state setup-query-role`):
 
 ```bash
 oxid query "SELECT address, config_commit, config_dirty, config_run_id FROM resources"
@@ -226,7 +226,7 @@ until the history is there.
 ### GitHub Actions
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0              # the full history: oxid checks that it contains each writer's commit
     persist-credentials: false
