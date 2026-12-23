@@ -1,8 +1,9 @@
 //! Versioned, additive schema migrations.
 //!
-//! Applied versions are recorded in `schema_migrations (version, applied_at)`.
-//! Migrations only ever add (tables, columns, indexes, backfills) — never drop data.
-//! A database whose version is newer than this binary knows is refused.
+//! Applied versions are recorded in `schema_migrations (version, applied_at)`, and are a set:
+//! a version is pending when it is not there, whatever the highest one is (design 0008,
+//! 22.11). Migrations only ever add (tables, columns, indexes, backfills) — never drop data.
+//! A database holding a version this binary does not know is refused.
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -144,6 +145,15 @@ ALTER TABLE workspaces ADD COLUMN pin_tree TEXT;
 ALTER TABLE workspaces ADD COLUMN pin_advance BOOLEAN NOT NULL DEFAULT FALSE
 ";
 
+/// SQLite migration 13 (design 0008, 22.10): the columns PostgreSQL fills with the database
+/// login and a moved row's old address, so `oxid query` reads the same columns on both
+/// backends. Always NULL on SQLite.
+const SQLITE_V13: &str = "
+ALTER TABLE resource_history ADD COLUMN db_user TEXT;
+ALTER TABLE resource_history ADD COLUMN moved_from TEXT;
+ALTER TABLE resource_locks ADD COLUMN db_role TEXT
+";
+
 /// Migration 12 (design 0008, 8.3 and 8.7): each workspace's data keys, wrapped by the key
 /// provider's key. Applied only by `oxid state encryption enable`, never on open, so it is not
 /// in [`SQLITE_MIGRATIONS`]; track X runs it.
@@ -175,10 +185,16 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (9, &[V9_SQL]),
     (10, &[SQLITE_V10]),
     (11, &[SQLITE_V11]),
+    (13, &[SQLITE_V13]),
 ];
 
 /// Highest schema version this binary understands (same for both backends).
-pub const LATEST_VERSION: i64 = 11;
+pub const LATEST_VERSION: i64 = 13;
+
+/// Every schema version this binary knows, in order (the same on both backends).
+pub fn known_versions() -> Vec<i64> {
+    SQLITE_MIGRATIONS.iter().map(|(v, _)| *v).collect()
+}
 
 /// Migration 6 (both backends, in code): marks `import tfstate`, `init` and `sync` saved as
 /// Terraform's cty paths become oxid's (see `models::stored_marks`), and the history of those
@@ -218,9 +234,11 @@ fn sqlite_v6_marks(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Fail if the database was written by a newer oxid.
-pub fn ensure_not_newer(found: i64) -> Result<()> {
-    if found > LATEST_VERSION {
+/// Fail if the database holds a version this binary does not know (written by a newer oxid,
+/// or by a build with a migration this one lacks).
+pub fn ensure_known(applied: &[i64]) -> Result<()> {
+    let known = known_versions();
+    if let Some(&found) = applied.iter().filter(|v| !known.contains(v)).max() {
         return Err(StateError::SchemaTooNew {
             found,
             supported: LATEST_VERSION,
@@ -241,16 +259,12 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
             [],
             |r| r.get(0),
         )?;
-        let current: i64 = match exists {
-            true => tx.query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |r| r.get(0),
-            )?,
-            false => 0,
+        let applied = match exists {
+            true => sqlite_applied(&tx)?,
+            false => Vec::new(),
         };
-        ensure_not_newer(current)?;
-        return Ok(pending_versions(SQLITE_MIGRATIONS, current));
+        ensure_known(&applied)?;
+        return Ok(pending_versions(SQLITE_MIGRATIONS, &applied));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -259,15 +273,14 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
             applied_at TEXT NOT NULL
         )",
     )?;
-    let current: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure_not_newer(current)?;
-    let pending = pending_versions(SQLITE_MIGRATIONS, current);
+    let applied = sqlite_applied(&tx)?;
+    ensure_known(&applied)?;
+    let pending = pending_versions(SQLITE_MIGRATIONS, &applied);
 
-    for (version, stmts) in SQLITE_MIGRATIONS.iter().filter(|(v, _)| *v > current) {
+    for (version, stmts) in SQLITE_MIGRATIONS
+        .iter()
+        .filter(|(v, _)| pending.contains(v))
+    {
         for sql in *stmts {
             tx.execute_batch(sql)
                 .with_context(|| format!("SQLite migration {version} failed"))?;
@@ -284,11 +297,19 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
     Ok(pending)
 }
 
-/// The versions of `migrations` a database at `current` has still to apply, in order.
-pub fn pending_versions(migrations: &[(i64, &[&str])], current: i64) -> Vec<i64> {
+fn sqlite_applied(tx: &rusqlite::Transaction<'_>) -> Result<Vec<i64>> {
+    Ok(tx
+        .prepare("SELECT version FROM schema_migrations")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The versions of `migrations` a database that applied `applied` has still to apply, in
+/// order.
+pub fn pending_versions(migrations: &[(i64, &[&str])], applied: &[i64]) -> Vec<i64> {
     migrations
         .iter()
         .map(|(v, _)| *v)
-        .filter(|v| *v > current)
+        .filter(|v| !applied.contains(v))
         .collect()
 }

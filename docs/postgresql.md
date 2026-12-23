@@ -120,11 +120,130 @@ each version (`--dry-run` lists them and changes nothing, though connecting stil
 `OXID_DATABASE_SCHEMA` that does not exist yet). 0.10.0 itself adds no migration: the schema
 stays at version 10.
 
+From 0.11.0, applied versions are a set: a version is pending when it is not recorded, whatever
+the highest one is, and a database holding a version this oxid does not know is refused
+("newer schema"). Opening a database with nothing pending runs no DDL, so a login without
+`CREATE` on the schema can use it.
+
 ### Who wrote a run: `db_user`
 
-`runs.db_user` is filled by PostgreSQL itself, with `session_user`: the database login that wrote
-the row through oxid. It is the one run field oxid does not take from the environment, and it is
-only as good as who holds that login: oxid's user owns the schema (it runs the migrations), so
-anyone with its credentials can also write `runs` rows by hand. Give each person or pipeline its
-own login to make it meaningful. Rows written before 0.9 read NULL; a migration does not fill them
-in with whoever ran it.
+`runs.db_user`, `resource_locks.db_role` and (from 0.11.0) `resource_history.db_user` are filled
+by PostgreSQL itself, with `session_user`: the database login that wrote the row. They are the
+fields oxid does not take from the environment. Until `oxid state setup-roles` has run (below),
+they are only as good as who holds that login: oxid's user owns the schema, so anyone with its
+credentials can also write rows by hand. Rows written before 0.9 (runs) or 0.11 (history) read
+NULL; a migration does not fill them in with whoever ran it.
+
+### Enforced writes: `setup-roles` and writer logins
+
+From 0.11.0 every state write oxid makes on PostgreSQL goes through functions in oxid's schema
+(`oxid_commit`, `oxid_lock`, `oxid_begin_run`, ...; migration 13). By default nothing changes:
+the login that owns the tables writes as before. `oxid state setup-roles` makes PostgreSQL
+enforce who may write what:
+
+- a `NOLOGIN` owner role, `oxid_owner_<database>_<schema>_<hash>`, owns oxid's tables, the
+  query views and the functions (and the schema, unless it is `public` or the owner role may
+  not have `CREATE` on the database); the functions become
+  `SECURITY DEFINER`, with a fixed `search_path`;
+- a writers group, `oxid_writers_<database>_<schema>_<hash>`, has `SELECT` on oxid's tables and
+  `EXECUTE` on the functions, and no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on
+  any table;
+- every other privilege on oxid's tables is revoked (each one is listed), and `CREATE` on the
+  schema from `PUBLIC`.
+
+A writer login (a member of the writers group) then writes only through the functions, which
+check on the server that each write is inside the login's own running run, under a lock the
+login holds, and within its scopes; that a row's module, type and name are its address's; and
+that its revision is the stored one or one a run of the workspace recorded. Every row write
+appends a history row stamped with the server's time, the login and the run, and writers can
+neither update nor delete history. Runs, locks and history record `session_user`, so a writer
+cannot write as another login. Migrations, `workspace delete`, role and scope changes are for
+administrators (members of the owner role).
+
+```bash
+# Once, as the login that owns oxid's tables, with CREATEROLE (or a superuser)
+oxid state setup-roles            # -auto-approve: no question about a public schema; -json
+# One writer per pipeline, team or person; repeat for more scopes
+OXID_WRITER_PASSWORD='...' oxid state grant-writer ci_team_a -login -workspace 'prod-*' -module module.team_a
+OXID_WRITER_PASSWORD='...' oxid state grant-writer ci_infra -login -workspace prod -pin
+oxid state writers -json          # every scope, and every login that bypasses them
+oxid state revoke-writer ci_team_a [-scope ID]
+```
+
+A scope is a workspace name or glob (`-workspace`, `*` matches any text, default `*`), a module
+and the modules inside it (`-module module.team_a`, which does not cover `module.team_ab`; `""`
+for the root module only; default any), and a resource type or glob (`-type 'aws_iam_*'`,
+default any). `-pin` (moving the workspace pin, and advancing it in advance mode) needs a
+whole-workspace scope: no `-module` or `-type`. The workspace lock, root outputs and `sync` need
+a whole-workspace scope too. `grant-writer` creates the role (`-login` gives it a login with the
+password in `OXID_WRITER_PASSWORD`; else it is `NOLOGIN`, to grant to people's logins), refuses
+one that exists unless `-existing` is given (and names who holds `ADMIN` on it), and refuses a
+superuser, a `CREATEROLE` role and a member of the owner role. `revoke-writer` removes the role's
+scopes and, when none is left, its writers-group membership; the role itself stays.
+
+A writer's `plan` and `apply` work as before. An apply that would change an address outside the
+login's scopes is refused (`write_not_permitted`, naming the addresses, recorded as a refused
+run) after planning and before any change is applied; so are `state rm`, `taint`, `state mv`,
+`state unlock` and the rest on such addresses. Planning reads every row of the workspace and
+plans a delete for each one the configuration lacks, so teams sharing a workspace apply
+`-target` of their module (or use separate workspaces). A writer without a whole-workspace scope
+leaves the root outputs as they are, with one warning.
+
+**Upgrading a team on one shared login:** upgrade every runner to 0.11 (the first open applies
+migrations 11 and 13; nothing is enforced yet); run `setup-roles` as the login that owns the
+tables; issue a writer login per pipeline; then **rotate the shared login's password**: until
+then whoever has it is an administrator. `setup-roles` and `state writers` list every login that
+bypasses enforcement: superusers, members of the owner role (or of `rds_superuser` or
+`cloudsqlsuperuser`), the owner of a `public` schema, on PostgreSQL 15 and older every
+`CREATEROLE` login (it can grant itself any role), and any login that can still write an oxid
+table (`pg_write_all_data`, `pg_maintain`) or create objects in its schema. Keep that list to a
+few administrators, never CI. On Amazon RDS and Cloud SQL the master user has `CREATEROLE` but
+may not own the tables: it first runs `GRANT <app login> TO <master> WITH SET TRUE` (PostgreSQL
+16 and later; a plain `GRANT` before), then `setup-roles`. `setup-roles` makes only the login
+that runs it a member of the owner role: when the master runs it, the application login loses
+ownership and every privilege on oxid's tables (it is listed as revoked), so give it a writer
+scope or `GRANT <owner role> TO <app login>` first if it must keep working.
+
+Until `setup-roles` runs, a login other than the tables' owner that holds `INSERT`, `UPDATE` and
+`DELETE` on every oxid table writes without scopes, as before: migration 13 grants such logins
+`EXECUTE` on the functions and `SELECT` on `enforcement`. A login granted DML after the first
+0.11 open needs both too: `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA <schema> TO <login>; GRANT
+SELECT ON <schema>.enforcement TO <login>`. `setup-roles` revokes all of it.
+
+After setup-roles, a new oxid version's migrations are applied by an administrator (`oxid state
+migrate`, which runs as the owner role); a writer that opens a database with a pending migration
+is refused `migration_required` and changes nothing. Run `setup-query-role` as an administrator
+too; writers can use `oxid query` through the query role.
+
+What is not enforced, stated plainly:
+
+- Administrators, superusers and the hosting provider bypass every rule (they own or outrank
+  the tables and functions), and so does the owner of a `public` schema.
+- Logins that share a scope trust each other: they can overwrite each other's rows (under
+  locks) and release each other's locks. Logins sharing one database user, or a pooler that logs
+  everyone in as one user, are one identity.
+- The content a writer writes inside its scope (attribute values, history attributes, run
+  status and counts), its attribution (actor, agent, CI, commit) and the revision it claims are
+  self-reported: the database records who claimed them. The stale-configuration guard and the
+  pin's git checks run in the client.
+- Writers read every row (`SELECT`), secrets included, as applying needs them: reads of secrets
+  are limited by encryption keys, not by scopes, and module scopes in one workspace share its
+  key; use separate workspaces for teams that must not read each other's secrets.
+- Anything with cloud credentials can change infrastructure without touching state; a writer
+  can stall others (locks with no expiry, `pg_advisory_lock` on oxid's lock keys).
+- `log_statement = 'all'` logs the functions' arguments (attribute values), as it logs today's
+  statements.
+- On PostgreSQL 15 and older a writer login can grant its own role to another role, which then
+  holds its scopes too (as if it shared its password). For people, prefer `NOLOGIN` writer roles
+  granted to their logins.
+- Prefer a schema of its own (`OXID_DATABASE_SCHEMA`) to `public`: on PostgreSQL 14 and older
+  any login may create objects in `public` until `setup-roles` revokes that, and oxid's own
+  sessions search it. `setup-roles` refuses to adopt objects it did not make (functions named
+  like oxid's, triggers, rules or policies on oxid's tables) and runs its own statements with
+  only `pg_catalog` on the search path; the write functions always do.
+- The write functions run only at the `READ COMMITTED` isolation level (a call inside a
+  `REPEATABLE READ` or `SERIALIZABLE` transaction is refused), so their checks never read an
+  older snapshot.
+
+SQLite has no enforcement: whoever can write the file can change any row; its permissions
+(0600) are the boundary.

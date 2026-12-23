@@ -271,6 +271,43 @@ ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_tree TEXT;
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pin_advance BOOLEAN NOT NULL DEFAULT FALSE
 ";
 
+/// Migration 13 (design 0008, 22.10): who holds each lock and wrote each history row (the login,
+/// `session_user`), where a moved row's history came from, the writers' scopes and whether
+/// `oxid state setup-roles` has run; then [`PG_FUNCTIONS_SQL`]. `db_user` gets its default
+/// after it is added, so older rows stay NULL.
+pub const PG_V13_SQL: &str = "
+ALTER TABLE resource_locks ADD COLUMN IF NOT EXISTS db_role TEXT NOT NULL DEFAULT session_user;
+ALTER TABLE resource_history ADD COLUMN IF NOT EXISTS db_user TEXT;
+ALTER TABLE resource_history ALTER COLUMN db_user SET DEFAULT session_user;
+ALTER TABLE resource_history ADD COLUMN IF NOT EXISTS moved_from TEXT;
+CREATE TABLE IF NOT EXISTS writer_scopes (
+    id BIGSERIAL PRIMARY KEY,
+    role_oid OID NOT NULL,
+    role_name TEXT NOT NULL,
+    workspace_glob TEXT NOT NULL,
+    module_prefix TEXT,
+    type_glob TEXT,
+    can_pin BOOLEAN NOT NULL DEFAULT FALSE,
+    created_by TEXT NOT NULL DEFAULT session_user,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS enforcement (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    owner_role TEXT,
+    writers_role TEXT,
+    enabled_at TIMESTAMPTZ,
+    enabled_by TEXT
+)
+";
+
+/// Migration 13's write functions (design 0008, 22.5), with `@S@` for oxid's schema: one batch,
+/// since PL/pgSQL bodies hold `;`.
+pub const PG_FUNCTIONS_SQL: &str = include_str!("postgres_functions.sql");
+
+/// Tables only owners read: no query view, and writers get no SELECT on them.
+pub const PRIVATE_TABLES: &[&str] = &["writer_scopes", "enforcement"];
+
 /// Migration 12 (see `migration::SQLITE_V12`): applied only by `oxid state encryption enable`,
 /// so it is not in [`PG_MIGRATIONS`] (nor in the tables the query role reads).
 pub const PG_V12_SQL: &str = "
@@ -300,4 +337,5 @@ pub const PG_MIGRATIONS: &[(i64, &[&str])] = &[
     (9, &[PG_V9_SQL]),
     (10, &[PG_V10_SQL]),
     (11, &[PG_V11_SQL]),
+    (13, &[PG_V13_SQL]), // then PG_FUNCTIONS_SQL
 ];

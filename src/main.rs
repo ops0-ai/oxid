@@ -727,6 +727,84 @@ enum StateCommands {
     /// PostgreSQL: create the read-only role `oxid query` runs as (oxid_query_<database>_<schema>)
     SetupQueryRole,
 
+    /// PostgreSQL: enforce writes in the database. Makes a NOLOGIN owner role own oxid's tables
+    /// and write functions and a writers group that may only call those functions; run once,
+    /// as the login that owns the tables (with CREATEROLE)
+    SetupRoles {
+        /// Revoke CREATE on a `public` schema from PUBLIC without asking (on PostgreSQL 14 and
+        /// older that affects other applications in the database)
+        #[arg(long)]
+        auto_approve: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// PostgreSQL: let a role write state within a scope (repeat for more scopes). Creates
+    /// the role (with a login and OXID_WRITER_PASSWORD's password with -login) unless
+    /// -existing
+    GrantWriter {
+        /// The writer role (a login per pipeline, team or person)
+        role: String,
+
+        /// Workspaces it may write: a name or a glob, `*` matching any text (default `*`)
+        #[arg(long)]
+        workspace: Option<String>,
+
+        /// Module it may write, and the modules inside it (`module.team_a`); `""` for the
+        /// root module only. Default: any
+        #[arg(long)]
+        module: Option<String>,
+
+        /// Resource types it may write: a type or a glob (`aws_iam_*`). Default: any
+        #[arg(long = "type")]
+        type_glob: Option<String>,
+
+        /// It may pin and unpin the workspace (needs a whole-workspace scope)
+        #[arg(long)]
+        pin: bool,
+
+        /// Give the role a login, with the password in OXID_WRITER_PASSWORD
+        #[arg(long)]
+        login: bool,
+
+        /// The role exists already: give it the scope anyway
+        #[arg(long)]
+        existing: bool,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// PostgreSQL: remove a writer role's scopes (one with -scope), and its writer membership
+    /// when none is left. The role itself stays
+    RevokeWriter {
+        /// The writer role
+        role: String,
+
+        /// Only this scope (an id from `oxid state writers`)
+        #[arg(long)]
+        scope: Option<i64>,
+
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// PostgreSQL: who may write this state: each writer role's scopes, and every login that
+    /// bypasses them
+    Writers {
+        /// Print the result as one JSON document on stdout (`-json` too); other output goes
+        /// to stderr
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Use another provider for every resource that uses FROM (`[<host>/]<namespace>/<type>`),
     /// as `tofu state replace-provider`. The configuration's required_providers must name TO.
     ReplaceProvider {
@@ -1449,7 +1527,11 @@ fn json_document(command: &Commands) -> bool {
                 | StateCommands::Mv { json, .. }
                 | StateCommands::Unlock { json, .. }
                 | StateCommands::ReplaceProvider { json, .. }
-                | StateCommands::Migrate { json, .. },
+                | StateCommands::Migrate { json, .. }
+                | StateCommands::SetupRoles { json, .. }
+                | StateCommands::GrantWriter { json, .. }
+                | StateCommands::RevokeWriter { json, .. }
+                | StateCommands::Writers { json },
         } => *json,
         Commands::Workspace {
             command:
@@ -2141,11 +2223,12 @@ async fn cmd_init(
                 "→".blue(),
                 source
             );
-            let result = with_workspace_lock(cli, &*backend, &ws.id, async {
-                let result = backend.import_tfstate(&ws.id, &state_json).await?;
-                record_import(&*backend, &ws.id, result.imported).await?;
-                Ok(result)
-            })
+            let result = with_workspace_lock(
+                cli,
+                &*backend,
+                &ws.id,
+                import_in_run(&*backend, &ws.id, &state_json),
+            )
             .await?;
             println!(
                 "  {} Imported {} resource(s) from {}",
@@ -2354,6 +2437,31 @@ fn refuse_enforced(
         ),
         serde_json::json!({ "target": target, "command": command }),
     ))
+}
+
+/// Import `state_json` into the workspace in a run of its own (`import`), begun first so the
+/// rows are written inside it (design 0008, 22.5). The run tells plan that an empty
+/// workspace is really empty; a failed import (which wrote nothing) is recorded as refused, so
+/// it does not.
+async fn import_in_run(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    state_json: &str,
+) -> Result<state::models::ImportResult> {
+    let run = begin_run(backend, ws_id, "import", 0, &run_provenance(None)).await?;
+    let result = backend.import_tfstate(ws_id, state_json).await;
+    match &result {
+        Ok(r) => {
+            let n = r.imported as i32;
+            finish_run(backend, &run, "succeeded", n, 0, None, None).await?;
+        }
+        Err(e) => {
+            let message = run_error_message(&format!("{e:#}"));
+            let code = Some("import_failed");
+            let _ = finish_run(backend, &run, "refused", 0, 0, code, Some(&message)).await;
+        }
+    }
+    result
 }
 
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
@@ -3781,9 +3889,9 @@ async fn cmd_apply(
         }
         let types = engine.state_types(&workspace).await;
         engine.shutdown().await?;
-        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
+        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions, None).await;
 
-        // Still store outputs even when no resource changes
+        // Still evaluate and show the outputs when no resource changes
         {
             let data_states: Vec<(String, serde_json::Value)> = plan
                 .changes
@@ -3793,18 +3901,80 @@ async fn cmd_apply(
                 .collect();
             // As OpenTofu, also when nothing changed.
             let summary = "Apply complete! Resources: 0 added, 0 changed, 0 destroyed.";
-            store_outputs(
-                &workspace,
-                &backend,
-                &ws.id,
-                &data_states,
-                &plan,
-                None,
-                types,
-                Some(&summary),
-                None,
-            )
-            .await?;
+            let unchanged = plan
+                .outputs
+                .iter()
+                .all(|o| o.action == executor::engine::ResourceAction::NoOp);
+            // Changed outputs are a state write: in a run, under the workspace lock (as every
+            // write, design 0008, 22.5). A login that may not take it (a PostgreSQL module
+            // writer) shows them unstored, once said.
+            let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+            let locks = match unchanged {
+                true => None,
+                false => match acquire_run_locks(&*backend, &ws.id, &all, cli.lock_timeout).await {
+                    Ok(locks) => Some(locks),
+                    Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
+                        eprintln!(
+                            "{} root outputs were not stored: {e:#}",
+                            "warning:".yellow().bold()
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        return Err(record_refusal(
+                            &*backend,
+                            &ws.id,
+                            operation,
+                            origin.as_ref(),
+                            e,
+                        )
+                        .await)
+                    }
+                },
+            };
+            if let Some(locks) = locks {
+                let stored = hold_run_locks(&*backend, &locks, async {
+                    let provenance = run_provenance(origin.as_ref());
+                    let run = begin_run(&*backend, &ws.id, operation, 0, &provenance).await?;
+                    let stored = store_outputs(
+                        &workspace,
+                        &backend,
+                        &ws.id,
+                        &data_states,
+                        &plan,
+                        Some(state::lock::process_holder()),
+                        types,
+                        Some(&summary),
+                        None,
+                        true,
+                    )
+                    .await;
+                    let (status, code) = match &stored {
+                        Ok(()) => ("succeeded", None),
+                        Err(_) => ("failed", Some("apply_failed")),
+                    };
+                    let done = finish_run(&*backend, &run, status, 0, 0, code, None).await;
+                    stored?;
+                    done
+                })
+                .await;
+                release_run_locks(&*backend, &locks).await;
+                stored?;
+            } else {
+                store_outputs(
+                    &workspace,
+                    &backend,
+                    &ws.id,
+                    &data_states,
+                    &plan,
+                    None,
+                    types,
+                    Some(&summary),
+                    None,
+                    false,
+                )
+                .await?;
+            }
         }
         if plan_opts.refresh_only {
             emit_refreshed(&plan);
@@ -3983,7 +4153,7 @@ async fn cmd_apply(
             let _ = finish_run(&*backend, &run, "failed", 0, failed, code, None).await;
             return Err(e);
         }
-        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions).await;
+        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions, Some(run_id)).await;
 
         // Skipped nodes (after a failure or an interrupt) mean the run did not finish.
         let status = if summary.failed == 0 && summary.skipped == 0 {
@@ -4008,6 +4178,42 @@ async fn cmd_apply(
                 })
             })
             .count() as i32;
+        // Outputs (and dropping those no longer configured) still under the locks and in the
+        // run, from the state this run saved: not once another run may hold them. Not after
+        // a failure, an interrupt or lost locks (the run stopped). The summary follows the
+        // outputs' evaluation, as in OpenTofu: an output that fails reports only its error.
+        let after = async {
+            if summary.failed == 0 && !state::lock::stop_requested() {
+                let data_states: Vec<(String, serde_json::Value)> = summary
+                    .results
+                    .iter()
+                    .filter(|r| executor::engine::is_data_address(&r.address))
+                    .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
+                    .collect();
+                store_outputs(
+                    &workspace,
+                    &backend,
+                    &ws.id,
+                    &data_states,
+                    &plan,
+                    Some(state::lock::process_holder()),
+                    engine.state_types(&workspace).await,
+                    Some(&summary),
+                    Some(&summary),
+                    true,
+                )
+                .await?;
+            } else {
+                println!();
+                println!("{}", summary);
+            }
+            // Still under the locks, after the outputs (design 0008, 21.6).
+            if advancing && status == "succeeded" {
+                advance_pin(&*backend, &ws_now, &plan_opts).await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
         finish_run(
             &*backend,
             &run,
@@ -4018,37 +4224,7 @@ async fn cmd_apply(
             failure_message(&summary.results).as_deref(),
         )
         .await?;
-        // Outputs (and dropping those no longer configured) still under the locks, from the
-        // state this run saved: not once another run may hold them. Not after a failure, an
-        // interrupt or lost locks (the run stopped). The summary follows the outputs'
-        // evaluation, as in OpenTofu: an output that fails reports only its error.
-        if summary.failed == 0 && !state::lock::stop_requested() {
-            let data_states: Vec<(String, serde_json::Value)> = summary
-                .results
-                .iter()
-                .filter(|r| executor::engine::is_data_address(&r.address))
-                .filter_map(|r| Some((r.address.clone(), r.outputs.clone()?)))
-                .collect();
-            store_outputs(
-                &workspace,
-                &backend,
-                &ws.id,
-                &data_states,
-                &plan,
-                Some(state::lock::process_holder()),
-                engine.state_types(&workspace).await,
-                Some(&summary),
-                Some(&summary),
-            )
-            .await?;
-        } else {
-            println!();
-            println!("{}", summary);
-        }
-        // Still under the locks, after the outputs (design 0008, 21.6).
-        if advancing && status == "succeeded" {
-            advance_pin(&*backend, &ws_now, &plan_opts).await?;
-        }
+        after?;
         Ok(summary)
     })
     .await;
@@ -4369,9 +4545,16 @@ async fn save_upgraded_states(
     workspace_id: &str,
     plan: &executor::engine::PlanSummary,
     planned_versions: &std::collections::HashMap<String, i64>,
+    run_id: Option<&str>,
 ) {
-    if let Err(e) =
-        executor::engine::save_upgraded_states(backend, workspace_id, plan, planned_versions).await
+    if let Err(e) = executor::engine::save_upgraded_states(
+        backend,
+        workspace_id,
+        plan,
+        planned_versions,
+        run_id,
+    )
+    .await
     {
         tracing::warn!(error = %format!("{e:#}"), "Failed to save upgraded resource states");
     }
@@ -4571,6 +4754,8 @@ async fn store_outputs(
     summary: Option<&dyn std::fmt::Display>,
     // Its counts for the JSON UI (`None`: nothing changed)
     counts: Option<&executor::engine::ApplySummary>,
+    // Store them (false: only evaluate and show them, unchanged)
+    write: bool,
 ) -> Result<()> {
     /// Prints the apply's summary when dropped, unless taken first: an error storing outputs
     /// does not hide what was applied, an output that fails to evaluate does (as OpenTofu).
@@ -4700,10 +4885,25 @@ async fn store_outputs(
 
     // Outputs removed from the configuration are removed from state.
     let configured: Vec<String> = workspace.outputs.iter().map(|o| o.name.clone()).collect();
-    backend
+    // A PostgreSQL writer login whose scopes do not cover the root outputs (a module's), or
+    // that writes only inside a run (this one changed no resource), leaves them as they are,
+    // once said (design 0008, 22.6).
+    let retained = backend
         .retain_outputs(workspace_id, "", &configured, fence)
         .await
-        .context("Failed to remove outputs no longer in the configuration")?;
+        .map(|()| write);
+    let mut store = match retained {
+        // Unchanged outputs, and a login that may write only in a run: nothing to say.
+        Err(e) if !write && agent::codes::resolve(&e) == "state_write_failed" => false,
+        Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
+            eprintln!(
+                "{} root outputs were not stored: {e:#}",
+                "warning:".yellow().bold()
+            );
+            false
+        }
+        done => done.context("Failed to remove outputs no longer in the configuration")?,
+    };
     let outputs: Vec<_> = workspace
         .outputs
         .iter()
@@ -4781,14 +4981,26 @@ async fn store_outputs(
         println!("{:<width$} = {}", output.name, display, width = name_width);
 
         let value_str = serde_json::to_string(&value)?;
+        if !store {
+            continue;
+        }
         let stored = async {
             executor::journal::assert_no_ephemeral_bytes(&value_str)?;
             backend
                 .set_output(workspace_id, "", &output.name, &value_str, sensitive, fence)
                 .await
         };
-        if let Err(e) = stored.await {
-            unstored.push(format!("output \"{}\": {e:#}", output.name));
+        match stored.await {
+            // Not this login's to write (design 0008, 22.6): said once, the rest left too.
+            Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
+                eprintln!(
+                    "{} root outputs were not stored: {e:#}",
+                    "warning:".yellow().bold()
+                );
+                store = false;
+            }
+            Err(e) => unstored.push(format!("output \"{}\": {e:#}", output.name)),
+            Ok(()) => {}
         }
     }
     if output::json_ui::enabled() {
@@ -4946,7 +5158,18 @@ async fn cmd_destroy(
         output::json_ui::destroy_plan(&[], &[], &[]);
         output::json_ui::destroy_nothing();
         if whole {
-            let clear = backend.clear_outputs(&ws.id, "");
+            let clear = async {
+                let run = begin_run(&*backend, &ws.id, "destroy", 0, &run_provenance(None)).await?;
+                let cleared = backend.clear_outputs(&ws.id, "").await;
+                let status = if cleared.is_ok() {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                let done = finish_run(&*backend, &run, status, 0, 0, None, None).await;
+                cleared?;
+                done
+            };
             if let Err(e) = with_workspace_lock(cli, &*backend, &ws.id, clear).await {
                 return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
             }
@@ -5150,6 +5373,11 @@ async fn cmd_destroy(
         } else {
             "failed"
         };
+        // As OpenTofu, a whole destroy leaves no root outputs in state (in the run).
+        let cleared = match whole && status == "succeeded" {
+            true => backend.clear_outputs(&ws.id, "").await,
+            false => Ok(()),
+        };
         finish_run(
             &*backend,
             &run,
@@ -5160,10 +5388,7 @@ async fn cmd_destroy(
             failure_message(&summary.results).as_deref(),
         )
         .await?;
-        // As OpenTofu, a whole destroy leaves no root outputs in state.
-        if whole && status == "succeeded" {
-            backend.clear_outputs(&ws.id, "").await?;
-        }
+        cleared?;
         anyhow::Ok(summary)
     })
     .await;
@@ -5509,6 +5734,15 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     if let StateCommands::Migrate { dry_run, .. } = command {
         return cmd_state_migrate(cli, *dry_run).await;
     }
+    if matches!(
+        command,
+        StateCommands::SetupRoles { .. }
+            | StateCommands::GrantWriter { .. }
+            | StateCommands::RevokeWriter { .. }
+            | StateCommands::Writers { .. }
+    ) {
+        return cmd_state_roles(cli, command).await;
+    }
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -5668,7 +5902,21 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     .collect();
                 refuse_pending_at(&*backend, &ws.id, source, &touched).await?;
                 refuse_pending_at(&*backend, &ws.id, destination, &[]).await?;
-                backend.move_resources(&ws.id, &moves).await
+                // In a run, as every state write (design 0008, 22.5); the moves' history rows
+                // carry it.
+                let n = moves.len() as i32;
+                let run =
+                    begin_run(&*backend, &ws.id, "state mv", n, &run_provenance(None)).await?;
+                let moved = backend.move_resources(&ws.id, &moves).await;
+                let finished = match &moved {
+                    Ok(_) => finish_run(&*backend, &run, "succeeded", n, 0, None, None).await,
+                    Err(_) => {
+                        let code = Some("state_write_failed");
+                        finish_run(&*backend, &run, "failed", 0, n, code, None).await
+                    }
+                };
+                let moved = moved?;
+                finished.map(|()| moved)
             }
             .await;
             release_run_locks(&*backend, &locks).await;
@@ -5782,7 +6030,20 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 cli.lock_timeout,
             )
             .await?;
-            let cleared = backend.clear_pending_ops(&ws.id, address).await;
+            let cleared = async {
+                let op = "state pending clear";
+                let run = begin_run(&*backend, &ws.id, op, 1, &run_provenance(None)).await?;
+                let cleared = backend.clear_pending_ops(&ws.id, address).await;
+                let status = if cleared.is_ok() {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                let done = finish_run(&*backend, &run, status, 0, 0, None, None).await;
+                let cleared = cleared?;
+                done.map(|()| cleared)
+            }
+            .await;
             release_run_locks(&*backend, &locks).await;
             let cleared = cleared?;
             if cleared == 0 {
@@ -5829,7 +6090,13 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             ..
         } => replace_provider(cli, &*backend, &ws, from, to, *auto_approve).await?,
 
-        StateCommands::Migrate { .. } => unreachable!("handled before the backend is initialized"),
+        StateCommands::Migrate { .. }
+        | StateCommands::SetupRoles { .. }
+        | StateCommands::GrantWriter { .. }
+        | StateCommands::RevokeWriter { .. }
+        | StateCommands::Writers { .. } => {
+            unreachable!("handled before the backend is initialized")
+        }
     }
 
     Ok(())
@@ -6051,6 +6318,189 @@ async fn cmd_state_migrate(cli: &Cli, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// `oxid state setup-roles`, `grant-writer`, `revoke-writer` and `writers` (design 0008, 22.12):
+/// PostgreSQL only. They write no run: they change roles and grants, not state.
+async fn cmd_state_roles(cli: &Cli, command: &StateCommands) -> Result<()> {
+    #[cfg(feature = "postgres")]
+    if let StateBackendConfig::Postgres {
+        connection_string,
+        schema,
+    } = resolve_backend_config()
+    {
+        let backend = PostgresBackend::connect(&connection_string, &schema).await?;
+        backend.initialize().await?;
+        return state_roles(cli, &backend, command).await;
+    }
+    let _ = cli;
+    let name = match command {
+        StateCommands::SetupRoles { .. } => "setup-roles",
+        StateCommands::GrantWriter { .. } => "grant-writer",
+        StateCommands::RevokeWriter { .. } => "revoke-writer",
+        _ => "writers",
+    };
+    bail!(
+        "{name} is for the PostgreSQL backend (set OXID_DATABASE_URL): a SQLite file has no \
+         second party to refuse a write, so whoever can write the file can change any row"
+    )
+}
+
+#[cfg(feature = "postgres")]
+async fn state_roles(cli: &Cli, backend: &PostgresBackend, command: &StateCommands) -> Result<()> {
+    let print_bypass = |logins: &[String]| {
+        if !logins.is_empty() {
+            println!(
+                "  Logins that bypass enforcement (superusers, administrators, owners): {}",
+                logins.join(", ")
+            );
+            println!(
+                "  Keep this list short and out of CI; rotate the password of a shared login \
+                 that is on it."
+            );
+        }
+    };
+    match command {
+        StateCommands::SetupRoles { auto_approve, .. } => {
+            if backend.public_can_create().await? && !auto_approve {
+                require_input(cli)?;
+                println!(
+                    "setup-roles revokes CREATE on schema {} from PUBLIC (on PostgreSQL 14 and \
+                     older this affects every application using that schema). Only 'yes' will \
+                     be accepted.",
+                    backend.schema()
+                );
+                print!("  Enter a value: ");
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                if input.trim() != "yes" {
+                    bail!("setup-roles cancelled; nothing was changed.");
+                }
+            }
+            let done = backend.setup_roles().await?;
+            output::formatter::print_success(&format!(
+                "Writes to schema {} are enforced: {} owns oxid's tables, and writer roles \
+                 (members of {}) write only through its functions.",
+                backend.schema(),
+                done.owner_role,
+                done.writers_role
+            ));
+            for r in &done.revoked {
+                println!(
+                    "  Revoked {} on {} from {}",
+                    r.privilege, r.table, r.grantee
+                );
+            }
+            for note in &done.notes {
+                println!("  {} {note}", "note:".bold());
+            }
+            print_bypass(&done.bypass_logins);
+            println!("  Next: `oxid state grant-writer <role> -login -workspace <glob> [-module <prefix>]` per pipeline.");
+            cli_json::emit(done);
+        }
+        StateCommands::GrantWriter {
+            role,
+            workspace,
+            module,
+            type_glob,
+            pin,
+            login,
+            existing,
+            ..
+        } => {
+            let password = match login {
+                true => Some(
+                    std::env::var("OXID_WRITER_PASSWORD")
+                        .ok()
+                        .filter(|p| !p.is_empty())
+                        .context("-login needs the role's password in OXID_WRITER_PASSWORD")?,
+                ),
+                false => None,
+            };
+            let spec = state::postgres::roles::ScopeSpec {
+                workspace: workspace.clone(),
+                module: module.clone(),
+                type_glob: type_glob.clone(),
+                pin: *pin,
+            };
+            let done = backend
+                .grant_writer(role, &spec, password.as_deref(), *existing)
+                .await?;
+            let scope = &done.scope;
+            output::formatter::print_success(&format!(
+                "{} {} may write workspaces `{}`{}{}{} (scope {}).",
+                if done.created { "Created role" } else { "Role" },
+                done.role,
+                scope.workspace,
+                scope
+                    .module
+                    .as_ref()
+                    .map(|m| format!(", module `{}`", if m.is_empty() { "<root>" } else { m }))
+                    .unwrap_or_default(),
+                scope
+                    .type_glob
+                    .as_ref()
+                    .map(|t| format!(", types `{t}`"))
+                    .unwrap_or_default(),
+                if scope.pin {
+                    ", with the pin right"
+                } else {
+                    ""
+                },
+                scope.id
+            ));
+            if !done.admins.is_empty() {
+                println!(
+                    "  Roles holding ADMIN on {} (they can grant it to themselves): {}",
+                    done.role,
+                    done.admins.join(", ")
+                );
+            }
+            cli_json::emit(done);
+        }
+        StateCommands::RevokeWriter { role, scope, .. } => {
+            let removed = backend.revoke_writer(role, *scope).await?;
+            output::formatter::print_success(&format!("Removed {removed} scope(s) of {role}."));
+            cli_json::emit(serde_json::json!({ "role": role, "removed": removed }));
+        }
+        StateCommands::Writers { .. } => {
+            let w = backend.writers().await?;
+            match (&w.owner_role, w.enforced) {
+                (Some(owner), true) => println!(
+                    "Writes are enforced: {owner} owns oxid's tables; writer roles write only \
+                     within these scopes."
+                ),
+                _ => println!(
+                    "Writes are not enforced (run `oxid state setup-roles`): every login that \
+                     owns or may write oxid's tables writes anything."
+                ),
+            }
+            for s in &w.scopes {
+                println!(
+                    "  {:>4}  {:<24} workspace `{}`  module `{}`  type `{}`{}{}",
+                    s.id,
+                    s.role,
+                    s.workspace,
+                    s.module
+                        .as_deref()
+                        .map_or("*", |m| if m.is_empty() { "<root>" } else { m }),
+                    s.type_glob.as_deref().unwrap_or("*"),
+                    if s.pin { "  pin" } else { "" },
+                    if s.role_exists {
+                        ""
+                    } else {
+                        "  (role dropped)"
+                    }
+                );
+            }
+            print_bypass(&w.bypass_logins);
+            cli_json::emit(w);
+        }
+        _ => unreachable!("not a role command"),
+    }
+    Ok(())
+}
+
 /// `oxid state replace-provider FROM TO`: every row whose provider is FROM gets TO, under the
 /// locks of the addresses it changes, after a confirmation (as `tofu state replace-provider`).
 async fn replace_provider(
@@ -6191,120 +6641,137 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
     let addresses: Vec<String> = data.objects.iter().map(|o| o.address.clone()).collect();
     let locks = acquire_run_locks(backend, ws_id, &addresses, cli.lock_timeout).await?;
     let recovered = async {
-        // An address with an object an ephemeral value was removed from: nothing written there
-        // (no other object of it either, which would clear the journal row that keeps plans
-        // reporting the object); the other addresses are still recovered. With whether the
-        // address has a row, for the advice.
-        let mut redacted: Vec<(String, bool)> = Vec::new();
-        for o in data.objects.iter().filter(|o| o.redacted) {
-            if !redacted.iter().any(|(a, _)| *a == o.address) {
-                let has_row = backend.get_resource(ws_id, &o.address).await?.is_some();
-                redacted.push((o.address.clone(), has_row));
-            }
-        }
-        let (mut saved, mut conflicts) = (0, Vec::new());
-        for o in &data.objects {
-            if redacted.iter().any(|(a, _)| *a == o.address) {
-                continue;
-            }
-            let current = backend.get_resource(ws_id, &o.address).await?;
-            // A replacement's old object, still to be destroyed: journaled with it.
-            let old_op = o.old_object.as_ref().map(|old| state::models::PendingOp {
-                id: uuid::Uuid::new_v4().to_string(),
-                workspace_id: ws_id.clone(),
-                run_id: data.run_id.clone(),
-                address: o.address.clone(),
-                action: "replace-destroy".into(),
-                planned_json: Some(old.to_string()),
-                created_at: chrono::Utc::now().to_rfc3339(),
-            });
-            let found = current.as_ref().map(|c| c.version);
-            match (o.resource(ws_id)?, current) {
-                (Some(row), cur) => {
-                    let attrs = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
-                    // Already saved (recovered before, or imported): the same object, and the
-                    // same status (an object recovered untainted over its tainted row is not).
-                    if cur.is_some_and(|c| {
-                        c.status == row.status
-                            && attrs(&c.attributes_json) == attrs(&row.attributes_json)
-                    }) {
-                        continue;
-                    }
-                    // Only over the row the failed write was checked against (none: an empty
-                    // address), as that write would have.
-                    if found != o.expected_version {
-                        conflicts.push(o.address.clone());
-                        continue;
-                    }
-                    let state = serde_json::from_str(&row.attributes_json)?;
-                    let attrs = executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
-                    executor::journal::assert_no_ephemeral_bytes(&row.attributes_json)?;
-                    executor::journal::assert_no_ephemeral_bytes(&attrs)?;
-                    if let Some(op) = &old_op {
-                        let planned = op.planned_json.as_deref().unwrap_or_default();
-                        executor::journal::assert_no_ephemeral_bytes(planned)?;
-                    }
-                    backend
-                        .commit_change(
-                            &state::models::ChangeCommit {
-                                workspace_id: ws_id,
-                                address: &o.address,
-                                run_id: data.run_id.as_deref(),
-                                write: RowWrite::Upsert(&row, found),
-                                history_action: "recover",
-                                history_attributes: Some(&attrs),
-                                clears: state::models::JournalClear::Address,
-                                journal: old_op.as_ref(),
-                            },
-                            Some(state::lock::process_holder()),
-                        )
-                        .await?;
-                    saved += 1;
+        // In a run of its own (design 0008, 22.5): the rows, their history and journal carry it.
+        let n = addresses.len() as i32;
+        let run = begin_run(backend, ws_id, "state recover", n, &run_provenance(None)).await?;
+        let run_id = Some(run.id.as_str());
+        let rows = async {
+            // An address with an object an ephemeral value was removed from: nothing written there
+            // (no other object of it either, which would clear the journal row that keeps plans
+            // reporting the object); the other addresses are still recovered. With whether the
+            // address has a row, for the advice.
+            let mut redacted: Vec<(String, bool)> = Vec::new();
+            for o in data.objects.iter().filter(|o| o.redacted) {
+                if !redacted.iter().any(|(a, _)| *a == o.address) {
+                    let has_row = backend.get_resource(ws_id, &o.address).await?.is_some();
+                    redacted.push((o.address.clone(), has_row));
                 }
-                (None, Some(cur)) if o.write == "delete" => {
-                    if Some(cur.version) != o.expected_version {
-                        conflicts.push(o.address.clone());
-                        continue;
-                    }
-                    backend
-                        .commit_change(
-                            &state::models::ChangeCommit {
-                                workspace_id: ws_id,
-                                address: &o.address,
-                                run_id: data.run_id.as_deref(),
-                                write: RowWrite::Delete(cur.version),
-                                history_action: "recover",
-                                history_attributes: None,
-                                clears: state::models::JournalClear::Address,
-                                journal: None,
-                            },
-                            Some(state::lock::process_holder()),
-                        )
-                        .await?;
-                    saved += 1;
+            }
+            let (mut saved, mut conflicts) = (0, Vec::new());
+            for o in &data.objects {
+                if redacted.iter().any(|(a, _)| *a == o.address) {
+                    continue;
                 }
-                (None, _) => match old_op {
-                    // A replacement's old object that still exists: journaled (once), so the
-                    // next plan lists it, never cleared.
-                    Some(op) => {
-                        let journaled = backend
-                            .list_pending_ops(ws_id, state::lock::process_holder())
-                            .await?
-                            .iter()
-                            .any(|p| p.address == o.address && p.action == "replace-destroy");
-                        if !journaled {
+                let current = backend.get_resource(ws_id, &o.address).await?;
+                // A replacement's old object, still to be destroyed: journaled with it.
+                let old_op = o.old_object.as_ref().map(|old| state::models::PendingOp {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    workspace_id: ws_id.clone(),
+                    run_id: Some(run.id.clone()),
+                    address: o.address.clone(),
+                    action: "replace-destroy".into(),
+                    planned_json: Some(old.to_string()),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                });
+                let found = current.as_ref().map(|c| c.version);
+                match (o.resource(ws_id)?, current) {
+                    (Some(row), cur) => {
+                        let attrs =
+                            |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
+                        // Already saved (recovered before, or imported): the same object, and the
+                        // same status (an object recovered untainted over its tainted row is not).
+                        if cur.is_some_and(|c| {
+                            c.status == row.status
+                                && attrs(&c.attributes_json) == attrs(&row.attributes_json)
+                        }) {
+                            continue;
+                        }
+                        // Only over the row the failed write was checked against (none: an empty
+                        // address), as that write would have.
+                        if found != o.expected_version {
+                            conflicts.push(o.address.clone());
+                            continue;
+                        }
+                        let state = serde_json::from_str(&row.attributes_json)?;
+                        let attrs =
+                            executor::engine::history_attributes(&state, &row.sensitive_attrs)?;
+                        executor::journal::assert_no_ephemeral_bytes(&row.attributes_json)?;
+                        executor::journal::assert_no_ephemeral_bytes(&attrs)?;
+                        if let Some(op) = &old_op {
                             let planned = op.planned_json.as_deref().unwrap_or_default();
                             executor::journal::assert_no_ephemeral_bytes(planned)?;
-                            backend.add_pending_op(&op).await?;
                         }
+                        backend
+                            .commit_change(
+                                &state::models::ChangeCommit {
+                                    workspace_id: ws_id,
+                                    address: &o.address,
+                                    run_id,
+                                    write: RowWrite::Upsert(&row, found),
+                                    history_action: "recover",
+                                    history_attributes: Some(&attrs),
+                                    clears: state::models::JournalClear::Address,
+                                    journal: old_op.as_ref(),
+                                },
+                                Some(state::lock::process_holder()),
+                            )
+                            .await?;
+                        saved += 1;
                     }
-                    None => {
-                        backend.clear_pending_ops(ws_id, &o.address).await?;
+                    (None, Some(cur)) if o.write == "delete" => {
+                        if Some(cur.version) != o.expected_version {
+                            conflicts.push(o.address.clone());
+                            continue;
+                        }
+                        backend
+                            .commit_change(
+                                &state::models::ChangeCommit {
+                                    workspace_id: ws_id,
+                                    address: &o.address,
+                                    run_id,
+                                    write: RowWrite::Delete(cur.version),
+                                    history_action: "recover",
+                                    history_attributes: None,
+                                    clears: state::models::JournalClear::Address,
+                                    journal: None,
+                                },
+                                Some(state::lock::process_holder()),
+                            )
+                            .await?;
+                        saved += 1;
                     }
-                },
+                    (None, _) => match old_op {
+                        // A replacement's old object that still exists: journaled (once), so the
+                        // next plan lists it, never cleared.
+                        Some(op) => {
+                            let journaled = backend
+                                .list_pending_ops(ws_id, state::lock::process_holder())
+                                .await?
+                                .iter()
+                                .any(|p| p.address == o.address && p.action == "replace-destroy");
+                            if !journaled {
+                                let planned = op.planned_json.as_deref().unwrap_or_default();
+                                executor::journal::assert_no_ephemeral_bytes(planned)?;
+                                backend.add_pending_op(&op).await?;
+                            }
+                        }
+                        None => {
+                            backend.clear_pending_ops(ws_id, &o.address).await?;
+                        }
+                    },
+                }
             }
+            anyhow::Ok((saved, conflicts, redacted))
         }
-        anyhow::Ok((saved, conflicts, redacted))
+        .await;
+        let (status, code) = match &rows {
+            Ok(_) => ("succeeded", None),
+            Err(_) => ("failed", Some("state_write_failed")),
+        };
+        let saved = rows.as_ref().map_or(0, |r| r.0);
+        let done = finish_run(backend, &run, status, saved, 0, code, None).await;
+        let rows = rows?;
+        done.map(|()| rows)
     }
     .await;
     release_run_locks(backend, &locks).await;
@@ -6596,11 +7063,12 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 }
             };
 
-            let result = with_workspace_lock(cli, &*backend, &ws.id, async {
-                let result = backend.import_tfstate(&ws.id, &state_json).await?;
-                record_import(&*backend, &ws.id, result.imported).await?;
-                Ok(result)
-            })
+            let result = with_workspace_lock(
+                cli,
+                &*backend,
+                &ws.id,
+                import_in_run(&*backend, &ws.id, &state_json),
+            )
             .await?;
 
             println!();

@@ -873,7 +873,7 @@ fn database_from_0_10_0_upgrades() {
     let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let version = w.query(&dir, "SELECT MAX(version) AS v FROM schema_migrations");
-    assert_eq!(version[0]["v"], 11);
+    assert_eq!(version[0]["v"], oxid::state::migration::LATEST_VERSION);
     std::fs::write(
         dir.join("main.tf"),
         "resource \"terraform_data\" \"kept\" {\n  input = \"from-0.11\"\n}\n",

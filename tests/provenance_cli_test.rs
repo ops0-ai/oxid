@@ -1115,8 +1115,13 @@ fn test_cli_interrupted_apply_exports_the_root_span() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Paused holding its locks, before the outputs.
-    wait_for(&db, d, "SELECT id FROM runs WHERE status = 'succeeded'");
+    // Paused holding its locks, before the outputs: both rows saved, the run (which ends after
+    // the outputs) still running.
+    wait_for(
+        &db,
+        d,
+        "SELECT id FROM runs WHERE status = 'running' AND (SELECT COUNT(*) FROM resources) = 2",
+    );
     // SAFETY: signals the oxid process this test started.
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     // Resumed once the interrupt is seen.

@@ -159,6 +159,16 @@ pub const CODES: &[Code] = &[
         "Rebase onto the commits that wrote these resources, or a human passes -allow-stale.",
     ),
     code(
+        "write_not_permitted",
+        "ask_human",
+        "This database login may not write these addresses; an administrator grants a scope with `oxid state grant-writer`.",
+    ),
+    code(
+        "migration_required",
+        "ask_human",
+        "The state database needs a migration only an administrator may apply: they run `oxid state migrate`.",
+    ),
+    code(
         "pin_not_satisfied",
         "fix",
         "Merge the pinned commit, commit your changes, or unpin the workspace.",
