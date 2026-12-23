@@ -44,12 +44,13 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
 }
 
 /// The Terraform workspaces other than `default` that hold state in the `backend_type`
-/// backend (s3, gcs and pg; none for the others, or when listing fails).
+/// backend (s3, gcs, azurerm and pg; none for the others, or when listing fails).
 pub async fn workspaces(backend_type: &str, settings: &Settings) -> Vec<String> {
     let settings = &effective(backend_type, settings.clone());
     let listed = match backend_type {
         "s3" => s3::workspaces(settings).await,
         "gcs" => gcs::workspaces(settings).await,
+        "azurerm" => azurerm::workspaces(settings).await,
         "pg" => pg::workspaces(settings).await,
         _ => Ok(Vec::new()),
     };
@@ -105,6 +106,32 @@ pub fn effective(backend_type: &str, mut settings: Settings) -> Settings {
                 "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
             ),
         ],
+        "azurerm" => &[
+            ("access_key", "ARM_ACCESS_KEY"),
+            ("sas_token", "ARM_SAS_TOKEN"),
+            ("environment", "ARM_ENVIRONMENT"),
+            ("metadata_host", "ARM_METADATA_HOST"),
+            ("subscription_id", "ARM_SUBSCRIPTION_ID"),
+            ("tenant_id", "ARM_TENANT_ID"),
+            ("client_id", "ARM_CLIENT_ID"),
+            ("client_id_file_path", "ARM_CLIENT_ID_FILE_PATH"),
+            ("client_secret", "ARM_CLIENT_SECRET"),
+            ("client_secret_file_path", "ARM_CLIENT_SECRET_FILE_PATH"),
+            ("client_certificate", "ARM_CLIENT_CERTIFICATE"),
+            ("client_certificate_path", "ARM_CLIENT_CERTIFICATE_PATH"),
+            ("use_msi", "ARM_USE_MSI"),
+            ("msi_endpoint", "ARM_MSI_ENDPOINT"),
+            ("use_oidc", "ARM_USE_OIDC"),
+            ("oidc_token", "ARM_OIDC_TOKEN"),
+            ("oidc_token_file_path", "ARM_OIDC_TOKEN_FILE_PATH"),
+            ("oidc_request_url", "ARM_OIDC_REQUEST_URL"),
+            ("oidc_request_url", "ACTIONS_ID_TOKEN_REQUEST_URL"),
+            ("oidc_request_token", "ARM_OIDC_REQUEST_TOKEN"),
+            ("oidc_request_token", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+            ("use_aks_workload_identity", "ARM_USE_AKS_WORKLOAD_IDENTITY"),
+            ("use_azuread_auth", "ARM_USE_AZUREAD"),
+            ("use_cli", "ARM_USE_CLI"),
+        ],
         _ => &[],
     };
     for (name, var) in vars {
@@ -123,7 +150,7 @@ pub(crate) fn not_supported(backend_type: &str) -> anyhow::Error {
         "unsupported",
         format!(
             "Backend type '{backend_type}' is not yet supported for remote state import \
-             (oxid reads local, s3, gcs, http, pg, remote and cloud).\n\
+             (oxid reads local, s3, gcs, azurerm, http, pg, remote and cloud).\n\
              Import it through tofu instead: `TF_WORKSPACE=<workspace> tofu state pull | oxid \
              import tfstate -`"
         ),

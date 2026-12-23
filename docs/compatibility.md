@@ -34,7 +34,7 @@ registry host), `git::` and `https://` archives, with `count`, `for_each`, `depe
 `providers` and nested modules. `oxid init` installs them into `.terraform/modules` and pins each
 by hash. `dynamic` blocks, template directives, `moved` and `removed` blocks, preconditions and
 postconditions, `replace_triggered_by`, `lifecycle { destroy = false }`, `terraform_data` and
-`terraform_remote_state` (local and s3 backends) all run. Since 0.8.0, `count` and `for_each` can
+`terraform_remote_state` (local, s3 and azurerm backends) all run. Since 0.8.0, `count` and `for_each` can
 read a managed resource's planned value, as in OpenTofu.
 
 New in 0.10.0, as in OpenTofu 1.11:
@@ -73,7 +73,7 @@ changed.
 | provider `for_each` | load |
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
 | variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |
-| state import from the `azurerm` backend and other backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |
+| state import from backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |
 | importing state that OpenTofu encrypted with a key provider other than `pbkdf2` (`aws_kms`, `gcp_kms`, `openbao`, `external`) | import; export it decrypted with `tofu state pull` and import that |
 | Windows (WSL works) | n/a |
 | Terragrunt (it reads `oxid -version` as a Terraform version and stops) | n/a |
@@ -81,11 +81,12 @@ changed.
 | module sources other than local, registry, git and https (`s3::`, `gcs::`, `hg::`) | `init` |
 
 From 0.11, these work: the `cloud` block and `backend "remote"` (state import from HCP Terraform,
-read only), state import from `gcs`, `http`, `pg` and an `s3` backend with `role_arn`,
+read only), state import from `gcs`, `http`, `pg`, `azurerm` (from 0.11.1) and an `s3` backend with `role_arn`,
 `assume_role` or `assume_role_with_web_identity`, `-backend-config`, and encrypting oxid's own
 state with a `pbkdf2`, `aws_kms` or `gcp_kms` key ([encryption at rest](encryption.md)).
 
-Azure (`azurerm`, `azapi`) has not been tested live.
+Azure (`azurerm`, `azapi`) has not been tested live. The `azurerm` backend reader is tested
+against the Azurite storage emulator and local stand-ins for Azure AD.
 
 ## Module corpus results
 

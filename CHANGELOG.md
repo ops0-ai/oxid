@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (0.11.1)
+
+- **State import from the `azurerm` backend.** `oxid init`, `oxid sync`, `oxid import tfstate` without a path and `terraform_remote_state` read Azure Blob state as OpenTofu lays it out (`key` for `default`, `<key>env:<workspace>` for the others; other workspaces are listed after an import). Authentication follows OpenTofu's order: `access_key`, `sas_token`, then an Azure AD credential (client secret, OIDC, managed identity, AKS workload identity, the Azure CLI), used for the blob with `use_azuread_auth` or to list the account key through Resource Manager. `environment` and `metadata_host` select the cloud, and the `ARM_*` variables are read. Reads take no blob lease and leave one in place. A client certificate is refused by name. Tested against the Azurite emulator, not live Azure.
+
 ## v0.11.0 (2026-12-23)
 
 ### Upgrading from 0.10
