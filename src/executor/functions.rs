@@ -1656,26 +1656,54 @@ fn clean(path: &str) -> String {
 /// Path separators: Go's `filepath` also takes `\\` on Windows.
 const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
 
+/// Go's `filepath.Base`.
 fn basename(path: &str) -> String {
     if path.is_empty() {
         return ".".into();
     }
     let trimmed = path.trim_end_matches(SEPARATORS);
-    if trimmed.is_empty() {
-        return std::path::MAIN_SEPARATOR_STR.into();
+    let trimmed = &trimmed[volume_len(trimmed)..];
+    let base = trimmed.rsplit(SEPARATORS).next().unwrap_or(trimmed);
+    match base.is_empty() {
+        true => std::path::MAIN_SEPARATOR_STR.into(),
+        false => base.to_string(),
     }
-    trimmed
-        .rsplit(SEPARATORS)
-        .next()
-        .unwrap_or(trimmed)
-        .to_string()
 }
 
+/// Go's `filepath.Dir`: the volume (Windows) as it is, then the rest up to its last separator,
+/// cleaned.
 fn dirname(path: &str) -> String {
-    match path.rfind(SEPARATORS) {
-        Some(i) => to_native(clean(&to_slash(&path[..=i]))),
-        None => ".".into(),
+    let vol = volume_len(path);
+    let rest = &path[vol..];
+    let end = rest.rfind(SEPARATORS).map_or(0, |i| i + 1);
+    let dir = to_native(clean(&to_slash(&rest[..end])));
+    match dir == "." && vol > 2 {
+        true => path[..vol].to_string(),
+        false => format!("{}{dir}", &path[..vol]),
     }
+}
+
+/// The length of the volume name at the start of `path` (Go's `volumeNameLen`): `C:`, or
+/// `\\host\share` (either separator) on Windows; 0 elsewhere.
+// shortcut: device paths (`\\?\`, `\\.\UNC\`) are read as UNC names; Go names their
+// volume a little differently.
+fn volume_len(path: &str) -> usize {
+    if !cfg!(windows) {
+        return 0;
+    }
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 2 && b[1] == b':' {
+        return 2;
+    }
+    if b.len() < 2 || !sep(b[0]) || !sep(b[1]) {
+        return 0;
+    }
+    // `\\host\share`: up to the second separator after the leading two.
+    (2..b.len())
+        .filter(|&i| sep(b[i]))
+        .nth(1)
+        .unwrap_or(b.len())
 }
 
 /// A cleaned `/` path in the platform's form, as Go's `filepath.Clean` returns it: `\\` on

@@ -38,6 +38,14 @@ impl SqliteBackend {
             crate::private_fs::open_append(Path::new(db_path))
                 .with_context(|| format!("Failed to create state database at {}", db_path))?;
         }
+        // Windows: SQLite creates -wal and -shm with the directory's inherited permissions
+        // (and deletes them on close), so each open creates them owner-only first; empty ones
+        // are what SQLite starts from.
+        #[cfg(windows)]
+        for suffix in ["-wal", "-shm"] {
+            crate::private_fs::open_append(Path::new(&format!("{db_path}{suffix}")))
+                .with_context(|| format!("Failed to create {db_path}{suffix}"))?;
+        }
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open state database at {}", db_path))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;

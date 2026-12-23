@@ -183,7 +183,8 @@ jobs:
 
       - name: Run tests
         # The bash scripts under tests/e2e/ and the tests that need unix tools are unix only.
-        run: cargo test --all-features
+        # Every failing test in one run.
+        run: cargo test --all-features --no-fail-fast
 
   build:
     name: Build

@@ -162,8 +162,8 @@ jobs:
           restore-keys: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-
 
       - name: Build
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
+        # Stack size and static C runtime come from .cargo/config.toml (no RUSTFLAGS here, which
+        # would replace them).
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Package binary
@@ -343,8 +343,9 @@ jobs:
           git commit -m "oxid ${VERSION}"
           git push origin HEAD:main
 
-  # Signatures, provenance and an SBOM per tarball (design 0007, section 9.2). The 12 assets
-  # above are not touched: each target adds <tarball>.sigstore.json and <artifact>.cdx.json.
+  # Signatures, provenance and an SBOM per tarball (design 0007, section 9.2). The 14 assets
+  # above (six tarballs and the Windows zip, each with its .sha256) are not touched: each
+  # target adds <archive>.sigstore.json and <artifact>.cdx.json (attest-windows for the zip).
   attest:
     name: Sign and attest ${{ matrix.artifact }}
     needs: release

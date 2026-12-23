@@ -8,11 +8,13 @@
 - On Windows, providers are reached over go-plugin's automatic mutual TLS on their loopback port,
   so other local users cannot call them; a provider that does not offer TLS is refused.
 - On Windows, `local-exec` without `interpreter` runs `cmd /C`, as OpenTofu does; providers and
-  `local-exec` commands run in Job Objects, so Ctrl-C and an exit kill what they started, and
-  providers die with oxid however it ends.
-- On Windows, state, plan and log files and the working directory get an owner-only DACL (the
-  owner and SYSTEM), Ctrl-Break and closing the console stop a run as Ctrl-C does, and a lock
-  holder that exited is detected so its locks are taken over at once.
+  `local-exec` commands run in Job Objects, so an interrupt kills them with what they started,
+  and providers (with what they started) die with oxid however it ends.
+- On Windows, state, plan and log files, the SQLite `-wal` and `-shm` files and the working
+  directory are created with an owner-only DACL (the owner and SYSTEM). Ctrl-Break stops a run
+  as Ctrl-C does; closing the console window stops it at once, as a second Ctrl-C does
+  (Windows ends the process seconds later). The locks of a run that was killed are taken over
+  when their lease expires (no early takeover on Windows).
 - On Windows, the CLI configuration is read from `%APPDATA%\tofu.rc` (or `terraform.rc`) and
   `%APPDATA%\terraform.d`, implicit provider directories include `%APPDATA%\terraform.d\plugins`,
   module downloads read `%USERPROFILE%\_netrc`, Google application default credentials come from

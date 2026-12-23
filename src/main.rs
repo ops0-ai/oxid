@@ -4283,10 +4283,7 @@ struct StdoutToStderr(Option<std::fs::File>);
 
 impl StdoutToStderr {
     fn new() -> Result<Self> {
-        match os_process::redirect_stdout(false) {
-            Ok(saved) => Ok(Self(Some(saved))),
-            Err(e) => bail!("cannot redirect stdout: {e}"),
-        }
+        Ok(Self(Some(os_process::redirect_stdout(false)?)))
     }
 }
 

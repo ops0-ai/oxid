@@ -27,14 +27,21 @@ settings, Environment Variables).
 oxid --version
 ```
 
+`oxid.exe` has no Authenticode signature (releases are signed with Sigstore instead, see
+[verifying a release](verifying-a-release.md)), so Windows SmartScreen may warn the first time
+you run a copy downloaded with a browser ("More info", then "Run anyway"), and some antivirus
+products may hold it for a scan. `install.ps1` downloads with PowerShell, which does not mark
+the file as downloaded from the internet.
+
 ## What differs from Linux and macOS
 
 | Area | On Windows |
 |---|---|
 | Providers | oxid downloads the `windows_amd64` build of each provider and reaches it over go-plugin's automatic mutual TLS on a loopback port, as Terraform and OpenTofu do. A provider too old to offer TLS is refused. |
 | `local-exec` | Without `interpreter`, commands run with `cmd /C`, OpenTofu's default on Windows. Set `interpreter = ["PowerShell", "-Command"]` for PowerShell. |
-| Ctrl-C | Ctrl-C, Ctrl-Break and closing the console window stop a run the same way: providers are asked to stop, state locks are released. Providers and `local-exec` commands run in Job Objects, so what they started is killed with them. |
-| File permissions | The state database, plan files, logs and the working directory (`.oxid`) are created with an access list for their owner and SYSTEM only, in place of the permissions inherited from the parent directory. oxid does not warn about an existing file that others can read, as it does on Unix. |
+| Ctrl-C | Ctrl-C and Ctrl-Break stop a run the same way: providers are asked to stop, what they report is saved, state locks are released. Closing the console window stops it at once, as a second Ctrl-C does, since Windows ends the process a few seconds later. Providers and `local-exec` commands run in Job Objects: an interrupt kills them with what they started, and providers also die with oxid however it ends. |
+| Killed runs | The locks of a run that was killed (Task Manager, a crash) are taken over when their lease expires; on Linux and macOS oxid takes them over at once when the process is gone. |
+| File permissions | The state database (with its `-wal` and `-shm` files), plan files, logs and the working directory (`.oxid`) are created with an access list for their owner and SYSTEM only, in place of the permissions inherited from the parent directory. oxid does not warn about an existing file that others can read, as it does on Unix. |
 | CLI configuration | `%APPDATA%\tofu.rc` (or `terraform.rc`) and the `*.tfrc` files of `%APPDATA%\terraform.d` (`credentials.tfrc.json` among them), unless `TF_CLI_CONFIG_FILE` names one. |
 | Provider directories | `%APPDATA%\terraform.d\plugins` and `%APPDATA%\HashiCorp\Terraform\plugins`, besides the ones you configure. |
 | Module downloads | Credentials from `%USERPROFILE%\_netrc` (or `NETRC`). A symlink in a module archive is extracted as a copy of the file it names (inside the package). |
