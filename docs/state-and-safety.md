@@ -54,9 +54,18 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
   ```
   Error: null_resource.a: Unsupported argument: An argument named "trigers" is not expected here.
   ```
-- **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, `oxid show`, `state show` and logs (saved plan files hold it in plain text, as Terraform's do, and are written 0600), and an output that exposes one must say `sensitive = true`. Marks follow the configuration and the provider's schema, as in OpenTofu: a value a provider computes from a sensitive input (`terraform_data.output`, a `random_pet.id` with a sensitive `prefix`) is not marked unless the schema calls that attribute sensitive, so it shows in plain text in `state show`, `oxid query` and history, and an output of it needs no `sensitive = true`. Wrap it in `sensitive()` where you use it.
+- **Secrets tracked by reference.** A value is sensitive when it comes from a sensitive variable or attribute, through any function, local or loop. It's masked in plans, `oxid show`, `state show` and logs (saved plan files hold it in plain text, as Terraform's do, and are written 0600, unless [encryption at rest](encryption.md) is on, which encrypts them), and an output that exposes one must say `sensitive = true`. Marks follow the configuration and the provider's schema, as in OpenTofu: a value a provider computes from a sensitive input (`terraform_data.output`, a `random_pet.id` with a sensitive `prefix`) is not marked unless the schema calls that attribute sensitive, so it shows in plain text in `state show`, `oxid query` and history, and an output of it needs no `sensitive = true`. Wrap it in `sensitive()` where you use it.
 - **Removed means destroyed.** Resources dropped from config, or a lowered `count`, are planned as deletes and destroyed before anything they depend on is replaced. A resource with `lifecycle { destroy = false }` (kept in state with each instance) is only forgotten, there and on destroy. Adding or removing `count` moves the resource instead of recreating it.
 - **A crash is an error, not a hang.** If a provider dies mid-apply, the run fails within seconds and keeps what finished. Integers past 64 bits reach providers exactly, as in OpenTofu.
+
+### When a run fails or dies
+
+What is atomic: each resource's row, its history row and its journal entry are written together. What is not: a whole run, and a replacement that destroys before it creates. Nothing rolls back, as in Terraform, but nothing is created twice, and the next command tells you what may exist.
+
+- **A provider error** fails that resource; what finished is kept, and resources that depend on the failed one are skipped. Run `oxid plan` again.
+- **Ctrl-C (or SIGTERM)** starts nothing new and asks providers to stop the operations in progress. What they report is saved; an object a create left half-made is kept as tainted. The command exits 130 and releases its locks. A second Ctrl-C stops at once, which can leave resources that exist but are not in state.
+- **A failed state write** (the database went away) keeps the objects the provider returned in `.oxid/errored-<run_id>.json`. `oxid state recover .oxid/errored-<run_id>.json` saves them.
+- **A killed process** (`kill -9`, a lost machine) leaves its operations in the journal. Plans and applies that would touch those addresses are refused until you resolve them: if the object exists, import it (`oxid import`), and if it does not, `oxid state pending clear <address>`. Its locks are released by the next command on the same host, or expire 10 minutes after their last renewal elsewhere, and the run is marked `crashed`.
 
 ### Provisioners run what the configuration names
 
