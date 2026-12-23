@@ -31,7 +31,7 @@ jobs:
         # Pin the action to a full commit SHA of ops0-ai/oxid.
         uses: ops0-ai/oxid/integrations/github-actions@0000000000000000000000000000000000000000
         with:
-          version: 0.8.0
+          version: 0.11.0
           working-directory: infra
           reason: "plan for PR #${{ github.event.pull_request.number }}" # recorded from oxid 0.9.0
         env:

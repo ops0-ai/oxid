@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  OXID_VERSION: 0.8.0
+  OXID_VERSION: 0.11.0
 
 jobs:
   plan:

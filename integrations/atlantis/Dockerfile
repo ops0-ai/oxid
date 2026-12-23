@@ -1,9 +1,9 @@
 # Atlantis with oxid: the checksum-verified oxid release binary, and repos.yaml as the server's
 # repo config.
-#   docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.10.0 .
+#   docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.0 .
 ARG ATLANTIS_IMAGE=ghcr.io/runatlantis/atlantis:v0.50.0
 FROM ${ATLANTIS_IMAGE}
-ARG OXID_VERSION=v0.10.0
+ARG OXID_VERSION=v0.11.0
 ARG TARGETARCH
 USER root
 RUN set -eu; \

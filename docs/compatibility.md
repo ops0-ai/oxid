@@ -70,7 +70,7 @@ changed.
 | `remote-exec` and `file` provisioners, and `connection` blocks that use them (WinRM included) | when a plan would run one: a create, or with `when = destroy` a delete |
 | `ephemeral` resources | when a plan expands one to instances, or cannot tell how many |
 | override files (`override.tf`, `*_override.tf`) | load |
-| provider `for_each` | plan, when the provider is configured (not by name) |
+| provider `for_each` | load |
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
 | variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |
 | state import from the `azurerm` backend and other backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |
