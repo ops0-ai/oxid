@@ -162,8 +162,11 @@ backend's credentials and network access.
 ## 5. Going back
 
 `oxid state export` writes the selected workspace's state as a Terraform state file. A workspace
-imported from Terraform state keeps that state's lineage, and each export writes a serial above
-every earlier one, so a plain push takes it, also right after the import:
+imported from Terraform state keeps that state's lineage, and each export writes a serial 1000
+above the highest one oxid imported, synced or wrote, so a plain push takes it, also right after
+the import. Terraform and OpenTofu only need a higher serial on push, so the gap is harmless, and
+no Terraform apply from the state oxid read reaches that serial: oxid can tell its own pushed
+export from a teammate's apply (below).
 
 ```bash
 oxid state export -out=oxid.tfstate
