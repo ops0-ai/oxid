@@ -824,6 +824,7 @@ fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<Provide
 
     let name = labels[0].clone();
     let mut alias = None;
+    let mut for_each = None;
     let mut config = HashMap::new();
     let mut block_paths = HashSet::new();
 
@@ -834,13 +835,7 @@ fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<Provide
                 if key == "alias" {
                     alias = Some(expr_to_string(&attr.expr));
                 } else if key == "for_each" {
-                    // Before anything is imported or planned: as an argument it would reach
-                    // the provider, and its instances' resources one configuration.
-                    anyhow::bail!(
-                        "provider \"{name}\": `for_each` in a provider block (OpenTofu 1.9's \
-                         provider instances) is not supported yet. Nothing was imported or \
-                         changed; keep this configuration on OpenTofu for now."
-                    );
+                    for_each = Some(hcl_expr_to_expression(&attr.expr)?);
                 } else {
                     config.insert(key.to_string(), hcl_expr_to_expression(&attr.expr)?);
                 }
@@ -853,12 +848,19 @@ fn parse_provider_block(block: &hcl::Block, file: &str) -> Result<Option<Provide
         }
     }
 
+    if for_each.is_some() && alias.is_none() {
+        bail!(
+            "provider \"{name}\": Alias required when using \"for_each\": The for_each \
+             argument is allowed only for provider configurations with an alias."
+        );
+    }
+
     Ok(Some(ProviderConfig {
         name: name.clone(),
         source: format!("hashicorp/{}", name),
         version_constraint: None,
         alias,
-        for_each: None,
+        for_each,
         config,
         block_paths: (!file.ends_with(".json")).then_some(block_paths),
     }))

@@ -70,6 +70,12 @@
   refuses them. A root provider configuration may read one (opened before that provider is
   configured, closed when the providers stop). They were refused when a plan expanded one to
   instances.
+- Provider `for_each` (OpenTofu 1.9): one provider instance per key, selected with
+  `provider = aws.r[each.key]` and passed to modules in `providers`, with the instance's
+  provider on each state instance as OpenTofu writes it (imported and exported), OpenTofu's
+  static `for_each` rules, its "Provider instance not present" refusal and its warnings when a
+  resource or module call shares the provider's `for_each`. A child module's own `provider`
+  block with `for_each` is still refused.
 
 ## v0.11.0 (2026-12-23)
 

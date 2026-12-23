@@ -635,6 +635,15 @@ impl ResourceEngine {
         // The files functions read, for a saved plan to check at apply.
         env.reads = Some(Arc::default());
         env.functions = Some(self.provider_functions(workspace));
+        // shortcut: printed with the deprecation warnings, so `-deprecation=module:none` hides
+        // them too; give PlanSummary its own warnings if that matters.
+        for (summary, detail) in resource_graph::provider_for_each_warnings(workspace) {
+            env.note_deprecation(super::functions::Deprecation {
+                summary,
+                detail,
+                local: true,
+            });
+        }
         // Parsed once: the data sources read to expand and the prior states take them.
         let mut stored: HashMap<String, StoredInstance> = rows
             .iter()
@@ -675,6 +684,7 @@ impl ResourceEngine {
             imports,
             ..
         } = built;
+        self.refuse_missing_provider_instances(&graph).await?;
         // A refresh-only plan imports nothing, as it plans nothing.
         let imports = match opts.refresh_only {
             true => HashMap::new(),
@@ -3544,6 +3554,57 @@ impl ResourceEngine {
         read.into_iter().map(|(a, r)| Ok((a.clone(), r?))).collect()
     }
 
+    /// OpenTofu's refusal of a resource or data source instance whose provider `for_each`
+    /// instance is not configured (its key is not in the provider's `for_each`).
+    async fn refuse_missing_provider_instances(
+        &self,
+        graph: &resource_graph::ResourceGraph,
+    ) -> Result<()> {
+        for node in graph.node_weights() {
+            let (DagNode::Resource {
+                address,
+                provider_source,
+                ..
+            }
+            | DagNode::DataSource {
+                address,
+                provider_source,
+                ..
+            }) = node
+            else {
+                continue;
+            };
+            let keyed = crate::provider::manager::split_instance(provider_source)
+                .1
+                .is_some_and(|alias| alias.contains('['));
+            if keyed && !self.provider_manager.is_running(provider_source).await? {
+                anyhow::bail!("{}", self.instance_not_present(address, provider_source)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// OpenTofu's "Provider instance not present" for `address`, whose provider instance
+    /// `instance` (`hashicorp/aws.r["x"]`) is not configured.
+    fn instance_not_present(&self, address: &str, instance: &str) -> Result<String> {
+        let key = self.provider_manager.instance_key(instance)?;
+        let (source, alias) = crate::provider::manager::split_instance(&key);
+        let at = format!("provider[\"{source}\"].{}", alias.unwrap_or_default());
+        Ok(format!(
+            "Provider instance not present: To work with {address} its original provider \
+             instance at {at} is required, but it has been removed. This occurs when an element \
+             is removed from the provider configuration's for_each collection while objects \
+             created by that the associated provider instance still exist in the state. Re-add \
+             the for_each element to destroy {address}, after which you can remove the provider \
+             configuration again.\n\nThis is commonly caused by using the same for_each \
+             collection both for a resource (or its containing module) and its associated \
+             provider configuration. To successfully remove an instance of a resource it must \
+             be possible to remove the corresponding element from the resource's for_each \
+             collection while retaining the corresponding element in the provider's for_each \
+             collection."
+        ))
+    }
+
     /// Start the providers of orphaned instances that no configured resource uses, from the
     /// provider recorded in state. An aliased provider still needs its `provider` block.
     async fn start_orphan_providers(
@@ -3574,6 +3635,9 @@ impl ResourceEngine {
                 );
             }
             let (source, alias) = crate::provider::manager::split_instance(provider_source);
+            if alias.is_some_and(|a| a.contains('[')) {
+                anyhow::bail!("{}", self.instance_not_present(address, provider_source)?);
+            }
             if let Some(alias) = alias {
                 anyhow::bail!(
                     "{address} is no longer in the configuration, and destroying it needs its provider configuration `{source}` with alias `{alias}`: keep that `provider` block until it is destroyed"
@@ -3646,12 +3710,25 @@ impl ResourceEngine {
         // Connection keys, so `hashicorp/aws` and `registry.terraform.io/hashicorp/aws` match
         let mut keys = std::collections::HashSet::new();
         let pm = &self.provider_manager;
+        // A `for_each` block is one instance per key (`aws.r["x"]`), each configured with its
+        // `each`.
+        let mut blocks = Vec::new();
         for provider in &workspace.providers {
-            let label = match provider.alias {
+            match resource_graph::provider_instances(provider, &workspace.locals, &ctx)? {
+                None => blocks.push((provider, provider.alias.clone(), None)),
+                Some(each) => blocks.extend(each.into_iter().map(|(k, v)| {
+                    let alias = format!("{}[\"{k}\"]", provider.alias.as_deref().unwrap_or(""));
+                    let index = crate::config::types::ResourceIndex::ForEach(k, Arc::new(v));
+                    (provider, Some(alias), Some(index))
+                })),
+            }
+        }
+        for (provider, alias, index) in blocks {
+            let label = match alias {
                 Some(ref alias) => format!("{}.{}", provider.name, alias),
                 None => provider.name.clone(),
             };
-            let instance = instance_source(&provider.source, provider.alias.as_deref());
+            let instance = instance_source(&provider.source, alias.as_deref());
             if !keys.insert(pm.instance_key(&instance)?) {
                 anyhow::bail!(
                     "duplicate provider configuration `{}`: give each extra `provider \"{}\"` block a distinct alias",
@@ -3663,8 +3740,9 @@ impl ResourceEngine {
                 deferred.push(provider);
                 continue;
             }
-            let configured = attributes_to_value(&provider.config, &ctx)
-                .with_context(|| format!("provider \"{}\": invalid configuration", label))?;
+            let configured =
+                attributes_to_value(&provider.config, &ctx.clone().with_index(index.as_ref()))
+                    .with_context(|| format!("provider \"{}\": invalid configuration", label))?;
             // Its marked values mask provider text and log lines (Configure's included).
             super::eval::note_marked(&configured);
             let user_config = super::eval::to_json(&configured)
@@ -3760,7 +3838,9 @@ impl ResourceEngine {
             .chain(&workspace.ephemerals)
         {
             let local_name = resource_graph::provider_local_name(r);
-            if let Some((_, alias)) = r.provider_ref.as_deref().and_then(|p| p.split_once('.')) {
+            let configuration =
+                (r.provider_ref.as_deref()).map(|p| resource_graph::split_provider_key(p).0);
+            if let Some((_, alias)) = configuration.and_then(|p| p.split_once('.')) {
                 if !workspace
                     .providers
                     .iter()
@@ -6943,6 +7023,7 @@ fn provider_configs(
             );
             let mut e = serde_json::json!({ "name": in_child, "full_name": fqn });
             e["module_address"] = serde_json::json!(child_path);
+            let in_parent = resource_graph::split_provider_key(in_parent).0;
             let from = source_provider_key(&provider_key(in_parent, path), &fqn, m);
             m.insert(provider_key(in_child, &child_path), (e, from));
         }
@@ -6997,6 +7078,7 @@ fn module_configuration(
     let local_sources = build_provider_map(ws);
     let resource_key = |r: &crate::config::types::ResourceConfig| {
         let local = (r.provider_ref.as_deref())
+            .map(|p| resource_graph::split_provider_key(p).0)
             .unwrap_or_else(|| r.resource_type.split('_').next().unwrap_or("aws"));
         provider_key(local, path)
     };

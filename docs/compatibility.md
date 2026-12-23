@@ -54,6 +54,15 @@ New in 0.10.0, as in OpenTofu 1.11:
 - `terraform { encryption { ... } }`, accepted with a warning and used to read encrypted state;
   `enforced = true` refuses the commands that write oxid's state, which oxid does not encrypt.
 
+Provider `for_each` (OpenTofu 1.9) works as in OpenTofu: `provider "aws" { alias = "by_region"
+for_each = var.regions; region = each.value }` starts and configures one provider instance per
+key, selected with `provider = aws.by_region[each.key]` and passed to modules with `providers = {
+aws = aws.by_region["eu"] }` (or `[each.key]` on a module call with `for_each`). The
+`for_each` may read variables and locals only. State records each instance's provider
+(`provider["registry.opentofu.org/hashicorp/aws"].by_region["eu"]`) on the instance, as
+OpenTofu writes it, and `import tfstate` and `state export` keep it. Removing a key that
+resources still use is refused, with OpenTofu's "Provider instance not present".
+
 Provider-defined functions (`provider::<name>::<function>`, also with an alias) call the provider
 that `required_providers` names in the calling module, as OpenTofu does: `oxid init` installs and
 locks a provider used only for its functions. A provider configuration passed to a child module
@@ -70,7 +79,7 @@ changed.
 |---|---|
 | `remote-exec` and `file` provisioners, and `connection` blocks that use them (WinRM included) | when a plan would run one: a create, or with `when = destroy` a delete |
 | override files (`override.tf`, `*_override.tf`) | load |
-| provider `for_each` | load |
+| `for_each` on a child module's own `provider` block (declare the instances in the root module and pass each one in `providers`) | load |
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
 | variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |
 | state import from backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |

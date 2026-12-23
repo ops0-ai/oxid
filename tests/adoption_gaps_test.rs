@@ -203,43 +203,6 @@ fn pg_destroy_destroys_deposed_objects() {
     }
 }
 
-/// Provider `for_each` (OpenTofu 1.9): refused at init, before anything is imported, never
-/// passed to the provider as an argument.
-#[test]
-fn provider_for_each_is_refused_before_import() {
-    let db = Db::Sqlite;
-    let dir = tempfile::TempDir::new().unwrap();
-    let d = dir.path();
-    std::fs::write(
-        d.join("main.tf"),
-        r#"variable "regions" {
-  type    = set(string)
-  default = ["a", "b"]
-}
-provider "terraform" {
-  alias    = "by_region"
-  for_each = var.regions
-}
-resource "terraform_data" "r" {
-  input = "v2"
-}
-"#,
-    )
-    .unwrap();
-    std::fs::write(d.join("terraform.tfstate"), deposed_state()).unwrap();
-    let o = oxid(&db, d, &["init"]);
-    assert!(!o.status.success(), "{}", text(&o));
-    let out = text(&o);
-    assert!(out.contains("`for_each` in a provider block"), "{out}");
-    assert!(out.contains("not supported yet"), "{out}");
-    let list = oxid(&db, d, &["state", "list"]);
-    assert!(
-        String::from_utf8_lossy(&list.stdout).trim().is_empty(),
-        "{}",
-        text(&list)
-    );
-}
-
 /// A resource whose provider left the configuration (only the state names it): init installs
 /// and locks that provider as OpenTofu does, and the plan destroys the resource.
 fn orphan_providers_are_installed_from_state(db: &Db) {

@@ -3610,7 +3610,7 @@ fn tfstate_row(
     let mut row = ResourceState::new(workspace_id, &r.resource_type, &r.name, address);
     row.module_path = r.module_path().to_string();
     row.resource_mode = r.mode.clone();
-    row.provider_source = r.provider.clone();
+    row.provider_source = instance.provider_of(r).to_string();
     row.index_key = super::models::tfstate_index_key(instance.index_key.as_ref());
     row.status = instance.row_status().to_string();
     row.attributes_json = serde_json::to_string(&instance.attributes)?;
