@@ -53,8 +53,12 @@ my-agent | apply     | succeeded
 
 On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, HTTP, pg, or HCP
 Terraform, read only); then `oxid plan` and `oxid apply` as usual. See
-[migrating](docs/migrating.md). Also: `brew install ops0-ai/tap/oxid`, or binaries on the [releases page](https://github.com/ops0-ai/oxid/releases)
-(signed: see [verifying a release](docs/verifying-a-release.md)).
+[migrating](docs/migrating.md). Also: Homebrew (`brew tap ops0-ai/tap && brew trust ops0-ai/tap && brew install oxid`; `brew trust`
+only on Homebrew versions that ask for it), or binaries on the
+[releases page](https://github.com/ops0-ai/oxid/releases) (signed: see
+[verifying a release](docs/verifying-a-release.md)). The script needs `bash` and `curl` (minimal
+images such as Alpine or `debian:slim` lack them); on Linux with a glibc older than 2.31 it installs
+the static musl build.
 
 ## Status
 
