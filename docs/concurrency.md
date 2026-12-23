@@ -50,9 +50,16 @@ At plan, and again at apply under the resource locks, oxid refuses (`stale_confi
   delete), or move one with a `moved` block (it counts as an update).
 
 "Contains" means the writer's commit is this commit, its parent, or an ancestor of it. A commit
-in this history with exactly the writer's tree counts too, so a squash merge, a rebase or an
-Atlantis merge checkout of the writer's branch is recognized (when the main line had not moved in
-between).
+in this history made after the writer's run with exactly the writer's tree counts too, or (with
+the full history) one with exactly the writer's configuration files. So a squash merge, a rebase
+or an Atlantis merge checkout of the writer's branch is recognized when the main line had not
+moved in between, or had moved only outside the configuration's files. A writer that put the
+configuration back to an older state (a branch that only deletes a block, or sets an attribute
+back) is never matched this way: an older commit with the same files proves nothing.
+
+When the main line moved in the configuration's own files before a squash merge or rebase, the
+resources that branch wrote are refused once: pass `-allow-stale-for=<address>` for each (the
+refusal lists them). Those resources then record the new commit, and later changes need no flag.
 
 **Creating a new resource is never refused.** Two branches that each add a resource can both
 apply.
@@ -165,9 +172,14 @@ above.
 | Case | Update | Replace, delete, re-create |
 |---|---|---|
 | The resource has no recorded commit (written before 0.11, imported from Terraform state, or from outside a git repository) | allowed, with a warning | allowed, with a warning |
-| The writer's commit is missing here (a shallow or partial clone, or more than 2000 commits back) | allowed with a warning, and the row keeps its writer; refused if the writer ran after this commit was made | **refused**: fetch the full history |
+| The writer's commit is missing here (a shallow or partial clone, or more than 2000 commits back) | allowed with a warning; the row keeps its writer and records the run that changed it. Refused (`newer_writer`) when this commit is not newer than the row's last change (an old job re-run) | **refused**: fetch the full history |
 | This configuration is not in a git repository (a tarball in CI), or git fails | **refused** | **refused** |
 | The writer applied uncommitted changes from another checkout | **refused** | **refused** |
+
+A row changed by such a shallow update also needs, from every later configuration, the commit of
+the run that changed it: an older checkout that contains the writer but not that commit would undo
+the change, so it is refused (`last_change_not_contained`). A depth-1 job of the next commit sees
+that commit as its parent and keeps updating.
 
 A writer with uncommitted changes is trusted only by its own checkout. Once that work is committed and the resource is written again by a clean apply, the mark clears and other checkouts can change it.
 
@@ -189,7 +201,7 @@ oxid workspace unpin
 
 - Plans and applies are refused (`pin_not_satisfied`) when the configuration's commit does not
   contain the pinned commit. An apply is also refused from a checkout with uncommitted changes.
-- With `-advance`, each apply that applies a whole commit moves the pin to that commit. A
+- With `-advance`, each apply that applies a whole commit moves the pin to that commit, also when it has no changes. A
   `-target` or `-exclude` apply applies only part of a commit, so the pin stays (with a warning).
   Applies to an advancing workspace take the workspace lock, so they run one at a time, and after each whole apply the infrastructure matches the pinned commit.
 - Destroy and refresh-only plans are not checked against the pin.
