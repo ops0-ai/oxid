@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only token for every job: CI only builds and tests.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
