@@ -502,8 +502,14 @@ async fn fetch_state(
                 .await?
                 .state)
         }
-        // The reader refuses what it does not implement.
+        // OpenTofu's settings only; the reader refuses those it does not implement.
         "azurerm" => {
+            let known = crate::state::backends::azurerm::SETTINGS;
+            if let Some(other) = settings.keys().find(|k| !known.contains(&k.as_str())) {
+                bail!(
+                    "Invalid backend configuration: The given configuration is not valid for backend \"azurerm\": unsupported attribute \"{other}\"."
+                );
+            }
             let mut json = crate::state::backends::Settings::new();
             for (k, v) in settings {
                 json.insert(k.clone(), crate::executor::eval::to_json(v)?);

@@ -12,6 +12,40 @@ use crate::cloud_auth::azure;
 /// The Blob service version oxid speaks (bearer tokens need 2017-11-09 or later).
 const VERSION: &str = "2021-12-02";
 
+/// The settings of OpenTofu 1.11's azurerm backend (`terraform_remote_state` refuses others).
+pub const SETTINGS: &[&str] = &[
+    "storage_account_name",
+    "container_name",
+    "key",
+    "metadata_host",
+    "environment",
+    "access_key",
+    "sas_token",
+    "snapshot",
+    "resource_group_name",
+    "client_id",
+    "client_id_file_path",
+    "endpoint",
+    "timeout_seconds",
+    "subscription_id",
+    "tenant_id",
+    "client_certificate",
+    "client_certificate_password",
+    "client_certificate_path",
+    "client_secret",
+    "client_secret_file_path",
+    "use_msi",
+    "msi_endpoint",
+    "use_oidc",
+    "oidc_token",
+    "oidc_token_file_path",
+    "oidc_request_url",
+    "oidc_request_token",
+    "use_aks_workload_identity",
+    "use_azuread_auth",
+    "use_cli",
+];
+
 /// The blob name of `workspace`'s state, as OpenTofu writes it.
 pub fn blob_name(settings: &Settings, workspace: &str) -> String {
     let key = text(settings, "key").unwrap_or("");
@@ -34,6 +68,7 @@ struct Container {
     url: reqwest::Url,
     auth: Auth,
     client: reqwest::Client,
+    timeout: std::time::Duration,
 }
 
 impl Container {
@@ -45,15 +80,21 @@ impl Container {
             bail!("backend \"azurerm\": `storage_account_name` and `container_name` must be set");
         };
         check_names(account, container)?;
+        azure::check_switches(settings)?;
+        let timeout = azure::timeout(settings)?;
         let cloud = azure::cloud(settings).await?;
         let scheme = match super::test_plain_http() {
             true => "http",
             false => "https",
         };
-        let url = format!(
-            "{scheme}://{account}.blob.{}/{container}",
-            cloud.storage_suffix
-        );
+        let url = match test_blob_url() {
+            // Path style, as the Azurite emulator serves it: `<base>/<account>/<container>`.
+            Some(base) => format!("{}/{account}/{container}", base.trim_end_matches('/')),
+            None => format!(
+                "{scheme}://{account}.blob.{}/{container}",
+                cloud.storage_suffix
+            ),
+        };
         let url = reqwest::Url::parse(&url)
             .with_context(|| format!("backend \"azurerm\": bad blob endpoint {url}"))?;
         let auth = if let Some(key) = text(settings, "access_key") {
@@ -70,6 +111,7 @@ impl Container {
             url,
             auth,
             client: super::client(false)?,
+            timeout,
         })
     }
 
@@ -103,7 +145,7 @@ impl Container {
             Auth::Bearer(token) => Some(format!("Bearer {token}")),
             Auth::Sas(_) => None,
         };
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url).timeout(self.timeout);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -117,6 +159,15 @@ impl Container {
     fn shown(&self, blob: &str) -> String {
         format!("{}/{blob}", self.url)
     }
+}
+
+/// A debug build's blob service base URL for tests (`OXID_TEST_AZURE_BLOB_URL`, with
+/// `OXID_TEST_PLAIN_HTTP`); always `None` in release builds.
+fn test_blob_url() -> Option<String> {
+    (super::test_plain_http())
+        .then(|| std::env::var("OXID_TEST_AZURE_BLOB_URL").ok())
+        .flatten()
+        .filter(|u| !u.is_empty())
 }
 
 /// As OpenTofu: the names become a host name and a path, so they are checked first.
@@ -166,22 +217,21 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
     let container = Container::new(settings).await?;
     let blob = blob_name(settings, workspace);
     let source = container.shown(&blob);
-    let resp = (container.get(Some(&blob), &[])?)
-        .send()
+    let resp = azure::send(container.get(Some(&blob), &[])?)
         .await
         .map_err(|e| e.without_url())
         .with_context(|| format!("backend \"azurerm\": reading {source} failed"))?;
     let missing_blob = resp
         .headers()
         .get("x-ms-error-code")
-        .is_none_or(|c| c == "BlobNotFound");
+        .is_some_and(|c| c == "BlobNotFound");
     let state = match resp.status().as_u16() {
         200 => Some(
             resp.text()
                 .await
                 .context("backend \"azurerm\": reading the state")?,
         ),
-        // A missing container is an error, as for OpenTofu (it cannot write there either).
+        // Only a missing blob is no state: a missing container (or any other 404) is an error.
         404 if missing_blob => None,
         _ => return Err(failed(&format!("reading {source}"), &resp)),
     };
@@ -210,33 +260,39 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
         if !marker.is_empty() {
             query.push(("marker", &marker));
         }
-        let resp = (container.get(None, &query)?)
-            .send()
+        let resp = azure::send(container.get(None, &query)?)
             .await
             .map_err(|e| e.without_url())?;
         if !resp.status().is_success() {
             return Err(failed("listing the blobs", &resp));
         }
         let xml = resp.text().await?;
-        for name in xml
-            .split("<Name>")
-            .skip(1)
-            .filter_map(|s| s.split_once("</Name>"))
-        {
-            let name = unescape(name.0);
+        // `<Name Encoded="true">` holds a percent-encoded name (one XML cannot carry).
+        for (tag, rest) in xml.split("<Name").skip(1).filter_map(|s| s.split_once('>')) {
+            let Some((name, _)) = rest.split_once("</Name>") else {
+                continue;
+            };
+            let name = match tag.contains("Encoded=\"true\"") {
+                true => super::percent_decode(&unescape(name)),
+                false => unescape(name),
+            };
             if let Some(ws) = name.strip_prefix(&prefix) {
                 if !ws.is_empty() && !ws.contains('/') {
                     out.push(ws.to_string());
                 }
             }
         }
-        marker = (xml.split_once("<NextMarker>"))
+        let next = (xml.split_once("<NextMarker>"))
             .and_then(|(_, rest)| rest.split_once("</NextMarker>"))
             .map(|(m, _)| unescape(m))
             .unwrap_or_default();
-        if marker.is_empty() {
+        if next.is_empty() {
             return Ok(out);
         }
+        if next == marker {
+            bail!("backend \"azurerm\": listing the blobs returned the same page marker twice");
+        }
+        marker = next;
     }
 }
 
