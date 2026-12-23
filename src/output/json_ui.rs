@@ -61,10 +61,7 @@ pub fn enabled() -> bool {
 
 /// Turn the JSON UI on: stdout carries its messages only, starting with the version message.
 pub fn start() -> Result<()> {
-    match crate::os_process::redirect_stdout(true) {
-        Ok(saved) => start_to(saved),
-        Err(e) => bail!("cannot redirect stdout: {e}"),
-    }
+    start_to(crate::os_process::redirect_stdout(true)?)
 }
 
 /// Turn the JSON UI on, writing its messages to `out` (stdout is left as it is): [`start`]
