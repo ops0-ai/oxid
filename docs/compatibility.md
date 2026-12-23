@@ -67,11 +67,12 @@ New in 0.11.1: `remote-exec` (`inline`, `script`, `scripts`) and `file` (`source
 directory, with OpenTofu's trailing-slash rule, or `content`) provisioners over SSH, with the
 `connection` block's arguments (`host`, `port`, `user`, `password`, `private_key`,
 `certificate`, `agent`, `agent_identity`, `host_key`, `target_platform`, `script_path`,
-`timeout` and the `bastion_*` settings), uploading with SCP as OpenTofu does. Where oxid differs
-from OpenTofu 1.11: the bastion is checked with `bastion_host_key` and `script_path` is quoted
-(both as OpenTofu 1.13 does), `host_key` matches whatever key type it names (OpenTofu 1.11 matches
-it only when it is the server's preferred type), a host certificate is not accepted as a
-`host_key` match, and the SSH agent is not forwarded. See
+`timeout` and the `bastion_*` settings), uploading with SCP as OpenTofu does. The bastion is
+checked with `bastion_host_key` when it is set, and with `host_key` otherwise, as OpenTofu checks
+it. Where oxid differs from OpenTofu 1.11 to 1.13: `script_path` is passed as one quoted
+argument, `host_key` matches whatever key type it names (OpenTofu matches it only when it is the
+server's preferred type), a host certificate is not accepted as a `host_key` match, and the SSH
+agent is not forwarded (see [migrating](migrating.md#ssh-provisioners-and-the-ssh-agent)). See
 [state and safety](state-and-safety.md#provisioners-run-what-the-configuration-names).
 
 Provider-defined functions (`provider::<name>::<function>`, also with an alias) call the provider

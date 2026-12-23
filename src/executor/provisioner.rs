@@ -378,13 +378,13 @@ fn scripts_of(config: &Json) -> Result<Vec<Vec<u8>>> {
 /// unix) with its output shown by `say`, then emptied, all over one connection.
 async fn remote_exec(config: &Json, conn: &ssh::Conn, say: &(dyn Fn(&str) + Sync)) -> Result<()> {
     let scripts = scripts_of(config)?;
-    let session = ssh::connect(conn, Some(say)).await?;
+    let mut session = ssh::connect(conn, Some(say)).await?;
     for body in scripts {
         let path = conn.script_path();
         (session.upload_script(conn, &path, body).await)
             .map_err(|e| anyhow!("Failed to upload script: {e:#}"))?;
         let ran = session
-            .exec(&conn.quote(&path)?, !conn.windows(), say)
+            .exec(conn, &conn.quote(&path)?, !conn.windows(), say)
             .await;
         if let Some(why) = ran.map_err(|e| anyhow!("Error starting script: {e:#}"))? {
             bail!("error executing \"{path}\": {why}");
@@ -420,7 +420,7 @@ async fn file(config: &Json, conn: &ssh::Conn) -> Result<()> {
         (None, None) => bail!("Must provide one of 'source' or 'content'"),
         _ => {}
     }
-    let session = ssh::connect(conn, None).await?;
+    let mut session = ssh::connect(conn, None).await?;
     let failed = |e: anyhow::Error| anyhow!("Upload failed: {e:#}");
     if let Some(c) = content {
         let size = c.len() as u64;

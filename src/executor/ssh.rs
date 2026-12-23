@@ -180,8 +180,10 @@ impl Conn {
                     password: or(s("bastion_password")?, &target.password),
                     private_key: or(s("bastion_private_key")?, &target.private_key),
                     certificate: or(s("bastion_certificate")?, &target.certificate),
-                    // Its own key (OpenTofu 1.13; 1.11 checked the bastion with `host_key`).
-                    host_key: s("bastion_host_key")?,
+                    // `bastion_host_key`, else `host_key` as every OpenTofu release checks it:
+                    // a pinned target never accepts an unchecked bastion (which would collect
+                    // the password it defaults to).
+                    host_key: or(s("bastion_host_key")?, &target.host_key),
                 })
             }
         };
@@ -209,8 +211,9 @@ impl Conn {
     /// `arg` quoted as one word of the target's shell.
     pub fn quote(&self, arg: &str) -> Result<String> {
         if self.windows {
-            // cmd.exe has no escape that holds inside quotes for these: refused, not quoted.
-            if arg.contains(['"', '&', '|', '<', '>', '^', '%', '!']) {
+            // What would end the argument or start another command is refused, not quoted;
+            // `%VAR%` (and `!VAR!`) are left for cmd.exe to expand, as OpenTofu leaves them.
+            if arg.contains(['"', '&', '|', '<', '>', '^', '\n', '\r']) {
                 bail!("{arg:?} holds a character cmd.exe treats specially");
             }
             return Ok(match arg.contains([' ', '\t']) || arg.is_empty() {
@@ -477,6 +480,14 @@ async fn login(h: &mut client::Handle<Check>, l: &Login, keys: &Keys, c: &Conn) 
     let user = l.user.as_str();
     if let Some(key) = &keys.private_key {
         let ok = match &keys.certificate {
+            // An RSA certificate signs with the server's rsa-sha2 hash: russh's
+            // `authenticate_openssh_cert` signs it as SHA-1 `ssh-rsa`, which OpenSSH 8.8+ refuses.
+            Some(cert) if key.algorithm().is_rsa() => {
+                let hash = rsa_hash(h).await?;
+                let mut signer = LocalKey(key.clone());
+                h.authenticate_certificate_with(user, cert.clone(), hash, &mut signer)
+                    .await?
+            }
             Some(cert) => {
                 h.authenticate_openssh_cert(user, key.clone(), cert.clone())
                     .await?
@@ -514,6 +525,43 @@ async fn login(h: &mut client::Handle<Check>, l: &Login, keys: &Keys, c: &Conn) 
         return Ok(());
     }
     bail!("ssh: handshake failed: ssh: unable to authenticate, no supported methods remain")
+}
+
+/// Signs a login with a local private key, for russh's `authenticate_certificate_with`: the
+/// data to sign with the signature appended as an SSH string, as an agent's answer is.
+struct LocalKey(Arc<PrivateKey>);
+
+#[derive(Debug, thiserror::Error)]
+enum SignError {
+    #[error(transparent)]
+    Send(#[from] russh::SendError),
+    #[error("signing the login failed: {0}")]
+    Key(String),
+}
+
+impl russh::Signer for LocalKey {
+    type Error = SignError;
+
+    async fn auth_sign(
+        &mut self,
+        _: &russh::keys::agent::AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        mut to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, SignError> {
+        use russh::keys::signature::Signer;
+        use russh::keys::ssh_encoding::Encode;
+        use russh::keys::ssh_key::{private::KeypairData, Signature};
+        let key = self.0.as_ref();
+        let fail = |e: &dyn std::fmt::Display| SignError::Key(e.to_string());
+        let sig: Signature = match key.key_data() {
+            KeypairData::Rsa(rsa) => (rsa, hash_alg).try_sign(&to_sign),
+            _ => key.try_sign(&to_sign),
+        }
+        .map_err(|e| fail(&e))?;
+        let blob = sig.encode_vec().map_err(|e| fail(&e))?;
+        blob.as_slice().encode(&mut to_sign).map_err(|e| fail(&e))?;
+        Ok(to_sign)
+    }
 }
 
 /// The RSA signature hash the server takes (SHA-256 when it does not say).
@@ -588,6 +636,10 @@ fn identity_key(id: &str) -> Option<russh::keys::ssh_key::public::KeyData> {
         })
 }
 
+/// The longest line kept whole: a longer one is shown in pieces, so a server cannot make oxid
+/// buffer without bound.
+const MAX_LINE: usize = 64 * 1024;
+
 /// Complete lines of a stream as they come, the rest kept until the next data or the end.
 #[derive(Default)]
 struct Lines(Vec<u8>);
@@ -598,6 +650,9 @@ impl Lines {
         while let Some(i) = self.0.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.0.drain(..=i).collect();
             out(&String::from_utf8_lossy(&line));
+        }
+        if self.0.len() > MAX_LINE {
+            self.flush(out);
         }
     }
 
@@ -646,15 +701,28 @@ fn exit_reason(status: Option<u32>, signal: Option<(String, u32)>) -> Option<Str
 }
 
 impl Session {
+    /// A new session channel; when that fails, one reconnect (a single attempt, no retries) and
+    /// a second try, as OpenTofu's `newSession`.
+    async fn channel(&mut self, c: &Conn) -> Result<russh::Channel<client::Msg>> {
+        if let Ok(ch) = self.handle.channel_open_session().await {
+            return Ok(ch);
+        }
+        let keys = Keys::of(&c.target)?;
+        let bastion_keys = c.bastion.as_ref().map(Keys::of).transpose()?;
+        *self = dial(c, &keys, bastion_keys.as_ref()).await?;
+        Ok(self.handle.channel_open_session().await?)
+    }
+
     /// Run `command` (in a pty when `pty`, as OpenTofu on unix), each line it prints to `out`;
     /// why it failed, `None` when it exited 0.
     pub async fn exec(
-        &self,
+        &mut self,
+        c: &Conn,
         command: &str,
         pty: bool,
         mut out: impl FnMut(&str),
     ) -> Result<Option<String>> {
-        let mut ch = self.handle.channel_open_session().await?;
+        let mut ch = self.channel(c).await?;
         if pty {
             let modes = [
                 (Pty::ECHO, 0),
@@ -693,22 +761,22 @@ impl Session {
 
     /// Upload `size` bytes of `data` to the file `path` (mode 0644), as OpenTofu's `Upload`.
     pub async fn upload(
-        &self,
+        &mut self,
         c: &Conn,
         path: &str,
         data: impl tokio::io::AsyncRead + Unpin,
         size: u64,
     ) -> Result<()> {
         let (dir, name) = split_path(path);
-        let mut scp = Scp::start(self, &format!("scp -vt {}", c.quote(&dir)?)).await?;
+        let mut scp = Scp::start(self, c, &format!("scp -vt -- {}", c.quote(&dir)?)).await?;
         scp.file(&name, data, size).await?;
         scp.finish().await
     }
 
     /// Upload the directory `src` to `dst` (OpenTofu's `UploadDir`): its entries into `dst` when
     /// `src` ends with a slash, else the directory itself.
-    pub async fn upload_dir(&self, c: &Conn, dst: &str, src: &str) -> Result<()> {
-        let mut scp = Scp::start(self, &format!("scp -rvt {}", c.quote(dst)?)).await?;
+    pub async fn upload_dir(&mut self, c: &Conn, dst: &str, src: &str) -> Result<()> {
+        let mut scp = Scp::start(self, c, &format!("scp -rvt -- {}", c.quote(dst)?)).await?;
         let path = std::path::Path::new(src);
         match src.ends_with('/') || src.ends_with(std::path::MAIN_SEPARATOR) {
             true => scp.entries(path).await?,
@@ -724,7 +792,7 @@ impl Session {
 
     /// Upload the script `body` to `path` (`#!/bin/sh` first unless it has its own, on unix)
     /// and make it executable, as OpenTofu's `UploadScript`.
-    pub async fn upload_script(&self, c: &Conn, path: &str, body: Vec<u8>) -> Result<()> {
+    pub async fn upload_script(&mut self, c: &Conn, path: &str, body: Vec<u8>) -> Result<()> {
         if body.len() < 2 {
             bail!("Error reading script: EOF");
         }
@@ -737,7 +805,7 @@ impl Session {
         if !c.windows {
             let mut output = String::new();
             let cmd = format!("chmod 0777 {}", c.quote(path)?);
-            if let Some(why) = self.exec(&cmd, true, |l| output.push_str(l)).await? {
+            if let Some(why) = self.exec(c, &cmd, true, |l| output.push_str(l)).await? {
                 bail!(
                     "Error chmodding script file to 0777 in remote machine {why}: {}",
                     output.trim_end()
@@ -765,6 +833,15 @@ fn split_path(path: &str) -> (String, String) {
     (dir, base.to_string())
 }
 
+/// Refuse a name an SCP record cannot hold: a line break would end the record early and start
+/// another (a file or directory the configuration did not name).
+fn record_name(name: &str) -> Result<()> {
+    match name.contains(['\n', '\r']) {
+        true => bail!("{name:?}: a file name with a line break cannot be uploaded with SCP"),
+        false => Ok(()),
+    }
+}
+
 /// An SCP sink (`scp -t`) on the server: records sent, each acknowledged with a status byte.
 /// The channel is split so that a write waiting for window space still sees the channel close.
 struct Scp {
@@ -780,6 +857,8 @@ struct Sink {
     status: Option<u32>,
     signal: Option<(String, u32)>,
     refused: bool,
+    /// It sent more than acknowledgements hold (a hostile or broken server).
+    flooded: bool,
     closed: bool,
 }
 
@@ -787,7 +866,12 @@ impl Sink {
     /// Take in one message of the channel (`None`: it closed); `false` once it is closed.
     fn take(&mut self, msg: Option<ChannelMsg>) -> bool {
         match msg {
-            Some(ChannelMsg::Data { data }) => self.stdout.extend(data.iter()),
+            Some(ChannelMsg::Data { data }) => {
+                self.stdout.extend(data.iter());
+                if self.stdout.len() > MAX_LINE {
+                    (self.flooded, self.closed) = (true, true);
+                }
+            }
             Some(ChannelMsg::ExitStatus { exit_status }) => self.status = Some(exit_status),
             Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                 self.signal = Some(signal_of(signal_name))
@@ -802,6 +886,7 @@ impl Sink {
     fn exit_error(&self) -> anyhow::Error {
         match self.status {
             _ if self.refused => anyhow!("{REFUSED}"),
+            _ if self.flooded => anyhow!("the SCP sink sent more than its acknowledgements"),
             Some(127) => anyhow!(
                 "SCP failed to start. This usually means that SCP is not\nproperly installed on \
                  the remote system."
@@ -818,8 +903,8 @@ impl Sink {
 impl Scp {
     /// Start `command` (`scp -t ...`) and read the sink's first acknowledgement, which it sends
     /// as it starts.
-    async fn start(s: &Session, command: &str) -> Result<Scp> {
-        let ch = s.handle.channel_open_session().await?;
+    async fn start(s: &mut Session, c: &Conn, command: &str) -> Result<Scp> {
+        let ch = s.channel(c).await?;
         ch.exec(true, command).await?;
         let (r, w) = ch.split();
         let mut scp = Scp {
@@ -847,8 +932,9 @@ impl Scp {
         if self.byte().await? == 0 {
             return Ok(());
         }
+        // At most 4 KiB of message, as Go's `bufio.Reader.ReadLine` returns.
         let mut msg = Vec::new();
-        loop {
+        while msg.len() < 4096 {
             match self.byte().await? {
                 b'\n' => break,
                 b => msg.push(b),
@@ -878,6 +964,7 @@ impl Scp {
         data: impl tokio::io::AsyncRead + Unpin,
         size: u64,
     ) -> Result<()> {
+        record_name(name)?;
         self.send(format!("C0644 {size} {name}\n").as_bytes())
             .await?;
         self.ack().await?;
@@ -891,6 +978,7 @@ impl Scp {
 
     /// The directory `path` as `name` and what it holds.
     async fn dir(&mut self, name: &str, path: &std::path::Path) -> Result<()> {
+        record_name(name)?;
         self.send(format!("D0755 0 {name}\n").as_bytes()).await?;
         self.ack().await?;
         Box::pin(self.entries(path)).await?;
