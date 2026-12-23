@@ -13,6 +13,11 @@ pub fn run_started() {
     RUN_STARTED.store(true, Ordering::Relaxed);
 }
 
+/// Whether [`run_started`] was called.
+pub fn is_run_started() -> bool {
+    RUN_STARTED.load(Ordering::Relaxed)
+}
+
 #[doc(hidden)]
 pub fn print(args: std::fmt::Arguments<'_>, newline: bool) {
     let mut out = std::io::stdout().lock();

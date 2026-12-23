@@ -489,13 +489,26 @@ pub struct ResourceEngine {
     ephemerals: Arc<super::ephemeral::EphemeralHandles>,
 }
 
+/// Every exit path closes what is still open (a plan that failed, a refusal after it): once,
+/// as `shutdown` leaves nothing open.
+impl Drop for ResourceEngine {
+    fn drop(&mut self) {
+        (self.ephemerals).close_all_blocking(&self.provider_manager);
+    }
+}
+
 impl ResourceEngine {
     pub fn new(provider_manager: Arc<ProviderManager>, parallelism: usize) -> Self {
+        let ephemerals: Arc<super::ephemeral::EphemeralHandles> = Arc::default();
+        super::ephemeral::close_on_interrupt(
+            Arc::clone(&ephemerals),
+            Arc::clone(&provider_manager),
+        );
         Self {
             provider_manager,
             parallelism,
             mask_unchanged: true,
-            ephemerals: Arc::default(),
+            ephemerals,
         }
     }
 
@@ -582,8 +595,13 @@ impl ResourceEngine {
             .plan_walks(workspace, backend, workspace_id, opts)
             .await;
         let closed = self.ephemerals.close_walk(&self.provider_manager).await;
+        // An apply in this process opens what provider configurations read again.
+        self.ephemerals.set_planned();
         let summary = planned?;
-        closed.map(|()| summary)
+        match closed {
+            Some((_, e)) => Err(e),
+            None => Ok(summary),
+        }
     }
 
     /// Plan all resources in the workspace, as `opts` says.
@@ -1629,17 +1647,11 @@ impl ResourceEngine {
             (self.apply_walk(workspace, backend, workspace_id, plan, run_id, checked)).await;
         let closed = self.ephemerals.close_walk(&self.provider_manager).await;
         let mut summary = applied?;
-        if let Err(e) = closed {
+        if let Some((address, e)) = closed {
             summary.failed += 1;
             summary.results.push(NodeResult {
                 node_index: NodeIndex::end(),
-                // Each such error starts with the instance's address.
-                address: e
-                    .to_string()
-                    .split(": ")
-                    .next()
-                    .unwrap_or_default()
-                    .to_string(),
+                address,
                 status: NodeStatus::Failed(format!("{e:#}")),
                 outputs: None,
             });
@@ -1678,6 +1690,18 @@ impl ResourceEngine {
                         "{path} (read by a function during plan) changed after this plan was made."
                     ),
                 ));
+            }
+        }
+        // As OpenTofu: what provider configurations read is opened again for the apply, and
+        // those providers configured again (a token read during plan may have expired).
+        if self.ephemerals.take_planned() && self.ephemerals.any_open() {
+            self.ephemerals.close_all(&self.provider_manager).await?;
+            for p in workspace.providers.iter() {
+                if super::ephemeral::reads_ephemeral(workspace, p) {
+                    let instance =
+                        crate::provider::manager::instance_source(&p.source, p.alias.as_deref());
+                    self.provider_manager.stop_provider(&instance).await?;
+                }
             }
         }
         // Already running after a plan in this process; a saved plan starts them here.
@@ -3701,8 +3725,13 @@ impl ResourceEngine {
         let ctx = EvalContext::plan_only(var_defaults)
             .with_scope(Arc::new(EvalScope::from_workspace(workspace)))
             .with_fn_env(env);
-        // Configured once the ephemeral resources their configurations read are open.
-        let mut deferred = Vec::new();
+        // Configured once the ephemeral resources their configurations read are open: each
+        // instance (block, alias, instance key).
+        let mut deferred: Vec<(
+            &crate::config::types::ProviderConfig,
+            Option<String>,
+            Option<ResourceIndex>,
+        )> = Vec::new();
 
         // (instance source, version constraint, label for errors, user config, block paths)
         type Instance<'w> = (
@@ -3743,7 +3772,7 @@ impl ResourceEngine {
                 );
             }
             if super::ephemeral::reads_ephemeral(workspace, provider) {
-                deferred.push(provider);
+                deferred.push((provider, alias.clone(), index.clone()));
                 continue;
             }
             let configured =
@@ -3917,36 +3946,62 @@ impl ResourceEngine {
             if deferred.is_empty() {
                 return Ok(());
             }
-            // What they read is opened with the providers started above, and held open until
-            // the providers stop (design 0008, 3.6).
-            let opened = self
-                .ephemerals
-                .open_for_providers(pm, workspace, &deferred, &ctx);
+            // Those whose ephemeral resources' providers are all started, in rounds; what they
+            // read is opened with those providers and held open until the providers stop
+            // (design 0008, 3.6).
+            let waiting: HashSet<String> = (deferred.iter())
+                .map(|(p, alias, _)| instance_source(&p.source, alias.as_deref()))
+                .filter_map(|i| pm.instance_key(&i).ok())
+                .collect();
+            let blocked = |(p, _, _): &(&crate::config::types::ProviderConfig, _, _)| {
+                (super::ephemeral::providers_read(workspace, p).iter())
+                    .filter_map(|s| pm.instance_key(s).ok())
+                    .any(|k| waiting.contains(&k))
+            };
+            let (later, ready): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut deferred).into_iter().partition(blocked);
+            if ready.is_empty() {
+                let names: Vec<String> = (later.iter())
+                    .map(|(p, alias, _)| match alias {
+                        Some(a) => format!("provider[\"{}\"].{a}", p.name),
+                        None => format!("provider[\"{}\"]", p.name),
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "Cycle: {}: each provider configuration reads an ephemeral resource whose \
+                     provider is configured from an ephemeral resource (or is that provider)",
+                    names.join(", ")
+                );
+            }
+            let blocks: Vec<_> = ready.iter().map(|(p, _, _)| *p).collect();
+            let opened = (self.ephemerals).open_for_providers(pm, workspace, &blocks, &ctx);
             let mut ctx = ctx.clone();
             ctx.resource_states = opened.await?;
             let env = (*ctx.fn_env).clone();
             let ctx = ctx.with_fn_env(env);
             batch = Vec::new();
-            for provider in std::mem::take(&mut deferred) {
-                let label = match provider.alias {
+            for (provider, alias, index) in ready {
+                let label = match alias {
                     Some(ref alias) => format!("{}.{}", provider.name, alias),
                     None => provider.name.clone(),
                 };
                 let invalid = || format!("provider \"{}\": invalid configuration", label);
+                let at = ctx.clone().with_index(index.as_ref());
                 let configured =
-                    attributes_to_value(&provider.config, &ctx).with_context(invalid)?;
+                    attributes_to_value(&provider.config, &at).with_context(invalid)?;
                 super::eval::note_marked(&configured);
                 let user_config = super::eval::to_json(&configured).with_context(invalid)?;
                 let version =
                     (provider.version_constraint.clone()).unwrap_or_else(|| ">= 0.0.0".to_string());
-                let instance = instance_source(&provider.source, provider.alias.as_deref());
+                let instance = instance_source(&provider.source, alias.as_deref());
                 let blocks = provider.block_paths.as_ref();
                 batch.push((instance, version, label, user_config, blocks));
             }
+            deferred = later;
         }
     }
 
-    /// Stop all running providers.
+    /// Stop all running providers (closing every ephemeral instance still open first).
     pub async fn shutdown(&self) -> Result<()> {
         // What provider configurations read is closed while their providers still run.
         let closed = self.ephemerals.close_all(&self.provider_manager).await;
@@ -4524,7 +4579,9 @@ fn json_at<'v>(v: &'v serde_json::Value, path: &[String]) -> Option<&'v serde_js
 /// The managed resource instances whose pending change defers each data source's read to
 /// apply (see [`resource_graph::data_waits`]).
 fn data_deps(graph: &resource_graph::ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex>>> {
-    resource_graph::data_waits(graph)
+    let mut deps = resource_graph::data_waits(graph);
+    deps.extend(resource_graph::ephemeral_waits(graph));
+    deps
 }
 
 /// A provider source by registry address, as the graph builder writes a child's own
@@ -5576,13 +5633,13 @@ impl NodeScopes {
         let ctx = base.with_scope(scope);
         match node {
             DagNode::Resource { config, index, .. } => {
-                ctx.with_node_instance(config, false, index.as_ref())
+                ctx.with_node_instance(config, "", index.as_ref())
             }
             DagNode::DataSource { config, index, .. } => {
-                ctx.with_node_instance(config, true, index.as_ref())
+                ctx.with_node_instance(config, "data.", index.as_ref())
             }
             DagNode::Ephemeral { config, index, .. } => {
-                ctx.with_node_instance(config, false, index.as_ref())
+                ctx.with_node_instance(config, "ephemeral.", index.as_ref())
             }
             DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => ctx,
         }
@@ -6354,8 +6411,14 @@ impl NodePlanner {
                 Ok(None)
             }
             DagNode::Output { .. } | DagNode::Barrier { .. } => Ok(None),
-            // A refresh-only plan opens none (what providers read is open already).
-            DagNode::Ephemeral { .. } if self.refresh_only || self.destroy => Ok(None),
+            DagNode::Ephemeral { .. } if self.destroy => Ok(None),
+            // As OpenTofu: not opened while what it depends on has changes pending (unknown
+            // until apply, which opens it).
+            DagNode::Ephemeral { address, .. } if pending => {
+                let unknown = Value::unknown(crate::cty::Type::Dynamic);
+                resource_states.insert(address.clone(), unknown.mark(crate::cty::Marks::EPHEMERAL));
+                Ok(None)
+            }
             DagNode::Ephemeral { .. } => {
                 let ctx = self.instance_ctx(node);
                 (self
