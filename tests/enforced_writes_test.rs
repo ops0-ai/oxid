@@ -23,6 +23,13 @@ use sqlx::PgPool;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// The test logins' password: random per test process, so no credential lives in the source.
+fn pw() -> String {
+    static PW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PW.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+        .clone()
+}
+
 // ─── Harness ───
 
 /// One test at a time: each makes several logins with pools of their own (the server's
@@ -110,7 +117,7 @@ impl Env {
     /// A writer login `name` with one scope.
     async fn writer(&self, name: &str, spec: ScopeSpec) -> Writer {
         let role = self.role(name);
-        let password = format!("pw_{role}");
+        let password = pw();
         self.roles.lock().unwrap().push(role.clone());
         self.admin
             .grant_writer(&role, &spec, Some(&password), false)
@@ -122,7 +129,7 @@ impl Env {
     /// A login with no grants at all.
     async fn nobody(&self) -> Writer {
         let role = self.role("nobody");
-        let password = format!("pw_{role}");
+        let password = pw();
         self.roles.lock().unwrap().push(role.clone());
         self.exec(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
             .await;
@@ -1454,7 +1461,7 @@ async fn before_setup_roles_dml_holders_keep_working() {
     ] {
         let role = env.role(name);
         env.roles.lock().unwrap().push(role.clone());
-        env.exec(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'"))
+        env.exec(&format!("CREATE ROLE {role} LOGIN PASSWORD '{}'", pw()))
             .await;
         env.exec(&format!("GRANT USAGE ON SCHEMA {s} TO {role}"))
             .await;
@@ -1466,7 +1473,7 @@ async fn before_setup_roles_dml_holders_keep_working() {
             "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {s} TO {role}"
         ))
         .await;
-        logins.push(env.login(&role, "pw").await);
+        logins.push(env.login(&role, &pw()).await);
     }
     // As a login granted before 0.11: migration 13 runs again with the grants in place, and
     // what it grants (EXECUTE, SELECT on `enforcement`) is all the login has of them.
@@ -1966,10 +1973,8 @@ async fn e2e_two_scoped_writers() {
                 &format!("module.{m}"),
             ],
         );
-        ok(c.env("OXID_WRITER_PASSWORD", format!("pw_{role}"))
-            .output()
-            .unwrap());
-        urls.push((role.clone(), url_as(&env.url, &role, &format!("pw_{role}"))));
+        ok(c.env("OXID_WRITER_PASSWORD", pw()).output().unwrap());
+        urls.push((role.clone(), url_as(&env.url, &role, &pw())));
     }
     let writers = ok(cli.run(&admin, &["state", "writers", "-json"]));
     let doc: Value = serde_json::from_slice(&writers.stdout).unwrap();
@@ -2131,10 +2136,10 @@ async fn e2e_identity_is_the_login() {
                 "module.team_a",
             ],
         )
-        .env("OXID_WRITER_PASSWORD", "pw")
+        .env("OXID_WRITER_PASSWORD", pw())
         .output()
         .unwrap());
-    let url = url_as(&env.url, &role, "pw");
+    let url = url_as(&env.url, &role, &pw());
     let mut child = cli
         .cmd(
             &url,
@@ -2210,11 +2215,11 @@ async fn e2e_upgrade_from_0_10() {
     env.roles.lock().unwrap().push(role.clone());
     ok(cli
         .cmd(&admin, &["state", "grant-writer", &role, "-login"])
-        .env("OXID_WRITER_PASSWORD", "pw")
+        .env("OXID_WRITER_PASSWORD", pw())
         .output()
         .unwrap());
     cli.set("team_a", "v2");
-    let url = url_as(&env.url, &role, "pw");
+    let url = url_as(&env.url, &role, &pw());
     ok(cli.run(&url, &["apply", "-auto-approve"]));
     let o = run_old(&["plan"]);
     assert!(
@@ -2287,10 +2292,10 @@ async fn e2e_whole_workspace_writer() {
                 "-pin",
             ],
         )
-        .env("OXID_WRITER_PASSWORD", "pw")
+        .env("OXID_WRITER_PASSWORD", pw())
         .output()
         .unwrap());
-    let url = url_as(&env.url, &role, "pw");
+    let url = url_as(&env.url, &role, &pw());
     ok(cli.run(&url, &["workspace", "pin", "HEAD", "-advance"]));
     let o = ok(cli.run(&url, &["apply", "-auto-approve"]));
     assert!(!text(&o).contains("not stored"), "{}", text(&o));
@@ -2379,7 +2384,8 @@ async fn setup_roles_by_a_createrole_admin() {
     let admin = env.role("adm");
     env.roles.lock().unwrap().push(admin.clone());
     env.exec(&format!(
-        "CREATE ROLE {admin} LOGIN CREATEROLE PASSWORD 'pw'"
+        "CREATE ROLE {admin} LOGIN CREATEROLE PASSWORD '{}'",
+        pw()
     ))
     .await;
     env.exec(&format!(
@@ -2387,7 +2393,7 @@ async fn setup_roles_by_a_createrole_admin() {
         env.schema
     ))
     .await;
-    let a = env.login(&admin, "pw").await;
+    let a = env.login(&admin, &pw()).await;
     a.backend.initialize().await.unwrap();
     let ws = a.backend.create_workspace("prod").await.unwrap();
     a.backend.upsert_resource(&row(&ws, B)).await.unwrap();
@@ -2401,10 +2407,10 @@ async fn setup_roles_by_a_createrole_admin() {
     let w = env.role("w_a");
     env.roles.lock().unwrap().push(w.clone());
     a.backend
-        .grant_writer(&w, &module("module.team_a", "prod"), Some("pw"), false)
+        .grant_writer(&w, &module("module.team_a", "prod"), Some(&pw()), false)
         .await
         .unwrap();
-    let w = env.login(&w, "pw").await;
+    let w = env.login(&w, &pw()).await;
     w.backend.initialize().await.unwrap();
     w.backend.start_run(&ws, "apply", 0, &prov()).await.unwrap();
     let e = w

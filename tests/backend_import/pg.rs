@@ -39,20 +39,21 @@ fn pg_backend_with_pg_conn_str_and_workspaces() {
     // OpenTofu's pg backend requires TLS unless the connection string says otherwise.
     let sep = if url.contains('?') { '&' } else { '?' };
     let url = format!("{url}{sep}sslmode=disable");
+    // The password in the URL (user:password@host), whatever the database uses.
+    let (head, rest) = url.split_once("://").expect("a postgres URL");
+    let (userinfo, host) = rest.split_once('@').expect("credentials in the URL");
+    let (user, password) = userinfo.split_once(':').expect("a password in the URL");
     let env = [("PG_CONN_STR", url.as_str())];
     let t = ok(oxid(&dir, &state, &["init"], &env));
     assert!(t.contains("Imported 1"), "{t}");
-    assert!(
-        !t.contains("oxid_dev_pw"),
-        "no password in the output:\n{t}"
-    );
+    assert!(!t.contains(password), "no password in the output:\n{t}");
     no_changes(&dir, &state, &env);
     let stage_env = [("PG_CONN_STR", url.as_str()), ("TF_WORKSPACE", "stage")];
     let t = ok(oxid(&dir, &state, &["init"], &stage_env));
     assert!(t.contains("Imported 1") && t.contains("name=stage"), "{t}");
     no_changes(&dir, &state, &stage_env);
     // A wrong password: refused naming the backend; nothing created.
-    let bad = url.replace("oxid_dev_pw", "wrong");
+    let bad = format!("{head}://{user}:wrong-{password}@{host}");
     let (dir2, state2) = project(root.path(), "app2", &tf);
     let t = fails(oxid(
         &dir2,
