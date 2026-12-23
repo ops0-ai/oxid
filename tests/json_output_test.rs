@@ -180,6 +180,7 @@ fn test_state_payloads() {
                 tainted: true,
                 values: Some(json!({"id": "vpc-1", "password": "(sensitive value)"})),
                 sensitive_values: json!({"password": true}),
+                depends_on: Vec::new(),
             },
             status: "tainted".into(),
             created_at: "2026-12-01T00:00:00Z".into(),
@@ -199,6 +200,7 @@ fn test_state_payloads() {
         tainted: false,
         values: None,
         sensitive_values: json!({}),
+        depends_on: Vec::new(),
     })
     .unwrap();
     for key in ["tainted", "index", "values"] {
@@ -843,9 +845,17 @@ fn json_documents(db: &Db) {
         "internal",
     );
 
-    // `refresh`: nothing drifted, so nothing refreshed or removed.
+    // `refresh`: nothing drifted, so every object refreshed and kept, nothing removed.
     let doc = success(keep(oxid(&["refresh", "--json"])));
-    assert_eq!(doc["refreshed"], json!([]), "{doc}");
+    assert_eq!(
+        doc["refreshed"],
+        json!([
+            "terraform_data.a",
+            "terraform_data.b[0]",
+            "terraform_data.imported"
+        ]),
+        "{doc}"
+    );
     assert_eq!(doc["removed"], json!([]), "{doc}");
 
     // Refused before the command runs: `-state`.

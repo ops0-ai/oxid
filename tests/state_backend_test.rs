@@ -1292,6 +1292,25 @@ async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Opti
 async fn check_query_schema(b: &dyn StateBackend) {
     let schema = b.query_schema().await.unwrap();
     let columns = |t: &str| &schema.iter().find(|(n, _)| n == t).unwrap().1;
+    // The same tables on SQLite and PostgreSQL.
+    let tables: Vec<&str> = schema.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        tables,
+        [
+            "pending_ops",
+            "providers",
+            "resource_dependencies",
+            "resource_history",
+            "resource_locks",
+            "resource_outputs",
+            "resources",
+            "run_resources",
+            "runs",
+            "schema_migrations",
+            "schema_version",
+            "workspaces",
+        ]
+    );
     for table in [
         "workspaces",
         "resources",

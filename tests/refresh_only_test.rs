@@ -126,7 +126,12 @@ fn refresh_command() {
         serde_json::json!(["local_file.b"]),
         "{doc:#}"
     );
-    assert_eq!(doc["refreshed"], serde_json::json!([]), "{doc:#}");
+    // Every object read again and kept (not only those whose value changed).
+    assert_eq!(
+        doc["refreshed"],
+        serde_json::json!(["local_file.a", "terraform_data.c"]),
+        "{doc:#}"
+    );
     assert_eq!(p.addresses(), ["local_file.a", "terraform_data.c"]);
 }
 

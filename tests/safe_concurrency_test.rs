@@ -612,8 +612,13 @@ fn shallow_clone(db: &Db) {
     commit(&main, "c4");
     git(&shallow, &["fetch", "-q", "--depth=1", "origin", "main"]);
     git(&shallow, &["reset", "-q", "--hard", "FETCH_HEAD"]);
-    fails(w.apply(&shallow, &[]));
+    let t = fails(w.apply(&shallow, &[]));
     assert_eq!(w.refused_code(&shallow), "stale_config");
+    // Both fixes, not only GitHub Actions' setting.
+    assert!(
+        t.contains("rebase the branch onto the main line") && t.contains("git fetch --unshallow"),
+        "{t}"
+    );
     git(&shallow, &["fetch", "-q", "--unshallow"]);
     ok(w.apply(&shallow, &[]));
     assert_eq!(w.addresses(&main), ["terraform_data.new"]);
@@ -679,7 +684,7 @@ fn allow_stale_then_recreate(db: &Db) {
     assert_eq!(w.addresses(&main), ["terraform_data.keep"]);
     let run = w.query(
         &main,
-        "SELECT allow_stale, provenance_json FROM runs WHERE operation = 'apply' ORDER BY started_at DESC LIMIT 1",
+        "SELECT allow_stale, provenance_json FROM runs WHERE operation = 'apply' AND status = 'succeeded' ORDER BY started_at DESC LIMIT 1",
     );
     assert!(truthy(&run[0]["allow_stale"]));
     assert_eq!(
@@ -1034,21 +1039,33 @@ fn allow_stale_for_and_refusal_text(db: &Db) {
     let t = fails(o);
     assert!(t.contains("for a human"), "{t}");
     assert_eq!(w.refused_code(&a), "approval_required");
-    // Both let through: applied, and the run records exactly those.
-    ok(w.apply(
+    // Both let through, in a saved plan: its apply carries them (as Atlantis applies the plan
+    // file without the comment's flags), but not for an agent.
+    ok(w.run(
         &a,
         &[
+            "plan",
+            "-out=p.tfplan",
             "-allow-stale-for=terraform_data.b1",
             "-allow-stale-for=terraform_data.b2",
         ],
     ));
+    let o = w
+        .cmd(&a, &["apply", "-auto-approve", "p.tfplan"])
+        .env("OXID_AGENT_ID", "bot")
+        .output()
+        .unwrap();
+    let t = fails(o);
+    assert!(t.contains("for a human"), "{t}");
+    // Applied, and the run records exactly those.
+    ok(w.apply(&a, &["p.tfplan"]));
     assert_eq!(
         w.addresses(&main),
         ["terraform_data.base", "terraform_data.from_a"]
     );
     let run = w.query(
         &main,
-        "SELECT allow_stale, provenance_json FROM runs WHERE operation = 'apply' ORDER BY started_at DESC LIMIT 1",
+        "SELECT allow_stale, provenance_json FROM runs WHERE operation = 'apply' AND status = 'succeeded' ORDER BY started_at DESC LIMIT 1",
     );
     assert!(truthy(&run[0]["allow_stale"]));
     assert_eq!(

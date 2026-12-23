@@ -856,6 +856,10 @@ pub(crate) struct TfInstance {
     /// Base64 provider private data, as Terraform writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private: Option<String>,
+    /// What the object depends on, by configuration address (written by export from the
+    /// configuration; not read by import, which keeps none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", skip_deserializing)]
+    dependencies: Vec<String>,
     /// `lifecycle { destroy = false }` as last applied (OpenTofu 1.12).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_destroy: bool,
@@ -1321,10 +1325,27 @@ impl TfState {
                 attributes_flat: None,
                 sensitive_attributes: serde_json::json!([]),
                 private: d.private.clone(),
+                dependencies: Vec::new(),
                 skip_destroy: false,
             });
         }
         Ok(self)
+    }
+
+    /// Each object's `dependencies` from `deps` (by instance address); deposed objects keep none.
+    pub(crate) fn with_dependencies(
+        mut self,
+        deps: &std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        for r in &mut self.resources {
+            for i in 0..r.instances.len() {
+                let address = r.address(r.instances[i].index_key.as_ref());
+                if let (None, Some(d)) = (&r.instances[i].deposed, deps.get(&address)) {
+                    r.instances[i].dependencies = d.clone();
+                }
+            }
+        }
+        self
     }
 
     /// The deposed objects (old objects of a create_before_destroy replacement Terraform or
@@ -1438,6 +1459,7 @@ impl TfState {
                 },
                 private: (!r.private.is_empty())
                     .then(|| base64::engine::general_purpose::STANDARD.encode(&r.private)),
+                dependencies: Vec::new(),
                 skip_destroy: r.skip_destroy,
             };
             let key = (
@@ -1500,8 +1522,8 @@ impl TfState {
         }
         Ok(TfState {
             version: Some(4),
-            // Terraform refuses state written by a newer version than itself.
-            terraform_version: Some("1.0.0".to_string()),
+            // The OpenTofu language version oxid implements (Terraform 1.5 reads it too).
+            terraform_version: Some(crate::config::loader::OPENTOFU_LANGUAGE_VERSION.to_string()),
             // Above every serial the workspace held (an imported state keeps its own): a
             // push back over that state is accepted without `-force`.
             serial: Some(workspace.serial + 1),

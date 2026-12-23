@@ -4,7 +4,7 @@ Run oxid from [Atlantis](https://www.runatlantis.io) pull request workflows.
 
 | File | What it is |
 |---|---|
-| `repos.yaml` | Server-side repo config with an `oxid` workflow: `init`, `plan -out $PLANFILE`, `show --json $PLANFILE > $SHOWFILE`, then `apply $PLANFILE`. |
+| `repos.yaml` | Server-side repo config with an `oxid` workflow: deepen a shallow clone, `init`, `plan -out $PLANFILE` (with the comment's `-allow-stale-for` flags only), `show --json $PLANFILE > $SHOWFILE`, then `apply $PLANFILE`. |
 | `Dockerfile` | The Atlantis image with the checksum-verified oxid release binary added, and `repos.yaml` as its repo config. |
 | `replay.sh` | The release check: replays Atlantis's plan and apply steps against PostgreSQL. |
 
@@ -15,7 +15,22 @@ docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.0 integrations/atla
 ```
 
 Run it as you run Atlantis today, and give the server `OXID_DATABASE_URL` (and
-`OXID_DATABASE_SCHEMA` if you share the database), for example from a secret.
+`OXID_DATABASE_SCHEMA` if you share the database), for example from a secret. For a local trial
+against a PostgreSQL without TLS, add `?sslmode=disable` to the URL (oxid verifies TLS for any
+server that is not local).
+
+Keep oxid's local files out of the repository, or `init` warns in every pull request comment:
+
+```gitignore
+.oxid/
+*.tfplan
+default.json
+```
+
+**Atlantis locks before oxid does.** Atlantis's repo lock lets one pull request at a time plan a
+directory and workspace, so oxid's per-resource locks only matter once that is off. For
+concurrent pull requests on one directory, run Atlantis with `--disable-repo-locking` (or set
+the repo's `repo_locks` mode): oxid then locks only the resources each apply changes.
 
 **PostgreSQL is required.** Atlantis deletes the checkout after a merge, and plan and apply can
 run in different pods, so a SQLite database in the checkout's `.oxid/` is lost. With
@@ -61,6 +76,22 @@ the `oxid` workflow on plain configurations.
 
 From 0.11, oxid records the git commit that wrote each resource and refuses a plan that would
 undo a commit this checkout does not contain (`stale_config`). Atlantis's merge checkout is
-recognized on the main line by its tree. A shallow clone can only prove its parent commit: if
-your Atlantis clones are shallow, deepen them in the workflow before `oxid plan`, or deletes of
-older resources are refused. See [safe concurrency](../../docs/concurrency.md#atlantis).
+recognized on the main line, also when the forge then merges the branch with a merge commit.
+Atlantis's default `--checkout-strategy=branch` clones at depth 1 (it ignores
+`--checkout-depth`), and a shallow clone can only prove its parent commit, so the workflow's
+first plan step fetches the full history (`git fetch --unshallow`) when the clone is shallow.
+Keep that step if you write your own workflow. See
+[safe concurrency](../../docs/concurrency.md#atlantis).
+
+### Letting a refused resource through
+
+When a branch must take over a resource another branch wrote (`stale_config`), a human
+comments `atlantis plan -- -allow-stale-for=ADDRESS` (one flag per address, in the `=` form; an
+address whose key holds a space, a comma or a backslash cannot be passed this way).
+The workflow passes only those flags to `oxid plan`, and any other flag fails the step. The
+saved plan records them, so `atlantis apply` needs no flags. Pair this with Atlantis's
+`apply_requirements: [approved]`, and note that Atlantis checks that the pull request is
+approved, not that a later comment's override was: anyone who may comment `atlantis plan` can
+add the flag after approval, so review the plan comment before applying (or let only trusted
+users plan, with Atlantis's command allowlist). In agent mode oxid refuses to apply such a plan:
+the override is for a human.

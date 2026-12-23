@@ -390,6 +390,13 @@ fn key_lifecycle(db: &Db) {
     );
     assert!(!killed.status.success());
     p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    // Status names the interrupted rekey and what finishes it (not `enable`).
+    let t = p.ok(&["state", "encryption", "status"]);
+    assert!(
+        t.contains("A rekey was interrupted") && t.contains("encryption rekey` again"),
+        "{t}"
+    );
+    assert!(!t.contains("encryption enable"), "{t}");
     // Mid-rekey the new key opens everything: -lost-key refuses to drop anything.
     let out = p.fails(&[
         "state",
@@ -485,6 +492,20 @@ fn enable_existing(db: &Db) {
     p.ok(&["state", "encryption", "enable", "-auto-approve"]);
     let status = json(&p.stdout(&["state", "encryption", "status", "-json"]));
     assert_eq!(status["unmigrated_rows"], 0, "{status}");
+    if db.is_pg() {
+        // The text says so too, also where the old key is not set (CI may still set it).
+        p.unset_env("OXID_STATE_ENCRYPTION_KEY");
+        let t = p.ok(&["state", "encryption", "status"]);
+        assert!(
+            t.contains("OXID_STATE_ENCRYPTION_KEY (0.10's pgcrypto key) is not needed while this workspace is encrypted"),
+            "{t}"
+        );
+        // `disable` below moves the outputs back under pgcrypto: it needs the key again.
+        p.set_env(
+            "OXID_STATE_ENCRYPTION_KEY",
+            "pgcrypto-key-of-0-10-0123456789",
+        );
+    }
     let generated = json(&p.stdout(&["output", "-json", "pw"]))["generated"]
         .as_str()
         .unwrap()

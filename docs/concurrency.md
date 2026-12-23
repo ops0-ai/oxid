@@ -53,9 +53,12 @@ At plan, and again at apply under the resource locks, oxid refuses (`stale_confi
 in this history made after the writer's run with exactly the writer's tree counts too, or (with
 the full history) one with exactly the writer's configuration files. So a squash merge, a rebase
 or an Atlantis merge checkout of the writer's branch is recognized when the main line had not
-moved in between, or had moved only outside the configuration's files. A writer that put the
-configuration back to an older state (a branch that only deletes a block, or sets an attribute
-back) is never matched this way: an older commit with the same files proves nothing.
+moved in between, or had moved only outside the configuration's files. The branch's own head,
+committed before the run with the same tree or files, does not stand in the way when the only
+commits from it to the later match keep that tree or those files (the forge's merge commit of
+the branch). A writer that put the configuration back to an older state (a branch that only
+deletes a block, or sets an attribute back) is never matched this way: an older commit with the
+same files, followed by other files before they came back, proves nothing.
 
 When the main line moved in the configuration's own files before a squash merge or rebase, the
 resources that branch wrote are refused once: pass `-allow-stale-for=<address>` for each (the
@@ -242,14 +245,19 @@ oxid runs them one at a time itself.
 ### Atlantis
 
 Use the `oxid` workflow in [integrations/atlantis](../integrations/atlantis) with PostgreSQL.
-Atlantis's merge checkout (`--checkout-strategy=merge`) makes a local merge commit; oxid
-recognizes it later on the main line by its tree, as long as the main line had not moved in
-between. If your Atlantis clones are shallow, oxid warns or refuses as in any shallow clone:
-deepen the clone in a workflow step before `oxid plan`:
+Atlantis's merge checkout (`--checkout-strategy=merge`) makes a local merge commit that is
+never pushed; oxid recognizes it later on the main line by its tree (or, when the main line
+moved only outside the configuration, by its configuration files), also when the forge merges
+the branch with a merge commit. Atlantis's default branch checkout clones at depth 1, and oxid
+warns or refuses as in any shallow clone, so the workflow deepens the clone before `oxid plan`:
 
 ```yaml
-- run: if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch -q --unshallow; fi
+- run: if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then git fetch -q --unshallow; fi
 ```
+
+A human lets a refused resource through with `atlantis plan -- -allow-stale-for=ADDRESS`; the
+saved plan carries the flag to `atlantis apply` (see the
+[Atlantis integration](../integrations/atlantis/README.md#letting-a-refused-resource-through)).
 
 ### Agents
 
@@ -266,10 +274,12 @@ should rebase its branch, or stop and ask. It cannot pass `-allow-stale` or chan
 - Reused CI runners that check out different branches into the same path on the same host: oxid
   takes them for one checkout when it trusts a writer's own uncommitted work.
 - Committer times come from the committers' clocks.
-- A squash or rebase after the main line moved, or a merge made in another clone, committed in
-  the same second the writer's run started is not matched (commit times have one-second
-  resolution, so it cannot be shown to come after the run): the resource is refused once. A bot
-  that merges right after apply can wait a second first.
+- A squash, rebase or merge made in the forge (or another clone, so the writer's own commit is
+  not in this one) and committed in the same second the writer's run started is refused once,
+  whether or not the main line moved: commit times have one-second resolution, so it cannot be
+  shown to come after the run. With the writer's commit here (its branch fetched), such a
+  commit counts when it is not one of the writer's ancestors. A bot that merges right after
+  apply can wait a second first.
 
 ## Upgrading
 

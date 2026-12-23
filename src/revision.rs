@@ -82,6 +82,22 @@ pub fn set_allow_stale(all: bool, only: Vec<String>) {
     });
 }
 
+/// The `-allow-stale-for` addresses given.
+pub fn allow_stale_for() -> Vec<String> {
+    with(|p| p.allow_stale_for.clone())
+}
+
+/// `-allow-stale-for` of `addresses` too (a saved plan's, which apply carries).
+pub fn allow_stale_also_for(addresses: &[String]) {
+    with(|p| {
+        for a in addresses {
+            if !p.allow_stale_for.contains(a) {
+                p.allow_stale_for.push(a.clone());
+            }
+        }
+    });
+}
+
 /// Whether either override was given (recorded as `runs.allow_stale`).
 pub fn allow_stale() -> bool {
     with(|p| p.allow_stale || !p.allow_stale_for.is_empty())
@@ -136,6 +152,12 @@ pub fn is_object_id(s: &str) -> bool {
 
 /// `git -C dir args`: its exit code and stdout, `None` when it could not run or timed out.
 async fn git(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
+    let (code, out) = git_raw(dir, args, None).await?;
+    Some((code, String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// [`git`] with `input` on its stdin, and its stdout as bytes.
+async fn git_raw(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Option<(i32, Vec<u8>)> {
     let mut cmd = tokio::process::Command::new("git");
     // None of oxid's own secrets for git, its ssh and credential helpers.
     for name in crate::provenance::child_env(|k| std::env::var(k).ok()).1 {
@@ -162,16 +184,29 @@ async fn git(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdin(std::process::Stdio::null())
+        .stdin(match input {
+            Some(_) => std::process::Stdio::piped(),
+            None => std::process::Stdio::null(),
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let run = async {
+        let mut child = cmd.spawn().ok()?;
+        let stdin = child.stdin.take();
+        // Written while stdout is read, so a large input and output cannot block each other.
+        let feed = async move {
+            if let (Some(data), Some(mut stdin)) = (input, stdin) {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(data).await;
+            } // dropped: end of input
+        };
+        let (_, out) = tokio::join!(feed, child.wait_with_output());
+        out.ok()
+    };
+    let out = tokio::time::timeout(GIT_TIMEOUT, run).await.ok()??;
     let code = out.status.code()?;
-    Some((code, String::from_utf8_lossy(&out.stdout).into_owned()))
+    Some((code, out.stdout))
 }
 
 /// stdout of a git call that succeeded.
@@ -561,16 +596,23 @@ async fn contains(
     let mut too_long = false;
     if let Some(w_tree) = w_tree.filter(|_| !reverted) {
         let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
-        let mut args = vec!["log", "--no-show-signature", "--format=%T %ct", &limit, c];
+        let mut args = vec![
+            "log",
+            "--no-show-signature",
+            "--format=%H %T %ct",
+            &limit,
+            c,
+        ];
         if exists {
             args.extend(["--not", w]);
         }
         match git_ok(top, &args).await {
             Some(log) => {
-                let commits: Vec<(&str, Option<i64>)> = (log.lines())
-                    .map(|l| match l.split_once(' ') {
-                        Some((tree, time)) => (tree, time.trim().parse().ok()),
-                        None => (l, None),
+                let commits: Vec<(&str, &str, Option<i64>)> = (log.lines())
+                    .filter_map(|l| {
+                        let mut parts = l.split(' ');
+                        let (id, tree) = (parts.next()?, parts.next()?);
+                        Some((id, tree, parts.next().and_then(|t| t.trim().parse().ok())))
                     })
                     .collect();
                 // Strictly later: a commit of the same second as W's run cannot be ordered after it.
@@ -578,15 +620,35 @@ async fn contains(
                     (Some(w), Some(t)) => t > w,
                     _ => false,
                 };
-                let matches: Vec<Option<i64>> = (commits.iter())
-                    .filter(|(tree, _)| *tree == w_tree)
-                    .map(|(_, time)| *time)
+                let matches: Vec<(&str, Option<i64>)> = (commits.iter())
+                    .filter(|(_, tree, _)| *tree == w_tree)
+                    .map(|(id, _, time)| (*id, *time))
                     .collect();
-                // Without W: a tree that C's history had more than once is an old tree that
-                // came back (a revert), not W's.
+                // Without W: a commit made after W's run with W's tree, and any earlier commit
+                // with that tree only on its way there with no other tree in between (the
+                // branch W merged, then the forge's merge of it: Atlantis's merge checkout).
+                // Otherwise a tree C's history had before is an old tree that came back (a
+                // revert), not W's.
                 let found = match exists {
                     true => !matches.is_empty(),
-                    false => matches.len() == 1 && after(matches[0]),
+                    // One match made after the run, every other one on its way to it.
+                    false => {
+                        let mut found = false;
+                        for (n, _) in matches.iter().filter(|(_, t)| after(*t)) {
+                            let others: Vec<&str> = (matches.iter().map(|(id, _)| *id))
+                                .filter(|id| id != n)
+                                .collect();
+                            // A cut history may hide what came between: only a lone match.
+                            if !others.is_empty() && commits.len() > HISTORY_LIMIT {
+                                continue;
+                            }
+                            if chained(repo, &others, &[n], Same::Tree(w_tree)).await {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    }
                 };
                 if found {
                     return Verdict::Contained;
@@ -603,7 +665,7 @@ async fn contains(
     let whole = !repo.shallow && !repo.partial;
     // Not when W returned the configuration to one of its ancestors' trees (see above).
     if let (true, false, Some(hash), Some(written)) = (whole, reverted, w_hash, written) {
-        if config_hash_match(repo, c, hash, written).await {
+        if config_hash_match(repo, c, (w, exists), hash, written).await {
             return Verdict::Contained;
         }
     }
@@ -620,12 +682,23 @@ async fn contains(
 }
 
 /// Whether a commit of C's history made after `written` has exactly the configuration files
-/// whose hash is `hash`, and none made at or before it, among the 100 newest commits that touch
-/// them; when those 100 are all newer, the older ones are unknown: no match.
-async fn config_hash_match(repo: &Repo, c: &str, hash: &str, written: i64) -> bool {
+/// whose hash is `hash`, among the 100 newest commits that touch them (merges too, so a forge's
+/// merge of W's branch is one); when those 100 are all newer, the older ones are unknown: no
+/// match. A match made at or before `written` means W returned the files to an older state,
+/// unless it only leads to a newer match with the same files on every commit in between (W's
+/// branch, then its merge). One made in the second W's run started counts as newer when W is
+/// here and it is not one of W's ancestors (`w_here`: W's commit is in this repository).
+async fn config_hash_match(
+    repo: &Repo,
+    c: &str,
+    (w, w_here): (&str, bool),
+    hash: &str,
+    written: i64,
+) -> bool {
     let mut args = vec![
         "log".to_string(),
         "--no-show-signature".into(),
+        "--full-history".into(),
         "--format=%H %ct".into(),
         "--max-count=100".into(),
         c.to_string(),
@@ -646,73 +719,299 @@ async fn config_hash_match(repo: &Repo, c: &str, hash: &str, written: i64) -> bo
     let Some(log) = git_ok(&repo.top, &args).await else {
         return false;
     };
-    let lines: Vec<&str> = log.lines().collect();
-    let (mut newer, mut reached_older) = (false, lines.len() < 100);
-    for line in lines {
-        let Some((commit, time)) = line.split_once(' ') else {
-            continue;
-        };
-        let Ok(time) = time.trim().parse::<i64>() else {
-            continue;
-        };
-        reached_older |= time <= written;
-        if !is_object_id(commit) || config_hash_at(repo, commit).await.as_deref() != Some(hash) {
+    let commits: Vec<(&str, i64)> = (log.lines())
+        .filter_map(|l| {
+            let (commit, time) = l.split_once(' ')?;
+            Some((commit, time.trim().parse().ok()?))
+        })
+        .filter(|(commit, _)| is_object_id(commit))
+        .collect();
+    let reached_older = log.lines().count() < 100 || commits.iter().any(|(_, t)| *t <= written);
+    let ids: Vec<&str> = commits.iter().map(|(c, _)| *c).collect();
+    let hashes = config_hashes(repo, &ids).await;
+    let (mut newer, mut older) = (Vec::new(), Vec::new());
+    for (commit, time) in commits {
+        if hashes.get(commit).and_then(Option::as_deref) != Some(hash) {
             continue;
         }
-        match time > written {
-            true => newer = true,
-            false => return false,
+        let is_newer = match time.cmp(&written) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            // The same second: ordered by ancestry, which only W here can give.
+            std::cmp::Ordering::Equal => {
+                w_here && is_ancestor(&repo.top, commit, w).await == Some(false)
+            }
+        };
+        match is_newer {
+            true => newer.push(commit),
+            false => older.push(commit),
         }
     }
-    newer && reached_older
+    // An older match is followed only through a whole history: a cut one may hide the other
+    // files between it and the newer match (an old state that came back).
+    let whole = log.lines().count() < 100;
+    !newer.is_empty()
+        && reached_older
+        && (older.is_empty() || whole)
+        && chained(repo, &older, &newer, Same::Hash(hash)).await
 }
 
-/// The configuration hash (21.4 step 6) of the files committed at `commit`.
-async fn config_hash_at(repo: &Repo, commit: &str) -> Option<String> {
-    let mut files: Vec<(String, String)> = Vec::new();
-    for dir in &repo.dirs {
-        let spec = match dir.as_os_str().is_empty() {
-            true => None,
-            false => Some(format!("{}/", dir.display())),
-        };
-        let mut args = vec!["ls-tree", "-z", commit];
-        if let Some(spec) = spec.as_deref() {
-            args.extend(["--", spec]);
-        }
-        for entry in git_ok(&repo.top, &args).await?.split('\0') {
-            let Some((meta, path)) = entry.split_once('\t') else {
+/// What every commit between two matches must keep (see [`chained`]).
+#[derive(Clone, Copy)]
+enum Same<'a> {
+    Tree(&'a str),
+    Hash(&'a str),
+}
+
+/// Whether each of `older` (commits with W's tree or configuration files, made before W's
+/// run) is an ancestor of one of `newer` (such commits made after it) with the same tree or
+/// files on every commit of the ancestry path from it to that one: the branch W was made from,
+/// then its merge, never an old tree that came back after another (a revert, team-trust T0).
+async fn chained(repo: &Repo, older: &[&str], newer: &[&str], same: Same<'_>) -> bool {
+    // Each pair costs git calls: a history with more such commits is not followed.
+    if older.len() > 10 {
+        return false;
+    }
+    let top = repo.top.as_path();
+    'older: for o in older {
+        for n in newer {
+            if is_ancestor(top, o, n).await != Some(true) {
                 continue;
+            }
+            let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
+            let range = format!("{o}..{n}");
+            let Some(path) = git_ok(
+                top,
+                &[
+                    "log",
+                    "--no-show-signature",
+                    "--ancestry-path",
+                    "--format=%H %T",
+                    &limit,
+                    &range,
+                ],
+            )
+            .await
+            else {
+                return false;
             };
-            let mut meta = meta.split(' ');
-            let (kind, blob) = (meta.nth(1), meta.next());
-            let name = Path::new(path).file_name().and_then(|n| n.to_str());
-            if let (Some("blob"), Some(blob), Some(name)) = (kind, blob, name) {
-                if is_config_file(name, repo.yaml) && is_object_id(blob) {
-                    files.push((path.to_string(), blob.to_string()));
+            let path: Vec<(&str, &str)> = path.lines().filter_map(|l| l.split_once(' ')).collect();
+            if path.is_empty() || path.len() > HISTORY_LIMIT {
+                continue;
+            }
+            let kept = match same {
+                Same::Tree(tree) => path.iter().all(|(_, t)| *t == tree),
+                Same::Hash(hash) => {
+                    let ids: Vec<&str> = path.iter().map(|(c, _)| *c).collect();
+                    let hashes = config_hashes(repo, &ids).await;
+                    ids.iter()
+                        .all(|c| hashes.get(*c).and_then(Option::as_deref) == Some(hash))
                 }
+            };
+            if kept {
+                continue 'older;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether `a` is an ancestor of (or is) `b`; `None` when git cannot say.
+async fn is_ancestor(top: &Path, a: &str, b: &str) -> Option<bool> {
+    match git(top, &["merge-base", "--is-ancestor", a, b]).await? {
+        (0, _) => Some(true),
+        (1, _) => Some(false),
+        _ => None,
+    }
+}
+
+/// Configuration hashes already worked out in this process, by repository, configuration
+/// paths and commit: a commit's files never change.
+static HASHES: std::sync::LazyLock<Mutex<HashMap<String, Option<String>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The configuration hash (21.4 step 6) of the files committed at each of `commits` (`None`
+/// for one git cannot read), with two `git cat-file --batch` calls for all of them: their
+/// configuration directories' trees and variable files, then the files in those trees.
+async fn config_hashes(repo: &Repo, commits: &[&str]) -> HashMap<String, Option<String>> {
+    let scope = format!(
+        "{:?}\0{:?}\0{:?}\0{}\0",
+        repo.top, repo.dirs, repo.vars, repo.yaml
+    );
+    let mut out = HashMap::new();
+    let mut todo: Vec<&str> = Vec::new();
+    {
+        let cache = HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        for c in commits {
+            match cache.get(&format!("{scope}{c}")) {
+                Some(h) => {
+                    out.insert(c.to_string(), h.clone());
+                }
+                None if !todo.contains(c) => todo.push(c),
+                None => {}
             }
         }
     }
-    for var in &repo.vars {
-        let var = var.display().to_string();
-        let out = git_ok(&repo.top, &["ls-tree", "-z", commit, "--", &var]).await?;
-        if let Some((meta, path)) = out.trim_end_matches('\0').split_once('\t') {
-            if let Some(blob) = meta.split(' ').nth(2).filter(|b| is_object_id(b)) {
-                files.push((path.to_string(), blob.to_string()));
+    if todo.is_empty() {
+        return out;
+    }
+    let dir_spec = |c: &str, d: &Path| match d.as_os_str().is_empty() {
+        true => format!("{c}^{{tree}}"),
+        false => format!("{c}:{}", d.display()),
+    };
+    let mut specs = Vec::new();
+    for c in &todo {
+        specs.extend(repo.dirs.iter().map(|d| dir_spec(c, d)));
+        specs.extend(repo.vars.iter().map(|v| format!("{c}:{}", v.display())));
+    }
+    let computed = match cat_file_batch(&repo.top, &specs).await {
+        Some(objects) => hashes_of(repo, &todo, objects).await,
+        None => HashMap::new(),
+    };
+    let mut cache = HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    for c in todo {
+        let h = computed.get(c).cloned().flatten();
+        cache.insert(format!("{scope}{c}"), h.clone());
+        out.insert(c.to_string(), h);
+    }
+    out
+}
+
+/// One commit's configuration hash per commit of `commits`, from `objects`: for each commit in
+/// turn, its configuration directories' objects then its variable files' (as
+/// [`config_hashes`] asks for them).
+async fn hashes_of(
+    repo: &Repo,
+    commits: &[&str],
+    objects: Vec<Option<(String, String, Vec<u8>)>>,
+) -> HashMap<String, Option<String>> {
+    let per = repo.dirs.len() + repo.vars.len();
+    // (path, blob id) per commit, `None` for one that cannot be hashed.
+    let mut files: Vec<Option<Vec<(String, String)>>> = Vec::new();
+    let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
+    for (i, c) in commits.iter().enumerate() {
+        let oid_len = if c.len() == 64 { 32 } else { 20 };
+        let mut list = Some(Vec::new());
+        for (j, object) in objects[i * per..(i + 1) * per].iter().enumerate() {
+            let Some((id, kind, data)) = object else {
+                continue; // not in this commit
+            };
+            if let Some(dir) = repo.dirs.get(j) {
+                if kind != "tree" {
+                    continue; // a file where the directory is: no configuration files in it
+                }
+                for (mode, name, blob) in tree_entries(data, oid_len) {
+                    // Blobs and symbolic links, as `ls-tree` lists them; not trees or submodules.
+                    let blob_kind = mode != "40000" && mode != "160000";
+                    if blob_kind && is_config_file(&name, repo.yaml) {
+                        let path = match dir.as_os_str().is_empty() {
+                            true => name,
+                            false => format!("{}/{name}", dir.display()),
+                        };
+                        if let Some(l) = list.as_mut() {
+                            l.push((path, blob));
+                        }
+                    }
+                }
+            } else if kind == "blob" {
+                let var = &repo.vars[j - repo.dirs.len()];
+                contents.insert(id.clone(), data.clone());
+                if let Some(l) = list.as_mut() {
+                    l.push((var.display().to_string(), id.clone()));
+                }
+            } else {
+                list = None; // a variable file that is not a file: git cannot read it
+            }
+        }
+        files.push(list);
+    }
+    let mut wanted: Vec<String> = (files.iter().flatten().flatten())
+        .map(|(_, blob)| blob.clone())
+        .filter(|b| !contents.contains_key(b))
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    if !wanted.is_empty() {
+        let Some(blobs) = cat_file_batch(&repo.top, &wanted).await else {
+            return HashMap::new();
+        };
+        for (id, blob) in wanted.iter().zip(blobs) {
+            if let Some((_, _, data)) = blob {
+                contents.insert(id.clone(), data);
             }
         }
     }
-    files.sort();
-    files.dedup();
-    let mut h = Sha256::new();
-    for (path, blob) in files {
-        let data = git_ok(&repo.top, &["cat-file", "blob", &blob]).await?;
-        h.update(path.as_bytes());
-        h.update([0]);
-        h.update((data.len() as u64).to_le_bytes());
-        h.update(data.as_bytes());
+    let mut out = HashMap::new();
+    for (c, list) in commits.iter().zip(files) {
+        let hash = list.and_then(|mut list| {
+            list.sort();
+            list.dedup();
+            let mut h = Sha256::new();
+            for (path, blob) in list {
+                let data = contents.get(&blob)?;
+                h.update(path.as_bytes());
+                h.update([0]);
+                h.update((data.len() as u64).to_le_bytes());
+                h.update(data);
+            }
+            Some(hex::encode(h.finalize()))
+        });
+        out.insert(c.to_string(), hash);
     }
-    Some(hex::encode(h.finalize()))
+    out
+}
+
+/// `git cat-file --batch` of `specs`: for each, its (id, type, contents), or `None` when it is
+/// missing. `None` when git fails, or a spec cannot be passed on one line.
+async fn cat_file_batch(
+    top: &Path,
+    specs: &[String],
+) -> Option<Vec<Option<(String, String, Vec<u8>)>>> {
+    if specs.iter().any(|s| s.contains(['\n', '\r'])) {
+        return None;
+    }
+    let input: String = specs.iter().map(|s| format!("{s}\n")).collect();
+    let (0, out) = git_raw(top, &["cat-file", "--batch"], Some(input.as_bytes())).await? else {
+        return None;
+    };
+    let mut objects = Vec::with_capacity(specs.len());
+    let mut rest = out.as_slice();
+    for _ in specs {
+        let end = rest.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&rest[..end]).ok()?;
+        rest = &rest[end + 1..];
+        let parts: Vec<&str> = header.split(' ').collect();
+        match parts[..] {
+            [id, kind, size] if is_object_id(id) => {
+                let size: usize = size.parse().ok()?;
+                let data = rest.get(..size)?.to_vec();
+                rest = rest.get(size + 1..)?; // the newline after the contents
+                objects.push(Some((id.to_string(), kind.to_string(), data)));
+            }
+            _ => objects.push(None), // `<spec> missing` (or ambiguous)
+        }
+    }
+    Some(objects)
+}
+
+/// A tree object's entries: (mode, name, blob id in hex), as `git cat-file` gives its contents.
+fn tree_entries(data: &[u8], oid_len: usize) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while let Some(space) = rest.iter().position(|&b| b == b' ') {
+        let Some(nul) = rest.iter().position(|&b| b == 0) else {
+            break;
+        };
+        let Some(oid) = rest.get(nul + 1..nul + 1 + oid_len) else {
+            break;
+        };
+        let mode = String::from_utf8_lossy(&rest[..space]).into_owned();
+        let name = String::from_utf8_lossy(&rest[space + 1..nul]).into_owned();
+        out.push((mode, name, hex::encode(oid)));
+        rest = &rest[nul + 1 + oid_len..];
+    }
+    out
 }
 
 /// Why `pin` is not satisfied by this run (`None`: it is). An `apply` also needs a clean tree.
@@ -926,7 +1225,11 @@ pub fn reason_text(reason: &str) -> &'static str {
     match reason {
         "not_contained" => "it is not in this configuration's history",
         "dirty_writer" => "it was applied with uncommitted changes from another checkout",
-        "shallow" => "this clone is shallow; fetch the full history (e.g. `fetch-depth: 0`)",
+        "shallow" => {
+            "this clone is shallow, so only its parent commit can be checked: rebase the branch \
+             onto the main line, or fetch the full history (`git fetch --unshallow`; in GitHub \
+             Actions `fetch-depth: 0`)"
+        }
         "partial_clone" => "this clone is partial; fetch the full history",
         "history_too_long" => "it is not among the last 2000 commits",
         "git_failed" => "git could not answer",
@@ -938,7 +1241,7 @@ pub fn reason_text(reason: &str) -> &'static str {
         "newer_writer" => {
             "it was written (or last changed) after this configuration's commit was made, and \
              this clone is shallow, so whether this commit is older cannot be checked; fetch the \
-             full history (e.g. `fetch-depth: 0`)"
+             full history (`git fetch --unshallow`; in GitHub Actions `fetch-depth: 0`)"
         }
         _ => "oxid cannot check that it contains that commit",
     }

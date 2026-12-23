@@ -162,6 +162,9 @@ pub struct ResourceObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<serde_json::Value>,
     pub sensitive_values: serde_json::Value,
+    /// State JSON (`show -json`) only: what the object depends on, as state's `dependencies`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 /// `state rm`: the addresses removed from state.
@@ -352,7 +355,7 @@ pub struct InitImport {
     pub skipped: usize,
 }
 
-/// `refresh`: the instances whose state the refresh wrote, and those the providers reported
+/// `refresh`: the instances the refresh read again and kept, and those the providers reported
 /// gone (removed from state).
 #[derive(Debug, Serialize)]
 pub struct Refresh {
