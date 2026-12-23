@@ -16,6 +16,20 @@ const PASS2: &str = "correct-horse-battery-staple-2";
 /// The canary fixture: a sensitive variable, a provider-marked secret, an unmarked copy
 /// (`terraform_data.output`, a connection string), a sensitive output, and a provisioner that
 /// counts oxid's secrets in its environment.
+/// [`CONFIG`] with its provisioner's command: `env | grep`, or PowerShell on Windows.
+fn config() -> String {
+    let count = match cfg!(windows) {
+        true => {
+            r#"    interpreter = ["powershell", "-NoProfile", "-Command"]
+    command     = "@(Get-ChildItem env: | Where-Object Name -match '^(OXID_STATE|OXID_DATABASE_URL|TF_ENCRYPTION)').Count | Out-File -Encoding ascii envcount.txt""#
+        }
+        false => {
+            r#"    command = "env | grep -c -E '^(OXID_STATE|OXID_DATABASE_URL|TF_ENCRYPTION)' > envcount.txt || true""#
+        }
+    };
+    CONFIG.replace("COUNT_ENV", count)
+}
+
 const CONFIG: &str = r#"
 terraform {
   required_providers {
@@ -33,7 +47,7 @@ resource "terraform_data" "db" {
 resource "terraform_data" "derived" {
   input = "postgres://admin:${var.db_password}@db:5432/app"
   provisioner "local-exec" {
-    command = "env | grep -c -E '^(OXID_STATE|OXID_DATABASE_URL|TF_ENCRYPTION)' > envcount.txt || true"
+COUNT_ENV
   }
 }
 output "pw" {
@@ -48,7 +62,7 @@ fn canary() -> String {
 
 /// A project on `db` with the canary fixture, `TF_VAR_db_password` and a passphrase set.
 fn project(db: &Db) -> (Project, String) {
-    let mut p = Project::new(db, CONFIG);
+    let mut p = Project::new(db, &config());
     let secret = canary();
     p.set_env("TF_VAR_db_password", &secret);
     p.set_env("OXID_STATE_PASSPHRASE", PASS);
@@ -246,7 +260,7 @@ resource "terraform_data" "copy" {{
 }}
 output "copied" {{ value = terraform_data.copy.output }}
 "#,
-        path.display()
+        path.display().to_string().replace('\\', "/")
     );
     let mut p = Project::new(db, &config);
     p.set_env("OXID_STATE_PASSPHRASE", PASS);
@@ -910,7 +924,7 @@ fn test_aws_kms_against_a_stub() {
              state {{\n  method = method.aes_gcm.main\n}}\n"
         )
     };
-    let mut p = Project::new(&Db::Sqlite, CONFIG);
+    let mut p = Project::new(&Db::Sqlite, &config());
     let secret = canary();
     p.set_env("TF_VAR_db_password", &secret);
     p.set_env("TF_ENCRYPTION", &block(key_a));
@@ -1050,7 +1064,7 @@ fn test_gcp_kms_with_adc_against_a_stub() {
              state {{\n  method = method.aes_gcm.main\n}}\n"
         )
     };
-    let mut p = Project::new(&Db::Sqlite, CONFIG);
+    let mut p = Project::new(&Db::Sqlite, &config());
     let adc = serde_json::json!({
         "type": "authorized_user", "client_id": "c", "client_secret": "s",
         "refresh_token": "stub-refresh", "token_uri": format!("{url}/token"),

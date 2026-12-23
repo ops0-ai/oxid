@@ -254,7 +254,13 @@ fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
 }
 
 fn file_url(dir: &Path) -> String {
-    format!("file://{}", dir.canonicalize().unwrap().display())
+    let path = dir.canonicalize().unwrap().display().to_string();
+    // Windows: `file:///C:/...`, without the `\\?\` prefix canonicalize adds.
+    let path = path.trim_start_matches(r"\\?\").replace('\\', "/");
+    match path.starts_with('/') {
+        true => format!("file://{path}"),
+        false => format!("file:///{path}"),
+    }
 }
 
 const CHILD: &str = r#"variable "name" {
@@ -929,13 +935,18 @@ fn test_archive_entries_refused() {
             "points outside",
         ),
         // A chain: `d/s` points at the root, `d/x` would reach above it through `d/s/..`.
+        // Windows copies a symlink's file, and refuses one that names a directory first.
         (
             vec![
                 file("d/f.tf"),
                 ("d/s", Symlink, &b""[..], Some("..")),
                 ("d/x", Symlink, &b""[..], Some("s/../..")),
             ],
-            "points outside",
+            if cfg!(windows) {
+                "must name a file"
+            } else {
+                "points outside"
+            },
         ),
         // Nothing is written through a symlink.
         (
@@ -943,7 +954,11 @@ fn test_archive_entries_refused() {
                 ("l", Symlink, &b""[..], Some(".")),
                 ("l/x", Symlink, &b""[..], Some(".")),
             ],
-            "inside another symlink",
+            if cfg!(windows) {
+                "must name a file"
+            } else {
+                "inside another symlink"
+            },
         ),
     ] {
         let e = archive_error(tar_gz(&entries), "tar.gz");

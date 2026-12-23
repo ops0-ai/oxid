@@ -2128,7 +2128,11 @@ async fn e2e_identity_is_the_login() {
     let cli = Cli::new(&env.schema);
     std::fs::write(
         cli.dir.path().join("team_a").join("main.tf"),
-        format!("{MODULE}\nresource \"terraform_data\" \"slow\" {{\n  input = var.value\n  provisioner \"local-exec\" {{\n    command = \"sleep 6\"\n  }}\n}}\n"),
+        // About 6 s: `cmd /C` has no sleep on Windows (ping waits a second per echo).
+        format!(
+            "{MODULE}\nresource \"terraform_data\" \"slow\" {{\n  input = var.value\n  provisioner \"local-exec\" {{\n    command = \"{}\"\n  }}\n}}\n",
+            if cfg!(windows) { "ping -n 7 127.0.0.1 > NUL" } else { "sleep 6" }
+        ),
     )
     .unwrap();
     let admin = env.url.clone();

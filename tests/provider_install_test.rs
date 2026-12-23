@@ -295,7 +295,9 @@ fn files(dir: &Path) -> Vec<String> {
             if p.is_dir() {
                 walk(base, &p, out);
             } else {
-                out.push(p.strip_prefix(base).unwrap().display().to_string());
+                // `/`-separated on Windows too.
+                let rel = p.strip_prefix(base).unwrap().display().to_string();
+                out.push(rel.replace('\\', "/"));
             }
         }
     }

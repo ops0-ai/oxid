@@ -66,7 +66,8 @@ fn fixtures_evaluate_without_errors() {
             }
             Ok(())
         })();
-        let expected_error = match dir.rsplit('/').next().unwrap() {
+        let name = Path::new(dir).file_name().unwrap().to_string_lossy();
+        let expected_error = match name.as_ref() {
             "modules" => Some("no module directory"),
             _ => None,
         };
