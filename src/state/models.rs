@@ -952,6 +952,63 @@ fn is_keyed_provider(stored: &str) -> bool {
     (crate::provider::manager::split_instance(&instance).1).is_some_and(|a| a.contains('['))
 }
 
+/// A Terraform state provider address without its instance key (`provider["…"].by` of
+/// `provider["…"].by["x"]`).
+fn provider_configuration(p: &str) -> &str {
+    let source_end = p.find("\"]").map_or(0, |i| i + 2);
+    match p[source_end..].find('[') {
+        Some(at) => &p[..source_end + at],
+        None => p,
+    }
+}
+
+/// One resource's providers as Terraform state writes them, from each instance's own (or the
+/// resource's): on the resource, or for instances of a provider `for_each` configuration on
+/// every instance, as OpenTofu writes them. A short source names either default registry
+/// (`hashicorp/random` written by oxid next to `registry.opentofu.org/hashicorp/random`
+/// imported from tofu): written as the OpenTofu one, which tofu reads. `Err` when instances
+/// are of two configurations (keys left out), a state OpenTofu refuses to read ("Provider
+/// instance field conflict in state").
+fn settle_providers(r: &mut TfStateResource) -> Result<(), String> {
+    let resource = std::mem::take(&mut r.provider);
+    for i in &mut r.instances {
+        if i.provider.as_deref().is_none_or(str::is_empty) {
+            i.provider = Some(resource.clone());
+        }
+    }
+    let opentofu = (r.instances.iter()).any(|i| i.provider_of(r).contains(OPENTOFU_PROVIDER_HOST));
+    for p in r.instances.iter_mut().filter_map(|i| i.provider.as_mut()) {
+        if opentofu {
+            *p = p.replace(DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST);
+        }
+    }
+    let keyed = r
+        .instances
+        .iter()
+        .any(|i| is_keyed_provider(i.provider_of(r)));
+    let mut first: Option<&str> = None;
+    for i in &r.instances {
+        let p = i.provider_of(r);
+        match first {
+            None => first = Some(p),
+            Some(f) if provider_configuration(f) != provider_configuration(p) => {
+                return Err(format!(
+                    "{}: provider {p}, but another instance has {f} (OpenTofu reads one \
+                     provider configuration per resource)",
+                    r.address(i.index_key.as_ref())
+                ))
+            }
+            _ => {}
+        }
+    }
+    let first = first.unwrap_or_default().to_string();
+    if !keyed {
+        r.provider = first;
+        r.instances.iter_mut().for_each(|i| i.provider = None);
+    }
+    Ok(())
+}
+
 /// Where a mark's path points while it is walked: into a block of the resource schema, a
 /// nested block with its nesting mode, a cty type, or anything (no schema).
 #[derive(Clone, Copy)]
@@ -1331,7 +1388,6 @@ impl TfState {
                     && r.resource_type == a.type_
                     && r.name == a.name
             });
-            let keyed = is_keyed_provider(&d.provider_source);
             let at = match at {
                 Some(at) => at,
                 None => {
@@ -1340,11 +1396,7 @@ impl TfState {
                         mode: a.mode.as_str().to_string(),
                         resource_type: a.type_.clone(),
                         name: a.name.clone(),
-                        provider: if keyed {
-                            String::new()
-                        } else {
-                            d.provider_source.clone()
-                        },
+                        provider: String::new(),
                         instances: Vec::new(),
                     });
                     self.resources.len() - 1
@@ -1354,9 +1406,7 @@ impl TfState {
                 index_key: a.key.map(instance_key),
                 status: None,
                 deposed: Some(d.key.clone()),
-                provider: keyed
-                    .then(|| tfstate_provider(&d.provider_source))
-                    .flatten(),
+                provider: tfstate_provider(&d.provider_source),
                 schema_version: d.schema_version.or(Some(0)),
                 attributes: d.attributes.clone(),
                 attributes_flat: None,
@@ -1365,6 +1415,9 @@ impl TfState {
                 dependencies: Vec::new(),
                 skip_destroy: false,
             });
+            settle_providers(&mut self.resources[at]).map_err(|e| {
+                anyhow::anyhow!("Cannot export this state faithfully; nothing was written:\n  {e}")
+            })?;
         }
         Ok(self)
     }
@@ -1436,8 +1489,7 @@ impl TfState {
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         use base64::Engine;
-        let mut grouped: std::collections::BTreeMap<_, (String, Vec<TfInstance>)> =
-            Default::default();
+        let mut grouped: std::collections::BTreeMap<_, Vec<TfInstance>> = Default::default();
         let mut problems = Vec::new();
         for r in resources {
             let status = match r.status.as_str() {
@@ -1479,15 +1531,14 @@ impl TfState {
                 .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
             // Dynamic values oxid keeps with their type, in Terraform's form.
             crate::cty::json::wrappers_as_cty(&mut attributes);
-            // A provider `for_each` instance is written on the instance, as OpenTofu does.
-            let keyed = is_keyed_provider(&provider);
             let instance = TfInstance {
                 index_key,
                 status,
                 deposed: None,
                 attributes_flat: None,
                 schema_version: Some(schema_version),
-                provider: keyed.then(|| provider.clone()),
+                // Where it is written: see `settle_providers`.
+                provider: Some(provider),
                 attributes,
                 sensitive_attributes: match sensitive_paths.get(&r.address) {
                     Some(paths) => paths.clone().into(),
@@ -1508,27 +1559,25 @@ impl TfState {
                 r.resource_type.clone(),
                 r.resource_name.clone(),
             );
-            let (first, instances) = grouped
-                .entry(key)
-                .or_insert_with(|| (provider.clone(), Vec::new()));
-            // Terraform state has one provider per resource, not per instance.
-            // A short source names either default registry (`hashicorp/random` written by
-            // oxid next to `registry.opentofu.org/hashicorp/random` imported from tofu): one
-            // provider, written as the OpenTofu one, which tofu reads.
-            let default_host = |p: &str| p.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST);
-            // A provider `for_each` instance's provider is its own (written on it).
-            if keyed || (*first != provider && default_host(first) == default_host(&provider)) {
-                if provider.contains(OPENTOFU_PROVIDER_HOST) {
-                    *first = provider.clone();
-                }
-            } else if *first != provider {
-                problems.push(format!(
-                    "{}: provider {provider}, but another instance has {first}",
-                    r.address
-                ));
-            }
-            instances.push(instance);
+            grouped.entry(key).or_default().push(instance);
         }
+        let resources: Vec<TfStateResource> = grouped
+            .into_iter()
+            .map(|((module, mode, resource_type, name), instances)| {
+                let mut r = TfStateResource {
+                    module: (!module.is_empty()).then_some(module),
+                    mode,
+                    resource_type,
+                    name,
+                    provider: String::new(),
+                    instances,
+                };
+                if let Err(e) = settle_providers(&mut r) {
+                    problems.push(e);
+                }
+                r
+            })
+            .collect();
         if !problems.is_empty() {
             anyhow::bail!(
                 "Cannot export this state faithfully; nothing was written:\n  {}",
@@ -1570,31 +1619,7 @@ impl TfState {
             serial: Some(workspace.serial + 1),
             lineage: Some(workspace.lineage.clone()),
             outputs: tf_outputs,
-            resources: grouped
-                .into_iter()
-                .map(
-                    |((module, mode, resource_type, name), (mut provider, mut instances))| {
-                        // One registry for the instances' providers too (see above).
-                        let opentofu = provider.contains(OPENTOFU_PROVIDER_HOST);
-                        for p in instances.iter_mut().filter_map(|i| i.provider.as_mut()) {
-                            if opentofu {
-                                *p = p.replace(DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST);
-                            }
-                        }
-                        if instances.iter().any(|i| i.provider.is_some()) {
-                            provider.clear();
-                        }
-                        TfStateResource {
-                            module: (!module.is_empty()).then_some(module),
-                            mode,
-                            resource_type,
-                            name,
-                            provider,
-                            instances,
-                        }
-                    },
-                )
-                .collect(),
+            resources,
         })
     }
 }

@@ -292,6 +292,19 @@ pub trait StateBackend: Send + Sync {
         fence: Option<&str>,
     ) -> Result<Vec<String>>;
 
+    /// The row at `address` records the provider instance `to` instead of `from` (its stored
+    /// `provider_source`): the configuration now gives the unchanged object another (OpenTofu
+    /// records the provider of every instance an apply walks). Its version is bumped, with a
+    /// `replace-provider` history row; fails (nothing written) when its provider is no longer
+    /// `from`.
+    async fn record_resource_provider(
+        &self,
+        workspace_id: &str,
+        address: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()>;
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     /// Set an output value. With `fence` (a lock holder, as `commit_change`'s), the same

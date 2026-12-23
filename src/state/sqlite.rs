@@ -1017,6 +1017,37 @@ impl StateBackend for SqliteBackend {
         Ok(changes.into_iter().map(|(a, ..)| a).collect())
     }
 
+    async fn record_resource_provider(
+        &self,
+        workspace_id: &str,
+        address: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE resources SET provider_source = ?1, version = version + 1, updated_at = ?2
+             WHERE workspace_id = ?3 AND address = ?4 AND provider_source = ?5",
+            params![to, SqliteBackend::now(), workspace_id, address, from],
+        )?;
+        if n != 1 {
+            anyhow::bail!("{}", replace_provider_raced(address));
+        }
+        let history = replace_provider_history(from, to);
+        insert_history(
+            &tx,
+            workspace_id,
+            address,
+            action::REPLACE_PROVIDER,
+            Some(&history),
+            None,
+        )?;
+        bump_serial(&tx, workspace_id)?;
+        tx.commit().context(CommitUnknown)?;
+        Ok(())
+    }
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     async fn set_output_typed(

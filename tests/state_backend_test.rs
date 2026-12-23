@@ -4230,6 +4230,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         create_before_destroy: false,
         forget_prior: false,
         save_skip_destroy: None,
+        save_provider: None,
         action_reason: None,
         importing: None,
         refreshed: false,

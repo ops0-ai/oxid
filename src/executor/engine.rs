@@ -182,6 +182,11 @@ pub struct PlannedChange {
     /// from the row's (as OpenTofu updates `skip_destroy` in state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_skip_destroy: Option<bool>,
+    /// The provider instance an unchanged stored row is saved with, when the configuration now
+    /// gives it another (`provider` changed): OpenTofu records the provider of every instance
+    /// it walks. No provider call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_provider: Option<String>,
     /// Why it is deleted, replaced or read during apply: OpenTofu's `action_reason` in plan
     /// JSON (`delete_because_no_module`, `replace_by_triggers`, ...), which the plan also
     /// shows under the change's header.
@@ -1096,6 +1101,8 @@ impl ResourceEngine {
         // Values of schema-sensitive attributes are not: such an attribute can hold a plain
         // value copied in (an SSM parameter's value), and marks never flow back to its source.
         let hidden = Secrets::new(&secrets)?;
+        let stored_providers: HashMap<&str, &crate::state::models::ResourceState> =
+            rows.iter().map(|r| (r.address.as_str(), r)).collect();
         for change in &mut changes {
             let stored = planner.prior_states.get(&change.address);
             // The marks apply saves: from the configuration and schemas (orphans have none).
@@ -1145,6 +1152,13 @@ impl ResourceEngine {
             };
             // A refresh-only plan changes nothing, marks neither.
             let unchanged = change.action == ResourceAction::NoOp && !opts.refresh_only;
+            if let Some(row) = stored_providers
+                .get(change.address.as_str())
+                .filter(|_| unchanged)
+            {
+                change.save_provider =
+                    self.moved_provider(row, &change.provider_source, &provider_map);
+            }
             if let Some(s) = stored.filter(|_| unchanged) {
                 let (old, new) = (extra(&s.sensitive_attrs), extra(&change.new_sensitive));
                 if old != new {
@@ -1317,6 +1331,16 @@ impl ResourceEngine {
             true => deposed_changes(backend, workspace_id).await?,
             false => Vec::new(),
         };
+        for d in &deposed {
+            let key = d
+                .deposed
+                .as_ref()
+                .map(|d| d.key.as_str())
+                .unwrap_or_default();
+            let what = format!("{} (deposed object {key})", d.address);
+            self.refuse_missing_instance(&what, &d.provider_source)
+                .await?;
+        }
         let summary = PlanSummary {
             deposed,
             changes,
@@ -3494,6 +3518,7 @@ impl ResourceEngine {
             .filter(|r| wanted.contains(r.address.as_str()))
             .collect();
         self.initialize_providers(workspace).await?;
+        self.refuse_missing_provider_instances(graph).await?;
         self.start_orphan_providers(workspace, &orphan_graph(&orphans, &provider_map))
             .await?;
 
@@ -3604,14 +3629,37 @@ impl ResourceEngine {
             else {
                 continue;
             };
-            let keyed = crate::provider::manager::split_instance(provider_source)
-                .1
-                .is_some_and(|alias| alias.contains('['));
-            if keyed && !self.provider_manager.is_running(provider_source).await? {
-                anyhow::bail!("{}", self.instance_not_present(address, provider_source)?);
-            }
+            self.refuse_missing_instance(address, provider_source)
+                .await?;
         }
         Ok(())
+    }
+
+    /// [`Self::instance_not_present`] when `instance` is one of a provider `for_each`
+    /// configuration that is not running.
+    async fn refuse_missing_instance(&self, what: &str, instance: &str) -> Result<()> {
+        if is_keyed_instance(instance) && !self.provider_manager.is_running(instance).await? {
+            anyhow::bail!("{}", self.instance_not_present(what, instance)?);
+        }
+        Ok(())
+    }
+
+    /// The provider instance `configured` to record for the unchanged stored `row`, when it is
+    /// another than the row's (on either default registry, one provider is the same).
+    fn moved_provider(
+        &self,
+        row: &crate::state::models::ResourceState,
+        configured: &str,
+        provider_map: &HashMap<String, String>,
+    ) -> Option<String> {
+        use crate::state::models::{DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST};
+        let pm = &self.provider_manager;
+        let key = |i: &str| {
+            (pm.instance_key(i).ok())
+                .map(|k| k.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST))
+        };
+        let stored = key(&stored_provider_instance(row, provider_map))?;
+        (key(configured)? != stored).then(|| configured.to_string())
     }
 
     /// OpenTofu's "Provider instance not present" for `address`, whose provider instance
@@ -3665,7 +3713,7 @@ impl ResourceEngine {
                 );
             }
             let (source, alias) = crate::provider::manager::split_instance(provider_source);
-            if alias.is_some_and(|a| a.contains('[')) {
+            if is_keyed_instance(provider_source) {
                 anyhow::bail!("{}", self.instance_not_present(address, provider_source)?);
             }
             if let Some(alias) = alias {
@@ -3752,7 +3800,11 @@ impl ResourceEngine {
             match resource_graph::provider_instances(provider, &workspace.locals, &ctx)? {
                 None => blocks.push((provider, provider.alias.clone(), None)),
                 Some(each) => blocks.extend(each.into_iter().map(|(k, v)| {
-                    let alias = format!("{}[\"{k}\"]", provider.alias.as_deref().unwrap_or(""));
+                    let alias = format!(
+                        "{}{}",
+                        provider.alias.as_deref().unwrap_or(""),
+                        resource_graph::provider_key_text(&k)
+                    );
                     let index = crate::config::types::ResourceIndex::ForEach(k, Arc::new(v));
                     (provider, Some(alias), Some(index))
                 })),
@@ -4041,7 +4093,9 @@ async fn deposed_changes(
                 address: op.address.clone(),
                 action: ResourceAction::Delete,
                 resource_type: d.resource_type.clone(),
-                provider_source: crate::state::models::provider_instance(&d.provider_source),
+                provider_source: configured_instance(crate::state::models::provider_instance(
+                    &d.provider_source,
+                )),
                 prior_state: Some(d.attributes.clone()),
                 prior_private: d.private_bytes(),
                 deposed: Some(DeposedRef {
@@ -5195,6 +5249,7 @@ fn orphan_change(
         create_before_destroy: false,
         forget_prior: false,
         save_skip_destroy: None,
+        save_provider: None,
         action_reason: None,
         importing: None,
         refreshed: false,
@@ -6166,6 +6221,7 @@ impl NodePlanner {
                         .filter(|s| s.skip_destroy != lc.skip_destroy)
                         .map(|_| lc.skip_destroy)
                         .or(importing.as_ref().map(|_| lc.skip_destroy)),
+                    save_provider: None,
                     action_reason: action_reason.map(String::from),
                     importing,
                     refreshed: false,
@@ -6213,6 +6269,7 @@ impl NodePlanner {
                     create_before_destroy: false,
                     forget_prior: false,
                     save_skip_destroy: None,
+                    save_provider: None,
                     action_reason: None,
                     importing: None,
                     refreshed: false,
@@ -9395,6 +9452,25 @@ fn orphan_rows<'a>(
         .collect()
 }
 
+/// Whether `instance` is one of a provider `for_each` configuration (`hashicorp/aws.r["x"]`).
+fn is_keyed_instance(instance: &str) -> bool {
+    (crate::provider::manager::split_instance(instance).1).is_some_and(|a| a.contains('['))
+}
+
+/// A stored provider `for_each` instance as the configuration names it: on either default
+/// registry (tofu writes `registry.opentofu.org/...`), the hostless source the configuration's
+/// instances are started from, so an orphan finds its configured instance. Others unchanged.
+fn configured_instance(instance: String) -> String {
+    use crate::state::models::{DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST};
+    let hostless = [DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST]
+        .iter()
+        .find_map(|h| instance.strip_prefix(h)?.strip_prefix('/'));
+    match hostless {
+        Some(short) if is_keyed_instance(&instance) => short.to_string(),
+        _ => instance,
+    }
+}
+
 /// The provider instance recorded for a stored resource: oxid's `hashicorp/aws[.alias]`, or
 /// imported Terraform state's `provider["registry.terraform.io/hashicorp/aws"][.alias]`.
 /// Rows without one use the provider their type prefix implies.
@@ -9404,7 +9480,7 @@ fn stored_provider_instance(
 ) -> String {
     let p = crate::state::models::provider_instance(&row.provider_source);
     if !p.is_empty() {
-        return p;
+        return configured_instance(p);
     }
     let prefix = row.resource_type.split('_').next().unwrap_or_default();
     provider_map
@@ -10634,6 +10710,7 @@ pub async fn save_upgraded_states(
             && change.missing_marks.is_empty()
             && change.resave_marks.is_empty()
             && change.save_skip_destroy.is_none()
+            && change.save_provider.is_none()
         {
             continue;
         }
@@ -10716,8 +10793,20 @@ async fn save_unchanged_row(
     row.sensitive_attrs.sort();
     row.sensitive_attrs.dedup();
     row.updated_at = chrono::Utc::now().to_rfc3339();
+    let stored_provider = row.provider_source.clone();
     match backend.upsert_resource_checked(&row, Some(expected)).await {
-        Ok(_) => info!(address = %change.address, "Saved upgraded state or marks"),
+        Ok(_) => {
+            info!(address = %change.address, "Saved upgraded state or marks");
+            if let Some(to) = change.save_provider.as_deref() {
+                (backend.record_resource_provider(
+                    workspace_id,
+                    &change.address,
+                    &stored_provider,
+                    to,
+                ))
+                .await?;
+            }
+        }
         Err(e)
             if matches!(
                 e.downcast_ref::<crate::state::error::StateError>(),
