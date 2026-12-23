@@ -130,6 +130,22 @@
   row's sensitive values are read once (on SQLite in oxid itself, as history masks them).
 - Tests: the OpenTelemetry tests that count what a collector receives re-run an attempt whose
   flush a stalled CI host cut off at its 2 s cap, instead of failing on it.
+- **`oxid state export` no longer ends a `sync` mirror.** In 0.11.0 the export's serial bump
+  counted as an oxid write: after it, `oxid apply` ran without `-take-over` and the next
+  `oxid sync` was refused. `state pending clear` and `state encryption disable` no longer count
+  either.
+- **`oxid state export` and `oxid apply -take-over` refuse when the Terraform state was written
+  after oxid last read it** (`backend_changed`). When the workspace was imported or synced from
+  a backend or a file, they read it first and name both serials; a different lineage, or a state
+  oxid cannot read, is refused too. In 0.11.0 `oxid state export | tofu state push -` silently
+  replaced a teammate's newer apply, because the export's serial is above it. A backend that
+  already holds what the export writes passes. `-force` goes ahead (also needed after an export
+  was pushed and oxid changed the state since); a state piped in on standard input is not
+  checked.
+- Docs: where the state goes (`.oxid/oxid.db`, or `OXID_DATABASE_URL` set before the first
+  `init`), `init` before `plan` in the preflight, how to stop Terraform writers per backend, that
+  an imported workspace is writable at once, checking serials before a rollback push, and keeping
+  the `backend` block after the move.
 
 ## v0.11.0 (2026-12-23)
 

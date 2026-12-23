@@ -71,8 +71,19 @@ pub struct Origin {
     pub last_write: Option<(String, String)>,
 }
 
-/// The run operations that write no state (`Origin::last_write` skips them).
-pub const NON_WRITING_OPERATIONS: &[&str] = &[PLAN_OPERATION, "workspace pin", "workspace unpin"];
+/// The run operations that are not oxid writing the state as its owner (`Origin::last_write`
+/// skips them), so none ends a `sync` mirror or blocks the next sync: an export's serial bump,
+/// a journal row cleared, values decrypted in place (or, with `-lost-key`, dropped: a sync
+/// brings them back).
+pub const NON_WRITING_OPERATIONS: &[&str] = &[
+    PLAN_OPERATION,
+    "workspace pin",
+    "workspace unpin",
+    "state export",
+    "state pending clear",
+    "encryption disable",
+    "encryption disable -lost-key",
+];
 
 /// Who ran a run that wrote a row, and when, for the stale-write guard (design 0008, 21.5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
