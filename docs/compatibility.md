@@ -69,7 +69,6 @@ changed.
 | Not supported | When oxid refuses it |
 |---|---|
 | `remote-exec` and `file` provisioners, and `connection` blocks that use them (WinRM included) | when a plan would run one: a create, or with `when = destroy` a delete |
-| `ephemeral` resources | when a plan expands one to instances, or cannot tell how many |
 | override files (`override.tf`, `*_override.tf`) | load |
 | provider `for_each` | load |
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
@@ -84,6 +83,17 @@ From 0.11, these work: the `cloud` block and `backend "remote"` (state import fr
 read only), state import from `gcs`, `http`, `pg`, `azurerm` (from 0.11.1) and an `s3` backend with `role_arn`,
 `assume_role` or `assume_role_with_web_identity`, `-backend-config`, and encrypting oxid's own
 state with a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key ([encryption at rest](encryption.md)).
+
+From 0.11.1, `ephemeral` resource blocks work, as in OpenTofu 1.11: with `count`, `for_each`,
+`enabled`, `depends_on`, `provider` and conditions. Plan opens every instance and apply opens
+them again (a saved plan's apply too), each closed when the run ends, also after an error or
+Ctrl-C, and renewed when the provider asks. Their results are ephemeral: allowed in provider
+configuration, other ephemeral resources, write-only attributes, locals, ephemeral outputs and
+`local-exec`, and refused elsewhere with OpenTofu's error. A provider configuration in the root
+module may read one; it is opened before that provider is configured and kept open until the
+providers stop. A destroy and a `-refresh-only` plan open only what provider configuration
+reads. Not yet: the JSON UI's open and close messages, and child module provider
+configurations that read an ephemeral resource.
 
 Azure (`azurerm`, `azapi`) has not been tested live. The `azurerm` backend reader is tested
 against the Azurite storage emulator and local stand-ins for Azure AD.

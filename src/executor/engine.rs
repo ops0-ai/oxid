@@ -485,6 +485,8 @@ pub struct ResourceEngine {
     provider_manager: Arc<ProviderManager>,
     parallelism: usize,
     mask_unchanged: bool,
+    /// The ephemeral resource instances open (design 0008, 3.6).
+    ephemerals: Arc<super::ephemeral::EphemeralHandles>,
 }
 
 impl ResourceEngine {
@@ -493,6 +495,7 @@ impl ResourceEngine {
             provider_manager,
             parallelism,
             mask_unchanged: true,
+            ephemerals: Arc::default(),
         }
     }
 
@@ -566,6 +569,23 @@ impl ResourceEngine {
         out
     }
 
+    /// [`Self::plan_walks`], then the ephemeral instances it opened closed, whatever the plan's
+    /// outcome (an error, an interrupt): a close that fails fails the plan.
+    pub async fn plan(
+        &self,
+        workspace: &WorkspaceConfig,
+        backend: &dyn StateBackend,
+        workspace_id: &str,
+        opts: &PlanOptions,
+    ) -> Result<PlanSummary> {
+        let planned = self
+            .plan_walks(workspace, backend, workspace_id, opts)
+            .await;
+        let closed = self.ephemerals.close_walk(&self.provider_manager).await;
+        let summary = planned?;
+        closed.map(|()| summary)
+    }
+
     /// Plan all resources in the workspace, as `opts` says.
     /// With `opts.refresh`, reads each resource from the cloud provider (detects drift, slower);
     /// without, uses cached state from the database (fast).
@@ -584,7 +604,7 @@ impl ResourceEngine {
             oxid.plan.refresh = opts.refresh,
         )
     )]
-    pub async fn plan(
+    async fn plan_walks(
         &self,
         workspace: &WorkspaceConfig,
         backend: &dyn StateBackend,
@@ -856,6 +876,7 @@ impl ResourceEngine {
             changes: Default::default(),
             errors: Default::default(),
             checks: Default::default(),
+            ephemerals: Arc::clone(&self.ephemerals),
         });
         let order = self.walk_planner(&graph, &planner).await?;
         // In the configuration's order (the walk's is timing's).
@@ -1539,6 +1560,7 @@ impl ResourceEngine {
                 changes: Default::default(),
                 errors: Default::default(),
                 checks: Default::default(),
+                ephemerals: Arc::clone(&self.ephemerals),
             });
             self.walk_planner(graph, &planner).await?;
             let mut progressed = false;
@@ -1582,6 +1604,39 @@ impl ResourceEngine {
         }
     }
 
+    /// [`Self::apply_walk`], then the ephemeral instances it opened closed, whatever its
+    /// outcome: a close (or renew) that failed counts as a failed node.
+    pub async fn apply(
+        &self,
+        workspace: &WorkspaceConfig,
+        backend: Arc<dyn StateBackend>,
+        workspace_id: &str,
+        plan: &PlanSummary,
+        run_id: Option<&str>,
+        checked: impl FnOnce(),
+    ) -> Result<ApplySummary> {
+        let applied =
+            (self.apply_walk(workspace, backend, workspace_id, plan, run_id, checked)).await;
+        let closed = self.ephemerals.close_walk(&self.provider_manager).await;
+        let mut summary = applied?;
+        if let Err(e) = closed {
+            summary.failed += 1;
+            summary.results.push(NodeResult {
+                node_index: NodeIndex::end(),
+                // Each such error starts with the instance's address.
+                address: e
+                    .to_string()
+                    .split(": ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                status: NodeStatus::Failed(format!("{e:#}")),
+                outputs: None,
+            });
+        }
+        Ok(summary)
+    }
+
     /// Apply all planned changes using the event-driven DAG walker.
     #[tracing::instrument(
         name = "Apply phase",
@@ -1590,7 +1645,7 @@ impl ResourceEngine {
         skip_all,
         fields(oxid.apply.mode = "apply")
     )]
-    pub async fn apply(
+    async fn apply_walk(
         &self,
         workspace: &WorkspaceConfig,
         backend: Arc<dyn StateBackend>,
@@ -2112,6 +2167,7 @@ impl ResourceEngine {
         let planned_checks: Option<Arc<HashSet<String>>> = plan
             .targeted
             .then(|| Arc::new(plan.checks.iter().map(|c| c.address.clone()).collect()));
+        let walk_ephemerals = Arc::clone(&self.ephemerals);
         // Create the node executor closure
         let executor: NodeExecutor = Box::new(move |idx: NodeIndex, node: DagNode| {
             if deposed_of.contains_key(&idx) {
@@ -2124,6 +2180,7 @@ impl ResourceEngine {
                 return orphan_executor(idx, node);
             }
             let deposed = Arc::clone(&deposed_list);
+            let ephemerals = Arc::clone(&walk_ephemerals);
             let destroyed_first = Arc::clone(&destroyed_first);
             let pm = Arc::clone(&pm);
             let ws_id = ws_id.clone();
@@ -2947,7 +3004,11 @@ impl ResourceEngine {
                         Ok(None)
                     }
                     DagNode::Barrier { .. } => Ok(None),
-                    DagNode::Ephemeral { ref address, .. } => Err(not_built_ephemeral(address)),
+                    DagNode::Ephemeral { .. } => {
+                        let ctx = scopes.context(&var_defaults, &resource_states, &node);
+                        (ephemerals.open_node(&pm, &node, ctx, &resource_states, true)).await?;
+                        Ok(None)
+                    }
                 }
             })
         });
@@ -3570,6 +3631,8 @@ impl ResourceEngine {
         let ctx = EvalContext::plan_only(var_defaults)
             .with_scope(Arc::new(EvalScope::from_workspace(workspace)))
             .with_fn_env(env);
+        // Configured once the ephemeral resources their configurations read are open.
+        let mut deferred = Vec::new();
 
         // (instance source, version constraint, label for errors, user config, block paths)
         type Instance<'w> = (
@@ -3595,6 +3658,10 @@ impl ResourceEngine {
                     label,
                     provider.name
                 );
+            }
+            if super::ephemeral::reads_ephemeral(workspace, provider) {
+                deferred.push(provider);
+                continue;
             }
             let configured = attributes_to_value(&provider.config, &ctx)
                 .with_context(|| format!("provider \"{}\": invalid configuration", label))?;
@@ -3690,6 +3757,7 @@ impl ResourceEngine {
             .iter()
             .chain(&workspace.data_sources)
             .chain(scoped(workspace))
+            .chain(&workspace.ephemerals)
         {
             let local_name = resource_graph::provider_local_name(r);
             if let Some((_, alias)) = r.provider_ref.as_deref().and_then(|p| p.split_once('.')) {
@@ -3719,6 +3787,7 @@ impl ResourceEngine {
                 .iter()
                 .chain(&ws.data_sources)
                 .chain(scoped(ws))
+                .chain(&ws.ephemerals)
             {
                 let source = match path.as_str() {
                     "" => resource_graph::resolve_provider_source(r, &provider_map),
@@ -3739,29 +3808,64 @@ impl ResourceEngine {
             }
         }
 
-        futures::stream::iter(&instances)
-            .map(
-                |(instance, version, label, user_config, blocks)| async move {
-                    info!(provider = %label, version = %version, "Initializing provider");
-                    pm.start_provider(instance, version, |schema| {
-                        build_full_provider_config(user_config, schema, *blocks).with_context(
-                            || format!("provider \"{}\": invalid configuration", label),
-                        )
-                    })
-                    .await
-                    .with_context(|| format!("Failed to initialize provider {}", label))
-                },
-            )
-            // Each instance is a provider process (hundreds of MB for AWS): start a few at a time.
-            .buffer_unordered(self.parallelism.clamp(1, 4))
-            .try_collect::<Vec<()>>()
-            .await?;
-        Ok(())
+        let mut batch = instances;
+        loop {
+            futures::stream::iter(&batch)
+                .map(
+                    |(instance, version, label, user_config, blocks)| async move {
+                        info!(provider = %label, version = %version, "Initializing provider");
+                        pm.start_provider(instance, version, |schema| {
+                            build_full_provider_config(user_config, schema, *blocks).with_context(
+                                || format!("provider \"{}\": invalid configuration", label),
+                            )
+                        })
+                        .await
+                        .with_context(|| format!("Failed to initialize provider {}", label))
+                    },
+                )
+                // Each instance is a provider process (hundreds of MB for AWS): start a few at
+                // a time.
+                .buffer_unordered(self.parallelism.clamp(1, 4))
+                .try_collect::<Vec<()>>()
+                .await?;
+            if deferred.is_empty() {
+                return Ok(());
+            }
+            // What they read is opened with the providers started above, and held open until
+            // the providers stop (design 0008, 3.6).
+            let opened = self
+                .ephemerals
+                .open_for_providers(pm, workspace, &deferred, &ctx);
+            let mut ctx = ctx.clone();
+            ctx.resource_states = opened.await?;
+            let env = (*ctx.fn_env).clone();
+            let ctx = ctx.with_fn_env(env);
+            batch = Vec::new();
+            for provider in std::mem::take(&mut deferred) {
+                let label = match provider.alias {
+                    Some(ref alias) => format!("{}.{}", provider.name, alias),
+                    None => provider.name.clone(),
+                };
+                let invalid = || format!("provider \"{}\": invalid configuration", label);
+                let configured =
+                    attributes_to_value(&provider.config, &ctx).with_context(invalid)?;
+                super::eval::note_marked(&configured);
+                let user_config = super::eval::to_json(&configured).with_context(invalid)?;
+                let version =
+                    (provider.version_constraint.clone()).unwrap_or_else(|| ">= 0.0.0".to_string());
+                let instance = instance_source(&provider.source, provider.alias.as_deref());
+                let blocks = provider.block_paths.as_ref();
+                batch.push((instance, version, label, user_config, blocks));
+            }
+        }
     }
 
     /// Stop all running providers.
     pub async fn shutdown(&self) -> Result<()> {
-        self.provider_manager.stop_all().await
+        // What provider configurations read is closed while their providers still run.
+        let closed = self.ephemerals.close_all(&self.provider_manager).await;
+        self.provider_manager.stop_all().await?;
+        closed
     }
 }
 
@@ -5391,10 +5495,10 @@ impl NodeScopes {
             DagNode::DataSource { config, index, .. } => {
                 ctx.with_node_instance(config, true, index.as_ref())
             }
-            DagNode::Output { .. }
-            | DagNode::Barrier { .. }
-            | DagNode::Check { .. }
-            | DagNode::Ephemeral { .. } => ctx,
+            DagNode::Ephemeral { config, index, .. } => {
+                ctx.with_node_instance(config, false, index.as_ref())
+            }
+            DagNode::Output { .. } | DagNode::Barrier { .. } | DagNode::Check { .. } => ctx,
         }
     }
 }
@@ -5446,6 +5550,8 @@ struct NodePlanner {
     errors: std::sync::Mutex<HashMap<NodeIndex, anyhow::Error>>,
     /// The `check` blocks' results, as their nodes finish.
     checks: std::sync::Mutex<Vec<CheckResult>>,
+    /// Where ephemeral instances are opened (also by the walks that expand the graph).
+    ephemerals: Arc<super::ephemeral::EphemeralHandles>,
 }
 
 impl NodePlanner {
@@ -6162,7 +6268,16 @@ impl NodePlanner {
                 Ok(None)
             }
             DagNode::Output { .. } | DagNode::Barrier { .. } => Ok(None),
-            DagNode::Ephemeral { address, .. } => Err(not_built_ephemeral(address)),
+            // A refresh-only plan opens none (what providers read is open already).
+            DagNode::Ephemeral { .. } if self.refresh_only || self.destroy => Ok(None),
+            DagNode::Ephemeral { .. } => {
+                let ctx = self.instance_ctx(node);
+                (self
+                    .ephemerals
+                    .open_node(pm, node, ctx, resource_states, false))
+                .await?;
+                Ok(None)
+            }
         }
     }
 
@@ -6498,16 +6613,6 @@ fn warn_check_read(address: &str, e: &anyhow::Error) {
             "Warning:".yellow().bold()
         ),
     }
-}
-
-/// The refusal of an ephemeral instance's node, which nothing builds yet.
-fn not_built_ephemeral(address: &str) -> anyhow::Error {
-    crate::state::error::Refused::error(
-        "unsupported",
-        format!(
-            "{address}: ephemeral resources are not built yet (track C, design 0008 section 3.6)"
-        ),
-    )
 }
 
 /// A `check` block's result in `ctx` (its module instance): each assertion evaluated as
@@ -9852,21 +9957,9 @@ fn sensitive_marks(configured: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The error of an expansion `p` still unknown: an ephemeral resource's keeps its refusal
-/// code (`unsupported`), as when it is refused at once.
+/// The error of an expansion `p` still unknown.
 fn pending_error(p: &resource_graph::PendingExpansion) -> anyhow::Error {
-    let ephemeral = p.address.starts_with("ephemeral.") || p.address.contains(".ephemeral.");
-    match ephemeral
-        && p.error
-            .contains("ephemeral resources are not supported yet")
-    {
-        true => crate::state::error::Refused::with_details(
-            "unsupported",
-            p.error.clone(),
-            serde_json::json!({ "construct": "ephemeral resource", "addresses": [p.address] }),
-        ),
-        false => anyhow::anyhow!("{}", p.error),
-    }
+    anyhow::anyhow!("{}", p.error)
 }
 
 /// Debug builds: the fault `ephemeral-answer:<address>` makes the provider's new object hold

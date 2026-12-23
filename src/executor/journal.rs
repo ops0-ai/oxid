@@ -386,7 +386,15 @@ pub fn scan_for(
             super::eval::value_string_leaves(value, &mut given);
         }
     }
-    let mut forms: Vec<String> = (given.into_iter())
+    given.extend(OPENED.read().map(|o| o.clone()).unwrap_or_default());
+    if let Ok(mut all) = SCANNED.write() {
+        *all = scan_forms(given);
+    }
+}
+
+/// Each of `values` long enough as shown and JSON-escaped, longest first.
+fn scan_forms(values: Vec<String>) -> Vec<String> {
+    let mut forms: Vec<String> = (values.into_iter())
         .filter(|v| v.len() >= MIN_SCANNED)
         .flat_map(|v| {
             let escaped = serde_json::to_string(&v).unwrap_or_default();
@@ -395,8 +403,22 @@ pub fn scan_for(
         .collect();
     forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
     forms.dedup();
+    forms
+}
+
+/// The strings ephemeral resources opened in this run made (see [`scan_also`]).
+static OPENED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Scan also for `values`, what an ephemeral resource opened in this run made (its result's
+/// strings that its configuration did not give it), from now on and after `scan_for`.
+pub fn scan_also(values: &[String]) {
+    if let Ok(mut opened) = OPENED.write() {
+        opened.extend(values.iter().cloned());
+    }
     if let Ok(mut all) = SCANNED.write() {
-        *all = forms;
+        all.extend(scan_forms(values.to_vec()));
+        all.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        all.dedup();
     }
 }
 

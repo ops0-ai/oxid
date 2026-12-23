@@ -1010,6 +1010,71 @@ impl ProviderManager {
         Ok((conn.read_data_source(type_name, config).await?, Vec::new()))
     }
 
+    /// The schema of the ephemeral resource type `type_name` of the provider instance `source`
+    /// (the built-in provider has none).
+    pub async fn get_ephemeral_schema(
+        &self,
+        source: &str,
+        type_name: &str,
+    ) -> Result<Option<Arc<serde_json::Value>>> {
+        let key = self.instance_key(source)?;
+        if crate::executor::builtin_provider::is_builtin(&key) {
+            return Ok(None);
+        }
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        Ok(conn.get_ephemeral_schema(type_name))
+    }
+
+    /// Validate and open an ephemeral resource (ValidateEphemeralResourceConfig, then
+    /// OpenEphemeralResource) with the provider instance `source`.
+    pub async fn open_ephemeral(
+        &self,
+        source: &str,
+        type_name: &str,
+        config: &serde_json::Value,
+    ) -> Result<crate::provider::protocol::OpenedEphemeral> {
+        let key = self.instance_key(source)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        conn.validate_ephemeral(type_name, config).await?;
+        conn.open_ephemeral(type_name, config).await
+    }
+
+    /// RenewEphemeralResource (see [`crate::provider::protocol::ProviderConnection::renew_ephemeral`]).
+    pub async fn renew_ephemeral(
+        &self,
+        source: &str,
+        type_name: &str,
+        private: Option<Vec<u8>>,
+    ) -> Result<(Option<std::time::SystemTime>, Option<Vec<u8>>)> {
+        let key = self.instance_key(source)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        conn.renew_ephemeral(type_name, private).await
+    }
+
+    /// CloseEphemeralResource.
+    pub async fn close_ephemeral(
+        &self,
+        source: &str,
+        type_name: &str,
+        private: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let key = self.instance_key(source)?;
+        let conns = self.connections.read().await;
+        let conn = conns
+            .get(&key)
+            .context(format!("Provider {} not connected", key))?;
+        conn.close_ephemeral(type_name, private).await
+    }
+
     /// Get the schema for a specific resource type.
     pub async fn get_resource_schema(
         &self,

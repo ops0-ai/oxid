@@ -250,9 +250,9 @@ macro_rules! probes {
 }
 
 probes! {
-    // Section 4.10: refused at plan, by the expansion, naming the instance.
+    // Opened during plan (0.11.1); the plan matches tofu.
     probe_01_ephemeral_resource => "01_ephemeral_resource";
-    // Zero instances: nothing is refused, and the plan matches tofu.
+    // Zero instances: nothing opened, and the plan matches tofu.
     probe_01b_ephemeral_resource_count_zero => "01b_ephemeral_resource_count_zero";
     probe_02_ephemeral_variable => "02_ephemeral_variable";
     // Section 4.1's sink check: an ephemeral value in a resource argument.
