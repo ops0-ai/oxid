@@ -563,13 +563,12 @@ pub fn encrypt(plain: &str, cfg: &EncryptionConfig, vars: VarLookup) -> Result<O
         other => bail!("invalid hash function name: {other}"),
     }
     let aad = method_aad(method)?;
-    let mut nonce = [0u8; 12];
-    aes_gcm::aead::OsRng.fill_bytes(&mut nonce);
+    let nonce = <Aes256Gcm as aes_gcm::aead::AeadCore>::generate_nonce(&mut aes_gcm::aead::OsRng);
     let payload = Payload {
         msg: plain.as_bytes(),
         aad: &aad,
     };
-    let nonce_ref = aes_gcm::Nonce::from_slice(&nonce);
+    let nonce_ref = &nonce;
     let sealed = match key.len() {
         16 => Aes128Gcm::new_from_slice(&key)?.encrypt(nonce_ref, payload),
         24 => aes_gcm::AesGcm::<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(

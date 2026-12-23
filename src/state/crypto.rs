@@ -142,15 +142,12 @@ impl WorkspaceKeys {
             .deks
             .get(kid)
             .context("the workspace's current data key is not unwrapped")?;
-        let mut nonce = [0u8; 12];
-        {
-            use aes_gcm::aead::rand_core::RngCore;
-            aes_gcm::aead::OsRng.fill_bytes(&mut nonce);
-        }
+        let nonce =
+            <Aes256Gcm as aes_gcm::aead::AeadCore>::generate_nonce(&mut aes_gcm::aead::OsRng);
         let aad = aad(kid, &self.workspace_id, at);
         let sealed = Aes256Gcm::new_from_slice(&dek.0)?
             .encrypt(
-                aes_gcm::Nonce::from_slice(&nonce),
+                &nonce,
                 Payload {
                     msg: plain,
                     aad: &aad,
