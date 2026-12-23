@@ -19,6 +19,30 @@
   is refused too.
 - **No container image.** Releases no longer publish `ghcr.io/ops0-ai/oxid`; use the release
   binaries or Homebrew. The 0.10.0 image stays where it is but gets no updates.
+- **Schema version 13 on first open, on both backends**, after 11. PostgreSQL gains oxid's write
+  functions (every state write now goes through them; nothing is enforced until `oxid state
+  setup-roles`), `resource_locks.db_role`, `resource_history.db_user` and
+  `resource_history.moved_from`, and the `writer_scopes` and `enforcement` tables; SQLite gains
+  the same three columns (always NULL). Applied versions are now a set: a database holding a
+  version this oxid does not know is refused, even below its highest.
+- **`state mv`, `state recover`, `state pending clear`, `init`'s import and `import tfstate`
+  each record a run**, begun before they write, and `state recover`'s rows, history and journal
+  carry that run's id (not the failed run's). A failed import is recorded as a refused run.
+  An apply that changes only outputs saves them in an `apply` run under the workspace lock; one
+  that changes nothing no longer rewrites unchanged outputs. Root outputs, a whole destroy's
+  output removal and an advancing pin are written before the run is marked finished.
+- **PostgreSQL:** a state lock now fences only writes of the database login that took it (a
+  holder's text alone no longer does); a write that names no run is recorded in the login's one
+  running run of that process, if any; `CREATE EXTENSION pgcrypto` is attempted only when a
+  migration is pending.
+- **History of moved resources:** `state mv` and `moved` blocks write one `move` history row
+  per move, from the move itself. On PostgreSQL a move no longer rewrites the old address's
+  history rows: they stay at the old address, and `oxid state history <new address>` follows
+  the move back (PostgreSQL still lists them for the old address, SQLite does not).
+- **A PostgreSQL login granted `INSERT`, `UPDATE` and `DELETE` on oxid's tables after the first
+  0.11 open** also needs `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA <schema> TO <login>` and
+  `GRANT SELECT ON <schema>.enforcement TO <login>`, as the functions are what write (logins that
+  held DML when 0.11 first opened the database get both from the migration).
 
 ### Safe concurrency
 
@@ -37,6 +61,29 @@
   `oxid query`.
 - Known gaps: variable values from outside the repository, and root outputs, are not covered
   ([State and safety](docs/state-and-safety.md#branches-and-stale-configurations)).
+
+### Enforced writes on PostgreSQL
+
+- `oxid state setup-roles` makes PostgreSQL enforce who may write the state: a `NOLOGIN` owner
+  role owns oxid's tables and its write functions (then `SECURITY DEFINER`), and writer logins
+  have no `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` on any oxid table: they write only through
+  the functions, which check on the server that each write is in the login's own running run,
+  under a lock the login holds, and within its scopes. History is append-only for writers, every
+  row write appends a history row the server stamps, and runs, locks and history record the
+  login (`session_user`), whatever the client reports. Migrations, `workspace delete` and role
+  changes are for administrators; a writer opening a database with a pending migration is
+  refused `migration_required`. Still no server process to run.
+- `oxid state grant-writer ROLE [-workspace GLOB] [-module PREFIX] [-type GLOB] [-pin] [-login]
+  [-existing]`, `oxid state revoke-writer ROLE [-scope ID]` and `oxid state writers [-json]`
+  (every scope, and every login that bypasses them: superusers, administrators, a `public`
+  schema's owner, CREATEROLE logins on PostgreSQL 15 and older).
+- An apply changing an address outside the login's scopes is refused `write_not_permitted`
+  (new code) after planning and before any change is applied, recorded as a refused run; a
+  module's writer leaves the root outputs as they are, with one warning.
+- Tested against raw SQL as each kind of login (writers in and out of scope, the query role, a
+  login with no grants, administrators) on PostgreSQL 14, 16 and 17. What is not
+  enforced (administrators, logins sharing a scope, self-reported content and attribution,
+  reads, cloud credentials) is listed in [PostgreSQL](docs/postgresql.md#enforced-writes-setup-roles-and-writer-logins).
 
 ## v0.10.0 (2026-12-22)
 

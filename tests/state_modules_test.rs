@@ -324,7 +324,14 @@ async fn check_move_resources(b: &dyn StateBackend) {
         .get_resource_history(&ws, "module.b[\"k\"].null_resource.z", 10)
         .await
         .unwrap();
-    assert_eq!(history.len(), 1, "the history moves with the row");
+    // The row's history, then the move's own row (design 0008, 22.5 rule 8).
+    let actions: Vec<&str> = history.iter().map(|h| h.action.as_str()).collect();
+    assert_eq!(
+        actions.len(),
+        2,
+        "the history moves with the row: {actions:?}"
+    );
+    assert_eq!(actions[0], "move");
 
     // One move, as `apply` makes them: the module path follows the destination.
     let v = b

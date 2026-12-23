@@ -1890,17 +1890,7 @@ impl ResourceEngine {
                         .with_context(|| format!("{to}: saving lifecycle.destroy failed"))?;
                 }
             }
-            // A state write like the move itself: fatal (nothing has been applied yet).
-            if !plan
-                .changes
-                .iter()
-                .any(|c| c.address == to && c.moved_object.is_some())
-            {
-                backend
-                    .record_resource_history(workspace_id, &to, "move", None, run_id)
-                    .await
-                    .with_context(|| format!("{to}: saving the move to history failed"))?;
-            }
+            // `move_resources` wrote the move's history row with it (design 0008, 22.5).
             info!(from = %from, to = %to, "Moved resource instance");
             if let Some(mut stored) = stored_states.remove(&from) {
                 stored.version = version;
@@ -10178,6 +10168,8 @@ pub async fn save_upgraded_states(
     workspace_id: &str,
     plan: &PlanSummary,
     planned_versions: &HashMap<String, i64>,
+    // The run saving them, whose revision a changed `lifecycle { destroy }` takes
+    run_id: Option<&str>,
 ) -> Result<()> {
     for change in plan
         .changes
@@ -10227,7 +10219,7 @@ pub async fn save_upgraded_states(
             }
         };
         let ids: Vec<String> = lock.iter().map(|l| l.lock_id.clone()).collect();
-        let saved = save_unchanged_row(backend, workspace_id, change, expected).await;
+        let saved = save_unchanged_row(backend, workspace_id, change, expected, run_id).await;
         backend.release_locks(&ids).await?;
         saved?;
     }
@@ -10241,6 +10233,7 @@ async fn save_unchanged_row(
     workspace_id: &str,
     change: &PlannedChange,
     expected: i64,
+    run_id: Option<&str>,
 ) -> Result<()> {
     let upgraded = change
         .upgraded_schema_version
@@ -10266,7 +10259,7 @@ async fn save_unchanged_row(
     if let Some(skip) = change.save_skip_destroy {
         // From this configuration, as the apply path stamps it (design 0008, 21.3).
         if row.skip_destroy != skip {
-            row.revision = crate::revision::stamp(&change.address, None);
+            row.revision = crate::revision::stamp(&change.address, run_id);
         }
         row.skip_destroy = skip;
     }

@@ -22,7 +22,7 @@ pub enum StateError {
     },
 
     #[error(
-        "state database schema version {found} is newer than this oxid supports ({supported}); upgrade oxid"
+        "state database schema version {found} is newer than this oxid supports, or a version it lacks (it knows up to {supported}); upgrade oxid"
     )]
     SchemaTooNew { found: i64, supported: i64 },
 

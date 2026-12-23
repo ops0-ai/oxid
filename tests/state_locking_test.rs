@@ -243,7 +243,14 @@ fn a_failed_row_fails_the_import_and_records_nothing() {
         "{out}"
     );
     assert!(rows(dir.path()).is_empty());
-    assert!(query(dir.path(), "SELECT * FROM runs").is_empty());
+    // Each import ran in a run of its own, recorded refused (it wrote nothing): no run that
+    // would mark the workspace imported.
+    assert!(query(dir.path(), "SELECT * FROM runs WHERE status <> 'refused'").is_empty());
+    assert_eq!(
+        query(dir.path(), "SELECT error_code FROM runs").len(),
+        2,
+        "one refused run per failed import"
+    );
     assert_eq!(serial(dir.path()), 0);
 
     ok(oxid(dir.path(), &["import", "tfstate", "s.tfstate"]));
@@ -553,8 +560,11 @@ fn outputs_are_stored_under_the_runs_locks() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-    // The run is done and saved; its outputs are not stored yet.
-    wait_for(dir.path(), "SELECT 1 FROM runs WHERE status = 'succeeded'");
+    // The run's changes are saved; its outputs are not stored yet (the run ends after them).
+    wait_for(
+        dir.path(),
+        "SELECT 1 FROM runs r WHERE r.status = 'running' AND r.operation = 'apply' AND EXISTS (SELECT 1 FROM run_resources x WHERE x.run_id = r.id)",
+    );
     assert!(query(dir.path(), "SELECT 1 FROM resource_outputs").is_empty());
     let locks = query(dir.path(), "SELECT resource_address FROM resource_locks");
     assert_eq!(
@@ -587,7 +597,7 @@ fn outputs_are_stored_under_the_runs_locks() {
     .unwrap();
     wait_for(
         dir.path(),
-        "SELECT 1 FROM runs WHERE status = 'succeeded' AND operation = 'apply' GROUP BY operation HAVING COUNT(*) = 2",
+        "SELECT 1 FROM runs r WHERE r.status = 'running' AND r.operation = 'apply' AND EXISTS (SELECT 1 FROM run_resources x WHERE x.run_id = r.id)",
     );
     ok(oxid(dir.path(), &["state", "unlock", "null_resource.a"]));
     let out = fails(apply.wait_with_output().unwrap());

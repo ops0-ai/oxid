@@ -740,6 +740,17 @@ impl StateBackend for SqliteBackend {
                 "UPDATE resource_history SET address = ?1 WHERE workspace_id = ?2 AND address = ?3",
                 params![m.to, workspace_id, m.from],
             )?;
+            // The move's own history row, in the mover's running run, as PostgreSQL's
+            // `oxid_commit` writes it (design 0008, 22.5 rule 8).
+            let run_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM runs WHERE workspace_id = ?1 AND holder = ?2 AND status = 'running'
+                     ORDER BY started_at DESC LIMIT 1",
+                    params![workspace_id, super::lock::process_holder()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            insert_history(&tx, workspace_id, &m.to, "move", None, run_id.as_deref())?;
             versions.push(version);
         }
         bump_serial(&tx, workspace_id)?;

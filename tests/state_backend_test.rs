@@ -493,7 +493,9 @@ async fn check_move(b: &dyn StateBackend, ws_name: &str) {
         .get_resource_history(&ws, "null_resource.x[0]", 10)
         .await
         .unwrap();
-    assert_eq!(history.len(), 1);
+    // The create, then the move's own row (design 0008, 22.5 rule 8).
+    let actions: Vec<&str> = history.iter().map(|h| h.action.as_str()).collect();
+    assert_eq!(actions, ["move", "create"]);
     assert_eq!(
         b.get_workspace(ws_name).await.unwrap().unwrap().serial,
         serial0 + 1
@@ -1115,6 +1117,15 @@ const V11_COLUMNS: &[(&str, &str)] = &[
     ("workspaces", "pin_commit"),
     ("workspaces", "pin_tree"),
     ("workspaces", "pin_advance"),
+];
+
+/// Migration 13's columns (design 0008, 22.10): the login of each lock and history row and a
+/// moved row's old address (NULL on SQLite; on PostgreSQL an existing lock's `db_role` is the
+/// migrating login).
+const V13_COLUMNS: &[(&str, &str)] = &[
+    ("resource_history", "db_user"),
+    ("resource_history", "moved_from"),
+    ("resource_locks", "db_role"),
 ];
 
 const PROVENANCE_COLUMNS: [&str; 18] = [
@@ -1871,7 +1882,9 @@ async fn check_replace_provider_short_rows(b: &dyn StateBackend) {
 /// pending versions and changes nothing; then `migrate` applies them, and a command works on
 /// the result.
 async fn check_migrate(b: &dyn StateBackend, version: impl AsyncFn() -> i64, from: i64) {
-    let pending: Vec<i64> = (from + 1..=oxid::state::migration::LATEST_VERSION).collect();
+    let pending: Vec<i64> = (oxid::state::migration::known_versions().into_iter())
+        .filter(|v| *v > from)
+        .collect();
     assert_eq!(b.migrate(true).await.unwrap(), pending);
     assert_eq!(b.migrate(true).await.unwrap(), pending);
     assert_eq!(version().await, from);
@@ -1906,7 +1919,7 @@ async fn sqlite_migrate() {
     // A new database: every version pending, and a dry run creates nothing.
     let path = dir.path().join("new.db");
     let fresh = SqliteBackend::open(path.to_str().unwrap()).unwrap();
-    let all: Vec<i64> = (1..=oxid::state::migration::LATEST_VERSION).collect();
+    let all: Vec<i64> = oxid::state::migration::known_versions();
     assert_eq!(fresh.migrate(true).await.unwrap(), all);
     let tables: i64 = rusqlite::Connection::open(&path)
         .unwrap()
@@ -2624,7 +2637,7 @@ async fn sqlite_upgrades_v9_to_v10() {
     b.initialize().await.unwrap(); // idempotent
     assert_eq!(sqlite_rows(&conn, &before_columns), before, "data changed");
     let mut after_columns = sqlite_columns(&conn);
-    for (table, column) in V11_COLUMNS {
+    for (table, column) in V11_COLUMNS.iter().chain(V13_COLUMNS) {
         after_columns
             .get_mut(*table)
             .unwrap()
@@ -2673,19 +2686,21 @@ async fn sqlite_upgrades_v9_to_v10() {
         provenance_row(&b, &id).await["actor_source"],
         "env:GITHUB_TRIGGERING_ACTOR"
     );
-    // A database newer than this binary is refused (as 0.10.0, which knows 10, refuses 11).
-    let e = oxid::state::migration::ensure_not_newer(12).unwrap_err();
+    // A database holding a version this binary does not know is refused (as 0.10.0, which knows
+    // 10, refuses 11), even below the highest it knows: versions are a set (design 0008, 22.11).
+    let known = oxid::state::migration::known_versions();
+    let latest = oxid::state::migration::LATEST_VERSION;
+    let e = oxid::state::migration::ensure_known(&[latest + 1]).unwrap_err();
     assert!(
-        matches!(
-            state_err(&e),
-            StateError::SchemaTooNew {
-                found: 12,
-                supported: 11
-            }
-        ),
+        matches!(state_err(&e), StateError::SchemaTooNew { found, supported } if *found == latest + 1 && *supported == latest),
         "{e:#}"
     );
-    oxid::state::migration::ensure_not_newer(11).unwrap();
+    let gap = (1..latest).find(|v| !known.contains(v));
+    if let Some(gap) = gap {
+        let e = oxid::state::migration::ensure_known(&[1, gap]).unwrap_err();
+        assert!(matches!(state_err(&e), StateError::SchemaTooNew { found, .. } if *found == gap));
+    }
+    oxid::state::migration::ensure_known(&known).unwrap();
 }
 
 #[tokio::test]
@@ -3211,6 +3226,10 @@ mod pg {
                 let v = row.remove(*c).unwrap();
                 assert!(v.is_null() || v == json!(false), "{c}");
             }
+            for (_, c) in V13_COLUMNS.iter().filter(|(t, _)| t == table) {
+                let v = row.remove(*c).unwrap();
+                assert!(v.is_null() || *c == "db_role", "{c}");
+            }
         }
         assert_eq!(after, before, "data changed");
         let columns: Vec<(String, String)> = sqlx::query_as(
@@ -3372,7 +3391,7 @@ mod pg {
         let b = PostgresBackend::connect(&fresh.url, &fresh.name)
             .await
             .unwrap();
-        let all: Vec<i64> = (1..=oxid::state::migration::LATEST_VERSION).collect();
+        let all: Vec<i64> = oxid::state::migration::known_versions();
         assert_eq!(b.migrate(true).await.unwrap(), all);
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::int8 FROM information_schema.tables WHERE table_schema = $1",
@@ -4241,7 +4260,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         .await
         .unwrap();
 
-    save_upgraded_states(&b, &ws, &plan, &planned)
+    save_upgraded_states(&b, &ws, &plan, &planned, None)
         .await
         .unwrap();
     let a = b.get_resource(&ws, "t.a").await.unwrap().unwrap();

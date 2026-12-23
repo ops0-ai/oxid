@@ -8,11 +8,15 @@ use sqlx::{Column, PgPool, Row};
 use std::collections::HashMap;
 
 use super::backend::StateBackend;
-use super::error::{redact_url, CommitUnknown, StateError};
-use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
+use super::error::{redact_url, CommitUnknown, Refused, StateError};
+use super::lock::lock_expiry;
 use super::migration;
 use super::models::*;
 use super::postgres_schema;
+
+/// `oxid state setup-roles` and the writers' scopes.
+#[path = "postgres_roles.rs"]
+pub mod roles;
 
 /// PostgreSQL-backed state store for team/production workflows.
 /// Uses connection pooling via sqlx for concurrent access.
@@ -57,6 +61,7 @@ fn oxid_tables() -> Vec<String> {
         .flat_map(|(_, stmts)| stmts.iter())
         .flat_map(|sql| create.captures_iter(sql).map(|c| c[1].to_lowercase()))
         .chain(["schema_migrations".to_string()])
+        .filter(|t| !postgres_schema::PRIVATE_TABLES.contains(&t.as_str()))
         .collect();
     tables.sort();
     tables.dedup();
@@ -319,10 +324,18 @@ impl PostgresBackend {
 
         // Create schema if non-public
         if schema != "public" && !schema.is_empty() {
-            sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema))
-                .execute(&pool)
+            // Only when absent: a writer login may not create one (design 0008, 22.11).
+            let absent: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NULL")
+                .bind(schema.to_lowercase())
+                .fetch_one(&pool)
                 .await
-                .ok(); // ignore if it already exists or no permission
+                .unwrap_or(true);
+            if absent {
+                sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema))
+                    .execute(&pool)
+                    .await
+                    .ok(); // ignore if it already exists or no permission
+            }
         }
 
         let schema = if schema.is_empty() { "public" } else { schema };
@@ -357,6 +370,11 @@ impl PostgresBackend {
     /// The pool's connection limit (`OXID_PG_POOL_MAX`).
     pub fn max_connections(&self) -> u32 {
         self.pool.options().get_max_connections()
+    }
+
+    /// The schema oxid's tables live in.
+    pub fn schema(&self) -> &str {
+        &self.schema
     }
 
     /// The role `oxid query` runs as.
@@ -405,11 +423,21 @@ impl PostgresBackend {
             "No oxid tables in schema {schema}; run `oxid init` first"
         );
         let views = query_view_schema(schema)?;
+        let enforced = self.enforcement().await?;
         let mut tx = self
             .pool
             .begin()
             .await
             .context("Failed to set up the query role")?;
+        // Built-ins from pg_catalog only: the views bind the functions they call now.
+        sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
+            .execute(&mut *tx)
+            .await?;
+        // On an enforced database the owner role owns the views (design 0008, 22.11): role
+        // statements run as this login (CREATEROLE), the views' under the owner role.
+        let as_owner = enforced
+            .as_ref()
+            .map(|e| format!("SET LOCAL ROLE {}", e.owner_role));
         let mut statements = vec![
             format!(
                 "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
@@ -421,6 +449,14 @@ impl PostgresBackend {
             // versions are revoked).
             format!("REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {role}"),
             format!("REVOKE ALL ON SCHEMA {schema} FROM {role}"),
+        ];
+        if let Some(e) = &enforced {
+            // Writers fall back to it with SET ROLE for `oxid query` (granted as this login,
+            // which holds ADMIN on the role).
+            statements.push(format!("GRANT {role} TO {}", e.writers_role));
+        }
+        statements.extend(as_owner);
+        statements.extend([
             format!("CREATE SCHEMA IF NOT EXISTS {views}"),
             // A schema of that name made by someone else is not trusted with the role's grants.
             format!(
@@ -430,7 +466,7 @@ impl PostgresBackend {
                  END IF; END $$"
             ),
             format!("CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {REDACT_FUNCTION_BODY}"),
-        ];
+        ]);
         for table in &tables {
             let select = query_view_select(&mut tx, &views, schema, table).await?;
             statements.push(format!("DROP VIEW IF EXISTS {views}.{table}"));
@@ -471,46 +507,105 @@ impl PostgresBackend {
         Ok(format!("\"{}\".", schema.replace('"', "\"\"")))
     }
 
-    /// Insert or replace an output, encrypting it when sensitive.
-    #[allow(clippy::too_many_arguments)]
-    async fn write_output(
+    /// The `set` op of [`Self::set_outputs`] for an output, its value encrypted first when
+    /// sensitive (the write function only stores it).
+    async fn output_op(
         &self,
         conn: &mut sqlx::PgConnection,
-        workspace_id: &str,
         module_path: &str,
         name: &str,
         value: &str,
         sensitive: bool,
-    ) -> Result<()> {
+    ) -> Result<serde_json::Value> {
         // Non-sensitive outputs must not need pgcrypto or a key.
-        let crypto = match sensitive {
-            true => Some((self.pgcrypto(&mut *conn).await?, self.require_key(name)?)),
-            false => None,
+        let stored = match sensitive {
+            true => {
+                let (p, key) = (self.pgcrypto(&mut *conn).await?, self.require_key(name)?);
+                sqlx::query_scalar(&format!(
+                    "SELECT encode({p}pgp_sym_encrypt($1::text, $2::text, 'cipher-algo=aes256'), 'base64')"
+                ))
+                .bind(value)
+                .bind(key)
+                .fetch_one(&mut *conn)
+                .await?
+            }
+            false => value.to_string(),
         };
-        let value_sql = match &crypto {
-            Some((p, _)) => format!(
-                "encode({p}pgp_sym_encrypt($5::text, $7::text, 'cipher-algo=aes256'), 'base64')"
-            ),
-            None => "$5".to_string(),
-        };
-        let sql = format!(
-            "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-             VALUES ($1, $2, $3, $4, {value_sql}, $6)
-             ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive"
-        );
-        let mut query = sqlx::query(&sql)
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(workspace_id)
-            .bind(module_path)
-            .bind(name)
-            .bind(value)
-            .bind(sensitive);
-        if let Some((_, key)) = crypto {
-            query = query.bind(key);
-        }
-        query.execute(conn).await?;
+        Ok(serde_json::json!({
+            "op": "set", "module_path": module_path, "name": name, "value": stored,
+            "sensitive": sensitive,
+        }))
+    }
+
+    /// `oxid_set_outputs` (design 0008, 22.5) on `conn`.
+    async fn set_outputs(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        workspace_id: &str,
+        fence: Option<&str>,
+        ops: Vec<serde_json::Value>,
+    ) -> Result<()> {
+        sqlx::query(&format!(
+            "SELECT {}($1, NULL, $2, $3, $4)",
+            self.function("oxid_set_outputs")
+        ))
+        .bind(workspace_id)
+        .bind(fence.unwrap_or(super::lock::process_holder()))
+        .bind(fence.is_some())
+        .bind(serde_json::Value::Array(ops))
+        .execute(conn)
+        .await
+        .map_err(write_error)?;
         Ok(())
+    }
+
+    /// `<schema>.<name>`: oxid's functions are called qualified, so no other schema on the
+    /// search path can offer one of the same name.
+    fn function(&self, name: &str) -> String {
+        format!("{}.{name}", self.schema)
+    }
+
+    /// `oxid_commit` (design 0008, 22.5) on `ex`: the ops' results, one per op. The holder is
+    /// `fence` or this process's, which the database matches with its locks and run; only
+    /// with `fence` is an unscoped login fenced.
+    async fn commit<'e, E: sqlx::PgExecutor<'e>>(
+        &self,
+        ex: E,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        fence: Option<&str>,
+        ops: Vec<serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let out: serde_json::Value = sqlx::query_scalar(&format!(
+            "SELECT {}($1, $2, $3, $4, $5)",
+            self.function("oxid_commit")
+        ))
+        .bind(workspace_id)
+        .bind(run_id)
+        .bind(fence.unwrap_or(super::lock::process_holder()))
+        .bind(fence.is_some())
+        .bind(serde_json::Value::Array(ops))
+        .fetch_one(ex)
+        .await
+        .map_err(write_error)?;
+        Ok(match out {
+            serde_json::Value::Array(v) => v,
+            _ => Vec::new(),
+        })
+    }
+
+    /// `oxid_unlock`: how many of `lock_ids` were released (a scoped login's own only).
+    async fn unlock(&self, lock_ids: &[String]) -> Result<i32> {
+        sqlx::query_scalar(&format!("SELECT {}($1)", self.function("oxid_unlock")))
+            .bind(lock_ids)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(write_error)
+    }
+
+    /// The enforcement `oxid state setup-roles` recorded, if it ran.
+    async fn enforcement(&self) -> Result<Option<roles::Enforcement>> {
+        roles::enforcement(&mut *self.pool.acquire().await?, &self.schema).await
     }
 
     fn require_key(&self, output: &str) -> Result<String> {
@@ -601,60 +696,43 @@ impl PostgresBackend {
         p: &RunProvenance,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now_dt();
         let text = |v: Option<&String>| v.map(|s| s.replace('\0', ""));
-        sqlx::query(
-            "INSERT INTO runs (id, workspace_id, started_at, completed_at, status, operation,
-                resources_planned, error_code, error_message, holder, agent_id,
-                invocation_id, initiator_kind, actor, actor_source, os_user, hostname, agent,
-                agent_session, ci_system, ci_run_url, vcs_commit, reason, plan_sha256, trace_id,
-                oxid_version, provenance_json, cloud_identities, config_commit, config_dirty,
-                config_tree, config_worktree, config_hash, allow_stale)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
-        )
-        .bind(&id)
+        // `oxid_begin_run` stamps `db_user` (the login) itself, never from here.
+        let run = serde_json::json!({
+            "id": id, "started_at": Self::now_dt().to_rfc3339(), "status": status,
+            "operation": operation, "resources_planned": resources_planned,
+            "error_code": refusal.map(|r| r.0), "error_message": refusal.map(|r| r.1),
+            "holder": p.holder, "agent_id": text(p.agent_id.as_ref()),
+            "invocation_id": text(p.invocation_id.as_ref()),
+            "initiator_kind": text(p.initiator_kind.as_ref()), "actor": text(p.actor.as_ref()),
+            "actor_source": text(p.actor_source.as_ref()), "os_user": text(p.os_user.as_ref()),
+            "hostname": text(p.hostname.as_ref()), "agent": text(p.agent.as_ref()),
+            "agent_session": text(p.agent_session.as_ref()),
+            "ci_system": text(p.ci_system.as_ref()), "ci_run_url": text(p.ci_run_url.as_ref()),
+            "vcs_commit": text(p.vcs_commit.as_ref()), "reason": text(p.reason.as_ref()),
+            "plan_sha256": text(p.plan_sha256.as_ref()), "trace_id": text(p.trace_id.as_ref()),
+            "oxid_version": text(p.oxid_version.as_ref()),
+            "provenance_json": p.details.as_ref().map(provenance_json),
+            "cloud_identities": p.cloud_identities.as_ref().map(provenance_json),
+            "config_commit": text(p.revision.commit.as_ref()), "config_dirty": p.revision.dirty,
+            "config_tree": text(p.revision.tree.as_ref()),
+            "config_worktree": text(p.revision.worktree.as_ref()),
+            "config_hash": text(p.revision.config_hash.as_ref()), "allow_stale": p.allow_stale,
+        });
+        sqlx::query(&format!(
+            "SELECT {}($1, $2)",
+            self.function("oxid_begin_run")
+        ))
         .bind(workspace_id)
-        .bind(now)
-        .bind((status != run_status::RUNNING).then_some(now))
-        .bind(status)
-        .bind(operation)
-        .bind(resources_planned)
-        .bind(refusal.map(|r| r.0))
-        .bind(refusal.map(|r| r.1))
-        .bind(p.holder.as_str())
-        .bind(text(p.agent_id.as_ref()))
-        .bind(text(p.invocation_id.as_ref()))
-        .bind(text(p.initiator_kind.as_ref()))
-        .bind(text(p.actor.as_ref()))
-        .bind(text(p.actor_source.as_ref()))
-        .bind(text(p.os_user.as_ref()))
-        .bind(text(p.hostname.as_ref()))
-        .bind(text(p.agent.as_ref()))
-        .bind(text(p.agent_session.as_ref()))
-        .bind(text(p.ci_system.as_ref()))
-        .bind(text(p.ci_run_url.as_ref()))
-        .bind(text(p.vcs_commit.as_ref()))
-        .bind(text(p.reason.as_ref()))
-        .bind(text(p.plan_sha256.as_ref()))
-        .bind(text(p.trace_id.as_ref()))
-        .bind(text(p.oxid_version.as_ref()))
-        .bind(p.details.as_ref().map(provenance_json))
-        .bind(p.cloud_identities.as_ref().map(provenance_json))
-        .bind(text(p.revision.commit.as_ref()))
-        .bind(p.revision.dirty)
-        .bind(text(p.revision.tree.as_ref()))
-        .bind(text(p.revision.worktree.as_ref()))
-        .bind(text(p.revision.config_hash.as_ref()))
-        .bind(p.allow_stale)
+        .bind(run)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(write_error)?;
         Ok(id)
     }
 
-    /// All-or-nothing lock acquisition. A per-workspace advisory transaction lock
-    /// serializes acquirers, so the check-then-insert below cannot race (the
-    /// primary key on (address, workspace) is a second line of defense).
+    /// All-or-nothing lock acquisition through `oxid_lock`, which serializes acquirers with a
+    /// per-workspace advisory transaction lock and checks the login's scopes.
     async fn acquire_locks_inner(
         &self,
         workspace_id: &str,
@@ -664,84 +742,38 @@ impl PostgresBackend {
         info: Option<&str>,
         ttl_secs: Option<u64>,
     ) -> Result<Vec<Lock>> {
-        let addrs = normalize_lock_addresses(addresses);
-        if addrs.is_empty() {
+        if addresses.is_empty() {
             return Ok(vec![]);
         }
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(workspace_id)
-            .execute(&mut *tx)
-            .await?;
-        // The database's clock, as every host judges expiry by it (read after the advisory
-        // lock: `now()` would be the transaction start, stale after a wait).
-        let (now, expires_at): (DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
-            "SELECT clock_timestamp(), clock_timestamp() + make_interval(secs => $1)",
-        )
-        .bind(ttl_interval(ttl_secs))
-        .fetch_one(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM resource_locks
-             WHERE workspace_id = $1 AND expires_at IS NOT NULL AND expires_at < $2",
-        )
+        type Row = (String, String, DateTime<Utc>, Option<DateTime<Utc>>);
+        let rows: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT * FROM {}($1, $2, $3, $4, $5, $6)",
+            self.function("oxid_lock")
+        ))
         .bind(workspace_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        let existing: Vec<(String, String, String)> = sqlx::query(
-            "SELECT resource_address, locked_by, locked_at FROM resource_locks
-             WHERE workspace_id = $1 ORDER BY resource_address",
-        )
-        .bind(workspace_id)
-        .fetch_all(&mut *tx)
-        .await?
-        .iter()
-        .map(|r| {
-            (
-                r.get("resource_address"),
-                r.get("locked_by"),
-                read_ts(r, "locked_at"),
-            )
-        })
-        .collect();
-        if let Some(err) = find_lock_conflict(&existing, &addrs) {
-            return Err(err.into());
-        }
-
-        let ids: Vec<String> = addrs
-            .iter()
-            .map(|_| uuid::Uuid::new_v4().to_string())
-            .collect();
-        // One statement for all of them (a run locks every address it changes).
-        sqlx::query(
-            "INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info)
-             SELECT a, $2, $3, $4, id, $6, $7, $8 FROM UNNEST($1::text[], $5::text[]) AS t(a, id)",
-        )
-        .bind(&addrs)
-        .bind(workspace_id)
-        .bind(now)
+        .bind(addresses)
         .bind(locked_by)
-        .bind(&ids)
         .bind(operation)
-        .bind(expires_at)
+        .bind(ttl_interval(ttl_secs))
         .bind(info)
-        .execute(&mut *tx)
-        .await?;
-        let mut locks = Vec::with_capacity(addrs.len());
-        for (address, lock_id) in addrs.into_iter().zip(ids) {
-            locks.push(Lock {
+        .fetch_all(&self.pool)
+        .await
+        .map_err(write_error)?;
+        let mut locks: Vec<Lock> = rows
+            .into_iter()
+            .map(|(address, lock_id, locked_at, expires_at)| Lock {
                 resource_address: address,
                 workspace_id: workspace_id.to_string(),
-                locked_at: now.to_rfc3339(),
+                locked_at: locked_at.to_rfc3339(),
                 locked_by: locked_by.to_string(),
                 lock_id,
                 operation: operation.to_string(),
                 expires_at: expires_at.map(|t| t.to_rfc3339()),
                 info: info.map(str::to_string),
-            });
-        }
-        tx.commit().await?;
+            })
+            .collect();
+        // Sorted bytewise, as the addresses were locked.
+        locks.sort_by(|a, b| a.resource_address.cmp(&b.resource_address));
         Ok(locks)
     }
 }
@@ -1041,43 +1073,58 @@ impl StateBackend for PostgresBackend {
             }
         }
 
+        // Reads only until a version is pending, so a writer's open runs no DDL and needs no
+        // CREATE on the schema (design 0008, 22.11).
+        let applied = applied_versions(&mut *self.pool.acquire().await?).await?;
+        migration::ensure_known(&applied)?;
+        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
+        if dry_run || pending.is_empty() {
+            return Ok(pending);
+        }
+        // After setup-roles only the owner role's members migrate, as that role.
+        let enforced = self.enforcement().await?;
+        if let Some(e) = &enforced {
+            let member: bool = sqlx::query_scalar("SELECT pg_has_role(session_user, $1, 'MEMBER')")
+                .bind(&e.owner_role)
+                .fetch_one(&self.pool)
+                .await?;
+            if !member {
+                return Err(Refused::error(
+                    "migration_required",
+                    format!(
+                        "The state database needs schema migration(s) {}, which only an \
+                         administrator (a member of {}) may apply: ask one to run `oxid state \
+                         migrate`. Nothing was changed.",
+                        pending
+                            .iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        e.owner_role
+                    ),
+                ));
+            }
+        }
+
         // pgcrypto encrypts sensitive outputs. One install per database: when absent, in
         // `public` rather than whichever oxid schema initializes first. Wherever it is, it
         // stays there (other applications may use it); calls are qualified with its schema
         // (see `pgcrypto()`). May lack permission: only sensitive outputs need it.
-        if !dry_run {
-            let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
-                .execute(&self.pool)
-                .await;
-        }
+        let _ = sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public")
+            .execute(&self.pool)
+            .await;
 
-        if dry_run {
-            // Reads only: a role without CREATE can dry-run too.
-            let exists: bool =
-                sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
-                    .fetch_one(&self.pool)
-                    .await?;
-            let current: i64 = match exists {
-                true => {
-                    sqlx::query_scalar(
-                        "SELECT COALESCE(MAX(version), 0)::BIGINT FROM schema_migrations",
-                    )
-                    .fetch_one(&self.pool)
-                    .await?
-                }
-                false => 0,
-            };
-            migration::ensure_not_newer(current)?;
-            return Ok(migration::pending_versions(
-                postgres_schema::PG_MIGRATIONS,
-                current,
-            ));
-        }
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent migrators (key is arbitrary but fixed).
         sqlx::query("SELECT pg_advisory_xact_lock(7364913829101)")
             .execute(&mut *tx)
             .await?;
+        if let Some(e) = &enforced {
+            // New objects are the owner role's.
+            sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version BIGINT PRIMARY KEY,
@@ -1086,15 +1133,13 @@ impl StateBackend for PostgresBackend {
         )
         .execute(&mut *tx)
         .await?;
-        let current: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0)::BIGINT FROM schema_migrations")
-                .fetch_one(&mut *tx)
-                .await?;
-        migration::ensure_not_newer(current)?;
-        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, current);
+        // Again under the lock: another runner may have migrated meanwhile.
+        let applied = applied_versions(&mut tx).await?;
+        migration::ensure_known(&applied)?;
+        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
         for (version, stmts) in postgres_schema::PG_MIGRATIONS
             .iter()
-            .filter(|(v, _)| *v > current)
+            .filter(|(v, _)| pending.contains(v))
         {
             for sql in *stmts {
                 for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1129,11 +1174,30 @@ impl StateBackend for PostgresBackend {
                     .await
                     .context("Postgres migration 11 failed")?;
             }
+            if *version == 13 {
+                // One batch: PL/pgSQL bodies hold `;`. The schema is an identifier.
+                let functions = postgres_schema::PG_FUNCTIONS_SQL.replace("@S@", &self.schema);
+                run_batch(&mut tx, &functions)
+                    .await
+                    .context("Postgres migration 13 failed")?;
+                refresh_views(
+                    &mut tx,
+                    &self.schema,
+                    &["resource_locks", "resource_history"],
+                )
+                .await
+                .context("Postgres migration 13 failed")?;
+            }
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
                 .bind(version)
                 .bind(Self::now_dt())
                 .execute(&mut *tx)
                 .await?;
+        }
+        if let Some(e) = &enforced {
+            roles::harden(&mut tx, &self.schema, e)
+                .await
+                .context("Failed to grant the migrated objects to the writers")?;
         }
         tx.commit().await?;
         Ok(pending)
@@ -1143,18 +1207,16 @@ impl StateBackend for PostgresBackend {
 
     async fn create_workspace(&self, name: &str) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Self::now_dt();
-        sqlx::query(
-            "INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
-             VALUES ($1, $2, $3, $4, $5, 0)",
-        )
+        sqlx::query(&format!(
+            "SELECT {}($1, $2, $3)",
+            self.function("oxid_create_workspace")
+        ))
         .bind(&id)
         .bind(name)
-        .bind(now)
-        .bind(now)
         .bind(uuid::Uuid::new_v4().to_string())
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(write_error)?;
         Ok(id)
     }
 
@@ -1184,10 +1246,14 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn delete_workspace(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM workspaces WHERE name = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(&format!(
+            "SELECT {}($1)",
+            self.function("oxid_delete_workspace")
+        ))
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(write_error)?;
         Ok(())
     }
 
@@ -1197,19 +1263,18 @@ impl StateBackend for PostgresBackend {
         pin: Option<&Pin>,
         only_if: Option<&str>,
     ) -> Result<bool> {
-        let done = sqlx::query(
-            "UPDATE workspaces SET pin_commit = $1, pin_tree = $2, pin_advance = $3, updated_at = $4
-             WHERE id = $5 AND ($6::text IS NULL OR (pin_commit = $6 AND pin_advance))",
-        )
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT {}($1, $2, $3, $4, $5)",
+            self.function("oxid_set_pin")
+        ))
+        .bind(workspace_id)
         .bind(pin.map(|p| &p.commit))
         .bind(pin.and_then(|p| p.tree.as_ref()))
         .bind(pin.is_some_and(|p| p.advance))
-        .bind(Self::now_dt())
-        .bind(workspace_id)
         .bind(only_if)
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(write_error)?)
     }
 
     async fn deleted_by(
@@ -1273,72 +1338,18 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn upsert_resource(&self, resource: &ResourceState) -> Result<()> {
-        let attrs = parse_json(&resource.attributes_json);
-        let sensitive = serde_json::to_value(&resource.sensitive_attrs)?;
-        let created_at = parse_ts(&resource.created_at);
-        let updated_at = parse_ts(&resource.updated_at);
-
-        sqlx::query(
-            "WITH up AS (
-                INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                    resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
-                    config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17,
-                    $18, $19, $20, $21, $22, $23)
-                ON CONFLICT(workspace_id, address) DO UPDATE SET
-                    status = EXCLUDED.status,
-                    attributes_json = EXCLUDED.attributes_json,
-                    sensitive_attrs = EXCLUDED.sensitive_attrs,
-                    schema_version = EXCLUDED.schema_version,
-                    updated_at = EXCLUDED.updated_at,
-                    version = resources.version + 1,
-                    private = EXCLUDED.private,
-                    skip_destroy = EXCLUDED.skip_destroy,
-                    config_commit = EXCLUDED.config_commit, config_dirty = EXCLUDED.config_dirty,
-                    config_tree = EXCLUDED.config_tree, config_worktree = EXCLUDED.config_worktree,
-                    config_hash = EXCLUDED.config_hash, config_run_id = EXCLUDED.config_run_id
-                RETURNING workspace_id)
-             UPDATE workspaces SET serial = serial + 1 WHERE id IN (SELECT workspace_id FROM up)",
-        )
-        .bind(&resource.id)
-        .bind(&resource.workspace_id)
-        .bind(&resource.module_path)
-        .bind(&resource.resource_type)
-        .bind(&resource.resource_name)
-        .bind(&resource.resource_mode)
-        .bind(&resource.provider_source)
-        .bind(&resource.index_key)
-        .bind(&resource.address)
-        .bind(&resource.status)
-        .bind(attrs)
-        .bind(sensitive)
-        .bind(resource.schema_version)
-        .bind(created_at)
-        .bind(updated_at)
-        .bind(private_param(&resource.private))
-        .bind(resource.skip_destroy)
-        .bind(&resource.revision.commit)
-        .bind(resource.revision.dirty)
-        .bind(&resource.revision.tree)
-        .bind(&resource.revision.worktree)
-        .bind(&resource.revision.config_hash)
-        .bind(&resource.revision.run_id)
-        .execute(&self.pool)
-        .await?;
+        let op = row_op(resource, serde_json::json!("any"), None);
+        self.commit(&self.pool, &resource.workspace_id, None, None, vec![op])
+            .await?;
         Ok(())
     }
 
     async fn delete_resource(&self, workspace_id: &str, address: &str) -> Result<()> {
-        sqlx::query(
-            "WITH d AS (DELETE FROM resources WHERE workspace_id = $1 AND address = $2
-                        RETURNING workspace_id)
-             UPDATE workspaces SET serial = serial + 1 WHERE id IN (SELECT workspace_id FROM d)",
-        )
-        .bind(workspace_id)
-        .bind(address)
-        .execute(&self.pool)
-        .await?;
+        let op = serde_json::json!({
+            "op": "change", "address": address, "write": "delete", "expected": "any",
+        });
+        self.commit(&self.pool, workspace_id, None, None, vec![op])
+            .await?;
         Ok(())
     }
 
@@ -1404,21 +1415,15 @@ impl StateBackend for PostgresBackend {
         resource_id: &str,
         depends_on: &[(String, String)],
     ) -> Result<()> {
-        sqlx::query("DELETE FROM resource_dependencies WHERE resource_id = $1")
+        let ws: String = sqlx::query_scalar("SELECT workspace_id FROM resources WHERE id = $1")
             .bind(resource_id)
-            .execute(&self.pool)
-            .await?;
-
-        for (dep_id, dep_type) in depends_on {
-            sqlx::query(
-                "INSERT INTO resource_dependencies (resource_id, depends_on_id, dependency_type) VALUES ($1, $2, $3)",
-            )
-            .bind(resource_id)
-            .bind(dep_id)
-            .bind(dep_type)
-            .execute(&self.pool)
-            .await?;
-        }
+            .fetch_optional(&self.pool)
+            .await?
+            .with_context(|| format!("No resource {resource_id} in state"))?;
+        let op = serde_json::json!({
+            "op": "deps", "resource_id": resource_id, "depends_on": depends_on,
+        });
+        self.commit(&self.pool, &ws, None, None, vec![op]).await?;
         Ok(())
     }
 
@@ -1462,40 +1467,30 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn release_lock(&self, lock_id: &str) -> Result<()> {
-        let result = sqlx::query("DELETE FROM resource_locks WHERE lock_id = $1")
-            .bind(lock_id)
-            .execute(&self.pool)
-            .await?;
-        if result.rows_affected() == 0 {
+        if self.unlock(&[lock_id.to_string()]).await? == 0 {
             anyhow::bail!("Lock {} not found", lock_id);
         }
         Ok(())
     }
 
     async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<bool> {
-        let done = sqlx::query(
-            "DELETE FROM resource_locks WHERE resource_address = $1 AND workspace_id = $2",
-        )
-        .bind(address)
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT {}($1, $2)",
+            self.function("oxid_force_unlock")
+        ))
         .bind(workspace_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        .bind(address)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(write_error)?)
     }
 
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>> {
-        // Clean expired locks
-        sqlx::query(
-            "DELETE FROM resource_locks
-             WHERE workspace_id = $1 AND expires_at IS NOT NULL AND expires_at < clock_timestamp()",
-        )
-        .bind(workspace_id)
-        .execute(&self.pool)
-        .await?;
-
+        // A read: an expired lock is not a lock (`oxid_lock` reclaims it).
         let row = sqlx::query(
             "SELECT resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info
-             FROM resource_locks WHERE resource_address = $1 AND workspace_id = $2",
+             FROM resource_locks WHERE resource_address = $1 AND workspace_id = $2
+               AND (expires_at IS NULL OR expires_at >= clock_timestamp())",
         )
         .bind(address)
         .bind(workspace_id)
@@ -1526,11 +1521,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()> {
-        sqlx::query("DELETE FROM resource_locks WHERE lock_id = ANY($1)")
-            .bind(lock_ids)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.unlock(lock_ids).await.map(drop)
     }
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
@@ -1538,15 +1529,14 @@ impl StateBackend for PostgresBackend {
         let ttl = ttl_interval(Some(ttl_secs))
             .with_context(|| format!("invalid lock TTL {ttl_secs}s for a renewal"))?;
         // An expired lock stays lost: the run's writes were fenced off meanwhile.
-        let renewed = sqlx::query(
-            "UPDATE resource_locks SET expires_at = clock_timestamp() + make_interval(secs => $1)
-             WHERE lock_id = ANY($2) AND (expires_at IS NULL OR expires_at >= clock_timestamp())",
-        )
-        .bind(ttl)
-        .bind(lock_ids)
-        .execute(&self.pool)
-        .await?
-        .rows_affected() as usize;
+        let renewed: i32 =
+            sqlx::query_scalar(&format!("SELECT {}($1, $2)", self.function("oxid_renew")))
+                .bind(lock_ids)
+                .bind(ttl)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(write_error)?;
+        let renewed = renewed as usize;
         if renewed < lock_ids.len() {
             return Err(StateError::LocksLost {
                 lost: lock_ids.len() - renewed,
@@ -1568,27 +1558,16 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize> {
-        let mut tx = self.pool.begin().await?;
-        let released =
-            sqlx::query("DELETE FROM resource_locks WHERE workspace_id = $1 AND locked_by = $2")
-                .bind(workspace_id)
-                .bind(holder)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected() as usize;
-        // completed_at stays NULL: the run never completed, and when it stopped is unknown.
-        sqlx::query(
-            "UPDATE runs SET status = $3
-             WHERE workspace_id = $1 AND holder = $2 AND status = $4",
-        )
+        let released: i32 = sqlx::query_scalar(&format!(
+            "SELECT {}($1, $2)",
+            self.function("oxid_release_holder")
+        ))
         .bind(workspace_id)
         .bind(holder)
-        .bind(run_status::CRASHED)
-        .bind(run_status::RUNNING)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(released)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(write_error)?;
+        Ok(released as usize)
     }
 
     // ─── Optimistic concurrency ─────────────────────────────────────────────
@@ -1638,7 +1617,11 @@ impl StateBackend for PostgresBackend {
         r: &ResourceState,
         expected_version: Option<i64>,
     ) -> Result<i64> {
-        upsert_checked(&mut *self.pool.acquire().await?, r, expected_version).await
+        let op = row_op(r, serde_json::json!(expected_version), None);
+        let out = self
+            .commit(&self.pool, &r.workspace_id, None, None, vec![op])
+            .await?;
+        version_of(&out, 0)
     }
 
     async fn delete_resource_checked(
@@ -1647,91 +1630,54 @@ impl StateBackend for PostgresBackend {
         address: &str,
         expected_version: i64,
     ) -> Result<()> {
-        let mut conn = self.pool.acquire().await?;
-        delete_checked(&mut conn, workspace_id, address, expected_version).await
+        let op = serde_json::json!({
+            "op": "change", "address": address, "write": "delete", "expected": expected_version,
+        });
+        self.commit(&self.pool, workspace_id, None, None, vec![op])
+            .await?;
+        Ok(())
     }
 
     async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>> {
-        let mut tx = self.pool.begin().await?;
-        let mut versions = Vec::with_capacity(moves.len());
+        let mut ops = Vec::with_capacity(moves.len());
         for m in moves {
             let (module_path, resource_name, index_key) = move_target(&m.to)?;
             fail_move_row(&m.from)?;
-            if let Some(actual) = resource_version(&mut *tx, workspace_id, &m.to).await? {
-                return Err(StateError::StaleResource {
-                    address: m.to.clone(),
-                    expected: None,
-                    actual: Some(actual),
-                }
-                .into());
-            }
-            // A new version above the serial: versions never repeat for an address.
-            let version: Option<i64> = sqlx::query_scalar(
-                "UPDATE resources SET address = $1, module_path = $2, resource_name = $3, index_key = $4,
-                    updated_at = now(), version = COALESCE((SELECT serial FROM workspaces WHERE id = $5), 0) + 1
-                 WHERE workspace_id = $5 AND address = $6 AND version = $7
-                 RETURNING version",
-            )
-            .bind(&m.to)
-            .bind(&module_path)
-            .bind(&resource_name)
-            .bind(&index_key)
-            .bind(workspace_id)
-            .bind(&m.from)
-            .bind(m.expected_version)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let Some(version) = version else {
-                return Err(StateError::StaleResource {
-                    address: m.from.clone(),
-                    expected: Some(m.expected_version),
-                    actual: resource_version(&mut *tx, workspace_id, &m.from).await?,
-                }
-                .into());
-            };
-            if let Some(r) = &m.revision {
-                sqlx::query(
-                    "UPDATE resources SET config_commit = $1, config_dirty = $2, config_tree = $3,
-                        config_worktree = $4, config_hash = $5, config_run_id = $6
-                     WHERE workspace_id = $7 AND address = $8",
-                )
-                .bind(&r.commit)
-                .bind(r.dirty)
-                .bind(&r.tree)
-                .bind(&r.worktree)
-                .bind(&r.config_hash)
-                .bind(&r.run_id)
-                .bind(workspace_id)
-                .bind(&m.to)
-                .execute(&mut *tx)
-                .await?;
-            }
-            sqlx::query(
-                "UPDATE resource_history SET address = $1 WHERE workspace_id = $2 AND address = $3",
-            )
-            .bind(&m.to)
-            .bind(workspace_id)
-            .bind(&m.from)
-            .execute(&mut *tx)
-            .await?;
-            versions.push(version);
+            ops.push(serde_json::json!({
+                "op": "move", "from": m.from, "to": m.to, "expected": m.expected_version,
+                "module_path": module_path, "resource_name": resource_name,
+                "index_key": index_key, "revision": m.revision.as_ref().map(revision_json),
+            }));
         }
-        bump_serial(&mut *tx, workspace_id).await?;
-        tx.commit().await?;
-        Ok(versions)
+        // History stays at the old address; the function appends a `move` row at the new one
+        // (design 0008, 22.5 rule 8).
+        let out = self
+            .commit(&self.pool, workspace_id, None, None, ops)
+            .await?;
+        (0..moves.len()).map(|i| version_of(&out, i)).collect()
     }
 
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
-        insert_pending_op(&mut *self.pool.acquire().await?, op).await
+        let add = serde_json::json!({"op": "journal_add", "journal": journal_op(op)});
+        self.commit(&self.pool, &op.workspace_id, None, None, vec![add])
+            .await?;
+        Ok(())
     }
 
     async fn remove_pending_op(&self, id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM pending_ops WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        // Its workspace, for the function's checks (gone: nothing to remove).
+        let ws: Option<String> =
+            sqlx::query_scalar("SELECT workspace_id FROM pending_ops WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(ws) = ws {
+            let clear = serde_json::json!({"op": "journal_clear", "id": id});
+            self.commit(&self.pool, &ws, None, None, vec![clear])
+                .await?;
+        }
         Ok(())
     }
 
@@ -1753,14 +1699,11 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize> {
-        Ok(
-            sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
-                .bind(workspace_id)
-                .bind(address)
-                .execute(&self.pool)
-                .await?
-                .rows_affected() as usize,
-        )
+        let clear = serde_json::json!({"op": "journal_clear", "address": address});
+        let out = self
+            .commit(&self.pool, workspace_id, None, None, vec![clear])
+            .await?;
+        Ok(version_of(&out, 0).unwrap_or(0) as usize)
     }
 
     async fn commit_change(
@@ -1768,11 +1711,16 @@ impl StateBackend for PostgresBackend {
         c: &ChangeCommit<'_>,
         fence: Option<&str>,
     ) -> Result<Option<i64>> {
-        let mut tx = self.pool.begin().await?;
-        check_fence(&mut tx, fence, [(c.workspace_id, c.address)]).await?;
-        let version = write_change(&mut tx, c).await?;
-        tx.commit().await?;
-        Ok(version)
+        let out = self
+            .commit(
+                &self.pool,
+                c.workspace_id,
+                c.run_id,
+                fence,
+                vec![change_op(c)],
+            )
+            .await?;
+        Ok(out.first().and_then(serde_json::Value::as_i64))
     }
 
     async fn commit_batch(
@@ -1780,26 +1728,44 @@ impl StateBackend for PostgresBackend {
         writes: &[BatchWrite<'_>],
         fence: Option<&str>,
     ) -> Result<Vec<Option<i64>>> {
-        let mut tx = self.pool.begin().await?;
-        check_fence(&mut tx, fence, writes.iter().map(BatchWrite::target)).await?;
-        let out = match journal_order_free(writes) {
-            true => write_batch_by_set(&mut tx, writes).await?,
-            false => {
-                let mut out = Vec::with_capacity(writes.len());
-                for w in writes {
-                    out.push(match w {
-                        BatchWrite::Change(c) => write_change(&mut tx, c).await?,
-                        BatchWrite::Journal(op) => {
-                            insert_pending_op(&mut tx, op).await?;
-                            None
-                        }
-                    });
-                }
-                out
-            }
+        let Some(first) = writes.first() else {
+            return Ok(vec![]);
         };
-        tx.commit().await.context(CommitUnknown)?;
-        Ok(out)
+        let (ws, _) = first.target();
+        anyhow::ensure!(
+            writes.iter().all(|w| w.target().0 == ws),
+            "a state batch writes one workspace"
+        );
+        // One run per call: the changes' (journal rows name theirs themselves).
+        let run_id = writes.iter().find_map(|w| match w {
+            BatchWrite::Change(c) => c.run_id,
+            BatchWrite::Journal(_) => None,
+        });
+        let ops = writes
+            .iter()
+            .map(|w| match w {
+                BatchWrite::Change(c) => change_op(c),
+                BatchWrite::Journal(op) => {
+                    serde_json::json!({"op": "journal_add", "journal": journal_op(op)})
+                }
+            })
+            .collect();
+        let out = self
+            .commit(&self.pool, ws, run_id, fence, ops)
+            .await
+            .map_err(|e| match e.downcast_ref::<sqlx::Error>() {
+                // A COMMIT whose outcome is unknown (the statement is its own transaction).
+                Some(sqlx::Error::Io(_)) => e.context(CommitUnknown),
+                _ => e,
+            })?;
+        Ok(writes
+            .iter()
+            .enumerate()
+            .map(|(i, w)| match w {
+                BatchWrite::Change(_) => out.get(i).and_then(serde_json::Value::as_i64),
+                BatchWrite::Journal(_) => None,
+            })
+            .collect())
     }
 
     async fn replace_provider(
@@ -1811,59 +1777,39 @@ impl StateBackend for PostgresBackend {
         fence: Option<&str>,
     ) -> Result<Vec<String>> {
         let (from, to) = provider_pair(from, to)?;
-        let mut tx = self.pool.begin().await?;
-        // No row locks: the fence keeps every fenced writer off the rows that change, locking
-        // the whole workspace could deadlock with a run's batch, and each update checks the
-        // value read (an unfenced write in between fails the whole replacement).
+        // The rows are read under the caller's locks; each op checks the value read (an
+        // unfenced write in between fails the whole replacement).
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT address, provider_source FROM resources WHERE workspace_id = $1",
         )
         .bind(workspace_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
         let mut changes: Vec<(String, String, String)> = rows
             .into_iter()
             .filter_map(|(a, old)| replaced_provider(&old, &from, &to).map(|new| (a, old, new)))
             .collect();
         changes.sort(); // by address, bytewise as SQLite, whatever the database's collation
-        check_fence(
-            &mut tx,
-            fence,
-            changes.iter().map(|(a, ..)| (workspace_id, a.as_str())),
-        )
-        .await?;
         if changes.is_empty() {
             return Ok(vec![]);
         }
-        for (address, old, new) in &changes {
-            let n = sqlx::query(
-                "UPDATE resources SET provider_source = $1, version = version + 1, updated_at = $2
-                 WHERE workspace_id = $3 AND address = $4 AND provider_source = $5",
-            )
-            .bind(new)
-            .bind(Self::now_dt())
-            .bind(workspace_id)
-            .bind(address)
-            .bind(old)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if n != 1 {
-                anyhow::bail!("{}", replace_provider_raced(address));
-            }
-            let history = replace_provider_history(old, new);
-            insert_history(
-                &mut tx,
-                workspace_id,
-                address,
-                action::REPLACE_PROVIDER,
-                Some(&history),
-                run_id,
-            )
-            .await?;
-        }
-        bump_serial(&mut *tx, workspace_id).await?;
-        tx.commit().await.context(CommitUnknown)?;
+        let ops = changes
+            .iter()
+            .map(|(address, old, new)| {
+                serde_json::json!({"op": "provider", "address": address, "from": old, "to": new})
+            })
+            .collect();
+        self.commit(&self.pool, workspace_id, run_id, fence, ops)
+            .await
+            .map_err(|e| match e.downcast_ref::<StateError>() {
+                Some(StateError::StaleResource { address, .. }) => {
+                    anyhow::anyhow!("{}", replace_provider_raced(address))
+                }
+                _ if matches!(e.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Io(_))) => {
+                    e.context(CommitUnknown)
+                }
+                _ => e,
+            })?;
         Ok(changes.into_iter().map(|(a, ..)| a).collect())
     }
 
@@ -1878,13 +1824,12 @@ impl StateBackend for PostgresBackend {
         sensitive: bool,
         fence: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        check_workspace_fence(&mut tx, workspace_id, fence).await?;
-        self.write_output(&mut tx, workspace_id, module_path, name, value, sensitive)
+        let mut conn = self.pool.acquire().await?;
+        let op = self
+            .output_op(&mut conn, module_path, name, value, sensitive)
             .await?;
-        bump_serial(&mut *tx, workspace_id).await?;
-        tx.commit().await?;
-        Ok(())
+        self.set_outputs(&mut conn, workspace_id, fence, vec![op])
+            .await
     }
 
     async fn get_output(
@@ -1941,35 +1886,25 @@ impl StateBackend for PostgresBackend {
         keep: &[String],
         fence: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        check_workspace_fence(&mut tx, workspace_id, fence).await?;
-        sqlx::query(
-            "WITH d AS (DELETE FROM resource_outputs
-                        WHERE workspace_id = $1 AND module_path = $2
-                          AND NOT (output_name = ANY($3))
-                        RETURNING workspace_id)
-             UPDATE workspaces SET serial = serial + 1
-             WHERE id IN (SELECT DISTINCT workspace_id FROM d)",
+        let op = serde_json::json!({"op": "retain", "module_path": module_path, "keep": keep});
+        self.set_outputs(
+            &mut *self.pool.acquire().await?,
+            workspace_id,
+            fence,
+            vec![op],
         )
-        .bind(workspace_id)
-        .bind(module_path)
-        .bind(keep)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM resource_outputs WHERE workspace_id = $1 AND module_path = $2")
-            .bind(workspace_id)
-            .bind(module_path)
-            .execute(&mut *tx)
-            .await?;
-        bump_serial(&mut *tx, workspace_id).await?;
-        tx.commit().await?;
-        Ok(())
+        let op = serde_json::json!({"op": "clear", "module_path": module_path});
+        self.set_outputs(
+            &mut *self.pool.acquire().await?,
+            workspace_id,
+            None,
+            vec![op],
+        )
+        .await
     }
 
     // ─── Runs ───────────────────────────────────────────────────────────────
@@ -2001,21 +1936,20 @@ impl StateBackend for PostgresBackend {
         error_code: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<()> {
-        let now = Self::now_dt();
-        sqlx::query(
-            "UPDATE runs SET completed_at = $2, status = $3, resources_succeeded = $4, resources_failed = $5,
-                error_code = $6, error_message = $7
-             WHERE id = $1",
-        )
+        sqlx::query(&format!(
+            "SELECT {}($1, $2, $3, $4, $5, $6, $7)",
+            self.function("oxid_finish_run")
+        ))
         .bind(run_id)
-        .bind(now)
         .bind(status)
         .bind(resources_succeeded)
         .bind(resources_failed)
         .bind(error_code)
         .bind(error_message)
+        .bind(Self::now_dt())
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(write_error)?;
         Ok(())
     }
 
@@ -2076,45 +2010,31 @@ impl StateBackend for PostgresBackend {
                 rows.push(r);
             }
         }
-        let col = |f: fn(&ResourceResult) -> Option<&String>| -> Vec<Option<String>> {
-            rows.iter().map(|r| f(r).cloned()).collect()
-        };
-        let ts = |f: fn(&ResourceResult) -> Option<&String>| -> Vec<Option<DateTime<Utc>>> {
-            rows.iter().map(|r| f(r).map(|s| parse_ts(s))).collect()
-        };
-        let diff_json: Vec<Option<serde_json::Value>> = rows
+        let ts = |t: Option<&String>| t.map(|s| parse_ts(s).to_rfc3339());
+        let results: Vec<serde_json::Value> = rows
             .iter()
-            .map(|r| {
-                r.diff_json
-                    .as_ref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .map(jsonb_keys)
+            .zip(&inserted)
+            .map(|(r, first)| {
+                serde_json::json!({
+                    "resource_address": r.address, "action": first.action, "status": r.status,
+                    "started_at": ts(first.started_at.as_ref()),
+                    "completed_at": ts(r.completed_at.as_ref()),
+                    "error_message": r.error_message,
+                    "diff_json": r.diff_json.as_ref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .map(jsonb_keys),
+                })
             })
             .collect();
-
-        sqlx::query(
-            "INSERT INTO run_resources (run_id, resource_address, action, status, started_at, completed_at, error_message, diff_json)
-             SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::timestamptz[],
-                                      $6::timestamptz[], $7::text[], $8::jsonb[])
-             ON CONFLICT(run_id, resource_address) DO UPDATE SET
-                status = EXCLUDED.status, completed_at = EXCLUDED.completed_at,
-                error_message = EXCLUDED.error_message, diff_json = EXCLUDED.diff_json",
-        )
+        sqlx::query(&format!(
+            "SELECT {}($1, $2)",
+            self.function("oxid_run_results")
+        ))
         .bind(run_id)
-        .bind(col(|r| Some(&r.address)))
-        .bind(inserted.iter().map(|r| r.action.as_str()).collect::<Vec<_>>())
-        .bind(col(|r| Some(&r.status)))
-        .bind(
-            inserted
-                .iter()
-                .map(|r| r.started_at.as_deref().map(parse_ts))
-                .collect::<Vec<_>>(),
-        )
-        .bind(ts(|r| r.completed_at.as_ref()))
-        .bind(col(|r| r.error_message.as_ref()))
-        .bind(diff_json)
+        .bind(serde_json::Value::Array(results))
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(write_error)?;
         Ok(())
     }
 
@@ -2163,21 +2083,13 @@ impl StateBackend for PostgresBackend {
         attributes_json: Option<&str>,
         run_id: Option<&str>,
     ) -> Result<()> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let attrs = attributes_json.map(parse_json);
-        // The server's clock, as `insert_history`.
-        sqlx::query(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
-             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), 1)",
-        )
-        .bind(&id)
-        .bind(workspace_id)
-        .bind(address)
-        .bind(action)
-        .bind(attrs)
-        .bind(run_id)
-        .execute(&self.pool)
-        .await?;
+        // The server stamps the time, the login and the run (a scoped login: `deposed` only).
+        let op = serde_json::json!({
+            "op": "history", "address": address, "action": action,
+            "attributes": attributes_json.map(parse_json),
+        });
+        self.commit(&self.pool, workspace_id, run_id, None, vec![op])
+            .await?;
         Ok(())
     }
 
@@ -2187,10 +2099,25 @@ impl StateBackend for PostgresBackend {
         address: &str,
         limit: usize,
     ) -> Result<Vec<super::models::ResourceHistory>> {
+        // History stays where it was written (design 0008, 22.5 rule 8): back through each
+        // `move` row, the old address's rows captured before that move (at most 100 moves).
         let rows = sqlx::query(
-            "SELECT id, workspace_id, address, action, attributes_json::text, run_id, captured_at
-             FROM resource_history
-             WHERE workspace_id = $1 AND address = $2
+            "WITH RECURSIVE chain (address, before, hops) AS (
+                SELECT $2::text, 'infinity'::timestamptz, 0
+                UNION ALL
+                SELECT m.moved_from, m.captured_at, c.hops + 1 FROM chain c
+                CROSS JOIN LATERAL (
+                    SELECT h.moved_from, h.captured_at FROM resource_history h
+                    WHERE h.workspace_id = $1 AND h.address = c.address AND h.action = 'move'
+                      AND h.moved_from IS NOT NULL AND h.captured_at < c.before
+                    ORDER BY h.captured_at DESC LIMIT 1) m
+                WHERE c.hops < 100)
+             SELECT * FROM (
+                 SELECT DISTINCT ON (h.id) h.id, h.workspace_id, h.address, h.action,
+                        h.attributes_json::text, h.run_id, h.captured_at
+                 FROM chain c JOIN resource_history h
+                   ON h.workspace_id = $1 AND h.address = c.address AND h.captured_at < c.before
+             ) found
              ORDER BY captured_at DESC
              LIMIT $3",
         )
@@ -2412,7 +2339,7 @@ impl StateBackend for PostgresBackend {
     async fn import_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<ImportResult> {
         let state = TfState::parse(state_json)?;
         let (mut imported, mut skipped, mut warnings) = (0, 0, Vec::new());
-        let now = Self::now_dt();
+        let now = Self::now_dt().to_rfc3339();
         // One transaction: a row that fails fails the import, which then writes nothing.
         let mut tx = self.pool.begin().await?;
         let roots: Vec<(String, String, String)> = sqlx::query_as(
@@ -2423,61 +2350,52 @@ impl StateBackend for PostgresBackend {
         .fetch_all(&mut *tx)
         .await?;
         state.refuse_collapsed(&roots)?;
+        // Rows already there are skipped (the caller holds the workspace lock).
+        let existing: std::collections::HashSet<String> =
+            sqlx::query_scalar("SELECT address FROM resources WHERE workspace_id = $1")
+                .bind(workspace_id)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+        let mut ops = Vec::new();
+        let mut added = std::collections::HashSet::new();
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
-            let marks = instance.marks();
-            let rows = sqlx::query(
-                "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                    resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
-                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13, $16)
-                 ON CONFLICT(workspace_id, address) DO NOTHING",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(workspace_id)
-            .bind(&r.resource_type)
-            .bind(&r.name)
-            .bind(&r.mode)
-            .bind(&r.provider)
-            .bind(super::models::tfstate_index_key(instance.index_key.as_ref()))
-            .bind(&address)
-            .bind(jsonb_keys(instance.attributes.clone()))
-            .bind(serde_json::to_value(&marks)?)
-            .bind(instance.schema_version.unwrap_or(0))
-            .bind(now)
-            .bind(instance.private_bytes())
-            .bind(instance.row_status())
-            .bind(r.module_path())
-            .bind(instance.skip_destroy)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("Failed to import {address}"))?
-            .rows_affected();
-            if rows == 0 {
+            if existing.contains(&address) || !added.insert(address.clone()) {
                 skipped += 1;
                 warnings.push(format!("Skipped {} (already exists)", address));
                 continue;
             }
             imported += 1;
-            let attrs = instance.history(&marks)?;
-            insert_history(
-                &mut tx,
-                workspace_id,
-                &address,
-                "import",
-                Some(&attrs),
-                None,
-            )
-            .await?;
+            let marks = instance.marks();
+            let row = tfstate_row(workspace_id, &address, r, instance, &marks, &now)?;
+            ops.push(serde_json::json!({
+                "op": "change", "address": address, "write": "upsert", "row": row,
+                "expected": null, "history_action": "import",
+                "history_attributes": parse_json(&instance.history(&marks)?),
+            }));
         }
+        let mut outputs = Vec::new();
         for (name, output) in &state.outputs {
             let value = serde_json::to_string(&output.value)?;
             let sensitive = output.sensitive.unwrap_or(false);
-            self.write_output(&mut tx, workspace_id, "", name, &value, sensitive)
-                .await
-                .with_context(|| format!("Failed to import output \"{name}\""))?;
+            outputs.push(
+                self.output_op(&mut tx, "", name, &value, sensitive)
+                    .await
+                    .with_context(|| format!("Failed to import output \"{name}\""))?,
+            );
         }
-        bump_serial(&mut *tx, workspace_id).await?;
+        if !ops.is_empty() {
+            self.commit(&mut *tx, workspace_id, None, None, ops)
+                .await
+                .context("Failed to import the state")?;
+        }
+        if !outputs.is_empty() {
+            self.set_outputs(&mut tx, workspace_id, None, outputs)
+                .await
+                .context("Failed to import the state's outputs")?;
+        }
         tx.commit().await?;
         Ok(ImportResult {
             imported,
@@ -2494,10 +2412,11 @@ impl StateBackend for PostgresBackend {
     ) -> Result<SyncResult> {
         let state = TfState::parse(state_json)?;
         let (mut added, mut removed) = (0, 0);
-        let now = Self::now_dt();
+        let now = Self::now_dt().to_rfc3339();
         let mut seen = std::collections::HashSet::new();
         // One transaction: a row that fails fails the sync, which then writes nothing.
         let mut tx = self.pool.begin().await?;
+        let mut ops = Vec::new();
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
             let existing = sqlx::query(
@@ -2528,64 +2447,40 @@ impl StateBackend for PostgresBackend {
                 }
                 _ => instance.marks(),
             };
-            sqlx::query(
-                "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                    resource_mode, provider_source, index_key, address, status,
-                    attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy)
-                 VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $14, $9, $10, $11, $12, $12, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $13, $16)
-                 ON CONFLICT(workspace_id, address) DO UPDATE SET
-                    attributes_json = EXCLUDED.attributes_json,
-                    sensitive_attrs = EXCLUDED.sensitive_attrs,
-                    provider_source = EXCLUDED.provider_source,
-                    status = EXCLUDED.status,
-                    schema_version = EXCLUDED.schema_version,
-                    private = EXCLUDED.private,
-                    skip_destroy = EXCLUDED.skip_destroy,
-                    updated_at = EXCLUDED.updated_at,
-                    version = resources.version + 1,
-                    config_commit = NULL, config_dirty = NULL, config_tree = NULL,
-                    config_worktree = NULL, config_hash = NULL, config_run_id = NULL",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(workspace_id)
-            .bind(&r.resource_type)
-            .bind(&r.name)
-            .bind(&r.mode)
-            .bind(&r.provider)
-            .bind(super::models::tfstate_index_key(instance.index_key.as_ref()))
-            .bind(&address)
-            .bind(jsonb_keys(instance.attributes.clone()))
-            .bind(serde_json::to_value(&marks)?)
-            .bind(instance.schema_version.unwrap_or(0))
-            .bind(now)
-            .bind(instance.private_bytes())
-            .bind(instance.row_status())
-            .bind(r.module_path())
-            .bind(instance.skip_destroy)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("Failed to sync {address}"))?;
-            if let Some(act) = action {
-                added += 1;
-                tracing::info!(
-                    event = "state.sync.resource",
-                    address = %address,
-                    resource_type = %r.resource_type,
-                    action = %act,
-                    provider = %r.provider,
-                    "Resource synced"
-                );
-                let attrs = instance.history(&marks)?;
-                insert_history(&mut tx, workspace_id, &address, act, Some(&attrs), run_id).await?;
-            }
+            // A synced row has no revision: oxid did not write it.
+            let row = tfstate_row(workspace_id, &address, r, instance, &marks, &now)?;
+            let history = match action {
+                Some(act) => {
+                    added += 1;
+                    tracing::info!(
+                        event = "state.sync.resource",
+                        address = %address,
+                        resource_type = %r.resource_type,
+                        action = %act,
+                        provider = %r.provider,
+                        "Resource synced"
+                    );
+                    Some(parse_json(&instance.history(&marks)?))
+                }
+                None => None,
+            };
+            // Every row is written (its private data or schema version may have changed); the
+            // history row only when its attributes did (a scoped login's write always gets one).
+            ops.push(serde_json::json!({
+                "op": "change", "address": address, "write": "upsert", "row": row,
+                "expected": "any", "history_action": action, "history_attributes": history,
+            }));
             seen.insert(address);
         }
+        let mut outputs = Vec::new();
         for (name, output) in &state.outputs {
             let value = serde_json::to_string(&output.value)?;
             let sensitive = output.sensitive.unwrap_or(false);
-            self.write_output(&mut tx, workspace_id, "", name, &value, sensitive)
-                .await
-                .with_context(|| format!("Failed to sync output \"{name}\""))?;
+            outputs.push(
+                self.output_op(&mut tx, "", name, &value, sensitive)
+                    .await
+                    .with_context(|| format!("Failed to sync output \"{name}\""))?,
+            );
         }
         // Rows no longer in the state file are removed.
         let stored: Vec<String> =
@@ -2595,15 +2490,22 @@ impl StateBackend for PostgresBackend {
                 .await?;
         for address in stored.iter().filter(|a| !seen.contains(*a)) {
             super::models::fail_tfstate_row(address)?;
-            sqlx::query("DELETE FROM resources WHERE workspace_id = $1 AND address = $2")
-                .bind(workspace_id)
-                .bind(address)
-                .execute(&mut *tx)
-                .await?;
-            insert_history(&mut tx, workspace_id, address, "delete", None, run_id).await?;
+            ops.push(serde_json::json!({
+                "op": "change", "address": address, "write": "delete", "expected": "any",
+                "history_action": "delete",
+            }));
             removed += 1;
         }
-        bump_serial(&mut *tx, workspace_id).await?;
+        if !ops.is_empty() {
+            self.commit(&mut *tx, workspace_id, run_id, None, ops)
+                .await
+                .context("Failed to sync the state")?;
+        }
+        if !outputs.is_empty() {
+            self.set_outputs(&mut tx, workspace_id, None, outputs)
+                .await
+                .context("Failed to sync the state's outputs")?;
+        }
         tx.commit().await?;
         Ok(SyncResult {
             updated: added,
@@ -2621,17 +2523,17 @@ impl StateBackend for PostgresBackend {
         version: &str,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO providers (id, workspace_id, source, version)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT(workspace_id, source) DO UPDATE SET version = EXCLUDED.version",
-        )
+        sqlx::query(&format!(
+            "SELECT {}($1, $2, $3, $4)",
+            self.function("oxid_register_provider")
+        ))
         .bind(&id)
         .bind(workspace_id)
         .bind(source)
         .bind(version)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(write_error)?;
         Ok(id)
     }
 
@@ -2784,430 +2686,172 @@ fn workspace_from_row(r: &sqlx::postgres::PgRow) -> Workspace {
     }
 }
 
-async fn bump_serial<'e, E: sqlx::PgExecutor<'e>>(ex: E, workspace_id: &str) -> Result<()> {
-    sqlx::query("UPDATE workspaces SET serial = serial + 1 WHERE id = $1")
-        .bind(workspace_id)
-        .execute(ex)
-        .await?;
-    Ok(())
-}
+// ─── Write functions (migration 13) ─────────────────────────────────────────
 
-async fn resource_version<'e, E: sqlx::PgExecutor<'e>>(
-    ex: E,
-    workspace_id: &str,
-    address: &str,
-) -> Result<Option<i64>> {
-    Ok(
-        sqlx::query_scalar(
-            "SELECT version FROM resources WHERE workspace_id = $1 AND address = $2",
-        )
-        .bind(workspace_id)
-        .bind(address)
-        .fetch_optional(ex)
-        .await?,
-    )
-}
+/// What to do when a write function refuses: `oxid state grant-writer` is the remedy.
+const WRITE_HINT: &str = "An administrator grants a scope with `oxid state grant-writer`.";
 
-/// The checked insert/update of `upsert_resource_checked` on `conn` (a transaction or not).
-async fn upsert_checked(
-    conn: &mut sqlx::PgConnection,
-    r: &ResourceState,
-    expected_version: Option<i64>,
-) -> Result<i64> {
-    let attrs = parse_json(&r.attributes_json);
-    let sensitive = serde_json::to_value(&r.sensitive_attrs)?;
-    let updated_at = parse_ts(&r.updated_at);
-    // One statement each: the row write and the workspace serial bump commit
-    // together, and concurrent writers re-check the version predicate.
-    let new_version: Option<i64> = match expected_version {
-        None => {
-            sqlx::query_scalar(
-                "WITH up AS (
-                    INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
-                        resource_mode, provider_source, index_key, address, status,
-                        attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
-                        config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE((SELECT serial FROM workspaces WHERE id = $2), 0) + 1, $16, $17,
-                        $18, $19, $20, $21, $22, $23)
-                    ON CONFLICT(workspace_id, address) DO NOTHING
-                    RETURNING workspace_id, version),
-                 s AS (UPDATE workspaces SET serial = serial + 1
-                       WHERE id IN (SELECT workspace_id FROM up))
-                 SELECT version FROM up",
-            )
-            .bind(&r.id)
-            .bind(&r.workspace_id)
-            .bind(&r.module_path)
-            .bind(&r.resource_type)
-            .bind(&r.resource_name)
-            .bind(&r.resource_mode)
-            .bind(&r.provider_source)
-            .bind(&r.index_key)
-            .bind(&r.address)
-            .bind(&r.status)
-            .bind(attrs)
-            .bind(sensitive)
-            .bind(r.schema_version)
-            .bind(parse_ts(&r.created_at))
-            .bind(updated_at)
-            .bind(private_param(&r.private))
-            .bind(r.skip_destroy)
-            .bind(&r.revision.commit)
-            .bind(r.revision.dirty)
-            .bind(&r.revision.tree)
-            .bind(&r.revision.worktree)
-            .bind(&r.revision.config_hash)
-            .bind(&r.revision.run_id)
-            .fetch_optional(&mut *conn)
-            .await?
-        }
-        Some(v) => {
-            sqlx::query_scalar(
-                "WITH up AS (
-                    UPDATE resources SET status = $1, attributes_json = $2, sensitive_attrs = $3,
-                        schema_version = $4, updated_at = $5, version = version + 1, private = $9,
-                        skip_destroy = $10, config_commit = $11, config_dirty = $12,
-                        config_tree = $13, config_worktree = $14, config_hash = $15,
-                        config_run_id = $16
-                    WHERE workspace_id = $6 AND address = $7 AND version = $8
-                    RETURNING workspace_id, version),
-                 s AS (UPDATE workspaces SET serial = serial + 1
-                       WHERE id IN (SELECT workspace_id FROM up))
-                 SELECT version FROM up",
-            )
-            .bind(&r.status)
-            .bind(attrs)
-            .bind(sensitive)
-            .bind(r.schema_version)
-            .bind(updated_at)
-            .bind(&r.workspace_id)
-            .bind(&r.address)
-            .bind(v)
-            .bind(private_param(&r.private))
-            .bind(r.skip_destroy)
-            .bind(&r.revision.commit)
-            .bind(r.revision.dirty)
-            .bind(&r.revision.tree)
-            .bind(&r.revision.worktree)
-            .bind(&r.revision.config_hash)
-            .bind(&r.revision.run_id)
-            .fetch_optional(&mut *conn)
-            .await?
-        }
+/// The error a write function's refusal stands for (design 0008, 22.12): the typed state
+/// errors callers match on, and the `write_not_permitted` and `pin_not_satisfied` refusals.
+fn write_error(e: sqlx::Error) -> anyhow::Error {
+    let Some(db) = e.as_database_error() else {
+        return e.into();
     };
-    match new_version {
-        Some(v) => Ok(v),
-        None => Err(StateError::StaleResource {
-            address: r.address.clone(),
-            expected: expected_version,
-            actual: resource_version(&mut *conn, &r.workspace_id, &r.address).await?,
+    let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+    let detail: serde_json::Value = db
+        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+        .and_then(|p| p.detail())
+        .and_then(|d| serde_json::from_str(d).ok())
+        .unwrap_or_default();
+    let text = |k: &str| detail[k].as_str().unwrap_or_default().to_string();
+    let message = db.message().to_string();
+    match code.as_str() {
+        "OXW08" => StateError::StaleResource {
+            address: text("address"),
+            expected: detail["expected"].as_i64(),
+            actual: detail["actual"].as_i64(),
         }
-        .into()),
+        .into(),
+        "OXW09" => StateError::LockHeld {
+            address: text("address"),
+            holder: text("holder"),
+            acquired_at: text("acquired_at"),
+        }
+        .into(),
+        "OXW02" => StateError::NotLocked {
+            address: text("address"),
+        }
+        .into(),
+        "OXW01" | "42501" => {
+            Refused::error("write_not_permitted", format!("{message}. {WRITE_HINT}"))
+        }
+        "OXW03" => Refused::error("state_write_failed", message),
+        "OXW06" => Refused::error("pin_not_satisfied", message),
+        _ => e.into(),
     }
 }
 
-/// The checked delete of `delete_resource_checked` on `conn` (a transaction or not).
-async fn delete_checked(
-    conn: &mut sqlx::PgConnection,
-    workspace_id: &str,
-    address: &str,
-    expected_version: i64,
-) -> Result<()> {
-    let deleted: Option<String> = sqlx::query_scalar(
-        "WITH d AS (DELETE FROM resources
-                    WHERE workspace_id = $1 AND address = $2 AND version = $3
-                    RETURNING workspace_id),
-         s AS (UPDATE workspaces SET serial = serial + 1
-               WHERE id IN (SELECT workspace_id FROM d))
-         SELECT workspace_id FROM d",
-    )
-    .bind(workspace_id)
-    .bind(address)
-    .bind(expected_version)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if deleted.is_none() {
-        return Err(StateError::StaleResource {
-            address: address.to_string(),
-            expected: Some(expected_version),
-            actual: resource_version(&mut *conn, workspace_id, address).await?,
-        }
-        .into());
-    }
+/// Run `sql`, several statements, as one simple-query batch on `conn`.
+async fn run_batch(conn: &mut sqlx::PgConnection, sql: &str) -> Result<()> {
+    sqlx::Executor::execute(conn, sqlx::raw_sql(sql)).await?;
     Ok(())
 }
 
-/// `commit_change`'s writes, in the caller's transaction `conn`.
-async fn write_change(conn: &mut sqlx::PgConnection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
-    let version = write_row(&mut *conn, c).await?;
-    insert_history(
-        &mut *conn,
-        c.workspace_id,
-        c.address,
-        c.history_action,
-        c.history_attributes,
-        c.run_id,
-    )
-    .await?;
-    match c.clears {
-        JournalClear::Op(id) => {
-            sqlx::query("DELETE FROM pending_ops WHERE id = $1")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
+/// The versions `schema_migrations` records (none before it exists), read only.
+async fn applied_versions(conn: &mut sqlx::PgConnection) -> Result<Vec<i64>> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(match exists {
+        true => {
+            sqlx::query_scalar("SELECT version FROM schema_migrations")
+                .fetch_all(&mut *conn)
+                .await?
         }
-        JournalClear::Address => {
-            sqlx::query("DELETE FROM pending_ops WHERE workspace_id = $1 AND address = $2")
-                .bind(c.workspace_id)
-                .bind(c.address)
-                .execute(&mut *conn)
-                .await?;
-        }
-        JournalClear::Nothing => {}
-    }
-    if let Some(op) = c.journal {
-        insert_pending_op(&mut *conn, op).await?;
-    }
-    Ok(version)
-}
-
-/// A change's checked row write (see `commit_change`).
-async fn write_row(conn: &mut sqlx::PgConnection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
-    Ok(match c.write {
-        RowWrite::Upsert(r, expected) => Some(upsert_checked(&mut *conn, r, expected).await?),
-        RowWrite::Delete(expected) => {
-            delete_checked(&mut *conn, c.workspace_id, c.address, expected).await?;
-            None
-        }
-        RowWrite::Keep => None,
+        false => Vec::new(),
     })
 }
 
-/// Whether a batch's journal writes may run in any order: none clears a whole address, and
-/// none clears a row the batch adds (so each clear and add touch different rows).
-fn journal_order_free(writes: &[BatchWrite<'_>]) -> bool {
-    let mut added = std::collections::HashSet::new();
-    let mut cleared = Vec::new();
-    for w in writes {
-        match w {
-            BatchWrite::Journal(op) => {
-                added.insert(op.id.as_str());
-            }
-            BatchWrite::Change(c) => {
-                match c.clears {
-                    JournalClear::Address => return false,
-                    JournalClear::Op(id) => cleared.push(id),
-                    JournalClear::Nothing => {}
-                }
-                if let Some(op) = c.journal {
-                    added.insert(op.id.as_str());
-                }
-            }
-        }
-    }
-    !cleared.iter().any(|id| added.contains(id))
+/// A resource row by column name, as `oxid_commit` reads it.
+fn row_json(r: &ResourceState) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id, "workspace_id": r.workspace_id, "module_path": r.module_path,
+        "resource_type": r.resource_type, "resource_name": r.resource_name,
+        "resource_mode": r.resource_mode, "provider_source": r.provider_source,
+        "index_key": r.index_key, "address": r.address, "status": r.status,
+        "attributes_json": parse_json(&r.attributes_json), "sensitive_attrs": r.sensitive_attrs,
+        "schema_version": r.schema_version,
+        "created_at": parse_ts(&r.created_at).to_rfc3339(),
+        "updated_at": parse_ts(&r.updated_at).to_rfc3339(),
+        // bytea's text form
+        "private": private_param(&r.private).map(|p| format!("\\x{}", hex::encode(p))),
+        "skip_destroy": r.skip_destroy,
+        "config_commit": r.revision.commit, "config_dirty": r.revision.dirty,
+        "config_tree": r.revision.tree, "config_worktree": r.revision.worktree,
+        "config_hash": r.revision.config_hash, "config_run_id": r.revision.run_id,
+    })
 }
 
-/// `commit_batch` with few round trips: each change's checked row write, then every history
-/// row, journal row added and journal row cleared in one statement each. Only for batches
-/// whose journal writes may run in any order (see [`journal_order_free`]).
-async fn write_batch_by_set(
-    conn: &mut sqlx::PgConnection,
-    writes: &[BatchWrite<'_>],
-) -> Result<Vec<Option<i64>>> {
-    let mut out = Vec::with_capacity(writes.len());
-    let mut changes = Vec::new();
-    let mut added: Vec<&PendingOp> = Vec::new();
-    for w in writes {
-        match w {
-            BatchWrite::Change(c) => {
-                out.push(write_row(&mut *conn, c).await?);
-                changes.push(c);
-                added.extend(c.journal);
-            }
-            BatchWrite::Journal(op) => {
-                out.push(None);
-                added.push(op);
-            }
-        }
-    }
-    if !changes.is_empty() {
-        // The server's clock, as `insert_history`.
-        sqlx::query(
-            "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
-             SELECT *, clock_timestamp(), 1 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[])",
-        )
-        .bind(
-            changes
-                .iter()
-                .map(|_| uuid::Uuid::new_v4().to_string())
-                .collect::<Vec<_>>(),
-        )
-        .bind(changes.iter().map(|c| c.workspace_id).collect::<Vec<_>>())
-        .bind(changes.iter().map(|c| c.address).collect::<Vec<_>>())
-        .bind(changes.iter().map(|c| c.history_action).collect::<Vec<_>>())
-        .bind(
-            changes
-                .iter()
-                .map(|c| c.history_attributes.map(parse_json))
-                .collect::<Vec<_>>(),
-        )
-        .bind(changes.iter().map(|c| c.run_id).collect::<Vec<_>>())
-        .execute(&mut *conn)
-        .await?;
-    }
-    if !added.is_empty() {
-        sqlx::query(
-            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
-             SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[], $7::timestamptz[])",
-        )
-        .bind(added.iter().map(|o| o.id.as_str()).collect::<Vec<_>>())
-        .bind(added.iter().map(|o| o.workspace_id.as_str()).collect::<Vec<_>>())
-        .bind(added.iter().map(|o| o.run_id.as_deref()).collect::<Vec<_>>())
-        .bind(added.iter().map(|o| o.address.as_str()).collect::<Vec<_>>())
-        .bind(added.iter().map(|o| o.action.as_str()).collect::<Vec<_>>())
-        .bind(
-            added
-                .iter()
-                .map(|o| o.planned_json.as_deref().map(journal_json))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            added
-                .iter()
-                .map(|o| parse_ts(&o.created_at))
-                .collect::<Vec<_>>(),
-        )
-        .execute(&mut *conn)
-        .await?;
-    }
-    let cleared: Vec<&str> = changes
-        .iter()
-        .filter_map(|c| match c.clears {
-            JournalClear::Op(id) => Some(id),
-            _ => None,
-        })
-        .collect();
-    if !cleared.is_empty() {
-        sqlx::query("DELETE FROM pending_ops WHERE id = ANY($1)")
-            .bind(&cleared)
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(out)
+/// A revision by column name.
+fn revision_json(r: &Revision) -> serde_json::Value {
+    serde_json::json!({
+        "config_commit": r.commit, "config_dirty": r.dirty, "config_tree": r.tree,
+        "config_worktree": r.worktree, "config_hash": r.config_hash, "config_run_id": r.run_id,
+    })
 }
 
-/// The fence of `commit_change` / `commit_batch`, first in their transaction. The holder's
-/// lock rows are locked FOR KEY SHARE (in address order) until the commit: a concurrent
-/// unlock or reclaim (a DELETE) waits for it, while renewal (an UPDATE of `expires_at`, no key)
-/// does not.
-async fn check_fence<'a>(
-    conn: &mut sqlx::PgConnection,
-    holder: Option<&str>,
-    targets: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<()> {
-    let Some(holder) = holder else {
-        return Ok(());
+/// An upsert of `r` with `expected` (null: insert only; a version; "any": unchecked).
+fn row_op(
+    r: &ResourceState,
+    expected: serde_json::Value,
+    history_action: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "op": "change", "address": r.address, "write": "upsert", "row": row_json(r),
+        "expected": expected, "history_action": history_action,
+    })
+}
+
+/// A journal row by column name.
+fn journal_op(op: &PendingOp) -> serde_json::Value {
+    serde_json::json!({
+        "id": op.id, "workspace_id": op.workspace_id, "run_id": op.run_id,
+        "address": op.address, "action": op.action,
+        "planned_json": op.planned_json.as_deref().map(journal_json),
+        "created_at": parse_ts(&op.created_at).to_rfc3339(),
+    })
+}
+
+/// A [`ChangeCommit`] as an `oxid_commit` op.
+fn change_op(c: &ChangeCommit<'_>) -> serde_json::Value {
+    let (write, row, expected) = match c.write {
+        RowWrite::Upsert(r, expected) => ("upsert", Some(row_json(r)), serde_json::json!(expected)),
+        RowWrite::Delete(expected) => ("delete", None, serde_json::json!(expected)),
+        RowWrite::Keep => ("keep", None, serde_json::Value::Null),
     };
-    let mut by_ws: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (ws, address) in targets {
-        by_ws.entry(ws).or_default().push(address);
-    }
-    for (ws, addresses) in by_ws {
-        let held: Vec<String> = sqlx::query_scalar(
-            "SELECT resource_address FROM resource_locks
-             WHERE workspace_id = $1 AND locked_by = $2
-               AND (resource_address = ANY($3) OR resource_address = $4)
-               AND (expires_at IS NULL OR expires_at >= clock_timestamp())
-             ORDER BY resource_address FOR KEY SHARE",
-        )
-        .bind(ws)
-        .bind(holder)
-        .bind(&addresses)
-        .bind(WORKSPACE_LOCK_ADDRESS)
-        .fetch_all(&mut *conn)
-        .await?;
-        if held.iter().any(|a| a == WORKSPACE_LOCK_ADDRESS) {
-            continue;
-        }
-        if let Some(lost) = addresses.iter().find(|a| !held.iter().any(|h| h == *a)) {
-            return Err(StateError::NotLocked {
-                address: lost.to_string(),
-            }
-            .into());
-        }
-    }
-    Ok(())
+    serde_json::json!({
+        "op": "change", "address": c.address, "write": write, "row": row, "expected": expected,
+        "history_action": c.history_action,
+        "history_attributes": c.history_attributes.map(parse_json),
+        "clears": match c.clears {
+            JournalClear::Op(id) => serde_json::json!({ "op": id }),
+            JournalClear::Address => serde_json::json!("address"),
+            JournalClear::Nothing => serde_json::Value::Null,
+        },
+        "journal": c.journal.map(journal_op),
+    })
 }
 
-/// The fence of a workspace-wide write (outputs): `holder` has some unexpired lock there, held
-/// FOR KEY SHARE until the commit (as [`check_fence`]).
-async fn check_workspace_fence(
-    conn: &mut sqlx::PgConnection,
-    workspace_id: &str,
-    holder: Option<&str>,
-) -> Result<()> {
-    let Some(holder) = holder else {
-        return Ok(());
-    };
-    let held: Option<String> = sqlx::query_scalar(
-        "SELECT resource_address FROM resource_locks
-         WHERE workspace_id = $1 AND locked_by = $2
-           AND (expires_at IS NULL OR expires_at >= clock_timestamp())
-         ORDER BY resource_address LIMIT 1 FOR KEY SHARE",
-    )
-    .bind(workspace_id)
-    .bind(holder)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if held.is_none() {
-        return Err(StateError::NotLocked {
-            address: "the workspace's outputs".to_string(),
-        }
-        .into());
-    }
-    Ok(())
+/// The `i`th result of `oxid_commit` as a version (or count).
+fn version_of(out: &[serde_json::Value], i: usize) -> Result<i64> {
+    out.get(i)
+        .and_then(serde_json::Value::as_i64)
+        .context("the state write returned no version")
 }
 
-async fn insert_history(
-    conn: &mut sqlx::PgConnection,
+/// A Terraform state instance as a new row at `address`.
+fn tfstate_row(
     workspace_id: &str,
     address: &str,
-    action: &str,
-    attributes_json: Option<&str>,
-    run_id: Option<&str>,
-) -> Result<()> {
-    // The server's clock: `deleted_by` takes the newest row, whichever runner wrote it.
-    sqlx::query(
-        "INSERT INTO resource_history (id, workspace_id, address, action, attributes_json, run_id, captured_at, stored_masked)
-         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), 1)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(workspace_id)
-    .bind(address)
-    .bind(action)
-    .bind(attributes_json.map(parse_json))
-    .bind(run_id)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
-async fn insert_pending_op(conn: &mut sqlx::PgConnection, op: &PendingOp) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(&op.id)
-    .bind(&op.workspace_id)
-    .bind(&op.run_id)
-    .bind(&op.address)
-    .bind(&op.action)
-    .bind(op.planned_json.as_deref().map(journal_json))
-    .bind(parse_ts(&op.created_at))
-    .execute(conn)
-    .await?;
-    Ok(())
+    r: &super::models::TfStateResource,
+    instance: &super::models::TfInstance,
+    marks: &[String],
+    now: &str,
+) -> Result<serde_json::Value> {
+    let mut row = ResourceState::new(workspace_id, &r.resource_type, &r.name, address);
+    row.module_path = r.module_path().to_string();
+    row.resource_mode = r.mode.clone();
+    row.provider_source = r.provider.clone();
+    row.index_key = super::models::tfstate_index_key(instance.index_key.as_ref());
+    row.status = instance.row_status().to_string();
+    row.attributes_json = serde_json::to_string(&instance.attributes)?;
+    row.sensitive_attrs = marks.to_vec();
+    row.schema_version = Some(instance.schema_version.unwrap_or(0));
+    row.created_at = now.to_string();
+    row.updated_at = now.to_string();
+    row.private = instance.private_bytes().unwrap_or_default();
+    row.skip_destroy = instance.skip_destroy;
+    Ok(row_json(&row))
 }
 
 fn pending_op_from_row(r: &sqlx::postgres::PgRow) -> PendingOp {
