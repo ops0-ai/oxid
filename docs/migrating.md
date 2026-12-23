@@ -146,6 +146,14 @@ tofu plan                          # No changes.
 - A workspace imported by oxid 0.10 has its own random lineage: its first push needs `-force`.
 - Details and limits: [moving back to Terraform or OpenTofu](commands.md#moving-back-to-terraform-or-opentofu).
 
+## SSH provisioners and the SSH agent
+
+From 0.11.1 oxid runs `remote-exec` and `file` over SSH, and logs in with your SSH agent as
+OpenTofu does (`agent`, or `SSH_AUTH_SOCK` set). Unlike OpenTofu, it never forwards the agent to
+the server: a remote script that uses your keys from there (`git clone git@...` over SSH, `ssh`
+to a third host) fails under oxid. Give the server its own credential instead: a deploy key
+uploaded with `file`, an HTTPS clone with a token, or a key the machine image already has.
+
 ## Upgrading from oxid 0.10
 
 1. **Upgrade every runner that shares a database at once.** The first 0.11 command applies the

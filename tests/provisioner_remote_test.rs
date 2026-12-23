@@ -20,7 +20,8 @@ use project::{fails, ok, Db, Project};
 const TARGET: &str = "oxid-0111-t5-ssh";
 const BASTION: &str = "oxid-0111-t5-bastion";
 const NETWORK: &str = "oxid-0111-t5-net";
-const IMAGE: &str = "linuxserver/openssh-server:latest";
+/// Pinned: a new image cannot change what the test sees.
+const IMAGE: &str = "linuxserver/openssh-server@sha256:a4fbc36e47f31ff1c2283d010e71f8b6579e546b4cba90dde14610eeb710dc05";
 const PASSWORD: &str = "t5-Secret-pw";
 
 /// `program args`: its standard output when it succeeds.
@@ -121,12 +122,21 @@ fn lab() -> Option<Lab> {
         eprintln!("skipped: ssh-keygen not found");
         return None;
     }
+    // Without the image (and no registry to pull it from) the lab is skipped; once it is
+    // there, any failure fails the test.
+    if run("docker", &["image", "inspect", IMAGE]).is_none()
+        && run("docker", &["pull", IMAGE]).is_none()
+    {
+        eprintln!("skipped: {IMAGE} not available");
+        return None;
+    }
     let keys = tempfile::tempdir().unwrap();
     let k = |n: &str| keys.path().join(n).display().to_string();
     for (name, kind) in [
         ("id_ed25519", "ed25519"),
         ("id_rsa", "rsa"),
         ("id_cert", "ed25519"),
+        ("id_cert_rsa", "rsa"),
         ("ca", "ed25519"),
     ] {
         must(
@@ -134,20 +144,14 @@ fn lab() -> Option<Lab> {
             &["-q", "-t", kind, "-N", "", "-C", name, "-f", &k(name)],
         );
     }
-    // `id_cert` logs in only with its certificate: its key is not authorized.
-    must(
-        "ssh-keygen",
-        &[
-            "-q",
-            "-s",
-            &k("ca"),
-            "-I",
-            "oxid-t5",
-            "-n",
-            "oxid",
-            &k("id_cert.pub"),
-        ],
-    );
+    // `id_cert` and `id_cert_rsa` log in only with their certificates: their keys are not
+    // authorized.
+    for key in ["id_cert.pub", "id_cert_rsa.pub"] {
+        must(
+            "ssh-keygen",
+            &["-q", "-s", &k("ca"), "-I", "oxid-t5", "-n", "oxid", &k(key)],
+        );
+    }
     let authorized = format!(
         "{}\n{}",
         std::fs::read_to_string(k("id_ed25519.pub")).unwrap().trim(),
@@ -423,6 +427,18 @@ resource "terraform_data" "c" {{
     inline = ["touch {d}-after"]
   }}
 }}
+# A script path with a space and a shell character (one quoted word) and a script killed by
+# a signal (Go's exit text).
+resource "terraform_data" "sig" {{
+  connection {{
+    {login}
+    script_path = "{d} a;b_%RAND%.sh"
+  }}
+  provisioner "remote-exec" {{
+    on_failure = continue
+    inline     = ["kill -TERM $$"]
+  }}
+}}
 resource "terraform_data" "f" {{
   depends_on = [terraform_data.c]
   connection {{
@@ -464,7 +480,24 @@ resource "terraform_data" "f" {{
     assert!(on_target(&format!("test -f {d}-never")).is_none());
     assert_eq!(
         statuses(&p),
-        ["terraform_data.c created", "terraform_data.f tainted"]
+        [
+            "terraform_data.c created",
+            "terraform_data.f tainted",
+            "terraform_data.sig created"
+        ]
+    );
+    assert!(
+        out.contains(&format!(
+            "terraform_data.sig: remote-exec provisioner error: error executing \"{d} a;b_"
+        )),
+        "{out}"
+    );
+    // 143 = 128 + SIGTERM, whether the server reports the signal or its shell's status.
+    assert!(out.contains("Process exited with status 143"), "{out}");
+    // The script ran under its quoted name; nothing ran as `b_...`.
+    assert_eq!(
+        on_target(&format!("ls {d}' 'a\\;b_*.sh | wc -l")).map(|n| n.trim().to_string()),
+        Some("1".to_string())
     );
 }
 
@@ -556,11 +589,29 @@ resource "terraform_data" "bad" {{
     inline = ["touch {d}-bad"]
   }}
 }}
+# The target pinned, a bastion without `bastion_host_key`: the bastion is checked against
+# `host_key` (as OpenTofu), so a bastion with another key never gets the password.
+resource "terraform_data" "jump" {{
+  connection {{
+    host         = "{TARGET}"
+    port         = 2222
+    user         = "oxid"
+    password     = "{PASSWORD}"
+    host_key     = "{good}"
+    bastion_host = "127.0.0.1"
+    bastion_port = {bastion_port}
+    timeout      = "3s"
+  }}
+  provisioner "remote-exec" {{
+    inline = ["touch {d}-jump"]
+  }}
+}}
 "#,
             port = lab.target_port,
             key = lab.key("id_ed25519"),
             good = lab.target_key,
             bad = lab.bastion_key,
+            bastion_port = lab.bastion_port,
         ),
     );
     let out = fails(apply(&p, &[]));
@@ -582,9 +633,25 @@ resource "terraform_data" "bad" {{
         "{out}"
     );
     assert!(on_target(&format!("test -e {d}-bad")).is_none());
+    assert!(
+        out.contains(
+            "terraform_data.jump: remote-exec provisioner error: timeout - last error: Error \
+             connecting to bastion: ssh: handshake failed: knownhosts: key mismatch"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("terraform_data.jump (remote-exec):   Checking Host Key: true"),
+        "{out}"
+    );
+    assert!(on_target(&format!("test -e {d}-jump")).is_none());
     assert_eq!(
         statuses(&p),
-        ["terraform_data.bad tainted", "terraform_data.good created"]
+        [
+            "terraform_data.bad tainted",
+            "terraform_data.good created",
+            "terraform_data.jump tainted"
+        ]
     );
 }
 
@@ -644,6 +711,19 @@ resource "terraform_data" "cert" {{
     inline = ["echo by-certificate"]
   }}
 }}
+resource "terraform_data" "cert_rsa" {{
+  connection {{
+    host        = "127.0.0.1"
+    port        = {port}
+    user        = "oxid"
+    private_key = file("{cert_rsa_key}")
+    certificate = file("{cert_rsa}")
+    agent       = false
+  }}
+  provisioner "remote-exec" {{
+    inline = ["echo by-rsa-certificate"]
+  }}
+}}
 resource "terraform_data" "agent" {{
   connection {{
     host = "127.0.0.1"
@@ -661,6 +741,8 @@ resource "terraform_data" "agent" {{
             port = lab.target_port,
             cert_key = lab.key("id_cert"),
             cert = lab.key("id_cert-cert.pub"),
+            cert_rsa_key = lab.key("id_cert_rsa"),
+            cert_rsa = lab.key("id_cert_rsa-cert.pub"),
         ),
     );
     let out = apply(&p, &[("SSH_AUTH_SOCK", sock.as_str())]);
@@ -693,7 +775,8 @@ resource "terraform_data" "agent" {{
         "{out}"
     );
     assert!(
-        out.contains("terraform_data.cert (remote-exec): by-certificate"),
+        out.contains("terraform_data.cert (remote-exec): by-certificate")
+            && out.contains("terraform_data.cert_rsa (remote-exec): by-rsa-certificate"),
         "{out}"
     );
     // `agent` unset with `SSH_AUTH_SOCK` set: the agent is used, as OpenTofu.

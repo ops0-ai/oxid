@@ -112,7 +112,8 @@ configuration from an untrusted source, or one an agent wrote, before it is appl
   says: the resource's block, with the provisioner's own arguments taking precedence one by one,
   as in OpenTofu. Password, private key, certificate and SSH agent logins work, through one
   bastion host. Without `host_key`, the server's key is accepted unchecked, as OpenTofu does:
-  set `host_key` (and `bastion_host_key` for the bastion) to the server's public key
+  set `host_key` (and `bastion_host_key` for a bastion with another key; without it the
+  bastion is checked against `host_key`, as in OpenTofu) to the server's public key
   (`ssh-ed25519 AAAA...`) to refuse any other server. A host key that does not match is retried
   until `timeout`, then fails ("knownhosts: key mismatch"), and nothing runs on the server.
   Output is printed as `<address> (remote-exec): ...` with the same masking and suppression as

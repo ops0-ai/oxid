@@ -92,11 +92,13 @@
   block with `for_each` is still refused.
 - `remote-exec` and `file` provisioners now run over SSH instead of being refused, with the
   `connection` block (the resource's, the provisioner's arguments taking precedence): password,
-  private key, certificate and SSH agent logins, a bastion host, `host_key` and
-  `bastion_host_key` pinning, `timeout` retries, `script_path`, `target_platform`, and SCP uploads
-  of files, `content` and directories with OpenTofu's trailing-slash rule. Connection passwords
-  and keys are masked as run secrets and never written to state. Invalid provisioner and
-  `connection` arguments are refused when the configuration loads, as OpenTofu validates them. WinRM connections stay refused at plan (no
+  private key, certificate (RSA included) and SSH agent logins, a bastion host, `host_key` and
+  `bastion_host_key` pinning (a bastion without `bastion_host_key` is checked against
+  `host_key`, as in OpenTofu), `timeout` retries, `script_path`, `target_platform`, and SCP
+  uploads of files, `content` and directories with OpenTofu's trailing-slash rule. Connection
+  passwords and keys are masked as run secrets and never written to state. Invalid provisioner
+  and `connection` arguments are refused when the configuration loads, as OpenTofu validates
+  them. The SSH agent is not forwarded to the server. WinRM connections stay refused at plan (no
   maintained pure-Rust WinRM client), and `proxy_host` is refused at apply.
   refuses them. One whose configuration is not known yet, or whose dependencies have changes
   pending, is opened at apply only. A root provider configuration may read one (opened before
