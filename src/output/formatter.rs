@@ -152,7 +152,7 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         print_refresh_only(plan, &outputs);
         return;
     }
-    if plan.changes.is_empty() && outputs.is_empty() {
+    if plan.changes.is_empty() && outputs.is_empty() && plan.deposed.is_empty() {
         println!("{}", "No changes. Infrastructure is up-to-date.".green());
         return;
     }
@@ -168,6 +168,13 @@ pub fn print_resource_plan(plan: &PlanSummary, _targets: &[String]) {
         .filter(|c| !read_in_plan(c))
         .collect();
     actionable.sort_by_cached_key(|c| tofu_order(&c.address));
+    // Deposed objects' destroys, each after its address's current object, as OpenTofu lists.
+    for d in &plan.deposed {
+        let at = (actionable.iter())
+            .rposition(|c| c.address == d.address)
+            .map_or(actionable.len(), |i| i + 1);
+        actionable.insert(at, d);
+    }
     // Whether a change does more than move (OpenTofu's `counts`): without one, there is no
     // legend, and output changes are said to be all the plan applies.
     let acts = actionable.iter().any(|c| c.action != ResourceAction::NoOp);
@@ -458,6 +465,14 @@ fn print_resource_change(change: &PlannedChange) {
         },
         (ResourceAction::Create, _) => "will be created".into(),
         (ResourceAction::Update, _) => "will be updated in-place".into(),
+        (ResourceAction::Delete, _) if change.deposed.is_some() => format!(
+            "(deposed object {}) will be destroyed",
+            change
+                .deposed
+                .as_ref()
+                .map(|d| d.key.as_str())
+                .unwrap_or_default()
+        ),
         (ResourceAction::Delete, _) => "will be destroyed".into(),
         (ResourceAction::Replace, Some("replace_by_triggers")) => {
             "will be replaced due to changes in replace_triggered_by".into()
@@ -1169,7 +1184,11 @@ fn diff_as(old: &serde_json::Value, new: &serde_json::Value, depth: usize, maps:
             }
             format!("{out}{}{close}]", hidden(skipped, "element"))
         }
-        (Json::String(a), Json::String(b)) if a.contains('\n') || b.contains('\n') => {
+        // An unknown side is no text to diff line by line: `<<-EOT ... EOT -> (known after
+        // apply)`, as OpenTofu shows it (never the sentinel).
+        (Json::String(a), Json::String(b))
+            if (a.contains('\n') || b.contains('\n')) && !is_unknown(old) && !is_unknown(new) =>
+        {
             let lines: String = edits(&heredoc_lines(a), &heredoc_lines(b))
                 .iter()
                 .map(|(s, l)| format!("{inner}{s} {l}\n"))
@@ -1520,6 +1539,9 @@ fn resource_change_json(c: &PlannedChange) -> serde_json::Value {
     if let Some(ref i) = c.importing {
         entry["change"]["importing"] = json!({ "id": i.id });
     }
+    if let Some(ref d) = c.deposed {
+        entry["deposed"] = json!(d.key);
+    }
     entry
 }
 
@@ -1543,6 +1565,7 @@ pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
     // A refresh-only plan lists no change, only what it found changed outside (`resource_drift`).
     let resource_changes: Vec<serde_json::Value> = (changes.iter())
         .filter(|c| !read_in_plan(c) && !plan.refresh_only)
+        .chain(&plan.deposed)
         .map(resource_change_json)
         .collect();
     let resource_drift: Vec<serde_json::Value> = (changes.iter())
@@ -2041,6 +2064,7 @@ mod tests {
             requires_replace: vec![],
             planned_private: vec![],
             prior_private: vec![],
+            deposed: None,
             upgraded_schema_version: None,
             index: None,
             sensitive_attrs: vec![],

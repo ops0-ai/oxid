@@ -2726,3 +2726,80 @@ async fn e2e_scoped_writer_on_an_encrypted_workspace() {
     assert!(text(&shown).contains("secret-v3"), "{}", text(&shown));
     env.drop().await;
 }
+
+/// Writers' refusals are coded and come before any provider call: the provider list needs a
+/// whole-workspace scope; setup-query-role and a login left with no table privileges say what
+/// they are (not "migration required", not a raw permission error).
+#[tokio::test]
+async fn refusals_are_coded() {
+    let Some(m) = Matrix::new().await else { return };
+    let register = |ws: &str| {
+        format!(
+            "SELECT {}('{}', '{ws}', 'hashicorp/aws', '6.0.0')",
+            m.env.f("oxid_register_provider"),
+            uuid::Uuid::new_v4()
+        )
+    };
+    assert_eq!(sql(&m.w_a.pool, &register(&m.prod)).await, "OXW01");
+    assert_eq!(sql(&m.w_all.pool, &register(&m.prod)).await, "ok");
+    let e = m.w_star.backend.setup_query_role(None).await.unwrap_err();
+    assert_eq!(code(&e), "write_not_permitted", "{e:#}");
+    // A login that held DML before setup-roles (revoked since): its schema USAGE stays.
+    let old = m.env.role("old_dml");
+    m.env.roles.lock().unwrap().push(old.clone());
+    m.env
+        .exec(&format!(
+            "CREATE ROLE {old} LOGIN PASSWORD '{}'; GRANT USAGE ON SCHEMA {} TO {old}",
+            pw(),
+            m.env.schema
+        ))
+        .await;
+    let w = m.env.login(&old, &pw()).await;
+    let e = w.backend.initialize().await.unwrap_err();
+    assert_eq!(code(&e), "write_not_permitted", "{e:#}");
+    assert!(format!("{e:#}").contains("grant-writer"), "{e:#}");
+    m.drop().await;
+}
+
+/// A writer applying to a new workspace with a key configured: making the key is an
+/// administrator's, so it is refused before planning, with the reason recorded.
+#[tokio::test]
+async fn e2e_writer_on_a_new_encrypted_workspace() {
+    let Some(env) = Env::new().await else { return };
+    let cli = Cli::new(&env.schema);
+    let admin = env.url.clone();
+    ok(cli.run(&admin, &["init"]));
+    ok(cli.run(&admin, &["state", "setup-roles", "-auto-approve"]));
+    let role = env.role("new_ws");
+    env.roles.lock().unwrap().push(role.clone());
+    let mut c = cli.cmd(
+        &admin,
+        &["state", "grant-writer", &role, "-login", "-workspace", "*"],
+    );
+    ok(c.env("OXID_WRITER_PASSWORD", pw()).output().unwrap());
+    let writer = url_as(&env.url, &role, &pw());
+    ok(cli.run(&writer, &["workspace", "new", "staging"]));
+    let o = cli
+        .cmd(&writer, &["apply", "-auto-approve"])
+        .env("OXID_WORKSPACE", "staging")
+        .env("OXID_STATE_PASSPHRASE", "correct-horse-battery-staple-9")
+        .env("OXID_TEST_PBKDF2_ROUNDS", "1000")
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("encryption keys"), "{}", text(&o));
+    assert!(
+        !text(&o).contains("Creating"),
+        "refused before any provider call: {}",
+        text(&o)
+    );
+    let refused = env
+        .rows("SELECT r.error_code, r.error_message <> '' AS said FROM runs r JOIN workspaces w ON w.id = r.workspace_id WHERE w.name = 'staging'")
+        .await;
+    assert_eq!(
+        refused,
+        vec![json!({"error_code": "write_not_permitted", "said": true})]
+    );
+    assert!(env.rows("SELECT 1 AS x FROM resources").await.is_empty());
+    env.drop().await;
+}

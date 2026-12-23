@@ -113,6 +113,9 @@ pub struct PlannedChange {
     /// Provider private data for `prior_state` (stored, or from the refresh).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_private: Vec<u8>,
+    /// Set on a deposed object's destroy (see `PlanSummary::deposed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deposed: Option<DeposedRef>,
     /// Set when the stored state's schema version was older or unknown, or the refresh
     /// changed it: apply saves the prior state with this version even when nothing else
     /// changes.
@@ -330,6 +333,11 @@ pub struct PlanSummary {
     /// Deprecation warnings, deduplicated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deprecations: Vec<Warning>,
+    /// Deposed objects (imported from Terraform or OpenTofu state) this plan destroys, each a
+    /// `Delete` of its address with `deposed` set: not in `changes`, which hold the current
+    /// objects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deposed: Vec<PlannedChange>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -349,7 +357,7 @@ impl PlanSummary {
     /// check reads, refreshed objects).
     pub fn has_changes(&self) -> bool {
         self.creates + self.updates + self.deletes + self.replaces + self.forgets + self.moves() > 0
-            || self.imports + self.check_reads > 0
+            || self.imports + self.check_reads + self.deposed.len() > 0
             || self.changes.iter().any(|c| c.refreshed)
     }
 }
@@ -372,7 +380,7 @@ impl std::fmt::Display for PlanSummary {
                 "{} to add, {} to change, {} to destroy",
                 self.creates + self.replaces,
                 self.updates,
-                self.deletes + self.replaces - forget_prior
+                self.deletes + self.replaces - forget_prior + self.deposed.len()
             )?;
             // As OpenTofu: only when there is something to forget.
             match self.forgets + forget_prior {
@@ -381,6 +389,16 @@ impl std::fmt::Display for PlanSummary {
             }
         }
     }
+}
+
+/// A deposed object of a plan: Terraform's key, its journal row and the schema version it was
+/// saved with.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeposedRef {
+    pub key: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i32>,
 }
 
 /// Summary of an apply operation.
@@ -575,6 +593,7 @@ impl ResourceEngine {
     ) -> Result<PlanSummary> {
         let (refresh, targets, destroy) = (opts.refresh, opts.targets.as_slice(), opts.destroy);
         let excludes = opts.excludes.as_slice();
+        super::builtin_provider::set_config_root(std::path::Path::new(&workspace.root_dir));
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         super::journal::scan_for(workspace, &var_defaults);
@@ -1243,7 +1262,14 @@ impl ResourceEngine {
             "Plan complete"
         );
 
+        // Deposed objects are destroyed by a whole plan (not `-target`, `-exclude` or
+        // `-refresh-only`), as OpenTofu plans them.
+        let deposed = match targets.is_empty() && excludes.is_empty() && !opts.refresh_only {
+            true => deposed_changes(backend, workspace_id).await?,
+            false => Vec::new(),
+        };
         let summary = PlanSummary {
+            deposed,
             changes,
             outputs,
             creates,
@@ -1591,6 +1617,7 @@ impl ResourceEngine {
         }
         // Already running after a plan in this process; a saved plan starts them here.
         self.initialize_providers(workspace).await?;
+        super::builtin_provider::set_config_root(std::path::Path::new(&workspace.root_dir));
         let provider_map = build_provider_map(workspace);
         let var_defaults = build_variable_defaults(workspace)?;
         super::journal::scan_for(workspace, &var_defaults);
@@ -2863,7 +2890,12 @@ impl ResourceEngine {
                         .with_context(|| format!("{address}: invalid configuration"))?;
 
                         let read = pm
-                            .read_data_source(provider_source, resource_type, &config_json)
+                            .read_data_source_at(
+                                provider_source,
+                                resource_type,
+                                &config_json,
+                                Some(address),
+                            )
                             .await
                             .with_context(|| format!("{}: reading data source failed", address));
                         let (state, read_marks) = match read {
@@ -2942,6 +2974,33 @@ impl ResourceEngine {
             &run_writer,
         )
         .await;
+        // Deposed objects imported from Terraform or OpenTofu state, unless the run stopped.
+        let mut deposed_destroyed = 0;
+        let stopped = results
+            .iter()
+            .any(|r| matches!(r.status, NodeStatus::Failed(_)))
+            || crate::state::lock::stop_requested();
+        if !stopped {
+            for (label, done) in destroy_deposed(
+                &self.provider_manager,
+                &run_writer,
+                &*backend,
+                &plan.deposed,
+            )
+            .await
+            {
+                deposed_destroyed += usize::from(done.is_ok());
+                results.push(NodeResult {
+                    node_index: NodeIndex::end(),
+                    address: label,
+                    status: match done {
+                        Ok(()) => NodeStatus::Succeeded,
+                        Err(e) => NodeStatus::Failed(e),
+                    },
+                    outputs: None,
+                });
+            }
+        }
         let elapsed_secs = start.elapsed().as_secs();
 
         let failed = results
@@ -2954,7 +3013,7 @@ impl ResourceEngine {
             .count();
 
         // Count only changes that actually succeeded, by their planned action
-        let (mut added, mut changed, mut destroyed) = (0, 0, 0);
+        let (mut added, mut changed, mut destroyed) = (0, 0, deposed_destroyed);
         // Replacements whose old objects `add_destroy_first` nodes destroy: counted there.
         let split: HashSet<&String> = first_nodes.values().collect();
         for r in results.iter().filter(|r| r.status == NodeStatus::Succeeded) {
@@ -3242,12 +3301,33 @@ impl ResourceEngine {
                     .await?,
             );
         }
+        // A whole destroy destroys the deposed objects too, once everything else is gone.
+        let mut deposed_destroyed = 0;
+        let whole = targets.is_empty() && excludes.is_empty();
+        if whole && results.iter().all(|r| r.status == NodeStatus::Succeeded) {
+            let deposed = deposed_changes(&*backend, workspace_id).await?;
+            for (label, done) in
+                destroy_deposed(&self.provider_manager, &writer, &*backend, &deposed).await
+            {
+                deposed_destroyed += usize::from(done.is_ok());
+                results.push(NodeResult {
+                    node_index: NodeIndex::end(),
+                    address: label,
+                    status: match done {
+                        Ok(()) => NodeStatus::Succeeded,
+                        Err(e) => NodeStatus::Failed(e),
+                    },
+                    outputs: None,
+                });
+            }
+        }
         let elapsed_secs = start.elapsed().as_secs();
 
-        let destroyed = results
-            .iter()
-            .filter(|r| r.status == NodeStatus::Succeeded && to_destroy.contains(&r.address))
-            .count();
+        let destroyed = deposed_destroyed
+            + results
+                .iter()
+                .filter(|r| r.status == NodeStatus::Succeeded && to_destroy.contains(&r.address))
+                .count();
         let failed = results
             .iter()
             .filter(|r| matches!(r.status, NodeStatus::Failed(_)))
@@ -3696,6 +3776,112 @@ struct Deposed {
     config: serde_json::Value,
     marks: Vec<String>,
     // No destroy-time provisioners: OpenTofu 1.11.5 runs none for a deposed object.
+}
+
+/// The deposed objects journaled in the workspace (`TfState::deposed_ops`), as `Delete`
+/// changes with their key in `deposed`.
+async fn deposed_changes(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+) -> Result<Vec<PlannedChange>> {
+    use crate::state::models::DeposedObject;
+    let ops = backend
+        .list_pending_ops(workspace_id, crate::state::lock::process_holder())
+        .await?;
+    let mut out: Vec<PlannedChange> = ops
+        .iter()
+        .filter_map(|op| {
+            let d = DeposedObject::of(op)?;
+            Some(PlannedChange {
+                address: op.address.clone(),
+                action: ResourceAction::Delete,
+                resource_type: d.resource_type.clone(),
+                provider_source: crate::state::models::provider_instance(&d.provider_source),
+                prior_state: Some(d.attributes.clone()),
+                prior_private: d.private_bytes(),
+                deposed: Some(DeposedRef {
+                    key: d.key.clone(),
+                    op: op.id.clone(),
+                    schema_version: d.schema_version,
+                }),
+                ..Default::default()
+            })
+        })
+        .collect();
+    out.sort_by_cached_key(|c| (c.address.clone(), c.deposed.as_ref().map(|d| d.key.clone())));
+    Ok(out)
+}
+
+/// Destroy the plan's deposed objects (after the walk: their replacements and what uses them
+/// are applied), each then removed from the journal. One result per object.
+async fn destroy_deposed(
+    pm: &ProviderManager,
+    writer: &StateWriter,
+    backend: &dyn StateBackend,
+    deposed: &[PlannedChange],
+) -> Vec<(String, std::result::Result<(), String>)> {
+    let mut out = Vec::new();
+    for d in deposed {
+        let Some(deposed) = &d.deposed else {
+            continue;
+        };
+        let label = format!("{} (deposed object {})", d.address, deposed.key);
+        let done = async {
+            let prior = d.prior_state.clone().unwrap_or(serde_json::Value::Null);
+            let schema = pm
+                .get_resource_schema(&d.provider_source, &d.resource_type)
+                .await
+                .ok()
+                .flatten();
+            let stored = StoredInstance {
+                state: prior,
+                private: d.prior_private.clone(),
+                schema_version: deposed.schema_version,
+                version: 0,
+                fingerprint: 0,
+                sensitive_attrs: Vec::new(),
+                tainted: false,
+                skip_destroy: false,
+            };
+            let (upgraded, _) = upgrade_stored(
+                pm,
+                &d.provider_source,
+                &d.resource_type,
+                &stored,
+                schema.as_deref(),
+            )
+            .await
+            .with_context(|| format!("{label}: upgrading state failed"))?;
+            let current = match schema {
+                Some(ref schema) => build_full_resource_config(&upgraded, schema),
+                None => upgraded,
+            };
+            destroy_instance(
+                pm,
+                writer,
+                &d.address,
+                "replace-destroy",
+                &d.provider_source,
+                &d.resource_type,
+                &current,
+                &d.prior_private,
+                &serde_json::Value::Null,
+            )
+            .await?;
+            writer
+                .commit(&d.address, RowWrite::Keep, "replace-destroy", None, None)
+                .await?;
+            backend.remove_pending_op(&deposed.op).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        match &done {
+            Ok(()) => println!("{}: {}", label.bold(), "Destruction complete".green()),
+            Err(e) => eprintln!("{}: {} {e:#}", label.bold(), "Destroy failed:".red()),
+        }
+        out.push((label, done.map_err(|e| format!("{e:#}"))));
+    }
+    out
 }
 
 /// How progress lines name an old object (Terraform: `<address> (deposed object <key>)`).
@@ -4742,6 +4928,7 @@ fn orphan_change(
         requires_replace: vec![],
         planned_private: vec![],
         prior_private: stored.private.clone(),
+        deposed: None,
         upgraded_schema_version: None,
         index: row.index_key.as_ref().map(|k| match k.parse::<u64>() {
             Ok(n) => serde_json::Value::from(n),
@@ -5707,6 +5894,7 @@ impl NodePlanner {
                     requires_replace: plan_result.requires_replace,
                     planned_private: plan_result.planned_private,
                     prior_private,
+                    deposed: None,
                     upgraded_schema_version,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
@@ -5759,6 +5947,7 @@ impl NodePlanner {
                     requires_replace: vec![],
                     planned_private: vec![],
                     prior_private: vec![],
+                    deposed: None,
                     upgraded_schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
@@ -5881,7 +6070,12 @@ impl NodePlanner {
                 // Once nothing but the read can fail, so every start has an end.
                 crate::output::json_ui::read_start(address);
                 let read = pm
-                    .read_data_source(provider_source, resource_type, &config_json)
+                    .read_data_source_at(
+                        provider_source,
+                        resource_type,
+                        &config_json,
+                        Some(address),
+                    )
                     .await
                     .with_context(|| format!("{}: reading data source failed", address));
                 let (data_state, read_marks) = match read {

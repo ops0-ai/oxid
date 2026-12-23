@@ -245,11 +245,27 @@ pub fn move_state(
 
 // ─── terraform_remote_state ─────────────────────────────────────────────────
 
+/// The root module's directory, whose `encryption` block's `remote_state_data_sources`
+/// decrypts the states `terraform_remote_state` reads (set by the engine as it plans and
+/// applies a configuration).
+static CONFIG_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// See [`CONFIG_ROOT`].
+pub fn set_config_root(root: &std::path::Path) {
+    *CONFIG_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
+}
+
 /// ReadDataSource of `terraform_remote_state`, as OpenTofu's `dataSourceRemoteStateRead`: the
 /// root outputs of the state the `local` or `s3` backend `config` holds for `workspace`, over
 /// `defaults`, with their types. Also returns the mark paths of the sensitive outputs
 /// (`outputs["x"]`), which OpenTofu leaves unmarked.
-pub async fn read(type_name: &str, config: &Value) -> Result<(Value, Vec<String>)> {
+pub async fn read(
+    type_name: &str,
+    config: &Value,
+    // The instance read (`data.terraform_remote_state.foo[4]`), for its
+    // `remote_state_data_source` of the encryption block
+    address: Option<&str>,
+) -> Result<(Value, Vec<String>)> {
     if type_name != REMOTE_STATE {
         bail!(
             "the built-in provider terraform.io/builtin/terraform has no data source {type_name}"
@@ -276,7 +292,16 @@ pub async fn read(type_name: &str, config: &Value) -> Result<(Value, Vec<String>
             "Unable to find remote state: No stored state was found for the given workspace in the given backend."
         );
     };
-    let state = crate::state::remote::prepare_tfstate(state, None)?;
+    let root = CONFIG_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let state = match (root, address) {
+        (Some(root), Some(address)) => {
+            crate::state::remote::prepare_remote_tfstate(state, &root, address)?
+        }
+        _ => crate::state::remote::prepare_tfstate(state, None)?,
+    };
     let state: Value =
         serde_json::from_str(&state).context("the remote state is not valid JSON")?;
     let mut marks = Vec::new();

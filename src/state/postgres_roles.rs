@@ -319,6 +319,12 @@ impl PostgresBackend {
         Ok(())
     }
 
+    /// [`Self::require_admin`] in a transaction of its own.
+    pub(crate) async fn require_admin_login(&self, what: &str) -> Result<()> {
+        let mut tx = self.admin_tx().await?;
+        self.require_admin(&mut tx, what).await
+    }
+
     async fn database(conn: &mut sqlx::PgConnection) -> Result<String> {
         Ok(sqlx::query_scalar("SELECT current_database()::text")
             .fetch_one(&mut *conn)

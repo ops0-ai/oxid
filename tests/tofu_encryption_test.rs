@@ -566,3 +566,36 @@ async fn cli_imports_and_reads_encrypted_state_postgres() {
             .unwrap();
     }
 }
+
+/// `terraform_remote_state` reading encrypted state with the configuration's own block: its
+/// `remote_state_data_sources`, by the data source's name, then `default` (as tofu does).
+#[test]
+fn remote_state_uses_the_configuration_block() {
+    for target in [
+        "remote_state_data_source \"r\" { method = method.aes_gcm.main }",
+        "default { method = method.aes_gcm.main }",
+    ] {
+        let config = format!(
+            r#"terraform {{
+  encryption {{
+    key_provider "pbkdf2" "main" {{ passphrase = "{P512}" }}
+    method "aes_gcm" "main" {{ keys = key_provider.pbkdf2.main }}
+    remote_state_data_sources {{
+      {target}
+    }}
+  }}
+}}
+data "terraform_remote_state" "r" {{
+  backend = "local"
+  config  = {{ path = "remote/s.tfstate" }}
+}}
+output "remote_greeting" {{ value = data.terraform_remote_state.r.outputs.greeting }}
+"#
+        );
+        let p = Project::new(&config, &Vec::new);
+        ok(p.run(&["apply", "--auto-approve"], &[]));
+        let out = p.run(&["output", "-raw", "remote_greeting"], &[]);
+        assert!(out.status.success(), "{target}: {}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello", "{target}");
+    }
+}

@@ -985,9 +985,21 @@ impl ProviderManager {
         type_name: &str,
         config: &serde_json::Value,
     ) -> Result<(serde_json::Value, Vec<String>)> {
+        self.read_data_source_at(source, type_name, config, None)
+            .await
+    }
+
+    /// [`Self::read_data_source`] of the instance at `address`.
+    pub async fn read_data_source_at(
+        &self,
+        source: &str,
+        type_name: &str,
+        config: &serde_json::Value,
+        address: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<String>)> {
         let key = self.instance_key(source)?;
         if crate::executor::builtin_provider::is_builtin(&key) {
-            return crate::executor::builtin_provider::read(type_name, config).await;
+            return crate::executor::builtin_provider::read(type_name, config, address).await;
         }
 
         let conns = self.connections.read().await;
