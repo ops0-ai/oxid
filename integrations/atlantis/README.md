@@ -11,7 +11,7 @@ Run oxid from [Atlantis](https://www.runatlantis.io) pull request workflows.
 ## Set up
 
 ```bash
-docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.10.0 integrations/atlantis
+docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.0 integrations/atlantis
 ```
 
 Run it as you run Atlantis today, and give the server `OXID_DATABASE_URL` (and
@@ -54,7 +54,13 @@ in different pods.
 
 ## Terragrunt
 
-Terragrunt is not supported yet (planned for 0.11): it reads `oxid -version` as a Terraform
-version and stops, and its `remote_state` block passes `init -backend-config=...`, which oxid
-refuses when the configuration has a backend block. Run the `oxid` workflow on plain
-configurations.
+Terragrunt is not supported yet: it reads `oxid -version` as a Terraform version and stops. Run
+the `oxid` workflow on plain configurations.
+
+## Branches and git history
+
+From 0.11, oxid records the git commit that wrote each resource and refuses a plan that would
+undo a commit this checkout does not contain (`stale_config`). Atlantis's merge checkout is
+recognized on the main line by its tree. A shallow clone can only prove its parent commit: if
+your Atlantis clones are shallow, deepen them in the workflow before `oxid plan`, or deletes of
+older resources are refused. See [safe concurrency](../../docs/concurrency.md#atlantis).

@@ -314,8 +314,8 @@ enum Commands {
         #[arg(long = "plugin-dir", value_name = "PATH")]
         plugin_dir: Vec<std::path::PathBuf>,
 
-        /// Ignored, with a notice: oxid keeps state in its own database (`-w`, or
-        /// `OXID_DATABASE_URL`), not in a Terraform backend
+        /// Backend settings (a file or KEY=VALUE), merged into the backend block to read the
+        /// existing Terraform state; oxid keeps its own state in its database
         #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
         backend_config: Vec<String>,
 
@@ -493,7 +493,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Sync state from Terraform remote backend (S3) or local tfstate
+    /// Sync state from a Terraform backend, a tfstate file or standard input (read-only mirror)
     Sync {
         /// Path to a local .tfstate file, `-` for standard input (overrides the backend)
         #[arg(long)]
@@ -743,7 +743,7 @@ enum StateCommands {
         unencrypted: bool,
     },
 
-    /// Encryption at rest of this workspace's state (see docs/state-and-safety.md)
+    /// Encryption at rest of this workspace's state (see docs/encryption.md)
     Encryption {
         #[command(subcommand)]
         command: EncryptionCommands,

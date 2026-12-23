@@ -1,0 +1,263 @@
+# Safe concurrency: branches, CI and agents
+
+New in 0.11. How several people, pipelines and agents apply to one state at the same time, what
+oxid refuses, and how to move forward when it does.
+
+## Two kinds of protection
+
+**Locks protect rows.** An apply locks only the resources it changes. Two applies that change
+different resources run at the same time. An apply that wants a resource another run holds is
+refused (`lock_held`) and told who holds it. A saved plan that state has moved past is refused
+(`plan_stale`). See [state and safety](state-and-safety.md).
+
+**The stale-config guard protects other people's commits.** Locks cannot stop this one: A adds a
+resource from branch `a` and applies. Later B applies from branch `b`, which never had A's
+commit. B's configuration has no block for A's resource, so B's plan deletes it. No lock is
+held at that point, so nothing stops B. From 0.11, oxid does: it records on each resource the git
+commit that last wrote it, and refuses a plan that would undo a commit the current configuration
+does not contain.
+
+## What oxid records
+
+Every resource row, and every run, records the configuration revision that wrote it:
+
+| Column | What it is |
+|---|---|
+| `config_commit` | the git commit of the configuration directory (`HEAD`) |
+| `config_tree` | that commit's tree, so squash merges and rebases can be recognized |
+| `config_dirty` | whether the checkout had uncommitted changes in the configuration |
+| `config_worktree` | which checkout it was |
+| `config_hash` | a hash of the configuration files |
+| `config_run_id` | the run that wrote it (on `resources` only) |
+
+Read them with `oxid query`, on SQLite and PostgreSQL:
+
+```bash
+oxid query "SELECT address, config_commit, config_dirty, config_run_id FROM resources"
+```
+
+Rows written before 0.11, imported from Terraform state, or written from outside a git
+repository have no commit.
+
+## What is refused
+
+At plan, and again at apply under the resource locks, oxid refuses (`stale_config`) to:
+
+- **update** a resource whose last writer's commit this configuration does not contain;
+- **replace or delete** such a resource;
+- **re-create** a resource that a newer configuration deleted;
+- forget a resource with `lifecycle { destroy = false }` whose block is gone (it counts as a
+  delete), or move one with a `moved` block (it counts as an update).
+
+"Contains" means the writer's commit is this commit, its parent, or an ancestor of it. A commit
+in this history with exactly the writer's tree counts too, so a squash merge, a rebase or an
+Atlantis merge checkout of the writer's branch is recognized (when the main line had not moved in
+between).
+
+**Creating a new resource is never refused.** Two branches that each add a resource can both
+apply.
+
+Not checked: `destroy`, `plan -refresh-only` and `apply -refresh-only`, `state rm` and
+`state mv`.
+
+## The refusal
+
+The refusal names each resource, who last wrote it and when, the commit and run, why this
+configuration does not contain it, and the narrowest way forward:
+
+```console
+$ oxid apply
+Error: Refusing to change resources last written from a configuration this one does not contain:
+  - terraform_data.from_a (delete): last written by alice, 3 minutes ago from commit 1a2b3c4d5e6f (run 0b9e5c2e-...); this configuration is at 9a8b7c6d5e4f: it is not in this configuration's history
+Merge or rebase onto those commits and plan again (or fetch the full history). To create only your new resources now: `oxid apply -target=terraform_data.from_b`. To apply this configuration over them anyway (taking them over, e.g. after a squash merge of the branch that wrote them), a human passes -allow-stale-for=terraform_data.from_a (or -allow-stale for every one); recorded in the run.
+```
+
+"Who" is the run's agent (`OXID_AGENT_ID`, `AI_AGENT` or a detected agent runtime) or actor (`OXID_ACTOR`, the CI actor, `SUDO_USER` or the OS user). When the run came from CI, the CI run URL is named too. These names are attribution, not
+authentication: whoever starts oxid can set them.
+
+In the streaming `-json` output of plan, apply and destroy, and in `apply --json`, the error's `details.stale` lists each resource as
+`{address, action, last_commit, last_run_id, last_writer, last_written_at, last_ci_run_url,
+current_commit, reason}`, and `next` is `ask_human`. `reason` is one of `not_contained`,
+`dirty_writer`, `shallow`, `partial_clone`, `history_too_long`, `newer_writer`, `git_failed`
+or `unknown_commit`.
+
+A refused plan or apply is recorded as a `refused` run with `error_code` `stale_config`:
+
+```bash
+oxid query "SELECT started_at, operation, actor, error_message FROM runs WHERE error_code = 'stale_config'"
+```
+
+## How to move forward
+
+Pick the first one that fits:
+
+1. **Merge or rebase.** Bring the other branch's commit into yours (`git merge main`,
+   `git rebase main`), then plan again. This is almost always the answer.
+2. **Create only your new resources.** When the refusal is only about deletes and your branch adds
+   resources, the message names the command: `oxid apply -target=<your new address>`.
+3. **Fetch the full history.** A shallow clone cannot prove what it contains. Fetch it
+   (`git fetch --unshallow`, or `fetch-depth: 0` in GitHub Actions) and plan again.
+4. **Override, as a human.** When you mean to undo or take over the other change (the branch that
+   wrote it was abandoned, or its resource now belongs to you), pass
+   `-allow-stale-for=ADDRESS` (repeatable) for exactly those resources. `-allow-stale` lets
+   every refused change through. If any refused resource is not named by `-allow-stale-for`, the
+   run is still refused and nothing is applied. The run records `allow_stale` and
+   `provenance_json.stale_overridden` (the addresses):
+
+   ```bash
+   oxid apply -allow-stale-for=terraform_data.from_a
+   oxid query "SELECT started_at, actor, allow_stale, provenance_json FROM runs WHERE allow_stale"
+   ```
+
+In agent mode (`OXID_AGENT_ID` set, or an agent runtime detected), `-allow-stale` and
+`-allow-stale-for` are refused with `approval_required`: a person must run the command.
+
+## Walk through it
+
+This runs on one machine with no cloud account: `terraform_data` is built in. Two git worktrees
+stand in for two people, and `-w ../state` makes them share one SQLite state (a team shares
+PostgreSQL instead, through `OXID_DATABASE_URL`).
+
+```bash
+mkdir demo && cd demo
+git init -q main && cd main
+echo 'resource "terraform_data" "base" { input = "0" }' > main.tf
+git add main.tf && git commit -qm base
+oxid -w ../state init
+oxid -w ../state apply -auto-approve
+
+git worktree add -q ../a -b a
+git worktree add -q ../b -b b
+```
+
+A adds a resource and applies:
+
+```bash
+cd ../a
+echo 'resource "terraform_data" "from_a" { input = "a" }' > a.tf
+git add a.tf && git commit -qm "add from_a"
+oxid -w ../state apply -auto-approve
+```
+
+B adds another one. B's branch does not have `from_a`, so B's plan would delete it:
+
+```bash
+cd ../b
+echo 'resource "terraform_data" "from_b" { input = "b" }' > b.tf
+git add b.tf && git commit -qm "add from_b"
+oxid -w ../state apply -auto-approve      # refused: stale_config, names from_a and its writer
+```
+
+B can create only its own resource now, or merge A first:
+
+```bash
+oxid -w ../state apply -auto-approve -target=terraform_data.from_b   # creates from_b only
+git merge -q --no-edit a
+oxid -w ../state apply -auto-approve      # nothing to delete, nothing refused
+```
+
+When both applies plan at the same moment (neither resource exists yet), both succeed: creating
+is never refused. The next plan from either branch, before it merges the other, is refused as
+above.
+
+## When oxid cannot tell
+
+| Case | Update | Replace, delete, re-create |
+|---|---|---|
+| The resource has no recorded commit (written before 0.11, imported from Terraform state, or from outside a git repository) | allowed, with a warning | allowed, with a warning |
+| The writer's commit is missing here (a shallow or partial clone, or more than 2000 commits back) | allowed with a warning, and the row keeps its writer; refused if the writer ran after this commit was made | **refused**: fetch the full history |
+| This configuration is not in a git repository (a tarball in CI), or git fails | **refused** | **refused** |
+| The writer applied uncommitted changes from another checkout | **refused** | **refused** |
+
+A writer with uncommitted changes is trusted only by its own checkout. Once that work is committed and the resource is written again by a clean apply, the mark clears and other checkouts can change it.
+
+Outside a git repository, oxid records no commit and refuses nothing, unless a resource was last
+written from a git checkout: then a copy without `.git` cannot change it (it can still create new
+resources).
+
+## Pinned workspaces
+
+A pin says which commit a workspace must be at least as new as. It is for workspaces where only
+the main line may apply (production, say).
+
+```bash
+oxid workspace pin origin/main            # a commit or ref of the configuration's repository
+oxid workspace pin HEAD -advance          # the pin follows each whole apply
+oxid workspace show -json                 # "pin": {"commit": "...", "advance": true}
+oxid workspace unpin
+```
+
+- Plans and applies are refused (`pin_not_satisfied`) when the configuration's commit does not
+  contain the pinned commit. An apply is also refused from a checkout with uncommitted changes.
+- With `-advance`, each apply that applies a whole commit moves the pin to that commit. A
+  `-target` or `-exclude` apply applies only part of a commit, so the pin stays (with a warning).
+  Applies to an advancing workspace take the workspace lock, so they run one at a time, and after each whole apply the infrastructure matches the pinned commit.
+- Destroy and refresh-only plans are not checked against the pin.
+- A CI checkout is often detached with no local branches: pin `HEAD`, a full commit id, or a
+  remote branch such as `origin/main`.
+- `workspace pin` and `workspace unpin` are refused in agent mode (`approval_required`).
+
+Every `workspace pin` and `unpin` is a run, and an apply that advances the pin records it on its own run, so the pin's history is in `runs`: the commit pinned, the pin removed, and each advance's `from` and `to`, all in `provenance_json.pin`:
+
+```bash
+oxid query "SELECT started_at, operation, actor, provenance_json FROM runs WHERE operation IN ('workspace pin', 'workspace unpin', 'apply') AND CAST(provenance_json AS TEXT) LIKE '%\"pin\"%' ORDER BY started_at"
+oxid query "SELECT name, pin_commit, pin_advance FROM workspaces"
+```
+
+## CI setup
+
+**Give CI the full git history.** A depth-1 clone can prove that it contains its parent commit,
+nothing older. In a shallow clone, in-place updates of older resources still apply (with a
+warning), but deletes and replaces of resources written before the previous commit are refused
+until the history is there.
+
+### GitHub Actions
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0              # the full history: oxid checks that it contains each writer's commit
+    persist-credentials: false
+- run: oxid init -input=false
+- run: oxid plan -input=false -out=tfplan
+```
+
+State must be shared, so set `OXID_DATABASE_URL` (PostgreSQL) from a secret. Applies from
+different branches no longer need a `concurrency` group to keep one from undoing the other (see
+the known gaps below). Keep one if you want applies in a fixed order; with a pin in advance mode,
+oxid runs them one at a time itself.
+
+### Atlantis
+
+Use the `oxid` workflow in [integrations/atlantis](../integrations/atlantis) with PostgreSQL.
+Atlantis's merge checkout (`--checkout-strategy=merge`) makes a local merge commit; oxid
+recognizes it later on the main line by its tree, as long as the main line had not moved in
+between. If your Atlantis clones are shallow, oxid warns or refuses as in any shallow clone:
+deepen the clone in a workflow step before `oxid plan`:
+
+```yaml
+- run: if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch -q --unshallow; fi
+```
+
+### Agents
+
+Agents follow the same rules. A refused agent gets `stale_config` with `next: "ask_human"`. It
+should rebase its branch, or stop and ask. It cannot pass `-allow-stale` or change a pin.
+
+## Known gaps
+
+- Variable values given outside the repository (`-var`, `TF_VAR_*`, a `-var-file` elsewhere):
+  two runs of one commit with different values can still undo each other.
+- Files read by `file()` or `templatefile()`, and local modules outside the configuration and
+  module directories: their uncommitted changes do not mark a run dirty.
+- Root outputs: every apply writes them from its own configuration, as before.
+- Reused CI runners that check out different branches into the same path on the same host: oxid
+  takes them for one checkout when it trusts a writer's own uncommitted work.
+- Committer times come from the committers' clocks.
+
+## Upgrading
+
+The columns above come with schema version 11, which 0.11 applies the first time it opens a
+database. From then on oxid 0.10 refuses that database ("newer schema"): upgrade every runner that
+shares it at once. Existing rows have no recorded commit until they are next written. See
+[upgrading to 0.11](migrating.md#upgrading-from-oxid-010).

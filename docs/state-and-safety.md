@@ -32,63 +32,17 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 
 ### Branches and stale configurations
 
-New in 0.11. Per-resource locks let two applies run at once, but locks alone cannot stop this:
-A applies from one branch and adds a resource; B applies later from a branch that never had A's
-change, so B's plan deletes A's resource (a workspace lock would not stop it either). Oxid now
-records, on every resource it writes, the configuration revision that wrote it: the git commit
-and tree of the configuration directory, whether it had uncommitted changes, which checkout it
-was, a hash of the configuration files and the run (`resources.config_commit`, `config_dirty`,
-`config_tree`, `config_worktree`, `config_hash`, `config_run_id`; the same on `runs`).
+New in 0.11. Locks protect rows; they cannot stop a branch that never had a coworker's commit from
+deleting or reverting that coworker's resource. Oxid records, on every resource it writes, the
+git commit that wrote it, and refuses (`stale_config`) to update, replace or delete a resource
+whose last writer's commit this configuration does not contain, or to re-create one a newer
+configuration deleted. Creating new resources is never refused. The refusal names the writer,
+when, the commit and run, and the narrowest fix (merge or rebase, `-target` your new resources,
+fetch the full history, or, for a human, `-allow-stale-for=ADDRESS`). `oxid workspace pin`
+makes a workspace accept only configurations that contain a given commit.
 
-At plan, and again at apply under the resource locks, oxid refuses to update, replace or delete
-a resource whose last writer's configuration this one does not contain, and to re-create one a
-newer configuration deleted, with code `stale_config`:
-
-```console
-$ oxid apply      # on branch B, which does not have A's commit
-Error: Refusing to change resources last written from a configuration this one does not contain:
-  - terraform_data.from_a (delete): last written by commit 1a2b3c4d5e6f (run 0f3e8a…); this configuration is at 9a8b7c6d5e4f: it is not in this configuration's history
-Merge or rebase onto those commits and plan again (or fetch the full history). To apply this configuration over them anyway, pass -allow-stale (recorded in the run).
-```
-
-"Contains" means the writer's commit is this commit, its parent, or an ancestor, or a commit of
-this history has exactly the writer's tree (so squash merges, rebases and Atlantis-style merge
-checkouts are recognized when the main line had not moved in between). Creating new resources is
-never refused, so two branches that each add a resource apply concurrently. When oxid cannot
-tell:
-
-| Case | Update | Replace, delete, re-create |
-|---|---|---|
-| The resource has no recorded commit (written before 0.11, imported from Terraform state, or from outside a git repository) | allowed | allowed |
-| The writer's history is missing here (shallow or partial clone; more than 2000 commits) | warned (so an older depth-1 clone can still revert an attribute: use `fetch-depth: 0`); the row keeps its writer | **refused**: fetch the full history |
-| This configuration is not in a git repository (a tarball in CI), or git fails | **refused** | **refused** |
-| The writer applied uncommitted changes from another checkout | **refused** | **refused** |
-
-Outside a git repository no commit is recorded (only `config_hash` and the run), and nothing is
-refused unless a resource was last written from a git checkout. `-allow-stale` applies anyway;
-the run records `allow_stale` and `provenance_json.stale_overridden` (the addresses). Not checked:
-`destroy`, `-refresh-only`, `state rm` and `state mv` (a `moved` block is checked as an update
-of the row it moves, and a resource with `lifecycle { destroy = false }` that would be forgotten
-because its block is gone, as a delete).
-
-Not covered (yet): variable values given outside the repository (`-var`, `TF_VAR_*`, a
-`-var-file` elsewhere), so two runs of one commit with different values can still undo each
-other; files read by `file()` or `templatefile()` and local modules outside the configuration
-and module directories, whose uncommitted changes do not mark a run dirty; root outputs, which
-every apply rewrites from its own configuration, as before; and reused CI runners that check out
-different branches into the same path on the same host, which oxid takes for one checkout when
-it trusts a writer's own uncommitted work.
-
-**Pinned workspaces.** `oxid workspace pin <commit-or-ref>` makes plans and applies refuse
-(`pin_not_satisfied`) a configuration whose commit does not contain the pin, and applies from
-uncommitted changes. With `-advance`, each apply that wholly applies a commit (not `-target` or
-`-exclude`) moves the pin to it, and applies to that workspace run one at a time, so the
-infrastructure always corresponds to a known commit and applies form a linear history. `oxid
-workspace unpin` removes it; `workspace show` prints it on stderr, `workspace show -json` and
-`oxid query "SELECT name, pin_commit, pin_advance FROM workspaces"` show it.
-
-The schema change (migration 11) is applied when 0.11 first opens a database: from then on oxid
-0.10 refuses that database ("newer schema"), so upgrade every runner that shares it together.
+How it works, what it refuses, how to move forward and how to set up CI and Atlantis:
+[safe concurrency](concurrency.md).
 
 ### Guardrails
 
@@ -111,11 +65,10 @@ provisioners name, as the user running oxid, as `external` data sources and the 
 binaries a configuration names already do. **Only apply configurations you trust.** Review a
 configuration from an untrusted source, or one an agent wrote, before it is applied.
 
-- **Agents run them too.** In 0.10, `local-exec` runs whoever starts oxid, an AI agent included:
+- **Agents run them too.** `local-exec` runs whoever starts oxid, an AI agent included:
   an agent that can write a configuration and apply it can run any program through it. Give
   agent setups their own review step (plan to a file, a human reads `oxid show`, then `oxid apply`
-  of that file). Guardrails that refuse provisioners and deletes without a human are planned for
-  0.11.
+  of that file).
 - **The environment is oxid's, without oxid's secrets.** A provisioner inherits oxid's
   environment, with the changes providers get (no OpenTelemetry collector headers;
   `TF_APPEND_USER_AGENT` tagged), plus its own `environment`. From 0.11, neither providers nor
@@ -209,126 +162,18 @@ terraform {
   for it yet.
 
 The same `encryption` block (its `state` target's `pbkdf2`, `aws_kms` or `gcp_kms` key) also
-encrypts oxid's own state: see [Encryption at rest](#encryption-at-rest). `oxid state export`
+encrypts oxid's own state: see [encryption at rest](encryption.md). `oxid state export`
 writes the state back encrypted as the block's `state` target says (pbkdf2 with aes_gcm, which
 `tofu` reads with the same configuration); `-unencrypted` writes plain text. A KMS-encrypted
 export is refused, naming `-unencrypted`.
 
 ### Encryption at rest
 
-From 0.11, oxid encrypts the secrets in its state, client side, on SQLite and PostgreSQL, as
-soon as a key is configured. A copy of `.oxid/oxid.db`, a `pg_dump`, a replica or a backup made
-after that holds ciphertext for them; the key never reaches the database server.
-
-**Configure a key** (every runner names the same key and mode itself; the database's key table
-is never trusted for them):
-
-```bash
-# One variable: a passphrase of 16 characters or more (keep it in your secret manager)
-export OXID_STATE_PASSPHRASE="$(openssl rand -base64 32)"
-oxid init && oxid apply
-```
-
-or, for AWS KMS or Cloud KMS, OpenTofu's own `encryption` block in the configuration (or in
-`TF_ENCRYPTION`, or in `OXID_STATE_ENCRYPTION`, which wins over both):
-
-```hcl
-terraform {
-  encryption {
-    key_provider "aws_kms" "main" {
-      kms_key_id = "arn:aws:kms:eu-central-1:111122223333:key/..."
-      region     = "eu-central-1"
-      key_spec   = "AES_256"
-    }
-    method "aes_gcm" "main" { keys = key_provider.aws_kms.main }
-    state { method = method.aes_gcm.main }
-  }
-}
-```
-
-`gcp_kms` takes `kms_encryption_key` (`projects/../cryptoKeys/..`) and Google credentials:
-`access_token` (or `GOOGLE_OAUTH_ACCESS_TOKEN`), `credentials` (a service-account key or a
-gcloud user file), `impersonate_service_account`, or else Application Default Credentials.
-`pbkdf2` takes `passphrase` (a literal or `var.NAME`).
-
-- **What is encrypted.** Mode `sensitive` (the default): each attribute the provider schema or
-  the configuration marks sensitive, and **any other attribute, history value or output that
-  contains one of the run's secrets** (8 bytes or longer: a sensitive variable copied into
-  `terraform_data.output`, a connection string built from a password), provider private data,
-  the crash journal's planned objects, sensitive outputs, saved plan files and errored-objects
-  files. Addresses, types, ids and the other attributes stay plain JSON, so `oxid query` keeps
-  working. Mode `full` (`OXID_STATE_ENCRYPTION_MODE=full` on every runner) encrypts every
-  attribute and output value, ids included. What `plan`, `state show`, `output -json`, `show
-  -json` and `state export` display does not change.
-- **How.** A random 256-bit data key per workspace, wrapped by the key provider (PBKDF2-HMAC-SHA512,
-  600,000 rounds, for a passphrase; `Encrypt`/`Decrypt` with the encryption context
-  `{"oxid_workspace": "<workspace id>", "oxid_kid": "<key id>"}` on AWS; `<workspace id>\n<key
-  id>` as additional authenticated data on Cloud KMS). Values are sealed with AES-256-GCM, each bound to its workspace, row address,
-  column and attribute, so a value copied to another row does not open. The workspace id is
-  `oxid query "SELECT id, name FROM workspaces"`: an AWS key policy can limit which role
-  unwraps which workspace (`kms:EncryptionContext:oxid_workspace`), and every unwrap is in
-  CloudTrail.
-- **When.** A new workspace (a new database, `workspace new`, or `init` importing into an empty
-  one) is encrypted on first use once a key is configured, including a Terraform state imported
-  from an OpenTofu-encrypted file: its values are never written in plain text. A workspace that
-  already has state is never rewritten implicitly: every command warns once ("encryption is
-  configured but not enabled"), and `oxid state encryption enable` encrypts it. With the block's
-  `state { enforced = true }`, writing to a workspace that is not encrypted is refused
-  (`encryption_enforced`); an encrypted one is written normally (`TF_ENCRYPTION`'s `enforced`
-  counts the same).
-- **Fail closed.** An encrypted workspace without its key fails every command that reads it
-  with `encryption_key_missing`, also when its key row was deleted while encrypted values remain;
-  a wrong passphrase is `encryption_key_invalid`; a key row that names another KMS key or mode
-  than this runner's, or a second current key, is `encryption_key_mismatch`; a value changed or
-  copied to another row by hand, plain provider private data, a plain errored file (a plain plan file is `plan_file_invalid`), or
-  (mode `full`) a plain attribute or output value written over a ciphertext, is
-  `encryption_value_invalid` (in mode `sensitive` a plain value replacing a ciphertext is not
-  detected). Nothing falls back to plain text, and nothing is written. Known
-  gap: deleting the key row of a workspace that holds no encrypted value yet makes it a plain
-  workspace (warned about); `enforced = true` refuses its writes.
-- **The same key on every command.** The key in the `encryption` block (or `TF_ENCRYPTION`)
-  also encrypts oxid's own state, so a key given only for one `import tfstate` is needed by every
-  later command on that workspace. A passphrase from `var.NAME` that a command cannot read is a
-  warning on a workspace that is not encrypted yet, and an error on one that is.
-
-**Commands** (each acts on the selected workspace; `rotate-key`, `rekey` and `disable` are for
-humans only in agent mode):
-
-| Command | Does |
-|---|---|
-| `oxid state encryption status [-json]` | Mode, key provider, key id, when it was created and last re-wrapped, rows not yet encrypted, whether `OXID_STATE_ENCRYPTION_KEY` is still needed |
-| `oxid state encryption enable [-mode sensitive\|full] [-auto-approve]` | Encrypts a workspace that has state, in batches (a killed run resumes), then compacts the database (`VACUUM`; PostgreSQL `VACUUM FULL`, which locks the tables while it runs). Refused while a run holds a lock in the workspace |
-| `oxid state encryption rotate-key` | Re-wraps the data key with a new key (`OXID_STATE_OLD_PASSPHRASE` or `OXID_STATE_OLD_ENCRYPTION` names the current one). No value changes. Scheduled hygiene: whoever could unwrap the data key before may have kept it |
-| `oxid state encryption rekey [-auto-approve]` | A new data key under a new key (it refuses the current one), every value encrypted again, the old data key deleted after the last row. For "someone with the key left" or a suspected leak. Resumes after a kill |
-| `oxid state encryption disable [-auto-approve]` | Decrypts everything and deletes the key. Refused under `enforced = true` |
-| `oxid state encryption disable -lost-key` | The key is gone for good: drops every value no key opens (null; sensitive outputs are removed), lists each address, and deletes the key row, or, with a new key configured, keeps the workspace encrypted under it (resumes after a kill). Refused while the configured key still opens the workspace (use `disable` or `rekey`), and in `full` mode, where every id is encrypted. Asks for the workspace name typed back. A later `apply` re-creates what providers cannot read back |
-
-**Without `-lost-key` there is no recovery from a lost passphrase.** Prefer KMS (deleting a KMS
-key has a 7 to 30 day waiting period, undone with `aws kms cancel-key-deletion`), or keep the
-passphrase in your team's secret manager.
-
-**Upgrading a 0.10 database:** upgrade every runner first (0.11 migrates the schema on first
-open, and 0.10 then refuses it; SQLite keeps a copy of the old file at
-`.oxid/oxid.db.pre-0.11`). Then, per workspace, `OXID_STATE_PASSPHRASE=... oxid state
-encryption enable`, with `OXID_STATE_ENCRYPTION_KEY` still set on PostgreSQL so the outputs
-0.10 encrypted with pgcrypto move to the new key; `status` then says the old key can be removed
-from CI. Backups, snapshots, replicas and WAL archives taken before `enable` keep their plain
-text: rotate the secrets themselves if those may leak.
-
-**Limits.** Secrets shorter than 8 bytes, and secrets a provider transforms itself (hashes,
-encodes, re-cases) before returning them, are not found in unmarked values; transforms in the
-configuration (`upper(var.x)`) are, since their result is marked; `full` mode covers the rest.
-Anyone holding the key (or the KMS permission) reads every secret of the workspaces it opens:
-separate workspaces for teams that must not read each other's secrets. Code running as the same
-user during a run (a provider, a provisioner) sees the plain values it is sent. Rolling back or
-deleting rows is not detected. History values are bound to their resource's address, not to the
-history row: one can be swapped with another of the same resource. Saved plan and errored files
-carry the workspace's wrapped data key, so they open with the key provider alone; they are bound
-to their workspace and kind (a plan, an errored file), not to the run, and the ones made before a
-`rotate-key` or `rekey` open only with the old key. A plain plan file is refused for an encrypted
-workspace. A plain-text attribute that happens to start with `oxenc:1:` makes a workspace that is
-not encrypted refuse to open (`encryption_key_missing`). oxid's AES-GCM and PBKDF2 come from the
-RustCrypto crates, which are not FIPS 140 validated; nonces are random (96 bits) per value.
+New in 0.11. With `OXID_STATE_PASSPHRASE`, or OpenTofu's `encryption` block with a `pbkdf2`,
+`aws_kms` or `gcp_kms` key provider, oxid encrypts the secrets in its state on the client, on
+SQLite and PostgreSQL, and fails closed when the key is missing or wrong. What it protects, the
+commands (`oxid state encryption status|enable|rotate-key|rekey|disable`) and the limits:
+[encryption at rest](encryption.md).
 
 ### The state schema
 
@@ -338,10 +183,10 @@ is answered with the real ones. On SQLite, `SELECT name FROM sqlite_master` list
 
 | Table | One row per | Columns worth knowing |
 |---|---|---|
-| `workspaces` | workspace | `name`; `serial` goes up with every state change; `lineage`; from 0.11 `pin_commit`, `pin_tree`, `pin_advance` ([pinned workspaces](#branches-and-stale-configurations)) |
-| `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below); `skip_destroy` (`lifecycle { destroy = false }` when last applied); from 0.11 the revision that last wrote it, `config_commit`, `config_dirty`, `config_tree`, `config_worktree`, `config_hash`, `config_run_id` ([branches](#branches-and-stale-configurations); NULL before) |
+| `workspaces` | workspace | `name`; `serial` goes up with every state change; `lineage`; from 0.11 `pin_commit`, `pin_tree`, `pin_advance` ([pinned workspaces](concurrency.md#pinned-workspaces)) |
+| `resources` | resource instance in state | `address`, `resource_type`, `module_path`, `status` (`created`, `tainted`); `attributes_json` (sensitive attributes read `(sensitive value)`); `version` (below); `skip_destroy` (`lifecycle { destroy = false }` when last applied); from 0.11 the revision that last wrote it, `config_commit`, `config_dirty`, `config_tree`, `config_worktree`, `config_hash`, `config_run_id` ([safe concurrency](concurrency.md#what-oxid-records); NULL before) |
 | `resource_history` | change to a resource | `address`, `action` (`create`, `update`, `delete`, `replace`, `move`, `import`; from 0.10.0 `taint`, `untaint`, `refresh` and `replace-provider`, whose `attributes_json` is `{"from", "to"}`; a create with create-time provisioners also writes an `untaint` row when they succeed, as the object was saved tainted first), `attributes_json` after the change (stored masked), `captured_at`, `run_id`; `stored_masked` is 1 for rows recorded as masked when written (NULL: written by an earlier version, redacted when queried) |
-| `runs` | `apply`, `destroy`, `sync`, `import` (`import tfstate`), `import resource`, `state rm` or `plan` (`plan -out`, or a refused plan), and from 0.10.0 `refresh`, `taint`, `untaint` and `state replace-provider`, including refused runs | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message`; who and what started it: `invocation_id`, `initiator_kind`, `actor`, `actor_source`, `os_user`, `hostname`, `agent`, `agent_session`, `ci_system`, `ci_run_url`, `vcs_commit`, `reason`, `plan_sha256`, `trace_id`, `oxid_version`, `db_user` (PostgreSQL), `provenance_json`, `cloud_identities` ([run provenance](commands.md#run-provenance-who-and-what-ran-it); NULL in rows written before 0.9); from 0.11 the configuration revision it applied (`config_commit`, `config_dirty`, `config_tree`, `config_worktree`, `config_hash`) and `allow_stale` |
+| `runs` | `apply`, `destroy`, `sync`, `import` (`import tfstate`), `import resource`, `state rm` or `plan` (`plan -out`, or a refused plan), from 0.10.0 `refresh`, `taint`, `untaint` and `state replace-provider`, and from 0.11 `state mv`, `state recover`, `state pending clear`, `state export`, `workspace pin` and `workspace unpin`, including refused runs | `operation`, `status` (below), `started_at`, `completed_at`, `holder` (the process), `agent_id` (`OXID_AGENT_ID` when set), `error_code`, `error_message`; who and what started it: `invocation_id`, `initiator_kind`, `actor`, `actor_source`, `os_user`, `hostname`, `agent`, `agent_session`, `ci_system`, `ci_run_url`, `vcs_commit`, `reason`, `plan_sha256`, `trace_id`, `oxid_version`, `db_user` (PostgreSQL), `provenance_json`, `cloud_identities` ([run provenance](commands.md#run-provenance-who-and-what-ran-it); NULL in rows written before 0.9); from 0.11 the configuration revision it applied (`config_commit`, `config_dirty`, `config_tree`, `config_worktree`, `config_hash`) and `allow_stale` |
 | `run_resources` | resource a run changed | `run_id`, `resource_address`, `action`, `status`, `error_message` |
 | `resource_locks` | lock held | `resource_address`, `locked_by`, `locked_at`, `expires_at` |
 | `pending_ops` | operation started but never saved (the crash journal) | `address`, `action`, `run_id`, `created_at` |

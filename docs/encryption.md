@@ -1,0 +1,181 @@
+# Encryption at rest
+
+New in 0.11. Once a key is configured, oxid encrypts the secrets in its state on the client, on
+SQLite and PostgreSQL. A copy of `.oxid/oxid.db`, a `pg_dump`, a replica or a backup made after
+that holds ciphertext for them. The key never reaches the database server.
+
+## Configure a key
+
+Every runner names the same key and mode itself. The key table in the database is never trusted
+to say which key or mode to use.
+
+**A passphrase**, 16 characters or more. Keep it in your secret manager:
+
+```bash
+export OXID_STATE_PASSPHRASE="$(openssl rand -base64 32)"
+oxid init && oxid apply
+```
+
+**AWS KMS or Google Cloud KMS**, with OpenTofu's own `encryption` block in the configuration:
+
+```hcl
+terraform {
+  encryption {
+    key_provider "aws_kms" "main" {
+      kms_key_id = "arn:aws:kms:eu-central-1:111122223333:key/..."
+      region     = "eu-central-1"
+      key_spec   = "AES_256"
+    }
+    method "aes_gcm" "main" { keys = key_provider.aws_kms.main }
+    state { method = method.aes_gcm.main }
+  }
+}
+```
+
+- `gcp_kms` takes `kms_encryption_key` (`projects/../cryptoKeys/..`) and Google credentials:
+  `access_token` (or `GOOGLE_OAUTH_ACCESS_TOKEN`), `credentials` (a service-account key or a
+  gcloud user file), `impersonate_service_account`, or else Application Default Credentials.
+- `pbkdf2` takes `passphrase`: a literal or a root variable (`var.NAME`).
+- The block can also come from `TF_ENCRYPTION` (merged with the configuration's block, as
+  OpenTofu merges them), or from `OXID_STATE_ENCRYPTION`, which wins over both. Without a block, or when its `state` target names no key Oxid uses (`unencrypted`, say), `OXID_STATE_PASSPHRASE` is used.
+- Only the `state` target's key provider is used for oxid's own state.
+
+**The mode**: `OXID_STATE_ENCRYPTION_MODE` is `sensitive` (the default) or `full`. Set the same
+mode on every runner.
+
+## What is protected
+
+| Mode | Encrypted | Stays plain JSON |
+|---|---|---|
+| `sensitive` (default) | each attribute the provider schema or the configuration marks sensitive; **any other attribute, history value or output that contains one of the run's secrets** (8 bytes or longer: a sensitive variable copied into `terraform_data.output`, a connection string built from a password); provider private data; the crash journal's planned objects; sensitive outputs; saved plan files; errored-objects files | addresses, types, ids and every other attribute, so `oxid query` keeps working |
+| `full` | all of the above, and every attribute and output value, ids included | addresses, types, module paths, run records |
+
+What `plan`, `state show`, `output -json`, `show -json` and `state export` display does not
+change: they decrypt with the key.
+
+**Not protected:**
+
+- Secrets shorter than 8 bytes, and secrets a provider transforms itself (hashes, encodes,
+  re-cases) before returning them, are not found in unmarked values in `sensitive` mode.
+  Transforms in the configuration (`upper(var.x)`) are found, since their result is marked.
+  `full` mode covers the rest.
+- Anyone holding the key (or the KMS permission) reads every secret of the workspaces it opens.
+  Use separate workspaces for teams that must not read each other's secrets.
+- Code running as the same user during a run (a provider, a provisioner) sees the plain values
+  it is sent.
+- Rolling back or deleting rows is not detected. History values are bound to their resource's
+  address, not to the history row: one can be swapped with another of the same resource.
+- Backups, snapshots, replicas and WAL archives taken before a workspace was encrypted keep
+  their plain text.
+- Run records (`runs`), lock rows and the attribution columns are not encrypted.
+
+## How it works
+
+- Each workspace has a random 256-bit data key. The key provider wraps it: PBKDF2-HMAC-SHA512
+  with 600,000 rounds for a passphrase; KMS `Encrypt` and `Decrypt` with the encryption context
+  `{"oxid_workspace": "<workspace id>", "oxid_kid": "<key id>"}` on AWS; `<workspace id>\n<key
+  id>` as additional authenticated data on Cloud KMS.
+- Values are sealed with AES-256-GCM, each bound to its workspace, row address, column and
+  attribute, so a value copied to another row does not open. Nonces are random (96 bits) per
+  value.
+- The workspace id is `oxid query "SELECT id, name FROM workspaces"`. An AWS key policy can limit
+  which role unwraps which workspace (`kms:EncryptionContext:oxid_workspace`), and every unwrap
+  is in CloudTrail.
+- oxid's AES-GCM and PBKDF2 come from the RustCrypto crates, which are not FIPS 140 validated.
+
+## When a workspace is encrypted
+
+- **New workspaces** (a new database, `workspace new`, or `init` importing into an empty one) are
+  encrypted on first use once a key is configured. That includes Terraform state imported from
+  an OpenTofu-encrypted file: its values are never written in plain text.
+- **A workspace that already has state** is never rewritten implicitly. Every command warns once
+  ("encryption is configured but not enabled") until you run `oxid state encryption enable`.
+- **`state { enforced = true }`** in the block (or in `TF_ENCRYPTION`) refuses a write to a
+  workspace that is not encrypted (`encryption_enforced`). An encrypted one is written normally.
+- **The same key for every command.** The key in the `encryption` block also encrypts oxid's own
+  state, so a key given for one `import tfstate` is needed by every later command on that
+  workspace. A passphrase from `var.NAME` that a command cannot read is only a warning on a workspace that already has state, is not encrypted and is not `enforced`, when no `OXID_STATE_*` key or mode variable is set; in every other case it is an error.
+
+## Fail closed
+
+Nothing falls back to plain text, and nothing is written, when a key is wrong or missing:
+
+| Code | When |
+|---|---|
+| `encryption_key_missing` | the workspace is encrypted and no configured key opens it (also when its key row was deleted while encrypted values remain) |
+| `encryption_key_invalid` | the configured key is not the one it was encrypted with (a wrong passphrase) |
+| `encryption_key_mismatch` | the database's key table names another KMS key or mode than this runner's, or has a second current key |
+| `encryption_value_invalid` | a stored value was changed or copied to another row by hand; plain provider private data or a plain errored file in an encrypted workspace; in `full` mode, a plain value written over a ciphertext |
+| `encryption_enforced` | `enforced = true` and the workspace is not encrypted |
+
+A plain plan file for an encrypted workspace is refused as `plan_file_invalid`. In `sensitive`
+mode, a plain value written by hand over a ciphertext is not detected.
+
+Known gap: deleting the key row of a workspace that holds no encrypted value yet makes it a plain
+workspace (oxid warns). `enforced = true` refuses its writes.
+
+## Commands
+
+Each acts on the selected workspace. In agent mode, `rotate-key`, `rekey` and `disable` are
+refused (`human_only_command`).
+
+| Command | Does |
+|---|---|
+| `oxid state encryption status [-json]` | Mode, key provider, key id, when it was created and last re-wrapped, rows not yet encrypted, and whether 0.10's `OXID_STATE_ENCRYPTION_KEY` is still needed |
+| `oxid state encryption enable [-mode sensitive\|full] [-auto-approve]` | `-mode` must match `OXID_STATE_ENCRYPTION_MODE`. Encrypts a workspace that has state, in batches (a killed run resumes), then compacts the database (`VACUUM`; PostgreSQL `VACUUM FULL`, which locks the tables while it runs). Refused while a run holds a lock in the workspace |
+| `oxid state encryption rotate-key` | Re-wraps the data key with a new key. `OXID_STATE_OLD_PASSPHRASE` or `OXID_STATE_OLD_ENCRYPTION` names the current one. No value changes. Scheduled hygiene: whoever could unwrap the data key before may have kept it |
+| `oxid state encryption rekey [-auto-approve]` | A new data key under a new key (it refuses the current one), every value encrypted again, the old data key deleted after the last row. For "someone with the key left" or a suspected leak. Resumes after a kill |
+| `oxid state encryption disable [-auto-approve]` | Decrypts everything and deletes the key. Refused under `enforced = true` |
+| `oxid state encryption disable -lost-key [-auto-approve]` | The key is gone for good: drops every value no key opens (null; sensitive outputs are removed), lists each address, and deletes the key row, or, with a new key configured, keeps the workspace encrypted under it. For a lost passphrase only: refused for a KMS key, while the configured key still opens the workspace, and in `full` mode. Asks for the workspace name typed back (unless `-auto-approve`). A later `apply` re-creates what providers cannot read back |
+
+Rotate a passphrase:
+
+```bash
+OXID_STATE_OLD_PASSPHRASE="$OLD" OXID_STATE_PASSPHRASE="$NEW" oxid state encryption rotate-key
+```
+
+**Without `-lost-key` there is no recovery from a lost passphrase.** Prefer KMS (deleting a KMS key
+has a 7 to 30 day waiting period, undone with `aws kms cancel-key-deletion`), or keep the
+passphrase in your team's secret manager.
+
+## On PostgreSQL
+
+- An encrypted workspace's sensitive outputs are sealed on the client like everything else: no
+  pgcrypto, and no key sent to the server.
+- A workspace that is not encrypted keeps 0.10's behaviour: sensitive outputs are encrypted with
+  pgcrypto under `OXID_STATE_ENCRYPTION_KEY` (see [PostgreSQL](postgresql.md)).
+- With [enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins), the
+  encryption commands, and making a new workspace's key, are for administrators. A scoped writer
+  reads and writes an encrypted workspace with the key.
+
+## Saved plans and errored files
+
+They carry the workspace's wrapped data key, so they open with the key provider alone. They are
+bound to their workspace and kind (a plan, an errored file), not to the run. Ones made before a
+`rotate-key` or `rekey` open only with the old key.
+
+## Exporting
+
+`oxid state export` writes the state back for Terraform or OpenTofu. When the configuration's
+`encryption` block has a `state` target with a pbkdf2 key and aes_gcm, the export is encrypted as
+OpenTofu writes it, and `tofu` reads it with the same configuration. `-unencrypted` writes plain
+text. A KMS key provider there is refused for the export, naming `-unencrypted`.
+
+## Encrypting an existing 0.10 database
+
+1. Upgrade every runner to 0.11 first (0.11 migrates the schema on first open, and 0.10 then
+   refuses the database).
+2. Per workspace: `OXID_STATE_PASSPHRASE=... oxid state encryption enable`. On PostgreSQL keep
+   `OXID_STATE_ENCRYPTION_KEY` set, so the outputs 0.10 encrypted with pgcrypto move to the new
+   key. `status` then says when the old key can be removed from CI.
+3. On SQLite, delete `.oxid/oxid.db.pre-0.11` once you no longer need to go back to 0.10: it is
+   the copy from before the upgrade, in plain text.
+4. Rotate the secrets themselves if backups taken before `enable` may leak.
+
+## Reading OpenTofu-encrypted state
+
+Importing state that OpenTofu encrypted is separate: `init`, `sync`, `import tfstate` and
+`terraform_remote_state` decrypt `pbkdf2` with `aes_gcm` (see
+[state and safety](state-and-safety.md#reading-opentofu-encrypted-state)). Importing state that
+OpenTofu encrypted with `aws_kms`, `gcp_kms` or another key provider is not supported yet: export
+it decrypted with tofu (`tofu state pull > plain.tfstate`) and import that.

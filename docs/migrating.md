@@ -1,0 +1,178 @@
+# Migrating to oxid, and upgrading
+
+How to bring an existing Terraform or OpenTofu project to oxid, run both side by side for a
+while, hand the state back, and upgrade oxid itself from 0.10 to 0.11.
+
+## 1. Check the configuration
+
+Run `oxid plan` on a copy of the project first: oxid stops with an error naming anything it does
+not run yet, before it changes anything. See [compatibility](compatibility.md#not-supported-yet).
+`oxid plan` never writes resource state.
+
+## 2. Import the state with `oxid init`
+
+`oxid init` installs providers and modules and imports the configuration's Terraform state into
+oxid's state database. It reads the state; it never writes or locks the Terraform backend.
+
+| Where the state is | What oxid reads |
+|---|---|
+| no backend, or `backend "local"` | `terraform.tfstate` (or `path`) for `default`, and `terraform.tfstate.d/<workspace>/terraform.tfstate` (or `workspace_dir`) for the others |
+| `backend "s3"` | `bucket`, `key`, `region`, `profile`, `endpoint`, `workspace_key_prefix`, with the AWS credential chain; `role_arn` or `assume_role { role_arn, external_id, session_name, duration, policy, tags }` through STS; `assume_role_with_web_identity` with `web_identity_token_file` |
+| `backend "gcs"` | `bucket` and `prefix`, with `credentials`, `access_token`, `impersonate_service_account` or Application Default Credentials (and their environment variables) |
+| `backend "http"` | `address`, with `username` and `password` (or `TF_HTTP_ADDRESS`, `TF_HTTP_USERNAME`, `TF_HTTP_PASSWORD`) |
+| `backend "pg"` | `conn_str` and `schema_name` (or `PG_CONN_STR`, `PG_SCHEMA_NAME`) |
+| `cloud` block, or `backend "remote"` (HCP Terraform, Terraform Enterprise) | the workspace's current state version, read only (below) |
+
+```bash
+oxid init
+oxid plan          # expect: No changes.
+```
+
+- `-backend-config=FILE` and `-backend-config=key=value` work as in `tofu init`: they are merged into the backend's settings, and used only to read the Terraform state. Only `init` takes them: a later `oxid sync`, or `oxid import tfstate` without a path, reads the block alone.
+- Backend settings in the block must be literals. An expression (`bucket = var.bucket`) is refused: in a setting oxid reads for `s3`, in any setting for the other backends. Leave it out of the block and pass it with `-backend-config` (a partial configuration), or pipe the state in. A `backend "local"` whose `path` is an expression is a warning: nothing is imported.
+- Settings that change what is read or how oxid authenticates, and that oxid does not implement
+  (`sse_customer_key`, static `access_key`, `source_identity`, ...), are refused by name, never
+  ignored.
+- Not read yet: `azurerm` and other backends. Pipe the state in instead:
+  `tofu state pull | oxid import tfstate -`.
+- State that OpenTofu encrypted with `pbkdf2` and `aes_gcm` is decrypted with the configuration's
+  `encryption` block (or `TF_ENCRYPTION`) and stored encrypted with the same key
+  ([encryption at rest](encryption.md)).
+- If the state cannot be read, `init` fails and creates nothing. If the backend holds no state yet,
+  nothing is imported and planning starts empty.
+- `oxid import tfstate [path|-]` imports into the selected workspace by hand: a file, standard
+  input, or with no path, the configured backend.
+
+The import keeps the state's lineage and serial, and records where it came from.
+
+### HCP Terraform and Terraform Enterprise
+
+With a `cloud` block (or `backend "remote"`), `oxid init` reads the workspace's current state
+version with GET requests only. It never locks or writes HCP.
+
+```bash
+export TF_TOKEN_app_terraform_io="..."     # or `tofu login`: oxid reads credentials.tfrc.json
+oxid init
+```
+
+- The workspace is `workspaces { name }` (a different `TF_WORKSPACE` is refused), `prefix` plus the workspace name, or with `workspaces { tags }` or `project`, the one `TF_WORKSPACE` names (without it, the one named like the oxid workspace).
+- `organization` and `hostname` may come from `TF_CLOUD_ORGANIZATION` and `TF_CLOUD_HOSTNAME`.
+  The token goes only to the configured host: API requests follow no redirects, and the state download, which may be redirected once over https, is sent without it.
+- When the HCP workspace runs plans and applies in HCP (execution mode `remote` or `agent`),
+  `init` says so: runs started there afterwards will not see oxid's changes. Lock the workspace
+  in HCP once oxid manages it.
+- Variables and credentials that HCP held for the workspace are not in the state: set them where
+  oxid runs (`.tfvars`, `TF_VAR_*`, the providers' usual environment variables).
+
+## 3. Workspaces
+
+Each Terraform workspace becomes its own oxid workspace. Two variables decide which state is read
+and where it lands:
+
+- `TF_WORKSPACE` names the **Terraform workspace to read**.
+- `OXID_WORKSPACE` names the **oxid workspace it lands in** (and the workspace every later command uses). Without it, `TF_WORKSPACE` names both, as in OpenTofu. Without `TF_WORKSPACE`, the Terraform workspace read is the one named like the oxid workspace in use (`OXID_WORKSPACE`, or the one selected with `oxid workspace select`, `default` at first).
+
+```bash
+oxid init                                        # Terraform's default into oxid's default
+TF_WORKSPACE=staging oxid init                   # Terraform's staging into oxid's staging
+TF_WORKSPACE=prod OXID_WORKSPACE=prod-eu oxid init   # Terraform's prod into oxid's prod-eu
+```
+
+`init` creates the workspace when it does not exist, and after importing `default` it names the
+other Terraform workspaces a local backend has. When tofu has another workspace selected
+(`.terraform/environment`) and neither variable is set, `init` refuses and asks which one you
+mean.
+
+### One state, one workspace
+
+A workspace holds one Terraform state. oxid refuses, with `state_mismatch`, to import a state into
+a workspace that holds another one (another lineage, or backend settings that name another
+state), and to import the same state into a second workspace. Nothing is imported or changed.
+Import it into a workspace of its own:
+
+```bash
+TF_WORKSPACE=prod OXID_WORKSPACE=<name> oxid init
+```
+
+`tofu init -migrate-state` gives a state a new lineage. If that is why the lineage changed, pass
+`-adopt-lineage` to `oxid sync` or `oxid import tfstate` (recorded in the run).
+
+## 4. Running side by side: `oxid sync`
+
+While Terraform or OpenTofu still applies, keep oxid's copy current with `oxid sync`. It makes
+the workspace match the Terraform state: rows are added, updated or removed, each in history.
+
+```bash
+oxid sync                          # from the configured backend
+oxid sync terraform.tfstate        # from a file
+tofu state pull | oxid sync -      # from standard input
+```
+
+A workspace kept current by `sync` is a mirror: Terraform still owns it. oxid refuses to apply
+to it (`mirror_workspace`), so the two never write over each other. `sync` refuses a state that is another one (`state_mismatch`), or older than the last one it synced (`-adopt-lineage` lets both through).
+
+When you are ready to move, stop Terraform's writers (lock the backend, turn off its apply jobs),
+sync once more, then take the workspace over:
+
+```bash
+oxid sync
+oxid apply -take-over
+```
+
+From then on oxid owns the workspace, and `sync` refuses to overwrite it (`mirror_workspace`), as it does after any oxid write to a workspace (an apply, a `state` edit).
+`-take-over` is recorded in the run, and refused in agent mode (`approval_required`).
+
+## 5. Going back
+
+`oxid state export` writes the selected workspace's state as a Terraform state file. A workspace
+imported from Terraform state keeps that state's lineage, and each export writes a serial above
+every earlier one, so a plain push takes it, also right after the import:
+
+```bash
+oxid state export -out=oxid.tfstate
+tofu init
+tofu state push oxid.tfstate       # no -force needed
+tofu plan                          # No changes.
+```
+
+- An empty workspace that was never imported or applied is not exported (its empty state pushed
+  over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
+- When the configuration's `encryption` block has a `state` target with pbkdf2 and aes_gcm, the
+  export is encrypted as OpenTofu writes it. `-unencrypted` writes plain text.
+- A workspace imported by oxid 0.10 has its own random lineage: its first push needs `-force`.
+- Details and limits: [moving back to Terraform or OpenTofu](commands.md#moving-back-to-terraform-or-opentofu).
+
+## Upgrading from oxid 0.10
+
+1. **Upgrade every runner that shares a database at once.** The first 0.11 command applies the
+   new schema migrations (11, 12 and 13) and says so on stderr. From then on oxid 0.10 refuses that
+   database ("newer schema"). Nothing is rewritten: rows from 0.10 have no recorded commit until
+   they are next written.
+2. **SQLite keeps a copy.** Before migrating, 0.11 saves the file as it was at
+   `.oxid/oxid.db.pre-0.11` (owner-only), which 0.10 still opens. Delete it once you no longer
+   need to go back: it holds the state in plain text.
+3. **CI needs the full git history.** Plans and applies can now be refused with `stale_config`.
+   With a depth-1 clone, in-place updates still apply (with a warning), but deletes and replaces of
+   resources written before the previous commit need the full history (`actions/checkout` with
+   `fetch-depth: 0`). See [safe concurrency](concurrency.md).
+4. **Encrypt existing workspaces** if you configure a key: new workspaces are encrypted on first
+   use, existing ones warn until `oxid state encryption enable`. See
+   [encryption at rest](encryption.md#encrypting-an-existing-010-database).
+5. **Providers and provisioners no longer receive oxid's secrets**: every `OXID_STATE_*`
+   variable, `TF_ENCRYPTION`, `OXID_DATABASE_URL`, `OXID_QUERY_DATABASE_URL`, `OXID_*PASSWORD*`
+   and the `TF_VAR_` of a variable a key provider reads are removed from their environment (`PG*`
+   stays). A `local-exec` that runs a nested `oxid` names what it needs in its own `environment`
+   (`OXID_DATABASE_URL = var.db_url`).
+6. **The `encryption` block's key now also encrypts oxid's own state.** A workspace imported with
+   it is encrypted, and every later command on it needs the same key.
+7. **`oxid state export`** writes a serial above every earlier one, and refuses an empty
+   workspace that was never imported or applied (`--allow-empty-state`).
+8. **PostgreSQL:** every state write now goes through oxid's write functions; nothing is enforced
+   until `oxid state setup-roles` ([enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins)).
+   A login granted `INSERT`, `UPDATE` and `DELETE` on oxid's tables after the first 0.11 open also
+   needs `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA <schema> TO <login>` and
+   `GRANT SELECT ON <schema>.enforcement TO <login>`. 
+9. **No container image.** Releases no longer publish `ghcr.io/ops0-ai/oxid`; use the release
+   binaries or Homebrew.
+
+`oxid state migrate --dry-run` lists the pending migrations without applying them.

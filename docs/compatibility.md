@@ -65,26 +65,27 @@ has them behind `count = 0`, or on an instance that already exists, plans and ap
 stop the run when the configuration is loaded. Either way the error names them, and nothing is
 changed.
 
-| Not supported | When oxid refuses it | Planned |
-|---|---|---|
-| `remote-exec` and `file` provisioners, and `connection` blocks that use them (WinRM included) | when a plan would run one: a create, or with `when = destroy` a delete | 0.11 (over SSH; WinRM stays refused, as OpenTofu 1.13 removed it) |
-| `ephemeral` resources | when a plan expands one to instances, or cannot tell how many | 0.11 |
-| override files (`override.tf`, `*_override.tf`) | load | 0.11 |
-| the `cloud` block | load | 0.11 (state import only) |
-| provider `for_each` | plan, when the provider is configured (not by name) | 0.11 |
-| variables and locals in a module's `source` or `version` (early evaluation) | load | 0.11 |
-| variables and locals in `backend` settings | when oxid reads that backend to import state (`init` warns for a local `path` and imports nothing) | 0.11 |
-| state import from backends other than local and S3 (`remote`, gcs, azurerm, http, ...) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` | 0.11 |
-| an S3 backend with `role_arn` or `assume_role` | `init`, `sync` | 0.11 |
-| key providers other than `pbkdf2` (`aws_kms`, `gcp_kms`, `openbao`, `external`) for encrypted state | import | 0.11 (KMS) |
-| encrypting oxid's own state database and plan files | `enforced = true` refuses writes | 0.11 |
-| Windows (WSL works) | n/a | 0.11 |
-| Terragrunt (it reads `oxid -version` as a Terraform version and stops, and its `remote_state` passes `-backend-config`, which oxid refuses) | n/a | 0.11 |
-| modules in YAML configurations | load | no release planned |
-| module sources other than local, registry, git and https (`s3::`, `gcs::`, `hg::`) | `init` | on demand |
+| Not supported | When oxid refuses it |
+|---|---|
+| `remote-exec` and `file` provisioners, and `connection` blocks that use them (WinRM included) | when a plan would run one: a create, or with `when = destroy` a delete |
+| `ephemeral` resources | when a plan expands one to instances, or cannot tell how many |
+| override files (`override.tf`, `*_override.tf`) | load |
+| provider `for_each` | plan, when the provider is configured (not by name) |
+| variables and locals in a module's `source` or `version` (early evaluation) | load |
+| variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |
+| state import from the `azurerm` backend and other backends not listed in [migrating](migrating.md#2-import-the-state-with-oxid-init) | `init`, `sync`, `import tfstate` without a path; use `tofu state pull \| oxid import tfstate -` |
+| importing state that OpenTofu encrypted with a key provider other than `pbkdf2` (`aws_kms`, `gcp_kms`, `openbao`, `external`) | import; export it decrypted with `tofu state pull` and import that |
+| Windows (WSL works) | n/a |
+| Terragrunt (it reads `oxid -version` as a Terraform version and stops) | n/a |
+| modules in YAML configurations | load |
+| module sources other than local, registry, git and https (`s3::`, `gcs::`, `hg::`) | `init` |
 
-Azure (`azurerm`, `azapi`) has not been tested live. "Planned" means a release that is designed,
-not one with a date.
+From 0.11, these work: the `cloud` block and `backend "remote"` (state import from HCP Terraform,
+read only), state import from `gcs`, `http`, `pg` and an `s3` backend with `role_arn`,
+`assume_role` or `assume_role_with_web_identity`, `-backend-config`, and encrypting oxid's own
+state with a `pbkdf2`, `aws_kms` or `gcp_kms` key ([encryption at rest](encryption.md)).
+
+Azure (`azurerm`, `azapi`) has not been tested live.
 
 ## Module corpus results
 

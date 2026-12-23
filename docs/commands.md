@@ -350,6 +350,7 @@ Apply complete! Resources: 0 added, 1 changed, 0 destroyed. Total time: 0s.
 
 ```bash
 oxid init                              # install modules and providers, create state, import existing state
+oxid init -backend-config=KEY=VALUE    # settings for reading the Terraform backend (or a file of them)
 oxid init -upgrade                     # allow module and provider versions other than the pinned ones
 oxid init -plugin-dir=PATH             # install providers only from this local directory (repeatable)
 oxid init -lockfile=readonly           # install what .terraform.lock.hcl records; fail rather than change it
@@ -370,6 +371,8 @@ oxid apply tfplan                      # apply exactly the saved plan, without a
 oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy takes -json too)
 oxid apply --reason "rotate keys"      # record why with the run (0.9.0; any command; OXID_REASON too)
 oxid apply -allow-stale                # change resources last written from a commit this one lacks (0.11; recorded)
+oxid apply -allow-stale-for=ADDRESS    # the same, for this address only (repeatable)
+oxid apply -take-over                  # take over a workspace that mirrors Terraform state (0.11; recorded)
 oxid workspace pin <commit> [-advance] # plans and applies need a commit containing it (0.11)
 oxid workspace unpin                   # remove the pin
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
@@ -397,6 +400,10 @@ oxid state encryption rekey            # a new data key under a new key, every v
 oxid state encryption disable [-lost-key]  # decrypt everything; -lost-key drops what no key opens
 oxid state replace-provider FROM TO    # use another provider for every resource that uses FROM (-auto-approve; then name TO in required_providers)
 oxid state migrate [--dry-run]         # apply (or list) pending state schema migrations
+oxid state setup-roles                 # PostgreSQL: enforce writes in the database (0.11)
+oxid state grant-writer ROLE -login    # PostgreSQL: a writer login with a scope (-workspace, -module, -type, -pin)
+oxid state revoke-writer ROLE          # PostgreSQL: remove its scopes (-scope ID for one)
+oxid state writers [-json]             # PostgreSQL: every scope, and every login that bypasses them
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import tfstate -                  # import from standard input: tofu state pull | oxid import tfstate -
 oxid import resource <address> <id>    # import one existing resource by its provider ID
@@ -408,7 +415,7 @@ oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
 oxid history <resource>                # resource change audit trail
 oxid drift                             # detect drift (exit 2 when found; never writes)
-oxid sync                              # sync from an S3 Terraform backend or a local .tfstate
+oxid sync [FILE|-]                     # mirror Terraform state: the configured backend, a file or stdin (-adopt-lineage)
 oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
@@ -437,11 +444,12 @@ flags, and usage errors exit with status 1, as in OpenTofu (2 means "changes" wi
 OpenTofu's CI flags are accepted: `-no-color`, `-refresh`/`-refresh=false` (plan, apply, destroy),
 `-input=false`; `-lock=false`, `-compact-warnings` and `-concise` have no effect (oxid always
 takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`,
-`-get=…` and `-backend=…` with no effect, and `-backend-config=…` with a notice that it is ignored:
-oxid keeps state in `.oxid/oxid.db` (`-w`), or in PostgreSQL with `OXID_DATABASE_URL`. It is refused
-when the configuration has a backend block, which oxid reads alone (environments selected by
-`-backend-config` would share or import the wrong state): import each environment's state into
-its own workspace with `oxid import tfstate` instead (from `tofu state pull`). On/off flags take
+`-get=…` and `-backend=…` with no effect. From 0.11, `-backend-config=FILE` and
+`-backend-config=key=value` are merged into the backend block's settings, as in `tofu init`, and
+used only to read the Terraform state to import; oxid keeps its own state in `.oxid/oxid.db`
+(`-w`), or in PostgreSQL with `OXID_DATABASE_URL`. Without a backend block they are ignored, with
+a notice. Each Terraform workspace lands in its own oxid workspace: see
+[migrating](migrating.md#3-workspaces). On/off flags take
 `=true`/`=false` too (`-destroy=false`). Short flags stand alone (`-p 5`, not `-p5`).
 
 From 0.10.0, also accepted with no effect: `-consolidate-warnings`, `-consolidate-errors`,
@@ -674,10 +682,15 @@ refusal, the target of an `encryption_enforced` one). Codes raised in 0.10 inclu
 `schema_too_new`, `locks_lost`, `interrupted`, `unsupported` (oxid cannot run this yet; do not
 work around it), `encryption_enforced`, and `internal` for an error with no code of its own;
 0.11 adds `stale_config` (its `details.stale` lists `{address, action, last_commit, last_run_id,
-current_commit, reason}`) and `pin_not_satisfied` ([State and safety](state-and-safety.md#branches-and-stale-configurations)).
+last_writer, last_written_at, last_ci_run_url, current_commit, reason}`) and `pin_not_satisfied`
+([safe concurrency](concurrency.md)); `approval_required` (an override or pin change in agent
+mode) and `human_only_command` (`state encryption rotate-key`, `rekey`, `disable` in agent mode);
+`encryption_key_missing`, `encryption_key_invalid`, `encryption_key_mismatch` and
+`encryption_value_invalid` ([encryption at rest](encryption.md#fail-closed)); `write_not_permitted`
+and `migration_required` ([enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins));
+`state_mismatch` and `mirror_workspace` ([migrating](migrating.md)).
 `src/agent/codes.rs` holds the full table of design 0004, and many of its codes are not raised
-yet: rely on the ones above. The refusals of a `cloud` block and of a backend oxid cannot import
-from still report `internal`. Error messages are masked with the run's secrets.
+yet: rely on the ones above. A backend oxid cannot import from is refused as `unsupported`. Error messages are masked with the run's secrets.
 
 The `--json` of `plan`, `show` with a plan file, `apply`, `destroy`, `output`, `validate`,
 `version` and `history` is unchanged, failures included. `sync`, `state recover`, `state
@@ -923,11 +936,12 @@ It refuses, writing nothing:
 
 Known limits: oxid does not store `dependencies`, so none are written (Terraform reads the
 dependencies from the configuration and writes them at its next apply; until then, a resource
-removed from the configuration is destroyed without ordering against what depended on it). Output
-types are not stored either: a list or map output is written as the tuple or object type an
-expression (`[a, b]`, `{ k = v }`, `for`, splats) gives, so an output that is a list, set or map
-attribute of a resource is planned as an output change (`plan -detailed-exitcode` exits 2 while
-printing "No changes."), which `terraform apply` resolves without touching infrastructure; so is
-an object or tuple output holding a `null` (typed as a string). Export names every list or map
-output in a warning. `create_before_destroy` is not written either (it only orders Terraform's
+removed from the configuration is destroyed without ordering against what depended on it). From 0.11, an
+output's type is kept from the imported state while its value stays the same, so a list output
+exports as a list. Other output types are not stored: a list or map output is written as the
+tuple or object type an expression (`[a, b]`, `{ k = v }`, `for`, splats) gives, so an output that
+is a list, set or map attribute of a resource is planned as an output change
+(`plan -detailed-exitcode` exits 2 while printing "No changes."), which `terraform apply` resolves
+without touching infrastructure; so is an object or tuple output holding a `null` (typed as a
+string). Export names each such output in a warning. `create_before_destroy` is not written either (it only orders Terraform's
 replacement of resources removed from the configuration).

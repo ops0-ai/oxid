@@ -4,7 +4,9 @@
 
 ### Upgrading from 0.10
 
-- **The state schema moves to version 11 when 0.11 first opens a database**, and oxid 0.10 then
+The steps, in order: [Upgrading from oxid 0.10](docs/migrating.md#upgrading-from-oxid-010).
+
+- **The state schema moves to version 13 when 0.11 first opens a database**, and oxid 0.10 then
   refuses that database ("newer schema"). Upgrade every runner that shares a database (SQLite
   file or PostgreSQL schema) together. Nothing is rewritten: rows from 0.10 simply have no
   recorded revision until they are next written.
@@ -75,7 +77,7 @@
 - New workspaces are encrypted on first use; a workspace with state warns once until `oxid state
   encryption enable` encrypts it (in batches, resumable, then `VACUUM`). `status`, `rotate-key`,
   `rekey` and `disable [-lost-key]` complete the life cycle; see
-  [Encryption at rest](docs/state-and-safety.md#encryption-at-rest). On PostgreSQL with
+  [Encryption at rest](docs/encryption.md). On PostgreSQL with
   `setup-roles`, these commands (and making a new workspace's key) are for unscoped logins; a
   scoped writer reads and writes an encrypted workspace with the key.
 - Fail closed: `encryption_key_missing`, `encryption_key_invalid` (a wrong passphrase),
@@ -104,6 +106,20 @@
   addresses import as `registry.terraform.io/hashicorp/null` (`provider.terraform` as the
   built-in provider); `state replace-provider` accepts rows that still hold them. Terraform
   0.11's `attributes_flat` objects are refused by name instead of being imported empty.
+- `oxid init` and `import tfstate` read state from where it lives: local, `s3` (also
+  `assume_role` and web identity), `gcs` (gcloud application default credentials, service
+  account keys, impersonation), `http` (`TF_HTTP_*`), `pg` (`PG_CONN_STR`) and HCP Terraform or
+  Terraform Enterprise (`cloud` and `remote`, read-only). `azurerm` is not read yet.
+- `-backend-config` files and `KEY=VALUE` pairs merge into the backend block, also an empty one.
+- Workspaces: `TF_WORKSPACE` names the Terraform workspace to read and `OXID_WORKSPACE` the oxid
+  workspace it lands in; `terraform.workspace` follows the imported name. `init` refuses when
+  tofu has another workspace selected and neither is set, and names the commands.
+- One workspace holds one state: a directory whose backend or lineage does not match the state
+  its workspace was imported from is refused (`state_mismatch`); `-adopt-lineage` accepts a
+  lineage changed by `tofu init -migrate-state`. A failed read creates no database or workspace.
+- `oxid sync -` reads state from standard input, and `sync` reads every backend above. A synced
+  workspace is a mirror: writes are refused (`mirror_workspace`) until `oxid apply -take-over`,
+  and `sync` is refused into a workspace oxid has written.
 
 ### Safe concurrency
 
@@ -120,8 +136,20 @@
   uncommitted applies; in advance mode the pin follows each whole apply and applies to the
   workspace run one at a time. Shown by `workspace show` (stderr), `workspace show -json` and
   `oxid query`.
+- A tree match no longer counts when it is an older tree that came back (a delete-only or
+  attribute-revert branch), so such a branch cannot undo a coworker's work.
+- Refusals name the last writer, how long ago, its CI URL and run id, and the narrowest way
+  forward (`-target` when only removals block); `-json` diagnostics and `plan --json` carry the
+  same as `details` and `next`.
+- `-allow-stale-for=ADDRESS` (repeatable) lets only that address through. In agent mode,
+  `-allow-stale`, `-allow-stale-for`, `-take-over`, `workspace pin` and `workspace unpin` are
+  refused with `approval_required`, before any lock, and recorded.
+- Pin and unpin record what they changed, and an advancing apply records `{from, to}`, so pin
+  history is a query. In a depth-1 clone, an update is refused (`newer_writer`) unless this
+  commit is newer than the row's last write; CI should check out with `fetch-depth: 0`.
+- A clean apply from the same files as an uncommitted writer clears that row's uncommitted mark.
 - Known gaps: variable values from outside the repository, and root outputs, are not covered
-  ([State and safety](docs/state-and-safety.md#branches-and-stale-configurations)).
+  ([Safe concurrency](docs/concurrency.md#known-gaps)).
 
 ### Enforced writes on PostgreSQL
 

@@ -17,6 +17,11 @@ in SQL.
   who holds it.
 - **No stale plans.** If anything a saved plan changes or reads has moved since it was made, the
   apply is refused.
+- **Branches can't undo each other.** Each resource records the git commit that wrote it. A plan
+  from a branch that lacks a coworker's commit cannot delete or revert their resource; the refusal
+  says who wrote it and how to move forward ([safe concurrency](docs/concurrency.md)).
+- **Secrets encrypted at rest.** With a passphrase or a KMS key, the secrets in state are
+  encrypted on the client, on SQLite and PostgreSQL ([encryption](docs/encryption.md)).
 - **Every change is on record.** State and run history live in SQLite or PostgreSQL, and
   `oxid query` answers who changed what, and why.
 
@@ -46,32 +51,33 @@ AGENT_ID | OPERATION | STATUS
 my-agent | apply     | succeeded
 ```
 
-On an existing project, `oxid init` imports your Terraform state; then `oxid plan` and
-`oxid apply` as usual. Also: `brew install ops0-ai/tap/oxid`, or binaries on the [releases page](https://github.com/ops0-ai/oxid/releases)
+On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, HTTP, pg, or HCP
+Terraform, read only); then `oxid plan` and `oxid apply` as usual. See
+[migrating](docs/migrating.md). Also: `brew install ops0-ai/tap/oxid`, or binaries on the [releases page](https://github.com/ops0-ai/oxid/releases)
 (signed: see [verifying a release](docs/verifying-a-release.md)).
 
 ## Status
 
-Pre-1.0. The stable release is 0.10.0. It runs `local-exec` provisioners, ephemeral variables,
-`check` and `import` blocks, as OpenTofu 1.11 does, and adds `-replace`, `-refresh-only`,
-`-exclude`, private registries, network mirrors and `--json` with stable error codes. Every run
-records who started it (the agent, person or CI job, the reason, the machine), tags its calls so
-you can find them in CloudTrail and GCP audit logs, and can export traces and run audit events
-over OpenTelemetry. Agent names are attribution, not authentication.
+Pre-1.0. The stable release is 0.11.0. Every run records who started it (the agent, person or CI
+job, the reason, the machine) and the git commit it applied. Agent names are attribution, not
+authentication, except on PostgreSQL with [enforced writes](docs/postgresql.md#enforced-writes-setup-roles-and-writer-logins),
+where the database checks each login's scope.
 
 Provisioners run the commands your configuration names, for agents too: apply only
 configurations you trust ([state and safety](docs/state-and-safety.md#provisioners-run-what-the-configuration-names)).
 
-Not supported yet: `remote-exec` and `file` provisioners, ephemeral resources, override files and
-the `cloud` block, among others. Run `oxid plan` on your configuration first; see
-[compatibility](docs/compatibility.md). macOS and Linux.
+Not supported yet: `remote-exec` and `file` provisioners, ephemeral resources and override files,
+among others. Run `oxid plan` on your configuration first; see
+[compatibility](docs/compatibility.md). macOS and Linux. Upgrading from 0.10:
+[read this first](docs/migrating.md#upgrading-from-oxid-010).
 
 ## Learn more
 
 - [Docs](https://oxid.sh/docs)
 - [Using oxid from an agent](docs/agents.md), and the [two-agent demo](examples/agents)
 - [How it works](docs/how-it-works.md)
-- [State, guardrails and crash safety](docs/state-and-safety.md), [PostgreSQL for teams](docs/postgresql.md)
+- [State, guardrails and crash safety](docs/state-and-safety.md), [safe concurrency](docs/concurrency.md), [encryption at rest](docs/encryption.md), [PostgreSQL for teams](docs/postgresql.md)
+- [Migrating from Terraform or OpenTofu, and upgrading](docs/migrating.md)
 - [Claude Code skill, GitHub Action and Atlantis](integrations)
 - [CHANGELOG](CHANGELOG.md)
 
