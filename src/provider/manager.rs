@@ -22,7 +22,8 @@ pub fn instance_source(source: &str, alias: Option<&str>) -> String {
 }
 
 /// Split an instance source into the registry source and the alias (provider types
-/// cannot contain dots, so a dot in the last segment starts the alias). A child module's own
+/// cannot contain dots, so a dot in the last segment starts the alias; a provider `for_each`
+/// instance's alias holds its key, `by["k"]`, which may contain `/`). A child module's own
 /// configuration, `module.a.provider["registry.terraform.io/hashicorp/aws"].west`, gives its
 /// source and alias too (see [`instance_module`]).
 pub fn split_instance(instance: &str) -> (&str, Option<&str>) {
@@ -32,7 +33,8 @@ pub fn split_instance(instance: &str) -> (&str, Option<&str>) {
             return (source, after.strip_prefix('.').filter(|a| !a.is_empty()));
         }
     }
-    let type_start = instance.rfind('/').map_or(0, |i| i + 1);
+    let key_at = instance.find('[').unwrap_or(instance.len());
+    let type_start = instance[..key_at].rfind('/').map_or(0, |i| i + 1);
     match instance[type_start..].find('.') {
         Some(dot) => (
             &instance[..type_start + dot],
@@ -1087,9 +1089,8 @@ impl ProviderManager {
         }
 
         let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn =
+            schema_connection(&conns, &key).context(format!("Provider {} not connected", key))?;
 
         Ok(conn.get_resource_schema(type_name))
     }
@@ -1101,9 +1102,8 @@ impl ProviderManager {
             return crate::executor::builtin_provider::schema().resource_type(type_name);
         }
         let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn =
+            schema_connection(&conns, &key).context(format!("Provider {} not connected", key))?;
         conn.resource_type(type_name)
     }
 
@@ -1118,9 +1118,8 @@ impl ProviderManager {
             return crate::executor::builtin_provider::schema().data_source_type(type_name);
         }
         let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn =
+            schema_connection(&conns, &key).context(format!("Provider {} not connected", key))?;
         conn.data_source_type(type_name)
     }
 
@@ -1136,9 +1135,8 @@ impl ProviderManager {
             return crate::executor::builtin_provider::schema().config_spec(type_name, data);
         }
         let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn =
+            schema_connection(&conns, &key).context(format!("Provider {} not connected", key))?;
         conn.config_spec(type_name, data)
     }
 
@@ -1154,9 +1152,8 @@ impl ProviderManager {
         }
 
         let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn =
+            schema_connection(&conns, &key).context(format!("Provider {} not connected", key))?;
 
         Ok(conn.get_data_source_schema(type_name))
     }
@@ -1223,6 +1220,20 @@ impl ProviderManager {
         let conns = self.connections.read().await;
         conns.keys().cloned().collect()
     }
+}
+
+/// The connection `key` names, or for a provider `for_each` configuration named without its
+/// instance key (`host/ns/type.by`, as configuration-level lookups give it) any of its
+/// instances: schemas are per binary.
+fn schema_connection<'a>(
+    conns: &'a HashMap<String, ProviderConnection>,
+    key: &str,
+) -> Option<&'a ProviderConnection> {
+    let base = key.strip_suffix("\"]").unwrap_or(key);
+    conns.get(key).or_else(|| {
+        let instance = format!("{base}[");
+        (conns.iter().find(|(k, _)| k.starts_with(&instance))).map(|(_, c)| c)
+    })
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

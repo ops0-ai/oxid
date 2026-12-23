@@ -575,13 +575,21 @@ impl<'w> Builder<'w> {
     ) -> Result<()> {
         let module = self.insts[id].ctx.scope.module.clone();
         let base_address = absolute(&module, &relative_base(r, mode)).into_owned();
-        let provider_source = match module.as_str() {
-            "" => resolve_provider_source(r, self.provider_map),
+        let (mut provider_source, passed) = match module.as_str() {
+            "" => (resolve_provider_source(r, self.provider_map), None),
             _ => self
                 .providers
-                .resolve(&config_path(&module), r)
+                .resolve_keyed(&config_path(&module), r)
                 .with_context(|| base_address.clone())?,
         };
+        // One instance of a provider `for_each` configuration: passed by a call (keyed in the
+        // calling instance's context), or selected by the resource (in each instance's).
+        if let Some((call, key)) = passed {
+            let ctx = self.call_context(id, &call);
+            provider_source = keyed_instance(&provider_source, &key, &ctx)
+                .with_context(|| format!("{call}: in `providers`"))?;
+        }
+        let own_key = (r.provider_ref.as_deref()).and_then(|p| split_provider_key(p).1);
         if r.count.is_some() || r.for_each.is_some() {
             let json = keys.iter().flatten().map(index_json).collect();
             let mut known = self.expanded.lock().unwrap_or_else(|p| p.into_inner());
@@ -592,11 +600,14 @@ impl<'w> Builder<'w> {
                 Some(k) => format!("{base_address}{}", key_text(k)),
                 None => base_address.clone(),
             };
-            let (base_address, module, provider_source) = (
-                base_address.clone(),
-                module.clone(),
-                provider_source.clone(),
-            );
+            let provider_source = match own_key {
+                Some(key) => {
+                    let ctx = self.insts[id].ctx.clone().with_index(index.as_ref());
+                    keyed_instance(&provider_source, key, &ctx).with_context(|| address.clone())?
+                }
+                None => provider_source.clone(),
+            };
+            let (base_address, module) = (base_address.clone(), module.clone());
             let (resource_type, name, config) =
                 (r.resource_type.clone(), r.name.clone(), r.clone());
             let node = match mode {
@@ -644,6 +655,23 @@ impl<'w> Builder<'w> {
             self.insts[id].nodes.push(idx);
         }
         Ok(())
+    }
+
+    /// The context the call whose child is the module `call` (no instance keys) evaluates its
+    /// arguments in, for the instance `id` or the one of its callers that is of that module:
+    /// the caller's, with that instance's `each` or `count`.
+    fn call_context(&self, id: usize, call: &str) -> EvalContext {
+        let mut at = id;
+        while let Some((caller, _)) = self.insts[at].parent {
+            if config_path(&self.insts[at].ctx.scope.module) == call {
+                return self.insts[caller]
+                    .ctx
+                    .clone()
+                    .with_index(self.insts[at].key.as_ref());
+            }
+            at = caller;
+        }
+        self.insts[id].ctx.clone()
     }
 
     fn expand_call(&mut self, id: usize, m: &'w ModuleRef) -> Result<()> {
@@ -3094,15 +3122,17 @@ pub fn provider_local_name(resource: &ResourceConfig) -> &str {
 }
 
 /// The provider instance a resource uses: its source, plus `.alias` for `provider = aws.west`
-/// (see [`crate::provider::manager::instance_source`]).
+/// (see [`crate::provider::manager::instance_source`]). For `aws.r[each.key]` (a provider
+/// `for_each`), the configuration `source.r`: the graph builder adds the instance key.
 pub fn resolve_provider_source(
     resource: &ResourceConfig,
     provider_map: &HashMap<String, String>,
 ) -> String {
     if let Some(ref provider_ref) = resource.provider_ref {
+        let provider_ref = split_provider_key(provider_ref).0;
         let (base, alias) = match provider_ref.split_once('.') {
             Some((base, alias)) => (base, Some(alias)),
-            None => (provider_ref.as_str(), None),
+            None => (provider_ref, None),
         };
         let source = provider_map
             .get(base)
@@ -3121,6 +3151,137 @@ pub fn resolve_provider_source(
             .cloned()
             .unwrap_or_else(|| default_source(prefix))
     }
+}
+
+/// A provider reference as written (`aws.r[each.key]`, `aws.r["x"]`) as the configuration
+/// (`aws.r`) and the instance key's expression text (`each.key`, `"x"`), if any.
+pub fn split_provider_key(reference: &str) -> (&str, Option<&str>) {
+    match reference.split_once('[') {
+        Some((config, key)) => (config, Some(key.strip_suffix(']').unwrap_or(key))),
+        None => (reference, None),
+    }
+}
+
+/// The instance of the provider `for_each` configuration `configuration` (`hashicorp/aws.r`)
+/// that the key expression `key` (`each.key`) selects in `ctx`: `hashicorp/aws.r["x"]`.
+pub fn keyed_instance(configuration: &str, key: &str, ctx: &EvalContext) -> Result<String> {
+    let bad = |why: String| {
+        anyhow::anyhow!("Invalid provider instance key: the key `{key}` of {configuration} {why}")
+    };
+    let expr = crate::hcl::parser::parse_expression_str(key).map_err(|e| bad(format!("{e:#}")))?;
+    let v = eval(&expr, ctx).map_err(|e| bad(format!("{e:#}")))?;
+    match crate::cty::convert(v.unmarked(), &Type::String) {
+        Ok(Value::String(k)) => Ok(format!("{configuration}[\"{k}\"]")),
+        _ => Err(bad(format!(
+            "must be a known string, not {}",
+            v.ty().friendly_name()
+        ))),
+    }
+}
+
+/// The instances of the provider `for_each` configuration `p` (OpenTofu 1.9): its keys and
+/// `each.value`s, from variables and locals only (see [`refuse_dynamic_provider_for_each`]).
+/// `None` without `for_each`.
+pub fn provider_instances(
+    p: &crate::config::types::ProviderConfig,
+    locals: &HashMap<String, Expression>,
+    ctx: &EvalContext,
+) -> Result<Option<Vec<(String, Value)>>> {
+    let Some(e) = &p.for_each else {
+        return Ok(None);
+    };
+    refuse_dynamic_provider_for_each(p, locals)?;
+    let addr = format!(
+        "provider.{}.{}",
+        p.name,
+        p.alias.as_deref().unwrap_or_default()
+    );
+    let v = eval(e, ctx).with_context(|| format!("{addr}: in `for_each`"))?;
+    refuse_sensitive_for_each(&addr, &v)?;
+    if !v.is_wholly_known() {
+        bail!("{}", unknown_expansion(&addr, "for_each", &v));
+    }
+    for_each_value(&addr, v).map(Some)
+}
+
+/// OpenTofu's refusal of a provider `for_each` that reads anything but variables and locals
+/// (a resource, data source or module output, directly or through locals): it must be known
+/// before anything is planned.
+fn refuse_dynamic_provider_for_each(
+    p: &crate::config::types::ProviderConfig,
+    locals: &HashMap<String, Expression>,
+) -> Result<()> {
+    let Some(e) = &p.for_each else {
+        return Ok(());
+    };
+    let refs = resolve_through_locals(extract_references_from_expression(e), locals);
+    let Some(r) = refs.iter().find(|r| !r.starts_with("var.")) else {
+        return Ok(());
+    };
+    let shown = match r.strip_prefix(MODULE_REF) {
+        Some(m) => format!("module.{}", m.split('\0').next().unwrap_or_default()),
+        None => r.split('[').next().unwrap_or(r).to_string(),
+    };
+    bail!(
+        "provider \"{}\": Dynamic value in static context: Unable to use {shown} in static \
+         context, which is required by provider.{}.{}.for_each",
+        p.name,
+        p.name,
+        p.alias.as_deref().unwrap_or_default()
+    )
+}
+
+/// OpenTofu's warnings for a managed resource or module call of the root module whose `for_each` is
+/// the `for_each` of the provider configuration whose instances it selects by key: removing an
+/// element would remove the provider instance with the objects it must destroy. As (summary,
+/// detail).
+pub fn provider_for_each_warnings(root: &WorkspaceConfig) -> Vec<(String, String)> {
+    let for_each_of = |reference: &str| {
+        let (name, alias) = split_alias(split_provider_key(reference).0);
+        (root.providers.iter())
+            .find(|p| p.name == name && p.alias.as_deref() == alias)
+            .and_then(|p| p.for_each.as_ref())
+    };
+    let keyed = |reference: &str| split_provider_key(reference).1.is_some();
+    let mut out = Vec::new();
+    let mut warn = |what: &str, target: String| {
+        out.push((
+            format!("Provider configuration for_each matches {what}"),
+            format!(
+                "This provider configuration uses the same for_each expression as a {what}, \
+                 which means that subsequent removal of elements from this collection would \
+                 cause a planning error.\n\nOpenTofu relies on a provider instance to destroy \
+                 resource instances that are associated with it, and so the provider instance \
+                 must outlive all of its resource instances by at least one plan/apply round. \
+                 For removal of instances to succeed in future you must structure the \
+                 configuration so that the provider block's for_each expression can produce a \
+                 superset of the instances of the resources associated with the provider \
+                 configuration. Refer to the OpenTofu documentation for specific \
+                 suggestions.\n\nTo destroy this object before removing the provider \
+                 configuration, consider first performing a targeted destroy:\n    oxid apply \
+                 -destroy -target={target}"
+            ),
+        ));
+    };
+    for r in &root.resources {
+        let Some(reference) = r.provider_ref.as_deref().filter(|p| keyed(p)) else {
+            continue;
+        };
+        if r.for_each.is_some() && r.for_each.as_ref() == for_each_of(reference) {
+            warn("resource", format!("{}.{}", r.resource_type, r.name));
+        }
+    }
+    for m in &root.modules {
+        let matches = (m.providers.values()).any(|reference| {
+            keyed(reference)
+                && m.for_each.is_some()
+                && m.for_each.as_ref() == for_each_of(reference)
+        });
+        if matches {
+            warn("module", format!("module.{}", m.name));
+        }
+    }
+    out
 }
 
 /// The source of the provider local name `name` without `required_providers`:
@@ -3171,6 +3332,12 @@ struct ProviderTable {
     /// [`crate::provider::manager::instance_source`]); one configured in a child is written
     /// as tfstate writes it, `module.net.provider["hashicorp/aws"]` (plus `.alias`).
     configs: HashMap<(String, Option<String>), String>,
+    /// The configurations with `for_each` (the root's), by provider and alias.
+    instanced: HashSet<(String, Option<String>)>,
+    /// The configurations a call passed as one instance of a `for_each` configuration
+    /// (`aws = aws.r[each.key]`), by provider and alias: the module path of the call's child
+    /// (its context gives the key) and the key's expression text.
+    keyed: HashMap<(String, Option<String>), (String, String)>,
 }
 
 impl ProviderTable {
@@ -3200,14 +3367,20 @@ impl ModuleProviders {
             parent: None,
             local: provider_map.clone(),
             configs,
+            instanced: HashSet::new(),
+            keyed: HashMap::new(),
         };
         for p in &root.providers {
+            refuse_dynamic_provider_for_each(p, &root.locals)?;
             let source = table.source(&p.name);
             let instance = crate::provider::manager::instance_source(&source, p.alias.as_deref());
-            table
-                .configs
-                .insert((provider_fqn(&source), p.alias.clone()), instance);
+            let key = (provider_fqn(&source), p.alias.clone());
+            if p.for_each.is_some() {
+                table.instanced.insert(key.clone());
+            }
+            table.configs.insert(key, instance);
         }
+        refuse_provider_selections(&table, root)?;
         let mut by_path = HashMap::new();
         by_path.insert(String::new(), table);
         let mut out = Self { by_path };
@@ -3222,6 +3395,7 @@ impl ModuleProviders {
             };
             let child_path = absolute(path, &format!("module.{}", m.name)).into_owned();
             let table = self.child_table(path, &child_path, m, child)?;
+            refuse_provider_selections(&table, child)?;
             self.by_path.insert(child_path.clone(), table);
             self.add_children(child, &child_path)?;
         }
@@ -3253,8 +3427,20 @@ impl ModuleProviders {
             parent: Some(caller.to_string()),
             local: crate::executor::engine::build_provider_map(child),
             configs: HashMap::new(),
+            instanced: HashSet::new(),
+            keyed: HashMap::new(),
         };
         for p in &child.providers {
+            // shortcut: a module's own `for_each` provider block is refused (OpenTofu takes
+            // it); configure the instances in the root module and pass them in `providers`.
+            if p.for_each.is_some() {
+                bail!(
+                    "{path}: provider \"{}\": `for_each` in a module's own provider block is \
+                     not supported; declare the provider instances in the root module and pass \
+                     each one to the module in its call's `providers`",
+                    p.name
+                );
+            }
             let key = match &p.alias {
                 Some(a) => format!("{}.{a}", p.name),
                 None => p.name.clone(),
@@ -3284,6 +3470,7 @@ impl ModuleProviders {
         passed.sort();
         for (in_child, in_parent) in passed {
             let (cn, ca) = split_alias(in_child);
+            let (in_parent, parent_key) = split_provider_key(in_parent);
             let (pn, pa) = split_alias(in_parent);
             let (cf, pf) = (
                 provider_fqn(&table.source(cn)),
@@ -3303,9 +3490,31 @@ impl ModuleProviders {
                 }
                 bail!("{path}: missing provider {}", absolute(caller, &missing));
             };
-            table
-                .configs
-                .insert((cf, ca.map(String::from)), instance.clone());
+            let from = (pf.clone(), pa.map(String::from));
+            let to = (cf, ca.map(String::from));
+            match (parent.instanced.contains(&from), parent_key) {
+                (true, Some(key)) => {
+                    table
+                        .keyed
+                        .insert(to.clone(), (path.to_string(), key.to_string()));
+                }
+                (true, None) => bail!(
+                    "{path}: Invalid provider configuration reference: a reference to a \
+                     provider configuration which uses for_each requires an instance key \
+                     ({in_parent}[each.key], say). Passing a collection of provider instances \
+                     into a child module is not allowed."
+                ),
+                (false, Some(_)) => bail!(
+                    "{path}: Invalid provider configuration reference: {}",
+                    not_for_each(pn, pa)
+                ),
+                (false, None) => {
+                    if let Some(k) = parent.keyed.get(&from) {
+                        table.keyed.insert(to.clone(), k.clone());
+                    }
+                }
+            }
+            table.configs.insert(to, instance.clone());
         }
         let required = child.terraform_settings.as_ref();
         for (name, req) in required.iter().flat_map(|tf| &tf.required_providers) {
@@ -3332,21 +3541,32 @@ impl ModuleProviders {
     }
 
     /// The provider instance the resource or data source `r` of the module `module` (an
-    /// instance path or not) uses.
+    /// instance path or not) uses; for one instance of a `for_each` configuration, that
+    /// configuration (see [`Self::resolve_keyed`]).
     pub fn resolve(&self, module: &str, r: &ResourceConfig) -> Result<String> {
+        self.resolve_keyed(module, r).map(|(instance, _)| instance)
+    }
+
+    /// [`Self::resolve`], with the instance key a call passed the configuration with: the
+    /// module path of the call's child and the key's expression text.
+    pub fn resolve_keyed(
+        &self,
+        module: &str,
+        r: &ResourceConfig,
+    ) -> Result<(String, Option<(String, String)>)> {
         let path = config_path(module);
         let Some(mut table) = self.by_path.get(&path) else {
             bail!("{module}: not in the configuration");
         };
         let (name, alias) = match &r.provider_ref {
-            Some(p) => split_alias(p),
+            Some(p) => split_alias(split_provider_key(p).0),
             None => (provider_local_name(r), None),
         };
         let source = table.source(name);
         let key = (provider_fqn(&source), alias.map(String::from));
         loop {
             if let Some(instance) = table.configs.get(&key) {
-                return Ok(instance.clone());
+                return Ok((instance.clone(), table.keyed.get(&key).cloned()));
             }
             if let Some(a) = alias {
                 bail!(
@@ -3357,10 +3577,51 @@ impl ModuleProviders {
             match &table.parent {
                 Some(p) => table = &self.by_path[p],
                 // The root's implied default configuration.
-                None => return Ok(source),
+                None => return Ok((source, None)),
             }
         }
     }
+}
+
+/// OpenTofu's refusal of a reference with an instance key to an aliased configuration
+/// without `for_each`.
+fn not_for_each(name: &str, alias: Option<&str>) -> String {
+    format!(
+        "This module doesn't declare a provider \"{name}\" block with alias = \"{}\", which is required for use with for_each.",
+        alias.unwrap_or_default()
+    )
+}
+
+/// OpenTofu's refusals of a `provider` argument of the module `ws` (whose table is `table`)
+/// naming a `for_each` configuration without an instance key, or one without `for_each` with
+/// a key.
+fn refuse_provider_selections(table: &ProviderTable, ws: &WorkspaceConfig) -> Result<()> {
+    let all = (ws.resources.iter().map(|r| ("", r)))
+        .chain(ws.data_sources.iter().map(|r| ("data.", r)))
+        .chain(ws.ephemerals.iter().map(|r| ("ephemeral.", r)));
+    for (mode, r) in all {
+        let Some(reference) = r.provider_ref.as_deref() else {
+            continue;
+        };
+        let (config, key) = split_provider_key(reference);
+        let (name, alias) = split_alias(config);
+        let instanced = (table.instanced)
+            .contains(&(provider_fqn(&table.source(name)), alias.map(String::from)));
+        let at = format!("{mode}{}.{}", r.resource_type, r.name);
+        match (instanced, key) {
+            (true, None) => bail!(
+                "{at}: Invalid resource provider configuration: a reference to a provider \
+                 configuration which uses for_each requires an instance key ({config}[each.key], \
+                 say)."
+            ),
+            (false, Some(_)) => bail!(
+                "{at}: Invalid resource provider configuration: {}",
+                not_for_each(name, alias)
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether `ws` or a module it calls has a non-empty `provider` block.

@@ -263,7 +263,6 @@ probes! {
     probe_06_import_for_each => "06_import_for_each";
     probe_07_local_exec => "07_local_exec";
     // L-09 is a stretch item (section 11.3) with no track of its own.
-    #[ignore = "0.10 stretch (design 0007 section 11.3): provider for_each, no track"]
     probe_08_provider_for_each => "08_provider_for_each";
     probe_09_enabled_resource => "09_enabled_resource";
     probe_10_enabled_module => "10_enabled_module";

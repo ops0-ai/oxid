@@ -746,7 +746,8 @@ pub(crate) struct TfStateResource {
     #[serde(rename = "type")]
     pub resource_type: String,
     pub name: String,
-    #[serde(default)]
+    /// Absent when each instance has its own (a provider `for_each`, OpenTofu 1.9).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
     #[serde(default)]
     pub instances: Vec<TfInstance>,
@@ -845,6 +846,10 @@ pub(crate) struct TfInstance {
     deposed: Option<String>,
     #[serde(default)]
     pub schema_version: Option<i32>,
+    /// The instance's provider when its configuration has `for_each` (OpenTofu 1.9 writes it
+    /// here, not on the resource): `provider["<host>/hashicorp/aws"].r["x"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default)]
     pub attributes: serde_json::Value,
     /// Terraform 0.11's flat attributes (`attributes_flat`), which only a provider's schema
@@ -926,6 +931,13 @@ fn tfstate_provider(stored: &str) -> Option<String> {
         Some(alias) => format!("provider[\"{source}\"].{alias}"),
         None => format!("provider[\"{source}\"]"),
     })
+}
+
+/// Whether a stored provider (any form) is an instance of a provider `for_each`
+/// configuration: its alias holds a key (`by["x"]`).
+fn is_keyed_provider(stored: &str) -> bool {
+    let instance = provider_instance(stored.trim());
+    (crate::provider::manager::split_instance(&instance).1).is_some_and(|a| a.contains('['))
 }
 
 /// Where a mark's path points while it is walked: into a block of the resource schema, a
@@ -1176,6 +1188,11 @@ impl TfState {
                 }
                 _ => legacy_provider(&r.provider),
             };
+            // Readers of the resource's provider (`init` installs it) take an instance's.
+            if r.provider.is_empty() {
+                r.provider =
+                    (r.instances.iter().find_map(|i| i.provider.clone())).unwrap_or_default();
+            }
             for i in &mut r.instances {
                 // Dynamic values in oxid's form, as apply stores them.
                 crate::cty::json::cty_wrappers_as_oxid(&mut i.attributes);
@@ -1302,6 +1319,7 @@ impl TfState {
                     && r.resource_type == a.type_
                     && r.name == a.name
             });
+            let keyed = is_keyed_provider(&d.provider_source);
             let at = match at {
                 Some(at) => at,
                 None => {
@@ -1310,7 +1328,11 @@ impl TfState {
                         mode: a.mode.as_str().to_string(),
                         resource_type: a.type_.clone(),
                         name: a.name.clone(),
-                        provider: d.provider_source.clone(),
+                        provider: if keyed {
+                            String::new()
+                        } else {
+                            d.provider_source.clone()
+                        },
                         instances: Vec::new(),
                     });
                     self.resources.len() - 1
@@ -1320,6 +1342,9 @@ impl TfState {
                 index_key: a.key.map(instance_key),
                 status: None,
                 deposed: Some(d.key.clone()),
+                provider: keyed
+                    .then(|| tfstate_provider(&d.provider_source))
+                    .flatten(),
                 schema_version: d.schema_version.or(Some(0)),
                 attributes: d.attributes.clone(),
                 attributes_flat: None,
@@ -1367,7 +1392,7 @@ impl TfState {
                             DeposedObject {
                                 key: key.to_string(),
                                 resource_type: r.resource_type.clone(),
-                                provider_source: r.provider.clone(),
+                                provider_source: i.provider_of(r).to_string(),
                                 attributes: i.attributes.clone(),
                                 private: i.private.clone(),
                                 schema_version: i.schema_version,
@@ -1442,12 +1467,15 @@ impl TfState {
                 .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
             // Dynamic values oxid keeps with their type, in Terraform's form.
             crate::cty::json::wrappers_as_cty(&mut attributes);
+            // A provider `for_each` instance is written on the instance, as OpenTofu does.
+            let keyed = is_keyed_provider(&provider);
             let instance = TfInstance {
                 index_key,
                 status,
                 deposed: None,
                 attributes_flat: None,
                 schema_version: Some(schema_version),
+                provider: keyed.then(|| provider.clone()),
                 attributes,
                 sensitive_attributes: match sensitive_paths.get(&r.address) {
                     Some(paths) => paths.clone().into(),
@@ -1476,7 +1504,8 @@ impl TfState {
             // oxid next to `registry.opentofu.org/hashicorp/random` imported from tofu): one
             // provider, written as the OpenTofu one, which tofu reads.
             let default_host = |p: &str| p.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST);
-            if *first != provider && default_host(first) == default_host(&provider) {
+            // A provider `for_each` instance's provider is its own (written on it).
+            if keyed || (*first != provider && default_host(first) == default_host(&provider)) {
                 if provider.contains(OPENTOFU_PROVIDER_HOST) {
                     *first = provider.clone();
                 }
@@ -1532,7 +1561,17 @@ impl TfState {
             resources: grouped
                 .into_iter()
                 .map(
-                    |((module, mode, resource_type, name), (provider, instances))| {
+                    |((module, mode, resource_type, name), (mut provider, mut instances))| {
+                        // One registry for the instances' providers too (see above).
+                        let opentofu = provider.contains(OPENTOFU_PROVIDER_HOST);
+                        for p in instances.iter_mut().filter_map(|i| i.provider.as_mut()) {
+                            if opentofu {
+                                *p = p.replace(DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST);
+                            }
+                        }
+                        if instances.iter().any(|i| i.provider.is_some()) {
+                            provider.clear();
+                        }
                         TfStateResource {
                             module: (!module.is_empty()).then_some(module),
                             mode,
@@ -1589,6 +1628,11 @@ impl TfStateResource {
 }
 
 impl TfInstance {
+    /// Its provider: its own (a provider `for_each` instance), else its resource's.
+    pub fn provider_of<'a>(&'a self, r: &'a TfStateResource) -> &'a str {
+        self.provider.as_deref().unwrap_or(&r.provider)
+    }
+
     /// The `status` of the row it is stored as.
     pub fn row_status(&self) -> &'static str {
         match self.status.as_deref() {
