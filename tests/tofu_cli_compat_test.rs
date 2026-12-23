@@ -583,6 +583,14 @@ fn remote_state_of_an_imported_workspace_warns_once() {
             || t.contains("data.terraform_remote_state.y reads"),
         "{t}"
     );
+    // Only imported so far: not yet "written since".
+    assert!(
+        t.contains("oxid applies to that workspace from now on"),
+        "{t}"
+    );
+    ok(oxid(d, &["apply", "-auto-approve"]));
+    let t = text(&ok(oxid(d, &["plan"])));
+    assert!(t.contains("oxid has written that workspace since"), "{t}");
     // Another state (another lineage) alone: no warning.
     std::fs::write(
         d.join("main.tf"),

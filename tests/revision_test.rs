@@ -496,3 +496,223 @@ async fn test_atlantis_merge_checkout() {
         );
     }
 }
+
+/// Main at `o` (keep); `feat` adds `gone` (B). The writer R reverts B locally (o's tree and files)
+/// and is applied at `written`, destroying `gone`. Returns (o, B, R's tree, R's hash).
+async fn revert_after_feature(p: &Path, t: i64) -> (String, String, String, String) {
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    let o = git(p, &["rev-parse", "HEAD"]);
+    let r = detect(p, &[], &[], false).await.revision;
+    git(p, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(
+        p.join("gone.tf"),
+        "resource \"terraform_data\" \"gone\" {}\n",
+    )
+    .unwrap();
+    let b = commit_at(p, t + 10, "add gone");
+    git(p, &["checkout", "-q", "main"]);
+    (o, b, r.tree.unwrap(), r.config_hash.unwrap())
+}
+
+/// Cold-review blocker, scenario 1: R (never pushed) put back o's files; after its run Carol
+/// commits a README on main (o's files again, a later commit), and Bob merges `feat` (which
+/// declares `gone`). That later commit is no merge of R's branch: re-creating `gone` is refused.
+#[tokio::test]
+async fn test_a_later_unrelated_commit_does_not_match_a_revert() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    let (_, _, r_tree, r_hash) = revert_after_feature(p, t).await;
+    let written = t + 20;
+    std::fs::write(p.join("README"), "hello\n").unwrap();
+    commit_at(p, t + 30, "readme");
+    git_at(
+        p,
+        t + 40,
+        &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"],
+    );
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        c.contains_hashed(absent, Some(&r_tree), Some(written), Some(&r_hash))
+            .await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// Scenario 2: R pushed (here), touching a file outside the configuration too (so its tree is no
+/// ancestor's): o, one of R's own ancestors, has R's files, which proves nothing.
+#[tokio::test]
+async fn test_a_present_revert_is_not_matched_by_its_ancestor() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    revert_after_feature(p, t).await;
+    git(p, &["checkout", "-q", "-b", "r", "feat"]);
+    git(p, &["rm", "-q", "gone.tf"]);
+    std::fs::write(p.join("notes.txt"), "r\n").unwrap();
+    let r = commit_at(p, t + 15, "revert gone");
+    let wr = writer_at(p, &r, "main").await;
+    let written = t + 20;
+    std::fs::write(p.join("README"), "hello\n").unwrap();
+    commit_at(p, t + 30, "readme");
+    git_at(
+        p,
+        t + 40,
+        &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"],
+    );
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+    assert_eq!(
+        c.contains_hashed(&r, tree, Some(written), hash).await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// Scenario 3: Carol's later commit is empty, so it has R's (o's) tree exactly: still no merge of
+/// R's branch, refused (as the single-match rule did before).
+#[tokio::test]
+async fn test_a_later_empty_commit_does_not_match_a_revert() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    let (_, _, r_tree, r_hash) = revert_after_feature(p, t).await;
+    let written = t + 20;
+    git_at(p, t + 30, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    git_at(
+        p,
+        t + 40,
+        &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"],
+    );
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        c.contains_hashed(absent, Some(&r_tree), Some(written), Some(&r_hash))
+            .await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// The batched configuration hashes of a configuration in a subdirectory with a `-var-file`
+/// outside it are the working tree's: a squash of the writer made after its run, the main line
+/// having moved outside the configuration, is matched by them; with the variable file changed
+/// in the squash, it is not.
+#[tokio::test]
+async fn test_hashes_of_a_subdirectory_and_a_var_file() {
+    for changed_var in [false, true] {
+        let d = repo();
+        let p = d.path();
+        let t = t0();
+        std::fs::create_dir_all(p.join("infra")).unwrap();
+        std::fs::create_dir_all(p.join("vars")).unwrap();
+        std::fs::write(
+            p.join("infra/main.tf"),
+            "resource \"terraform_data\" \"a\" {}\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("vars/prod.tfvars"), "x = 1\n").unwrap();
+        git(p, &["add", "-A"]);
+        git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+        let infra = p.join("infra");
+        let vars = [p.join("vars/prod.tfvars")];
+        git(p, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(
+            p.join("infra/b.tf"),
+            "resource \"terraform_data\" \"b\" {}\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("vars/prod.tfvars"), "x = 2\n").unwrap();
+        commit_at(p, t + 10, "feat");
+        let wr = detect(&infra, &[], &vars, false).await.revision;
+        git(p, &["checkout", "-q", "main"]);
+        let written = t + 20;
+        std::fs::create_dir_all(p.join("docs")).unwrap();
+        std::fs::write(p.join("docs/notes"), "moved\n").unwrap();
+        commit_at(p, t + 15, "docs");
+        git(p, &["merge", "-q", "--squash", "feat"]);
+        if changed_var {
+            std::fs::write(p.join("vars/prod.tfvars"), "x = 3\n").unwrap();
+            git(p, &["add", "-A"]);
+        }
+        git_at(p, t + 25, &["commit", "-q", "-m", "squash"]);
+        std::fs::write(
+            p.join("infra/later.tf"),
+            "resource \"terraform_data\" \"l\" {}\n",
+        )
+        .unwrap();
+        commit_at(p, t + 30, "later");
+        git(p, &["branch", "-q", "-D", "feat"]);
+        let current = detect(&infra, &[], &vars, false).await;
+        assert_ne!(current.revision.config_hash, wr.config_hash);
+        let mut c = Checker::new(&current);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+        let want = match changed_var {
+            false => Verdict::Contained,
+            true => Verdict::Stale("not_contained"),
+        };
+        assert_eq!(
+            c.contains_hashed(absent, tree, Some(written), hash).await,
+            want,
+            "changed var: {changed_var}"
+        );
+    }
+}
+
+/// An octopus merge of `k` branches, each with the writer's tree (made before its run), made
+/// after the run: up to 10 such branches are followed, more are not (each costs git calls).
+#[tokio::test]
+async fn test_more_than_ten_older_matches_are_not_followed() {
+    for (k, want) in [
+        (10, Verdict::Contained),
+        (11, Verdict::Stale("not_contained")),
+    ] {
+        let d = repo();
+        let p = d.path();
+        let t = t0();
+        git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+        let mut branches = Vec::new();
+        let mut w_tree = String::new();
+        for i in 0..k {
+            let b = format!("b{i}");
+            git(p, &["checkout", "-q", "-b", &b, "main"]);
+            std::fs::write(p.join("pr.tf"), "resource \"terraform_data\" \"p\" {}\n").unwrap();
+            git(p, &["add", "-A"]);
+            git_at(p, t + 10, &["commit", "-q", "-m", &format!("branch {i}")]);
+            w_tree = git(p, &["rev-parse", "HEAD^{tree}"]);
+            branches.push(b);
+        }
+        git(p, &["checkout", "-q", "main"]);
+        let written = t + 20;
+        let mut args = vec!["merge", "-q", "--no-ff", "-m", "octopus"];
+        args.extend(branches.iter().map(String::as_str));
+        git_at(p, t + 30, &args);
+        assert_eq!(git(p, &["rev-parse", "HEAD^{tree}"]), w_tree);
+        std::fs::write(p.join("later.tf"), "resource \"terraform_data\" \"l\" {}\n").unwrap();
+        commit_at(p, t + 40, "later");
+        let current = detect(p, &[], &[], false).await;
+        let mut c = Checker::new(&current);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            c.contains_hashed(absent, Some(&w_tree), Some(written), None)
+                .await,
+            want,
+            "{k} branches"
+        );
+    }
+}
+
+/// A saved plan's carried override lets through only the change over the writer it was made
+/// over: another run's write at that address since is refused again.
+#[test]
+fn test_carried_override_names_its_writer() {
+    use oxid::revision::{allow_stale_writers, stale_allowed};
+    allow_stale_writers(vec![("terraform_data.b".into(), Some("run-1".into()))]);
+    assert!(stale_allowed("terraform_data.b", Some("run-1")));
+    assert!(!stale_allowed("terraform_data.b", Some("run-2")));
+    assert!(!stale_allowed("terraform_data.c", Some("run-1")));
+    allow_stale_writers(Vec::new());
+}
