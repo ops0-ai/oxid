@@ -627,7 +627,8 @@ output; `apply -json` and
 message is `{"oxid": "<version>", "ui": "1.2"}` and `@module` is `oxid.ui`; an error is a
 diagnostic with oxid's wording and no source range; objects that leave the configuration are not refreshed before
 they are destroyed, so they have no refresh messages. `plan --json` (two dashes) is unchanged: one
-JSON document, as `oxid show --json` and `tofu show -json` write it.
+JSON document, as `oxid show --json` and `tofu show -json` write it, or, when the plan is refused
+(`stale_config`, `pin_not_satisfied`, `unsupported`), `{"format_version": "1", "error": {"code": ...}}`.
 
 `-target` (`-t`) plans only the targeted resources and what they depend on (a destroy: and what
 depends on them), so several runs can each

@@ -19,6 +19,9 @@ The steps, in order: [Upgrading from oxid 0.10](docs/migrating.md#upgrading-from
   (`actions/checkout` with `fetch-depth: 0`). Outside a git repository nothing changes, unless
   a resource was last written from a git checkout: then changing it from a copy without `.git`
   is refused too.
+- **A refused `plan --json` now writes an error document on stdout**
+  (`{"format_version": "1", "error": {"code": ...}}`, for `stale_config`, `pin_not_satisfied`
+  and `unsupported`), where 0.10 wrote nothing. The exit code is still 1.
 - **No container image.** Releases no longer publish `ghcr.io/ops0-ai/oxid`; use the release
   binaries or Homebrew. The 0.10.0 image stays where it is but gets no updates.
 - **The first 0.11 command on a 0.10 database says so** on stderr (the migrations applied, and
@@ -57,7 +60,7 @@ The steps, in order: [Upgrading from oxid 0.10](docs/migrating.md#upgrading-from
   migration is pending.
 - **History of moved resources:** `state mv` and `moved` blocks write one `move` history row
   per move, from the move itself. On PostgreSQL a move no longer rewrites the old address's
-  history rows: they stay at the old address, and `oxid state history <new address>` follows
+  history rows: they stay at the old address, and `oxid history <new address>` follows
   the move back (PostgreSQL still lists them for the old address, SQLite does not).
 - **A PostgreSQL login granted `INSERT`, `UPDATE` and `DELETE` on oxid's tables after the first
   0.11 open** also needs `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA <schema> TO <login>` and

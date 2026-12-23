@@ -4151,7 +4151,8 @@ async fn cmd_plan(
             reason: p.reason.clone(),
             trace_id: p.trace_id.clone(),
         };
-        let saved = SavedPlan {
+        let keys = state::keys::write_keys(&*backend, &ws.id).await?;
+        let mut saved = SavedPlan {
             oxid_version: env!("CARGO_PKG_VERSION").to_string(),
             workspace: ws.name.clone(),
             workspace_id: ws.id.clone(),
@@ -4167,17 +4168,27 @@ async fn cmd_plan(
             var_options: var_options(),
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
             revision: revision::current().map(|c| c.revision),
+            secrets: Vec::new(),
             plan: &plan,
             sha256: String::new(),
         };
-        let body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
+        let mut body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
+        if keys.is_some() {
+            // Only secrets the plan already holds: adds nothing at rest, and lets apply seal
+            // what it will not meet again (a remote state's sensitive outputs).
+            let ephemerals = executor::journal::scanned();
+            saved.secrets = (executor::eval::run_secrets().into_iter())
+                .filter(|s| body.contains(s.as_str()))
+                .filter(|s| !ephemerals.iter().any(|e| s.contains(e.as_str())))
+                .collect();
+            body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
+        }
         executor::journal::assert_no_ephemeral_bytes(&body)?;
         let file = PlanFile {
             format: PLAN_FILE_FORMAT.to_string(),
             sha256: sha256_hex(body.as_bytes()),
             body,
         };
-        let keys = state::keys::write_keys(&*backend, &ws.id).await?;
         if keys.is_none() {
             // `plan { enforced = true }` and a workspace not encrypted (yet).
             refuse_unencrypted(
@@ -4347,6 +4358,10 @@ struct SavedPlan<P> {
     /// and stamped with it (design 0008, 21.4).
     #[serde(default)]
     revision: Option<state::models::Revision>,
+    /// The run's secrets the plan holds, which apply may not meet again (a remote state's
+    /// sensitive outputs): what it must seal at rest. Only in a file that is itself encrypted.
+    #[serde(default)]
+    secrets: Vec<String>,
     plan: P,
     /// The file's SHA-256, from `read_plan_file`: not part of the body it covers.
     #[serde(skip)]
@@ -4590,6 +4605,7 @@ fn read_plan_file(
     let mut saved: SavedPlan<executor::engine::PlanSummary> = serde_json::from_str(&file.body)
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
     saved.made_by = saved.made_by.map(provenance::sanitize_plan_maker);
+    executor::eval::note_run_secrets(&saved.secrets);
     saved.sha256 = file.sha256;
     if let Some(origin) = origin {
         origin.made_by = saved.made_by.clone();
