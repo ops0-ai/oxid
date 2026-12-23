@@ -41,6 +41,12 @@ fn test_functions_match_opentofu_corpus() {
     let mut unsupported = 0;
     for case in cases {
         let expr_text = case["expr"].as_str().unwrap();
+        // The corpus is OpenTofu on unix; on Windows Go's filepath answers with `\` (and
+        // `~` is a drive path), so the path functions are checked by tests/platform_test.rs.
+        let os_paths = ["basename(", "dirname(", "pathexpand(", "abspath("];
+        if cfg!(windows) && os_paths.iter().any(|f| expr_text.contains(f)) {
+            continue;
+        }
         // The typed value as cty's JSON text (`tofu console` shows `jsonencode` of it, which
         // fails on an infinity), or unknown.
         let result = parse_expression_str(expr_text).and_then(|e| {

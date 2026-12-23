@@ -243,7 +243,13 @@ impl ProviderCache {
 
     /// Where a provider version is installed (see [`Self::version_dir`]).
     pub fn target(&self, namespace: &str, provider_type: &str, version: &str) -> Target {
-        let rel = Path::new(&self.host)
+        // Windows allows no `:` in a file name: a registry's port (`example.com:8443`) is
+        // written `example.com_8443` there (registry hostnames have no `_`).
+        let host = match cfg!(windows) {
+            true => self.host.replace(':', "_"),
+            false => self.host.clone(),
+        };
+        let rel = Path::new(&host)
             .join(namespace)
             .join(provider_type)
             .join(version);

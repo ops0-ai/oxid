@@ -1927,12 +1927,13 @@ fn resolve_reference(parts: &[String], ctx: &EvalContext) -> Result<Value> {
         }
         "path" => {
             let v = match name()? {
+                // `/`-separated on Windows too, as OpenTofu's (filepath.ToSlash).
                 "module" if !ctx.scope.config.dir.is_empty() => {
-                    Value::string(&ctx.scope.config.dir)
+                    Value::string(&super::functions::to_slash(&ctx.scope.config.dir))
                 }
-                "module" | "root" => Value::string(match ctx.scope.root_dir.as_str() {
-                    "" => ".",
-                    dir => dir,
+                "module" | "root" => Value::string(&match ctx.scope.root_dir.as_str() {
+                    "" => ".".to_string(),
+                    dir => super::functions::to_slash(dir),
                 }),
                 "cwd" => Value::string(&super::functions::go_getwd()?),
                 other => {

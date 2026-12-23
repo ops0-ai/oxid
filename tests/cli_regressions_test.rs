@@ -2869,12 +2869,32 @@ resource "time_sleep" "s" { create_duration = "3s" }
     });
     rx.recv_timeout(std::time::Duration::from_secs(60))
         .expect("apply never started time_sleep.s");
-    let lsof = Command::new("lsof")
-        .args(["-a", "-n", "-P", "-iTCP", "-sTCP:LISTEN", "-p"])
-        .arg(child.id().to_string())
-        .output()
-        .expect("lsof");
-    let listening = String::from_utf8_lossy(&lsof.stdout).to_string();
+    // oxid's own listening TCP sockets (the provider's, on Windows behind mutual TLS, are
+    // not oxid's): lsof, or netstat's PID column on Windows.
+    #[cfg(unix)]
+    let listening = {
+        let lsof = Command::new("lsof")
+            .args(["-a", "-n", "-P", "-iTCP", "-sTCP:LISTEN", "-p"])
+            .arg(child.id().to_string())
+            .output()
+            .expect("lsof");
+        String::from_utf8_lossy(&lsof.stdout).to_string()
+    };
+    #[cfg(windows)]
+    let listening = {
+        let netstat = Command::new("netstat")
+            .args(["-ano", "-p", "TCP"])
+            .output()
+            .expect("netstat");
+        let pid = child.id().to_string();
+        String::from_utf8_lossy(&netstat.stdout)
+            .lines()
+            .filter(|l| {
+                l.contains("LISTENING") && l.split_whitespace().last() == Some(pid.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let status = child.wait().unwrap();
     reader.join().unwrap();
     assert!(

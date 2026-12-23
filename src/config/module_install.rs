@@ -1346,18 +1346,27 @@ impl Extractor<'_> {
             // file it names, which must be inside the package.
             #[cfg(not(unix))]
             {
-                let source = path.parent().unwrap_or(self.dest).join(target);
-                let inside = source.canonicalize().ok().filter(|s| {
-                    self.dest
-                        .canonicalize()
-                        .is_ok_and(|root| s.starts_with(root) && s.is_file())
-                });
-                let Some(source) = inside else {
+                // Inside the package, lexically and where it resolves (as `check_tree`).
+                let lexical = crate::config::module_source::normalize(
+                    &Path::new(rel)
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .join(target),
+                );
+                let root = self.dest.canonicalize()?;
+                let source = (path.parent().unwrap_or(self.dest).join(target))
+                    .canonicalize()
+                    .ok()
+                    .filter(|s| !lexical.starts_with("..") && s.starts_with(&root));
+                let Some(source) = source else {
+                    bail!("symlink {rel} points outside the module package (or to nothing)");
+                };
+                if !source.is_file() {
                     bail!(
                         "symlink {rel} -> {target:?}: on Windows a module archive's symlink \
                          must name a file inside the package (it is copied)"
                     );
-                };
+                }
                 std::fs::copy(source, &path)
                     .with_context(|| format!("extracting symlink {rel}"))?;
             }

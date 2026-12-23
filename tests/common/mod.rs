@@ -15,3 +15,25 @@ pub fn pg_url() -> Option<String> {
     eprintln!("skipped: OXID_TEST_PG_URL unset");
     None
 }
+
+/// For a command whose environment is cleared: the variables Windows itself needs (sockets
+/// and DNS fail without `SystemRoot`; temp files need `TEMP`). None elsewhere.
+#[allow(dead_code)] // only the files that clear the environment use it
+pub fn system_env() -> Vec<(String, String)> {
+    let names = [
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "TEMP",
+        "TMP",
+        "ComSpec",
+        "PATHEXT",
+    ];
+    match cfg!(windows) {
+        true => names
+            .iter()
+            .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
+            .collect(),
+        false => Vec::new(),
+    }
+}

@@ -13,6 +13,8 @@ fn oxid(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env("NO_COLOR", "1")
         // No CLI configuration or plugin directories of the machine running the tests.
         .env("HOME", dir)
+        // Windows keeps the CLI configuration and plugins under %APPDATA%.
+        .env("APPDATA", dir.join("AppData"))
         .env("TF_CLI_CONFIG_FILE", dir.join("none.tfrc"))
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME")
@@ -364,12 +366,14 @@ fn test_cli_config_filesystem_mirror_and_dev_overrides() {
     std::fs::write(d.join("main.tf"), FAKE).unwrap();
     let m = d.join("mirror");
     mirror(&m);
+    // `/` in HCL strings (a `\\` starts an escape there), on Windows too.
+    let fwd = |p: &Path| p.display().to_string().replace('\\', "/");
     let config = d.join("cli.tfrc");
     std::fs::write(
         &config,
         format!(
             "provider_installation {{\n  filesystem_mirror {{\n    path    = \"{}\"\n    include = [\"example.com/acme/fake\"]\n  }}\n  direct {{\n    exclude = [\"example.com/*/*\"]\n  }}\n}}\n",
-            m.display()
+            fwd(&m)
         ),
     )
     .unwrap();
@@ -394,8 +398,8 @@ fn test_cli_config_filesystem_mirror_and_dev_overrides() {
         &config,
         format!(
             "provider_installation {{\n  dev_overrides {{\n    \"example.com/acme/other\" = \"{}\"\n  }}\n  filesystem_mirror {{\n    path = \"{}\"\n  }}\n}}\n",
-            dev.display(),
-            m.display()
+            fwd(&dev),
+            fwd(&m)
         ),
     )
     .unwrap();
@@ -412,7 +416,8 @@ fn test_cli_config_filesystem_mirror_and_dev_overrides() {
     assert!(!dev.join(".oxid-verified").exists());
     let out = ok(oxid(d, &["validate"], &env));
     assert!(
-        out.contains(&format!(" - example.com/acme/other in {}", dev.display())),
+        out.replace('\\', "/")
+            .contains(&format!(" - example.com/acme/other in {}", fwd(&dev))),
         "{out}"
     );
 
@@ -507,9 +512,13 @@ fn test_project_plugin_dir_needs_opting_in() {
     assert!(out.contains("-plugin-dir=terraform.d/plugins"), "{out}");
     assert!(!d.join(".oxid/providers/example.com").exists(), "{out}");
     // Without a provider_installation block: the user-level directory (HOME is the test
-    // directory) is searched, the project's is not.
+    // directory; on Windows %APPDATA%) is searched, the project's is not.
+    let user = match cfg!(windows) {
+        true => "AppData/terraform.d",
+        false => ".terraform.d",
+    };
     let fake = d.join(format!(
-        ".terraform.d/plugins/example.com/acme/fake/2.0.0/{}",
+        "{user}/plugins/example.com/acme/fake/2.0.0/{}",
         platform()
     ));
     std::fs::create_dir_all(&fake).unwrap();
@@ -527,7 +536,7 @@ fn test_project_plugin_dir_needs_opting_in() {
         "2.0.0",
         "{out}"
     );
-    std::fs::remove_dir_all(d.join(".terraform.d")).unwrap();
+    std::fs::remove_dir_all(d.join(user)).unwrap();
     std::fs::remove_dir_all(d.join(".oxid/providers")).unwrap();
     std::fs::remove_file(d.join(".terraform.lock.hcl")).unwrap();
     std::fs::write(d.join("main.tf"), FAKE).unwrap();

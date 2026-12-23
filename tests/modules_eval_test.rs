@@ -475,7 +475,8 @@ fn test_templatefile_and_templatestring_match_tofu_console() {
         ("rec.tpl", "${templatefile(\"REC\", {})}"),
     ]);
     let c = ctx(&ws.unwrap());
-    let p = |f: &str| d.path().join(f).display().to_string();
+    // `/` in HCL strings (a `\\` starts an escape there), on Windows too.
+    let p = |f: &str| d.path().join(f).display().to_string().replace('\\', "/");
     // The recursive template calls itself by its full path.
     std::fs::write(
         p("rec.tpl"),

@@ -1716,7 +1716,7 @@ fn to_native(path: String) -> String {
 }
 
 /// `path` with the platform's separator as `/` (Go's `filepath.ToSlash`).
-fn to_slash(path: &str) -> String {
+pub(crate) fn to_slash(path: &str) -> String {
     path.replace(std::path::MAIN_SEPARATOR, "/")
 }
 
