@@ -46,3 +46,6 @@ cdktf.out/
 
 # Product requirement docs stay local
 docs/prd/
+
+# Made by tests/functions_test.rs: a dangling symlink breaks `uses:` of the GitHub Action
+tests/fixtures/functions/links/dangling

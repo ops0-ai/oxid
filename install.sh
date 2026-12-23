@@ -60,13 +60,8 @@ fi
 
 echo "Installing oxid ${VERSION} (${OS}/${ARCH})..."
 
-URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARTIFACT}.tar.gz"
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
-
-# Download, verify against the published .sha256, then extract
-curl -fsSL "$URL" -o "${TMPDIR}/${ARTIFACT}.tar.gz"
-curl -fsSL "${URL}.sha256" -o "${TMPDIR}/${ARTIFACT}.tar.gz.sha256"
 
 if command -v sha256sum >/dev/null 2>&1; then
   SHA_CHECK="sha256sum -c"
@@ -77,20 +72,35 @@ else
   exit 1
 fi
 
-# The checksum file must cover exactly our archive (an empty file must not "pass").
-if ! grep -Eq "^[0-9a-fA-F]{64} [ *]${ARTIFACT}\.tar\.gz$" "${TMPDIR}/${ARTIFACT}.tar.gz.sha256" \
-  || [ "$(wc -l < "${TMPDIR}/${ARTIFACT}.tar.gz.sha256" | tr -d ' ')" != "1" ]; then
-  echo "Error: malformed checksum file for ${ARTIFACT}.tar.gz; aborting install" >&2
-  exit 1
-fi
+# Download $1, verify it against the published .sha256, then extract it into $TMPDIR
+fetch() {
+  local artifact=$1
+  local url="https://github.com/${REPO}/releases/download/${VERSION}/${artifact}.tar.gz"
+  curl -fsSL "$url" -o "${TMPDIR}/${artifact}.tar.gz"
+  curl -fsSL "${url}.sha256" -o "${TMPDIR}/${artifact}.tar.gz.sha256"
 
-if ! (cd "$TMPDIR" && $SHA_CHECK "${ARTIFACT}.tar.gz.sha256" >/dev/null); then
-  echo "Error: checksum verification FAILED for ${ARTIFACT}.tar.gz; aborting install" >&2
-  exit 1
-fi
-echo "Checksum verified."
+  # The checksum file must cover exactly our archive (an empty file must not "pass").
+  if ! grep -Eq "^[0-9a-fA-F]{64} [ *]${artifact}\.tar\.gz$" "${TMPDIR}/${artifact}.tar.gz.sha256" \
+    || [ "$(wc -l < "${TMPDIR}/${artifact}.tar.gz.sha256" | tr -d ' ')" != "1" ]; then
+    echo "Error: malformed checksum file for ${artifact}.tar.gz; aborting install" >&2
+    exit 1
+  fi
 
-tar xzf "${TMPDIR}/${ARTIFACT}.tar.gz" -C "$TMPDIR"
+  if ! (cd "$TMPDIR" && $SHA_CHECK "${artifact}.tar.gz.sha256" >/dev/null); then
+    echo "Error: checksum verification FAILED for ${artifact}.tar.gz; aborting install" >&2
+    exit 1
+  fi
+  echo "Checksum verified."
+
+  tar xzf "${TMPDIR}/${artifact}.tar.gz" -C "$TMPDIR"
+}
+
+fetch "$ARTIFACT"
+# A glibc older than the build's cannot run it: use the static musl build instead.
+if [ "$OS" = "linux" ] && [ -z "$LIBC" ] && ! "${TMPDIR}/oxid" --version >/dev/null 2>&1; then
+  echo "This system's glibc is too old for ${ARTIFACT}; installing the static musl build."
+  fetch "oxid-linux-musl-${ARCH}"
+fi
 
 # Install (sudo only for an INSTALL_DIR this user cannot write)
 chmod +x "${TMPDIR}/oxid"
