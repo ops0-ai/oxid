@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::process::Command;
 
-use oxid::revision::{detect, is_object_id, resolve, Checker, Verdict};
-use oxid::state::models::Revision;
+use oxid::revision::{detect, guard, is_object_id, resolve, Checker, Item, Kind, Verdict};
+use oxid::state::models::{Revision, RunWriter};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
@@ -990,20 +990,21 @@ async fn test_a_pull_request_whose_last_commit_touches_no_configuration() {
     }
 }
 
-/// A partial clone is known by its promisor remote too (git 2.50 does not always set
-/// `extensions.partialClone`).
+/// A promisor remote is detected (git 2.50 does not always set `extensions.partialClone`),
+/// apart from 0.11.0's `partial` flag, which it leaves alone; `false` is read as git reads it.
 #[tokio::test]
-async fn test_promisor_remote_is_partial_and_parents_are_detected() {
+async fn test_promisor_remote_is_detected() {
     let d = repo();
     let p = d.path();
-    std::fs::write(p.join("b.tf"), "").unwrap();
-    git(p, &["add", "-A"]);
-    git(p, &["commit", "-q", "-m", "b"]);
     let r = detect(p, &[], &[], false).await;
-    assert!(!r.repo.as_ref().unwrap().partial);
-    git(p, &["config", "remote.origin.promisor", "true"]);
+    assert!(!r.repo.as_ref().unwrap().promisor);
+    git(p, &["config", "remote.origin.promisor", "no"]);
     let r = detect(p, &[], &[], false).await;
-    assert!(r.repo.as_ref().unwrap().partial);
+    assert!(!r.repo.as_ref().unwrap().promisor);
+    git(p, &["config", "remote.origin.promisor", "yes"]);
+    let r = detect(p, &[], &[], false).await;
+    let info = r.repo.as_ref().unwrap();
+    assert!(info.promisor && !info.partial);
 }
 
 /// A grafts file (`.git/info/grafts`) that makes a writer on another branch look like this
@@ -1075,6 +1076,131 @@ async fn test_a_merge_discarding_main_then_a_retrigger_does_not_match() {
             wr.config_hash.as_deref()
         )
         .await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// An update over the writer `wr` (its commit absent, run started at `written`) through the
+/// guard, as an apply checks it: (refused reasons, warned reasons).
+async fn guard_update(
+    current: &oxid::revision::Current,
+    wr: &Revision,
+    written: i64,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let item = Item {
+        address: "terraform_data.x".into(),
+        action: "update",
+        kind: Kind::Update,
+        writer: Revision {
+            commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            dirty: Some(false),
+            worktree: Some("elsewhere".into()),
+            run_id: Some("run-w".into()),
+            ..wr.clone()
+        },
+        run: Some(RunWriter {
+            started_at: chrono::DateTime::from_timestamp(written, 0)
+                .unwrap()
+                .to_rfc3339(),
+            ..RunWriter::default()
+        }),
+        last_write: None,
+    };
+    let out = guard(current, vec![item]).await;
+    (
+        out.refused.iter().map(|f| f.reason).collect(),
+        out.warned.iter().map(|f| f.reason).collect(),
+    )
+}
+
+/// A writer on a branch since deleted (absent here) added x.tf; the main line then changed its
+/// configuration otherwise: no commit here has the writer's tree or files, so 0.11.0 says not
+/// contained. A clone with only a promisor remote (git 2.50's partial clone mark) says the
+/// same, and the update is refused (not warned, as a partial clone's would be). Shallow and
+/// `extensions.partialClone` clones keep 0.11.0's verdict (warned for an update).
+#[tokio::test]
+async fn test_guard_on_an_update_in_promisor_shallow_and_partial_clones() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    git(p, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(p.join("x.tf"), "resource \"terraform_data\" \"x\" {}\n").unwrap();
+    commit_at(p, t + 10, "x");
+    let wr = detect(p, &[], &[], false).await.revision;
+    git(p, &["checkout", "-q", "main"]);
+    git(p, &["branch", "-q", "-D", "feat"]);
+    let written = t + 20;
+    std::fs::write(p.join("y.tf"), "resource \"terraform_data\" \"y\" {}\n").unwrap();
+    commit_at(p, t + 30, "y");
+    std::fs::write(p.join("z.tf"), "resource \"terraform_data\" \"z\" {}\n").unwrap();
+    commit_at(p, t + 40, "z");
+    // A full clone: not contained, refused.
+    let current = detect(p, &[], &[], false).await;
+    assert_eq!(
+        guard_update(&current, &wr, written).await,
+        (vec!["not_contained"], vec![])
+    );
+    // Only a promisor remote: the same verdict, refused.
+    git(p, &["config", "remote.origin.promisor", "true"]);
+    let current = detect(p, &[], &[], false).await;
+    let info = current.repo.as_ref().unwrap();
+    assert!(info.promisor && !info.partial);
+    assert_eq!(
+        guard_update(&current, &wr, written).await,
+        (vec!["not_contained"], vec![])
+    );
+    git(p, &["config", "--unset", "remote.origin.promisor"]);
+    // extensions.partialClone: 0.11.0's partial_clone, warned.
+    git(p, &["config", "extensions.partialClone", "origin"]);
+    let current = detect(p, &[], &[], false).await;
+    assert_eq!(
+        guard_update(&current, &wr, written).await,
+        (vec![], vec!["partial_clone"])
+    );
+    git(p, &["config", "--unset", "extensions.partialClone"]);
+    // A depth-1 clone: 0.11.0's shallow, warned.
+    let shallow = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", p.display());
+    let dest = shallow.path().join("c");
+    git(
+        shallow.path(),
+        &["clone", "-q", "--depth", "1", &url, dest.to_str().unwrap()],
+    );
+    let current = detect(&dest, &[], &[], false).await;
+    assert_eq!(
+        guard_update(&current, &wr, written).await,
+        (vec![], vec!["shallow"])
+    );
+}
+
+/// A configuration file that is not UTF-8 hashes as 0.11.0 read it from history (lossily),
+/// while the writer's own hash is of its working tree's bytes: a squash of it is not matched
+/// by its files, as in 0.11.0.
+#[tokio::test]
+async fn test_a_non_utf8_configuration_file_hashes_as_0_11_0() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    git(p, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(p.join("bin.tfvars"), b"x = \"\xff\"\n").unwrap();
+    let w = commit_at(p, t + 10, "binary");
+    let wr = writer_at(p, &w, "main").await;
+    std::fs::create_dir(p.join("docs")).unwrap();
+    std::fs::write(p.join("docs/notes"), "moved\n").unwrap();
+    commit_at(p, t + 15, "docs");
+    let written = t + 20;
+    git(p, &["merge", "-q", "--squash", "feat"]);
+    git_at(p, t + 25, &["commit", "-q", "-m", "squash"]);
+    std::fs::write(p.join("later.tf"), "resource \"terraform_data\" \"l\" {}\n").unwrap();
+    commit_at(p, t + 30, "later");
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+    assert_eq!(
+        c.contains_hashed(absent, tree, Some(written), hash).await,
         Verdict::Stale("not_contained")
     );
 }

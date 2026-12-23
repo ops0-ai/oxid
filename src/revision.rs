@@ -40,7 +40,11 @@ pub struct Current {
 pub struct Repo {
     pub top: PathBuf,
     pub shallow: bool,
+    /// `extensions.partialClone` is set (0.11.0's test, which the verdict keeps).
     pub partial: bool,
+    /// A remote is a promisor (`remote.<name>.promisor`; git 2.50 sets only that): objects may
+    /// be missing, so no match is taken from history, but the verdict is not changed by it.
+    pub promisor: bool,
     /// The configuration directories and variable files, relative to `top` (21.4 step 4).
     pub dirs: Vec<PathBuf>,
     pub vars: Vec<PathBuf>,
@@ -298,22 +302,22 @@ pub async fn detect(
     let shallow = git_ok(&top, &["rev-parse", "--is-shallow-repository"])
         .await
         .is_some_and(|s| s.trim() == "true");
-    // git 2.50 marks a partial clone's remote (`remote.<name>.promisor`), not always
-    // `extensions.partialClone`.
     let partial = git_ok(&top, &["config", "--get", "extensions.partialClone"])
         .await
-        .is_some_and(|s| !s.trim().is_empty())
-        || git_ok(
-            &top,
-            &[
-                "config",
-                "--type=bool",
-                "--get-regexp",
-                r"^remote\..*\.promisor$",
-            ],
-        )
-        .await
-        .is_some_and(|s| s.lines().any(|l| l.trim_end().ends_with(" true")));
+        .is_some_and(|s| !s.trim().is_empty());
+    // git 2.50 marks a partial clone's remote (`remote.<name>.promisor`), not always
+    // `extensions.partialClone`.
+    let promisor = git_ok(
+        &top,
+        &[
+            "config",
+            "--type=bool",
+            "--get-regexp",
+            r"^remote\..*\.promisor$",
+        ],
+    )
+    .await
+    .is_some_and(|s| s.lines().any(|l| l.trim_end().ends_with(" true")));
 
     let worktree = {
         let mut h = Sha256::new();
@@ -340,6 +344,7 @@ pub async fn detect(
             top,
             shallow,
             partial,
+            promisor,
             dirs: rel_dirs,
             vars: rel_vars,
             yaml,
@@ -678,7 +683,7 @@ async fn contains(
                     // Without W, a shallow or partial clone may not hold the older commits
                     // with W's tree (what W reverted to), and a cut walk may not reach them: a
                     // match proves nothing there.
-                    false if repo.shallow || repo.partial || too_long => false,
+                    false if repo.shallow || repo.partial || repo.promisor || too_long => false,
                     // Without W: a tree that C's history had more than once is an old tree
                     // that came back (a revert), not W's.
                     false => matches.len() == 1 && after(matches[0].1),
@@ -694,14 +699,11 @@ async fn contains(
     // of W made after the main line moved elsewhere in the repository (W's branch may still be
     // here); the same files at a commit older than W's run mean W returned them to an older
     // state. Only on a whole history: a shallow or partial one cannot show those older commits.
-    let whole = !repo.shallow && !repo.partial;
+    let whole = !repo.shallow && !repo.partial && !repo.promisor;
     // Not when W returned the configuration to one of its ancestors' trees (see above).
     if let (true, false, Some(hash), Some(written)) = (whole, reverted, w_hash, written) {
-        match config_hash_match(repo, c, hash, written, exists).await {
-            HashMatch::Yes => return Verdict::Contained,
-            // Without W, a cut window may hide an older match: unknown.
-            HashMatch::Cut if !exists => too_long = true,
-            HashMatch::Cut | HashMatch::No => {}
+        if config_hash_match(repo, c, hash, written, exists).await {
+            return Verdict::Contained;
         }
     }
     if repo.shallow {
@@ -743,19 +745,15 @@ async fn by_time<'m>(
     (newer, older)
 }
 
-/// What [`config_hash_match`] found.
-enum HashMatch {
-    Yes,
-    No,
-    /// The window of commits read was full.
-    Cut,
-}
-
-/// The commits that touch the configuration [`config_hash_match`] reads at most (0.11.0's).
+/// The commits that touch the configuration [`config_hash_match`] reads at most (0.11.0's);
+/// debug builds take `OXID_TEST_CONFIG_WINDOW` instead.
 fn config_window() -> usize {
     #[cfg(debug_assertions)]
-    if std::env::var("OXID_TEST_HISTORY_LIMIT").is_ok() {
-        return history_limit();
+    if let Some(n) = std::env::var("OXID_TEST_CONFIG_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
     }
     100
 }
@@ -763,15 +761,9 @@ fn config_window() -> usize {
 /// Whether a commit of C's history made after `written` has exactly the configuration files
 /// whose hash is `hash`, and none made at or before it, among the newest commits that touch
 /// them ([`config_window`]); when those are all newer, the older ones are unknown: no match. A
-/// full window without W (`w_here` false) is [`HashMatch::Cut`] whatever it holds; with W
-/// here it is decided as 0.11.0 decides it.
-async fn config_hash_match(
-    repo: &Repo,
-    c: &str,
-    hash: &str,
-    written: i64,
-    w_here: bool,
-) -> HashMatch {
+/// full window without W (`w_here` false) is no match whatever it holds (an older commit with
+/// the files may lie beyond it); with W here it is decided as 0.11.0 decides it.
+async fn config_hash_match(repo: &Repo, c: &str, hash: &str, written: i64, w_here: bool) -> bool {
     let window = config_window();
     let mut args = vec![
         "log".to_string(),
@@ -794,10 +786,13 @@ async fn config_hash_match(
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let Some(log) = git_ok(&repo.top, &args).await else {
-        return HashMatch::No;
+        return false;
     };
     let lines: Vec<&str> = log.lines().collect();
     let cut = lines.len() >= window;
+    if cut && !w_here {
+        return false;
+    }
     let commits: Vec<(&str, i64)> = (lines.iter())
         .filter_map(|l| {
             let (commit, time) = l.split_once(' ')?;
@@ -815,14 +810,10 @@ async fn config_hash_match(
         }
         match time > written {
             true => newer = true,
-            false => return HashMatch::No,
+            false => return false,
         }
     }
-    match (newer && reached_older, cut && !w_here) {
-        (_, true) => HashMatch::Cut,
-        (true, false) => HashMatch::Yes,
-        (false, false) => HashMatch::No,
-    }
+    newer && reached_older
 }
 
 /// Whether `a` is an ancestor of (or is) `b`; `None` when git cannot say.
@@ -957,11 +948,12 @@ async fn hashes_of(
             list.dedup();
             let mut h = Sha256::new();
             for (path, blob) in list {
-                let data = contents.get(&blob)?;
+                // As 0.11.0 read it (text, lossily): a non-UTF-8 file hashes as it did then.
+                let data = String::from_utf8_lossy(contents.get(&blob)?);
                 h.update(path.as_bytes());
                 h.update([0]);
                 h.update((data.len() as u64).to_le_bytes());
-                h.update(data);
+                h.update(data.as_bytes());
             }
             Some(hex::encode(h.finalize()))
         });

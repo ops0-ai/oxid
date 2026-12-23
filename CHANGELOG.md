@@ -53,10 +53,11 @@
 - A saved plan is read once: the bytes checked for encryption are the bytes applied.
 - The stale-write guard refuses where history cannot show the order (it never accepts more
   than 0.11.0): with the writer's commit here, a commit with its tree made before its run
-  refuses; without it, a matching tree in a shallow or partial clone proves nothing (`shallow`,
-  `partial_clone`), and a search that reads its whole window answers `history_too_long`
-  instead of matching; git's grafts file is ignored; a partial clone
-  is also recognized by a promisor remote. Atlantis's merge checkout followed by a forge merge
+  refuses; without it, a matching tree in a shallow or partial clone (also one with only a
+  promisor remote) proves nothing, and files matched in a full window of the commits that
+  touch the configuration count for nothing; each then gets the verdict 0.11.0 gives when
+  nothing matches (a full window or a promisor-only clone: refused); git's grafts file is
+  ignored. Atlantis's merge checkout followed by a forge merge
   commit, and merges in the second the writer's run started, are refused once (pass
   `-allow-stale-for`; documented).
 - The guard reads the configuration files of many commits with two `git cat-file --batch` calls
