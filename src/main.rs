@@ -55,7 +55,7 @@ use config::types::StateBackendConfig;
 use executor::engine::{PlanOptions, ResourceEngine};
 use provider::manager::ProviderManager;
 use state::backend::StateBackend;
-use state::models::{ResourceFilter, ResourceState};
+use state::models::{ResourceFilter, ResourceState, EXPORTED_KEY};
 #[cfg(feature = "postgres")]
 use state::postgres::PostgresBackend;
 use state::query::{execute_query, QueryFormat};
@@ -3038,7 +3038,7 @@ async fn refuse_backend_changed(
     if force {
         return Ok(());
     }
-    let (_, Some(stored)) = stored_source(backend, ws).await? else {
+    let (origin, Some(stored)) = stored_source(backend, ws).await? else {
         return Ok(());
     };
     let config_path = Path::new(&cli.config);
@@ -3094,10 +3094,8 @@ async fn refuse_backend_changed(
     let Some(moved) = moved else {
         return Ok(());
     };
-    // It holds what this export writes (an earlier export pushed there): nothing to lose.
-    // shortcut: an earlier export followed by more oxid changes is not recognised (no hash of
-    // it is kept, as a hash of the state would let a query login test guesses at secrets), so
-    // that needs -force.
+    // It holds what this export writes, or oxid's last export pushed there (oxid changed more
+    // since): nothing of Terraform's to lose.
     let content = |json: &str| {
         let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
         (v.get("resources").cloned(), v.get("outputs").cloned())
@@ -3105,11 +3103,59 @@ async fn refuse_backend_changed(
     if lineage == stored.lineage && ours.is_some_and(|ours| content(ours) == content(&now)) {
         return Ok(());
     }
+    if lineage == stored.lineage && origin.exported.as_ref().is_some_and(|e| pushed(e, &now)) {
+        return Ok(());
+    }
     Err(refused(format!(
         "The Terraform state at {} was written after oxid last read it: {moved}. Someone may have \
          applied with Terraform or OpenTofu since, and their changes are not in workspace \"{}\"",
         stored.label, ws.name
     )))
+}
+
+/// What a `state export` records of the state it wrote: its lineage, serial and a SHA-256 of
+/// its instance addresses. Nothing secret: a hash of the whole state would let a login that
+/// reads `runs` (the `oxid query` role) test guesses at a sensitive value.
+fn export_fingerprint(state_json: &str) -> serde_json::Value {
+    let (lineage, serial) = state::source::lineage_serial(state_json);
+    serde_json::json!({ "lineage": lineage, "serial": serial, "addresses": addresses_sha256(state_json) })
+}
+
+/// The SHA-256 of a Terraform state's instance addresses (module, mode, type, name, key), sorted.
+fn addresses_sha256(state_json: &str) -> String {
+    use sha2::Digest;
+    let v: serde_json::Value = serde_json::from_str(state_json).unwrap_or_default();
+    let empty = Vec::new();
+    let mut addresses: Vec<String> = Vec::new();
+    for r in v["resources"].as_array().unwrap_or(&empty) {
+        for i in r["instances"].as_array().unwrap_or(&empty) {
+            let parts = [
+                &r["module"],
+                &r["mode"],
+                &r["type"],
+                &r["name"],
+                &i["index_key"],
+            ];
+            addresses.push(serde_json::json!(parts).to_string());
+        }
+    }
+    addresses.sort();
+    hex::encode(sha2::Sha256::digest(addresses.join("\n").as_bytes()))
+}
+
+/// Whether `now` is the state oxid's last export (`exported`, its fingerprint) left once pushed:
+/// its lineage, the export's serial (a copy) or two above it (what `tofu state push` leaves,
+/// measured with tofu 1.11), and the same instances. A teammate's apply after the push raises
+/// the serial past that.
+fn pushed(exported: &serde_json::Value, now: &str) -> bool {
+    let (lineage, serial) = state::source::lineage_serial(now);
+    let (Some(serial), Some(wrote)) = (serial, exported["serial"].as_u64()) else {
+        return false;
+    };
+    lineage.is_some()
+        && exported["lineage"].as_str() == lineage.as_deref()
+        && (serial == wrote || serial == wrote + 2)
+        && exported["addresses"].as_str() == Some(addresses_sha256(now).as_str())
 }
 
 /// `terraform.workspace` follows the Terraform workspace the oxid workspace was imported from.
@@ -7634,9 +7680,14 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
                 let locks = acquire_run_locks(&*backend, &ws.id, &all, cli.lock_timeout).await?;
                 let done = async {
-                    let run =
-                        begin_run(&*backend, &ws.id, "state export", 0, &run_provenance(None))
-                            .await?;
+                    // What it wrote, so that state pushed back is known as oxid's own later.
+                    let mut provenance = run_provenance(None);
+                    let details =
+                        (provenance.details).get_or_insert_with(|| serde_json::json!({ "v": 1 }));
+                    if let Some(d) = details.as_object_mut() {
+                        d.insert(EXPORTED_KEY.into(), export_fingerprint(&plain));
+                    }
+                    let run = begin_run(&*backend, &ws.id, "state export", 0, &provenance).await?;
                     let set = backend
                         .set_workspace_lineage(&ws.id, &ws.lineage, ws.serial + 3)
                         .await;

@@ -1522,7 +1522,19 @@ impl StateBackend for PostgresBackend {
         .await?
         .map(|r| -> Result<(String, String)> { Ok((r.try_get("id")?, r.try_get("operation")?)) })
         .transpose()?;
-        Ok(Origin { source, last_write })
+        let exported: Option<Option<serde_json::Value>> = sqlx::query_scalar(&format!(
+            "SELECT provenance_json->'{EXPORTED_KEY}' FROM runs
+              WHERE workspace_id = $1 AND status = 'succeeded' AND operation = 'state export'
+             ORDER BY started_at DESC LIMIT 1"
+        ))
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(Origin {
+            source,
+            last_write,
+            exported: exported.flatten(),
+        })
     }
 
     async fn workspace_with_lineage(&self, lineage: &str, except: &str) -> Result<Option<String>> {

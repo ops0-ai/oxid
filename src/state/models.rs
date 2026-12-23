@@ -69,7 +69,13 @@ pub struct Origin {
     /// The newest succeeded run that wrote state (not a plan or a pin change): its id and
     /// operation. The workspace mirrors Terraform state while that is a `sync`.
     pub last_write: Option<(String, String)>,
+    /// The newest succeeded `state export`'s [`EXPORTED_KEY`] (lineage, serial, addresses).
+    pub exported: Option<serde_json::Value>,
 }
+
+/// The key in a `state export` run's `provenance_json`: what it wrote, so that state pushed back
+/// to Terraform is known as oxid's own by the next export or take-over.
+pub const EXPORTED_KEY: &str = "exported";
 
 /// The run operations that are not oxid writing the state as its owner (`Origin::last_write`
 /// skips them), so none ends a `sync` mirror or blocks the next sync: an export's serial bump,
