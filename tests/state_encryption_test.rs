@@ -90,7 +90,7 @@ fn leaks(p: &Project, needles: &[&str]) -> Vec<String> {
     found
 }
 
-/// `pg_dump` of the project's schema, through the oxid-pg container's own client.
+/// `pg_dump` of the project's schema.
 fn pg_dump(p: &Project) -> Option<String> {
     let schema = p
         .env
@@ -99,11 +99,26 @@ fn pg_dump(p: &Project) -> Option<String> {
         .1
         .clone();
     let url = std::env::var("OXID_TEST_PG_URL").ok()?;
-    let out = std::process::Command::new("docker")
+    // The local oxid-pg container's client, else a pg_dump on PATH (CI), else a throwaway one.
+    let local = std::process::Command::new("docker")
         .args(["exec", "oxid-pg", "pg_dump", "-n", &schema])
         .arg(url.replace("127.0.0.1:5433", "127.0.0.1:5432"))
         .output()
-        .ok()?;
+        .ok()
+        .filter(|o| o.status.success());
+    let out = match local {
+        Some(o) => o,
+        None => std::process::Command::new("pg_dump")
+            .args(["-n", &schema, &url])
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("docker")
+                    .args(["run", "--rm", "--network", "host", "postgres:16", "pg_dump"])
+                    .args(["-n", &schema, &url])
+                    .output()
+            })
+            .ok()?,
+    };
     assert!(
         out.status.success(),
         "pg_dump failed: {}",
