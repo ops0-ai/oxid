@@ -83,6 +83,8 @@ pub struct RunWriter {
     pub agent: Option<String>,
     pub ci_run_url: Option<String>,
     pub hostname: Option<String>,
+    /// The configuration revision the run applied (`runs.config_*`), its `run_id` the run.
+    pub revision: Revision,
 }
 
 impl ResourceState {

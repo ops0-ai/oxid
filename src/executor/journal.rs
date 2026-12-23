@@ -742,6 +742,12 @@ impl StateWriter {
         object: Option<&serde_json::Value>,
         op: impl std::future::Future<Output = Result<ApplyResult>>,
     ) -> Result<ApplyResult> {
+        // After an interrupt (or lost locks, or a failed state write) nothing new is sent, also
+        // by a node that started before it: checked before the journal, so nothing is left.
+        if crate::state::lock::stop_requested() {
+            return Err(anyhow::Error::new(crate::state::lock::Interrupted)
+                .context(format!("{address}: not sent: the run is stopping")));
+        }
         let journaled = self.ops().get(address).is_some_and(|(_, a, _)| a == action);
         // The journal holds the object: nothing is sent if a new one (a create's planned object)
         // holds an ephemeral value. A stored object (an update's, a delete's) is not new data.

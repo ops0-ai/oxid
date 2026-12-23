@@ -304,7 +304,8 @@ impl StateBackend for SqliteBackend {
     async fn run_writers(&self, run_ids: &[String]) -> Result<HashMap<String, RunWriter>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
-            "SELECT started_at, actor, agent, ci_run_url, hostname FROM runs WHERE id = ?1",
+            "SELECT started_at, actor, agent, ci_run_url, hostname, config_commit, config_dirty,
+                    config_tree, config_worktree, config_hash FROM runs WHERE id = ?1",
         )?;
         let mut out = HashMap::new();
         for id in run_ids {
@@ -316,6 +317,14 @@ impl StateBackend for SqliteBackend {
                         agent: r.get(2)?,
                         ci_run_url: r.get(3)?,
                         hostname: r.get(4)?,
+                        revision: Revision {
+                            commit: r.get(5)?,
+                            dirty: r.get(6)?,
+                            tree: r.get(7)?,
+                            worktree: r.get(8)?,
+                            config_hash: r.get(9)?,
+                            run_id: Some(id.clone()),
+                        },
                     })
                 })
                 .optional()?;

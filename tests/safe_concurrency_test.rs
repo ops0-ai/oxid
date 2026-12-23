@@ -705,6 +705,8 @@ fn squash_merge_is_contained(db: &Db) {
     write(&feat, &config(&[("r", "1"), ("x", "f")]));
     commit(&feat, "feature");
     ok(w.apply(&feat, &[]));
+    // A squash is made after the branch's apply (a later second).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     git(&main, &["fetch", "-q", feat.to_str().unwrap(), "main:feat"]);
     git(&main, &["merge", "-q", "--squash", "feat"]);
     commit(&main, "squash");
@@ -1257,4 +1259,137 @@ both!(
     workspace_select_without_working_dir,
     workspace_select_without_working_dir_sqlite,
     workspace_select_without_working_dir_postgres
+);
+
+// ─── Depth-1 writes, squashes after the main line moved, pins (QA follow-ups) ───
+
+/// A depth-1 update keeps the writer it could not check; an older full checkout that contains
+/// that writer but not the depth-1 run's commit would undo the update: refused. The depth-1
+/// flow itself keeps updating (each next commit has the last run's commit as its parent).
+fn shallow_write_is_not_undone_by_an_older_checkout(db: &Db) {
+    let w = World::new(db);
+    let main = old_base(&w, &[("r", "v1")]);
+    // The two commits come after the base's apply, as later commits do.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&main, &config(&[("r", "v2")]));
+    let c2 = commit(&main, "v2");
+    write(&main, &config(&[("r", "v3")]));
+    commit(&main, "v3");
+    let shallow = checkout(&w, &main, "shallow", &["--depth=1"]);
+    let t = ok(w.apply(&shallow, &[]));
+    assert!(t.contains("cannot be checked"), "{t}");
+    let input = |w: &World| {
+        w.query(&main, "SELECT attributes_json FROM resources")[0]["attributes_json"]["input"]
+            .to_string()
+    };
+    assert!(input(&w).contains("v3"));
+    // An older full checkout (at v2): it contains the kept writer, not the depth-1 run's commit.
+    let old = checkout(&w, &main, "old", &[]);
+    git(&old, &["checkout", "-q", &c2]);
+    let t = fails(w.apply(&old, &[]));
+    assert!(t.contains("terraform_data.r (update)"), "{t}");
+    assert!(t.contains("last changed by a run whose commit"), "{t}");
+    assert_eq!(w.refused_code(&old), "stale_config");
+    assert!(input(&w).contains("v3"), "v3 kept");
+    // The next depth-1 job (a child of the last run's commit) still updates.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&main, &config(&[("r", "v4")]));
+    commit(&main, "v4");
+    let next = checkout(&w, &main, "next", &["--depth=1"]);
+    ok(w.apply(&next, &[]));
+    assert!(input(&w).contains("v4"));
+}
+both!(
+    shallow_write_is_not_undone_by_an_older_checkout,
+    shallow_write_is_not_undone_by_an_older_checkout_sqlite,
+    shallow_write_is_not_undone_by_an_older_checkout_postgres
+);
+
+/// A branch squash-merged after the main line moved elsewhere in the repository (not in the
+/// configuration's files): the main line's next change is contained by the configuration files'
+/// hash. Moved in the configuration's own directory: refused, one -allow-stale-for takes the
+/// resource over, and later changes need no flag.
+fn squash_after_main_moved(db: &Db) {
+    let w = World::new(db);
+    let main = old_base(&w, &[("r", "1")]);
+    let feat = checkout(&w, &main, "feat", &[]);
+    write(&feat, &config(&[("r", "1"), ("x", "f")]));
+    commit(&feat, "feature");
+    ok(w.apply(&feat, &[]));
+    // The main line moves outside the configuration (a file in another directory).
+    std::fs::create_dir_all(main.join("docs")).unwrap();
+    std::fs::write(main.join("docs/notes.txt"), "moved\n").unwrap();
+    commit(&main, "docs");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(&main, &["fetch", "-q", feat.to_str().unwrap(), "main:feat"]);
+    git(&main, &["merge", "-q", "--squash", "feat"]);
+    commit(&main, "squash");
+    git(&main, &["branch", "-q", "-D", "feat"]);
+    let fresh = checkout(&w, &main, "fresh", &[]);
+    write(&fresh, &config(&[("r", "1"), ("x", "g")]));
+    commit(&fresh, "change x");
+    ok(w.apply(&fresh, &[]));
+
+    // Moved in the configuration's own files: a human takes the resource over once.
+    git(
+        &main,
+        &[
+            "pull",
+            "-q",
+            "--no-rebase",
+            "--no-edit",
+            fresh.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let feat2 = checkout(&w, &main, "feat2", &[]);
+    std::fs::write(feat2.join("y.tf"), config(&[("y", "f")])).unwrap();
+    commit(&feat2, "feature 2");
+    ok(w.apply(&feat2, &[]));
+    std::fs::write(main.join("other.tf"), config(&[("o", "1")])).unwrap();
+    commit(&main, "other");
+    ok(w.apply(&main, &["-target=terraform_data.o"]));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(
+        &main,
+        &["fetch", "-q", feat2.to_str().unwrap(), "main:feat2"],
+    );
+    git(&main, &["merge", "-q", "--squash", "feat2"]);
+    commit(&main, "squash 2");
+    git(&main, &["branch", "-q", "-D", "feat2"]);
+    let fresh2 = checkout(&w, &main, "fresh2", &[]);
+    std::fs::write(fresh2.join("y.tf"), config(&[("y", "g")])).unwrap();
+    commit(&fresh2, "change y");
+    let t = fails(w.apply(&fresh2, &[]));
+    assert!(
+        t.contains("terraform_data.y (update)") && t.contains("once"),
+        "{t}"
+    );
+    ok(w.apply(&fresh2, &["-allow-stale-for=terraform_data.y"]));
+    std::fs::write(fresh2.join("y.tf"), config(&[("y", "h")])).unwrap();
+    commit(&fresh2, "change y again");
+    ok(w.apply(&fresh2, &[]));
+}
+both!(
+    squash_after_main_moved,
+    squash_after_main_moved_sqlite,
+    squash_after_main_moved_postgres
+);
+
+/// Advance mode: a full apply with no changes still moves the pin to its commit, recorded.
+fn pin_advances_without_changes(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    ok(w.run(&main, &["workspace", "pin", "HEAD", "-advance"]));
+    std::fs::write(main.join("README.md"), "docs only\n").unwrap();
+    let next = commit(&main, "readme");
+    let t = ok(w.apply(&main, &[]));
+    assert!(t.contains("pin advanced to"), "{t}");
+    let pin = w.query(&main, "SELECT pin_commit FROM workspaces");
+    assert_eq!(pin[0]["pin_commit"], next.as_str());
+}
+both!(
+    pin_advances_without_changes,
+    pin_advances_without_changes_sqlite,
+    pin_advances_without_changes_postgres
 );
