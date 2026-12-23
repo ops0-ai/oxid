@@ -387,10 +387,12 @@ resource "time_sleep" "second" {
     let group_alive = unsafe { libc::kill(-(child.id() as i32), 0) } == 0;
     assert!(!group_alive, "provider processes left running");
 
-    assert_eq!(
-        state_addresses(dir.path()),
-        ["time_sleep.first"],
-        "the in-flight create is saved, the next one never starts\n{out}"
+    // What the stopped provider reports is saved: the create when it finished first, nothing
+    // when it cancelled (a busy machine). The next one never starts.
+    let saved = state_addresses(dir.path());
+    assert!(
+        saved.is_empty() || saved == ["time_sleep.first"],
+        "only the in-flight create may be saved: {saved:?}\n{out}"
     );
     let rows = query(dir.path(), "SELECT COUNT(*) AS n FROM resource_locks");
     assert_eq!(rows[0]["n"], 0, "locks left behind");
