@@ -77,6 +77,12 @@ pub struct Origin {
 /// to Terraform is known as oxid's own by the next export or take-over.
 pub const EXPORTED_KEY: &str = "exported";
 
+/// How far above the workspace serial (the highest it imported, synced or wrote) an export's
+/// serial is. A teammate's Terraform applies count up from the state oxid read, one or so each,
+/// so none lands on the export's serial or the two above it that `tofu state push` leaves.
+/// Terraform and OpenTofu need only a higher serial on push: a gap is harmless.
+pub const EXPORT_STEP: i64 = 1000;
+
 /// The run operations that are not oxid writing the state as its owner (`Origin::last_write`
 /// skips them), so none ends a `sync` mirror or blocks the next sync: an export's serial bump,
 /// a journal row cleared, values decrypted in place (or, with `-lost-key`, dropped: a sync
@@ -1619,9 +1625,10 @@ impl TfState {
             version: Some(4),
             // The OpenTofu language version oxid implements (Terraform 1.5 reads it too).
             terraform_version: Some(crate::config::loader::OPENTOFU_LANGUAGE_VERSION.to_string()),
-            // Above every serial the workspace held (an imported state keeps its own): a
-            // push back over that state is accepted without `-force`.
-            serial: Some(workspace.serial + 1),
+            // Far above every serial the workspace held or wrote (an imported state keeps its
+            // own): a push back over that state is accepted without `-force`, and no Terraform
+            // apply from that state reaches it, so it identifies this export ([`EXPORT_STEP`]).
+            serial: Some(workspace.serial + EXPORT_STEP),
             lineage: Some(workspace.lineage.clone()),
             outputs: tf_outputs,
             resources,

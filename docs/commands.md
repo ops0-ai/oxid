@@ -902,9 +902,11 @@ tofu plan                                  # No changes.
 leaves a partial file and never replaces one: if a `terraform.tfstate` from before oxid is
 still there, move it away first (or export to another name). For a remote backend, push it after `init`:
 `terraform state push terraform.tfstate`. A workspace imported from Terraform state keeps that
-state's lineage and serial, and each export writes a serial above every one before it (and above
-what `tofu state push` leaves in the backend), so the push needs no `-force`, also right after the
-import. Because such a push takes it without question, export first reads the Terraform state
+state's lineage and serial, and each export writes a serial 1000 above the highest one the
+workspace imported, synced or wrote (so above what `tofu state push` leaves in the backend), so
+the push needs no `-force`, also right after the import. Terraform and OpenTofu only require a
+higher serial on push, so the gap is harmless; it keeps a teammate's apply from the state oxid
+read from ever reaching an export's serial. Because such a push takes it without question, export first reads the Terraform state
 the workspace was imported or synced from (the configured backend, or the file) and refuses
 (`backend_changed`) when it was written after oxid last read it (a higher serial or another
 lineage, and neither what this export writes nor oxid's last export as a push leaves it: its

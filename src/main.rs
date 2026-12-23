@@ -3146,7 +3146,8 @@ fn addresses_sha256(state_json: &str) -> String {
 /// Whether `now` is the state oxid's last export (`exported`, its fingerprint) left once pushed:
 /// its lineage, the export's serial (a copy) or two above it (what `tofu state push` leaves,
 /// measured with tofu 1.11), and the same instances. A teammate's apply after the push raises
-/// the serial past that.
+/// the serial past that, and one from the state before the export stays far below it
+/// ([`state::models::EXPORT_STEP`]).
 fn pushed(exported: &serde_json::Value, now: &str) -> bool {
     let (lineage, serial) = state::source::lineage_serial(now);
     let (Some(serial), Some(wrote)) = (serial, exported["serial"].as_u64()) else {
@@ -7672,10 +7673,11 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     std::io::stdout().write_all(&json)?;
                 }
             }
-            // Once written: the export has serial + 1, and `tofu state push` of serial S leaves
-            // S + 2 in the backend (measured, tofu 1.11), so the next export must be above
+            // Once written: the export has serial + EXPORT_STEP, and `tofu state push` of serial S
+            // leaves S + 2 in the backend (measured, tofu 1.11), so the next export must be above
             // that, or tofu refuses it as older. A write: in a run of its own under the
             // workspace lock. A login that cannot write is only warned.
+            let exported_serial = state::source::lineage_serial(&plain).1.unwrap_or(0) as i64;
             let bumped = async {
                 let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
                 let locks = acquire_run_locks(&*backend, &ws.id, &all, cli.lock_timeout).await?;
@@ -7689,7 +7691,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     }
                     let run = begin_run(&*backend, &ws.id, "state export", 0, &provenance).await?;
                     let set = backend
-                        .set_workspace_lineage(&ws.id, &ws.lineage, ws.serial + 3)
+                        .set_workspace_lineage(&ws.id, &ws.lineage, exported_serial + 2)
                         .await;
                     let status = if set.is_ok() { "succeeded" } else { "failed" };
                     let finished = finish_run(&*backend, &run, status, 0, 0, None, None).await;

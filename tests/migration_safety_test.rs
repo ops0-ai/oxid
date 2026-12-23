@@ -31,6 +31,16 @@ fn teammate_write(json: &str) -> String {
     serde_json::to_string_pretty(&v).unwrap()
 }
 
+/// `json` after a teammate's in-place update: serial up by one, an attribute changed, the same
+/// resource instances.
+fn teammate_update(json: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    v["resources"][0]["instances"][0]["attributes"]["input"] =
+        serde_json::json!({ "value": "changed by a teammate", "type": "string" });
+    serde_json::to_string_pretty(&v).unwrap()
+}
+
 fn dbs() -> Vec<Db> {
     let mut dbs = vec![Db::Sqlite];
     dbs.extend(Db::pg());
@@ -118,5 +128,33 @@ fn export_and_take_over_refuse_a_newer_terraform_write() {
         p.write("terraform.tfstate", &other);
         let t = p.fails(&["state", "export"]);
         assert!(t.contains("its lineage is 00000000-"), "{t}");
+    }
+}
+
+/// An export that was never pushed, then a teammate's in-place update (the same instances):
+/// the export's serial is far above the state's, so the update is not taken for that export.
+#[test]
+fn unpushed_export_then_teammate_update_is_refused() {
+    for db in dbs() {
+        let p = Project::new(&db, ONE);
+        let imported = tfstate();
+        p.write("terraform.tfstate", &imported);
+        p.ok(&["init"]);
+        let ours = p.stdout(&["state", "export"]);
+        let serial = |json: &str| {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["serial"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(serial(&ours), serial(&imported) + 1000, "{ours}");
+        // Not pushed: tofu still holds the imported state, and a teammate updates in place.
+        for _ in 0..3 {
+            let now = std::fs::read_to_string(p.join("terraform.tfstate")).unwrap();
+            p.write("terraform.tfstate", &teammate_update(&now));
+            let t = p.fails(&["state", "export"]);
+            assert!(t.contains("was written after oxid last read it"), "{t}");
+            let t = p.fails(&["apply", "-auto-approve", "-take-over"]);
+            assert!(t.contains("was written after oxid last read it"), "{t}");
+        }
     }
 }

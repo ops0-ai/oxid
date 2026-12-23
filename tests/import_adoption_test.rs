@@ -122,7 +122,9 @@ fn keeps_lineage_and_serial(db: &Db) {
     p.ok(&["state", "export", "-out", "back.tfstate"]);
     let back = json_file(&p, "back.tfstate");
     assert_eq!(back["lineage"], lineage);
-    assert_eq!(back["serial"], 8);
+    // 1000 above the imported 7, not 8: no Terraform apply from serial 7 reaches it, so a push
+    // of it is known as oxid's own export later (`EXPORT_STEP`).
+    assert_eq!(back["serial"], 1007);
     // Another state into the workspace, now not empty, is refused; its lineage stays.
     p.write(
         "other.tfstate",

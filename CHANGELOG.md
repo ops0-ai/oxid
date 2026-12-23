@@ -143,6 +143,10 @@
   export records its lineage, serial and a hash of its instance addresses, nothing secret), also
   after oxid applied more. `-force` goes ahead; a state piped in on standard input is not
   checked.
+- **`oxid state export` writes a serial 1000 above the highest one the workspace imported,
+  synced or wrote** (0.11.0: one above). No Terraform apply from the state oxid read reaches it,
+  so a later export or take-over can tell a pushed export from a teammate's apply. Terraform and
+  OpenTofu only require a higher serial on `state push`; the gap is harmless.
 - Docs: where the state goes (`.oxid/oxid.db`, or `OXID_DATABASE_URL` set before the first
   `init`), `init` before `plan` in the preflight, how to stop Terraform writers per backend, that
   an imported workspace is writable at once, checking serials before a rollback push, and keeping
