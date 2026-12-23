@@ -1152,9 +1152,14 @@ impl ResourceEngine {
             };
             // A refresh-only plan changes nothing, marks neither.
             let unchanged = change.action == ResourceAction::NoOp && !opts.refresh_only;
+            // A changed row is written with its stored provider: recorded after it too.
+            let rewritten = matches!(
+                change.action,
+                ResourceAction::Update | ResourceAction::Replace
+            );
             if let Some(row) = stored_providers
                 .get(change.address.as_str())
-                .filter(|_| unchanged)
+                .filter(|_| unchanged || rewritten)
             {
                 change.save_provider =
                     self.moved_provider(row, &change.provider_source, &provider_map);
@@ -10753,6 +10758,30 @@ pub async fn save_upgraded_states(
         let saved = save_unchanged_row(backend, workspace_id, change, expected, run_id).await;
         backend.release_locks(&ids).await?;
         saved?;
+    }
+    // A row an update wrote keeps its stored provider (the row writes leave it): the instance
+    // the plan used is recorded now. Only a row this apply wrote (its version moved); a
+    // replacement's new row has it already.
+    for change in plan
+        .changes
+        .iter()
+        .filter(|c| c.action != ResourceAction::NoOp)
+    {
+        let Some(to) = change.save_provider.as_deref() else {
+            continue;
+        };
+        let Some(row) = backend.get_resource(workspace_id, &change.address).await? else {
+            continue;
+        };
+        if row.provider_source != to && Some(row.version) != change.prior_version {
+            (backend.record_resource_provider(
+                workspace_id,
+                &change.address,
+                &row.provider_source,
+                to,
+            ))
+            .await?;
+        }
     }
     Ok(())
 }
