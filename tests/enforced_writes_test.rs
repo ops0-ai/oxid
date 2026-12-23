@@ -2032,6 +2032,20 @@ async fn e2e_two_scoped_writers() {
         now
     };
 
+    // A scoped writer replaces its own resource: the new object is saved, not left errored.
+    let o = cli.run(
+        &urls[0].1,
+        &[
+            "apply",
+            "-auto-approve",
+            "-replace=module.team_a.terraform_data.r",
+            "-target",
+            "module.team_a",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let after = env.rows("SELECT count(*) AS n FROM resource_history WHERE address = 'module.team_a.terraform_data.r' AND action = 'replace-create'").await;
+    assert_eq!(after, vec![json!({"n": 1})], "{}", text(&o));
     // Team A applying team B's change: refused before any provider apply.
     cli.set("team_b", "v3");
     let o = cli.run(

@@ -317,7 +317,7 @@ LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 BEGIN
   IF scoped AND (action IS NULL OR NOT action = ANY (ARRAY['create', 'update', 'delete',
       'replace', 'read', 'no-op', 'import', 'refresh', 'taint', 'untaint', 'replace-provider',
-      'move', 'deposed', 'forget', 'replace-destroy', 'recover'])) THEN
+      'move', 'deposed', 'forget', 'replace-destroy', 'replace-create', 'recover'])) THEN
     RAISE EXCEPTION USING ERRCODE = 'OXW04',
       MESSAGE = format('history action %s is not one oxid writes', COALESCE(action, 'NULL'));
   END IF;
@@ -382,7 +382,7 @@ BEGIN
     IF scoped THEN
       -- Rule 4: the columns scopes read describe the address.
       IF NOT COALESCE(act, 'update') IN ('create', 'update', 'replace', 'read', 'no-op',
-          'import', 'refresh', 'taint', 'untaint', 'recover', 'move') THEN
+          'import', 'refresh', 'taint', 'untaint', 'recover', 'move', 'replace-create') THEN
         RAISE EXCEPTION USING ERRCODE = 'OXW04',
           MESSAGE = format('%s: a row write is not a %s', addr, act);
       END IF;
