@@ -86,24 +86,44 @@ pub fn query_view_schema(schema: &str) -> Result<String> {
     Ok(views)
 }
 
-/// Body of `<views>.oxid_redact(attrs, marks)`: `attrs` with every top-level attribute a mark
-/// in `marks` (a `sensitive_attrs` array) points into replaced by `"(sensitive value)"`. Fails
-/// closed: NULL when either is not of the expected shape or a mark is not a string. As
-/// `sqlite::redact_sql`.
-/// Its own search path: it sees raw values, so a caller's search path must not choose the
-/// functions and operators it runs.
-const REDACT_FUNCTION_BODY: &str = "RETURNS jsonb LANGUAGE sql IMMUTABLE
-SET search_path = pg_catalog, pg_temp AS $f$
+/// Source of `<views>.oxid_redact(attrs, marks)`: `attrs` with every top-level attribute a mark
+/// in `marks` (a `sensitive_attrs` array) points into, and every other one (but `id`) with a
+/// string that shows a string of those (a provider's copy, `terraform_data.output`: equal, or
+/// containing one of 4+ characters, as `engine::Secrets`), replaced by `"(sensitive value)"`.
+/// Fails closed: NULL when either is not of the expected shape or a mark is not a string. As
+/// `sqlite::redact_sql` (the words of a dynamic value's type are no secret).
+/// `oxid query` refuses views whose function has another source (made by an earlier version).
+const REDACT_SQL: &str = "
 SELECT CASE
   WHEN jsonb_typeof(attrs) IS DISTINCT FROM 'object'
     OR jsonb_typeof(marks) IS DISTINCT FROM 'array' THEN NULL
   WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(marks) e WHERE jsonb_typeof(e) <> 'string')
     THEN NULL
   ELSE attrs || COALESCE((SELECT jsonb_object_agg(k, to_jsonb('(sensitive value)'::text))
-    FROM (SELECT DISTINCT split_part(m, '[', 1) AS k FROM jsonb_array_elements_text(marks) m) s
+    FROM (SELECT split_part(m, '[', 1) AS k FROM jsonb_array_elements_text(marks) m
+      UNION SELECT t.key FROM jsonb_each(attrs) t
+      WHERE t.key <> 'id' AND EXISTS (SELECT 1
+        FROM jsonb_path_query(t.value, 'strict $.**') l,
+          (SELECT split_part(m, '[', 1) AS mk FROM jsonb_array_elements_text(marks) m) m,
+          jsonb_path_query(attrs -> m.mk, 'strict $.**') s
+        WHERE m.mk <> 'id' AND jsonb_typeof(l) = 'string' AND jsonb_typeof(s) = 'string'
+          AND s #>> '{}' NOT IN ('', 'bool', 'number', 'string', 'dynamic', 'list', 'map',
+            'set', 'object', 'tuple')
+          AND (l #>> '{}' = s #>> '{}'
+            OR (length(s #>> '{}') >= 4 AND strpos(l #>> '{}', s #>> '{}') > 0)))) s
     WHERE attrs ? k), '{}'::jsonb)
 END
-$f$";
+";
+
+/// The rest of `CREATE FUNCTION <views>.oxid_redact(attrs jsonb, marks jsonb)`: its own search
+/// path, as it sees raw values, so a caller's search path must not choose the functions and
+/// operators it runs.
+fn redact_function_body() -> String {
+    format!(
+        "RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp \
+         AS $f${REDACT_SQL}$f$"
+    )
+}
 
 /// A column of a query view of `table` (read as `r`): secrets redacted, as
 /// `sqlite::QUERY_REDACTIONS`. Sensitive attributes and outputs read `(sensitive value)`;
@@ -474,7 +494,10 @@ impl PostgresBackend {
                  RAISE EXCEPTION 'schema {views} is not owned by oxid''s database user'; \
                  END IF; END $$"
             ),
-            format!("CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {REDACT_FUNCTION_BODY}"),
+            format!(
+                "CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb) {}",
+                redact_function_body()
+            ),
         ]);
         for table in &tables {
             let select = query_view_select(&mut tx, &views, schema, table).await?;
@@ -2521,17 +2544,21 @@ impl StateBackend for PostgresBackend {
                           AND EXISTS (SELECT 1 FROM pg_class h WHERE h.relnamespace = n.oid
                               AND h.relname = 'resource_history' AND h.relkind = 'r')
                           AND has_any_column_privilege(c.oid, 'SELECT'))
+                    AND (SELECT prosrc FROM pg_proc
+                        WHERE oid = to_regprocedure($1 || '.oxid_redact(jsonb,jsonb)')) = $3
                     AND set_config('search_path', $1, true) IS NOT NULL",
             )
             .bind(&views)
             .bind(oxid_tables())
+            .bind(REDACT_SQL)
             .fetch_one(&mut *tx)
             .await
             .context("Failed to check the query role's access")?;
             if !ready {
                 anyhow::bail!(
                     "oxid query reads state through redacted views that the query role {} \
-                     cannot use yet (or it can still read the tables themselves); re-run \
+                     cannot use yet (or an earlier oxid made them, or it can still read the \
+                     tables themselves); re-run \
                      `oxid state setup-query-role` as the oxid database user",
                     self.query_role
                 );

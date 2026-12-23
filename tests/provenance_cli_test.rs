@@ -1103,40 +1103,50 @@ fn test_cli_exit_paths_export_the_root_span() {
 #[test]
 fn test_cli_interrupted_apply_exports_the_root_span() {
     let db = Db::Sqlite;
-    let dir = project(&db, CONFIG);
-    let d = dir.path();
-    let collector = Collector::start();
-    let resume = d.join("resume");
-    let mut env = collector.env();
-    env.push(("OXID_TEST_FAULT", "pause-before-outputs:run".to_string()));
-    env.push(("OXID_TEST_PAUSE_FILE", resume.display().to_string()));
-    let mut child = command(&db, d, APPLY, &refs(&env))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Paused holding its locks, before the outputs: both rows saved, the run (which ends after
-    // the outputs) still running.
-    wait_for(
-        &db,
-        d,
-        "SELECT id FROM runs WHERE status = 'running' AND (SELECT COUNT(*) FROM resources) = 2",
-    );
-    // SAFETY: signals the oxid process this test started.
-    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    // Resumed once the interrupt is seen.
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
-    let mut seen = String::new();
-    while !seen.contains("Interrupt received") {
-        let mut line = String::new();
-        assert!(stderr.read_line(&mut line).unwrap() > 0, "{seen}");
-        seen.push_str(&line);
+    // Again, at most three times in all, while the flush was cut off at its 2 s cap: against a
+    // collector that answers at once only a stalled host (CI, these tests run in parallel)
+    // makes it that slow, which shows nothing about what oxid sends.
+    for attempt in 1..=3 {
+        let dir = project(&db, CONFIG);
+        let d = dir.path();
+        let collector = Collector::start();
+        let resume = d.join("resume");
+        let mut env = collector.env();
+        env.push(("OXID_TEST_FAULT", "pause-before-outputs:run".to_string()));
+        env.push(("OXID_TEST_PAUSE_FILE", resume.display().to_string()));
+        let mut child = command(&db, d, APPLY, &refs(&env))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Paused holding its locks, before the outputs: both rows saved, the run (which ends
+        // after the outputs) still running.
+        wait_for(
+            &db,
+            d,
+            "SELECT id FROM runs WHERE status = 'running' AND (SELECT COUNT(*) FROM resources) = 2",
+        );
+        // SAFETY: signals the oxid process this test started.
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+        // Resumed once the interrupt is seen.
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut seen = String::new();
+        while !seen.contains("Interrupt received") {
+            let mut line = String::new();
+            assert!(stderr.read_line(&mut line).unwrap() > 0, "{seen}");
+            seen.push_str(&line);
+        }
+        std::fs::write(&resume, "").unwrap();
+        stderr.read_to_string(&mut seen).unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(130), "{}{seen}", text(&o));
+        if seen.contains("(timeout) failed") && attempt < 3 {
+            continue;
+        }
+        let names = collector.span_names();
+        assert!(names.iter().any(|n| n == "oxid"), "{names:?}\n{seen}");
+        return;
     }
-    std::fs::write(&resume, "").unwrap();
-    let o = child.wait_with_output().unwrap();
-    assert_eq!(o.status.code(), Some(130), "{}", text(&o));
-    let names = collector.span_names();
-    assert!(names.iter().any(|n| n == "oxid"), "{names:?}");
 }
 
 // ─── Section 8's queries, as documented ──────────────────────────────────────

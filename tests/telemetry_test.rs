@@ -197,6 +197,23 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// oxid's cap on the flush at exit (`telemetry::otel::FLUSH_CAP`).
+const FLUSH_CAP: Duration = Duration::from_secs(2);
+
+/// `attempt` (a run and how long it took) again, at most three times in all, while it took
+/// the whole flush cap: against a collector that answers at once only a stalled host (CI)
+/// makes a run that slow, and its exports are then cut off, so it shows nothing about what
+/// oxid sends. Every assertion still holds for the attempt kept.
+fn unstalled<T>(mut attempt: impl FnMut() -> (T, Duration)) -> (T, Duration) {
+    for _ in 1..3 {
+        let (t, time) = attempt();
+        if time < FLUSH_CAP {
+            return (t, time);
+        }
+    }
+    attempt()
+}
+
 /// A port nothing listens on.
 fn dead_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -649,11 +666,12 @@ fn test_otel_hostile_collectors_never_change_the_run() {
         Answer::Huge,
         Answer::Garbage,
     ] {
-        let collector = Collector::start(answer);
-        let (o, time) = apply(
-            workspace(2, "").path(),
-            &refs(&otel_env(&collector.endpoint())),
-        );
+        let ((collector, o), time) = unstalled(|| {
+            let collector = Collector::start(answer);
+            let dir = workspace(2, "");
+            let (o, time) = apply(dir.path(), &refs(&otel_env(&collector.endpoint())));
+            ((collector, o), time)
+        });
         succeeded(&o);
         assert_eq!(o.stdout.len(), off.stdout.len(), "{answer:?}");
         // A 200 with a body nobody reads is a success; every other answer is one warning.
@@ -844,11 +862,15 @@ fn test_otel_root_span_status_and_command() {
 #[test]
 fn test_otel_zero_queue_size_is_one_warning_and_the_default() {
     let _serial = serial();
-    let collector = Collector::start(Answer::Ok);
-    let mut env = otel_env(&collector.endpoint());
-    env.push(("OTEL_BSP_MAX_QUEUE_SIZE", "0".to_string()));
-    env.push(("OTEL_BLRP_MAX_QUEUE_SIZE", "0".to_string()));
-    let (o, _) = apply(workspace(3, "").path(), &refs(&env));
+    let ((collector, o), _) = unstalled(|| {
+        let collector = Collector::start(Answer::Ok);
+        let mut env = otel_env(&collector.endpoint());
+        env.push(("OTEL_BSP_MAX_QUEUE_SIZE", "0".to_string()));
+        env.push(("OTEL_BLRP_MAX_QUEUE_SIZE", "0".to_string()));
+        let dir = workspace(3, "");
+        let (o, time) = apply(dir.path(), &refs(&env));
+        ((collector, o), time)
+    });
     succeeded(&o);
     assert_eq!(warnings(&o), 2, "{}", stderr(&o));
     assert!(

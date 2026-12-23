@@ -113,6 +113,14 @@
   records the new provider instance on every instance, unchanged ones included (no provider
   call), as OpenTofu does; `state export` refuses a resource whose rows still name two
   provider configurations, a state OpenTofu cannot read.
+- **`oxid query` and history no longer show a sensitive value a provider copied into another
+  attribute of the same resource** (`terraform_data.output` holding a sensitive `input`, whole,
+  inside a list or map, or inside a longer string). Without an encryption key, 0.10 and 0.11.0
+  showed it in plain text in `resources.attributes_json` and `resource_history`. History rows
+  written by 0.11.0 and earlier keep what they stored. On PostgreSQL, `oxid query` refuses the
+  query views an earlier version made until `oxid state setup-query-role` is run again.
+- Tests: the OpenTelemetry tests that count what a collector receives re-run an attempt whose
+  flush a stalled CI host cut off at its 2 s cap, instead of failing on it.
 
 ## v0.11.0 (2026-12-23)
 

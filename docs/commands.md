@@ -851,7 +851,11 @@ in state as `tainted`; the next plan replaces it.
 
 `oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) every
 top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
-when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, as does a sensitive output's
+when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, and so does every other
+attribute but `id` with a string that shows one of those values (equal to it, or containing it
+when it has 4 characters or more), such as `terraform_data.output` holding a sensitive `input`
+or a `title` built from a sensitive `prefix` (a copy in another resource, with no mark of its
+own, is shown). So does a sensitive output's
 `output_value`; `resources.private` and `pending_ops.planned_json` read NULL. History rows are
 masked when written and shown as stored (`stored_masked` = 1), so a replaced or deleted resource's
 non-secret attributes stay readable. Rows written by earlier versions (`stored_masked` NULL; before
@@ -862,7 +866,9 @@ Terraform state carry only the marks that state recorded. Error messages (`runs.
 `run_resources.error_message`) are shown as stored: a provider error that quotes a value can
 show it. On SQLite
 the query runs on an in-memory copy of the tables it names, redacted, never on the state
-file; on PostgreSQL naming the tables themselves (`<schema>.resources`) is refused. The database itself still holds these values in plain text, as Terraform state does
+file; on PostgreSQL naming the tables themselves (`<schema>.resources`) is refused, and so are
+query views an earlier oxid made (from 0.11.1, re-run `oxid state setup-query-role` after
+upgrading). The database itself still holds these values in plain text, as Terraform state does
 (on PostgreSQL sensitive outputs are encrypted): anyone who can open `.oxid/oxid.db` or log in
 as oxid's database user reads them. Columns sharing a name are kept, the later ones renamed
 `name_2`, `name_3`, ... in every format.
