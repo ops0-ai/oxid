@@ -58,6 +58,7 @@ struct Req {
     path: String,
     target: String,
     token: String,
+    namespace: String,
     body: Value,
 }
 
@@ -73,8 +74,13 @@ fn stub(content_type: &'static str, handle: fn(&Req) -> (u16, Value)) -> String 
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut out = stream;
                 loop {
-                    let (mut path, mut target, mut token, mut len) =
-                        (String::new(), String::new(), String::new(), 0usize);
+                    let (mut path, mut target, mut token, mut namespace, mut len) = (
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        0usize,
+                    );
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -91,6 +97,7 @@ fn stub(content_type: &'static str, handle: fn(&Req) -> (u16, Value)) -> String 
                         match name.to_ascii_lowercase().as_str() {
                             "x-amz-target" => target = value.trim().to_string(),
                             "x-vault-token" => token = value.trim().to_string(),
+                            "x-vault-namespace" => namespace = value.trim().to_string(),
                             "content-length" => len = value.trim().parse().unwrap_or(0),
                             _ => {}
                         }
@@ -101,13 +108,19 @@ fn stub(content_type: &'static str, handle: fn(&Req) -> (u16, Value)) -> String 
                         path,
                         target,
                         token,
+                        namespace,
                         body: serde_json::from_slice(&body).unwrap_or_default(),
                     };
                     let (status, resp) = handle(&req);
+                    // `{"location": URL}` with 307: a redirect (an OpenBao standby node).
+                    let location = match (status, resp["location"].as_str()) {
+                        (307, Some(l)) => format!("Location: {l}{}\r\n", req.path),
+                        _ => String::new(),
+                    };
                     let text = resp.to_string();
                     let _ = write!(
                         out,
-                        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{text}",
+                        "HTTP/1.1 {status} X\r\n{location}Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{text}",
                         text.len()
                     );
                 }
@@ -206,6 +219,13 @@ fn bao_stub() -> String {
             .trim_start_matches("/v1/transit/")
             .split('/')
             .collect();
+        // Key `oxid-ns-test` lives in namespace `oxid-ns` only.
+        if parts.last() == Some(&"oxid-ns-test") && r.namespace != "oxid-ns" {
+            return (
+                403,
+                json!({"errors": ["permission denied: no such namespace"]}),
+            );
+        }
         match parts.as_slice() {
             ["datakey", "plaintext", key] => {
                 let pt = random_key(r.body["bits"].as_u64().unwrap_or(256) as usize / 8);
@@ -538,7 +558,98 @@ fn an_aws_key_alias_and_its_arn_are_the_same_key() {
             &[("OXID_STATE_OLD_ENCRYPTION", &by_alias)],
         ));
         assert!(out.contains("the new key is the current key"), "{out}");
+        // A key KMS does not describe: refused (fail closed), saying why.
+        let out = fails(p.run(
+            &["state", "encryption", "rotate-key"],
+            &[("OXID_STATE_OLD_ENCRYPTION", &enc("alias/nope"))],
+        ));
+        assert!(out.contains("cannot tell whether"), "{out}");
+        let out = fails(p.run(&["plan"], &[("OXID_STATE_ENCRYPTION", &enc("alias/nope"))]));
+        assert!(
+            out.contains("not the configured") && out.contains("NotFoundException"),
+            "{out}"
+        );
     });
+}
+
+/// A key setup oxid cannot honour, on a workspace that already holds plain state: warned
+/// about, and the workspace stays plain (as before 0.11.1); `validate` never checks it.
+#[test]
+fn a_bad_key_setup_on_a_plain_workspace_with_state_is_warned_about() {
+    let p = Project::new(&Db::Sqlite, MAIN);
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.write(
+        "enc.tf",
+        &block(
+            "aws_kms",
+            "      kms_key_id = \"alias/x\"\n      region = \"eu-central-1\"\n      \
+             assume_role = { role_arn = \"arn:aws:iam::111122223333:role/r\" }",
+        ),
+    );
+    let out = ok(p.run(&["plan", "-detailed-exitcode"], &[]));
+    assert!(out.contains("warning:"), "{out}");
+    p.ok(&["init"]);
+    let out = ok(p.run(&["validate"], &[("OXID_STATE_ENCRYPTION_MODE", "bogus")]));
+    assert!(out.contains("valid"), "{out}");
+}
+
+/// A standby OpenBao node that redirects every request to the active one (307).
+fn bao_standby() -> String {
+    static ACTIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    fn handle(_: &Req) -> (u16, Value) {
+        (307, json!({ "location": ACTIVE.get_or_init(bao_stub) }))
+    }
+    stub("application/json", handle)
+}
+
+/// OpenBao as OpenTofu's client reaches it: a standby's redirect followed, BAO_NAMESPACE
+/// sent, BAO_CACERT and BAO_SKIP_VERIFY read; the TLS settings oxid does not implement are
+/// refused by name.
+#[test]
+fn openbao_redirect_namespace_and_tls_settings() {
+    let mut p = Project::new(&Db::Sqlite, MAIN);
+    let addr = bao_standby();
+    let kp = format!("      key_name = \"oxid-ns-test\"\n      address = \"{addr}\"");
+    p.write("enc.tf", &block("openbao", &kp));
+    p.set_env("BAO_TOKEN", BAO_TOKEN);
+    p.set_env("BAO_NAMESPACE", "oxid-ns");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    ok(p.run(&["plan", "-detailed-exitcode"], &[]));
+    p.unset_env("BAO_NAMESPACE");
+    let out = p.fails(&["plan"]);
+    assert!(out.contains("no such namespace"), "{out}");
+    p.set_env("BAO_NAMESPACE", "oxid-ns");
+    let out = fails(p.run(&["plan"], &[("BAO_CACERT", "/nonexistent/ca.pem")]));
+    assert!(out.contains("BAO_CACERT"), "{out}");
+    let out = fails(p.run(&["plan"], &[("BAO_SKIP_VERIFY", "maybe")]));
+    assert!(out.contains("could not parse BAO_SKIP_VERIFY"), "{out}");
+    ok(p.run(&["plan"], &[("BAO_SKIP_VERIFY", "true")]));
+    let mut fresh = Project::new(&Db::Sqlite, MAIN);
+    fresh.write("enc.tf", &block("openbao", "      key_name = \"k\""));
+    fresh.set_env("BAO_CLIENT_CERT", "/tmp/client.pem");
+    let out = fresh.fails(&["init"]);
+    assert!(out.contains("BAO_CLIENT_CERT"), "{out}");
+}
+
+/// The external command gets the environment providers get: none of oxid's own secrets.
+#[test]
+fn the_external_command_gets_no_oxid_secrets() {
+    let script = fixture("external-key.sh");
+    let check = format!(
+        "      command = [\"sh\", \"-c\", \"test -z \\\"$OXID_STATE_OLD_PASSPHRASE\\\" || exit 9; exec sh {}\"]",
+        script.display()
+    );
+    let mut p = Project::new(&Db::Sqlite, MAIN);
+    p.write("enc.tf", &block("external", &check));
+    p.set_env(
+        "OXID_STATE_OLD_PASSPHRASE",
+        "a-secret-the-command-must-not-see",
+    );
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    ok(p.run(&["plan", "-detailed-exitcode"], &[]));
 }
 
 /// A wrong key setup fails before anything is downloaded or written (QA3 F9); a key whose
@@ -674,12 +785,65 @@ fn an_external_command_that_fails_is_reported_with_its_stderr() {
     )
     .unwrap();
     assert!(plain.contains(SECRET), "{plain}");
+    // Its output: the first JSON value counts, anything after it is ignored (as Go's
+    // json.Decoder reads it); invalid JSON is reported by position only, never quoting it.
+    let dir = tempfile::tempdir().unwrap();
+    let key = "b3hpZC10ZXN0LWV4dGVybmFsLWtleS0zMmJ5dGVzISE=";
+    let header = r#"echo '{"magic":"OpenTofu-External-Key-Provider","version":1}'"#;
+    let script = |name: &str, out: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("cat >/dev/null\n{header}\necho '{out}'\n")).unwrap();
+        body(
+            "external",
+            &format!("command = [\"sh\", \"{}\"]", path.display()),
+        )
+    };
+    let trailing = script(
+        "trailing.sh",
+        &format!(r#"{{"keys":{{"decryption_key":"{key}"}}}} trailing words"#),
+    );
+    let plain = decrypt(&state, &parse(&trailing).unwrap(), Target::State, &no_vars).unwrap();
+    assert!(plain.contains(SECRET), "{plain}");
+    let broken = script(
+        "broken.sh",
+        r#"{"keys":{"decryption_key":"S3CR3TKEYBYTES","x":tru}}"#,
+    );
+    let e = decrypt_err(&state, &broken);
+    assert!(
+        e.contains("invalid JSON response (at line") && !e.contains("S3CR3TKEYBYTES"),
+        "{e}"
+    );
+}
+
+/// `enforced = true` with an `unencrypted` method (a fallback too) is refused, as tofu does.
+#[test]
+fn enforced_refuses_an_unencrypted_method() {
+    let state = std::fs::read_to_string(fixture("external.tfstate")).unwrap();
+    let cfg = format!(
+        "key_provider \"external\" \"k\" {{\n{}\n}}\nmethod \"aes_gcm\" \"m\" {{ keys = key_provider.external.k }}\n\
+         method \"unencrypted\" \"u\" {{}}\nstate {{\n  enforced = true\n  method = method.aes_gcm.m\n  \
+         fallback {{ method = method.unencrypted.u }}\n}}\n",
+        external_body()
+    );
+    let e = decrypt_err(&state, &cfg);
+    assert!(e.contains("Unencrypted method is forbidden"), "{e}");
+    let cfg = parse(&cfg).unwrap();
+    let e = oxid::state::tofu_encryption::encrypt("{}", &cfg, &no_vars).unwrap_err();
+    assert!(
+        e.to_string().contains("Unencrypted method is forbidden"),
+        "{e}"
+    );
 }
 
 // ─── The real services (skipped without their variables) ────────────────────
 
 fn live(s: Setup) {
     let Some(t) = project::tofu() else {
+        let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
+        assert!(
+            !ci,
+            "a live key provider test is configured under CI, and tofu is missing"
+        );
         return;
     };
     let state = tofu_writes(&t, &s);

@@ -11,10 +11,23 @@
 - A key provider or setting oxid does not support is refused by name, naming
   `tofu state pull | oxid import tfstate -`.
 - An `aws_kms` alias and the key's ARN count as the same key: a workspace encrypted with one
-  opens with the other, and a rotation between them is refused as no change.
-- A wrong key setup (an unknown key provider or argument, a missing required one) fails before
-  `init`, `plan` or `apply` reads, creates or downloads anything, instead of a warning followed
-  by a refusal at the first state write.
+  opens with the other, and a rotation between them is refused as no change. When KMS cannot
+  describe one of them, a rotation is refused ("cannot tell whether ... are the same key") and
+  a key mismatch says why.
+- Behaviour change: `oxid init` of a new workspace refuses a key setup oxid cannot honour (an
+  unknown key provider or argument, a missing required one) before it imports, creates or
+  downloads anything; before, it warned, installed providers, and the first state write was
+  refused. A workspace that already holds plain state keeps the warning and stays plain, and
+  `validate` does not check the key setup.
+- Behaviour change: `enforced = true` with an `unencrypted` method (a fallback too) is refused
+  for import and export, as OpenTofu refuses it.
+- The `openbao` key provider reads `BAO_CACERT`, `BAO_SKIP_VERIFY` and `BAO_NAMESPACE`, and
+  follows a standby node's redirect, as OpenTofu's client does; `BAO_CAPATH`,
+  `BAO_CLIENT_CERT`, `BAO_CLIENT_KEY` and `BAO_TLS_SERVER_NAME` are refused by name.
+- The `external` key provider's command gets the environment providers get (no `OXID_STATE_*`,
+  `TF_ENCRYPTION` or key variables), and an invalid JSON answer is reported by position only.
+- `impersonate_service_account_delegates` of oxid's own `gcp_kms` key is used (it was accepted
+  and ignored).
 - `GOOGLE_CREDENTIALS`, `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT` and
   `GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT` are read for a `gcp_kms` key provider of
   OpenTofu-encrypted state as OpenTofu reads them, and `GOOGLE_OAUTH_ACCESS_TOKEN` is the source

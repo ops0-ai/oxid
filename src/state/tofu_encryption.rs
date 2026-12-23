@@ -369,6 +369,9 @@ pub fn decrypt(
              has no {what} to read it with.\n{HINT}"
         );
     }
+    if let Some(t) = at {
+        refuse_unencrypted_when_enforced(t)?;
+    }
     let data = b64(&envelope.encrypted_data).context("invalid encrypted_data")?;
     let mut errors = Vec::new();
     while let Some(t) = at {
@@ -401,6 +404,22 @@ pub fn decrypt(
             false => errors.join("\n  "),
         }
     )
+}
+
+/// OpenTofu's rule: a target with `enforced = true` names no `unencrypted` method, its
+/// fallbacks included.
+fn refuse_unencrypted_when_enforced(target: &EncryptionTarget) -> Result<()> {
+    let mut at = Some(target);
+    while let (true, Some(t)) = (target.enforced, at) {
+        if reference(t.method.as_ref(), "method").is_ok_and(|(kind, _)| kind == "unencrypted") {
+            bail!(
+                "Unencrypted method is forbidden: Unable to use unencrypted method since the \
+                 enforced flag is set."
+            );
+        }
+        at = t.fallback.as_deref();
+    }
+    Ok(())
 }
 
 /// `method.TYPE.NAME` or `key_provider.TYPE.NAME`, as a reference or (JSON) a string.
@@ -542,6 +561,10 @@ pub enum Kp {
         key_name: String,
         key_length: usize,
         transit: String,
+        /// BAO_CACERT, BAO_SKIP_VERIFY and BAO_NAMESPACE, as OpenBao's client reads them.
+        ca_cert: Option<String>,
+        skip_verify: bool,
+        namespace: Option<String>,
     },
     External {
         command: Vec<String>,
@@ -659,7 +682,29 @@ impl Kp {
                 if ![16, 32, 64].contains(&key_length) {
                     bail!("data key length should one of 16, 32 or 64 bytes: got {key_length}");
                 }
+                // The OpenBao client's TLS settings oxid does not implement: refused, so the
+                // server is never reached some other way than they say.
+                if let Some(v) = [
+                    "BAO_CAPATH",
+                    "BAO_CLIENT_CERT",
+                    "BAO_CLIENT_KEY",
+                    "BAO_TLS_SERVER_NAME",
+                ]
+                .into_iter()
+                .find(|v| env_var(v).is_some())
+                {
+                    bail!("oxid does not support {v} for the openbao key provider: unset it");
+                }
+                let skip_verify = match env_var("BAO_SKIP_VERIFY").as_deref() {
+                    None => false,
+                    Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
+                    Some("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
+                    Some(_) => bail!("could not parse BAO_SKIP_VERIFY"),
+                };
                 Kp::OpenBao {
+                    ca_cert: env_var("BAO_CACERT"),
+                    skip_verify,
+                    namespace: env_var("BAO_NAMESPACE"),
                     // `address` wins over BAO_ADDR, then the OpenBao client's default.
                     address: text("address")?
                         .or_else(|| env_var("BAO_ADDR"))
@@ -809,6 +854,9 @@ impl Kp {
             token,
             key_name,
             transit,
+            ca_cert,
+            skip_verify,
+            namespace,
             ..
         } = self
         else {
@@ -823,14 +871,40 @@ impl Kp {
             .extend(transit.split('/').filter(|s| !s.is_empty()))
             .extend(op.split('/'))
             .push(key_name);
-        let mut req = crate::state::backends::client(false)?.post(url).json(&body);
-        if let Some(t) = token {
-            req = req.header("X-Vault-Token", t);
+        let mut client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent(concat!("oxid/", env!("CARGO_PKG_VERSION")))
+            .danger_accept_invalid_certs(*skip_verify);
+        if let Some(path) = ca_cert {
+            let pem =
+                std::fs::read(path).with_context(|| format!("BAO_CACERT: cannot read {path}"))?;
+            client = client.add_root_certificate(
+                reqwest::Certificate::from_pem(&pem)
+                    .with_context(|| format!("BAO_CACERT {path}"))?,
+            );
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow!("openbao: {address} is not reachable: {e}"))?;
+        let client = client.build()?;
+        let send = |url: reqwest::Url| {
+            let mut req = client.post(url).json(&body);
+            if let Some(t) = token {
+                req = req.header("X-Vault-Token", t);
+            }
+            if let Some(ns) = namespace {
+                req = req.header("X-Vault-Namespace", ns);
+            }
+            req.send()
+        };
+        let unreachable = |e: reqwest::Error| anyhow!("openbao: {address} is not reachable: {e}");
+        let mut resp = send(url.clone()).await.map_err(unreachable)?;
+        // A standby node redirects to the active one, once (as OpenBao's client follows it).
+        if resp.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
+            let to = (resp.headers().get(reqwest::header::LOCATION))
+                .and_then(|l| l.to_str().ok())
+                .and_then(|l| url.join(l).ok())
+                .context("openbao: a redirect without a location")?;
+            resp = send(to).await.map_err(unreachable)?;
+        }
         let status = resp.status();
         let json: serde_json::Value = resp.json().await.unwrap_or_default();
         if !status.is_success() {
@@ -893,7 +967,15 @@ async fn external(
         meta: Option<Meta>,
     }
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new(&command[0])
+    // The environment providers get: none of oxid's own secrets, nor the variables a key
+    // provider reads (`provenance::child_env`).
+    let (set, remove) = crate::provenance::child_env(|k| std::env::var(k).ok());
+    let mut cmd = tokio::process::Command::new(&command[0]);
+    for k in remove {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .envs(set)
         .args(&command[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -922,8 +1004,14 @@ async fn external(
     let Some((header, body)) = stdout.split_once('\n') else {
         bail!("external key provider protocol failure: no header line");
     };
-    let header: Header = serde_json::from_str(header)
-        .map_err(|e| anyhow!("failed to unmarshal header from external binary ({e})"))?;
+    // A JSON error names only where it is: serde's text may quote the key bytes.
+    let at = |e: serde_json::Error| format!("line {}, column {}", e.line(), e.column());
+    let header: Header = serde_json::from_str(header).map_err(|e| {
+        anyhow!(
+            "failed to unmarshal header from external binary (invalid JSON at {})",
+            at(e)
+        )
+    })?;
     if header.magic != "OpenTofu-External-Key-Provider" {
         bail!(
             "invalid magic received from external key provider: {}",
@@ -936,9 +1024,17 @@ async fn external(
             header.version
         );
     }
-    let out: Out = serde_json::from_str(body).map_err(|e| {
-        anyhow!("the external command returned an invalid JSON response ({e})\n\nStderr:\n-------\n{stderr}")
-    })?;
+    // The first JSON value; anything after it is ignored, as Go's json.Decoder does.
+    let out: Out = serde_json::Deserializer::from_str(body)
+        .into_iter::<Out>()
+        .next()
+        .unwrap_or_else(|| serde_json::from_str::<Out>(""))
+        .map_err(|e| {
+            anyhow!(
+                "the external command returned an invalid JSON response (at {})\n\nStderr:\n-------\n{stderr}",
+                at(e)
+            )
+        })?;
     Ok((
         out.keys,
         out.meta.map(|m| m.external_data).unwrap_or_default(),
@@ -981,6 +1077,7 @@ pub fn encrypt(plain: &str, cfg: &EncryptionConfig, vars: VarLookup) -> Result<O
     let Some(target) = cfg.state.as_ref() else {
         return Ok(None);
     };
+    refuse_unencrypted_when_enforced(target)?;
     let (kind, name) =
         reference(target.method.as_ref(), "method").context("encryption.state `method`")?;
     let method = cfg
@@ -1124,7 +1221,10 @@ fn mentions_encryption(dir: &std::path::Path) -> bool {
         .flatten()
         .any(|e| {
             let p = e.path();
-            p.extension().is_some_and(|x| x == "tf" || x == "tofu")
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            [".tf", ".tofu", ".tf.json", ".tofu.json"]
+                .iter()
+                .any(|x| name.ends_with(x))
                 && std::fs::read_to_string(&p).is_ok_and(|t| t.contains("encryption"))
         })
 }
@@ -1190,7 +1290,7 @@ fn passphrase(expr: Option<&Expression>, vars: VarLookup) -> Result<String> {
 }
 
 /// A key provider's list of strings `[...]` (a literal), `None` when unset.
-fn list(expr: Option<&Expression>) -> Result<Option<Vec<String>>> {
+pub(crate) fn list(expr: Option<&Expression>) -> Result<Option<Vec<String>>> {
     match expr {
         None => Ok(None),
         Some(Expression::Literal(Value::List(items))) => items
