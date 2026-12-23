@@ -1,7 +1,6 @@
 # Using oxid from an agent
 
-The commands, output and exit codes an AI agent or CI job can rely on. Everything here works in
-oxid 0.8.0 unless it says 0.9.0 or 0.10.0.
+The commands, output and exit codes an AI agent or CI job can rely on. Everything here works in oxid 0.8.0 unless it says 0.9.0, 0.10.0 or 0.11.
 
 ```bash
 export OXID_AGENT_ID=my-agent            # on every lock and run row (0.8)
@@ -47,8 +46,7 @@ oxid drift --json                        # 0.10.0: resource_drift, masked; still
 `local-exec` provisioners run on apply and destroy, whoever starts oxid: an agent that writes a
 configuration and applies it can run any program through it, with oxid's environment, database
 variables and cloud credentials included. Plan to a file and have a human review it before an
-agent applies it. Guardrails that refuse provisioners and deletes without a human are planned for
-0.11. See [state and safety](state-and-safety.md#provisioners-run-what-the-configuration-names).
+agent applies it. See [state and safety](state-and-safety.md#provisioners-run-what-the-configuration-names).
 
 ## Locks and refusals
 
@@ -67,6 +65,20 @@ agent applies it. Guardrails that refuse provisioners and deletes without a huma
 - For a human checkpoint: `oxid plan -out=tfplan`, review with `oxid show tfplan`, then
   `oxid apply tfplan` applies exactly that plan, or refuses if the state, configuration, variable
   values, lock file, workspace or oxid version changed since.
+
+## Agent mode (0.11)
+
+oxid is in agent mode when `OXID_AGENT_ID` is set, or when it detects an agent runtime (the
+variables Claude Code, Gemini CLI, Cursor, Codex or `AI_AGENT` set; `OXID_AGENT_DETECT=0` turns
+detection off). In agent mode these are refused, for a person to run instead:
+
+- `-allow-stale` and `-allow-stale-for` (overriding the stale-config guard), `apply -take-over`,
+  `oxid workspace pin` and `unpin`: `approval_required`;
+- `oxid state encryption rotate-key`, `rekey` and `disable`: `human_only_command`.
+
+A `stale_config` refusal tells the agent to rebase onto the commits that wrote the resources, or
+to ask (`next: "ask_human"`): see [safe concurrency](concurrency.md). Agent mode is not a security
+boundary: an agent that controls its environment can unset these variables.
 
 ## Who ran it (0.9.0)
 

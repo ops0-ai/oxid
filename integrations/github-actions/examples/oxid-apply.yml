@@ -34,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # oxid 0.11 checks that this commit contains each resource's last writer
           persist-credentials: false
       - id: oxid
         # Pin the action to a full commit SHA of ops0-ai/oxid.
@@ -64,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # oxid 0.11 checks that this commit contains each resource's last writer
           persist-credentials: false
       - id: oxid
         uses: ops0-ai/oxid/integrations/github-actions@0000000000000000000000000000000000000000

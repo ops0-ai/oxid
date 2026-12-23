@@ -25,23 +25,23 @@ server offers it, unverified). An explicit weaker `sslmode` (`disable`, `allow`,
 when it is set, since the key is sent over that connection. The same applies to
 `OXID_QUERY_DATABASE_URL`.
 
-Sensitive outputs are stored encrypted with pgcrypto (`pgp_sym_encrypt`, AES-256) under the
-passphrase in `OXID_STATE_ENCRYPTION_KEY`. Set it to a long random secret (e.g.
-`openssl rand -hex 32`), the same for everyone who applies to this state, and keep it out of the
-database URL. Without it, an apply that has a sensitive output fails at the end (its resources
-are saved) and the output is not stored; oxid never stores one in clear text on PostgreSQL. The
-key is sent to the database server with each statement that encrypts or decrypts, so whoever can
-read the server's statement logs can see it. If the database does not have pgcrypto yet, oxid
-creates it in `public` (run `CREATE EXTENSION pgcrypto WITH SCHEMA public` yourself if oxid's
-user may not); if it already exists in another schema, oxid uses it there.
-Outputs that earlier versions encrypted with a key derived from `OXID_DATABASE_URL` still read, and are
-re-encrypted with the new key when next written.
+**Encryption.** From 0.11, configure a key (`OXID_STATE_PASSPHRASE`, or an `encryption` block
+with `pbkdf2`, `aws_kms` or `gcp_kms`) and oxid encrypts the secrets in its state on the client:
+sensitive attributes, values that hold a secret, provider private data, the journal and sensitive
+outputs. The key never reaches the server. See [encryption at rest](encryption.md).
 
-Only outputs are encrypted. Resource attributes (`attributes_json`, including values the provider
-marks sensitive such as passwords) are stored as plain JSON on both backends, as in Terraform
-state: protect the database (or `.oxid/oxid.db`) accordingly. On SQLite, sensitive outputs are
-plain text too. `oxid query` and its role never see them (below); oxid's own database user,
-a superuser, the server's backups and replicas do.
+A workspace that is not encrypted keeps 0.10's behaviour: only its sensitive outputs are
+encrypted, with pgcrypto (`pgp_sym_encrypt`, AES-256) under the passphrase in
+`OXID_STATE_ENCRYPTION_KEY`. Set it to a long random secret (e.g. `openssl rand -hex 32`), the
+same for everyone who applies to this state, and keep it out of the database URL. Without it, an
+apply that has a sensitive output fails at the end (its resources are saved) and the output is not
+stored. That key is sent to the database server with each statement that encrypts or decrypts, so
+whoever can read the server's statement logs can see it. If the database does not have pgcrypto
+yet, oxid creates it in `public` when a migration is pending (run `CREATE EXTENSION pgcrypto WITH
+SCHEMA public` yourself if oxid's user may not); if it already exists in another schema, oxid uses
+it there. Resource attributes of such a workspace are stored as plain JSON, as in Terraform state:
+protect the database accordingly. `oxid query` and its role never see secrets (below); oxid's own
+database user, a superuser, the server's backups and replicas do.
 
 `oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction, with a
 statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`; the timeout is reliably
@@ -145,8 +145,7 @@ enforce who may write what:
   query views and the functions (and the schema, unless it is `public` or the owner role may
   not have `CREATE` on the database); the functions become
   `SECURITY DEFINER`, with a fixed `search_path`;
-- a writers group, `oxid_writers_<database>_<schema>_<hash>`, has `SELECT` on oxid's tables and
-  `EXECUTE` on the functions, and no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on
+- a writers group, `oxid_writers_<database>_<schema>_<hash>`, has `SELECT` on oxid's tables (not `writer_scopes` or `enforcement`) and `EXECUTE` on the functions, and no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on
   any table;
 - every other privilege on oxid's tables is revoked (each one is listed), and `CREATE` on the
   schema from `PUBLIC`.
@@ -170,6 +169,23 @@ oxid state writers -json          # every scope, and every login that bypasses t
 oxid state revoke-writer ci_team_a [-scope ID]
 ```
 
+What each kind of login can do once `setup-roles` has run:
+
+| | Writer, in scope | Writer, out of scope | Query role | Administrator |
+|---|---|---|---|---|
+| `SELECT` every row of the state (secrets too, unless the workspace is encrypted) | yes | yes | no: redacted views only | yes |
+| `plan` | yes | yes | no | yes |
+| `apply`, `destroy -target`, `state rm`, `state mv`, `taint`, `import ADDRESS ID` | yes | refused `write_not_permitted` | no | yes |
+| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` on oxid's tables in raw SQL | no | no | no | yes |
+| update or delete history rows | no | no | no | yes |
+| write under another login's name (`db_user`, `db_role`) | no | no | no | yes (it owns the tables) |
+| the workspace lock (a full `destroy`, `import tfstate`), root outputs, `sync` | with a whole-workspace scope | no | no | yes |
+| moving the workspace pin | with a whole-workspace scope granted `-pin` | no | no | yes |
+| `state migrate`, `workspace delete`, `setup-roles`, `grant-writer`, `revoke-writer`, `writers` | no | no | no | yes |
+| `state encryption` commands, making a new workspace's key | no | no | no | yes |
+
+"Administrator" is a member of the owner role (and anyone who outranks it: see below).
+
 A scope is a workspace name or glob (`-workspace`, `*` matches any text, default `*`), a module
 and the modules inside it (`-module module.team_a`, which does not cover `module.team_ab`; `""`
 for the root module only; default any), and a resource type or glob (`-type 'aws_iam_*'`,
@@ -190,23 +206,21 @@ plans a delete for each one the configuration lacks, so teams sharing a workspac
 leaves the root outputs as they are, with one warning.
 
 **Upgrading a team on one shared login:** upgrade every runner to 0.11 (the first open applies
-migrations 11 and 13; nothing is enforced yet); run `setup-roles` as the login that owns the
+migrations 11 to 13; nothing is enforced yet); run `setup-roles` as the login that owns the
 tables; issue a writer login per pipeline; then **rotate the shared login's password**: until
 then whoever has it is an administrator. `setup-roles` and `state writers` list every login that
 bypasses enforcement: superusers, members of the owner role (or of `rds_superuser` or
-`cloudsqlsuperuser`), the owner of a `public` schema, on PostgreSQL 15 and older every
+`cloudsqlsuperuser`), the owner of oxid's schema, on PostgreSQL 15 and older every
 `CREATEROLE` login (it can grant itself any role), and any login that can still write an oxid
 table (`pg_write_all_data`, `pg_maintain`) or create objects in its schema. Keep that list to a
 few administrators, never CI. On Amazon RDS and Cloud SQL the master user has `CREATEROLE` but
 may not own the tables: it first runs `GRANT <app login> TO <master> WITH SET TRUE` (PostgreSQL
 16 and later; a plain `GRANT` before), then `setup-roles`. `setup-roles` makes only the login
 that runs it a member of the owner role: when the master runs it, the application login loses
-ownership and every privilege on oxid's tables (it is listed as revoked), so give it a writer
+ownership and every privilege on oxid's tables, so give it a writer
 scope or `GRANT <owner role> TO <app login>` first if it must keep working.
 
-Until `setup-roles` runs, a login other than the tables' owner that holds `INSERT`, `UPDATE` and
-`DELETE` on every oxid table writes without scopes, as before: migration 13 grants such logins
-`EXECUTE` on the functions and `SELECT` on `enforcement`. A login granted DML after the first
+Until `setup-roles` runs, a login other than the tables' owner that holds `INSERT`, `UPDATE` and `DELETE` on every oxid table writes without scopes, as before. Migration 13 grants `EXECUTE` on the functions and `SELECT` on `enforcement` to every login that holds `INSERT`, `UPDATE` or `DELETE` on `resources`. A login granted DML after the first
 0.11 open needs both too: `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA <schema> TO <login>; GRANT
 SELECT ON <schema>.enforcement TO <login>`. `setup-roles` revokes all of it.
 
@@ -218,7 +232,7 @@ too; writers can use `oxid query` through the query role.
 What is not enforced, stated plainly:
 
 - Administrators, superusers and the hosting provider bypass every rule (they own or outrank
-  the tables and functions), and so does the owner of a `public` schema.
+  the tables and functions), and so does the owner of oxid's schema.
 - Logins that share a scope trust each other: they can overwrite each other's rows (under
   locks) and release each other's locks. Logins sharing one database user, or a pooler that logs
   everyone in as one user, are one identity.

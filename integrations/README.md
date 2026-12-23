@@ -67,7 +67,5 @@ against PostgreSQL as a release check. PostgreSQL is required. See
 
 ## Terragrunt
 
-Not supported yet; planned for 0.11. Terragrunt reads `oxid -version` as a Terraform version
-and stops ("older than the minimum version Terragrunt supports"), and its `remote_state` block
-passes `init -backend-config=...`, which oxid refuses when the configuration has a backend
-block, so that environments do not share or import the wrong state.
+Not supported yet. Terragrunt reads `oxid -version` as a Terraform version and stops ("older
+than the minimum version Terragrunt supports").
