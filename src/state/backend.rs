@@ -306,6 +306,31 @@ pub trait StateBackend: Send + Sync {
         value: &str,
         sensitive: bool,
         fence: Option<&str>,
+    ) -> Result<()> {
+        self.set_output_typed(
+            workspace_id,
+            module_path,
+            name,
+            value,
+            sensitive,
+            None,
+            fence,
+        )
+        .await
+    }
+
+    /// [`set_output`](Self::set_output) with the value's cty type (JSON), which `state export`
+    /// writes; `None` keeps a stored type while the value stays the same.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_output_typed(
+        &self,
+        workspace_id: &str,
+        module_path: &str,
+        name: &str,
+        value: &str,
+        sensitive: bool,
+        output_type: Option<&str>,
+        fence: Option<&str>,
     ) -> Result<()>;
 
     /// Get an output value.

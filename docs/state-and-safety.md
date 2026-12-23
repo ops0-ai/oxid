@@ -155,8 +155,8 @@ terraform {
 - Key provider `pbkdf2` (sha256 or sha512, any key length AES accepts) with method `aes_gcm`
   (with `aad`), plus `unencrypted` and `fallback` blocks for migrations, tried in OpenTofu's
   order. Other key providers (`aws_kms`, `gcp_kms`, `openbao`, `external`) and `chain` are refused
-  by name; export the state decrypted with tofu (`tofu state pull > plain.tfstate`) and import
-  that.
+  by name; pipe the state in decrypted by tofu, never writing it to disk:
+  `tofu state pull | oxid import tfstate -`.
 - The passphrase is a literal or a root variable (`var.NAME`, from `-var`, `-var-file`,
   `TF_VAR_NAME` or its default). Other expressions (locals, functions) are refused naming the
   argument: pass it as a variable, or in `TF_ENCRYPTION`.

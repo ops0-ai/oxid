@@ -153,9 +153,15 @@ struct Cli {
     allow_stale_for: Vec<String>,
 
     /// `sync`, `import tfstate`: accept a state whose lineage differs from the one the workspace
-    /// was imported from (`tofu init -migrate-state` makes a new one); recorded in the run
+    /// was imported from (`tofu init -migrate-state` makes a new one); `init`: take the
+    /// backend's lineage and serial for a workspace imported before; recorded in the run
     #[arg(long, global = true)]
     adopt_lineage: bool,
+
+    /// `init`, `import tfstate`: import a state although another workspace already holds half
+    /// or more of its objects
+    #[arg(long, global = true)]
+    allow_shared_objects: bool,
 
     /// `apply`: take a workspace that mirrors Terraform state (`oxid sync`) over, so oxid owns it
     /// from now on; recorded in the run
@@ -929,6 +935,11 @@ enum ImportCommands {
         /// Path to .tfstate file, or `-` to read it from standard input (`tofu state pull |
         /// oxid import tfstate -`); omit to auto-detect the backend from .tf files
         path: Option<String>,
+
+        /// With no path: backend settings merged into the configuration's backend block to
+        /// read it (a partial configuration), as `init -backend-config`
+        #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
+        backend_config: Vec<String>,
 
         /// Print the result as one JSON document on stdout (`-json` too); other output goes
         /// to stderr
@@ -2155,13 +2166,20 @@ async fn cmd_init(
         _ => true,
     };
     if let (Some(b), Some(ws), false) = (&backend, &ws_now, fresh) {
-        check_source(&**b, ws, configured.as_ref(), config_path, &tf_ws).await?;
+        match (cli.adopt_lineage, &configured) {
+            (true, Some(c)) => adopt_backend_lineage(cli, &**b, ws, c, config_path, &tf_ws).await?,
+            _ => {
+                let partial = !backend_config.is_empty();
+                check_source(&**b, ws, configured.as_ref(), config_path, &tf_ws, partial).await?
+            }
+        }
     }
     // Read before anything is created: a refused or failed read leaves no database and no
     // workspace behind (design 0008, 11).
     let found = match (fresh, &configured) {
         (true, Some(c)) => {
-            let found = read_source(config_path, c, &tf_ws).await?;
+            let mut found = read_source(config_path, c, &tf_ws).await?;
+            found.0.partial = !backend_config.is_empty();
             if found.1.is_some() {
                 refuse_enforced(root_settings(cli)?.as_ref(), "state", "oxid init")
                     .context("Found existing Terraform state to import")?;
@@ -2170,6 +2188,45 @@ async fn cmd_init(
         }
         _ => None,
     };
+    // PostgreSQL stores a sensitive output of a workspace that is not encrypted with
+    // pgcrypto and OXID_STATE_ENCRYPTION_KEY: without either key, refused now, before any
+    // provider is installed or any row written.
+    if let Some((_, Some(json), _)) = &found {
+        let pg = !matches!(resolve_backend_config(), StateBackendConfig::Sqlite { .. });
+        let sensitive = serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
+            (v["outputs"].as_object().into_iter().flatten()).any(|(_, o)| o["sensitive"] == true)
+        });
+        let pgcrypto_key = std::env::var("OXID_STATE_ENCRYPTION_KEY").is_ok_and(|k| !k.is_empty());
+        if pg && sensitive && !pgcrypto_key && !matches!(state::keys::configured(), Ok(Some(_))) {
+            bail!(
+                "This Terraform state has sensitive outputs, and PostgreSQL state needs a key to \
+                 store them: set OXID_STATE_PASSPHRASE (or configure an `encryption` block, or \
+                 TF_ENCRYPTION) to encrypt the workspace's state, or OXID_STATE_ENCRYPTION_KEY \
+                 for the database's pgcrypto. Nothing was changed."
+            );
+        }
+    }
+    // A named workspace with no Terraform workspace of its own, in a project whose default
+    // Terraform workspace has state: which one is meant is not known, so nothing is guessed.
+    let tf_ws_set = std::env::var("TF_WORKSPACE").is_ok_and(|v| !v.is_empty());
+    if let (Some((src, None, _)), Some(c), false) = (&found, &configured, tf_ws_set) {
+        let http = matches!(c, Configured::Backend(t, _) if t == "http");
+        if tf_ws != DEFAULT_WORKSPACE && !http {
+            let (default_src, json, _) = read_source(config_path, c, DEFAULT_WORKSPACE).await?;
+            if json.is_some() {
+                bail!(
+                    "Terraform workspace \"{tf_ws}\" has no state ({}), but this \
+                     configuration's default Terraform workspace does ({}).\n  To import that \
+                     state into workspace \"{dest}\": `TF_WORKSPACE=default OXID_WORKSPACE={dest} \
+                     oxid init`.\n  To start \"{dest}\" empty, as a new Terraform workspace: \
+                     `TF_WORKSPACE={tf_ws} OXID_WORKSPACE={dest} oxid init`.\n  Nothing was \
+                     changed.",
+                    src.label,
+                    default_src.label
+                );
+            }
+        }
+    }
     // Create working directory structure
     private_fs::create_dir(Path::new(working_dir))?;
     private_fs::create_dir(&Path::new(working_dir).join("providers"))?;
@@ -2181,11 +2238,12 @@ async fn cmd_init(
             b
         }
     };
-    if let Some((source, Some(_), _)) = &found {
+    if let Some((source, Some(json), _)) = &found {
+        let except = ws_now.as_ref().map(|w| w.id.as_str());
         if let Some(lineage) = &source.lineage {
-            refuse_lineage_elsewhere(&*backend, lineage, ws_now.as_ref().map(|w| w.id.as_str()))
-                .await?;
+            refuse_lineage_elsewhere(&*backend, lineage, except).await?;
         }
+        refuse_shared_objects(cli, &*backend, json, except).await?;
     }
     // Create default workspace
     if backend.get_workspace(DEFAULT_WORKSPACE).await?.is_none() {
@@ -2430,7 +2488,7 @@ async fn cmd_init(
         None => {}
     }
     if tf_ws == DEFAULT_WORKSPACE {
-        hint_other_workspaces(config_path, configured.as_ref());
+        hint_other_workspaces(config_path, configured.as_ref()).await;
     }
 
     output::formatter::print_success("Project initialized successfully.");
@@ -2616,6 +2674,7 @@ async fn read_source(
             _ => tf_ws.to_string(),
         }),
         backend: matches!(configured, Configured::Backend(..)),
+        partial: false,
     };
     Ok((source, json, read.notes))
 }
@@ -2656,16 +2715,21 @@ async fn stored_source(
 /// Refuse with `state_mismatch` when this directory's state is not the one workspace `ws` was
 /// imported from, without the network: a backend is compared by its
 /// settings' hash, a local state file by its lineage. A workspace with no recorded source
-/// (0.10) only warns when a local state file's objects are mostly not in it.
+/// (0.10) only warns when a local state file's objects are mostly not in it. A workspace
+/// imported with `-backend-config` is compared only when this init passes it too
+/// (`partial`): without it, what the settings name cannot be known, and tofu keeps the
+/// settings of its last init the same way.
 async fn check_source(
     backend: &dyn StateBackend,
     ws: &state::models::Workspace,
     configured: Option<&Configured>,
     config_path: &Path,
     tf_ws: &str,
+    partial: bool,
 ) -> Result<()> {
     let (_, stored) = stored_source(backend, ws).await?;
     match (configured, &stored) {
+        (Some(Configured::Backend(..)), Some(s)) if s.partial && !partial => {}
         (Some(c @ Configured::Backend(t, _)), Some(s)) if s.hash.is_some() => {
             if c.hash(tf_ws) != s.hash {
                 return Err(state_mismatch(
@@ -2718,6 +2782,24 @@ async fn warn_foreign_objects(
     file: &str,
     json: &str,
 ) -> Result<()> {
+    let (matching, total) = objects_in(backend, &ws.id, json).await?;
+    if matching * 2 < total {
+        eprintln!(
+            "{} {file} holds Terraform state whose objects are mostly not in workspace \"{}\" \
+             ({matching} of {total} are). If it is another project's state, import it into its \
+             own workspace: `TF_WORKSPACE={} OXID_WORKSPACE=<new name> oxid init`. Nothing was \
+             changed.",
+            "warning:".yellow().bold(),
+            ws.name,
+            tf_workspace(&ws.name)
+        );
+    }
+    Ok(())
+}
+
+/// How many of the managed objects (type and id) of Terraform state `json` workspace `ws_id`
+/// holds, of how many.
+async fn objects_in(backend: &dyn StateBackend, ws_id: &str, json: &str) -> Result<(usize, usize)> {
     let tf: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     let objects: Vec<(String, String)> = (tf["resources"].as_array().into_iter().flatten())
         .filter(|r| r["mode"] == "managed")
@@ -2728,10 +2810,10 @@ async fn warn_foreign_objects(
         })
         .collect();
     if objects.is_empty() {
-        return Ok(());
+        return Ok((0, 0));
     }
     let rows = backend
-        .list_resources(&ws.id, &ResourceFilter::default())
+        .list_resources(ws_id, &ResourceFilter::default())
         .await?;
     let here: std::collections::HashSet<(String, String)> = (rows.iter())
         .filter_map(|r| {
@@ -2740,16 +2822,92 @@ async fn warn_foreign_objects(
         })
         .collect();
     let matching = objects.iter().filter(|o| here.contains(*o)).count();
-    if matching * 2 < objects.len() {
-        eprintln!(
-            "{} {file} holds Terraform state whose objects are mostly not in workspace \"{}\" \
-             ({matching} of {} are). If it is another project's state, import it into its own \
-             workspace: `OXID_WORKSPACE=<name> oxid init`. Nothing was changed.",
-            "warning:".yellow().bold(),
-            ws.name,
-            objects.len()
+    Ok((matching, objects.len()))
+}
+
+/// Refuse importing a state into workspace `except` when another workspace already holds at
+/// least half of its managed objects (design 0008, 10.3): two workspaces would manage the
+/// same objects. `-allow-shared-objects` imports anyway.
+async fn refuse_shared_objects(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    json: &str,
+    except: Option<&str>,
+) -> Result<()> {
+    if cli.allow_shared_objects {
+        return Ok(());
+    }
+    for w in backend.list_workspaces().await? {
+        if Some(w.id.as_str()) == except {
+            continue;
+        }
+        let (matching, total) = objects_in(backend, &w.id, json).await?;
+        if total > 0 && matching * 2 >= total {
+            return Err(state::error::Refused::with_details(
+                "state_mismatch",
+                format!(
+                    "Workspace \"{}\" already holds {matching} of this state's {total} objects: \
+                     two workspaces would manage the same objects, and one's apply would change \
+                     what the other plans. Use that workspace (`OXID_WORKSPACE={}`), or pass \
+                     -allow-shared-objects if they really must share them. Nothing was imported.",
+                    w.name, w.name
+                ),
+                serde_json::json!({ "workspace": w.name, "matching": matching, "objects": total }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `init -adopt-lineage` on a workspace imported before (by 0.10, say, which kept no lineage):
+/// take the backend's lineage and serial, so `state export` hands the state back without
+/// `tofu state push -force`. Refused when the backend has no state, when another workspace
+/// holds that lineage, or when the state's objects are mostly not this workspace's.
+async fn adopt_backend_lineage(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    configured: &Configured,
+    config_path: &Path,
+    tf_ws: &str,
+) -> Result<()> {
+    let (source, json, _) = read_source(config_path, configured, tf_ws).await?;
+    let (Some(json), Some(lineage)) = (json, source.lineage.clone()) else {
+        bail!(
+            "-adopt-lineage: {} holds no Terraform state with a lineage to adopt. Nothing was \
+             changed.",
+            source.label
+        );
+    };
+    refuse_lineage_elsewhere(backend, &lineage, Some(&ws.id)).await?;
+    let (matching, total) = objects_in(backend, &ws.id, &json).await?;
+    if matching * 2 < total {
+        bail!(
+            "-adopt-lineage: {} holds Terraform state whose objects are mostly not in workspace \
+             \"{}\" ({matching} of {total} are): it is another state, so its lineage is not \
+             this workspace's. Nothing was changed.",
+            source.label,
+            ws.name
         );
     }
+    let serial = source.serial.unwrap_or(0);
+    with_workspace_lock(cli, backend, &ws.id, async {
+        let provenance = with_state_source(run_provenance(None), Some(&source));
+        let run = begin_run(backend, &ws.id, "import", 0, &provenance).await?;
+        let set = backend
+            .set_workspace_lineage(&ws.id, &lineage, serial as i64)
+            .await;
+        let status = if set.is_ok() { "succeeded" } else { "failed" };
+        let finished = finish_run(backend, &run, status, 0, 0, None, None).await;
+        set.and(finished)
+    })
+    .await?;
+    println!(
+        "  {} Workspace \"{}\" adopted lineage {lineage} (serial {serial}) from {}",
+        "✓".green().bold(),
+        ws.name,
+        source.label
+    );
     Ok(())
 }
 
@@ -2822,8 +2980,8 @@ async fn refuse_mirror(backend: &dyn StateBackend, ws: &state::models::Workspace
         return Err(state::error::Refused::error(
             "mirror_workspace",
             format!(
-                "Workspace \"{}\" mirrors {from}: Terraform/OpenTofu still owns it (`oxid sync` \
-                 keeps it current). To move it to oxid, freeze the old backend for writers and \
+                "Workspace \"{}\" mirrors {from}: Terraform/OpenTofu still owns it (`tofu state \
+                 pull | oxid sync -` keeps it current). To move it to oxid, freeze the old backend for writers and \
                  run `oxid apply -take-over`.",
                 ws.name
             ),
@@ -2841,13 +2999,33 @@ async fn imported_workspace_name(
     stored?.workspace.filter(|w| w != &ws.name)
 }
 
+/// Where Terraform workspace `tf_ws` of this configuration's backend holds state, read without
+/// output; `None` when it holds none, or the backend has no workspaces (http).
+async fn named_tf_state(config_path: &Path, tf_ws: &str) -> Result<Option<String>> {
+    let Some(c) = configured_source(config_path, &[])? else {
+        return Ok(None);
+    };
+    let read = match &c {
+        Configured::Local(s) => {
+            state::backends::local::read_in(s, tf_ws, config_dir(config_path)).await?
+        }
+        Configured::Backend(t, _) if t == "http" => return Ok(None),
+        Configured::Backend(t, s) => state::backends::read(t, s, tf_ws).await?,
+    };
+    Ok(read.state.map(|_| read.source))
+}
+
 /// After importing `default`: the other Terraform workspaces the backend has, and how to
 /// import each.
-fn hint_other_workspaces(config_path: &Path, configured: Option<&Configured>) {
-    let Some(Configured::Local(settings)) = configured else {
-        return;
+async fn hint_other_workspaces(config_path: &Path, configured: Option<&Configured>) {
+    let names = match configured {
+        Some(Configured::Local(settings)) => {
+            state::backends::local::workspaces(settings, config_dir(config_path))
+        }
+        Some(Configured::Backend(t, settings)) => state::backends::workspaces(t, settings).await,
+        None => return,
     };
-    for ws in state::backends::local::workspaces(settings, config_dir(config_path)) {
+    for ws in names {
         eprintln!(
             "  {} Terraform workspace \"{ws}\" has state too: import it with `TF_WORKSPACE={ws} \
              oxid init`",
@@ -3576,10 +3754,11 @@ async fn finish_run(
     written
 }
 
-/// Refuse to plan an empty default workspace whose configuration has Terraform state that was
-/// never imported (no run ever recorded): every resource would be planned as a duplicate
-/// create. Only `default`: init imports into it, and another workspace starts empty, as a new
-/// Terraform workspace does (its Terraform state, e.g. `env:/<ws>/<key>`, is not imported).
+/// Refuse to plan an empty workspace whose configuration has Terraform state that was never
+/// imported (no run ever recorded): every resource would be planned as a duplicate create.
+/// `default` is refused when the configuration's state may exist; another workspace when its
+/// own Terraform workspace's state does (`terraform.tfstate.d/<ws>`, `env:/<ws>/<key>`, ...),
+/// read to find out: a new Terraform workspace starts empty.
 async fn check_state_imported(
     cli: &Cli,
     workspace: &config::types::WorkspaceConfig,
@@ -3588,10 +3767,35 @@ async fn check_state_imported(
 ) -> Result<()> {
     use config::types::BackendConfig;
     if cli.allow_empty_state
-        || ws.name != DEFAULT_WORKSPACE
         || backend.count_resources(&ws.id).await? > 0
         || !backend.list_runs(&ws.id, 1).await?.is_empty()
     {
+        return Ok(());
+    }
+    if ws.name != DEFAULT_WORKSPACE {
+        let tf_ws = tf_workspace(&ws.name);
+        let name = &ws.name;
+        let found = named_tf_state(Path::new(&cli.config), &tf_ws)
+            .await
+            .with_context(|| {
+                format!(
+                    "Workspace \"{name}\" is empty and was never imported, and the state of \
+                     Terraform workspace \"{tf_ws}\" could not be checked; run `OXID_WORKSPACE=\
+                     {name} oxid init`, or pass --allow-empty-state if it really is empty"
+                )
+            })?;
+        if let Some(source) = found {
+            let pin = match tf_ws == *name {
+                true => String::new(),
+                false => format!("TF_WORKSPACE={tf_ws} "),
+            };
+            bail!(
+                "Workspace \"{name}\" is empty, but Terraform workspace \"{tf_ws}\" has state \
+                 ({source}) that was never imported, so every resource would be planned as \
+                 new.\n  Run `{pin}OXID_WORKSPACE={name} oxid init` first, which imports it, or \
+                 pass --allow-empty-state if that state really is empty."
+            );
+        }
         return Ok(());
     }
     let configured = workspace
@@ -5886,19 +6090,23 @@ async fn store_outputs(
                 output.name
             );
         }
-        values.push((output, value));
+        values.push((output, value, typed.ty().to_json().to_string()));
     }
 
     Summary(pending, counts).print();
     // By name, as OpenTofu lists them.
-    values.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+    values.sort_by(|(a, ..), (b, ..)| a.name.cmp(&b.name));
     println!();
     println!("{}:", "Outputs".bold());
     println!();
-    let name_width = values.iter().map(|(o, _)| o.name.len()).max().unwrap_or(10);
+    let name_width = values
+        .iter()
+        .map(|(o, ..)| o.name.len())
+        .max()
+        .unwrap_or(10);
     // Every output is attempted; failures to store are reported together.
     let mut unstored = Vec::new();
-    for (output, value) in values {
+    for (output, value, output_type) in values {
         // As the plan decided: declared sensitive, or stored sensitive (it stays so, masked and
         // encrypted). An undeclared reference to a secret was refused above.
         let planned = plan.outputs.iter().find(|p| p.name == output.name);
@@ -5927,7 +6135,15 @@ async fn store_outputs(
         let stored = async {
             executor::journal::assert_no_ephemeral_bytes(&value_str)?;
             backend
-                .set_output(workspace_id, "", &output.name, &value_str, sensitive, fence)
+                .set_output_typed(
+                    workspace_id,
+                    "",
+                    &output.name,
+                    &value_str,
+                    sensitive,
+                    Some(&output_type),
+                    fence,
+                )
                 .await
         };
         match stored.await {
@@ -6669,13 +6885,22 @@ async fn export_tfstate(
             resource_schemas.insert(b, schema);
         }
     }
-    // What each instance's configuration marks: its value's marks, evaluated as plan does. One
-    // that fails to evaluate refuses the export (its marks are not known).
+    // What each instance's configuration marks: its value's marks, evaluated as plan does. When
+    // that fails (a variable the plan's -var-file gave, say), the stored marks, with a warning.
     let from_config = match &config {
-        Ok((w, vars)) => Some(
-            executor::engine::configured_marks_of(w, vars, &resources, &resource_schemas)
-                .context("cannot work out the marks the configuration gives; nothing written")?,
-        ),
+        Ok((w, vars)) => {
+            match executor::engine::configured_marks_of(w, vars, &resources, &resource_schemas) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    warn(format!(
+                        "cannot work out the marks the configuration gives ({e:#}; pass the \
+                         plan's -var and -var-file to export them), so sensitive marks are the \
+                         stored ones"
+                    ));
+                    None
+                }
+            }
+        }
         Err(_) => None,
     };
     let mut paths = std::collections::HashMap::new();
@@ -7039,8 +7264,9 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             // Never over a file: it may be the Terraform state oxid imported from.
             let exists = |path: &str| {
                 anyhow::anyhow!(
-                    "{path} already exists: remove it or export to another file. Nothing was \
-                     written."
+                    "{path} already exists (it may be the Terraform state oxid imported from): \
+                     keep it aside first, `mv {path} {path}.pre-oxid`, or export to another \
+                     file. Nothing was written."
                 )
             };
             if let Some(path) = out_file.as_deref() {
@@ -8351,8 +8577,15 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     };
     // The Terraform state, read before the database is opened (a failed read creates nothing).
     let read = match command {
-        ImportCommands::Tfstate { path, .. } => {
+        ImportCommands::Tfstate {
+            path,
+            backend_config,
+            ..
+        } => {
             let config_path = Path::new(&cli.config);
+            if path.is_some() && !backend_config.is_empty() {
+                bail!("-backend-config reads the configuration's backend: omit the path to use it");
+            }
             Some(match (path, stdin_state) {
                 (_, Some(json)) => {
                     let json = state::remote::prepare_tfstate(json, Some(config_path))?;
@@ -8367,9 +8600,11 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 // The Terraform workspace of the workspace rule, never silently `default`.
                 (None, None) => {
                     let tf_ws = tf_workspace(&selected_workspace_name(cli)?);
-                    let configured = configured_source(config_path, &[])?
+                    let configured = configured_source(config_path, backend_config)?
                         .unwrap_or(Configured::Local(Default::default()));
-                    let (source, json, _) = read_source(config_path, &configured, &tf_ws).await?;
+                    let (mut source, json, _) =
+                        read_source(config_path, &configured, &tf_ws).await?;
+                    source.partial = !backend_config.is_empty();
                     let json = json.with_context(|| {
                         format!(
                             "No Terraform state at {} (Terraform workspace \"{tf_ws}\"). Name a \
@@ -8388,12 +8623,13 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     backend.initialize().await?;
     // As `sync`: importing a state needs no `init` first; a new workspace is
     // created once its state is known not to be another workspace's.
-    if let Some((source, _)) = &read {
+    if let Some((source, json)) = &read {
         let dest = selected_workspace_name(cli)?;
         if backend.get_workspace(&dest).await?.is_none() {
             if let Some(lineage) = &source.lineage {
                 refuse_lineage_elsewhere(&*backend, lineage, None).await?;
             }
+            refuse_shared_objects(cli, &*backend, json, None).await?;
             for name in [DEFAULT_WORKSPACE, dest.as_str()] {
                 if backend.get_workspace(name).await?.is_none() {
                     backend.create_workspace(name).await?;
@@ -8418,6 +8654,25 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             let mut checked = check_lineage(cli, &ws, stored.as_ref(), &source);
             if let (Ok(()), None, Some(lineage)) = (&checked, &stored, &source.lineage) {
                 checked = refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.id)).await;
+            }
+            if let (Ok(()), None) = (&checked, &stored) {
+                checked = refuse_shared_objects(cli, &*backend, &state_json, Some(&ws.id)).await;
+            }
+            // The same state again: an older copy is refused, a newer one only adds.
+            let stored_serial = stored.as_ref().and_then(|s| s.serial);
+            if let (Ok(()), Some(old), Some(new)) = (&checked, stored_serial, source.serial) {
+                if new < old && !cli.adopt_lineage {
+                    checked = Err(state_mismatch(
+                        &ws.name,
+                        stored.as_ref(),
+                        &tf_workspace(&ws.name),
+                        format!(
+                            "the state given ({}) has serial {new}, older than serial {old} \
+                             imported before: it is an old copy",
+                            source.label
+                        ),
+                    ));
+                }
             }
             if let Err(e) = checked {
                 return Err(record_refusal(&*backend, &ws.id, "import", None, e).await);
@@ -8448,6 +8703,17 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 println!("  {}:", "Warnings".bold().yellow());
                 for w in &result.warnings {
                     println!("    {} {}", "!".yellow(), w);
+                }
+            }
+            if let (Some(old), Some(new)) = (stored_serial, source.serial) {
+                if new > old && result.skipped > 0 {
+                    println!(
+                        "  {} This state is newer (serial {new}, imported before: {old}): the {} \
+                         rows already in the workspace were kept, not updated from it. `oxid \
+                         refresh` brings them up to date from the providers.",
+                        "!".yellow(),
+                        result.skipped
+                    );
                 }
             }
             println!();
@@ -8728,6 +8994,16 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             output::formatter::print_success(&format!(
                 "Created and switched to workspace \"{name}\"!"
             ));
+            // Its Terraform workspace's state, if any, is imported by init (plan refuses
+            // until then). Best effort: a backend that cannot be read is checked by plan.
+            let tf_ws = tf_workspace(name);
+            if let Ok(Some(source)) = named_tf_state(Path::new(&cli.config), &tf_ws).await {
+                eprintln!(
+                    "  {} Terraform workspace \"{tf_ws}\" has state ({source}): import it with \
+                     `OXID_WORKSPACE={name} oxid init` before planning",
+                    "!".yellow()
+                );
+            }
             changed(name, true, true, false);
         }
 

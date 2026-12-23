@@ -337,7 +337,7 @@ pub fn announce_upgrade(current: i64, pending: &[i64]) {
     }
     let older = match current < FIRST_011_VERSION && pending.iter().any(|v| *v >= FIRST_011_VERSION)
     {
-        true => "; oxid releases before 0.11 can no longer open it, so upgrade every runner",
+        true => "; oxid 0.10 and older can no longer open it, so upgrade every runner",
         false => "",
     };
     let list: Vec<String> = pending.iter().map(i64::to_string).collect();

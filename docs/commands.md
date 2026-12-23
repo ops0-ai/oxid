@@ -354,6 +354,8 @@ oxid init -backend-config=KEY=VALUE    # settings for reading the Terraform back
 oxid init -upgrade                     # allow module and provider versions other than the pinned ones
 oxid init -plugin-dir=PATH             # install providers only from this local directory (repeatable)
 oxid init -lockfile=readonly           # install what .terraform.lock.hcl records; fail rather than change it
+oxid init -adopt-lineage               # take the backend's lineage and serial for a workspace imported before (0.10)
+OXID_WORKSPACE=stage oxid init         # import Terraform workspace stage's state into workspace stage
 oxid -chdir=infra plan                 # run in another directory (before the command, as tofu)
 oxid plan                              # preview changes
 oxid plan -json                        # stream OpenTofu's machine-readable UI (one JSON object per line)
@@ -406,6 +408,8 @@ oxid state revoke-writer ROLE          # PostgreSQL: remove its scopes (-scope I
 oxid state writers [-json]             # PostgreSQL: every scope, and every login that bypasses them
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
 oxid import tfstate -                  # import from standard input: tofu state pull | oxid import tfstate -
+oxid import tfstate -backend-config=prod.hcl  # the configured backend, with a partial configuration
+oxid import tfstate -allow-shared-objects FILE # import although another workspace holds half its objects
 oxid import resource <address> <id>    # import one existing resource by its provider ID
 oxid import <address> <id>             # the same, as tofu import
 oxid query "SQL"                       # query state with SQL (--format table|json|csv; secrets redacted)

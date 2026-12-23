@@ -28,6 +28,10 @@ pub struct Source {
     /// The source is a backend oxid reads (not a file or standard input).
     #[serde(default)]
     pub backend: bool,
+    /// Read with `-backend-config` (a partial configuration): `hash` covers those settings,
+    /// which a later `init` without them cannot know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 impl Source {

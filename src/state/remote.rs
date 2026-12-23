@@ -279,8 +279,8 @@ fn prepare(
         bail!(
             "The state is encrypted (OpenTofu state encryption), and no encryption is \
              configured to read it: no `encryption` block and no TF_ENCRYPTION.\n\
-             Configure it as for tofu, or export the state decrypted (tofu state pull > \
-             plain.tfstate) and import that: oxid import tfstate plain.tfstate"
+             Configure it as for tofu, or pipe it in decrypted, never writing it to disk: \
+             `tofu state pull | oxid import tfstate -`"
         );
     };
     let vars = std::cell::OnceCell::new();
@@ -318,8 +318,8 @@ pub fn check_importable_tfstate(state_json: &str) -> Result<()> {
         bail!(
             "The state holds OpenTofu's `encrypted_data` without its `encryption_version`, \
              which oxid cannot read.\n\
-             Export it decrypted (tofu state pull > plain.tfstate, with the encryption \
-             configured) and import that: oxid import tfstate plain.tfstate"
+             Pipe it in decrypted, with the encryption configured for tofu, never writing it \
+             to disk: `tofu state pull | oxid import tfstate -`"
         );
     }
     Ok(())

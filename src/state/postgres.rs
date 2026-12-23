@@ -582,7 +582,7 @@ impl PostgresBackend {
     ) -> Result<()> {
         let lineage = state.lineage.as_deref().filter(|l| adopt && !l.is_empty());
         sqlx::query(&format!(
-            "SELECT {}($1, $2, $3, $4, $5)",
+            "SELECT {}($1, $2, $3, $4, $5, $6)",
             self.function("oxid_adopt_lineage")
         ))
         .bind(workspace_id)
@@ -590,6 +590,7 @@ impl PostgresBackend {
         .bind(super::lock::process_holder())
         .bind(lineage)
         .bind(state.serial.unwrap_or(0))
+        .bind(adopt)
         .execute(conn)
         .await
         .map_err(write_error)?;
@@ -2034,25 +2035,29 @@ impl StateBackend for PostgresBackend {
 
     // ─── Outputs ────────────────────────────────────────────────────────────
 
-    async fn set_output(
+    async fn set_output_typed(
         &self,
         workspace_id: &str,
         module_path: &str,
         name: &str,
         value: &str,
         sensitive: bool,
+        output_type: Option<&str>,
         fence: Option<&str>,
     ) -> Result<()> {
         let k = keys::write_keys(self, workspace_id).await?;
-        // The type an import stored is kept while the value stays the same (compared in plain
-        // text: sealed values never compare equal).
-        let kept_type = self
-            .get_output(workspace_id, module_path, name)
-            .await
-            .ok()
-            .flatten()
-            .filter(|o| o.output_value == value)
-            .and_then(|o| o.output_type);
+        // Without one given, the type an import stored is kept while the value stays the
+        // same (compared in plain text: sealed values never compare equal).
+        let kept_type = match output_type {
+            Some(t) => Some(t.to_string()),
+            None => self
+                .get_output(workspace_id, module_path, name)
+                .await
+                .ok()
+                .flatten()
+                .filter(|o| o.output_value == value)
+                .and_then(|o| o.output_type),
+        };
         let value = &crypto::seal_output(k.as_deref(), module_path, name, value, sensitive, &[])?;
         let mut conn = self.pool.acquire().await?;
         let op = self
@@ -2874,7 +2879,7 @@ impl StateBackend for PostgresBackend {
     ) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query(&format!(
-            "SELECT {}($1, NULL, $2, $3, $4)",
+            "SELECT {}($1, NULL, $2, $3, $4, false)",
             self.function("oxid_adopt_lineage")
         ))
         .bind(workspace_id)

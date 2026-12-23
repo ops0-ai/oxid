@@ -257,8 +257,9 @@ pub fn set_config_root(root: &std::path::Path) {
 
 /// ReadDataSource of `terraform_remote_state`, as OpenTofu's `dataSourceRemoteStateRead`: the
 /// root outputs of the state the `local` or `s3` backend `config` holds for `workspace`, over
-/// `defaults`, with their types. Also returns the mark paths of the sensitive outputs
-/// (`outputs["x"]`), which OpenTofu leaves unmarked.
+/// `defaults`, with their types. No mark paths: as OpenTofu, a sensitive output of the remote
+/// state is read unmarked (a non-sensitive output may show it); its strings are run secrets,
+/// so state encryption seals whatever stores them.
 pub async fn read(
     type_name: &str,
     config: &Value,
@@ -304,7 +305,6 @@ pub async fn read(
     };
     let state: Value =
         serde_json::from_str(&state).context("the remote state is not valid JSON")?;
-    let mut marks = Vec::new();
     let stored = state.get("outputs").and_then(Value::as_object);
     for (name, output) in stored.into_iter().flatten() {
         let value = attr(Some(output), "value");
@@ -315,8 +315,11 @@ pub async fn read(
         .with_context(|| format!("output \"{name}\" of the remote state"))?;
         let v = crate::cty::json::from_plain_json(value, &ty)
             .with_context(|| format!("output \"{name}\" of the remote state"))?;
+        // Unmarked for display, but a secret of the run: what holds it is sealed at rest.
         if output.get("sensitive").and_then(Value::as_bool) == Some(true) {
-            marks.push(format!("outputs[{}]", Value::from(name.as_str())));
+            let mut leaves = Vec::new();
+            crate::executor::eval::value_string_leaves(&v, &mut leaves);
+            crate::executor::eval::note_run_secrets(&leaves);
         }
         outputs.insert(name.clone(), v);
     }
@@ -324,7 +327,7 @@ pub async fn read(
         crate::cty::json::to_oxid_json(&Cty::object(outputs), &crate::cty::Type::Dynamic)?;
     let mut out = config.clone();
     out["outputs"] = outputs;
-    Ok((out, marks))
+    Ok((out, Vec::new()))
 }
 
 /// The attributes of an object or map written in a dynamic position (null: none).
@@ -382,8 +385,9 @@ async fn fetch_state(
             }
         }
         "s3" => {
-            // Settings that do not change which object is read or how; any other (credentials,
-            // `assume_role`, `use_path_style`, ...) is refused rather than ignored.
+            // Settings the s3 backend reader honours (roles included, as `init` reads), or that
+            // do not change which object is read or how; any other (static credentials, ...)
+            // is refused rather than ignored.
             const READ: &[&str] = &[
                 "bucket",
                 "key",
@@ -391,6 +395,12 @@ async fn fetch_state(
                 "profile",
                 "endpoint",
                 "endpoints",
+                "sts_endpoint",
+                "use_path_style",
+                "force_path_style",
+                "role_arn",
+                "assume_role",
+                "assume_role_with_web_identity",
                 "workspace_key_prefix",
                 "encrypt",
                 "kms_key_id",
@@ -408,43 +418,18 @@ async fn fetch_state(
                     "terraform_remote_state: the s3 backend setting \"{other}\" is not supported yet"
                 );
             }
-            let required = |name: &str| -> Result<String> {
+            for name in ["bucket", "key"] {
                 text(name)?.with_context(|| {
                     format!("Invalid backend configuration: backend \"s3\": \"{name}\" is required.")
-                })
-            };
-            let key = required("key")?;
-            let key = match default {
-                true => key,
-                false => format!(
-                    "{}/{workspace}/{key}",
-                    text("workspace_key_prefix")?.unwrap_or_else(|| "env:".into())
-                ),
-            };
-            // `endpoints = { s3 = ... }` (or the older `endpoint`).
-            let endpoint = match settings.get("endpoints").map(|v| v.get_attr("s3")) {
-                Some(Ok(v)) => match v.unmarked() {
-                    crate::cty::Value::String(s) => Some(s.to_string()),
-                    _ => None,
-                },
-                _ => text("endpoint")?,
-            };
-            let backend = crate::config::types::BackendConfig::S3 {
-                bucket: required("bucket")?,
-                key,
-                region: text("region")?,
-                dynamodb_table: None,
-                role_arn: None,
-                endpoint,
-                profile: text("profile")?,
-                assume_role: None,
-                assume_role_with_web_identity: None,
-                workspace_key_prefix: None,
-                use_path_style: false,
-                sts_endpoint: None,
-                non_literal: Vec::new(),
-            };
-            crate::state::remote::fetch_remote_state(&backend).await
+                })?;
+            }
+            let mut json = crate::state::backends::Settings::new();
+            for (k, v) in settings {
+                json.insert(k.clone(), crate::executor::eval::to_json(v)?);
+            }
+            Ok(crate::state::backends::read("s3", &json, workspace)
+                .await?
+                .state)
         }
         other => bail!(
             "terraform_remote_state: the {other} backend is not supported yet (oxid reads local and s3)"

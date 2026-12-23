@@ -99,9 +99,33 @@ The steps, in order: [Upgrading from oxid 0.10](docs/migrating.md#upgrading-from
   wrong value, `show -json` shows the value, and 0.10 rows are rewritten by migration 12.
 - `oxid state export` encrypts the state as the configuration's `encryption` block says (pbkdf2
   with aes_gcm, OpenTofu's format); `-unencrypted` writes plain text.
-- Output types are kept from the imported state (a list output exports as a list), and
-  OpenTofu's `registry.opentofu.org` provider host and the default host are one provider in the
-  export.
+- Output types are kept from the imported state and stored by apply (a list output exports as
+  a list), and OpenTofu's `registry.opentofu.org` provider host and the default host are one
+  provider in the export.
+- A named workspace is never planned as empty while its Terraform workspace has state
+  (`terraform.tfstate.d/<ws>`, the s3 `env:/<ws>/<key>`, gcs `<prefix>/<ws>.tfstate`, pg's
+  `name`): `plan` and `apply` refuse it naming `OXID_WORKSPACE=<ws> oxid init`, which imports
+  it, and `workspace new` says so. `OXID_WORKSPACE=<ws> oxid init` where only the default
+  Terraform workspace has state names both ways on: import that state, or start empty.
+- `init` lists the other Terraform workspaces of s3, gcs and pg backends too.
+- A state whose objects are half or more in another workspace is refused by `init` and `import
+  tfstate` (two workspaces would manage the same objects); `-allow-shared-objects` imports it
+  anyway. Importing the same state again refuses an older serial and says when a newer one kept
+  the rows already there.
+- `init -adopt-lineage` takes the backend's lineage and serial for a workspace imported before
+  (by 0.10, say), after checking the state's objects are this workspace's, so the export goes
+  back without `-force`.
+- A plain `init` after one with `-backend-config` no longer refuses "backend settings
+  changed"; `import tfstate` with no path takes `-backend-config` too.
+- On PostgreSQL, a state with sensitive outputs and no key is refused before any provider is
+  installed or row written, naming `OXID_STATE_PASSPHRASE`, the `encryption` block,
+  `TF_ENCRYPTION` and `OXID_STATE_ENCRYPTION_KEY`; an import stores the state's serial.
+- `terraform_remote_state` reads s3 states with `role_arn`, `assume_role` or
+  `assume_role_with_web_identity` (and `use_path_style`, `endpoints.sts`), as `init` does; a
+  sensitive output of the remote state is read unmarked, as OpenTofu reads it, and is a secret
+  of the run: any attribute, history value or output holding it is encrypted at rest.
+- `state export` without the plan's variables uses the stored sensitive marks, with a warning,
+  instead of refusing.
 - Terraform 0.12's `provider.null` and 0.13's legacy `registry.terraform.io/-/null` provider
   addresses import as `registry.terraform.io/hashicorp/null` (`provider.terraform` as the
   built-in provider); `state replace-provider` accepts rows that still hold them. Terraform

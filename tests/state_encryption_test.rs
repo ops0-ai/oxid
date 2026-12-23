@@ -222,6 +222,61 @@ fn test_canary_secrets_never_at_rest_postgres() {
     }
 }
 
+/// A sensitive output of a `terraform_remote_state`, read unmarked as OpenTofu reads it, copied
+/// into a `terraform_data` and a plain output: shown where OpenTofu shows it, never stored in
+/// plain text (database, -wal, `pg_dump`, plan file).
+fn remote_state_secret_sealed(db: &Db) {
+    let other = tempfile::tempdir().unwrap();
+    let secret = canary();
+    let state = serde_json::json!({
+        "version": 4, "serial": 1, "lineage": "remote-canary",
+        "outputs": { "pw": { "value": secret, "type": "string", "sensitive": true } },
+        "resources": [],
+    });
+    let path = other.path().join("net.tfstate");
+    std::fs::write(&path, state.to_string()).unwrap();
+    let config = format!(
+        r#"
+data "terraform_remote_state" "net" {{
+  backend = "local"
+  config  = {{ path = "{}" }}
+}}
+resource "terraform_data" "copy" {{
+  input = "conn:${{data.terraform_remote_state.net.outputs.pw}}"
+}}
+output "copied" {{ value = terraform_data.copy.output }}
+"#,
+        path.display()
+    );
+    let mut p = Project::new(db, &config);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    p.set_env("OXID_TEST_PBKDF2_ROUNDS", "1000");
+    p.ok(&["init"]);
+    p.ok(&["plan", "-out", "tfplan"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.ok(&["apply", "-auto-approve"]);
+    // Not marked: the plain output shows it, as OpenTofu's does.
+    let out = p.stdout(&["output", "-raw", "copied"]);
+    assert_eq!(out, format!("conn:{secret}"));
+    let found = leaks(&p, &[&secret]);
+    assert!(
+        found.is_empty(),
+        "the remote state's secret at rest in {found:?}"
+    );
+}
+
+#[test]
+fn test_remote_state_secret_sealed_sqlite() {
+    remote_state_secret_sealed(&Db::Sqlite);
+}
+
+#[test]
+fn test_remote_state_secret_sealed_postgres() {
+    if let Some(db) = Db::pg() {
+        remote_state_secret_sealed(&db);
+    }
+}
+
 /// S4: no key, a wrong key, another mode, a ciphertext moved to another row: refused, and
 /// nothing written.
 fn fail_closed(db: &Db) {
@@ -606,7 +661,7 @@ fn moves_and_imports(db: &Db) {
     // Export, then import into a new workspace: sealed there too.
     p.ok(&["state", "export", "-out", "back.tfstate"]);
     p.ok(&["workspace", "new", "copy"]);
-    p.ok(&["import", "tfstate", "back.tfstate"]);
+    p.ok(&["import", "tfstate", "-allow-shared-objects", "back.tfstate"]);
     std::fs::remove_file(p.join("back.tfstate")).unwrap();
     let found = leaks(&p, &[&secret]);
     assert!(found.is_empty(), "after import: {found:?}");

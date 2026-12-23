@@ -281,7 +281,12 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
     let env_b = [env, &[("OXID_WORKSPACE", "b")]].concat();
     ok(oxid_env(
         d,
-        &["import", "tfstate", "exported.tfstate"],
+        &[
+            "import",
+            "tfstate",
+            "-allow-shared-objects",
+            "exported.tfstate",
+        ],
         &env_b,
     ));
     let (rows_b, _) = rows(&db, "b");
@@ -442,7 +447,8 @@ resource "null_resource" "a" {}
     std::fs::write(d.join("t.tfstate"), serde_json::to_vec(&state).unwrap()).unwrap();
     ok(oxid_env(d, &["workspace", "new", "b"], &[]));
     let b_env = [("OXID_WORKSPACE", "b")];
-    ok(oxid_env(d, &["import", "tfstate", "t.tfstate"], &b_env));
+    let args = ["import", "tfstate", "-allow-shared-objects", "t.tfstate"];
+    ok(oxid_env(d, &args, &b_env));
     assert_eq!(rows(&sqlite(d), "b").0[0].status, "tainted");
     let plan = ok(oxid_env(d, &["plan"], &b_env));
     assert!(

@@ -18,6 +18,11 @@ output "rev" { value = terraform_data.cfg.output.rev }
 "#;
 
 fn tfstate(lineage: &str, serial: u64) -> String {
+    tfstate_with_id(lineage, serial, "5d1c0d6a-1b7e-2f3b-9a40-6b2f8c1d0e11")
+}
+
+/// [`tfstate`] whose object has id `id` (another Terraform workspace's objects are others).
+fn tfstate_with_id(lineage: &str, serial: u64, id: &str) -> String {
     serde_json::json!({
         "version": 4,
         "terraform_version": "1.11.5",
@@ -32,7 +37,7 @@ fn tfstate(lineage: &str, serial: u64) -> String {
             "instances": [{
                 "schema_version": 0,
                 "attributes": {
-                    "id": "5d1c0d6a-1b7e-2f3b-9a40-6b2f8c1d0e11",
+                    "id": id,
                     "input": { "value": { "rev": "v1" }, "type": ["object", { "rev": "string" }] },
                     "output": { "value": { "rev": "v1" }, "type": ["object", { "rev": "string" }] },
                     "triggers_replace": null
@@ -437,7 +442,10 @@ fn test_upgrade_from_010_announced_and_backed_up() {
         out.contains("upgraded the state database from schema version 10"),
         "{out}"
     );
-    assert!(out.contains("before 0.11 can no longer open it"), "{out}");
+    assert!(
+        out.contains("oxid 0.10 and older can no longer open it"),
+        "{out}"
+    );
     let copy = p.join(".oxid/oxid.db.pre-0.11");
     let old = rusqlite::Connection::open(&copy).unwrap();
     let v: i64 = old
@@ -461,4 +469,192 @@ fn test_upgrade_from_010_announced_and_backed_up() {
     // Said once.
     let again = p.ok(&["state", "list"]);
     assert!(!again.contains("upgraded the state database"), "{again}");
+}
+
+// ─── Named workspaces, shared objects, serials, -adopt-lineage ───
+
+const LINEAGE_A: &str = "0b6e5c9e-4a39-4f7d-8b1e-3c2a1d0f9e8a";
+const LINEAGE_B: &str = "7c1f2a3b-4d5e-4f60-8a71-92b3c4d5e6f7";
+const OTHER_ID: &str = "9e8d7c6b-5a49-4382-a716-05f4e3d2c1b0";
+
+/// A Terraform workspace `stage` with state of its own: a new oxid workspace `stage` is not
+/// planned as empty (every resource a duplicate), but refused with the init that imports it;
+/// that init imports it and the plan has no changes.
+fn named_workspace_with_terraform_state(db: &Db) {
+    let p = Project::new(db, CONFIG);
+    p.write("terraform.tfstate", &tfstate(LINEAGE_A, 3));
+    std::fs::create_dir_all(p.join("terraform.tfstate.d/stage")).unwrap();
+    p.write(
+        "terraform.tfstate.d/stage/terraform.tfstate",
+        &tfstate_with_id(LINEAGE_B, 2, OTHER_ID),
+    );
+    p.ok(&["init"]);
+    let new = p.ok(&["workspace", "new", "stage"]);
+    assert!(new.contains("OXID_WORKSPACE=stage oxid init"), "{new}");
+    for cmd in [&["plan"][..], &["apply", "-auto-approve"]] {
+        let out = p.fails(cmd);
+        assert!(
+            out.contains("Terraform workspace \"stage\" has state")
+                && out.contains("OXID_WORKSPACE=stage oxid init"),
+            "{out}"
+        );
+    }
+    let stage = [("OXID_WORKSPACE", "stage")];
+    let init = project::ok(p.run(&["init"], &stage));
+    assert!(init.contains("Imported 1"), "{init}");
+    let plan = project::ok(p.run(&["plan", "-detailed-exitcode"], &stage));
+    assert!(plan.contains("No changes"), "{plan}");
+}
+
+#[test]
+fn test_named_workspace_with_terraform_state_sqlite() {
+    named_workspace_with_terraform_state(&Db::Sqlite);
+}
+
+#[test]
+fn test_named_workspace_with_terraform_state_postgres() {
+    if let Some(db) = Db::pg() {
+        named_workspace_with_terraform_state(&db);
+    }
+}
+
+/// `OXID_WORKSPACE=b oxid init` where Terraform workspace `b` has no state but `default` does:
+/// which is meant is not guessed; the refusal names both commands and creates nothing.
+#[test]
+fn test_init_of_named_workspace_without_its_own_state_says_how() {
+    let p = Project::new(&Db::Sqlite, CONFIG);
+    p.write("terraform.tfstate", &tfstate(LINEAGE_A, 3));
+    let out = project::fails(p.run(&["init"], &[("OXID_WORKSPACE", "b")]));
+    assert!(
+        out.contains("TF_WORKSPACE=default OXID_WORKSPACE=b oxid init")
+            && out.contains("TF_WORKSPACE=b OXID_WORKSPACE=b oxid init"),
+        "{out}"
+    );
+    assert!(!p.join(".oxid/oxid.db").exists(), "nothing created");
+    let both = [("OXID_WORKSPACE", "b"), ("TF_WORKSPACE", "default")];
+    let init = project::ok(p.run(&["init"], &both));
+    assert!(init.contains("Imported 1"), "{init}");
+}
+
+/// The same objects under a new lineage, into a second workspace: refused (two workspaces
+/// would manage them) unless -allow-shared-objects.
+fn shared_objects_refused(db: &Db) {
+    let p = Project::new(db, CONFIG);
+    p.write("terraform.tfstate", &tfstate(LINEAGE_A, 3));
+    p.ok(&["init"]);
+    p.write("copy.tfstate", &tfstate(LINEAGE_B, 3));
+    let objs = [("OXID_WORKSPACE", "objs")];
+    let out = project::fails(p.run(&["import", "tfstate", "copy.tfstate"], &objs));
+    assert!(
+        out.contains("already holds 1 of this state's 1 objects")
+            && out.contains("-allow-shared-objects"),
+        "{out}"
+    );
+    let rows = p.query("SELECT name FROM workspaces WHERE name = 'objs'");
+    assert!(rows.is_empty(), "no workspace left: {rows:?}");
+    let args = ["import", "tfstate", "-allow-shared-objects", "copy.tfstate"];
+    project::ok(p.run(&args, &objs));
+}
+
+#[test]
+fn test_shared_objects_refused_sqlite() {
+    shared_objects_refused(&Db::Sqlite);
+}
+
+#[test]
+fn test_shared_objects_refused_postgres() {
+    if let Some(db) = Db::pg() {
+        shared_objects_refused(&db);
+    }
+}
+
+/// The same state imported again: an older serial is refused; a newer one says that rows
+/// already there were kept.
+#[test]
+fn test_reimport_serial_rules() {
+    let p = Project::new(&Db::Sqlite, CONFIG);
+    p.write("s7.tfstate", &tfstate(LINEAGE_A, 7));
+    p.ok(&["init"]);
+    p.ok(&["import", "tfstate", "s7.tfstate"]);
+    p.write("s5.tfstate", &tfstate(LINEAGE_A, 5));
+    let out = p.fails(&["import", "tfstate", "s5.tfstate"]);
+    assert!(out.contains("older than serial 7"), "{out}");
+    p.write("s9.tfstate", &tfstate(LINEAGE_A, 9));
+    let out = p.ok(&["import", "tfstate", "s9.tfstate"]);
+    assert!(out.contains("This state is newer (serial 9"), "{out}");
+}
+
+/// A workspace imported by 0.10 (no recorded source, a random lineage): `init -adopt-lineage`
+/// takes the state file's lineage and serial, and export hands it back with them.
+#[test]
+fn test_init_adopt_lineage_for_a_workspace_imported_before() {
+    let p = Project::new(&Db::Sqlite, CONFIG);
+    p.write("terraform.tfstate", &tfstate(LINEAGE_A, 7));
+    p.ok(&["init"]);
+    // As 0.10 left it.
+    p.exec("UPDATE runs SET provenance_json = '{}'");
+    p.exec("UPDATE workspaces SET lineage = '11111111-0000-4000-8000-000000000010', serial = 0");
+    let out = p.ok(&["init", "-adopt-lineage"]);
+    assert!(
+        out.contains(&format!("adopted lineage {LINEAGE_A} (serial 7)")),
+        "{out}"
+    );
+    p.ok(&["state", "export", "-out", "back.tfstate"]);
+    let back = json_file(&p, "back.tfstate");
+    assert_eq!(back["lineage"], LINEAGE_A);
+    assert!(back["serial"].as_u64().unwrap() > 7, "{back}");
+    // Another state is not adopted.
+    p.write(
+        "terraform.tfstate",
+        &tfstate_with_id(LINEAGE_B, 2, OTHER_ID),
+    );
+    p.exec("UPDATE runs SET provenance_json = '{}'");
+    let out = p.fails(&["init", "-adopt-lineage"]);
+    assert!(out.contains("mostly not in workspace"), "{out}");
+}
+
+/// `state export -unencrypted` to standard output writes no file.
+#[test]
+fn test_unencrypted_export_to_stdout_writes_nothing() {
+    let p = Project::new(&Db::Sqlite, CONFIG);
+    p.write("terraform.tfstate", &tfstate(LINEAGE_A, 3));
+    p.ok(&["init"]);
+    let before: Vec<_> = std::fs::read_dir(p.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    let out = p.stdout(&["state", "export", "-unencrypted"]);
+    let state: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(state["lineage"], LINEAGE_A);
+    let after: Vec<_> = std::fs::read_dir(p.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(before.len(), after.len(), "{after:?}");
+}
+
+/// PostgreSQL, a sensitive output and no key: refused before providers are installed or a
+/// workspace row is written, naming the keys that work.
+#[test]
+fn test_postgres_sensitive_output_without_key_refused_early() {
+    let Some(db) = Db::pg() else { return };
+    let mut p = Project::new(&db, CONFIG);
+    p.unset_env("OXID_STATE_ENCRYPTION_KEY");
+    p.unset_env("OXID_STATE_PASSPHRASE");
+    let mut state: serde_json::Value = serde_json::from_str(&tfstate(LINEAGE_A, 3)).unwrap();
+    state["outputs"]["rev"]["sensitive"] = true.into();
+    p.write("terraform.tfstate", &state.to_string());
+    let out = p.fails(&["init"]);
+    assert!(
+        out.contains("OXID_STATE_PASSPHRASE") && out.contains("OXID_STATE_ENCRYPTION_KEY"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("provider"),
+        "refused before installing: {out}"
+    );
+    let rows = p.query("SELECT name FROM workspaces");
+    assert!(rows.is_empty(), "{rows:?}");
 }
