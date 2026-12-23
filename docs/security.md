@@ -1,0 +1,71 @@
+# Security: what protects your state
+
+One page for a security review: what oxid stores, who can read it, who can write it, and what to
+show an auditor. Each section links to the details.
+
+## Who can read secrets
+
+- **With a key configured, secrets are encrypted before they reach the database**, on SQLite and
+  PostgreSQL: sensitive attributes, any value that holds one of the run's secrets, provider
+  private data, the crash journal, sensitive outputs, saved plan files and errored-objects files.
+  The key stays on the machine that runs oxid, so a database dump, a backup or a database
+  administrator sees ciphertext. Keys come from a passphrase, AWS KMS or GCP KMS, or OpenTofu's
+  `encryption` block. See [Encryption at rest](encryption.md).
+- **The read boundary is the key.** Anyone who holds the key (or can use the KMS key) reads every
+  secret of the workspaces it encrypts. With AWS KMS and a key policy per workspace, each team's
+  runners read only their own.
+- **Ids and other attributes stay readable**, so `oxid query` works. `full` mode encrypts every
+  value. `oxid query` never shows the key table.
+- **Without a key**, state is stored as Terraform stores it: in plain text. Backups and copies
+  taken before you turn encryption on keep their plain text, including the
+  `.oxid/oxid.db.pre-0.11` copy made when a 0.10 database is upgraded.
+
+## Who can write state
+
+- **SQLite** is a file: whoever can write the file can write the state.
+- **PostgreSQL with enforced writes** (`oxid state setup-roles`): writer logins have no direct
+  `INSERT`, `UPDATE` or `DELETE` on oxid's tables. They write only through functions that check,
+  in the database, that the write belongs to their own running run, under a lock their login holds,
+  and inside the workspaces, modules and resource types they were granted. History is
+  append-only for them. See [Enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins).
+- **Not covered:** the schema owner, superusers and (PostgreSQL 15 and older) logins with
+  `CREATEROLE` can still do anything; logins that share one scope trust each other; a shared
+  login, or a pooler that uses one login, makes everyone one identity; and anything with cloud
+  credentials can change infrastructure without touching state.
+
+## Who did what
+
+- Every run records who or what started it. On PostgreSQL, `runs.db_user` and
+  `resource_history.db_user` come from the database login, set by the server. Agent and actor
+  names (`OXID_AGENT_ID`, `USER`) are attribution, not authentication: they are what the client
+  reports.
+- Refused runs are recorded with their error code, so "who was blocked, and why" is a query.
+- Which commit wrote each resource is recorded, and an apply from a branch that lacks a
+  coworker's commit is refused instead of undoing their work. See
+  [Safe concurrency](concurrency.md).
+
+## Secrets outside the database
+
+- Providers and provisioners do not receive oxid's own secrets: `OXID_STATE_*`,
+  `TF_ENCRYPTION`, the database URLs, `OXID_*PASSWORD*` and the variables a key provider reads
+  are removed from their environment. A `local-exec` that needs one names it in its own
+  `environment`.
+- Logs, `TF_LOG` output and error messages mask sensitive values. Plans show what Terraform and
+  OpenTofu show: a value the provider does not mark as sensitive appears in a plan diff.
+- Releases are signed, with provenance and an SBOM: see [Verifying a release](verifying-a-release.md).
+
+## Evidence for an auditor
+
+```sql
+-- PostgreSQL
+-- Who applied to prod last week, from which login and commit
+SELECT started_at, operation, status, db_user, agent_id, config_commit
+FROM runs WHERE started_at > now() - interval '7 days' ORDER BY started_at;
+
+-- Refused runs and why
+SELECT started_at, db_user, error_code FROM runs WHERE status = 'refused';
+```
+
+`oxid state encryption status` shows whether a workspace is encrypted, its mode, key provider
+and key, and whether any row is not yet encrypted. `oxid state writers` lists the writer logins
+and their scopes, and the logins that bypass enforcement.
