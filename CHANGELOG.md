@@ -109,6 +109,10 @@
   that provider is configured, in dependency order, a cycle refused; opened again with the
   provider configured again for the apply; closed when the providers stop or on Ctrl-C). They
   were refused when a plan expanded one to instances.
+  block with `for_each` is still refused. When a resource's `provider` changes, apply now
+  records the new provider instance on every instance, unchanged ones included (no provider
+  call), as OpenTofu does; `state export` refuses a resource whose rows still name two
+  provider configurations, a state OpenTofu cannot read.
 
 ## v0.11.0 (2026-12-23)
 

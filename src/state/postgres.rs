@@ -2038,6 +2038,26 @@ impl StateBackend for PostgresBackend {
         Ok(changes.into_iter().map(|(a, ..)| a).collect())
     }
 
+    async fn record_resource_provider(
+        &self,
+        workspace_id: &str,
+        address: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        // The write `replace_provider` makes, for one row.
+        let op = serde_json::json!({"op": "provider", "address": address, "from": from, "to": to});
+        self.commit(&self.pool, workspace_id, None, None, vec![op])
+            .await
+            .map_err(|e| match e.downcast_ref::<StateError>() {
+                Some(StateError::StaleResource { address, .. }) => {
+                    anyhow::anyhow!("{}", replace_provider_raced(address))
+                }
+                _ => e,
+            })?;
+        Ok(())
+    }
+
     // ─── Outputs ────────────────────────────────────────────────────────────
 
     async fn set_output_typed(

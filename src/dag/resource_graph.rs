@@ -3159,7 +3159,11 @@ fn extract_refs_from_interpolation(s: &str, refs: &mut Vec<String>) {
 /// The provider local name a resource uses (`provider = aws.west` → `aws`, else the type prefix).
 pub fn provider_local_name(resource: &ResourceConfig) -> &str {
     match resource.provider_ref {
-        Some(ref provider_ref) => provider_ref.split('.').next().unwrap_or(provider_ref),
+        Some(ref provider_ref) => split_provider_key(provider_ref)
+            .0
+            .split('.')
+            .next()
+            .unwrap_or(provider_ref),
         None => resource
             .resource_type
             .split('_')
@@ -3217,13 +3221,32 @@ pub fn keyed_instance(configuration: &str, key: &str, ctx: &EvalContext) -> Resu
     };
     let expr = crate::hcl::parser::parse_expression_str(key).map_err(|e| bad(format!("{e:#}")))?;
     let v = eval(&expr, ctx).map_err(|e| bad(format!("{e:#}")))?;
+    // Before the marks are dropped: a key shows in addresses and state.
+    let marks = v.clone().unmark_deep().1;
+    for (mark, what) in [
+        (crate::cty::Marks::SENSITIVE, "a sensitive"),
+        (crate::cty::Marks::EPHEMERAL, "an ephemeral"),
+    ] {
+        if marks.contains(mark) {
+            bail!(
+                "Invalid provider instance key: A provider instance key must not be derived \
+                 from {what} value."
+            );
+        }
+    }
     match crate::cty::convert(v.unmarked(), &Type::String) {
-        Ok(Value::String(k)) => Ok(format!("{configuration}[\"{k}\"]")),
+        Ok(Value::String(k)) => Ok(format!("{configuration}{}", provider_key_text(&k))),
         _ => Err(bad(format!(
             "must be a known string, not {}",
             v.ty().friendly_name()
         ))),
     }
+}
+
+/// A provider instance key as OpenTofu writes it in addresses: `["k"]`, with `"` and `\`
+/// escaped.
+pub fn provider_key_text(key: &str) -> String {
+    format!("[{}]", serde_json::Value::from(key))
 }
 
 /// The instances of the provider `for_each` configuration `p` (OpenTofu 1.9): its keys and
@@ -3290,6 +3313,10 @@ pub fn provider_for_each_warnings(root: &WorkspaceConfig) -> Vec<(String, String
             .and_then(|p| p.for_each.as_ref())
     };
     let keyed = |reference: &str| split_provider_key(reference).1.is_some();
+    // OpenTofu's check compares expressions that read something.
+    let same = |a: Option<&Expression>, b: Option<&Expression>| {
+        a.is_some_and(|a| Some(a) == b && !extract_references_from_expression(a).is_empty())
+    };
     let mut out = Vec::new();
     let mut warn = |what: &str, target: String| {
         out.push((
@@ -3314,16 +3341,13 @@ pub fn provider_for_each_warnings(root: &WorkspaceConfig) -> Vec<(String, String
         let Some(reference) = r.provider_ref.as_deref().filter(|p| keyed(p)) else {
             continue;
         };
-        if r.for_each.is_some() && r.for_each.as_ref() == for_each_of(reference) {
+        if same(r.for_each.as_ref(), for_each_of(reference)) {
             warn("resource", format!("{}.{}", r.resource_type, r.name));
         }
     }
     for m in &root.modules {
-        let matches = (m.providers.values()).any(|reference| {
-            keyed(reference)
-                && m.for_each.is_some()
-                && m.for_each.as_ref() == for_each_of(reference)
-        });
+        let matches = (m.providers.values())
+            .any(|reference| keyed(reference) && same(m.for_each.as_ref(), for_each_of(reference)));
         if matches {
             warn("module", format!("module.{}", m.name));
         }
@@ -3545,14 +3569,10 @@ impl ModuleProviders {
                         .keyed
                         .insert(to.clone(), (path.to_string(), key.to_string()));
                 }
-                (true, None) => bail!(
-                    "{path}: Invalid provider configuration reference: a reference to a \
-                     provider configuration which uses for_each requires an instance key \
-                     ({in_parent}[each.key], say). Passing a collection of provider instances \
-                     into a child module is not allowed."
-                ),
+                (true, None) => bail!("{path}: Invalid module provider configuration: {NO_KEY}"),
+                (false, Some(_)) if pa.is_none() => bail!("{path}: {NOT_AN_ALIAS}"),
                 (false, Some(_)) => bail!(
-                    "{path}: Invalid provider configuration reference: {}",
+                    "{path}: Invalid module provider configuration: {}",
                     not_for_each(pn, pa)
                 ),
                 (false, None) => {
@@ -3630,6 +3650,15 @@ impl ModuleProviders {
     }
 }
 
+/// OpenTofu's refusal of a reference without an instance key to a `for_each` configuration.
+const NO_KEY: &str = "A reference to a provider configuration which uses for_each requires an \
+     instance key. Passing a collection of provider instances into a child module is not \
+     allowed.";
+
+/// OpenTofu's refusal of an instance key on a provider name without an alias (`aws["x"]`).
+const NOT_AN_ALIAS: &str = "Invalid provider configuration reference: Provider name must \
+     either stand alone or be followed by a period and then a configuration alias.";
+
 /// OpenTofu's refusal of a reference with an instance key to an aliased configuration
 /// without `for_each`.
 fn not_for_each(name: &str, alias: Option<&str>) -> String {
@@ -3656,11 +3685,8 @@ fn refuse_provider_selections(table: &ProviderTable, ws: &WorkspaceConfig) -> Re
             .contains(&(provider_fqn(&table.source(name)), alias.map(String::from)));
         let at = format!("{mode}{}.{}", r.resource_type, r.name);
         match (instanced, key) {
-            (true, None) => bail!(
-                "{at}: Invalid resource provider configuration: a reference to a provider \
-                 configuration which uses for_each requires an instance key ({config}[each.key], \
-                 say)."
-            ),
+            (true, None) => bail!("{at}: Invalid resource provider configuration: {NO_KEY}"),
+            (false, Some(_)) if alias.is_none() => bail!("{at}: {NOT_AN_ALIAS}"),
             (false, Some(_)) => bail!(
                 "{at}: Invalid resource provider configuration: {}",
                 not_for_each(name, alias)

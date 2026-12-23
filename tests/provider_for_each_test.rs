@@ -256,8 +256,9 @@ terraform {
         (
             "provider \"random\" {\n  alias = \"by\"\n  for_each = toset([\"a\"])\n}\n\
              resource \"random_id\" \"x\" {\n  provider = random.by\n  byte_length = 1\n}",
-            "random_id.x: Invalid resource provider configuration: a reference to a provider \
-             configuration which uses for_each requires an instance key",
+            "random_id.x: Invalid resource provider configuration: A reference to a provider \
+             configuration which uses for_each requires an instance key. Passing a collection \
+             of provider instances into a child module is not allowed.",
         ),
         (
             "provider \"random\" {\n  alias = \"plain\"\n}\n\
@@ -269,8 +270,31 @@ terraform {
         (
             "provider \"random\" {\n  alias = \"by\"\n  for_each = toset([\"a\"])\n}\n\
              module \"m\" {\n  source = \"./mod\"\n  providers = { random = random.by }\n}",
-            "module.m: Invalid provider configuration reference: a reference to a provider \
-             configuration which uses for_each requires an instance key",
+            "module.m: Invalid module provider configuration: A reference to a provider \
+             configuration which uses for_each requires an instance key.",
+        ),
+        (
+            "provider \"random\" {\n  alias = \"plain\"\n}\n\
+             module \"m\" {\n  source = \"./mod\"\n  providers = { random = random.plain[\"a\"] }\n}",
+            "module.m: Invalid module provider configuration: This module doesn't declare a \
+             provider \"random\" block with alias = \"plain\"",
+        ),
+        (
+            "resource \"random_id\" \"x\" {\n  provider = random[\"a\"]\n  byte_length = 1\n}",
+            "Provider name must either stand alone or be followed by a period and then a \
+             configuration alias.",
+        ),
+        (
+            "provider \"random\" {\n  alias = \"by\"\n  for_each = toset([\"a\"])\n}\n\
+             provider \"random\" {\n  alias = \"by\"\n}",
+            "Duplicate provider configuration: A provider configuration for \"random\" with \
+             alias \"by\" was already given at",
+        ),
+        (
+            "variable \"k\" {\n  default = \"a\"\n  sensitive = true\n}\n\
+             provider \"random\" {\n  alias = \"by\"\n  for_each = toset([\"a\"])\n}\n\
+             resource \"random_id\" \"x\" {\n  provider = random.by[var.k]\n  byte_length = 1\n}",
+            "A provider instance key must not be derived from a sensitive value.",
         ),
         (
             "provider \"random\" {\n  alias = \"by\"\n  for_each = toset([\"a\"])\n}\n\
@@ -305,6 +329,140 @@ fn same_for_each_warns() {
     );
     assert!(plan.contains("-destroy -target=random_id.r"), "{plan}");
     assert!(plan.contains("-destroy -target=module.each"), "{plan}");
+}
+
+/// `count.index` keys (as strings), a key holding `"` (escaped as OpenTofu writes it), a
+/// `for_each` reading `terraform.workspace` and `path.module`, an instance passed through a
+/// module to a nested one, and a literal `for_each` shared with a resource (no warning).
+/// Destroy uses the instances too.
+fn keys_and_nesting(db: &Db) {
+    let config = r#"
+terraform {
+  required_providers {
+    random = { source = "hashicorp/random", version = "= 3.9.1" }
+  }
+}
+provider "random" {
+  alias    = "by"
+  for_each = toset(["0", "1", "a\"q", "${terraform.workspace}-${basename(path.module)}"])
+}
+resource "random_id" "c" {
+  count       = 2
+  provider    = random.by[count.index]
+  byte_length = 1
+}
+resource "random_id" "q" {
+  for_each    = toset(["0", "1"])
+  provider    = random.by["a\"q"]
+  byte_length = 1
+}
+module "outer" {
+  source    = "./outer"
+  providers = { random = random.by["1"] }
+}
+"#;
+    let p = project(db, config);
+    std::fs::create_dir_all(p.join("outer")).unwrap();
+    p.write(
+        "outer/main.tf",
+        "module \"inner\" {\n  source = \"../mod\"\n}\n",
+    );
+    p.ok(&["init"]);
+    let applied = p.ok(&["apply", "-auto-approve"]);
+    assert!(!applied.contains("matches resource"), "{applied}");
+    let by = |k: &str| format!("hashicorp/random.by[{}]", serde_json::Value::from(k));
+    assert_eq!(
+        providers(&p),
+        vec![
+            format!("module.outer.module.inner.random_id.x {}", by("1")),
+            format!("random_id.c[0] {}", by("0")),
+            format!("random_id.c[1] {}", by("1")),
+            format!("random_id.q[\"0\"] {}", by("a\"q")),
+            format!("random_id.q[\"1\"] {}", by("a\"q")),
+        ]
+    );
+    let exported: serde_json::Value =
+        serde_json::from_str(&p.stdout(&["state", "export"])).unwrap();
+    let q = (exported["resources"].as_array().unwrap().iter())
+        .find(|r| r["name"] == "q")
+        .unwrap();
+    assert_eq!(
+        q["instances"][0]["provider"],
+        "provider[\"registry.terraform.io/hashicorp/random\"].by[\"a\\\"q\"]"
+    );
+    let destroyed = p.ok(&["destroy", "-auto-approve"]);
+    assert!(destroyed.contains("5 destroyed"), "{destroyed}");
+    assert!(providers(&p).is_empty(), "{:?}", providers(&p));
+}
+
+#[test]
+fn sqlite_keys_and_nesting() {
+    keys_and_nesting(&Db::Sqlite);
+}
+
+#[test]
+fn pg_keys_and_nesting() {
+    if let Some(db) = Db::pg() {
+        keys_and_nesting(&db);
+    }
+}
+
+/// `provider` changed from the default configuration to a `for_each` instance, applied with
+/// no other change: every unchanged row records its new instance (as OpenTofu does), without a
+/// provider call, so the export is one OpenTofu reads with no changes. A state whose rows still
+/// mix two configurations (written before that) is refused by the export, which OpenTofu would
+/// refuse to read ("Provider instance field conflict in state").
+fn changed_provider_exports(db: &Db) {
+    let v1 = CONFIG.replace("  provider    = random.by[each.key]\n", "");
+    let p = project(db, &v1);
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.write("main.tf", CONFIG);
+    let plan = p.run(&["plan", "-detailed-exitcode"], &[]);
+    assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+    p.ok(&["apply", "-auto-approve"]);
+    let by = |k: &str| format!("hashicorp/random.by[\"{k}\"]");
+    let rows = providers(&p);
+    assert!(
+        rows.contains(&format!("random_id.r[\"a\"] {}", by("a"))),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&format!("random_id.r[\"b\"] {}", by("b"))),
+        "{rows:?}"
+    );
+    let exported = p.stdout(&["state", "export"]);
+    if let Some(tofu) = project::tofu() {
+        let t = project(&Db::Sqlite, CONFIG);
+        t.write("terraform.tfstate", &exported);
+        let init = project::run_tofu(&tofu, t.path(), &["init", "-input=false"]);
+        assert!(init.status.success(), "{}", text(&init));
+        let plan = project::run_tofu(&tofu, t.path(), &["plan", "-detailed-exitcode"]);
+        assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+    }
+
+    p.exec("UPDATE resources SET provider_source = 'hashicorp/random' WHERE address = 'random_id.r[\"a\"]'");
+    let refused = p.fails(&["state", "export"]);
+    assert!(
+        refused.contains("Cannot export this state faithfully"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("OpenTofu reads one provider configuration per resource"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn sqlite_changed_provider_exports() {
+    changed_provider_exports(&Db::Sqlite);
+}
+
+#[test]
+fn pg_changed_provider_exports() {
+    if let Some(db) = Db::pg() {
+        changed_provider_exports(&db);
+    }
 }
 
 /// A state OpenTofu wrote with provider instances imports into rows that plan no changes,
@@ -353,4 +511,42 @@ fn tofu_state_imports() {
         out
     };
     assert_eq!(shape(&ours), shape(&theirs));
+
+    // An orphan stored with OpenTofu's registry finds its configured (hostless) instance.
+    let destroy = p.ok(&["apply", "-auto-approve", "-var", "rkeys=[\"a\"]"]);
+    assert!(destroy.contains("1 destroyed"), "{destroy}");
+
+    // A deposed object of a provider instance (as OpenTofu writes it) is destroyed, and
+    // exported with its provider.
+    let mut state: serde_json::Value = serde_json::from_str(&tfstate).unwrap();
+    let r = (state["resources"].as_array_mut().unwrap().iter_mut())
+        .find(|r| r["name"] == "one")
+        .unwrap();
+    let mut old = r["instances"][0].clone();
+    old["deposed"] = "00000001".into();
+    old["attributes"]["id"] = "old".into();
+    r["instances"].as_array_mut().unwrap().push(old);
+    let d = project(&Db::Sqlite, CONFIG);
+    d.write("terraform.tfstate", &state.to_string());
+    d.ok(&["init"]);
+    d.ok(&["import", "tfstate", "terraform.tfstate"]);
+    let exported: serde_json::Value =
+        serde_json::from_str(&d.stdout(&["state", "export"])).unwrap();
+    let one = (exported["resources"].as_array().unwrap().iter())
+        .find(|r| r["name"] == "one")
+        .unwrap();
+    let deposed = (one["instances"].as_array().unwrap().iter())
+        .find(|i| i["deposed"] == "00000001")
+        .unwrap_or_else(|| panic!("{one:#}"));
+    assert_eq!(deposed["provider"], at, "{one:#}");
+    let plan = d.ok(&["plan"]);
+    assert!(
+        plan.contains("(deposed object 00000001) will be destroyed"),
+        "{plan}"
+    );
+    // Without its instance, OpenTofu's refusal names the deposed object.
+    let gone = d.fails(&["plan", "-var", "pkeys=[\"b\"]", "-var", "rkeys=[\"b\"]"]);
+    assert!(gone.contains("Provider instance not present"), "{gone}");
+    let applied = d.ok(&["apply", "-auto-approve"]);
+    assert!(applied.contains("1 destroyed"), "{applied}");
 }

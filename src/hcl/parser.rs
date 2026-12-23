@@ -2469,9 +2469,9 @@ fn expr_to_string(expr: &hcl::Expression) -> String {
                         out.push('.');
                         out.push_str(ident);
                     }
-                    // Instance keys as in addresses: `a.b[0]`, `a.b["k"]`
+                    // Instance keys as in addresses: `a.b[0]`, `a.b["k"]` (`"` and `\` escaped)
                     hcl::expr::TraversalOperator::Index(hcl::Expression::String(k)) => {
-                        out.push_str(&format!("[\"{k}\"]"));
+                        out.push_str(&format!("[{}]", serde_json::Value::from(k.as_str())));
                     }
                     hcl::expr::TraversalOperator::Index(idx) => {
                         out.push_str(&format!("[{}]", expr_to_string(idx)));
